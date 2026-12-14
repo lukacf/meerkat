@@ -368,6 +368,7 @@
       "http_console::console_kept_apart_tests",
       "http_console::console_list_lineage_access_tests",
       "http_console::console_malformed_params_tests",
+      "http_console::console_mcp_door_tests",
       "http_console::console_member_memory_scope_tests",
       "http_console::console_member_mob_tests",
       "http_console::console_nested_mob_tests",

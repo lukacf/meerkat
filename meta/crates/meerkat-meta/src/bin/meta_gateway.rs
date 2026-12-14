@@ -128,6 +128,10 @@ struct InitParams {
     /// its own mob, with the name and meaning of `rpc_gateway`'s
     /// `runtime_options.console_list_nested_mobs`. Absent, it does.
     console_list_nested_mobs: Option<bool>,
+    /// Whether the console this gateway serves mounts its MCP door,
+    /// `POST /console/mcp`, with the name and meaning of `rpc_gateway`'s
+    /// `runtime_options.console_mcp`. Absent, it does not.
+    console_mcp: Option<bool>,
     /// How long the console log keeps the frames retention removes: the
     /// object `rpc_gateway` takes as `runtime_options.console_log`
     /// (`{retention_ms?}`), through the same parser and the same refusals.
@@ -1441,6 +1445,40 @@ fn resume_key_with_console_allowed_origins(
             listed.join(",")
         ))
     )
+}
+
+/// The environment twin of the init param `console_mcp`.
+const CONSOLE_MCP_ENV: &str = "META_CONSOLE_MCP";
+
+/// Whether the console mounts its MCP door: the init param `console_mcp`,
+/// else `META_CONSOLE_MCP` (`env_value`, the variable's raw value), else it
+/// does not. The precedence and the values are those of `console_read_only`
+/// and `META_CONSOLE_READ_ONLY`: the init param wins and the variable is
+/// then not read at all, an empty value counts as unset, and a value that
+/// is no boolean refuses the launch. Pure, so the precedence is testable
+/// without touching the process environment.
+fn resolve_console_mcp(init_param: Option<bool>, env_value: Option<&str>) -> anyhow::Result<bool> {
+    Ok(match init_param {
+        Some(enabled) => enabled,
+        None => match env_value {
+            Some(value) => parse_env_bool(CONSOLE_MCP_ENV, value)?.unwrap_or(false),
+            None => false,
+        },
+    })
+}
+
+/// The registry's resume key of a launch whose console mounts its MCP door
+/// or not: the key itself while it does not, as a launch without the option
+/// has it, and a key of its own otherwise. The console is built once, at
+/// launch, so a launch that asks for the door must not be answered by a
+/// runtime that serves none, nor the other way round. The discovery
+/// namespace and the default mob's id do not follow it.
+fn resume_key_with_console_mcp(key: String, console_mcp: bool) -> String {
+    if console_mcp {
+        format!("{:x}", Sha256::digest(format!("{key}\nconsole-mcp")))
+    } else {
+        key
+    }
 }
 
 /// The console app this gateway serves: the runtime's reference router with
@@ -3667,6 +3705,10 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         params.console_list_nested_mobs,
         std::env::var(CONSOLE_LIST_NESTED_MOBS_ENV).ok().as_deref(),
     )?;
+    let console_mcp = resolve_console_mcp(
+        params.console_mcp,
+        std::env::var(CONSOLE_MCP_ENV).ok().as_deref(),
+    )?;
     // HTTP listener: init param > --http-listen > META_HTTP_LISTEN_ADDR >
     // loopback on an ephemeral port. Resolved before the resume lookup so the
     // address joins the resume key and the exposure gate runs on every
@@ -3854,6 +3896,11 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
     // answers other origins than it asked for. The fingerprint, the
     // discovery namespace and the default mob's id do not follow the list.
     let resume_key = resume_key_with_console_allowed_origins(resume_key, &console_allowed_origins);
+    // The console's MCP door joins the registry's resume key alone, and only
+    // where the launch asked for it: a launch answered from the registry
+    // builds no console, so it is answered only by a runtime whose own
+    // launch chose the same.
+    let resume_key = resume_key_with_console_mcp(resume_key, console_mcp);
     let registry_file = layout
         .registry_file()
         .ok_or_else(|| anyhow!("gateway storage layout carries no gateway home"))?;
@@ -4531,6 +4578,9 @@ async fn run(launch: GatewayLaunchArgs) -> anyhow::Result<()> {
         );
         runtime.allow_flow_editor_host_deploy(true);
     }
+    // The console this gateway serves mounts its MCP door only where the
+    // launch asked for it (`console_mcp`, else `META_CONSOLE_MCP`).
+    runtime.serve_console_mcp(console_mcp);
     // A host deploy's `rkat` process could not carry this launch's provider
     // credential store, so the runtime refuses one typed.
     if provider_auth_persistence.is_some() {
@@ -6168,6 +6218,97 @@ command = "files-server"
             resolve_console_nested_mob_listing(Some(false), Some("sometimes"))?,
             Hidden
         );
+        Ok(())
+    }
+
+    /// `console_mcp` is an init param of this gateway, with the name and
+    /// meaning of `rpc_gateway`'s runtime option: the launch that sets it is
+    /// read as asking for the console's MCP door.
+    #[test]
+    fn init_params_take_console_mcp() -> anyhow::Result<()> {
+        let line = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "meta/init",
+            "params": {
+                "console_mcp": true
+            }
+        })
+        .to_string();
+
+        let (_id, params) = parse_init_request(&line)?;
+
+        let read = format!("{params:?}");
+        assert!(
+            read.contains("console_mcp: Some(true)"),
+            "the init params hold the option as given: {read}"
+        );
+        Ok(())
+    }
+
+    /// The registry's resume key follows the option: a launch without the
+    /// door keeps the key a launch without the option has, and one that
+    /// asks for the door gets a key of its own, so neither is answered by
+    /// the other's runtime. Two launches that differ in anything else keep
+    /// different keys with the door too.
+    #[test]
+    fn resume_key_changes_with_console_mcp() {
+        let key = "a-resume-key".to_string();
+
+        assert_eq!(resume_key_with_console_mcp(key.clone(), false), key);
+        let on = resume_key_with_console_mcp(key.clone(), true);
+        assert_ne!(on, key);
+        assert_eq!(
+            on,
+            resume_key_with_console_mcp(key, true),
+            "the key of a launch with the door is stable"
+        );
+        assert_ne!(
+            on,
+            resume_key_with_console_mcp("another-resume-key".to_string(), true),
+            "two launches with the door are still two launches"
+        );
+    }
+
+    /// `META_CONSOLE_MCP` is the environment twin of the init param: with no
+    /// init param the variable decides, read as `META_CONSOLE_READ_ONLY` is.
+    /// Unset or empty, the console mounts no door.
+    #[test]
+    fn console_mcp_follows_its_variable_when_the_init_param_is_absent() -> anyhow::Result<()> {
+        for unset in [None, Some(""), Some("  ")] {
+            assert!(!resolve_console_mcp(None, unset)?, "{unset:?}");
+        }
+        for on in ["1", "true", "yes", "on", "TRUE", " On "] {
+            assert!(resolve_console_mcp(None, Some(on))?, "{on:?}");
+        }
+        for off in ["0", "false", "no", "off", "False", " OFF "] {
+            assert!(!resolve_console_mcp(None, Some(off))?, "{off:?}");
+        }
+        Ok(())
+    }
+
+    /// A value of the variable that is no boolean refuses the launch and
+    /// names the variable.
+    #[test]
+    fn a_console_mcp_variable_that_is_no_boolean_refuses_the_launch() {
+        let refused = resolve_console_mcp(None, Some("sometimes"))
+            .err()
+            .map(|error| error.to_string());
+
+        assert_eq!(
+            refused.as_deref(),
+            Some("META_CONSOLE_MCP must be a boolean value")
+        );
+    }
+
+    /// The init param wins over the variable, either way round, and the
+    /// variable is then not read: a value of it that is no boolean does not
+    /// refuse a launch whose init param says which it is.
+    #[test]
+    fn the_init_param_wins_over_the_console_mcp_variable() -> anyhow::Result<()> {
+        assert!(resolve_console_mcp(Some(true), Some("false"))?);
+        assert!(!resolve_console_mcp(Some(false), Some("true"))?);
+        assert!(!resolve_console_mcp(Some(false), Some("sometimes"))?);
         Ok(())
     }
 

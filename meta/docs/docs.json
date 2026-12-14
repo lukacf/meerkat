@@ -68,6 +68,7 @@
               "guides/agents-create-agents",
               "guides/module-system",
               "guides/console",
+              "guides/console-mcp",
               "guides/long-term-agents",
               "guides/work-orders",
               "guides/flow-editor",

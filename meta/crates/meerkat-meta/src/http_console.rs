@@ -4,6 +4,8 @@ mod alerts;
 pub(crate) mod audit;
 mod every_mob;
 mod mcp_apps;
+pub(crate) mod mcp_door;
+mod mcp_tokens;
 mod member_inbox;
 mod memory_forget;
 mod memory_purge;
@@ -208,6 +210,10 @@ pub struct ConsoleJsonState {
     /// configuration file lists gateways, and then the document carries no
     /// such key.
     pub(crate) listed_gateways: crate::console_listed_gateways::ConsoleListedGateways,
+    /// Whether this console's router mounts the Console's MCP door
+    /// (`POST /console/mcp`, [`mcp_door`]). Off unless the launch asked for
+    /// it, and then the path has no route.
+    pub(crate) mcp_door: ConsoleMcpDoor,
 }
 
 #[derive(Debug, Clone)]
@@ -778,6 +784,7 @@ pub fn console_json_router(decisions: RuntimeDecisionState) -> Router {
         console_attention: None,
         allowed_origins: Default::default(),
         listed_gateways: Default::default(),
+        mcp_door: ConsoleMcpDoor::Off,
     })
 }
 
@@ -827,6 +834,7 @@ pub fn console_json_router_with_aggregator_and_access(
         console_attention: None,
         allowed_origins: Default::default(),
         listed_gateways: Default::default(),
+        mcp_door: ConsoleMcpDoor::Off,
     })
 }
 
@@ -896,6 +904,7 @@ pub(crate) fn console_json_router_with_runtime_and_events(
         None,
         Default::default(),
         Default::default(),
+        ConsoleMcpDoor::Off,
     )
 }
 
@@ -928,6 +937,7 @@ pub(crate) fn console_json_router_with_runtime_events_and_policy(
     console_attention: Option<Arc<crate::console_replies::ConsoleAttention>>,
     allowed_origins: crate::console_listed_gateways::ConsoleAllowedOrigins,
     listed_gateways: crate::console_listed_gateways::ConsoleListedGateways,
+    mcp_door: ConsoleMcpDoor,
 ) -> Router {
     let console_aggregator = shared_aggregator.or_else(|| {
         console_events.clone().map(|events| {
@@ -966,7 +976,7 @@ pub(crate) fn console_json_router_with_runtime_events_and_policy(
     // Fall back to the mob runtime's bootstrap-time service so routers built
     // through the thinner constructors still expose workgraph.
     let workgraph = workgraph.or_else(|| runtime.workgraph_service());
-    console_json_router_with_state(ConsoleJsonState {
+    let state = ConsoleJsonState {
         decisions,
         session_fences,
         runtime: Some(runtime),
@@ -994,7 +1004,9 @@ pub(crate) fn console_json_router_with_runtime_events_and_policy(
         console_attention,
         allowed_origins,
         listed_gateways,
-    })
+        mcp_door,
+    };
+    console_json_router_with_state(state)
 }
 
 pub fn console_frontend_router() -> Router {
@@ -2371,6 +2383,24 @@ async fn console_gating_stream_handler(
         .into_response()
 }
 
+/// Whether a console's router mounts its MCP door (`POST /console/mcp`): a
+/// member of the console's state, off unless the host switched it on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ConsoleMcpDoor {
+    /// The route is not mounted: a request for it finds no route.
+    #[default]
+    Off,
+    /// The route is mounted beside the Console's own routes.
+    On,
+}
+
+impl ConsoleMcpDoor {
+    /// The door as a host's switch says: mounted for `true`.
+    pub(crate) const fn switched(on: bool) -> Self {
+        if on { Self::On } else { Self::Off }
+    }
+}
+
 fn console_json_router_with_state(state: ConsoleJsonState) -> Router {
     let router = Router::new()
         .route("/console/gating/stream", get(console_gating_stream_handler))
@@ -2401,6 +2431,14 @@ fn console_json_router_with_state(state: ConsoleJsonState) -> Router {
                 .layer(DefaultBodyLimit::max(MAX_MULTIPART_BODY_BYTES)),
         )
         .route("/blobs/{blob_id}", get(blob_get_handler));
+    // The door is one route of this router where the host switched it on,
+    // beside the Console's own and inside the same check of the host a
+    // request names: a `POST`, as the Console's request door is.
+    let router = if mcp_door::mounted(&state) {
+        router.route("/console/mcp", post(mcp_door::route))
+    } else {
+        router
+    };
     // Every route above is a surface of the Console contract: each answers
     // the origins the launch lists (`console_allowed_origins`) as
     // `crate::console_listed_gateways` says. With no listed origin nothing
@@ -2411,6 +2449,19 @@ fn console_json_router_with_state(state: ConsoleJsonState) -> Router {
         &state.allowed_origins,
         state.access.as_ref(),
     );
+    // Credential management is local to the issuing Console. Never give
+    // listed remote gateways CORS access to newly issued bearer tokens.
+    let router = if mcp_door::mounted(&state) {
+        let router =
+            if state.decisions.console.require_app_auth && !state.decisions.console.read_only {
+                router.route("/console/mcp/token", post(mcp_tokens::manage))
+            } else {
+                router
+            };
+        router.layer(axum::Extension(mcp_tokens::Grants::default()))
+    } else {
+        router
+    };
     let open = crate::gateway_composition::ConsoleAuthPosture::of(&state.decisions)
         == crate::gateway_composition::ConsoleAuthPosture::Open;
     served_hosts_only(router.with_state(state), open)
@@ -3533,6 +3584,8 @@ pub async fn console_rpc_handler(
 
 /// `POST /console/rpc` as the console's router mounts it: the handler above
 /// with the host's mob resolver, which the router carries as an extension.
+/// Where the router serves the Console's MCP door, its `meta/capabilities`
+/// answer names the door ([`mcp_door::CONSOLE_MCP_FEATURE`]).
 async fn console_rpc_route(
     State(state): State<ConsoleJsonState>,
     voice: Option<axum::Extension<crate::console_voice::ConsoleVoiceController>>,
@@ -3542,7 +3595,15 @@ async fn console_rpc_route(
     Json(request): Json<Value>,
 ) -> impl IntoResponse {
     let resolver = resolver.map(|axum::Extension(resolver)| resolver);
-    console_rpc_with_resolver(state, voice, resolver, headers, uri, request).await
+    let personal = state.decisions.console.require_app_auth && !state.decisions.console.read_only;
+    let names_the_door = mcp_door::mounted(&state)
+        && request.get("method").and_then(Value::as_str) == Some("meta/capabilities");
+    let (status, Json(mut response)) =
+        console_rpc_with_resolver(state, voice, resolver, headers, uri, request).await;
+    if names_the_door {
+        mcp_door::advertise(&mut response, personal);
+    }
+    (status, Json(response))
 }
 
 async fn console_rpc_with_resolver(
@@ -3552,7 +3613,7 @@ async fn console_rpc_with_resolver(
     headers: HeaderMap,
     uri: Uri,
     request: Value,
-) -> impl IntoResponse {
+) -> (StatusCode, Json<Value>) {
     // Parse the request early so we can check the method for auth gating.
     let parsed_request = match serde_json::from_value::<JsonRpcRequest>(request) {
         Ok(req) => req,
@@ -3579,6 +3640,26 @@ async fn console_rpc_with_resolver(
             return console_rpc_unauthenticated_response(parsed_request.id.unwrap_or(Value::Null));
         }
     };
+    let (status, response) =
+        console_rpc_for_caller(state, voice, resolver, auth_context, parsed_request).await;
+    (status, Json::<Value>(response))
+}
+
+/// One Console RPC request answered for a caller a door has already
+/// resolved: the tail of `POST /console/rpc` after its caller is known,
+/// with the row in the console audit log, the per-console additions to
+/// `meta/capabilities` and the side chat creators the caller may not see
+/// taken out. `POST /console/rpc` and the Console's MCP door (`mcp_door`)
+/// answer through it, so each answers a caller what the other answers. The
+/// door of requests with uploads (`POST /console/rpc/multipart`) keeps a
+/// tail of its own.
+pub(crate) async fn console_rpc_for_caller(
+    state: ConsoleJsonState,
+    voice: Option<axum::Extension<crate::console_voice::ConsoleVoiceController>>,
+    resolver: Option<crate::unified_runtime::MobResolver>,
+    auth_context: ConsoleHttpAuthContext,
+    parsed_request: JsonRpcRequest,
+) -> (StatusCode, Value) {
     let response_id = parsed_request.id.clone().unwrap_or(Value::Null);
     let method = parsed_request.method.clone();
     let viewer_principal = auth_context.principal.clone();
@@ -3628,7 +3709,7 @@ async fn console_rpc_with_resolver(
         advertise_console_attention(&mut response, attention_methods);
     }
     crate::side_chat::clear_unseen_side_chat_creators(&mut response, viewer);
-    (status, Json::<Value>(response))
+    (status, response)
 }
 
 /// The answer to a console change whose task ended without one.
@@ -8209,6 +8290,11 @@ mod console_attribution_tests;
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 #[path = "console_sign_out_tests.rs"]
 mod console_sign_out_tests;
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
+#[path = "console_mcp_door_tests.rs"]
+mod console_mcp_door_tests;
 
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
@@ -33604,6 +33690,7 @@ message = "review"
             console_attention: None,
             allowed_origins: Default::default(),
             listed_gateways: Default::default(),
+            mcp_door: super::ConsoleMcpDoor::Off,
         };
         let authenticate = |subject: &str| {
             let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256);
@@ -43180,6 +43267,7 @@ mod console_viewer_resolver_tests {
             console_attention: None,
             allowed_origins: Default::default(),
             listed_gateways: Default::default(),
+            mcp_door: ConsoleMcpDoor::Off,
         }
     }
 
@@ -43888,6 +43976,7 @@ mod console_human_admission_tests {
             console_attention: None,
             allowed_origins: Default::default(),
             listed_gateways: Default::default(),
+            mcp_door: ConsoleMcpDoor::Off,
         }
     }
 

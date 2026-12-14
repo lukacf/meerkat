@@ -637,6 +637,8 @@ export {
   supportsEventLogRetention,
   HOSTED_MOBS,
   supportsHostedMobs,
+  CONSOLE_MCP,
+  supportsConsoleMcp,
   WORK_ORDERS_V1,
   supportsWorkOrders,
   WORK_ORDERS_LAUNCH_DECLARATION_V1,

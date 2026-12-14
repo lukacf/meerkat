@@ -12249,6 +12249,15 @@ a store that fails answers `-32603` (`query_events failed: ...`).
 
 The older `console.route` style is not the stock console contract. Use `GET /console/experience`, `GET /console/timeline`, and `POST /console/rpc` instead.
 
+From 0.9.24 a gateway whose launch asked for it (`runtime_options.console_mcp`
+on `rpc_gateway`, the `console_mcp` init param on `meta_gateway`) also serves
+the Console's operations as MCP tools at `POST /console/mcp`, and then lists
+`console_mcp` in `meta/capabilities.feature_capabilities`, on the stdio
+surface and on the Console route. A gateway that does not list it has no
+route at that path. Each tool is one of the Console methods on this page,
+answered for the caller the Console takes the request for, and no tool
+decides an approval. See [The Console over MCP](/guides/console-mcp).
+
 ## Mob announcements (optional)
 
 Available on hosts launched persistent and identity-first with mob

@@ -110,11 +110,15 @@ class MetaBuilderConfig:
     console_voice_config: OpenAiLiveGatewayConfig | None = None
     # Observer of the gateway's startup phases (``on_init_progress()``): a
     # plain function given one InitProgress per meta/init_progress line.
-    # None observes nothing. Last, so that it moves no earlier field's place.
+    # None observes nothing. After every earlier field, so that it moves
+    # none's place.
     init_progress_handler: Callable[[InitProgress], None] | None = None
     # ``runtime_options.console_allowed_origins``; None or empty sends
     # nothing. After the handler, so that it moves no earlier field's place.
     console_allowed_origins: list[str] | None = None
+    # ``runtime_options.console_mcp`` (``console_mcp()``); ``None`` sends
+    # nothing. After every earlier field too, for the same reason.
+    console_mcp: bool | None = None
 
 
 class MetaBuilder:
@@ -1093,6 +1097,24 @@ class MetaBuilder:
         ``consoleListNestedMobs``.
         """
         self._config.console_list_nested_mobs = bool(listed)
+        return self
+
+    def console_mcp(self, enabled: bool = True) -> MetaBuilder:
+        """Serve the Console's MCP door, ``POST /console/mcp``.
+
+        Emitted as ``runtime_options.console_mcp``. The gateway default
+        serves no such path. With the option on, an MCP client that sends
+        the Console's own credentials lists and calls the door's tools as
+        that caller: reads of what the caller may see, a message to an
+        agent, and messages scheduled to an agent, sent as the caller. No
+        tool decides an approval.
+        The gateway then names ``"console_mcp"`` among its feature
+        capabilities (:func:`meerkat_meta.supports_console_mcp`), and
+        :attr:`MetaRuntime.console_mcp_url` is the door's address. A gateway
+        older than the option refuses the launch as an unsupported runtime
+        option. Mirrors the TypeScript builder's ``consoleMcp``.
+        """
+        self._config.console_mcp = bool(enabled)
         return self
 
     def console_log(self, *, retention_ms: int) -> MetaBuilder:

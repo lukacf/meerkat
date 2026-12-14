@@ -2008,6 +2008,7 @@ rt = await (
 | `.console_read_only(read_only=True)` | View-only console: mutating console RPCs are denied and omitted from capabilities |
 | `.console_list_nested_mobs(listed)` | After 0.9.17. Set `runtime_options.console_list_nested_mobs`; `False` hides the mobs nested under the gateway's mob, and their members, on every console read (the default lists them) |
 | `.console_allowed_origins(origins)` | From 0.9.23. Set `runtime_options.console_allowed_origins`: the origins of other gateways' console pages that this gateway's console answers, at most 32, each an `http` or `https` origin with no path. Listing an origin lets that origin's pages act at this gateway as whoever is signed in here, within its rules, and a request from a listed origin is answered only while access control is on. The setter passes the strings on as they are, and the gateway refuses the launch for a value outside the form; one string in place of the list, or an entry that is not a non-empty string, raises `ValueError`. Without the call, or with an empty list, nothing is sent and no origin is listed. See [A console page of another gateway](/guides/authentication#a-console-page-of-another-gateway) |
+| `.console_mcp(enabled=True)` | From 0.9.24. Set `runtime_options.console_mcp`: the gateway serves the Console's operations as MCP tools at `POST /console/mcp`, for the caller the Console takes the request for. Without the call the path has no route. `runtime.console_mcp_url` is the door's address and `supports_console_mcp(capabilities)` says whether a gateway serves it. See [The Console over MCP](/guides/console-mcp) |
 | `.console_log(retention_ms=N)` | In 0.9.22. Set `runtime_options.console_log.retention_ms`: the gateway removes the console log's frames older than `N` milliseconds (at least 3600000, one hour) and keeps send records, private replies, agent lifecycle records and app locators however old. Without the call the log keeps every frame. See [Console log retention](/reference/configuration#console-log-retention) |
 | `.console_fetch_timeout_ms(ms)` | Bundled-console JSON fetch timeout override (positive integer) |
 | `.console_config(path)` | Console UI TOML (`ConsoleUiConfig`) forwarded as `runtime_options.console_config_path` |
@@ -2295,6 +2296,21 @@ from another container, `.http_listen("0.0.0.0:8080")` together with either
 `runtime.rust_http_public_base_url`; `runtime.rust_http_base_url` stays the
 same-host form the SDK itself dials). A non-loopback bind without either is
 refused at init. See [Deployment](/guides/deployment).
+
+From 0.9.24, `.console_mcp()` asks the gateway to serve the
+[Console's MCP door](/guides/console-mcp). `runtime.console_mcp_url` is its
+address, `rust_http_public_base_url` with `/console/mcp` (`None` before a
+gateway is started), and `supports_console_mcp(capabilities)` reads from a
+`meta/capabilities` answer whether the gateway serves it:
+
+```python
+runtime = await Meta.builder().mob("mob.toml").auth(auth).console_mcp().build()
+if supports_console_mcp(await runtime.mob_handle().capabilities()):
+    print(runtime.console_mcp_url)
+```
+
+The door takes the Console's own credentials, so pair it with `.auth(...)`
+wherever the listener is reachable by more than this host.
 
 ## Runtime lifecycle
 
@@ -3830,6 +3846,7 @@ from meerkat_meta import (
     MOB_ADDRESSING, supports_mob_addressing, HOSTED_MOBS, supports_hosted_mobs,
     MOB_STANDING, supports_mob_standing,
     EVENT_LOG_RETENTION, supports_event_log_retention,
+    CONSOLE_MCP, supports_console_mcp,
     MobHostingRefusal, MobHostingRefusedError,
     MOB_HOSTING_REFUSAL_KINDS, MOB_HOSTING_REFUSED_CODE,
     # Work orders

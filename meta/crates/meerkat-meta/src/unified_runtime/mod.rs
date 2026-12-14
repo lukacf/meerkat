@@ -577,6 +577,10 @@ pub struct UnifiedRuntimeCore {
     // enforced access controller governs. Off by default.
     flow_editor_host_deploy: bool,
 
+    // Whether the Console routers this runtime builds mount the Console's
+    // MCP door (`POST /console/mcp`). Off by default.
+    console_mcp_door: crate::http_console::ConsoleMcpDoor,
+
     // Whether the agent factories hold a provider credential store the host
     // chose instead of the process default, which a host deploy's `rkat`
     // process could not carry. Off by default.
@@ -1341,6 +1345,7 @@ impl UnifiedRuntime {
                 console_session_fences: crate::auth::session_fence::ConsoleSessionFences::detached(
                 ),
                 flow_editor_host_deploy: false,
+                console_mcp_door: crate::http_console::ConsoleMcpDoor::Off,
                 explicit_provider_credentials: false,
                 memory_panel_store: std::sync::RwLock::new(None),
                 job_health_projection: Arc::new(std::sync::RwLock::new(None)),
@@ -2698,6 +2703,23 @@ impl UnifiedRuntime {
     /// gateways set it from `--allow-flow-editor-host-deploy`.
     pub fn allow_flow_editor_host_deploy(&mut self, allowed: bool) {
         self.flow_editor_host_deploy = allowed;
+    }
+
+    /// Mount, or not, the Console's MCP door on the Console routers this
+    /// runtime builds: `POST /console/mcp`, the Console's own operations as
+    /// MCP tools for the caller the Console's own routes take the request
+    /// for. Off by default: a request for the path then finds no route.
+    /// Routers built after this call use it. The bundled gateways set it
+    /// from the launch's `console_mcp`, and a host that builds the runtime
+    /// itself from [`UnifiedRuntimeBuilder::console_mcp`].
+    pub fn serve_console_mcp(&mut self, enabled: bool) {
+        self.console_mcp_door = crate::http_console::ConsoleMcpDoor::switched(enabled);
+    }
+
+    /// Whether the Console routers this runtime builds mount the Console's
+    /// MCP door ([`Self::serve_console_mcp`]).
+    pub fn serves_console_mcp(&self) -> bool {
+        self.console_mcp_door == crate::http_console::ConsoleMcpDoor::On
     }
 
     /// Record whether this runtime's agent factories hold a provider

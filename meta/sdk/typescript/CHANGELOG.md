@@ -11,6 +11,10 @@
   for available IDs and `AgentRecord.modelOverride` for the saved choice.
 - The identity directory exposes `DirectoryProfile.cause` on a denial
   and `AgentDirectoryPage.requester` for the caller's role in the policy.
+- Call `Meta.builder().consoleMcp()` to serve Console operations over
+  Streamable HTTP. Check the gateway's capabilities with `supportsConsoleMcp`
+  and use `runtime.consoleMcpUrl` to get the endpoint. Signed-in
+  operators can create personal MCP tokens in the Console.
 
 ### Changed
 

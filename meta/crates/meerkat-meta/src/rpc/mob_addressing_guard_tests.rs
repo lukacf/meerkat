@@ -1696,7 +1696,9 @@ enum RouteMob {
     /// and resolves none. The function that does, in `http_console.rs`.
     Checks(&'static str),
     /// The console's request doors: they take the mob with the request's
-    /// method (`take_console_request_mob`), under rows of their own.
+    /// method (`take_console_request_mob`), under rows of their own. The MCP
+    /// door is one: it answers each tool through the tail of the request
+    /// door (`the_mcp_door_reaches_the_console_through_its_request_door`).
     RequestDoor,
     /// The route serves the host's blob store, the same for every mob.
     HostFact,
@@ -1704,6 +1706,7 @@ enum RouteMob {
 
 const CONSOLE: &str = "http_console.rs";
 const APPS: &str = "http_console/mcp_apps.rs";
+const MCP_DOOR_FILE: &str = "http_console/mcp_door.rs";
 
 /// The fourth column of [`CONSOLE_ROUTES`]: whether what a route of one mob
 /// reads after it takes its mob is that mob's. `Some(false)`: not yet, the
@@ -1835,6 +1838,24 @@ const CONSOLE_ROUTES: &[(&str, &str, RouteMob, PerMobReads)] = &[
         RouteMob::HostFact,
         NOT_ONE_MOBS_ROUTE,
     ),
+    // The Console's MCP door, mounted where the host switched it on. A
+    // request door too: each of its tools is one Console method, answered by
+    // the tail of `POST /console/rpc` (`console_rpc_for_caller`), which takes
+    // the mob with the method.
+    (
+        "/console/mcp",
+        "mcp_door::route",
+        RouteMob::RequestDoor,
+        NOT_ONE_MOBS_ROUTE,
+    ),
+    // Only the current person's login on the issuing host. Every use
+    // through MCP still takes its own mob through the Console request.
+    (
+        "/console/mcp/token",
+        "mcp_tokens::manage",
+        RouteMob::HostFact,
+        NOT_ONE_MOBS_ROUTE,
+    ),
 ];
 
 /// The routes the console's router mounts, read from its source: each path
@@ -1905,7 +1926,7 @@ fn router_mounts(text: &str) -> usize {
 /// a route added to any of them changes its count here, and is given the
 /// mob it serves in the same change.
 const FILES_THAT_MOUNT_ROUTES: &[(&str, usize)] = &[
-    ("http_console.rs", 21),
+    ("http_console.rs", 22),
     ("http_flow_editor.rs", 9),
     ("http_sse.rs", 4),
     ("rpc_gateway.rs", 1),
@@ -2105,6 +2126,102 @@ fn every_console_route_takes_its_mob_before_it_reads_one() {
                 }
             }
             RouteMob::RequestDoor | RouteMob::HostFact => {}
+        }
+    }
+    assert!(found.is_empty(), "{}", found.join("\n"));
+}
+
+/// Where the MCP door's file may name its state whole: where the state is
+/// given its name (the route's extractor, the tools' field and the tools
+/// made over it, the parameters of the door's two deciding functions), and
+/// where it is handed to the check of the caller.
+const MCP_DOOR_NAMES_ITS_STATE: &[&str] = &[
+    "State(",
+    "ConsoleTools{",
+    "fnmounted(",
+    "fncaller_of(",
+    "caller_of(&",
+    "console_write_auth_context(",
+];
+
+/// The one place the MCP door's file hands its state on by value: the first
+/// argument of the tail of the Console's request door.
+const MCP_DOOR_HANDS_ITS_STATE_ON: &str = "console_rpc_for_caller(self.state.clone(),";
+
+/// The MCP door's route is a request door of the table: what it answers of
+/// a mob is what the Console's own request door answers. Its file calls the
+/// tail of that door (`console_rpc_for_caller`) once and has no other way to
+/// a mob's values: it takes no mob itself and calls no route's taker or
+/// check; its route hands the state to the check of its caller alone, its
+/// tools hand it whole to the tail alone, and nothing in the file reads a
+/// per-mob value of it. The tail goes on to the answer, which takes the
+/// request's mob with the method.
+#[test]
+fn the_mcp_door_reaches_the_console_through_its_request_door() {
+    let mut found = Vec::new();
+    let door = console_route_text(MCP_DOOR_FILE);
+    let through = calls_of(&door, "console_rpc_for_caller").len();
+    if through != 1 {
+        found.push(format!(
+            "{MCP_DOOR_FILE} calls console_rpc_for_caller x{through}"
+        ));
+    }
+    for other in STATE_TAKERS.iter().chain(&[
+        "take_console_request_mob",
+        "console_rpc_answer",
+        "refuse_console_route_of_another_mob",
+    ]) {
+        let times = calls_of(&door, other).len();
+        if times > 0 {
+            found.push(format!("{MCP_DOOR_FILE} calls {other} x{times}"));
+        }
+    }
+    for state_use in uses_of_the_state(&door) {
+        match state_use {
+            StateUse::Member(name) if PER_MOB_STATE_FIELDS.contains(&name.as_str()) => {
+                found.push(format!("{MCP_DOOR_FILE} reads state.{name}"));
+            }
+            StateUse::Member(_) => {}
+            StateUse::Bound => {
+                found.push(format!(
+                    "{MCP_DOOR_FILE} gives another value the name `state`"
+                ));
+            }
+            StateUse::Whole(before) => {
+                if !MCP_DOOR_NAMES_ITS_STATE
+                    .iter()
+                    .any(|place| before.ends_with(place))
+                {
+                    let tail: String = before
+                        .chars()
+                        .skip(before.chars().count().saturating_sub(40))
+                        .collect();
+                    found.push(format!("{MCP_DOOR_FILE} hands its state on after `{tail}`"));
+                }
+            }
+        }
+    }
+    let written: String = door.chars().filter(|c| !c.is_whitespace()).collect();
+    let clones = written.matches("state.clone(").count();
+    let to_the_tail = written.matches(MCP_DOOR_HANDS_ITS_STATE_ON).count();
+    if clones != 1 || to_the_tail != 1 {
+        found.push(format!(
+            "{MCP_DOOR_FILE} clones its state x{clones}, x{to_the_tail} of them as the first \
+             argument of console_rpc_for_caller"
+        ));
+    }
+    let console = console_route_text(CONSOLE);
+    for (name, next) in [
+        ("console_rpc_for_caller", "console_rpc_answer"),
+        ("console_rpc_answer", "take_console_request_mob"),
+    ] {
+        match function_body(&console, name) {
+            Some(range) => {
+                if calls_of(&console[range], next).is_empty() {
+                    found.push(format!("{name} does not call {next}"));
+                }
+            }
+            None => found.push(format!("{CONSOLE} has no function {name}")),
         }
     }
     assert!(found.is_empty(), "{}", found.join("\n"));

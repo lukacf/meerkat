@@ -90,3 +90,64 @@ describe("anonymous_tabs_name_only_their_own_messages_you", () => {
     expect(turnSender(mine)).toBe("you");
   });
 });
+
+// The `user_input` frame a send through the Console's MCP door records. The
+// door sets the origin `mcp` on every send it hands on, and names an
+// operator's kind where the call names none. The sender is the caller the
+// gateway authenticated, as for a send made on this page.
+function sentThroughMcp(
+  callerScope: string,
+  displayName: string,
+  kind: string | null = "operator",
+): Record<string, unknown> {
+  return {
+    origin: "mcp",
+    ...(kind ? { origin_kind: kind } : {}),
+    idempotency_key: "mcp:0f0e7c2a",
+    sender: {
+      kind: "person",
+      assurance: "person_authenticated",
+      display_name: displayName,
+      caller_scope: callerScope,
+    },
+  };
+}
+
+describe("a_send_through_mcp_says_so", () => {
+  afterEach(() => forgetOwnSends());
+
+  it("names the caller's own send through MCP You, and says it came through MCP", () => {
+    // No tab of this console made the send: a client holding the caller's
+    // token did.
+    rememberOwnCallerScope("console-caller:v1:alice");
+    const mine = sentThroughMcp("console-caller:v1:alice", "alice@example.test");
+    expect(turnSender(mine)).toBe("you");
+    expect(turnSenderLine(mine, "Router")).toBe("You asked Router through MCP");
+  });
+
+  it("names another caller's send through MCP by its sender", () => {
+    rememberOwnCallerScope("console-caller:v1:alice");
+    const theirs = sentThroughMcp("console-caller:v1:bob", "bob@example.test");
+    expect(turnSender(theirs)).toBe("named");
+    expect(turnSenderLine(theirs, "Router")).toBe("bob@example.test asked Router through MCP");
+  });
+
+  it("reads a send through MCP that names no kind as a person's send", () => {
+    rememberOwnCallerScope("console-caller:v1:alice");
+    const unkinded = sentThroughMcp("console-caller:v1:bob", "bob@example.test", null);
+    expect(turnSender(unkinded)).toBe("named");
+    expect(turnSenderLine(unkinded, "Router")).toBe("bob@example.test asked Router through MCP");
+  });
+
+  it("keeps the kind a send through MCP names", () => {
+    const probe = sentThroughMcp("console-caller:v1:bob", "bob@example.test", "operator_probe");
+    expect(turnSender(probe)).toBe("probe");
+    expect(turnSenderLine(probe, "Router")).toBe("An operator check asked Router through MCP");
+  });
+
+  it("says nothing of MCP for a send made on the page", () => {
+    rememberOwnCallerScope("console-caller:v1:alice");
+    const mine = sentBy("console-caller:v1:alice", "alice@example.test", "sent-here");
+    expect(turnSenderLine(mine, "Router")).toBe("You asked Router");
+  });
+});

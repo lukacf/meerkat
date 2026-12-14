@@ -13,6 +13,10 @@ All notable changes to the Python SDK are documented here.
   for available IDs and `AgentRecord.model_override` for the saved choice.
 - The identity directory exposes `DirectoryProfile.cause` on a denial
   and `AgentDirectoryPage.requester` for the caller's role in the policy.
+- Call `Meta.builder().console_mcp()` to serve Console operations over
+  Streamable HTTP. Check the gateway's capabilities with `supports_console_mcp`
+  and use `runtime.console_mcp_url` to get the endpoint. Signed-in
+  operators can create personal MCP tokens in the Console.
 
 ### Changed
 

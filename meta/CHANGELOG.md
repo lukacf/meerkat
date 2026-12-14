@@ -134,6 +134,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   the agent's configured model and its explicit override if present.
   See [Long-term agents](docs/guides/console.mdx#long-term-agents).
 
+- A signed-in person can generate and revoke a **Personal MCP token** from
+  their identity menu on a gateway with Console MCP enabled. Connect a
+  Streamable HTTP client to `/console/mcp` to identify yourself, list
+  agents, read timelines and send messages under your current access
+  rules. The Console marks these messages **through MCP**. Tokens expire
+  within an hour and end when the Console revokes the login.
+- Enable the [Console MCP endpoint](docs/guides/console-mcp.mdx) with
+  `.console_mcp()` in Python or `.consoleMcp()` in TypeScript. Existing
+  Console credentials can also inspect agent status, list pending
+  approvals and manage schedules. No MCP tool decides approvals.
+
 ### Changed
 
 - **WorkGraph** opens large lists of mostly independent tasks in

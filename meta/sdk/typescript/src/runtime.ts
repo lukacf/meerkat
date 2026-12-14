@@ -2518,6 +2518,9 @@ export class MetaRuntime {
       runtimeOptions.console_list_nested_mobs =
         this._config.consoleListNestedMobs;
     }
+    if (this._config.consoleMcp != null) {
+      runtimeOptions.console_mcp = this._config.consoleMcp;
+    }
     if (this._config.consoleLogRetentionMs !== null) {
       runtimeOptions.console_log = {
         retention_ms: this._config.consoleLogRetentionMs,
@@ -2658,6 +2661,19 @@ export class MetaRuntime {
    */
   get rustHttpPublicBaseUrl(): string | null {
     return this._rustHttpPublicBase ?? this._rustHttpBase;
+  }
+
+  /**
+   * The address of the Console's MCP door, `POST /console/mcp`:
+   * `rustHttpPublicBaseUrl` with the door's path, the address an MCP client
+   * outside this process is given. `null` before a gateway is started. A
+   * gateway serves the door only when its launch asked for it
+   * (`MetaBuilder.consoleMcp`); whether this one does is its `console_mcp`
+   * feature capability (`supportsConsoleMcp`).
+   */
+  get consoleMcpUrl(): string | null {
+    const base = this.rustHttpPublicBaseUrl;
+    return base ? `${base.replace(/\/+$/, "")}/console/mcp` : null;
   }
 
   setRustHttpBase(url: string): void {

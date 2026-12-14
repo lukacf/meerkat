@@ -15723,6 +15723,23 @@ svg[data-svg=fit],
     }
   }
 }
+.meta-topbar__mcp {
+  display: grid;
+  gap: 8px;
+  padding-block: 10px;
+  border-top: 1px solid var(--_cc-border-soft);
+  font-size: 12px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.meta-topbar__mcp input {
+  box-sizing: border-box;
+  display: block;
+  margin-top: 4px;
+  width: 100%;
+  padding: 6px;
+  font: 12px monospace;
+}
 
 /* src/styles/shell.css */
 .meta-shell {

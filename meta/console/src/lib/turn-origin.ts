@@ -8,8 +8,11 @@
 // of an Open console shares one caller scope, so an anonymous sender is
 // "You" only for the sends this tab made. A frame that names no
 // sender (an older gateway) falls back to the sends this console made in
-// this browser session. Pure module: panels whose test bundles cannot
-// resolve React use it too.
+// this browser session. A send made through the Console's MCP door carries
+// the origin `mcp`: it is its sender's as any other send is, and its words
+// say that it came through MCP. The door sets that origin on every send it
+// hands on, so a client of the door cannot send without those words. Pure
+// module: panels whose test bundles cannot resolve React use it too.
 
 export type TurnSender =
   | "you"
@@ -22,6 +25,12 @@ export type TurnSender =
   | "policy"
   | "system"
   | "unknown";
+
+/** The way a send reached the Console, where its frame says so. */
+export type TurnVia = "mcp";
+
+// The origin the Console's MCP door sets on every send it hands on.
+const MCP_ORIGIN = "mcp";
 
 const OWN_SEND_LIMIT = 500;
 const ownSendKeys = new Set<string>();
@@ -85,6 +94,12 @@ export function turnSenderName(data: Record<string, unknown> | null | undefined)
   return text(senderOf(data)?.display_name);
 }
 
+/** How the send of a `user_input` frame reached the Console, where the
+ * frame says so: through the Console's MCP door. */
+export function turnVia(data: Record<string, unknown> | null | undefined): TurnVia | undefined {
+  return text(data?.origin) === MCP_ORIGIN ? "mcp" : undefined;
+}
+
 /** The sender of a `user_input` frame from its payload. */
 export function turnSender(data: Record<string, unknown> | null | undefined): TurnSender {
   const kind = text(data?.origin_kind);
@@ -95,7 +110,9 @@ export function turnSender(data: Record<string, unknown> | null | undefined): Tu
   if (kind === "flow") return "flow";
   if (kind === "policy") return "policy";
   if (kind === "system") return "system";
-  if (kind === "operator" || origin.startsWith("console:")) {
+  // A send through the MCP door is its sender's own send too, whether or
+  // not it names an operator's kind.
+  if (kind === "operator" || origin.startsWith("console:") || origin === MCP_ORIGIN) {
     const sender = senderOf(data);
     const senderScope = text(sender?.caller_scope);
     // Every anonymous caller of an Open console shares one caller scope, so
@@ -121,8 +138,19 @@ export function turnSender(data: Record<string, unknown> | null | undefined): Tu
 
 /** The words around the agent's name: "You asked {agent}", "Scheduled run
  * for {agent}", "A connector sent {agent} a message". `name` is the
- * sender's display name, for a `named` sender. */
-export function turnSenderWords(sender: TurnSender, name?: string): { before: string; after: string } {
+ * sender's display name, for a `named` sender. A send that came through
+ * MCP (`via`) says so after the agent's name: "You asked {agent} through
+ * MCP". */
+export function turnSenderWords(
+  sender: TurnSender,
+  name?: string,
+  via?: TurnVia,
+): { before: string; after: string } {
+  const words = senderWords(sender, name);
+  return via === "mcp" ? { before: words.before, after: `${words.after} through MCP` } : words;
+}
+
+function senderWords(sender: TurnSender, name?: string): { before: string; after: string } {
   switch (sender) {
     case "you":
       return { before: "You asked ", after: "" };
@@ -149,6 +177,6 @@ export function turnSenderWords(sender: TurnSender, name?: string): { before: st
 
 /** The whole line for a known agent name. */
 export function turnSenderLine(data: Record<string, unknown> | null | undefined, agentName: string): string {
-  const words = turnSenderWords(turnSender(data), turnSenderName(data));
+  const words = turnSenderWords(turnSender(data), turnSenderName(data), turnVia(data));
   return `${words.before}${agentName}${words.after}`;
 }

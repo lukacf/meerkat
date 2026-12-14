@@ -595,6 +595,7 @@ describe("MetaBuilder default config", () => {
     assert.equal(cfg.consoleRequireAppAuth, null);
     assert.equal(cfg.consoleReadOnly, null);
     assert.equal(cfg.consoleListNestedMobs, null);
+    assert.equal(cfg.consoleMcp, null);
     assert.equal(cfg.consoleFetchTimeoutMs, null);
     assert.equal(cfg.demoLlm, false);
     assert.equal(cfg.memberCommsAddress, null);

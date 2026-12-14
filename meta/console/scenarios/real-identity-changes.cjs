@@ -18,7 +18,7 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const { chromium } = require("playwright");
-const { startFixture, rpc } = require("../acceptance-runtime.cjs");
+const { startFixture, rpc, eventually } = require("../acceptance-runtime.cjs");
 
 const evidence = process.env.META_BROWSER_EVIDENCE || path.join(__dirname, "../../output/playwright/console-acceptance");
 const router = "router:main";
@@ -276,9 +276,12 @@ async function teamToolStory({ page, fixture, agent, openAgent, outcome, call })
   assert.equal(await image.isChecked(), true);
   assert.equal(await form.locator('[data-testid="identity-tool-choice:workgraph:enable"]:enabled').count(), 0);
   const tool_overrides = { tools: ["datetime"], families: { image_generation: "enable" } };
-  const proposed = [{ name, profile: "lead", model, tool_overrides }];
+  // The fixture records actual requests and answers locally. No tool runs.
+  const first_message = "Confirm that illustrator has started.";
+  await form.getByTestId("identity-field:first_message").fill(first_message);
+  const proposed = [{ name, profile: "lead", model, tool_overrides, first_message }];
   await form.getByTestId("identity-preview").click();
-  await form.getByTestId("identity-create-plan").waitFor();
+  await form.getByTestId("identity-create-plan").getByText("Allowed", { exact: true }).waitFor();
   assert.deepEqual(sent(fixture, "meta/identity/plan").at(-1).agents, proposed);
   assert.deepEqual(sent(fixture, "meta/identity/create"), []);
   await form.getByTestId("identity-submit").click();
@@ -292,6 +295,16 @@ async function teamToolStory({ page, fixture, agent, openAgent, outcome, call })
   assert.deepEqual(created.tool_overrides, tool_overrides);
   assert.equal(datetime(effective).stored, "add");
   assert.equal(unit(effective, "image_generation").resolved.state, "on");
+  const request = await eventually(async () => {
+    const response = await fetch(fixture.backendUrl + "/__fixture/requests");
+    const requests = await response.json();
+    return requests.find(item => JSON.stringify(item.messages).includes(first_message));
+  }, "the selected agent receives its first message", 90_000);
+  assert.equal(request.model, model);
+  const live = (await call("meta/identity/resolved_tools", { identity: name })).result;
+  assert.equal(live.tools_source, "live");
+  assert(live.tools.includes("datetime"), JSON.stringify(live.tools));
+  assert(live.tools.includes("generate_image"), JSON.stringify(live.tools));
   const other = await get(router);
   assert.equal(other.spec_digest, sibling.spec_digest);
   assert.equal(other.model, sibling.model);

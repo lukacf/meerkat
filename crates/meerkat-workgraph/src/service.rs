@@ -806,7 +806,7 @@ impl WorkGraphService {
     /// caller takes nothing of a grant set by hand, and the source answers
     /// per caller), so every call made for a caller through it is answered
     /// from the copy bound to that caller.
-    pub(crate) fn audiences_are_judged_per_caller(&self) -> bool {
+    pub fn audiences_are_judged_per_caller(&self) -> bool {
         !matches!(self.audience, AudienceWord::Nothing)
     }
 

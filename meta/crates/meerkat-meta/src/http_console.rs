@@ -2171,6 +2171,7 @@ async fn console_gating_stream_handler(
         LaunchMobOnly(crate::http_sse::SseCaller {
             access_view,
             audience,
+            principal: _,
             mut authentication,
         }),
     ) = match console_route_state(
@@ -5300,6 +5301,7 @@ async fn console_rpc_answer(
             parsed_request,
             is_authenticated,
             read_only,
+            auth_context.principal.as_deref(),
             state.access.as_ref(),
             Some(&auth_context.audience),
             &auth_context.send_scope(),
@@ -16374,6 +16376,7 @@ async fn console_rpc_multipart_answer(
             parsed_request,
             true,
             state.decisions.console.read_only,
+            auth_context.principal.as_deref(),
             state.access.as_ref(),
             Some(&auth_context.audience),
             &auth_context.send_scope(),
@@ -19347,12 +19350,22 @@ fn console_identity_error_response(
     }
 }
 
+/// The RPC door of a Console that serves no single runtime: one shared by
+/// several runtimes, or one with none.
+///
+/// `authenticated_principal` is the principal the Console authenticated
+/// for the connection, as the runtime's own dispatch takes it
+/// ([`handle_console_runtime_rpc_with_visibility`]): a WorkGraph read of a
+/// registered runtime is handed to that runtime's door with it, and the
+/// door answers the caller as that person. Nothing a request carries is
+/// read for it.
 #[allow(clippy::too_many_arguments)]
 async fn handle_console_aggregator_rpc(
     console_aggregator: Option<MetaConsoleAggregator>,
     request: JsonRpcRequest,
     is_authenticated: bool,
     read_only: bool,
+    authenticated_principal: Option<&str>,
     access: Option<&AccessController>,
     access_view: Option<&AccessView>,
     send_scope: &ConsoleSendScope,
@@ -19455,6 +19468,7 @@ async fn handle_console_aggregator_rpc(
             Box::pin(shared_panels::dispatch(
                 aggregator,
                 request,
+                authenticated_principal,
                 access_view,
                 &absent,
                 operator.as_deref(),
@@ -20580,7 +20594,7 @@ async fn handle_console_runtime_rpc_with_visibility(
                         }),
                 );
             }
-            if workgraph.is_some() {
+            if let Some(workgraph) = workgraph {
                 methods.extend_from_slice(crate::rpc::workgraph_methods::WORKGRAPH_READ_METHODS);
                 // The work order doors are served beside the item methods,
                 // and the read of the host's exchange where the launch bound
@@ -20599,6 +20613,7 @@ async fn handle_console_runtime_rpc_with_visibility(
                     methods.push(crate::rpc::work_order_exchange_methods::EXCHANGES_GET_METHOD);
                 }
                 if can_mutate {
+                    let administers = access_view.is_some_and(AccessView::can_administer);
                     methods.extend(
                         crate::rpc::workgraph_methods::WORKGRAPH_MUTATE_METHODS
                             .iter()
@@ -20606,14 +20621,14 @@ async fn handle_console_runtime_rpc_with_visibility(
                             .filter(|method| match *method {
                                 "meta/workgraph/goal/confirm" => decides,
                                 "meta/workgraph/claim" | "meta/workgraph/release" => owns,
+                                "meta/workgraph/attention/prune" => {
+                                    !workgraph.audiences_are_judged_per_caller() || administers
+                                }
                                 _ => true,
                             }),
                     );
                     if owns {
-                        // The reconciliation of an attention record is an
-                        // access admin's: every other caller is always
-                        // refused it.
-                        let administers = access_view.is_some_and(AccessView::can_administer);
+                        // Reconciliation always requires an access administrator.
                         methods.extend(
                             crate::rpc::workgraph_methods::WORKGRAPH_CONSOLE_MUTATE_METHODS
                                 .iter()
@@ -31192,6 +31207,7 @@ comms = true
             false,
             None,
             None,
+            None,
             &crate::console_aggregator::ConsoleSendScope::Anonymous,
             None,
         )
@@ -31203,6 +31219,7 @@ comms = true
             rpc_request("meta/capabilities"),
             true,
             false,
+            None,
             None,
             None,
             &crate::console_aggregator::ConsoleSendScope::Anonymous,
@@ -31283,6 +31300,7 @@ comms = true
                 true,
                 None,
                 None,
+                None,
                 &crate::console_aggregator::ConsoleSendScope::Anonymous,
                 None,
             )
@@ -31316,6 +31334,7 @@ comms = true
                 rpc_request_with_params(method, json!({"runtime_key":"repo-a"})),
                 true,
                 true,
+                None,
                 Some(&restricted),
                 Some(&restricted_view),
                 &crate::console_aggregator::ConsoleSendScope::Anonymous,
@@ -31842,6 +31861,7 @@ comms = true
             rpc_request_with_params(method, params),
             true,
             true,
+            None,
             Some(controller),
             Some(&view),
             &crate::console_aggregator::ConsoleSendScope::Anonymous,
@@ -32278,6 +32298,7 @@ comms = true
                 ),
                 true,
                 true,
+                None,
                 Some(controller),
                 Some(&view),
                 &crate::console_aggregator::ConsoleSendScope::Anonymous,
@@ -32438,6 +32459,7 @@ comms = true
                     rpc_request_with_params(method, json!({ "runtime_key": "repo" })),
                     true,
                     true,
+                    None,
                     access.map(|(controller, _)| controller),
                     access.map(|(_, view)| view),
                     &crate::console_aggregator::ConsoleSendScope::Anonymous,
@@ -32585,6 +32607,7 @@ comms = true
                     rpc_request_with_params(method, params),
                     true,
                     true,
+                    None,
                     access.map(|(controller, _)| controller),
                     access.map(|(_, view)| view),
                     &crate::console_aggregator::ConsoleSendScope::Anonymous,
@@ -32653,6 +32676,7 @@ comms = true
             true,
             None,
             None,
+            None,
             &crate::console_aggregator::ConsoleSendScope::Anonymous,
             None,
         )
@@ -32710,6 +32734,7 @@ comms = true
                     rpc_request_with_params("meta/console/recover_send", params),
                     true,
                     read_only,
+                    None,
                     None,
                     None,
                     &scope,
@@ -32785,6 +32810,7 @@ comms = true
             false,
             None,
             None,
+            None,
             &crate::console_aggregator::ConsoleSendScope::Anonymous,
             None,
         )
@@ -32828,6 +32854,7 @@ comms = true
             ),
             true,
             true,
+            None,
             None,
             None,
             &crate::console_aggregator::ConsoleSendScope::Anonymous,
@@ -32949,6 +32976,7 @@ comms = true
             false,
             None,
             None,
+            None,
             &crate::console_aggregator::ConsoleSendScope::Anonymous,
             None,
         )
@@ -32981,6 +33009,7 @@ comms = true
                 rpc_request_with_params(method, json!({})),
                 true,
                 false,
+                None,
                 None,
                 None,
                 &crate::console_aggregator::ConsoleSendScope::Anonymous,
@@ -33214,6 +33243,7 @@ message = "review"
             rpc_request("meta/capabilities"),
             true,
             false,
+            None,
             None,
             None,
             &crate::console_aggregator::ConsoleSendScope::Anonymous,
@@ -37284,6 +37314,7 @@ message = "review"
             false,
             None,
             None,
+            None,
             &crate::console_aggregator::ConsoleSendScope::Anonymous,
             None,
         ))
@@ -37305,6 +37336,7 @@ message = "review"
             rpc_request("meta/mobpacks/schema"),
             true,
             false,
+            None,
             None,
             None,
             &crate::console_aggregator::ConsoleSendScope::Anonymous,
@@ -41039,6 +41071,7 @@ message = "review"
             rpc_request("meta/reset_all"),
             true,
             false,
+            None,
             None,
             None,
             &crate::console_aggregator::ConsoleSendScope::Anonymous,
@@ -48262,6 +48295,7 @@ mod identity_family_console_access_tests {
                 },
                 true,
                 false,
+                None,
                 Some(&controller),
                 Some(&view),
                 &ConsoleSendScope::Anonymous,
@@ -49500,6 +49534,7 @@ comms = true
                         },
                         true,
                         false,
+                        None,
                         Some(&self.controller),
                         Some(&view),
                         &ConsoleSendScope::Anonymous,

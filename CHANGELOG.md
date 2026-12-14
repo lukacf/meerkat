@@ -37,12 +37,99 @@ them.
 
 ## [0.9.24] - 2026-12-14
 
+### Breaking
+
+- Behaviour-only (not measured by the gate): `meerkat` changes how a
+  timed-out WorkGraph wait wakes an item's holder when the store keeps
+  named audiences or cannot say whether it does. This includes a store
+  that already keeps audiences even if the host supplies no WorkGraph
+  service, membership source or manual grant. Without a membership source,
+  the holder belongs to no named audience. A holder not given the item no
+  longer receives the reduced wake. Its status stays `owed` and becomes
+  `undeliverable` seven days after the wait's deadline, where it previously
+  showed `delivered`. Holders of kind `principal`, `label` or `mob` and
+  stores known to keep no audiences are unchanged. Waiter routing is
+  unchanged. Runtime-backed schedule hosts now use the configured membership
+  source for all wake recipients, so an eligible waiter may receive the
+  cause and end time previously withheld.
+  The reduced wake named the item's id, said that the item was held under
+  the holder's name and carried the wait's id and deadline, to a recipient
+  that had named none of them: the claim can be another caller's. For a mob
+  member the text was written into the member's history, and for a member
+  placed on another host it left the host. Such a holder is now told
+  nothing: the host hands no session host and no mob host anything of the
+  wake, the wait is told that this host does not deliver it, and the wake
+  ends as undeliverable at the wait's deadline plus seven days, unless the
+  holder is given the item before then and is woken as any holder is. For a
+  holder named by a name alone the member the name names decides, because
+  it is the party that is told: it is told nothing where it is not given
+  the item, whatever its name is given, and it keeps the reduced wake where
+  it is given the item and its name is not. The same holds for a holder
+  that a claim names by the session owner key of a mob member's session,
+  which is woken as that member since 0.9.23: the member decides, whatever
+  the key of its session is given. An owner judged
+  `details_not_readable` keeps the reduced wake where it is given the item.
+  Where it cannot be decided whether a holder is given the item (the store
+  could not say whether it keeps audiences, or its read of the item failed),
+  the holder is told nothing either: its wake stays owed, and a later pass
+  that can decide delivers it or leaves it. An embedder's own host
+  that reads `WorkWaitHost::owed_wakes` is handed the wake as before, with
+  its reason and its recipient, and the new
+  `WorkWaitHost::owed_wake_item_is_given_to` (`meerkat-workgraph`, Rust: an
+  inherent method, no released type grows) answers it whether an owner,
+  judged alone, is given the item of an owed wake; what cannot be decided
+  is decided against that owner. See "Who a host wakes" and "How a wake
+  ends" in `docs/reference/workgraph-reference.mdx`.
+
+### Added
+
+- `meerkat-workgraph` (Rust):
+  `WorkGraphService::audiences_are_judged_per_caller` answers whether the
+  host said anything of audiences on a WorkGraph value, by a membership
+  source or by a grant set by hand, whatever the grant names. It is the
+  question a surface asks before it binds a caller to a call. An inherent
+  method; no released type grows.
+
 ### Changed
 
 - Core and its SDKs advance together for the paired Meta Console release.
   WorkGraph opens large lists of independent tasks in Cards and shows
   large dependency graphs as a grouped overview. See the
   [Meta changelog](meta/CHANGELOG.md) for the Console changes.
+
+- WorkGraph waits, for an embedder's own hosts: the questions the wait host
+  asks before a holder was judged no longer carry the wake's own words. The
+  resumable session target it asks a session host with for a holder named
+  by a session owner key
+  (`SurfaceScheduleSessionHost::recover_session_target_identity`), the
+  target of the probe (`probe_session_target`) it asks with while that
+  record cannot be read, and the identity target it asks a mob host with
+  where the host states no fact about a holder's name
+  (`SurfaceScheduleMobHost::identity_holding`) have the fixed words
+  `A wait on a work item ended.` as their action. An implementation that
+  answers from the target's session or identity, as the traits document,
+  sees no difference.
+
+### Fixed
+
+- WorkGraph named audiences: the attention projection a bound session's turn
+  is given was read through the surface's WorkGraph value as the host holds
+  it, not as the session. On a value with a grant the host set by hand, a
+  session was given the projection of an item it is not given (the item's
+  title and rendered text, its parents and its evidence references); on a
+  value with a membership source, a session in the item's audience was given
+  no projection. The binding and its projection are now read as the session
+  the turn is of, as that session's own tool calls are answered. On a value
+  whose host set by hand a grant that names no audience, each preparation
+  of a bound session's turn now asks the installed session resolver once
+  where it asked nothing, and an error of that question ends the
+  preparation; what the turn reads is the same, and no stock host sets such
+  a grant on the value it gives the surface. A service with no audience
+  configuration still prepares the turn as before. A store that keeps no
+  audiences has unchanged item visibility, but a configured service still
+  resolves the session and can fail that step. See "Goal Attention Bindings" in
+  `docs/reference/workgraph-reference.mdx`; the holder's wake is under
+  Breaking.
 
 ## [0.9.23] - 2026-12-12
 

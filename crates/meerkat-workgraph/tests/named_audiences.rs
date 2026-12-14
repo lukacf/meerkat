@@ -4770,6 +4770,128 @@ async fn a_wake_judged_for_a_second_reader_says_what_both_are_given() {
     }
 }
 
+/// AN OWNER JUDGED ALONE IS GIVEN THE ITEM OF AN OWED WAKE, OR IS NOT. What
+/// a wake's recorded recipient and a second reader are both given does not
+/// say which of the two is not given the item once the wake was withheld.
+/// `owed_wake_item_is_given_to` answers for one owner alone. A member in
+/// "finance" and a member in no audience each wait for the close of an
+/// item; the host moves the item into "finance" and closes it. Of either
+/// wake, the member in "finance" is given the item and the member outside
+/// it is not, whatever the wake's own recipient was given. A handle with no
+/// membership source gives no owner an audience. Once the item has no
+/// audience, every owner is given it.
+#[tokio::test]
+async fn an_owner_judged_alone_is_given_the_item_of_an_owed_wake_or_is_not() {
+    use meerkat_workgraph::{WorkWaitHost, WorkWaitWakeReason};
+    let scene = scene().await;
+    let store = Arc::clone(scene.host.store());
+    let sourced = scene
+        .host
+        .clone()
+        .with_audience_membership(Arc::new(WakeMembership::default()));
+    let judged = WorkWaitHost::new(Arc::clone(&store)).judging_recipients_as(&sourced);
+    let unjudged = WorkWaitHost::new(Arc::clone(&store));
+
+    let item = scene
+        .host
+        .create(request("a report two members wait for"))
+        .await
+        .expect("the waited item");
+    for member in [MEMBER_IN_FINANCE, MEMBER_OUTSIDE] {
+        a_wait_for(&scene.host, &item.id, a_member_waiter(member)).await;
+    }
+    let moved = scene
+        .host
+        .set_audience(None, None, item.id.clone(), item.revision, Some(audience()))
+        .await
+        .expect("the item, moved into the audience");
+    call(
+        &scene.host,
+        "workgraph_close",
+        json!({ "id": moved.id, "expected_revision": moved.revision, "status": "cancelled" }),
+    )
+    .await;
+    scene
+        .host
+        .observe_waiting_waits(None, None, chrono::Utc::now(), 64)
+        .await
+        .expect("the waits, observed after the close");
+
+    let page = judged.owed_wakes(None, 64).await.expect("the owed wakes");
+    let of = |member: &str| {
+        let recipient = waiter_recipient(a_member_waiter(member));
+        page.wakes
+            .iter()
+            .find(|owed| {
+                owed.wake.item_id == item.id
+                    && serde_json::to_value(&owed.wake.recipient).expect("a recipient") == recipient
+            })
+            .cloned()
+            .unwrap_or_else(|| panic!("the wake of {member}: {:?}", page.wakes))
+    };
+    let (of_the_member_inside, of_the_member_outside) = (of(MEMBER_IN_FINANCE), of(MEMBER_OUTSIDE));
+    assert_eq!(
+        (
+            of_the_member_inside.wake.reason,
+            of_the_member_outside.wake.reason
+        ),
+        (
+            WorkWaitWakeReason::ConditionMet,
+            WorkWaitWakeReason::ItemNotReadable
+        ),
+        "the wakes as the store's handle hands them, each judged for its recorded recipient"
+    );
+
+    let owner = |member: &str| WorkOwnerKey::agent(member).expect("an agent key");
+    let mut given = Vec::new();
+    for (owed, alone) in [
+        (&of_the_member_inside, MEMBER_IN_FINANCE),
+        (&of_the_member_inside, MEMBER_OUTSIDE),
+        (&of_the_member_outside, MEMBER_IN_FINANCE),
+        (&of_the_member_outside, MEMBER_OUTSIDE),
+    ] {
+        given.push(judged.owed_wake_item_is_given_to(owed, &owner(alone)).await);
+    }
+    assert_eq!(
+        given,
+        [true, false, true, false],
+        "of the wake of the member in the audience, then of the wake of the member outside it: \
+         whether a member in the audience and a member outside it, each judged alone, is given \
+         the item"
+    );
+    assert!(
+        !unjudged
+            .owed_wake_item_is_given_to(&of_the_member_outside, &owner(MEMBER_IN_FINANCE))
+            .await,
+        "a handle with no membership source gives no owner an audience"
+    );
+
+    let shown = scene
+        .host
+        .get(None, None, item.id.clone())
+        .await
+        .expect("the item, as it stands");
+    scene
+        .host
+        .set_audience(None, None, shown.id.clone(), shown.revision, None)
+        .await
+        .expect("the item, with its audience cleared");
+    for alone in [MEMBER_IN_FINANCE, MEMBER_OUTSIDE] {
+        assert!(
+            judged
+                .owed_wake_item_is_given_to(&of_the_member_outside, &owner(alone))
+                .await,
+            "an item with no audience is given to every owner"
+        );
+    }
+    assert!(
+        unjudged
+            .owed_wake_item_is_given_to(&of_the_member_outside, &owner(MEMBER_OUTSIDE))
+            .await,
+        "and so it is by a handle with no membership source"
+    );
+}
+
 /// THE OWNER'S WAKE IS JUDGED AS THE WAITER'S IS. A member claims an item
 /// everybody is given and another member waits for its close. The host
 /// moves the item into "finance", where neither of them is, and the wait's
@@ -5061,4 +5183,200 @@ async fn a_store_that_could_not_say_whether_it_keeps_audiences_hands_every_wake_
         0,
         "the membership source was asked for a store that could not say"
     );
+}
+
+/// WHAT CANNOT BE DECIDED IS DECIDED AGAINST AN OWNER JUDGED ALONE. The rows
+/// are those of a store that keeps no audiences: the item has no audience,
+/// and read through that store every owner is given it and nobody is asked.
+/// Read through a store that could not say whether it keeps audiences, the
+/// same owner is answered as not given the same item: an answer that is not
+/// known is not taken for "keeps none". The membership source is not asked
+/// by either.
+#[tokio::test]
+async fn an_owner_judged_alone_is_not_given_an_item_where_the_store_could_not_say() {
+    use meerkat_workgraph::WorkWaitHost;
+    let rows: Arc<dyn WorkGraphStore> = Arc::new(MemoryWorkGraphStore::new());
+    let host = WorkGraphService::with_scope(Arc::clone(&rows), REALM, WorkNamespace::default())
+        .with_audience_grant(WorkGraphAudienceGrant::host());
+    let source = Arc::new(WakeMembership::default());
+    let sourced = host
+        .clone()
+        .with_audience_membership(Arc::clone(&source) as Arc<dyn WorkGraphAudienceMembership>);
+
+    let item = host
+        .create(request("a report on a store that could not say"))
+        .await
+        .expect("the waited item");
+    a_wait_for(&host, &item.id, a_member_waiter(MEMBER_OUTSIDE)).await;
+    call(
+        &host,
+        "workgraph_close",
+        json!({ "id": item.id, "expected_revision": item.revision, "status": "cancelled" }),
+    )
+    .await;
+    host.observe_waiting_waits(None, None, chrono::Utc::now(), 64)
+        .await
+        .expect("the waits, observed after the close");
+
+    let said = WorkWaitHost::new(Arc::clone(&rows)).judging_recipients_as(&sourced);
+    let page = said.owed_wakes(None, 64).await.expect("the owed wakes");
+    let owed = page
+        .wakes
+        .iter()
+        .find(|owed| owed.wake.item_id == item.id)
+        .cloned()
+        .unwrap_or_else(|| panic!("the wake of the item's wait: {:?}", page.wakes));
+    let owner = WorkOwnerKey::agent(MEMBER_IN_FINANCE).expect("an agent key");
+    assert!(
+        said.owed_wake_item_is_given_to(&owed, &owner).await,
+        "the store that says it keeps none gives every owner every item"
+    );
+    let could_not_say: Arc<dyn WorkGraphStore> = Arc::new(StoreThatCouldNotSay { rows });
+    let unsaid = WorkWaitHost::new(could_not_say).judging_recipients_as(&sourced);
+    assert!(
+        !unsaid.owed_wake_item_is_given_to(&owed, &owner).await,
+        "the store that could not say: the owner is taken as not given the item"
+    );
+    assert_eq!(
+        source.asked.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the membership source was asked where no store judged a reader"
+    );
+}
+
+/// The rows of the order both built-in stores commit their events in: an
+/// event with a lower sequence is never committed after one with a higher
+/// sequence. A reader that passes over the events it is not given relies on
+/// it when it continues behind the newest sequence it read: once a sequence
+/// was read as the ledger's newest, the events at or below it are those a
+/// read made after it holds, and no other appears there later.
+///
+/// The memory store gives a sequence out and records its event under one
+/// write guard. The SQLite store's sequence is given out by the insert
+/// inside its write transaction, and one write transaction at a time holds
+/// the file.
+///
+/// Writers create items at the same time while a reader takes samples: the
+/// ledger's newest sequence, and then the sequences the ledger holds at or
+/// below it. When the writers have ended, every sample is held against the
+/// ledger as it stands: at or below the sampled sequence it holds what the
+/// sample saw and nothing more. Answers how many samples were taken between
+/// two writes (after the first event and before the last).
+async fn no_event_is_committed_at_or_below_a_sequence_read_as_the_newest_rows(
+    store: Arc<dyn WorkGraphStore>,
+    writers: usize,
+    writes_each: usize,
+) -> usize {
+    fn the_ledger() -> WorkGraphEventFilter {
+        WorkGraphEventFilter {
+            realm_id: Some(REALM.to_string()),
+            namespace: Some(WorkNamespace::default()),
+            all_namespaces: false,
+            after_seq: None,
+            limit: None,
+        }
+    }
+
+    async fn sequences(store: &Arc<dyn WorkGraphStore>) -> Vec<i64> {
+        store
+            .list_events(the_ledger())
+            .await
+            .expect("the ledger")
+            .into_iter()
+            .filter_map(|event| event.seq)
+            .collect()
+    }
+
+    let writing: Vec<_> = (0..writers)
+        .map(|writer| {
+            let service =
+                WorkGraphService::with_scope(Arc::clone(&store), REALM, WorkNamespace::default());
+            tokio::spawn(async move {
+                for write in 0..writes_each {
+                    service
+                        .create(request(&format!("writer {writer}, item {write}")))
+                        .await
+                        .expect("an item");
+                    tokio::task::yield_now().await;
+                }
+            })
+        })
+        .collect();
+
+    let mut samples = Vec::new();
+    while !writing.iter().all(|writer| writer.is_finished()) {
+        let newest = store
+            .latest_event_seq(the_ledger())
+            .await
+            .expect("the ledger's newest sequence");
+        let held: Vec<i64> = sequences(&store)
+            .await
+            .into_iter()
+            .filter(|seq| Some(*seq) <= newest)
+            .collect();
+        samples.push((newest, held));
+        tokio::task::yield_now().await;
+    }
+    for writer in writing {
+        writer.await.expect("a writer");
+    }
+
+    let at_rest = sequences(&store).await;
+    assert_eq!(
+        at_rest.len(),
+        writers * writes_each,
+        "one event for each item created"
+    );
+    assert!(
+        at_rest
+            .iter()
+            .zip(at_rest.iter().skip(1))
+            .all(|(lower, higher)| lower < higher),
+        "the ledger is read in the order of its sequences"
+    );
+    let mut between_two_writes = 0;
+    for (newest, held) in samples {
+        let held_at_rest: Vec<i64> = at_rest
+            .iter()
+            .copied()
+            .filter(|seq| Some(*seq) <= newest)
+            .collect();
+        assert_eq!(
+            held, held_at_rest,
+            "an event was committed at or below {newest:?} after that sequence was read as the \
+             ledger's newest"
+        );
+        if !held.is_empty() && held.len() < at_rest.len() {
+            between_two_writes += 1;
+        }
+    }
+    between_two_writes
+}
+
+/// On the memory store, with every task on one thread: each writer hands
+/// the thread on after each item and the reader after each sample, so the
+/// samples fall between the writes in every run, and the row says so.
+#[tokio::test]
+async fn no_event_is_committed_at_or_below_a_sequence_read_as_the_newest_in_the_memory_store() {
+    let store: Arc<dyn WorkGraphStore> = Arc::new(MemoryWorkGraphStore::new());
+    let between_two_writes =
+        no_event_is_committed_at_or_below_a_sequence_read_as_the_newest_rows(store, 4, 50).await;
+    assert!(
+        between_two_writes > 0,
+        "the reader sampled the ledger between two writes"
+    );
+}
+
+/// On the SQLite store, where every write and every read opens a connection
+/// of its own: the writers' transactions run against each other and against
+/// the reader's observations. How many samples fall between two writes
+/// depends on the run; what is asserted of each does not.
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_event_is_committed_at_or_below_a_sequence_read_as_the_newest_in_the_sqlite_store() {
+    let dir = tempfile::tempdir().expect("a directory for the store");
+    let store = meerkat_workgraph::SqliteWorkGraphStore::open(dir.path().join("workgraph.sqlite3"))
+        .expect("the store");
+    no_event_is_committed_at_or_below_a_sequence_read_as_the_newest_rows(Arc::new(store), 4, 20)
+        .await;
 }

@@ -689,6 +689,35 @@ pub(crate) struct WorkgraphReadAudience<'a> {
     pub(crate) namespace: &'a str,
 }
 
+impl WorkgraphReadAudience<'_> {
+    /// A fact is one entry of the pull's outer `facts` array. Apply the
+    /// same reference judgment as `read_answer_for_audience` to its wire
+    /// payload, including session targets and the owner of an expired lease.
+    pub(crate) async fn reads_fact(
+        self,
+        runtime: &crate::mob_handle_runtime::MobRuntime,
+        stored_mob: Option<&meerkat_mob::MobId>,
+        event: &crate::types::ModuleEvent,
+    ) -> Result<bool, JsonRpcError> {
+        let named = NamedInAnswer::collect(runtime.mob_id(), &event.payload);
+        if named.is_empty() {
+            return Ok(true);
+        }
+        // A stream may have its own controller, and the member may have
+        // joined since it opened. Load the roster and current runtime aliases
+        // as the Console does, only for facts that need that judgment.
+        crate::http_console::prime_access_cache_from_runtime_of(
+            runtime,
+            &self.view.controller(),
+            stored_mob,
+        )
+        .await;
+        Ok(withheld_names(&runtime.workgraph_admission(), self, named)
+            .await?
+            .is_empty())
+    }
+}
+
 /// What a read's answer names: the members of this mob its owner keys name,
 /// and the sessions its session targets name.
 #[derive(Default)]
@@ -698,6 +727,12 @@ struct NamedInAnswer {
 }
 
 impl NamedInAnswer {
+    fn collect(mob_id: &meerkat_mob::MobId, value: &Value) -> Self {
+        let mut named = Self::default();
+        collect_named_in_answer(mob_id, value, &mut named);
+        named
+    }
+
     fn is_empty(&self) -> bool {
         self.members.is_empty() && self.sessions.is_empty()
     }
@@ -856,9 +891,16 @@ async fn withheld_in(
     audience: WorkgraphReadAudience<'_>,
     value: &Value,
 ) -> Result<NamedInAnswer, JsonRpcError> {
+    let named = NamedInAnswer::collect(&admission.mob_handle().definition().id, value);
+    withheld_names(admission, audience, named).await
+}
+
+async fn withheld_names(
+    admission: &WorkGraphAdmission,
+    audience: WorkgraphReadAudience<'_>,
+    named: NamedInAnswer,
+) -> Result<NamedInAnswer, JsonRpcError> {
     let mob_id = &admission.mob_handle().definition().id;
-    let mut named = NamedInAnswer::default();
-    collect_named_in_answer(mob_id, value, &mut named);
     let mut withheld = NamedInAnswer::default();
     for session in named.sessions {
         let Ok(session_id) = meerkat::SessionId::parse(&session) else {
@@ -932,6 +974,36 @@ async fn refuse_withheld_binding(
         namespace.unwrap_or_else(|| service.default_namespace().clone()),
         binding_id.clone(),
     )))
+}
+
+/// A write that moves a binding onto a target answers the binding as its
+/// caller reads it before the target is read. Whether a target is occupied
+/// is read as the host reads, and that read leaves out the binding the call
+/// names ([`WorkGraphAdmission::check_target_free`]). Asked first, it finds
+/// the target free for a binding the caller is not given that holds it, and
+/// occupied for a binding id that names nothing: the two calls would be
+/// answered apart, and the refusal would tell which binding holds the
+/// target. So the binding is looked up here, as the caller. One the
+/// caller's access view withholds, one the caller is not given and one that
+/// names nothing all answer the service's not-found, whatever holds the
+/// target.
+async fn binding_as_its_caller_reads_it(
+    surface: &WorkgraphSurface<'_>,
+    service: &WorkGraphService,
+    admission: &WorkGraphAdmission,
+    namespace: Option<WorkNamespace>,
+    binding_id: &WorkAttentionBindingId,
+) -> Result<(), JsonRpcError> {
+    refuse_withheld_binding(surface, service, admission, namespace.clone(), binding_id).await?;
+    service
+        .attention_binding(meerkat::AttentionBindingRequest {
+            binding_id: binding_id.clone(),
+            realm_id: None,
+            namespace,
+        })
+        .await
+        .map_err(workgraph_error_to_rpc)?;
+    Ok(())
 }
 
 /// The access view of a console caller that has one.
@@ -1323,38 +1395,152 @@ pub(crate) async fn handle_workgraph_method(
     method: &str,
     params: &Value,
 ) -> Result<Value, JsonRpcError> {
-    let answer = workgraph_method_answer(service, admission, surface, method, params).await?;
-    match (surface, service) {
-        (
-            WorkgraphSurface::Console {
-                access: Some(view), ..
-            },
-            Some(service),
-        ) if is_workgraph_read_method(method) => {
-            read_answer_for_audience(
-                service,
-                admission,
-                WorkgraphReadAudience {
-                    view,
-                    namespace: "",
-                },
-                method,
-                params,
-                answer,
-            )
-            .await
+    let audience = match surface {
+        WorkgraphSurface::Console {
+            access: Some(view), ..
+        } if is_workgraph_read_method(method) => Some(WorkgraphReadAudience {
+            view,
+            namespace: "",
+        }),
+        _ => None,
+    };
+    answer_as_read_by(service, admission, surface, audience, method, params).await
+}
+
+/// Answer a `meta/workgraph/*` read of a Console shared by several
+/// runtimes, for the runtime the Console selected. The caller is the person
+/// that Console authenticated for the connection, bound to the call as the
+/// runtime's own Console binds it. The answer is the one `audience` reads:
+/// the caller's access view under the names that Console gives the
+/// runtime's members. The route serves reads only, so it names no deciding
+/// person.
+pub(crate) async fn handle_workgraph_read_of_a_shared_console(
+    service: Option<&WorkGraphService>,
+    admission: &WorkGraphAdmission,
+    authenticated_principal: Option<&str>,
+    audience: Option<WorkgraphReadAudience<'_>>,
+    method: &str,
+    params: &Value,
+) -> Result<Value, JsonRpcError> {
+    let surface = WorkgraphSurface::Console {
+        authenticated_principal,
+        person: None,
+        access: None,
+    };
+    answer_as_read_by(service, admission, surface, audience, method, params).await
+}
+
+/// One answer of the door, whole: the answer of the call
+/// ([`workgraph_method_answer`]), then what `audience` reads of it where the
+/// entry names one ([`read_answer_for_audience`]), then what the answer
+/// says of its caller ([`SaidOfTheCaller`]).
+///
+/// What is said of the caller is put on last, on whatever is answered: a
+/// refusal the access view makes carries it as one the WorkGraph makes
+/// does, so the two stay one refusal to the caller.
+async fn answer_as_read_by(
+    service: Option<&WorkGraphService>,
+    admission: &WorkGraphAdmission,
+    surface: WorkgraphSurface<'_>,
+    audience: Option<WorkgraphReadAudience<'_>>,
+    method: &str,
+    params: &Value,
+) -> Result<Value, JsonRpcError> {
+    let (answer, said) = workgraph_method_answer(service, admission, surface, method, params).await;
+    let answer = match (answer, audience, service) {
+        (Ok(answer), Some(audience), Some(service)) => {
+            read_answer_for_audience(service, admission, audience, method, params, answer).await
         }
-        _ => Ok(answer),
+        (answer, _, _) => answer,
+    };
+    said.put_on(answer)
+}
+
+/// What an answer of the door says of the caller it was made for, beside
+/// what was asked. Today one thing: that the host could not read the
+/// caller's audience membership, under the name and with the value the
+/// WorkGraph tools use ([`meerkat::WORK_AUDIENCE_MEMBERSHIP_MEMBER`],
+/// [`meerkat::WorkAudienceMembershipMarker`]). Such a caller is answered as
+/// a caller of no audience, so its view may be incomplete, and an id it was
+/// refused as unknown may name an item it is in fact given.
+///
+/// It depends on the caller alone: it is on every answer and every refusal
+/// made for such a caller, whatever was asked and whatever the store holds.
+/// A refusal that carried it only where an audience withheld the item
+/// would be told apart from the refusal of an id that names nothing.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct SaidOfTheCaller {
+    audience_membership: Option<meerkat::WorkAudienceMembershipMarker>,
+}
+
+impl SaidOfTheCaller {
+    /// What the answers made through `service`, the value the call is
+    /// answered through, say of the caller it is bound to.
+    fn of(service: &WorkGraphService) -> Self {
+        Self {
+            audience_membership: service
+                .audience_membership_unreadable()
+                .then_some(meerkat::WorkAudienceMembershipMarker::Unreadable),
+        }
+    }
+
+    /// Put it on what the door answers: as a member of an answer's object,
+    /// and as a member of a refusal's `data`.
+    fn put_on(self, answer: Result<Value, JsonRpcError>) -> Result<Value, JsonRpcError> {
+        let Some(marker) = self.audience_membership else {
+            return answer;
+        };
+        let member = meerkat::WORK_AUDIENCE_MEMBERSHIP_MEMBER.to_string();
+        let marker = serde_json::json!(marker);
+        match answer {
+            Ok(mut answer) => {
+                if let Some(members) = answer.as_object_mut() {
+                    members.insert(member, marker);
+                }
+                Ok(answer)
+            }
+            Err(mut refusal) => {
+                match refusal.data.as_mut() {
+                    Some(Value::Object(data)) => {
+                        data.insert(member, marker);
+                    }
+                    // A refusal with `data` of another shape keeps it.
+                    Some(_) => {}
+                    None => {
+                        refusal.data = Some(Value::Object(Map::from_iter([(member, marker)])));
+                    }
+                }
+                Err(refusal)
+            }
+        }
     }
 }
 
+/// The answer of one call, and what it says of its caller: the call is
+/// answered through the value [`service_for_the_call`] gives it.
 async fn workgraph_method_answer(
     service: Option<&WorkGraphService>,
     admission: &WorkGraphAdmission,
     surface: WorkgraphSurface<'_>,
     method: &str,
     params: &Value,
-) -> Result<Value, JsonRpcError> {
+) -> (Result<Value, JsonRpcError>, SaidOfTheCaller) {
+    let service = match service_for_the_call(service, surface, method).await {
+        Ok(service) => service,
+        Err(refusal) => return (Err(refusal), SaidOfTheCaller::default()),
+    };
+    let said = SaidOfTheCaller::of(&service);
+    let answer = answer_through(&service, admission, surface, method, params).await;
+    (answer, said)
+}
+
+/// The WorkGraph value one call of `surface` is answered through: the
+/// launch's value, or the copy of it this door makes for the call.
+async fn service_for_the_call<'a>(
+    service: Option<&'a WorkGraphService>,
+    surface: WorkgraphSurface<'_>,
+    method: &str,
+) -> Result<std::borrow::Cow<'a, WorkGraphService>, JsonRpcError> {
     if !is_workgraph_read_method(method) && !is_workgraph_mutating_method(method) {
         return Err(method_not_found());
     }
@@ -1368,29 +1554,66 @@ async fn workgraph_method_answer(
     let Some(service) = service else {
         return Err(workgraph_unavailable_error());
     };
-    // The one place a host operator is named as the origin of a WorkGraph
-    // write. The name is the principal this door authenticated for the
-    // connection, and nothing a request carries is read for it. The host's
-    // stdin door authenticates nobody, and so does a console whose caller
-    // presented no token: their writes stay attributed to nobody. The
-    // service made here is used for this one call; every copy the handler
-    // makes of it below carries the same origin.
-    let operators_service;
-    let service = match surface {
+    // The one place a Console caller is bound to its call, and the one
+    // place a host operator is named as the origin of a WorkGraph write.
+    // Both come from the principal this door authenticated for the
+    // connection, and nothing a request carries is read for either.
+    //
+    // The origin is set for every signed-in caller. The caller is bound
+    // only where the launch's value says something of audiences
+    // (`WorkGraphService::audiences_are_judged_per_caller`, the question
+    // Core's own tool entry asks). There a signed-in caller reads and
+    // writes as itself: with what the host's membership source gives its
+    // principal key, with nothing of a reach set on the value by hand, and
+    // as the actor of the events its writes append. A caller with no
+    // sign-in, and one whose principal makes no owner key, belong to no
+    // audience there. On a launch that says nothing of audiences no caller
+    // is bound and every answer is as it was. The host's stdin door
+    // authenticates nobody: it reads the value as it was handed in, and its
+    // writes stay attributed to nobody. The service made here is used for
+    // this one call; every copy the handler makes of it below carries the
+    // same caller and the same origin.
+    Ok(match surface {
         WorkgraphSurface::Console {
             authenticated_principal: Some(principal),
             ..
         } if !principal.trim().is_empty() => {
-            operators_service =
+            let operators =
                 service
                     .clone()
                     .with_commit_origin(meerkat::WorkGraphCommitOrigin::Operator {
                         principal: principal.trim().to_string(),
                     });
-            &operators_service
+            std::borrow::Cow::Owned(if service.audiences_are_judged_per_caller() {
+                match console_trusted_principal(Some(principal)) {
+                    Some(caller) => operators
+                        .for_caller(caller)
+                        .await
+                        .map_err(workgraph_error_to_rpc)?,
+                    None => outside_every_audience(operators),
+                }
+            } else {
+                operators
+            })
         }
-        WorkgraphSurface::Console { .. } | WorkgraphSurface::HostStdin => service,
-    };
+        WorkgraphSurface::Console { .. } if service.audiences_are_judged_per_caller() => {
+            std::borrow::Cow::Owned(outside_every_audience(service.clone()))
+        }
+        WorkgraphSurface::Console { .. } | WorkgraphSurface::HostStdin => {
+            std::borrow::Cow::Borrowed(service)
+        }
+    })
+}
+
+/// The answer of one call through `service`, the value
+/// [`service_for_the_call`] gave it.
+async fn answer_through(
+    service: &WorkGraphService,
+    admission: &WorkGraphAdmission,
+    surface: WorkgraphSurface<'_>,
+    method: &str,
+    params: &Value,
+) -> Result<Value, JsonRpcError> {
     let mob_id = &admission.mob_handle().definition().id;
     let object = params_object(params)?;
     // The service is realm-scoped at construction; a caller-supplied realm
@@ -2008,6 +2231,14 @@ async fn workgraph_write_answer(
             crate::workgraph_realm::refuse_foreign_mob_target(&target, service)
                 .map_err(workgraph_error_to_rpc)?;
             let _permit = admission.acquire().await.map_err(admission_error_to_rpc)?;
+            binding_as_its_caller_reads_it(
+                &surface,
+                service,
+                admission,
+                namespace.clone(),
+                &binding_id,
+            )
+            .await?;
             admission
                 .check_target_free(
                     service,
@@ -2018,8 +2249,6 @@ async fn workgraph_write_answer(
                 )
                 .await
                 .map_err(admission_error_to_rpc)?;
-            refuse_withheld_binding(&surface, service, admission, namespace.clone(), &binding_id)
-                .await?;
             let projection =
                 fetch_authority_projection(service, binding_id.clone(), namespace.clone()).await?;
             let binding_mode = projection.mode;
@@ -2042,6 +2271,34 @@ async fn workgraph_write_answer(
             // audit history. Scope narrowing beyond this runtime's realm and
             // default namespace is the caller's `updated_before` bound.
             reject_non_default_namespace(service, &object)?;
+            // A prune deletes every ended binding of the graph up to its
+            // bound, whatever audience the binding's goal belongs to, and a
+            // caller bound to its call is given only what the host's
+            // audiences give it. So where the value says something of
+            // audiences the prune at the Console is an access admin's
+            // alone, under the configuration committed now, as the
+            // reconciliation below is: a caller who holds
+            // `workgraph.manage` and is no access admin is refused, a
+            // member of an audience included, and so is every caller of a
+            // console with no access configuration. The host's stdin door
+            // authenticates nobody and is no Console caller: its prune is
+            // carried out as before, and so is every caller's where the
+            // value says nothing of audiences.
+            if service.audiences_are_judged_per_caller()
+                && let WorkgraphSurface::Console { access, .. } = surface
+                && !access
+                    .map(crate::access::AccessView::refreshed)
+                    .as_ref()
+                    .is_some_and(crate::access::AccessView::can_administer)
+            {
+                return Err(JsonRpcError {
+                    code: crate::http_console::ACCESS_DENIED_RPC_CODE,
+                    message: "only an access admin prunes attention bindings where the \
+                              WorkGraph names audiences; nothing was deleted"
+                        .to_string(),
+                    data: Some(serde_json::json!({ "kind": "access_denied" })),
+                });
+            }
             let request: AttentionPruneRequest = parse_request(object)?;
             let result = service
                 .prune_terminal_attention(request)
@@ -2113,6 +2370,14 @@ async fn workgraph_write_answer(
             crate::workgraph_realm::refuse_foreign_mob_target(&target, service)
                 .map_err(workgraph_error_to_rpc)?;
             let _permit = admission.acquire().await.map_err(admission_error_to_rpc)?;
+            binding_as_its_caller_reads_it(
+                &surface,
+                service,
+                admission,
+                namespace.clone(),
+                &binding_id,
+            )
+            .await?;
             admission
                 .check_target_free(
                     service,
@@ -2123,8 +2388,6 @@ async fn workgraph_write_answer(
                 )
                 .await
                 .map_err(admission_error_to_rpc)?;
-            refuse_withheld_binding(&surface, service, admission, namespace.clone(), &binding_id)
-                .await?;
             let result = service
                 .break_glass_reassign_attention(BreakGlassAttentionReassignRequest {
                     binding_id,
@@ -2367,6 +2630,11 @@ pub(crate) fn console_trusted_principal(
             None
         }
     }
+}
+
+/// `service` as a reader and a writer of no audience.
+fn outside_every_audience(service: WorkGraphService) -> WorkGraphService {
+    service.with_audience_grant(meerkat::WorkGraphAudienceGrant::outside_every_audience())
 }
 
 #[cfg(test)]

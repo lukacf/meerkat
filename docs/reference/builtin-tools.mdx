@@ -1462,7 +1462,11 @@ claim names is woken, not the member that made the call. Any other owner is
 not woken. Where it is named as a member (a name no member of that mob has,
 a member of another mob) its wake ends as `undeliverable` once the deadline
 plus seven days has passed; the wake of an owner of another kind (a
-principal, a label, a mob) stays `owed`.
+principal, a label, a mob) stays `owed`. An owner the host would wake is not
+woken either while it is not given the item (the item is confidential to a
+named audience the owner is outside of): it is told nothing of the item, and
+its wake ends as `undeliverable` once the deadline plus seven days has
+passed, unless it is given the item before then.
 [`workgraph_wait_status`](#workgraph_wait_status-how-waits-and-their-wakes-stand)
 shows either. [Who a host wakes](/reference/workgraph-reference#who-a-host-wakes)
 has the rule.

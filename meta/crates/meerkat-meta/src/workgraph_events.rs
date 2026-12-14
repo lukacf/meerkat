@@ -77,7 +77,7 @@ use meerkat::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, watch};
 
 use crate::types::{ModuleEvent, UnifiedEvent};
 
@@ -245,7 +245,8 @@ pub async fn poll_workgraph_facts(
 ///
 /// Cost is store-class dependent. The runtime tail calls this only after a
 /// subscriber arrives, and only for the built-in stores that override the
-/// default implementation.
+/// default implementation: once where it takes its place in the ledger,
+/// and, where the store keeps named audiences, once before each poll.
 pub async fn latest_workgraph_fact_seq(
     service: &WorkGraphService,
 ) -> Result<Option<i64>, WorkGraphError> {
@@ -306,6 +307,39 @@ pub struct WorkGraphFactHub {
     tx: broadcast::Sender<UnifiedEvent>,
     subscriber_arrived: Arc<Notify>,
     tail_ready: Arc<Notify>,
+    /// The ledger's newest sequence as the tail that feeds this hub last
+    /// read it, for the subscribers that read their own facts
+    /// ([`Self::subscribe_judged`]). A sequence number and nothing else:
+    /// no fact of an item with an audience is held here.
+    newest_seq: Arc<watch::Sender<Option<i64>>>,
+}
+
+/// The hub's side of a stream that reads its own facts
+/// ([`WorkGraphFactHub::subscribe_judged`]).
+pub(crate) struct JudgedFactSubscription {
+    newest_seq: watch::Receiver<Option<i64>>,
+    /// Held and never read: the tail counts its subscribers by the hub's
+    /// receivers, and stays idle without one.
+    _counted: broadcast::Receiver<UnifiedEvent>,
+}
+
+impl JudgedFactSubscription {
+    /// Wait until the tail has read a newest sequence of the ledger beyond
+    /// `cursor`, and answer that sequence; `None` once the hub is gone.
+    ///
+    /// Cancellation-safe, and nothing is marked as seen: a caller that is
+    /// dropped before it has read its page is answered again on its next
+    /// call, for as long as its cursor stands where it stood.
+    pub(crate) async fn moved_beyond(&mut self, cursor: Option<i64>) -> Option<i64> {
+        let newest = self
+            .newest_seq
+            .wait_for(|newest| {
+                newest.is_some_and(|newest| cursor.is_none_or(|cursor| newest > cursor))
+            })
+            .await
+            .ok()?;
+        *newest
+    }
 }
 
 impl Default for WorkGraphFactHub {
@@ -331,10 +365,12 @@ impl WorkGraphFactHub {
     /// for deterministic lag tests.
     pub fn with_capacity(capacity: usize) -> Self {
         let (tx, _) = broadcast::channel(capacity.max(1));
+        let (newest_seq, _) = watch::channel(None);
         Self {
             tx,
             subscriber_arrived: Arc::new(Notify::new()),
             tail_ready: Arc::new(Notify::new()),
+            newest_seq: Arc::new(newest_seq),
         }
     }
 
@@ -345,6 +381,41 @@ impl WorkGraphFactHub {
         let rx = self.tx.subscribe();
         self.subscriber_arrived.notify_one();
         rx
+    }
+
+    /// Subscribe as a caller that reads its own facts: the stream of a
+    /// signed-in caller on a runtime whose host installed a membership
+    /// source. The hub hands such a subscriber nothing. It is told when the
+    /// ledger moved ([`JudgedFactSubscription::moved_beyond`]) and then
+    /// reads, as itself, what it is given. The tail counts it as a
+    /// subscriber, and reads the ledger's newest sequence for it.
+    pub(crate) fn subscribe_judged(&self) -> JudgedFactSubscription {
+        JudgedFactSubscription {
+            newest_seq: self.newest_seq.subscribe(),
+            _counted: self.subscribe(),
+        }
+    }
+
+    /// Whether a subscriber that reads its own facts is listening.
+    fn has_judged_subscribers(&self) -> bool {
+        self.newest_seq.receiver_count() > 0
+    }
+
+    /// Record the ledger's newest sequence as the tail just read it. The
+    /// recorded sequence never moves backwards, and the subscribers that
+    /// read their own facts are woken only when it moved.
+    fn note_newest_seq(&self, newest: Option<i64>) {
+        let Some(newest) = newest else {
+            return;
+        };
+        // Whether a subscriber was woken is not this caller's business.
+        let _moved = self.newest_seq.send_if_modified(|noted| {
+            if noted.is_some_and(|noted| noted >= newest) {
+                return false;
+            }
+            *noted = Some(newest);
+            true
+        });
     }
 
     /// Live subscriber count.
@@ -415,11 +486,119 @@ impl Default for WorkGraphFactTailOptions {
     }
 }
 
+/// Where the tail's cursor stands after one poll: the place the next poll
+/// reads on from.
+///
+/// `page` is what the poll read, and `newest_before` is the newest sequence
+/// the ledger held, read just before the poll read its page; `None` where
+/// the tail did not read it ([`passes_over_what_it_does_not_send`]).
+///
+/// A page that did not fill ended at the ledger's end as it stood when the
+/// page was read, so the reader was handed every event it is given up to
+/// there. The cursor then moves to the later of the page's own last event
+/// and `newest_before`: past the events the reader is not given, which the
+/// next poll would otherwise read and pass over again, at every poll, for
+/// as long as the reader is given nothing newer.
+///
+/// Nothing the reader is given is skipped by that move, and it rests on one
+/// fact about the store: an event with a lower sequence is never committed
+/// after one with a higher sequence. Then every event at or below
+/// `newest_before` was committed before `newest_before` was read, and so
+/// before the page was read, and the page handed over each of them that the
+/// reader is given. The two built-in stores guarantee it. The memory store
+/// gives a sequence out and records the event under its one write guard.
+/// The SQLite store's sequence is the event table's AUTOINCREMENT key,
+/// given out by the insert inside the write transaction, and SQLite admits
+/// one write transaction at a time on a database file, in whatever process:
+/// a transaction that took a lower sequence has committed or rolled back
+/// before another can take a higher one. No write of either store sets a
+/// sequence by hand or changes one. A custom store promises none of this,
+/// which is why the tail reads no newest sequence for it and it keeps the
+/// page's own cursor, and not only because its newest-sequence read can be
+/// a scan.
+///
+/// A full page moves the cursor to its own last event and no further, as
+/// it always did: more that the reader is given may lie between that event
+/// and `newest_before`, and the next poll reads on from the page. Do not
+/// fold the two cases into one.
+///
+/// The cursor is the reader's own. It is never sent, logged or published:
+/// the sequences a caller sees are those of the facts it is sent.
+///
+/// A stream that reads its own facts moves its cursor by the same rule,
+/// with the newest sequence the tail recorded before the stream read its
+/// page.
+pub(crate) fn cursor_after_poll(
+    page: &WorkGraphFactPage,
+    newest_before: Option<i64>,
+) -> Option<i64> {
+    if page.more_may_be_pending {
+        return page.next_after_seq;
+    }
+    match (page.next_after_seq, newest_before) {
+        (Some(last), Some(newest)) => Some(last.max(newest)),
+        (None, newest) => newest,
+        (last, None) => last,
+    }
+}
+
+/// Whether the tail's polls move their cursor past the events they do not
+/// send ([`cursor_after_poll`]): on the two built-in stores, where the
+/// store keeps named audiences or could not say whether it does. Only then
+/// is the tail's reader judged, and only a judged read passes over events.
+/// A store that keeps no audiences is read as it always was: no newest
+/// sequence is read for it between polls.
+///
+/// The kind is the store's own word, as it is where the tail takes its
+/// place in the ledger. A store that wraps a built-in store answers that
+/// store's kind and hands its writes on, so the order holds for it. A
+/// host's own store answers `Custom` and keeps the page's own cursor.
+///
+/// Asked once for each activation of the tail, where it takes its place in
+/// the ledger. A host opts a store into named audiences once and before it
+/// serves; a tail that was active across the opt-in keeps the page's own
+/// cursor until its next activation, which is correct and costs the read
+/// this spares.
+fn passes_over_what_it_does_not_send(service: &WorkGraphService) -> bool {
+    matches!(
+        service.store().kind(),
+        WorkGraphStoreKind::Memory | WorkGraphStoreKind::Sqlite
+    ) && !matches!(
+        service.store().audience_keeping(),
+        meerkat::WorkGraphAudienceKeeping::NotKept
+    )
+}
+
 /// Spawn the cursor tail that feeds `hub`.
 ///
 /// The unified runtime creates exactly one when WorkGraph is configured and
 /// owns the returned task through shutdown. The tail remains in a notified
 /// no-read idle state until a subscriber arrives.
+///
+/// The tail reads as a caller of no audience, whatever the reach of
+/// `service`: the hub holds the facts of the items that have no audience,
+/// and no fact of an item that is confidential to a named audience. A hub
+/// hands every fact it holds to every subscriber, and a router over one is
+/// handed nothing to judge its caller by, so what a caller of no audience
+/// may not be handed is not put into it. On a store that keeps no audiences
+/// every item is such an item, and the tail reads what it always read.
+///
+/// On the memory and SQLite stores, where the store keeps audiences, the
+/// tail does not read again at each poll the events it does not send: it
+/// reads the ledger's newest sequence before each poll and continues from
+/// there after a page that did not fill. Its place in the ledger is its
+/// own and is never sent, logged or published. On a custom store that
+/// keeps audiences each poll still reads from the last event it sent, so
+/// its read grows with the events written since that the tail does not
+/// send.
+///
+/// A subscriber that reads its own facts (the stream of a signed-in caller
+/// on a runtime whose host installed a membership source, which this crate
+/// alone can make) is handed nothing by this tail.
+/// While one is listening on a built-in store, the tail reads the ledger's
+/// newest sequence before each poll, also where its own cursor has no use
+/// for it, and records it in the hub: that sequence is all such a
+/// subscriber takes from the tail.
 ///
 /// Every failure is logged and retried. A poll error must not take down a
 /// host: no correctness depends on the accelerant arriving.
@@ -428,6 +607,8 @@ pub fn spawn_workgraph_fact_tail(
     hub: WorkGraphFactHub,
     options: WorkGraphFactTailOptions,
 ) -> tokio::task::JoinHandle<()> {
+    let service =
+        service.with_audience_grant(meerkat::WorkGraphAudienceGrant::outside_every_audience());
     tokio::spawn(async move {
         loop {
             // The idle state is an actual state, not a periodic emptiness
@@ -487,6 +668,14 @@ pub fn spawn_workgraph_fact_tail(
                 continue;
             }
 
+            let passes_over_unsent = passes_over_what_it_does_not_send(&service);
+            // A built-in store answers its newest sequence without reading
+            // its events; a host's own store may answer it by a scan, so it
+            // is never read there between polls, whoever listens.
+            let built_in_store = matches!(
+                service.store().kind(),
+                WorkGraphStoreKind::Memory | WorkGraphStoreKind::Sqlite
+            );
             let mut first_live_poll_pending = true;
             loop {
                 if hub.receiver_count() == 0 {
@@ -494,6 +683,38 @@ pub fn spawn_workgraph_fact_tail(
                 }
                 let first_live_poll = first_live_poll_pending;
                 let polled_after_seq = after_seq;
+                // Read before the page, never after it: an event committed
+                // between the two reads is above this sequence, so the
+                // cursor cannot move past it unread.
+                //
+                // The same reading tells the subscribers that read their
+                // own facts that the ledger moved. Where one is listening
+                // it is read for them, also on a store whose tail has no
+                // use for it; the tail's own cursor still takes it only
+                // where the tail passes over what it does not send.
+                let reads_newest =
+                    passes_over_unsent || (built_in_store && hub.has_judged_subscribers());
+                let newest_read = if reads_newest {
+                    match latest_workgraph_fact_seq(&service).await {
+                        Ok(seq) => seq,
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                "workgraph fact tail could not read the ledger's newest sequence; \
+                                 this poll keeps the cursor of its own page",
+                            );
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                hub.note_newest_seq(newest_read);
+                let newest_before = if passes_over_unsent {
+                    newest_read
+                } else {
+                    None
+                };
                 match poll_workgraph_facts(&service, after_seq, options.page_limit).await {
                     Ok(page) => {
                         if page.events_without_seq > 0 {
@@ -505,7 +726,7 @@ pub fn spawn_workgraph_fact_tail(
                         }
                         hub.publish_page(&page);
                         let cursor_advanced = page.next_after_seq != polled_after_seq;
-                        after_seq = page.next_after_seq;
+                        after_seq = cursor_after_poll(&page, newest_before);
                         // Fast-drain a backlog ONLY when the cursor actually
                         // moved. Fullness alone is never progress authority.
                         if page.more_may_be_pending && cursor_advanced {
@@ -698,6 +919,43 @@ mod tests {
         assert_eq!(progressed.next_after_seq, Some(14));
     }
 
+    /// Where the tail's cursor stands after a poll, by the page it read and
+    /// the newest sequence the ledger held just before.
+    ///
+    /// A page that did not fill ended at the ledger's end, so the cursor
+    /// moves to the later of the page's last event and that newest
+    /// sequence: past what the reader was not given. A full page moves it
+    /// to the page's own last event and no further, whatever the newest
+    /// sequence is, because more that the reader is given may lie in
+    /// between. Without a newest sequence the cursor is the page's own, as
+    /// it always was.
+    #[test]
+    fn the_cursor_after_a_poll_passes_what_was_not_given_only_behind_a_page_that_did_not_fill() {
+        let given = vec![event(Some(13), "work_a", vec![ready_fact("work_a", 1)])];
+        let not_full = |after: Option<i64>| project_workgraph_fact_page(&given, after, 64);
+
+        // The ledger's newest event is past the page's last: the reader was
+        // not given the events in between, and the cursor passes them.
+        assert_eq!(cursor_after_poll(&not_full(Some(12)), Some(40)), Some(40));
+        // The page read an event committed after the newest sequence was
+        // read: the cursor is the page's, never behind what was handed on.
+        assert_eq!(cursor_after_poll(&not_full(Some(12)), Some(12)), Some(13));
+        // A page that handed nothing on, from a cursor of its own or none.
+        let nothing = |after: Option<i64>| project_workgraph_fact_page(&[], after, 64);
+        assert_eq!(cursor_after_poll(&nothing(Some(12)), Some(40)), Some(40));
+        assert_eq!(cursor_after_poll(&nothing(None), Some(40)), Some(40));
+        assert_eq!(cursor_after_poll(&nothing(None), None), None);
+        // No newest sequence was read: the page's own cursor, as before.
+        assert_eq!(cursor_after_poll(&not_full(Some(12)), None), Some(13));
+        assert_eq!(cursor_after_poll(&nothing(Some(12)), None), Some(12));
+
+        // A full page: its own last event, and not the newest sequence.
+        let full = project_workgraph_fact_page(&given, Some(12), 1);
+        assert!(full.more_may_be_pending);
+        assert_eq!(cursor_after_poll(&full, Some(40)), Some(13));
+        assert_eq!(cursor_after_poll(&full, None), Some(13));
+    }
+
     #[tokio::test]
     async fn publishing_without_subscribers_is_not_an_error() {
         let stream = WorkGraphFactStream::new();
@@ -753,5 +1011,71 @@ mod tests {
         // fail this test.
         const { assert!(DEFAULT_FACT_POLL_LIMIT <= MAX_FACT_POLL_LIMIT) };
         assert!(!options.poll_interval.is_zero());
+    }
+
+    /// A subscriber that reads its own facts is handed nothing by the hub.
+    /// The tail counts it as a subscriber, and what it is told is that the
+    /// ledger moved beyond its place, with the newest sequence the tail
+    /// read: a sequence that never moves backwards.
+    #[tokio::test]
+    async fn a_subscriber_that_reads_its_own_facts_is_told_that_the_ledger_moved_and_nothing_else()
+    {
+        let hub = WorkGraphFactHub::new();
+        assert!(!hub.has_judged_subscribers());
+        let mut own = hub.subscribe_judged();
+        assert_eq!(
+            hub.receiver_count(),
+            1,
+            "the tail counts it as a subscriber"
+        );
+        assert!(hub.has_judged_subscribers());
+
+        // Nothing read yet: it waits, wherever it stands.
+        assert!(own.moved_beyond(None).now_or_never().is_none());
+        assert!(own.moved_beyond(Some(3)).now_or_never().is_none());
+
+        hub.note_newest_seq(Some(7));
+        assert_eq!(own.moved_beyond(None).now_or_never(), Some(Some(7)));
+        assert_eq!(own.moved_beyond(Some(3)).now_or_never(), Some(Some(7)));
+        // Nothing is marked as seen: the same answer until its place moves.
+        assert_eq!(own.moved_beyond(Some(3)).now_or_never(), Some(Some(7)));
+        assert!(
+            own.moved_beyond(Some(7)).now_or_never().is_none(),
+            "the ledger did not move beyond its place"
+        );
+
+        // The recorded sequence never moves backwards, and a reading that
+        // names no sequence changes nothing.
+        hub.note_newest_seq(Some(5));
+        hub.note_newest_seq(None);
+        assert_eq!(own.moved_beyond(Some(3)).now_or_never(), Some(Some(7)));
+        assert!(own.moved_beyond(Some(7)).now_or_never().is_none());
+        hub.note_newest_seq(Some(9));
+        assert_eq!(own.moved_beyond(Some(7)).now_or_never(), Some(Some(9)));
+
+        // What the hub publishes is not what such a subscriber reads: its
+        // receiver is held and never read, and a published fact does not
+        // move the recorded sequence.
+        let page = project_workgraph_fact_page(
+            &[event(Some(10), "work_a", vec![ready_fact("work_a", 1)])],
+            None,
+            64,
+        );
+        assert_eq!(hub.publish_page(&page), 1);
+        assert!(own.moved_beyond(Some(9)).now_or_never().is_none());
+
+        drop(own);
+        assert_eq!(hub.receiver_count(), 0);
+        assert!(!hub.has_judged_subscribers());
+    }
+
+    /// Once the hub is gone, a subscriber that reads its own facts is told
+    /// so: its stream ends as a hub's subscriber's does.
+    #[tokio::test]
+    async fn a_subscriber_that_reads_its_own_facts_ends_with_its_hub() {
+        let hub = WorkGraphFactHub::new();
+        let mut own = hub.subscribe_judged();
+        drop(hub);
+        assert_eq!(own.moved_beyond(None).await, None);
     }
 }

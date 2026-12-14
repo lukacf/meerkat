@@ -507,6 +507,62 @@ impl WorkWaitHost {
         judged
     }
 
+    /// Whether the owner `reader`, judged alone, is given the item the owed
+    /// wake `owed` names.
+    ///
+    /// For a host that delivers a wake to somebody the record names by no
+    /// key of its own (the mob member an agent key that holds a name alone
+    /// names) and has to know whether that party itself may be told of the
+    /// item, whatever the recorded key is given.
+    /// [`Self::owed_wake_as_also_given_to`] answers what both are given, and
+    /// from a wake that was already withheld it cannot say which of the two
+    /// is not given the item. This answers for `reader` alone, and reads
+    /// nothing of `owed` but the item it names.
+    ///
+    /// `reader` is judged as [`Self::owed_wakes`] judges a recipient: as a
+    /// reader of the item as the item stands now, by the audiences the host
+    /// gives that key now, bound as its own tool calls are. On a store that
+    /// keeps no audiences every reader is given every item, and nobody is
+    /// asked.
+    ///
+    /// What cannot be decided is decided against the reader: a store that
+    /// could not say whether it keeps audiences
+    /// ([`crate::WorkGraphStore::audience_keeping`]), and a store that
+    /// could not be read for the item, answer `false`. Nothing is stored.
+    pub async fn owed_wake_item_is_given_to(
+        &self,
+        owed: &WorkWaitOwedWake,
+        reader: &WorkOwnerKey,
+    ) -> bool {
+        match self.store.audience_keeping() {
+            crate::store::WorkGraphAudienceKeeping::NotKept => return true,
+            crate::store::WorkGraphAudienceKeeping::Kept => {}
+            crate::store::WorkGraphAudienceKeeping::NotKnown => {
+                tracing::warn!(
+                    wake_key = %owed.wake.wake_key,
+                    "the store could not say whether it keeps named audiences; an owner judged alone is taken as not given the wake's item"
+                );
+                return false;
+            }
+        }
+        let grant = self.owner_grant(reader).await;
+        match self
+            .store
+            .reader_is_given_item(&owed.realm_id, &owed.namespace, &owed.wake.item_id, &grant)
+            .await
+        {
+            Ok(given) => given,
+            Err(error) => {
+                tracing::warn!(
+                    wake_key = %owed.wake.wake_key,
+                    error = %error,
+                    "whether an owner judged alone is given a wake's item could not be decided; it is taken as not given the item"
+                );
+                false
+            }
+        }
+    }
+
     /// The one judgment of what a wake tells: for the recipient the wake
     /// names, or for `reader` in its place. A reason is only ever replaced
     /// by one that tells less.

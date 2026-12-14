@@ -2431,7 +2431,11 @@ impl IdentityGate {
                     normalized.request(),
                 )?;
                 Self::refuse_move_into_prepared_profile(policy, &target, update)?;
-                if let RequestAction::Update(update) = &normalized.request().action
+                // Model choices live on runtime-created rows. Looking up a host
+                // configuration there would mask the owner's read-only refusal
+                // with an unknown-identity error.
+                if !target.configured
+                    && let RequestAction::Update(update) = &normalized.request().action
                     && let Some(profile) = &update.profile
                 {
                     mob.check_identity_model_move(&target.spec.identity, &profile.to)
@@ -2561,10 +2565,11 @@ impl IdentityGate {
                     update.authority_fields.clone().unwrap_or(labels_now),
                 ));
                 update_tools = update.tools_targets(&row_tool_overrides(&current.spec));
-                model_move = update
-                    .profile
-                    .as_ref()
-                    .map(|profile| (current.spec.identity, &profile.to));
+                if !current.configured
+                    && let Some(profile) = &update.profile
+                {
+                    model_move = Some((current.spec.identity, &profile.to));
+                }
                 update.change_classes()
             }
             RequestAction::Archive { identity, .. } | RequestAction::Unarchive { identity, .. } => {

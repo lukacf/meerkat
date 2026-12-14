@@ -78,7 +78,13 @@ used through its `rpc` subcommand.
 
 ## tsconfig Requirements
 
-The SDK is published as ESM (`"type": "module"` in package.json). Your project's `tsconfig.json` must use Node16 module resolution:
+The SDK ships as an ES module. The quick start uses top-level `await`:
+save it as `quick.mts`, or use `quick.ts` with `"type": "module"` in your
+project's `package.json`. With the Node16 settings below, a plain `.ts`
+file in a CommonJS package cannot use top-level `await`.
+
+For a new project, install the compiler and Node types with
+`npm install -D typescript@5 @types/node`. Use this `tsconfig.json`:
 
 ```json
 {
@@ -384,10 +390,14 @@ Returns the cached `Capability[]` collected during `connect()`.
 hasCapability(capabilityId: string): boolean
 ```
 
-Returns `true` if the given capability is `"Available"` in the runtime. Known capability IDs:
+For `"mob"`, returns `true` if the server advertised **either** `mob/create`
+or `mob/list` at initialization. This does not authorize a particular call.
+For other IDs, checks for `"Available"` in the cached capability report.
+`requireCapability` uses the same test. Known capability IDs:
 
 | Capability ID | Description |
 |---------------|-------------|
+| `"mob"` | Mob method discovery (see above) |
 | `"sessions"` | Session lifecycle (create/turn/list/read/archive) |
 | `"streaming"` | Real-time event streaming |
 | `"structured_output"` | JSON schema-based structured output extraction |

@@ -42,7 +42,11 @@ service APIs. For agents that run in the browser itself, use the
     You also need an API key for at least one LLM provider (e.g. `ANTHROPIC_API_KEY`).
   </Step>
   <Step title="Configure tsconfig">
-    The SDK is ESM. Your `tsconfig.json` must use Node16 module resolution:
+    The SDK ships as an ES module. Save the next example as `quick.mts`, or
+    use `quick.ts` with `"type": "module"` in your project’s `package.json`.
+    With the Node16 settings below, a plain `.ts` file in a CommonJS package
+    cannot use top-level `await`. If you need the compiler and Node types,
+    run `npm install -D typescript@5 @types/node`. Use this `tsconfig.json`:
 
     ```json
     {
@@ -170,7 +174,7 @@ Image-generation wire contracts are exported for integrations that inspect tool 
 | Method | Description |
 |--------|-------------|
 | `client.capabilities` | Read-only array of all `Capability` objects |
-| `client.hasCapability(id)` | Returns `true` if capability is `"Available"` |
+| `client.hasCapability(id)` | Checks for `"Available"`, except for [mob method discovery](#capabilities) |
 | `client.requireCapability(id)` | Throws `CapabilityUnavailableError` if unavailable |
 
 ### Session methods
@@ -1029,7 +1033,11 @@ await sub.close();
 
 ## Capabilities
 
-Capabilities are fetched automatically during `connect()`. Use them to guard code paths that depend on optional features.
+Capabilities are fetched automatically during `connect()`. For `"mob"`,
+`hasCapability` and `requireCapability` check the methods advertised at
+initialization instead of the capability report. Either `mob/create` or
+`mob/list` is enough. This does not mean every mob method is present or that
+the caller is authorized to use it.
 
 ```typescript
 // Read all capabilities

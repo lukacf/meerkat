@@ -1,4 +1,5 @@
 import React from "react";
+import { CONSOLE_REST_PATHS } from "../lib/contract";
 import { Button } from "../../../packages/console-components/src/panel-kit/button";
 
 export interface McpTokenOwner {
@@ -21,7 +22,7 @@ export function PersonalMcpToken({ baseUrl, callerScope }: McpTokenOwner): React
     const timer = setTimeout(() => setGrant({ expires_at: null }), Math.max(0, grant.expires_at * 1000 - Date.now()));
     return () => clearTimeout(timer);
   }, [grant]);
-  const endpoint = new URL(baseUrl + "/console/mcp", window.location.href);
+  const endpoint = new URL(baseUrl + CONSOLE_REST_PATHS.mcp, window.location.href);
   if (endpoint.origin !== window.location.origin || endpoint.username || endpoint.password ||
       endpoint.search || endpoint.hash || !callerScope ||
       (endpoint.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(endpoint.hostname))) return null;
@@ -35,7 +36,7 @@ export function PersonalMcpToken({ baseUrl, callerScope }: McpTokenOwner): React
     setError(false);
     setGrant(undefined);
     try {
-      const response = await fetch(endpoint.href + "/token", {
+      const response = await fetch(new URL(baseUrl + CONSOLE_REST_PATHS.mcpToken, window.location.href).href, {
         method: "POST", mode: "same-origin", credentials: "same-origin",
         redirect: "error", cache: "no-store", signal: controller.signal,
         headers: { "content-type": "application/json", "x-meerkat-console": "personal-mcp" },

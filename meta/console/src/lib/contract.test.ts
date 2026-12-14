@@ -105,6 +105,8 @@ test("console contract constants stay synchronized with docs/rct contract v0.6.0
   assert.equal(CONSOLE_REST_PATHS.timeline, schema.surfaces.rest.timeline.path);
   assert.equal(CONSOLE_REST_PATHS.legacySend, schema.surfaces.rest.legacy_send.path);
   assert.equal(CONSOLE_REST_PATHS.sendRecover, schema.surfaces.rest.send_recover.path);
+  assert.equal(CONSOLE_REST_PATHS.mcp, schema.surfaces.rest.mcp.path);
+  assert.equal(CONSOLE_REST_PATHS.mcpToken, schema.surfaces.rest.mcp_token.path);
   assert.equal(CONSOLE_REST_PATHS.mcpAppsResolve, schema.surfaces.rest.mcp_apps_resolve.path);
   assert.equal(CONSOLE_REST_PATHS.mcpAppsReadResource, schema.surfaces.rest.mcp_apps_read_resource.path);
   assert.equal(CONSOLE_REST_PATHS.mcpAppsCallTool, schema.surfaces.rest.mcp_apps_call_tool.path);
@@ -956,10 +958,15 @@ test("contract v0.6.0 places the mob of a request on each of the twelve console 
     "the twelve routes, each once",
   );
   assert.equal(taking.length, 12);
-  // A blob is the host's and is addressed by its id alone.
+  // Blobs use their own id. MCP addresses tools inside JSON-RPC, and the
+  // token route manages the signed-in person at the gateway.
   assert.deepEqual(
     routes.filter(([, route]) => route.mob_scope === undefined).map(([door]) => door),
-    [`GET ${CONSOLE_BLOB_PATH_PREFIX}{blob_id}`],
+    [
+      `GET ${CONSOLE_BLOB_PATH_PREFIX}{blob_id}`,
+      `POST ${CONSOLE_REST_PATHS.mcp}`,
+      `POST ${CONSOLE_REST_PATHS.mcpToken}`,
+    ],
   );
   for (const [door, route] of taking) {
     const inQuery = route.query_optional_fields?.includes(CONSOLE_MOB_ID_PARAM) === true;

@@ -63233,6 +63233,8 @@ var CONSOLE_REST_PATHS2 = {
   gatingStream: "/console/gating/stream",
   legacySend: "/console/send",
   sendRecover: "/console/send/recover",
+  mcp: "/console/mcp",
+  mcpToken: "/console/mcp/token",
   mcpAppsResolve: "/console/mcp-apps/resolve",
   mcpAppsReadResource: "/console/mcp-apps/read-resource",
   mcpAppsCallTool: "/console/mcp-apps/call-tool"
@@ -108295,7 +108297,7 @@ function PersonalMcpToken({ baseUrl, callerScope }) {
     const timer3 = setTimeout(() => setGrant({ expires_at: null }), Math.max(0, grant.expires_at * 1e3 - Date.now()));
     return () => clearTimeout(timer3);
   }, [grant]);
-  const endpoint = new URL(baseUrl + "/console/mcp", window.location.href);
+  const endpoint = new URL(baseUrl + CONSOLE_REST_PATHS2.mcp, window.location.href);
   if (endpoint.origin !== window.location.origin || endpoint.username || endpoint.password || endpoint.search || endpoint.hash || !callerScope || endpoint.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(endpoint.hostname)) return null;
   async function manage(action) {
     if (pending.current) return;
@@ -108306,7 +108308,7 @@ function PersonalMcpToken({ baseUrl, callerScope }) {
     setError(false);
     setGrant(void 0);
     try {
-      const response = await fetch(endpoint.href + "/token", {
+      const response = await fetch(new URL(baseUrl + CONSOLE_REST_PATHS2.mcpToken, window.location.href).href, {
         method: "POST",
         mode: "same-origin",
         credentials: "same-origin",
@@ -118478,7 +118480,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "790890443ba8".trim() : "";
+  const named = true ? "dc7d477a2958".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

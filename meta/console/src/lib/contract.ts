@@ -10,6 +10,8 @@ export const CONSOLE_REST_PATHS = {
   gatingStream: "/console/gating/stream",
   legacySend: "/console/send",
   sendRecover: "/console/send/recover",
+  mcp: "/console/mcp",
+  mcpToken: "/console/mcp/token",
   mcpAppsResolve: "/console/mcp-apps/resolve",
   mcpAppsReadResource: "/console/mcp-apps/read-resource",
   mcpAppsCallTool: "/console/mcp-apps/call-tool",

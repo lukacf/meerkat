@@ -35,6 +35,13 @@ them.
 
 ## [Unreleased]
 
+### Changed
+
+- Core and its SDKs advance together for the paired Meta Console release.
+  WorkGraph opens large lists of independent tasks in Cards and shows
+  large dependency graphs as a grouped overview. See the
+  [Meta changelog](meta/CHANGELOG.md) for the Console changes.
+
 ## [0.9.23] - 2026-12-12
 
 ### Breaking

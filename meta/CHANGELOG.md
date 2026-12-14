@@ -20,6 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   a mark to inspect individual turns or follow a handoff. **History**
   shows how many agents have been checked and lets you load the next
   group. **Roster** can show temporary helpers by parent agent.
+- New agent teams compiled from the Forge sources in this release use the
+  published Meta 0.9.23 runtime, its gateway archives and its model catalog.
+  Existing teams keep the runtime they were compiled for. This does not
+  change the published Forge package.
 - In the **Approvals** inbox, jump to a section and search or page through
   it without losing a draft answer. In **Schedules**, choose an hour in
   the week to see which jobs contribute to its count. The

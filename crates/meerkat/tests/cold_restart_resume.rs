@@ -640,6 +640,45 @@ mod tests {
                     &proposal,
                 )
                 .await;
+
+                #[cfg(feature = "session-compaction")]
+                {
+                    use meerkat_core::types::TranscriptUserRole;
+                    use meerkat_core::{Message, TranscriptRewriteSemantic};
+                    use meerkat_runtime::CompactionRequestReceipt;
+
+                    let has_summary = |session: &Session| {
+                        session.messages().iter().any(|message| {
+                            matches!(message, Message::User(user)
+                                if user.transcript_role == TranscriptUserRole::CompactionSummary)
+                        })
+                    };
+                    let before = owner.cite(&service, &reviewer, &proposal).await.unwrap();
+                    assert!(!has_summary(&owner.current(&service).await.document));
+                    assert_eq!(
+                        machine.request_compaction(&owner.session).await.unwrap(),
+                        CompactionRequestReceipt::Requested
+                    );
+                    run_prompt(&machine, &owner.session, "Continue the review.").await;
+
+                    // A request alone is not proof that the live session compacted.
+                    let compacted = owner.current(&service).await.document;
+                    assert!(has_summary(&compacted));
+                    let history = compacted.transcript_history_state().unwrap().unwrap();
+                    assert!(history.commits().any(|commit| {
+                        commit.selection.semantic() == TranscriptRewriteSemantic::Compaction
+                    }));
+                    let after = owner.cite(&service, &reviewer, &proposal).await.unwrap();
+                    assert_eq!(after, before);
+                    assert_eq!(after.instruction().revision.get(), 1);
+                    assert_eq!(after.words(), WORDS);
+                    assert_eq!(Some(&after.approval().id), ruled.ruling_id.as_ref());
+                    owner.read = None;
+                    assert!(matches!(
+                        owner.cite(&service, &reviewer, &proposal).await,
+                        Err(CitationError::Unavailable)
+                    ));
+                }
                 stand_down(&service, &machine).await;
                 (owner, proposal, ruled.ruling_id.unwrap())
             };

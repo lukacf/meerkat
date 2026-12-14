@@ -776,11 +776,13 @@ WORKGRAPH_RPC_CONTRACT_TYPES = [
     "WorkOrderIdParams",
     "WorkOrderRead",
     "WorkOrdersResult",
-    # The responsibility register's one read (`workgraph/register/read`):
+    # The responsibility register's two reads (history and fresh citation):
     # its request shape, the readback it answers and the error data of a
     # refused call. Like the order reads these are outside the fail-closed
     # parser closure: the SDKs read them with hand-written parsers
     # (`work_register.py`, `work-register.ts`).
+    "WorkRegisterCitation",
+    "WorkRegisterCiteParams",
     "WorkRegisterErrorData",
     "WorkRegisterReadParams",
     "WorkRegisterReadback",

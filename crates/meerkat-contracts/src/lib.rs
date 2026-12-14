@@ -774,6 +774,8 @@ pub use wire::{
     WorkOrderIdParams,
     WorkOrderRefusalNotOnWire,
     WorkOrdersResult,
+    WorkRegisterCitation,
+    WorkRegisterCiteParams,
     WorkRegisterErrorData,
     WorkRegisterReadParams,
     WorkRegisterRefusalNotOnWire,

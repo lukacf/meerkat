@@ -103,6 +103,9 @@ them.
   The citation distinguishes the proposer and the decision maker from the
   original speaker, who is unknown. A reply alone is not approval, and a
   changed or revoked instruction no longer matches the citation.
+  On a server with a host-bound principal and a session owner, the Python
+  and TypeScript SDKs can recheck a ruling against its work, topic and
+  current instruction using `workgraph/register/cite`.
 
 - Rust hosts can select a model for one store-owned agent through
   `meerkat_mob::CreatedIdentitySpec::with_model_override`. Read it with

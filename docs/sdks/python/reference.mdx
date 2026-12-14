@@ -330,6 +330,13 @@ a refused call (its `code` is closed: a code the SDK does not know raises
 `INVALID_RESPONSE`). The register is unstable: its names and shapes may
 change in any release.
 
+`cite_workgraph_instruction` rechecks an approved instruction against its
+current source. Pass the named arguments `responsibility_id`, `proposal_id`,
+`ruling_id`, `work_id`, `topic`, `namespace` and `key`. On a host with a
+bound principal and an instruction reader, `WorkRegisterCitation.words`
+holds the exact operator text. The decision's statement is separate. See
+[the citation read](/api/rpc#workgraph/register/cite) for access requirements.
+
 ## Session runtime input helpers
 
 Immediate creation and turn methods accept host-owned context separately from

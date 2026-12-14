@@ -3267,6 +3267,13 @@ impl MethodRouter {
                 })
                 .await
             }
+            #[cfg(feature = "workgraph")]
+            "workgraph/register/cite" => {
+                routed_arm(|| {
+                    handlers::workgraph::handle_register_cite(id, params, self.runtime.clone())
+                })
+                .await
+            }
             "workgraph/register/read" => {
                 routed_arm(|| {
                     handlers::workgraph::handle_register_read(id, params, self.runtime.clone())

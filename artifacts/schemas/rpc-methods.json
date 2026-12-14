@@ -1228,6 +1228,12 @@
       "name": "session/guidance_status",
       "params_type": "SessionGuidanceStatusParams",
       "result_type": "SessionGuidanceStatusResult"
+    },
+    {
+      "description": "Recheck approved operator words against their source, work and topic",
+      "name": "workgraph/register/cite",
+      "params_type": "WorkRegisterCiteParams",
+      "result_type": "WorkRegisterCitation"
     }
   ],
   "notifications": [

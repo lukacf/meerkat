@@ -3,8 +3,8 @@
 The responsibility register records who answers for a piece of work and what
 stands decided about it: the responsible party and the parties before it,
 what was delegated, who is consulted or informed, who may decide, the
-proposals put to the decider and its rulings. The RPC serves one register
-method, the readback (``workgraph/register/read``), made for the party the
+proposals put to the decider and its rulings. The RPC serves history and fresh
+citation reads, made for the party the
 HOST bound on the server: a party reads a responsibility it takes part in
 and no other. No request names the party. The read is served where a host
 binds one; a plain ``rkat-rpc`` binds none and refuses ``actor_required``.
@@ -31,6 +31,8 @@ A readback is checked on read.
 
 from __future__ import annotations
 
+import hashlib
+import re
 from typing import Any, cast
 
 from .generated.types import (
@@ -44,6 +46,8 @@ from .generated.types import (
     WorkProposal,
     WorkProposalAnswer,
     WorkProposalState,
+    WorkRegisterCitation,
+    WorkRegisterCiteParams,
     WorkRegisterReadback,
     WorkRegisterRefusalCode,
     WorkRegisterRole,
@@ -305,6 +309,64 @@ def _delegation(value: Any, context: str) -> WorkDelegationRead:
         responsible=parse_work_order_party(
             data.get("responsible"), f"{context}.responsible"
         ),
+    )
+
+
+def parse_work_register_citation(
+    value: Any, request: WorkRegisterCiteParams
+) -> WorkRegisterCitation:
+    """Check the approved work, topic, slot, origin and verbatim UTF-8 bytes."""
+    context = "WorkRegisterCitation"
+    data = _object(value, context)
+    approval = _ruling(data.get("approval"), f"{context}.approval")
+    proposer = _actor(data.get("proposed_by"), f"{context}.proposed_by")
+    words = _string(data, "words", context)
+    try:
+        body = words.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise _invalid(context, "invalid UTF-8 text") from exc
+    revision = _string(data, "revision", context)
+    session = _string(data, "session_id", context)
+    if (
+        not re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", session)
+        or not approval.grant.reference.strip()
+        or not re.fullmatch(r"[1-9][0-9]{0,19}", revision)
+        or int(revision) > 2**64 - 1
+        or _string(data, "namespace", context) != request.namespace
+        or _string(data, "key", context) != request.key
+        or _count(data, "body_bytes", context) != len(body)
+        or _string(data, "content_sha256", context)
+        != "sha256:" + hashlib.sha256(body).hexdigest()
+        or data.get("original_speaker") != "unavailable"
+        or proposer.source != "host_principal"
+        or proposer.party["kind"] != "local"
+        or proposer.party["key"].kind != "principal"
+        or proposer.party.get("seat") is not None
+        or approval.id != request.ruling_id
+        or approval.proposal != request.proposal_id
+        or approval.responsibility != request.responsibility_id
+        or approval.affects != [request.work_id]
+        or request.topic not in approval.scope
+        or approval.state != "operative"
+        or approval.verdict != "approved"
+        or approval.superseded_by is not None
+        or approval.exceptions
+    ):
+        raise _invalid(
+            context,
+            "expected current, unconditional approval of the requested instruction",
+        )
+    return WorkRegisterCitation(
+        session_id=session,
+        namespace=request.namespace,
+        key=request.key,
+        revision=revision,
+        content_sha256=data["content_sha256"],
+        body_bytes=len(body),
+        words=words,
+        proposed_by=proposer,
+        approval=approval,
+        original_speaker="unavailable",
     )
 
 

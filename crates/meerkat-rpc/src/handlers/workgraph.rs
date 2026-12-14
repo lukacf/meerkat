@@ -500,9 +500,9 @@ async fn order_list_response(
 }
 
 // ---------------------------------------------------------------------------
-// The responsibility register: `workgraph/register/read`.
+// The responsibility register: `workgraph/register/read` and `workgraph/register/cite`.
 //
-// ONE READ, made for the party the HOST bound on the register service. A
+// Both reads are for the party the HOST bound on the register service. A
 // readback answers a party that takes part in a responsibility and nobody
 // else, so the service needs a bound party
 // (`WorkRegisterService::bound_to`), and no request field can name one.
@@ -524,6 +524,7 @@ async fn order_list_response(
 // no party: it answers the refusal the service itself gives an unbound
 // caller, `actor_required`, and reads nothing. No stock host binds one.
 //
+// Citation additionally needs a source owner and a host principal.
 // Nothing else of the register is an RPC method: no input (open, delegate,
 // name, bind a decider, propose, answer, rule, take over), no list and no
 // succession read. Those go through the agent tools.
@@ -625,6 +626,55 @@ async fn register_read_response(
             format!("failed to serialize the register readback: {serialize_error}"),
         ),
         Err(error) => map_work_register_error(id, error),
+    }
+}
+
+/// Read exact words from a host-authorized session. Missing authority,
+/// an unavailable source, a stale citation and an unrelated decision
+/// disclose neither the source nor which component failed the check.
+#[cfg(feature = "workgraph")]
+pub async fn handle_register_cite(
+    id: Option<RpcId>,
+    params: Option<&RawValue>,
+    runtime: Arc<SessionRuntime>,
+) -> RpcResponse {
+    use meerkat::WorkInstructionCitationError as CitationError;
+    use meerkat_contracts::{WorkRegisterCitation, WorkRegisterCiteParams};
+
+    let request: WorkRegisterCiteParams = match parse_params(params) {
+        Ok(request) => request,
+        Err(response) => return response.with_id(id),
+    };
+    let Some(service) = runtime.work_register_service() else {
+        return work_register_refusal_response(id, WorkRegisterRefusal::ActorRequired);
+    };
+    let slot = meerkat_core::InstructionSlot {
+        namespace: request.namespace.clone(),
+        key: request.key.clone(),
+    };
+    let citation = match service
+        .cite_current_operator_instruction(&slot, &request.responsibility_id, &request.proposal_id)
+        .await
+    {
+        Ok(citation) => WorkRegisterCitation::checked(&request, &citation),
+        Err(
+            CitationError::HostPrincipalRequired
+            | CitationError::Register(WorkRegisterError::Refused(WorkRegisterRefusal::ActorRequired)),
+        ) => {
+            return work_register_refusal_response(id, WorkRegisterRefusal::ActorRequired);
+        }
+        Err(CitationError::Register(WorkRegisterError::Graph(_))) => {
+            return RpcResponse::error(
+                id,
+                error::INTERNAL_ERROR,
+                "the register could not verify the citation",
+            );
+        }
+        Err(_) => None,
+    };
+    match citation {
+        Some(document) => RpcResponse::success(id, document),
+        None => work_register_refusal_response(id, WorkRegisterRefusal::ResponsibilityNotFound),
     }
 }
 

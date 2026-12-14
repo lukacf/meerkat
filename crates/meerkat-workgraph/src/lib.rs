@@ -211,8 +211,9 @@ pub use order_store::{
 };
 pub use register::*;
 pub use register_service::{
-    WorkInstructionCitation, WorkInstructionCitationError, WorkInstructionSource,
-    WorkInstructionSpeaker, WorkRegisterHostAnswer, WorkRegisterHostFacts, WorkRegisterService,
+    WorkInstructionCitation, WorkInstructionCitationError, WorkInstructionReader,
+    WorkInstructionSource, WorkInstructionSpeaker, WorkRegisterHostAnswer, WorkRegisterHostFacts,
+    WorkRegisterService,
 };
 pub use register_store::{
     MemoryWorkRegisterStore, WorkProposalCommitment, WorkRegisterCommitHold,

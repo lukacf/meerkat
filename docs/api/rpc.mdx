@@ -298,6 +298,7 @@ of this full catalog.
 | `workgraph/waits` | WorkGraph | `WorkWaitStatusRequest` | `WorkWaitStatusPage` | Read how waits and their wakes stand (workgraph feature) |
 | `workgraph/orders/get` | WorkGraph | `WorkOrderIdParams` | `WorkOrderRead` | Read one work order of the party the host bound (workgraph feature) |
 | `workgraph/orders/list` | WorkGraph | `WorkOrderFilter` | `WorkOrdersResult` | List the work orders of the party the host bound (workgraph feature) |
+| `workgraph/register/cite` | WorkGraph | `WorkRegisterCiteParams` | `WorkRegisterCitation` | Verify the current operator instruction behind a ruling (workgraph feature) |
 | `workgraph/register/read` | WorkGraph | `WorkRegisterReadParams` | `WorkRegisterReadback` | Read one responsibility of the register as the party the host bound (workgraph feature) |
 | `comms/send` | Comms | `CommsSendParams` | `CommsSendResult` | Dispatch a comms command to a session |
 | `comms/peers` | Comms | `CommsPeersParams` | `CommsPeersResult` | List discoverable peers (comms feature) |
@@ -4592,10 +4593,10 @@ filter field the server does not know is `INVALID_PARAMS`.
 The responsibility register records who answers for a work item and what
 stands decided about it (see the
 [WorkGraph reference](/reference/workgraph-reference#responsibility-register)).
-It is unstable while it is built. The RPC names one method of it, the
-readback: `workgraph/register/read`.
+It is unstable while it is built. Use `workgraph/register/read` to read
+history and `workgraph/register/cite` to recheck an approved instruction.
 
-- **One read, nothing else.** Opening a responsibility, delegating, naming
+- **Read only.** Opening a responsibility, delegating, naming
   a participant, binding a decider, proposing, answering, ruling and taking
   over are not RPC methods, and neither is a list of responsibilities or
   the succession read. Register inputs are made through the agent tools.
@@ -4603,8 +4604,7 @@ readback: `workgraph/register/read`.
   the responsibility (its responsible party, its decider, a consulted or an
   informed participant) and nobody else. The party is the one the host
   bound on the server's register service. No request field, header or
-  connection can name or change it: a request that carries any field other
-  than the two below is `INVALID_PARAMS`.
+  connection can name or change it. Each method rejects unknown parameters.
 - **The binding is the server's.** A host binds a register service on the
   server (`SessionRuntime::set_work_register_service` in `meerkat-rpc`,
   host code only), and every connection of that server then reads as that
@@ -4820,6 +4820,46 @@ on a responsibility this one was delegated under carries `inherited_from`.
 `superseded` holds every replaced ruling as it was ruled, with
 `superseded_by`. `delegated` lists the work delegated under the
 responsibility. A list with no entry is left out.
+
+### workgraph/register/cite
+
+Use this read to check a particular ruling before relying on the operator's
+exact words. The host must bind the register to a participating principal
+and install a `WorkInstructionReader` with `with_instruction_reader`. A
+plain `rkat-rpc` has neither binding and returns `actor_required`.
+
+Pass all seven fields of `WorkRegisterCiteParams`. The namespace and key
+name a session instruction slot. The host resolves its current session.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 42,
+  "method": "workgraph/register/cite",
+  "params": {
+    "responsibility_id": "resp_01a22f26-03b4-708c-980b-9eb8ff77b8ee",
+    "proposal_id": "proposal_01a22f26-03b4-708c-980b-9ebb225e7c32",
+    "ruling_id": "ruling_01a22f26-03b4-708c-980b-9ebc9348c3c8",
+    "work_id": "work_01a22f26-03b3-7462-bdbc-90f00ab7efd4",
+    "topic": "release.cut",
+    "namespace": "release",
+    "key": "notes"
+  }
+}
+```
+
+The ruling in the history example has an exception, so it cannot supply a
+citation. Only an unconditional, operative approval of the host's source
+proposal qualifies. A successful `WorkRegisterCitation` includes `words`,
+their UTF-8 byte count and SHA-256 digest, the slot and decimal revision,
+the source session ID, `proposed_by` and the full `approval`. The original
+speaker is `unavailable`. A statement by the decider can differ from the
+operator's words.
+
+The host rechecks access on every call. A missing source, lost access,
+pending change, revocation, mismatch or supersession gives the same
+`responsibility_not_found` refusal. No call follows a newer ruling. A
+citation grants no permission to perform an action.
 
 ## Live channel methods
 

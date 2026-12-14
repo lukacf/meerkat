@@ -21,7 +21,6 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-
 from meerkat import (
     WORK_REGISTER_REFUSAL_CODES,
     MeerkatClient,
@@ -35,9 +34,9 @@ from meerkat import (
     WorkRulingException,
     parse_work_register_readback,
     parse_work_register_refusal,
+    work_register,
     work_register_refusal,
 )
-from meerkat import work_register
 
 INCARNATION = "0190a7c8-1111-4222-8333-444455556666"
 WORK_ID = "work_01a22f26-03b3-7462-bdbc-90f00ab7efd4"
@@ -703,9 +702,90 @@ def test_the_closed_vocabularies_are_the_schemas() -> None:
 
 
 def test_the_client_has_no_register_input_wrapper() -> None:
-    """The readback is the one register method of the public RPC, so the
-    client names nothing else of the register."""
+    """The public RPC serves register history and fresh citations only."""
     register_methods = sorted(
-        name for name in dir(MeerkatClient) if "workgraph_register" in name
+        name for name in dir(MeerkatClient)
+        if "workgraph_register" in name or "workgraph_instruction" in name
     )
-    assert register_methods == ["read_workgraph_register"]
+    assert register_methods == ["cite_workgraph_instruction", "read_workgraph_register"]
+
+
+def citation() -> tuple[dict[str, str], dict[str, Any]]:
+    import hashlib
+
+    words = "  Keep café labels.\nDo not send.  "
+    approval = readback()["operative"][0]["ruling"]
+    del approval["exceptions"]
+    request = {
+        "responsibility_id": RESPONSIBILITY_ID,
+        "proposal_id": SECOND_PROPOSAL_ID,
+        "ruling_id": SECOND_RULING_ID,
+        "work_id": WORK_ID,
+        "topic": "release.cut",
+        "namespace": "release",
+        "key": "notes",
+    }
+    return request, {
+        "session_id": "0190a7c8-0000-7000-8000-000000000001",
+        "namespace": "release",
+        "key": "notes",
+        "revision": "18446744073709551615",
+        "original_speaker": "unavailable",
+        "content_sha256": "sha256:" + hashlib.sha256(words.encode()).hexdigest(),
+        "body_bytes": len(words.encode()),
+        "words": words,
+        "approval": approval,
+        "proposed_by": {
+            "party": {"kind": "local", "key": {"id": "office", "kind": "principal"}},
+            "source": "host_principal",
+        },
+    }
+
+
+@pytest.mark.asyncio
+async def test_citation_rechecks_the_exact_words_and_ruling() -> None:
+    request, doc = citation()
+    client, calls = fake_client({"workgraph/register/cite": doc})
+    result = await client.cite_workgraph_instruction(**request)
+    assert calls == [("workgraph/register/cite", request)]
+    assert result.words == doc["words"] != result.approval.statement
+    assert result.body_bytes == len(result.words.encode())
+    assert result.revision == doc["revision"]
+    assert result.original_speaker == "unavailable"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "value"),
+    [
+        (("session_id",), "not-a-session"),
+        (("approval", "grant", "reference"), ""),
+        (("approval", "responsibility"), PARENT_RESPONSIBILITY_ID),
+        (("approval", "proposal"), FIRST_PROPOSAL_ID),
+        (("approval", "id"), FIRST_RULING_ID),
+        (("approval", "state"), "superseded"),
+        (("approval", "superseded_by"), FIRST_RULING_ID),
+        (("approval", "exceptions"), [{"text": "Except today."}]),
+        (("approval", "verdict"), "rejected"),
+        (("approval", "scope"), ["another.topic"]),
+        (("approval", "affects"), [WORK_ID, CHILD_WORK_ID]),
+        (("proposed_by", "source"), "mob_member"),
+        (("proposed_by", "party", "key", "kind"), "agent"),
+        (("original_speaker",), "office"),
+        (("namespace",), "ops"),
+        (("key",), "today"),
+        (("revision",), "18446744073709551616"),
+        (("revision",), "0"),
+        (("words",), "Keep labels."),
+        (("body_bytes",), 1),
+        (("content_sha256",), "sha256:" + "0" * 64),
+    ],
+)
+async def test_citation_refuses_mismatched_authority_or_text(
+    path: tuple[str, ...], value: Any
+) -> None:
+    request, doc = citation()
+    client, _ = fake_client({"workgraph/register/cite": altered(doc, path, value)})
+    with pytest.raises(MeerkatError) as exc:
+        await client.cite_workgraph_instruction(**request)
+    assert exc.value.code == "INVALID_RESPONSE"

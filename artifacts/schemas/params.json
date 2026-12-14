@@ -54994,6 +54994,63 @@
     "title": "WorkOrderIdParams",
     "type": "object"
   },
+  "WorkRegisterCiteParams": {
+    "$defs": {
+      "WorkDecisionTopic": {
+        "description": "One topic a decision can be about, as the host names it. Core\ncompares topics for equality and never reads a meaning from one.",
+        "type": "string"
+      },
+      "WorkProposalId": {
+        "description": "Identity of one proposal within its realm and namespace. Minted by\nthe service when the proposal commits.",
+        "type": "string"
+      },
+      "WorkResponsibilityId": {
+        "description": "Identity of one responsibility within its realm and namespace.\nMinted by the service when the responsibility is opened or\ndelegated; a caller never chooses it.",
+        "type": "string"
+      },
+      "WorkRulingId": {
+        "description": "Identity of one ruling within its realm and namespace. Minted by the\nservice when the ruling commits.",
+        "type": "string"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Check one specific ruling against its work, topic and operator slot.\nThe host alone identifies the authenticated reader and source session.",
+    "properties": {
+      "key": {
+        "type": "string"
+      },
+      "namespace": {
+        "type": "string"
+      },
+      "proposal_id": {
+        "$ref": "#/$defs/WorkProposalId"
+      },
+      "responsibility_id": {
+        "$ref": "#/$defs/WorkResponsibilityId"
+      },
+      "ruling_id": {
+        "$ref": "#/$defs/WorkRulingId"
+      },
+      "topic": {
+        "$ref": "#/$defs/WorkDecisionTopic"
+      },
+      "work_id": {
+        "type": "string"
+      }
+    },
+    "required": [
+      "responsibility_id",
+      "proposal_id",
+      "ruling_id",
+      "work_id",
+      "topic",
+      "namespace",
+      "key"
+    ],
+    "title": "WorkRegisterCiteParams",
+    "type": "object"
+  },
   "WorkRegisterReadParams": {
     "$defs": {
       "WorkResponsibilityId": {

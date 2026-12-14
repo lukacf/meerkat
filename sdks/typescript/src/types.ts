@@ -1706,8 +1706,8 @@ export type {
   WorkOrdersResult,
 } from "./generated/types.js";
 
-// Generated wire types for the responsibility register's read
-// (`workgraph/register/read`). The hand-written readers that check them are
+// Generated register wire types for history and citation.
+// The hand-written readers that check them are
 // in `./work-register.ts`.
 export type {
   WireWorkRegisterRefusal,
@@ -1724,6 +1724,8 @@ export type {
   WorkProposalState,
   WorkRegisterErrorData,
   WorkRegisterReadParams,
+  WorkRegisterCitation,
+  WorkRegisterCiteParams,
   WorkRegisterReadback,
   WorkRegisterRefusalCode,
   WorkRegisterRole,

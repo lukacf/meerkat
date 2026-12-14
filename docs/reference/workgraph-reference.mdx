@@ -3273,7 +3273,7 @@ that stands on a host answer. A tool call is run with
 `WorkRegisterToolError` (`Refused(WorkRegisterRefusal)` or the WorkGraph
 tool error).
 
-The public RPC has one register method, the readback:
+The public RPC serves two reads. For history,
 [`workgraph/register/read`](/api/rpc#register-readback) answers the
 party the host bound on the server the document `workgraph_register_read`
 answers it, with the same two ways to name the responsibility, and the
@@ -3288,6 +3288,51 @@ part, until the host binds the member's present seat
 are the server's names for the same reads). No RPC method, REST
 route or SDK wrapper makes a register input, lists responsibilities or
 reads a succession.
+
+### Cite the instruction behind a decision
+
+A Rust host can propose a current, applied session instruction using
+`WorkRegisterService::propose_operator_instruction`. The source owner
+implements `WorkInstructionSource`. Its `for_proposal` decision must
+authorize sharing the words with all readers of that responsibility.
+Those words stay in ordinary proposal history even if the owner later
+withdraws permission to read the source.
+
+Keep the responsibility, proposal and ruling IDs with the work, topic and
+instruction slot. To recheck them, use
+[`workgraph/register/cite`](/api/rpc#workgraph/register/cite). A server
+binds a single authenticated principal and installs a
+`WorkInstructionReader` on that register service. Its `open` method must
+resolve the current committed session for each read and keep it current
+until the operation finishes. The source owner's `for_citation` decision
+separately authorizes reading that session for this citation. A register
+role alone cannot provide that access.
+
+For example, a Rust host with an authenticated `principal`, an existing
+`register` and a source owner `reader` can bind one server as follows.
+Every caller of this server must be that principal.
+
+```rust
+let actor = meerkat::WorkActor::host_principal(principal)?;
+let service = register.bound_to(actor).with_instruction_reader(reader);
+runtime.set_work_register_service(Some(service));
+```
+
+A Rust caller with the same service can use
+`cite_current_operator_instruction(&slot, &responsibility_id, &proposal_id)`.
+Check the returned approval's ID, affected work and scope against the
+decision you intended to cite. The RPC performs those checks for its caller.
+For the proposal time and participants’ interpretations, look up that
+proposal ID in the register history. The proposal time records when the
+principal filed those words. The original speaker and time of authorship
+remain unknown.
+
+The register checks the exact source commitment and an operative approval
+without exceptions. It rejects ordinary proposals with matching prose,
+answers without approval and instructions with pending replacements or
+revocations. The register and session have separate stores. A citation
+describes one point in time and confers no authority. It neither identifies
+the original speaker nor automatically delivers a decision to an agent.
 
 ### Mob host answers
 

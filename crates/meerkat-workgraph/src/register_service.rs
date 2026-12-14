@@ -362,6 +362,28 @@ pub trait WorkInstructionSource: Sync {
     ) -> Option<&Session>;
 }
 
+/// Obtain a fresh source for a service that outlives one request. The host
+/// owns the mapping to a committed session. Do not accept caller-supplied
+/// words, a session ID, or an actor. Return `None` if this principal's
+/// access or the current session cannot be established. Keep the session
+/// and authorization current until the returned guard is dropped. The
+/// guard's [`WorkInstructionSource::for_citation`] also checks the exact
+/// scoped read before handing the session to the register.
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+pub trait WorkInstructionReader: Send + Sync {
+    /// Open one read for the server's host-bound principal.
+    async fn open(
+        &self,
+        principal: &WorkOwnerKey,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        responsibility: &WorkResponsibilityId,
+        proposal: &WorkProposalId,
+        slot: &InstructionSlot,
+    ) -> Option<Arc<dyn WorkInstructionSource + Send>>;
+}
+
 /// Original authorship as recorded by the operator instruction itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -493,6 +515,7 @@ pub struct WorkRegisterService {
     store: Arc<dyn WorkRegisterStore>,
     actor: Option<WorkActor>,
     host: Option<Arc<dyn WorkRegisterHostFacts>>,
+    instruction_reader: Option<Arc<dyn WorkInstructionReader>>,
 }
 
 impl WorkRegisterService {
@@ -504,6 +527,7 @@ impl WorkRegisterService {
             store,
             actor: None,
             host: None,
+            instruction_reader: None,
         }
     }
 
@@ -2273,6 +2297,45 @@ impl WorkRegisterService {
         work: &WorkItemId,
     ) -> Result<WorkRegisterReadback, WorkRegisterError> {
         self.readback_for_work(work).await
+    }
+
+    /// Allow fresh instruction reads through a host-supplied source owner.
+    /// No reader is installed by default. This grants no register role or
+    /// right to share an instruction.
+    #[must_use]
+    pub fn with_instruction_reader(mut self, reader: Arc<dyn WorkInstructionReader>) -> Self {
+        self.instruction_reader = Some(reader);
+        self
+    }
+
+    /// Recheck the recorded instruction against the source owner for
+    /// this request. Never turn the historical proposal alone into a
+    /// citation, even if the decision is still operative.
+    pub async fn cite_current_operator_instruction(
+        &self,
+        slot: &InstructionSlot,
+        responsibility: &WorkResponsibilityId,
+        proposal: &WorkProposalId,
+    ) -> Result<WorkInstructionCitation, WorkInstructionCitationError> {
+        let principal = self.instruction_principal()?;
+        let (realm, namespace) = self.scope()?;
+        let reader = self
+            .instruction_reader
+            .as_ref()
+            .ok_or(WorkInstructionCitationError::Unavailable)?;
+        let source = reader
+            .open(
+                principal,
+                &realm,
+                &namespace,
+                responsibility,
+                proposal,
+                slot,
+            )
+            .await
+            .ok_or(WorkInstructionCitationError::Unavailable)?;
+        self.cite_operator_instruction(source.as_ref(), slot, responsibility, proposal)
+            .await
     }
 
     /// Resolve a proposal on this responsibility for a participating host

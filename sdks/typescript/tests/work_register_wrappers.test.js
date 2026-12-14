@@ -16,6 +16,7 @@
  */
 
 import { describe, it } from "node:test";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -572,10 +573,73 @@ describe("register refusals", () => {
 });
 
 describe("the public RPC serves the register's readback and no register input", () => {
-  it("the client names the one read and nothing else of the register", () => {
+  it("the client names the two reads and nothing else of the register", () => {
     const registerMethods = Object.getOwnPropertyNames(MeerkatClient.prototype)
-      .filter((name) => name.includes("WorkGraphRegister"))
+      .filter((name) => name.includes("WorkGraphRegister") || name.includes("WorkGraphInstruction"))
       .sort();
-    assert.deepEqual(registerMethods, ["readWorkGraphRegister"]);
+    assert.deepEqual(registerMethods, ["citeWorkGraphInstruction", "readWorkGraphRegister"]);
   });
+});
+
+describe("fresh operator citation", () => {
+  const request = {
+    responsibility_id: RESPONSIBILITY_ID, proposal_id: SECOND_PROPOSAL_ID,
+    ruling_id: SECOND_RULING_ID, work_id: WORK_ID, topic: "release.cut",
+    namespace: "release", key: "notes",
+  };
+  function citation() {
+    const words = "  Keep café labels.\nDo not send.  ";
+    const approval = readback().operative[0].ruling;
+    delete approval.exceptions;
+    return {
+      session_id: "0190a7c8-0000-7000-8000-000000000001",
+      namespace: "release", key: "notes", revision: "18446744073709551615",
+      original_speaker: "unavailable",
+      content_sha256: "sha256:" + createHash("sha256").update(words).digest("hex"),
+      body_bytes: Buffer.byteLength(words), words, approval,
+      proposed_by: {
+        party: { kind: "local", key: { id: "office", kind: "principal" } },
+        source: "host_principal",
+      },
+    };
+  }
+
+  it("pins the decision and slot without forwarding identity or words", async () => {
+    const doc = citation();
+    const { client, calls } = fakeClient({ "workgraph/register/cite": doc });
+    const result = await client.citeWorkGraphInstruction({ ...request, actor: "someone", words: "forged" });
+    assert.deepEqual(calls, [["workgraph/register/cite", request]]);
+    assert.deepEqual(result, doc);
+    assert.notEqual(result.words, result.approval.statement);
+  });
+
+  for (const [path, value] of [
+    [["session_id"], "not-a-session"],
+    [["approval", "grant", "reference"], ""],
+    [["approval", "responsibility"], PARENT_RESPONSIBILITY_ID],
+    [["approval", "proposal"], FIRST_PROPOSAL_ID],
+    [["approval", "id"], FIRST_RULING_ID],
+    [["approval", "state"], "superseded"],
+    [["approval", "superseded_by"], FIRST_RULING_ID],
+    [["approval", "exceptions"], [{ text: "Except today." }]],
+    [["approval", "verdict"], "rejected"],
+    [["approval", "scope"], ["another.topic"]],
+    [["approval", "affects"], [WORK_ID, CHILD_WORK_ID]],
+    [["proposed_by", "source"], "mob_member"],
+    [["proposed_by", "party", "key", "kind"], "agent"],
+    [["original_speaker"], "office"],
+    [["namespace"], "ops"],
+    [["key"], "today"],
+    [["revision"], "18446744073709551616"],
+    [["revision"], "0"],
+    [["words"], "Keep labels."],
+    [["body_bytes"], 1],
+    [["content_sha256"], "sha256:" + "0".repeat(64)],
+  ]) {
+    it("refuses mismatched " + path.join("."), async () => {
+      const doc = altered(citation(), path, value);
+      const { client } = fakeClient({ "workgraph/register/cite": doc });
+      await assert.rejects(client.citeWorkGraphInstruction(request), invalidResponse);
+    });
+  }
 });

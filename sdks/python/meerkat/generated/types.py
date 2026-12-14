@@ -6148,6 +6148,36 @@ orders, newest first, each as that reader may have it."""
 
 
 @dataclass
+class WorkRegisterCitation:
+    """A point-in-time citation of the exact operator words. An instruction
+does not identify the original speaker. Neither the proposer nor the
+deciding party can be substituted for that person. This grants nothing."""
+    approval: WorkRuling
+    body_bytes: int
+    content_sha256: str
+    key: str
+    namespace: str
+    original_speaker: str
+    proposed_by: WorkActorRecord
+    revision: str
+    session_id: str
+    words: str
+
+
+@dataclass
+class WorkRegisterCiteParams:
+    """Check one specific ruling against its work, topic and operator slot.
+The host alone identifies the authenticated reader and source session."""
+    key: str
+    namespace: str
+    proposal_id: WorkProposalId
+    responsibility_id: WorkResponsibilityId
+    ruling_id: WorkRulingId
+    topic: WorkDecisionTopic
+    work_id: str
+
+
+@dataclass
 class WorkRegisterErrorData:
     """The `data` of a JSON-RPC error that refuses a register call: the
 refusal as a caller may see it, whose `code` is the stable error code

@@ -502,6 +502,7 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         // see with the error data that carries it. A register input, its
         // receipt and the ledger entry have no schema here: the RPC makes
         // no register input.
+        "WorkRegisterCitation": schema_for!(crate::wire::WorkRegisterCitation),
         "WorkRegisterReadback": schema_for!(meerkat_workgraph::WorkRegisterReadback),
         "WireWorkRegisterRefusal": schema_for!(crate::wire::WireWorkRegisterRefusal),
         "WorkRegisterErrorData": schema_for!(crate::wire::WorkRegisterErrorData),
@@ -993,6 +994,7 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "WorkGraphEventFilter": schema_for!(meerkat_workgraph::WorkGraphEventFilter),
         "WorkOrderIdParams": schema_for!(crate::wire::WorkOrderIdParams),
         "WorkOrderFilter": schema_for!(meerkat_workgraph::WorkOrderFilter),
+        "WorkRegisterCiteParams": schema_for!(crate::wire::WorkRegisterCiteParams),
         "WorkRegisterReadParams": schema_for!(crate::wire::WorkRegisterReadParams),
     });
     write_pretty_json(output_dir.join("params.json"), &params)?;
@@ -3468,6 +3470,7 @@ mod tests {
         let params = read("params.json");
 
         for expected in [
+            "WorkRegisterCitation",
             "WorkRegisterReadback",
             "WireWorkRegisterRefusal",
             "WorkRegisterErrorData",
@@ -3476,6 +3479,23 @@ mod tests {
                 wire_types.get(expected).is_some(),
                 "missing register wire schema {expected}"
             );
+        }
+        let cite = &params["WorkRegisterCiteParams"];
+        assert_eq!(cite["additionalProperties"], false);
+        let fields = cite["properties"].as_object().unwrap();
+        let required = cite["required"].as_array().unwrap();
+        assert_eq!(fields.len(), 7);
+        assert_eq!(required.len(), 7);
+        for name in [
+            "key",
+            "namespace",
+            "proposal_id",
+            "responsibility_id",
+            "ruling_id",
+            "topic",
+            "work_id",
+        ] {
+            assert!(fields.contains_key(name) && required.iter().any(|key| key == name));
         }
         let read_params = &params["WorkRegisterReadParams"];
         assert_eq!(

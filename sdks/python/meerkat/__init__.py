@@ -72,6 +72,7 @@ from .work_orders import (
 )
 from .work_register import (
     WORK_REGISTER_REFUSAL_CODES,
+    parse_work_register_citation,
     parse_work_register_readback,
     parse_work_register_refusal,
     work_register_refusal,
@@ -511,6 +512,8 @@ from .types import (
     WorkProposal,
     WorkProposalAnswer,
     WorkProposalState,
+    WorkRegisterCitation,
+    WorkRegisterCiteParams,
     WorkRegisterReadback,
     WorkRegisterReadParams,
     WorkRegisterRefusalCode,
@@ -732,6 +735,8 @@ __all__ = [
     "WorkProposal",
     "WorkProposalAnswer",
     "WorkProposalState",
+    "WorkRegisterCitation",
+    "WorkRegisterCiteParams",
     "WorkRegisterReadback",
     "WorkRegisterReadParams",
     "WorkRegisterRefusalCode",
@@ -744,6 +749,7 @@ __all__ = [
     "WorkRulingRead",
     "WorkRulingState",
     "WorkVerdict",
+    "parse_work_register_citation",
     "parse_work_register_readback",
     "parse_work_register_refusal",
     "work_register_refusal",

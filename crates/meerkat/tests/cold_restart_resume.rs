@@ -357,6 +357,7 @@ mod tests {
 
         // Host permissions, independent of the register. No transcript, words or
         // decision are kept here. This host serializes its writes and reads.
+        #[derive(Clone)]
         struct Owner {
             session: SessionId,
             responsibility: WorkResponsibilityId,
@@ -364,12 +365,12 @@ mod tests {
             read: Option<(WorkOwnerKey, WorkProposalId)>,
         }
 
-        struct Current<'a> {
-            owner: &'a Owner,
+        struct Current {
+            owner: Owner,
             document: Session,
         }
 
-        impl WorkInstructionSource for Current<'_> {
+        impl WorkInstructionSource for Current {
             fn for_proposal(
                 &self,
                 principal: &WorkOwnerKey,
@@ -408,10 +409,41 @@ mod tests {
             }
         }
 
+        // A service that remains bound across calls must reopen the
+        // committed session every time, even if its read policy is fixed.
+        struct SourceReader {
+            owner: Owner,
+            service: Arc<Service>,
+        }
+
+        #[async_trait::async_trait]
+        impl meerkat_workgraph::WorkInstructionReader for SourceReader {
+            async fn open(
+                &self,
+                principal: &WorkOwnerKey,
+                realm: &str,
+                namespace: &WorkNamespace,
+                responsibility: &WorkResponsibilityId,
+                proposal: &WorkProposalId,
+                source: &InstructionSlot,
+            ) -> Option<Arc<dyn WorkInstructionSource + Send>> {
+                let current = self.owner.current(&self.service).await;
+                current.for_citation(
+                    principal,
+                    realm,
+                    namespace,
+                    responsibility,
+                    proposal,
+                    source,
+                )?;
+                Some(Arc::new(current))
+            }
+        }
+
         impl Owner {
             // Use the same verified committed document read as instruction status.
             // Never retain it across calls, or assemble one from status fields.
-            async fn current(&self, service: &Service) -> Current<'_> {
+            async fn current(&self, service: &Service) -> Current {
                 let document = service
                     .load_committed_session_tolerating_tail(&self.session)
                     .await
@@ -419,7 +451,7 @@ mod tests {
                     .expect("the host's session");
                 assert_eq!(document.id(), &self.session);
                 Current {
-                    owner: self,
+                    owner: self.clone(),
                     document,
                 }
             }
@@ -747,10 +779,31 @@ mod tests {
                 citation
             );
 
+            let bound_reader = reviewer
+                .clone()
+                .with_instruction_reader(Arc::new(SourceReader {
+                    owner: owner.clone(),
+                    service: service.clone(),
+                }));
+            assert_eq!(
+                bound_reader
+                    .cite_current_operator_instruction(&slot(), &owner.responsibility, &proposal)
+                    .await
+                    .unwrap(),
+                citation,
+            );
+
             // The dormant write invalidates the citation before the next run.
             // Applying the exact paraphrase in both answer and ruling cannot
             // transfer the original approval to the changed instruction.
             record(&service, &owner.session, 2, Some(PARAPHRASE)).await;
+            assert!(matches!(
+                bound_reader
+                    .cite_current_operator_instruction(&slot(), &owner.responsibility, &proposal)
+                    .await,
+                Err(CitationError::Unavailable)
+            ));
+            drop(bound_reader);
             assert!(matches!(
                 owner.cite(&service, &reviewer, &proposal).await,
                 Err(CitationError::Unavailable)

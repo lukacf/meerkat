@@ -82,6 +82,7 @@
       "identity_first::runtime::candidate_deferral_tests",
       "identity_first::runtime::core_views_tests",
       "identity_first::runtime::declare::tests",
+      "identity_first::runtime::instruction_append::console::tests",
       "identity_first::runtime::instruction_append::tests",
       "identity_first::runtime::lifecycle_projection::tests",
       "identity_first::runtime::reset_reprofile_tests",

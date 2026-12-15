@@ -418,7 +418,13 @@ fn assert_pending_keeper_withheld_everywhere(body: &Value) {
             "{record:#}"
         );
         assert_eq!(record["state"], "unknown", "{record:#}");
-        for withheld in ["role", "model_capabilities", "display_name", "group"] {
+        for withheld in [
+            "role",
+            "model_capabilities",
+            "display_name",
+            "group",
+            "presentation_group",
+        ] {
             assert!(
                 record.get(withheld).is_none(),
                 "{withheld} served: {record:#}"
@@ -1324,6 +1330,26 @@ async fn experience_labels(
     ))
     .await;
     assert!(pending.is_empty(), "no binding moved: {pending:?}");
+    let body = experience_body(&snapshot, &pending, None);
+    for path in [
+        "/agent_sidebar/live_snapshot/agents",
+        "/identity_status/rows",
+        "/health_overview/live_snapshot/identities",
+        "/topology/live_snapshot/nodes",
+    ] {
+        let created = record_at(&body, path, "created-keeper");
+        assert_eq!(created["presentation_group"], "Duty roster", "{path}");
+        assert!(
+            created["labels"].get("presentation_group").is_none(),
+            "{path}"
+        );
+        assert!(
+            record_at(&body, path, KEEPER)
+                .get("presentation_group")
+                .is_none(),
+            "{path}"
+        );
+    }
     snapshot
         .members
         .iter()
@@ -1378,7 +1404,8 @@ async fn the_experience_labels_a_store_owned_agent_by_its_rows_display_name() {
     let identity_runtime = public_identity_runtime.runtime();
 
     // A store-owned agent whose row has no display name.
-    let unnamed = meerkat_mob::CreatedIdentitySpec::new(CREATED, "worker");
+    let mut unnamed = meerkat_mob::CreatedIdentitySpec::new(CREATED, "worker");
+    unnamed.presentation_group = Some("Duty roster".to_string());
     let change = handle
         .create_store_owned_identities(
             meerkat_mob::StoreOwnedIdentityCreate::new(

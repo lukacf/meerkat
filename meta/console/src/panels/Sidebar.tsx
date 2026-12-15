@@ -936,7 +936,7 @@ function sidebarSearchIndex(classified: SidebarClassification) {
   for (const [section, rows] of classified.rowsByBucket) {
     for (const { agent, subgroup } of rows) {
       index.set(agent.member_id, [sidebarAgentTitle(agent), agent.label, agent.identity, agent.member_id,
-        agent.role, agent.group, agent.labels?.console_group, agent.labels?.group, section, subgroup].join(" ").toLowerCase());
+        agent.role, agent.group, agent.presentation_group, agent.labels?.console_group, agent.labels?.group, section, subgroup].join(" ").toLowerCase());
     }
   }
   return index;

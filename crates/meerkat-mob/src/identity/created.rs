@@ -842,9 +842,9 @@ impl IdentityToolOverrides {
 /// Its JSON is the roster row's: the same fields under the same names, each
 /// one written (an absent value as `null`), so [`Self::spec_digest`] equals
 /// the digest a host computes over its roster row of the same spec. The
-/// two optional keys are the exception: omit `model_override` when following
-/// the profile and `tool_overrides` when adding no tools. A spec with neither
-/// retains its earlier keys, bytes and digest.
+/// optional keys are the exception. Following the profile, inheriting tools
+/// and leaving the presentation group unset preserves the original keys,
+/// bytes and digest.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[non_exhaustive]
@@ -889,6 +889,10 @@ pub struct CreatedIdentitySpec {
         deserialize_with = "explicit_model"
     )]
     model_override: Option<String>,
+    /// The owner's presentation choice for the Console. Stored beside the
+    /// identity, never added to the labels used by a policy or a selector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_group: Option<String>,
 }
 
 // The serde default handles absence. A present field must be an id, never
@@ -930,6 +934,7 @@ impl CreatedIdentitySpec {
             placement: None,
             tool_overrides: IdentityToolOverrides::default(),
             model_override: None,
+            presentation_group: None,
         }
     }
 
@@ -1043,6 +1048,13 @@ impl CreatedIdentitySpec {
         validate_text("profile", self.profile.as_str())?;
         if let Some(display_name) = &self.display_name {
             validate_text("display_name", display_name)?;
+        }
+        if let Some(group) = &self.presentation_group
+            && (group.trim().is_empty() || group.chars().any(char::is_control))
+        {
+            return Err(IdentityIntentError::InvalidText {
+                field: "presentation_group",
+            });
         }
         for key in self.labels.keys() {
             validate_text("label_key", key)?;
@@ -2714,6 +2726,28 @@ mod tests {
             alpha_row().authority_digest,
             "sha256:0c67b480ecd87a386407d5d02ea364d0e2cf96e0da127b3374032ed5ec1204c9"
         );
+    }
+
+    #[test]
+    fn presentation_group_is_saved_separately_from_labels_and_covered_by_the_digest() {
+        let original = alpha_spec();
+        let mut chosen = original.clone();
+        chosen.presentation_group = Some("Editorial".to_string());
+        chosen.validate().unwrap();
+        assert_ne!(
+            chosen.spec_digest().unwrap(),
+            original.spec_digest().unwrap()
+        );
+        let bytes = serde_json::to_vec(&chosen).unwrap();
+        let mut saved: CreatedIdentitySpec = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(saved, chosen);
+        assert_eq!(saved.labels, original.labels);
+        saved.presentation_group = None;
+        assert_eq!(saved, original);
+        for invalid in ["", "  ", "a\nb"] {
+            saved.presentation_group = Some(invalid.to_string());
+            assert!(saved.validate().is_err());
+        }
     }
 
     /// The v0.9.23 reader's exact fields and defaults. This frozen type

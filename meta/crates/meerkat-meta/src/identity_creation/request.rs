@@ -357,6 +357,9 @@ pub struct CreateIdentitySpec {
     /// request created. Absent for an identity that follows its profile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_overrides: Option<ToolOverridesRequest>,
+    /// Optional Console section. This value is never a label or a policy input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_group: Option<String>,
 }
 
 impl CreateIdentitySpec {
@@ -366,6 +369,7 @@ impl CreateIdentitySpec {
             spec,
             peers: Vec::new(),
             tool_overrides: None,
+            presentation_group: None,
         }
     }
 }
@@ -450,6 +454,12 @@ pub struct UpdateSetSpec {
     /// profile in every family. Absent, they are unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_overrides: Option<ToolOverridesRequest>,
+    /// Optional Console section. This value is never a label or a policy input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_group: Option<String>,
+    /// Remove the presentation choice without changing any agent labels.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_presentation_group: bool,
     /// Whether the request this update was made from changes labels by
     /// removing keys alone (its `set.labels_remove`, with no
     /// `set.labels`): a refusal of the update for what a change of labels
@@ -755,6 +765,9 @@ pub struct CreatedSpec {
     /// before a request could carry them.
     #[serde(default, skip_serializing_if = "AgentToolOverrides::is_inherit")]
     pub tool_overrides: AgentToolOverrides,
+    /// Optional Console section. This value is never a label or a policy input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_group: Option<String>,
 }
 
 /// A profile change: the role migration of an identity from its profile
@@ -804,6 +817,12 @@ pub struct UpdatedSpec {
     /// could carry them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_overrides: Option<AgentToolOverrides>,
+    /// Optional Console section. This value is never a label or a policy input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_group: Option<String>,
+    /// Remove the presentation choice without changing any agent labels.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_presentation_group: bool,
 }
 
 impl UpdatedSpec {
@@ -895,9 +914,13 @@ impl UpdatedSpec {
             peers_add,
             peers_remove,
             tool_overrides: _,
+            presentation_group,
+            clear_presentation_group,
         } = self;
         let mut classes = BTreeSet::new();
         if display_name.is_some()
+            || presentation_group.is_some()
+            || *clear_presentation_group
             || additional_instructions.is_some()
             || context.is_some()
             || descriptive_labels.is_some()
@@ -1507,6 +1530,25 @@ fn peer_edges(
     Ok((edges, needs_approval))
 }
 
+/// The Console's presentation field is outside both sets of labels.
+/// Normalize before hashing or showing a proposed change to an approver.
+fn normalized_presentation_group(
+    value: Option<&str>,
+    field: &str,
+) -> Result<Option<String>, IdentityRefusal> {
+    let Some(value) = value else { return Ok(None) };
+    let value = value.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
+    if value.trim().is_empty() || value.chars().any(char::is_control) {
+        return Err(refused(
+            IdentityRefusalKind::InvalidRequest {
+                problem: RequestProblem::Malformed,
+            },
+            field,
+        ));
+    }
+    Ok(Some(value.to_owned()))
+}
+
 /// One identity of a create batch, checked before its peers are.
 struct Checked<'a> {
     index: usize,
@@ -1627,6 +1669,10 @@ pub fn normalize_create(
         )?;
         raise |= peers_need_approval;
         identities.push(CreatedSpec {
+            presentation_group: normalized_presentation_group(
+                entry.request.presentation_group.as_deref(),
+                &format!("{path}.presentation_group"),
+            )?,
             spec,
             peers,
             tool_overrides,
@@ -1789,8 +1835,18 @@ pub fn normalize_any_update(
         peers_add,
         peers_remove,
         tool_overrides: new_tool_overrides,
+        presentation_group,
+        clear_presentation_group,
         labels_removed_only,
     } = &spec.set;
+    if *clear_presentation_group && presentation_group.is_some() {
+        return Err(refused(
+            IdentityRefusalKind::InvalidRequest {
+                problem: RequestProblem::Conflicting,
+            },
+            "set.clear_presentation_group",
+        ));
+    }
     // The overrides are replaced whole: an update that names the ones the
     // identity holds already changes nothing of them.
     let tool_overrides = match new_tool_overrides {
@@ -1889,6 +1945,11 @@ pub fn normalize_any_update(
         &mut consequences,
     )?;
     let updated = UpdatedSpec {
+        presentation_group: normalized_presentation_group(
+            presentation_group.as_deref(),
+            "set.presentation_group",
+        )?,
+        clear_presentation_group: *clear_presentation_group,
         identity: entry.identity.clone(),
         expected_spec_digest: spec.expected_spec_digest.clone(),
         profile,

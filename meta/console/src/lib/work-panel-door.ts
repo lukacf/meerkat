@@ -1,3 +1,4 @@
+import { displayAgentGroup } from "./agent-buckets";
 import { agentDisplayTitle } from "../../../packages/console-core/src/agent-title";
 import { compareDisplayNames } from "../../../packages/console-core/src/display-order";
 import type { ConsoleAgent } from "../types";
@@ -34,8 +35,9 @@ export function workPanelAssignees(agents: readonly ConsoleAgent[], door: WorkPa
     if (!key || seen.has(key) || isAgentRetired(agent) || door(key).mobId !== null) continue;
     seen.add(key);
     const label = agentDisplayTitle(agent);
-    const detail = [agent.group || agent.role, key].filter(Boolean).join(" · ");
-    const search = [label, key, agent.group, agent.role].join(" ").toLowerCase();
+    const group = displayAgentGroup(agent);
+    const detail = [group || agent.role, key].filter(Boolean).join(" · ");
+    const search = [label, key, group, agent.group, agent.role].join(" ").toLowerCase();
     options.push({ key, label, detail, search });
   }
   return options.sort((a, b) => compareDisplayNames(a.label, b.label) || compareDisplayNames(a.key, b.key));

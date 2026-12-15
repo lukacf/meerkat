@@ -396,6 +396,8 @@ fn create_request(
         })
         .with_labels(spec.labels.clone())
         .with_additional_instructions(spec.additional_instructions.clone());
+    core.presentation_group
+        .clone_from(&created.presentation_group);
     if let Some(display_name) = &spec.display_name {
         core = core.with_display_name(display_name.as_str());
     }
@@ -676,6 +678,7 @@ mod tool_overrides_row_tests {
     /// overrides `tool_overrides`.
     fn desk(tool_overrides: AgentToolOverrides) -> CreatedSpec {
         CreatedSpec {
+            presentation_group: None,
             spec: DurableAgentSpec {
                 identity: AgentIdentity::parse("desk").expect("an identity"),
                 profile: ProfileName::from("worker"),

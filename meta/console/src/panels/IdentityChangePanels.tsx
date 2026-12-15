@@ -632,16 +632,7 @@ function useChangeSender(api: IdentityChangesApi, change: IdentityChangeKind, na
   return { busy, result, setResult, send, withdraw };
 }
 
-/**
- * The display group: the section the sidebar, the roster and the topology
- * list the agent in. It offers the sections and takes any other name; a name
- * that contains a section's word (coordinator, personal, internal, domain,
- * specialist, responder, communication) is listed in that section, any other
- * as a section of its own. A host's `console_group` label, where the agent
- * carries one, is read before this field's value; the hint then says so and names it, so the
- * field does not look like it decides. Display only: it grants and refuses
- * nothing.
- */
+/** The agent's optional display group, kept separate from its labels. */
 function GroupField({ value, onChange, error, hostGroup }: {
   value: string;
   onChange: (value: string) => void;
@@ -655,8 +646,8 @@ function GroupField({ value, onChange, error, hostGroup }: {
       field="group"
       label="Group"
       hint={hostGroup
-        ? `The host has set this agent's group to "${hostGroup}" (its console_group label). The host's console_group label is read before this field's value. Display only.`
-        : "Optional. The section the agent is listed in; choose one or type a name. A host's console_group label, where set, is read before this field's value. Display only."}
+        ? `The host's console_group label ("${hostGroup}") takes precedence. This display setting leaves labels and permissions unchanged.`
+        : "Choose a section, type a name, or leave blank for the default. Host grouping rules take precedence. This display setting leaves labels and permissions unchanged."}
       error={error}
     >
       {(ids) => (
@@ -1259,6 +1250,10 @@ export function EditAgentForm({
       setErrors({ context: { sentence: built.contextError } });
       return;
     }
+    if ("labelsError" in built) {
+      setErrors({ labels: { sentence: built.labelsError } });
+      return;
+    }
     // The agent's tool choices, where the form holds any: judged in the
     // section the Tools field read.
     // Choices with no read to judge them in (the tools are being read
@@ -1522,7 +1517,7 @@ export function EditAgentForm({
               value={draft.group ?? ""}
               onChange={(value) => set("group", "group", value)}
               error={errors.group}
-              hostGroup={draft.labels.find((row) => row.key.trim() === "console_group")?.value.trim() || null}
+              hostGroup={record.labels.console_group?.trim() || null}
             />
             <Field
               field="instructions"
@@ -2188,6 +2183,7 @@ export function AgentRecordFacts({
             // How the agent runs, as its record says; who reaches it is
             // the status's word, in the pane's overview.
             { label: "How it runs", value: runModeWords(record.runtimeMode) },
+            record.presentationGroup ? { label: "Group", value: record.presentationGroup } : null,
             record.openOperations.length
               ? { label: "Open requests", value: `${record.openOperations.length} waiting` }
               : null,

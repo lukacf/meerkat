@@ -78,6 +78,7 @@ impl IdentityFamily for CountingFamily {
                 agents: vec![AgentSummary {
                     name: "scout".to_owned(),
                     display_name: Some("Scout".to_owned()),
+                    presentation_group: None,
                     profile: "coordinator".to_owned(),
                     spec_digest: Sha256Digest::of(b"scout"),
                     spec_revision: Some(3),

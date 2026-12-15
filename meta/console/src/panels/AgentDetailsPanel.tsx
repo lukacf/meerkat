@@ -1,3 +1,4 @@
+import { displayAgentGroup } from "../lib/agent-buckets";
 import React from "react";
 import { NumberedName } from "../../../packages/console-components/src/panel-kit/numbered-name";
 import type { IdentityInspectViewState } from "@console-core";
@@ -339,7 +340,7 @@ export function AgentDetailsPanel({
     ? view.last_activity_ms
     : activity.lastActivityMs;
   const roleWords = humanizeEnum(role || "");
-  const roleGroup = [roleWords, distinctAgentGroup(roleWords, humanizeEnum(agent?.group || ""))].filter(Boolean).join(" · ");
+  const roleGroup = [roleWords, distinctAgentGroup(roleWords, humanizeEnum(displayAgentGroup(agent) || ""))].filter(Boolean).join(" · ");
   const sideChatOf = agent?.side_chat_of || agent?.labels?.side_chat_of;
 
   const menuItems: MenuEntry[] = [];

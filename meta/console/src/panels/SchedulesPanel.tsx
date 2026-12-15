@@ -1,3 +1,4 @@
+import { displayAgentGroup } from "../lib/agent-buckets";
 import { compareDisplayNames } from "../../../packages/console-core/src/display-order";
 import React from "react";
 
@@ -1038,7 +1039,7 @@ export function SchedulesPanel({
           choices={() => changeable.map(key => {
             const agent = byIdentity.get(key);
             const label = nameOf(key);
-            const group = agent?.group || agent?.labels?.console_group;
+            const group = displayAgentGroup(agent);
             const search = [key, label, group, agent?.subgroup, agent?.agent_id, agent?.member_id].join(" ").toLowerCase();
             return { key, label, detail: group ? `${group} · ${key}` : key, search };
           })}

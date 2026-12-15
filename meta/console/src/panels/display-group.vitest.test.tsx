@@ -1,4 +1,4 @@
-// An explicit display group (the label `group`, or the host's `console_group`)
+// An explicit display group (host declaration, presentation field or legacy label)
 // files a member under the same section in the sidebar, the roster panel and
 // the topology, and a member without one is listed as before. Display only.
 
@@ -6,12 +6,14 @@ import { fireEvent, render } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { ConsoleAgent, ConsoleAgentListConfig } from "../types";
-import { agentDirectoryEntry } from "../lib/agents";
+import { agentDirectoryEntry, normalizeAgents } from "../lib/agents";
 import { agentSectionRule, bucketOf } from "../lib/agent-buckets";
 import {
   EMPTY_NEW_AGENT_DRAFT,
   createAgentsRequest,
   editDraftOf,
+  parseAgentPage,
+  parseAgentRecord,
   refusalFormField,
   updateAgentRequest,
   type AgentRecord,
@@ -120,9 +122,9 @@ function rosterSections(agents: ConsoleAgent[], config?: ConsoleAgentListConfig)
   return out;
 }
 
-const triageOps = member("triage-ops", "triage-lead", { group: "Ops" });
+const triageOps = { ...member("triage-ops", "triage-lead", { group: "Legacy" }), presentation_group: "Ops" };
 const routerSpecialist = member("router-specialist", "router", { group: "Specialists" });
-const declared = member("declared", "monitor", { group: "Ops", console_group: "Coordinators" });
+const declared = { ...member("declared", "monitor", { group: "Ops", console_group: "Coordinators" }), presentation_group: "Back office" };
 const plainRouter = member("plain-router", "router");
 const plainScribe = member("plain-scribe", "scribe");
 const plainLead = member("plain-lead", "lead");
@@ -141,8 +143,18 @@ describe("the section rule", () => {
     expect(rule.sectionOf([triageOps])).toBe("Ops");
   });
 
-  it("takes the host's console_group over the label group", () => {
+  it("takes the host's console_group over both the display field and legacy label", () => {
     expect(rule.sectionOf([declared])).toBe("Coordinators");
+  });
+
+  it("preserves both group values from the gateway and leaves selectors on their original inputs", () => {
+    const [agent] = normalizeAgents({ agent_sidebar: { live_snapshot: { agents: [triageOps] } } }, []);
+    expect(agent.presentation_group).toBe("Ops");
+    expect(rule.sectionOf([agent])).toBe("Ops");
+    expect(rule.sectionOf([{ ...agent, presentation_group: "  " }])).toBe("Legacy");
+    for (const selector of ["group", "labels.group", "label:group"]) {
+      expect(agentSectionRule({ group_by: [selector] }).sectionOf([agent])).toBe("Legacy");
+    }
   });
 
   it("reads an empty or blank group label as no label at all", () => {
@@ -214,7 +226,7 @@ describe("the section rule", () => {
 describe("the three views agree", () => {
   // A helper started by the triage lead, with an explicit group of its own
   // that differs from its starter's: every view lists it with its starter.
-  const helper = member("helper-1", "scribe", { group: "Internal", spawned_by: "triage-ops" });
+  const helper = { ...member("helper-1", "scribe", { group: "Internal", spawned_by: "triage-ops" }), presentation_group: "Other" };
   // A blank group label is no group: filed as without the label.
   const blankGroup = member("blank-group", "internal-audit", { group: "   " });
   const agents = [triageOps, routerSpecialist, declared, plainRouter, plainScribe, plainLead, helper, blankGroup];
@@ -237,7 +249,7 @@ describe("the three views agree", () => {
 
   it("with selectors", () => {
     const config: ConsoleAgentListConfig = { group_by: ["labels.desk"], fallback_group: "Unfiled" };
-    const desked = member("desked", "router", { desk: "Front", group: "Ops" });
+    const desked = { ...member("desked", "router", { desk: "Front", console_group: "Admin", group: "Ops" }), presentation_group: "Other" };
     const all = [...agents, desked];
     const expected = {
       "triage-ops": "Ops",
@@ -260,13 +272,13 @@ describe("the three views agree", () => {
     // set, else the role, and for a blank label the role too.
     const config: ConsoleAgentListConfig = { group_by: ["group"], fallback_group: "Unfiled" };
     const expected = {
-      "triage-ops": "Ops",
+      "triage-ops": "Legacy",
       "router-specialist": "Specialists",
       declared: "Ops",
       "plain-router": "router",
       "plain-scribe": "scribe",
       "plain-lead": "lead",
-      "helper-1": "Ops",
+      "helper-1": "Legacy",
       "blank-group": "internal-audit",
     };
     expect(sidebarSections(agents, config)).toEqual(expected);
@@ -275,44 +287,59 @@ describe("the three views agree", () => {
   });
 });
 
-describe("the forms write the display group as the label group", () => {
+describe("the forms keep Group independent of labels", () => {
   const record = {
     name: "scout", profile: "worker", specDigest: "d1", instructions: [], peers: [],
-    labels: { group: "Ops", team: "records" },
+    presentationGroup: "Ops", labels: { group: "Legacy", team: "records", console_group: "Host" },
   } as unknown as AgentRecord;
+  const draft = editDraftOf(record);
+  const update = (set: Record<string, unknown>) => ({
+    request: { name: "scout", expected_spec_digest: "d1", set },
+    changed: Object.keys(set).length > 0,
+  });
 
-  it("a create sends the trimmed group, and nothing for an empty one", () => {
+  it("creates with the trimmed group, omitting it when blank", () => {
     const base = { ...EMPTY_NEW_AGENT_DRAFT, profile: "worker", name: "scout" };
-    expect(createAgentsRequest({ ...base, group: "  Ops " }).agents).toEqual([{ name: "scout", profile: "worker", labels: { group: "Ops" } }]);
+    expect(createAgentsRequest({ ...base, group: "  Ops " }).agents).toEqual([{ name: "scout", profile: "worker", presentation_group: "Ops" }]);
     expect(createAgentsRequest({ ...base, group: "   " }).agents).toEqual([{ name: "scout", profile: "worker" }]);
   });
 
-  it("an edit reads the group into its own field and sends only a change of it", () => {
-    const draft = editDraftOf(record);
+  it("preserves the gateway's group on list, read and an unchanged edit", () => {
+    const raw = { name: "scout", profile: "worker", spec_digest: "d1", presentation_group: "\u00a0Field team", labels: record.labels };
+    expect(parseAgentPage({ agents: [raw] }).agents[0].presentationGroup).toBe(raw.presentation_group);
+    const current = parseAgentRecord(raw)!;
+    expect(current.presentationGroup).toBe(raw.presentation_group);
+    expect(updateAgentRequest(current, editDraftOf(current))).toEqual(update({}));
+  });
+
+  it("only sets or clears the presentation field, even with a host group", () => {
     expect(draft.group).toBe("Ops");
-    expect(draft.labels).toEqual([{ key: "team", value: "records" }]);
-    expect(updateAgentRequest(record, draft)).toMatchObject({ changed: false });
-    expect(updateAgentRequest(record, { ...draft, group: " Coordinators " }))
-      .toMatchObject({ request: { set: { labels: { group: "Coordinators" } } }, changed: true });
-    expect(updateAgentRequest(record, { ...draft, group: "" }))
-      .toMatchObject({ request: { set: { labels_remove: ["group"] } }, changed: true });
-    // A label row of the same key does not override the field.
-    expect(updateAgentRequest(record, { ...draft, labels: [...draft.labels, { key: "group", value: "Other" }] }))
-      .toMatchObject({ changed: false });
+    expect(draft.labels).toEqual([{ key: "group", value: "Legacy" }, { key: "team", value: "records" }]);
+    expect(updateAgentRequest(record, draft)).toEqual(update({}));
+    expect(updateAgentRequest(record, { ...draft, group: " Coordinators " })).toEqual(update({ presentation_group: "Coordinators" }));
+    expect(updateAgentRequest(record, { ...draft, group: "  " })).toEqual(update({ clear_presentation_group: true }));
+    const { group: _group, ...rows } = draft;
+    expect(updateAgentRequest(record, rows)).toEqual(update({}));
   });
 
-  it("a draft without a Group field keeps the group among its label rows, as before", () => {
-    const { group: _group, ...rest } = editDraftOf(record);
-    const rows = { ...rest, labels: [{ key: "group", value: "Ops" }, { key: "team", value: "records" }] };
-    expect(updateAgentRequest(record, rows)).toMatchObject({ changed: false });
-    expect(updateAgentRequest(record, { ...rows, labels: [{ key: "team", value: "records" }] }))
-      .toMatchObject({ request: { set: { labels_remove: ["group"] } } });
+  it("keeps legacy group labels editable independently and protects console_group", () => {
+    const { presentationGroup: _presentationGroup, ...legacy } = record;
+    expect(editDraftOf(legacy).group).toBe("");
+    expect(updateAgentRequest(legacy, editDraftOf(legacy))).toEqual(update({}));
+    const team = { key: "team", value: "records" };
+    expect(updateAgentRequest(record, { ...draft, labels: [team, { key: "group", value: "Ops" }] }))
+      .toEqual(update({ labels: { group: "Ops" } }));
+    expect(updateAgentRequest(record, { ...draft, labels: [team] })).toEqual(update({ labels_remove: ["group"] }));
+    expect(updateAgentRequest(record, { ...draft, labels: [{ key: " console_group ", value: "Ops" }] }))
+      .toHaveProperty("labelsError");
   });
 
-  it("a refusal of the group's label is shown at the Group field", () => {
-    expect(refusalFormField("create", "agents[0].labels")).toBe("group");
-    expect(refusalFormField("create", "agents[0].labels.group")).toBe("group");
-    expect(refusalFormField("update", "set.labels.group")).toBe("group");
+  it("directs refusals to the field that made the change", () => {
+    expect(refusalFormField("create", "agents[0].presentation_group")).toBe("group");
+    expect(refusalFormField("create", "agents[0].labels.group")).toBeNull();
+    expect(refusalFormField("update", "set.presentation_group")).toBe("group");
+    expect(refusalFormField("update", "set.clear_presentation_group")).toBe("group");
+    expect(refusalFormField("update", "set.labels.group")).toBe("labels");
     expect(refusalFormField("update", "set.labels")).toBe("labels");
   });
 });

@@ -3167,7 +3167,7 @@ async fn projected_row_labels(
     source_mob_id: Option<&str>,
     registered: &crate::console_spawn::SpawnRegistry,
 ) -> BTreeMap<String, BTreeMap<String, String>> {
-    let (members, _) = project_console_members_from_handle(
+    let (members, _, _) = project_console_members_from_handle(
         &runtime.handle(),
         None,
         None,

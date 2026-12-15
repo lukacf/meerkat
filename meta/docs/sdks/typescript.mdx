@@ -945,8 +945,8 @@ const state = await identities.operation({ requestId: "adopt-scout-1" });
 
 | Call | Sends | Resolves |
 | --- | --- | --- |
-| `create(agents, { requestId, proposer?, sourceEvidence? })` | `agents`: `AgentSpec[]` (`name`, `profile`, `displayName`, `instructions`, `context`, `labels`, `firstMessage`, `peers`, `addressability`, `runtimeModeOverride`, `displayGroup`, `model`) | outcome |
-| `update(name, { expectedSpecDigest, requestId, set?, peersAdd?, peersRemove? })` | `set`: `AgentSet` (`displayName`, `instructions`, `context`, `labels`, `labelsRemove`, `profile`, `addressability`, `runtimeModeOverride`, `displayGroup`, `clearDisplayGroup`) | outcome |
+| `create(agents, { requestId, proposer?, sourceEvidence? })` | `agents`: `AgentSpec[]` (`name`, `profile`, `displayName`, `instructions`, `context`, `labels`, `firstMessage`, `peers`, `addressability`, `runtimeModeOverride`, `displayGroup`, `model`, `presentationGroup`) | outcome |
+| `update(name, { expectedSpecDigest, requestId, set?, peersAdd?, peersRemove? })` | `set`: `AgentSet` (`displayName`, `instructions`, `context`, `labels`, `labelsRemove`, `profile`, `addressability`, `runtimeModeOverride`, `displayGroup`, `clearDisplayGroup`, `presentationGroup`, `clearPresentationGroup`) | outcome |
 | `archive`, `unarchive`, `remove`, `adopt` `(name, { expectedSpecDigest, requestId })` | the agent and the spec digest you read | outcome |
 | `settlePreparation(name, { requestId })` | the agent your host has prepared | outcome |
 | `withdraw({ requestId } \| { operationId })` | exactly one of the two | `IdentityWithdrawn` |
@@ -1025,30 +1025,6 @@ would answer.
 `turn_driven`), the members and values of a roster row; `AgentSummary` and
 `AgentRecord` read both back, each `null` when it is the default.
 
-`AgentSpec.displayGroup` names the agent's display group, the section the
-Console lists it in, and `AgentRecord.displayGroup` reads it back (absent
-where the agent has none). On an update, `AgentSet.displayGroup` sets it
-and `clearDisplayGroup: true` takes it off. `displayGroup` writes the label
-`group`: a host whose access rules select agents by that label reads a
-display group as an access attribute too. Apart from that it is display
-only. It is a label change: the change class `descriptive` of your policy,
-unless the policy reserves `group`. A policy that only reserves the key
-refuses the write `reserved_key`; one that names `group` an authority field
-takes the write as an `authority` change, which sets a value the policy
-lists and only under a human decision. A `console_group` that the host's
-declaration gives an agent wins in the Console.
-
-The SDK trims a display group at its ends (space, tab, line feed, carriage
-return, vertical tab, form feed) and throws a `TypeError`, before anything
-is sent, for a value that is not a text, that is empty then, or that holds
-a control character. It throws the same for the member beside a
-`labels.group` that names another group (the same group twice is fine), for
-a set together with a clear, and for a set or a clear that `labels` or
-`labelsRemove` contradicts. Written as a label, `group` is sent as it is
-given: the raw label still takes an empty value, and the Console reads a
-`group` that is empty after trimming as no display group, as
-`AgentRecord.displayGroup` does.
-
 A create of an agent of a profile whose preparation the policy names
 `required` resolves `pending_preparation`: prepare what the agent needs,
 then `settlePreparation(name, { requestId })` seats it. An agent that
@@ -1102,6 +1078,53 @@ cross-mob delivery between gateways) or in tests that need a provider key.
 The methods for agents created at run time (meta/identity) need a 0.9.15
 gateway: upgrade the gateway before the SDKs that call them.
 
+### Group agents in the Console
+
+Prefer `presentationGroup` for display-only grouping. It sets the agent's
+`presentation_group` field independently of its labels. For example, you
+can list an editor under **News** while keeping its `group` label for
+access rules.
+
+```typescript
+import type { AgentSet, AgentSpec } from "@rkat/meta-sdk";
+
+const editor: AgentSpec = {
+  name: "editor", profile: "writer",
+  presentationGroup: "News", labels: { group: "reviewers" },
+};
+const move: AgentSet = { presentationGroup: "Features" };
+const clear: AgentSet = { clearPresentationGroup: true };
+```
+
+Pass `editor` to `identities.create([editor], { requestId })`. On an
+update, pass `move` or `clear` as `set`. Omitting both fields keeps
+the current presentation group. Setting and clearing it in one update
+throws a `TypeError`. Clearing the field leaves the label intact.
+
+Read `presentationGroup` on the `AgentSummary` from `list()`, the
+`AgentRecord` from `get()` or a `ConsoleIdentityRecord` from
+`rt.listIdentities()`. The property is absent if the gateway omits it.
+
+The legacy helpers `displayGroup` and `clearDisplayGroup: true` still
+set and remove the `group` label. `AgentRecord.displayGroup` reads the
+trimmed label and is absent for a missing or blank value. The two groups
+can differ. An explicit `labels.group` must agree with `displayGroup`,
+and a legacy helper must agree with `labelsRemove`. Raw labels retain
+their original values, including empty strings.
+
+Host access rules can use `group`. Its label changes are normally
+`descriptive`. A policy that reserves the key refuses the change with
+`reserved_key`. A policy that designates it as an authority field requires
+a listed value and a human decision. If no host selector matches, the
+Console uses the first nonempty value from the `console_group` label,
+the presentation group and the legacy `group` label.
+
+The SDK trims spaces, tabs, line feeds, carriage returns, vertical tabs
+and form feeds at the ends of both group names. Before sending a request,
+it throws a `TypeError` for non-text names, empty names or remaining control
+characters. A presentation group must also contain at least one character
+outside Unicode whitespace.
+
 ## The roster as the Console lists it
 
 `rt.listIdentities()` reads every member of the roster in one call, as the
@@ -1125,6 +1148,7 @@ const sessionOf = new Map(roster.map((member) => [member.identity, member.sessio
 | `health` | Its health as the gateway words it (`ready`, for one) |
 | `topologyPeers` | The members it is wired to |
 | `labels` | Its labels as the Console shows them |
+| `presentationGroup` | The optional display-only group, independent of the `group` label |
 
 `labels` are display data. Under `role` the Console lists the member's role
 in its mob (the name of its profile), whatever label named `role` the member

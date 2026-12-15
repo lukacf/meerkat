@@ -785,8 +785,8 @@ state = await identities.operation(request_id="adopt-scout-1")
 
 | Call | Sends | Returns |
 | --- | --- | --- |
-| `create(agents, *, request_id, proposer=None, source_evidence=None)` | `agents`: a list of `AgentSpec(name, profile, display_name, instructions, context, labels, first_message, peers, addressability, runtime_mode_override, display_group, model)` | outcome |
-| `update(name, *, expected_spec_digest, request_id, set=None, peers_add=(), peers_remove=(), ...)` | `set`: `AgentSet(display_name, instructions, context, labels, labels_remove, profile, addressability, runtime_mode_override, display_group, clear_display_group)` | outcome |
+| `create(agents, *, request_id, proposer=None, source_evidence=None)` | `agents`: a list of `AgentSpec(name, profile, display_name, instructions, context, labels, first_message, peers, addressability, runtime_mode_override, display_group, model, presentation_group)` | outcome |
+| `update(name, *, expected_spec_digest, request_id, set=None, peers_add=(), peers_remove=(), ...)` | `set`: `AgentSet(display_name, instructions, context, labels, labels_remove, profile, addressability, runtime_mode_override, display_group, clear_display_group, presentation_group, clear_presentation_group)` | outcome |
 | `archive`, `unarchive`, `remove`, `adopt` `(name, *, expected_spec_digest, request_id, ...)` | the agent and the spec digest you read | outcome |
 | `settle_preparation(name, *, request_id)` | the agent your host has prepared | outcome |
 | `withdraw(*, request_id=None, operation_id=None)` | exactly one of the two | `IdentityWithdrawn` |
@@ -863,31 +863,6 @@ would answer.
 `turn_driven`), the members and values of a roster row; `AgentSummary` and
 `AgentRecord` read both back, each `None` when it is the default.
 
-`AgentSpec(display_group=...)` names the agent's display group, the section
-the Console lists it in, and `AgentRecord.display_group` reads it back
-(`None` where the agent has none). On an update,
-`AgentSet(display_group=...)` sets it and
-`AgentSet(clear_display_group=True)` takes it off. `display_group` writes
-the label `group`: a host whose access rules select agents by that label
-reads a display group as an access attribute too. Apart from that it is
-display only. It is a label change: the change class `descriptive` of your
-policy, unless the policy reserves `group`. A policy that only reserves the
-key refuses the write `reserved_key`; one that names `group` an authority
-field takes the write as an `authority` change, which sets a value the
-policy lists and only under a human decision. A `console_group` that the
-host's declaration gives an agent wins in the Console.
-
-The SDK trims a display group at its ends (space, tab, line feed, carriage
-return, vertical tab, form feed) and raises `ValueError`, before anything is
-sent, for a value that is not a text, that is empty then, or that holds a
-control character. It raises the same for the member beside a
-`labels["group"]` that names another group (the same group twice is fine),
-for a set together with a clear, and for a set or a clear that `labels` or
-`labels_remove` contradicts. Written as a label, `group` is sent as it is
-given: the raw label still takes an empty value, and the Console reads a
-`group` that is empty after trimming as no display group, as
-`AgentRecord.display_group` does.
-
 A create of an agent of a profile whose preparation the policy names
 `required` returns `IdentityPendingPreparation`: prepare what the agent
 needs, then `settle_preparation(name, request_id=...)` seats it. An agent
@@ -941,6 +916,52 @@ passed; the failures were in tests new in 0.9.15 (the identity methods and
 cross-mob delivery between gateways) or in tests that need a provider key.
 The methods for agents created at run time (meta/identity) need a 0.9.15
 gateway: upgrade the gateway before the SDKs that call them.
+
+#### Group agents in the Console
+
+Prefer `presentation_group` for display-only grouping. It sets a field
+on the agent independently of its labels. For example, you can list an
+editor under **News** while keeping its `group` label for access rules.
+
+```python
+from meerkat_meta import AgentSet, AgentSpec
+
+editor = AgentSpec(
+    name="editor", profile="writer",
+    presentation_group="News", labels={"group": "reviewers"},
+)
+move = AgentSet(presentation_group="Features")
+clear = AgentSet(clear_presentation_group=True)
+```
+
+Pass `editor` to `identities.create([editor], request_id=...)`. On an
+update, pass `move` or `clear` as `set`. Omitting both fields keeps the
+current presentation group. Setting and clearing it in one update raises
+`ValueError`. Clearing the field leaves the label intact.
+
+Read `presentation_group` on the `AgentSummary` from `list()`, the
+`AgentRecord` from `get()` or a `ConsoleIdentityRecord` from
+`runtime.list_identities()`. The value is `None` if the gateway omits it.
+
+The legacy helpers `display_group` and `clear_display_group=True` still
+set and remove the `group` label. `AgentRecord.display_group` reads the
+trimmed label, returning `None` for a missing or blank value. The two
+groups can differ. An explicit `labels["group"]` must agree with
+`display_group`, and a legacy helper must agree with `labels_remove`.
+Raw labels retain their original values, including empty strings.
+
+Host access rules can use `group`. Its label changes are normally
+`descriptive`. A policy that reserves the key refuses the change with
+`reserved_key`. A policy that designates it as an authority field requires
+a listed value and a human decision. If no host selector matches, the
+Console uses the first nonempty value from the `console_group` label,
+the presentation group and the legacy `group` label.
+
+The SDK trims spaces, tabs, line feeds, carriage returns, vertical tabs
+and form feeds at the ends of both group names. Before sending a request,
+it raises `ValueError` for non-text names, empty names or remaining control
+characters. A presentation group must also contain at least one character
+outside Unicode whitespace. Omit optional names with `None`.
 
 ### Realm MCP administration
 

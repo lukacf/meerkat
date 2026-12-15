@@ -1,3 +1,4 @@
+import { displayAgentGroup } from "../../lib/agent-buckets";
 import { compareDisplayNames } from "../../../../packages/console-core/src/display-order";
 import React from "react";
 import type { ConsoleAgent } from "../../types";
@@ -32,7 +33,7 @@ export function ActivityAgentPicker({ agents, counts, identities, nameOf, value,
     const sorted = [...keys].map(key => {
       const agent = roster.get(key);
       const label = nameOf(key);
-      const group = agent?.group?.trim() || agent?.role?.trim() || "";
+      const group = displayAgentGroup(agent) || agent?.role?.trim() || "";
       return { key, label, group, count: counts?.get(key), search: [label, group, agent?.role, key].join(" ").toLowerCase() };
     }).sort((a, b) => compareDisplayNames(a.label, b.label) || compareDisplayNames(a.key, b.key));
     return sorted.map((choice, i) => ({

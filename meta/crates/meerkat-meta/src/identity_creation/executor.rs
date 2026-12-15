@@ -1437,6 +1437,11 @@ async fn commit_update(
     if let Some(runtime_mode) = update.runtime_mode_override {
         spec.runtime_mode_override = Some(runtime_mode);
     }
+    if update.clear_presentation_group {
+        spec.presentation_group = None;
+    } else if let Some(group) = &update.presentation_group {
+        spec.presentation_group = Some(group.clone());
+    }
     if let Some(display_name) = &update.display_name {
         spec.display_name = Some(display_name.as_str().to_owned());
     }

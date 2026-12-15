@@ -140,6 +140,10 @@ pub struct ConsoleLiveSnapshot {
     /// has no known activity. Reading it enters no member, so it wakes none.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub last_activity_ms: BTreeMap<String, u64>,
+    /// Display metadata by projected member. Only emitted on the wire
+    /// rows that pass access filtering, never as an independent directory.
+    #[serde(skip)]
+    pub(crate) presentation_groups: BTreeMap<String, String>,
     /// The id of the mob whose members the topology shows, when one mob is
     /// known: a runtime's console serves its own mob, and a shared console
     /// one registered runtime's mob. The experience carries it as
@@ -314,6 +318,7 @@ impl ConsoleLiveSnapshot {
                 .is_none()
                 .then(|| UnobservedFacts::new(UnobservedReason::NotObserved, &["running"])),
             last_activity_ms: BTreeMap::new(),
+            presentation_groups: BTreeMap::new(),
             mob_id: None,
             mobs: Vec::new(),
         }
@@ -1188,6 +1193,7 @@ fn keyed_nested_mob<'a>(
 }
 
 fn filter_snapshot_for_access(snapshot: &mut ConsoleLiveSnapshot, view: &AccessView) {
+    let had_members = !snapshot.members.is_empty();
     // Each member is judged by the attributes its row carries, then along
     // its lineage, as every agent-scoped check judges it: a member an agent
     // spawned follows its spawner, and a side chat its source. A view that
@@ -1260,6 +1266,10 @@ fn filter_snapshot_for_access(snapshot: &mut ConsoleLiveSnapshot, view: &AccessV
         let identity = agent.identity.as_deref().unwrap_or(agent.agent_id.as_str());
         view.allows_agent(crate::access::ACTION_AGENT_VIEW, identity)
     });
+    // A filtered roster must not lend metadata to the agent-only fallback.
+    if had_members && snapshot.members.is_empty() {
+        snapshot.presentation_groups.clear();
+    }
     // Module IDs double as module-agent sidebar rows when no roster
     // member survives filtering; gate them like any other agent so a
     // fully-denied caller is not shown the module fallback. A configured
@@ -1421,6 +1431,7 @@ const PENDING_SIDEBAR_WITHHELD_FIELDS: &[&str] = &[
     "role",
     "label",
     "group",
+    "presentation_group",
     "labels",
     "wired_to",
     "model_capabilities",
@@ -1436,14 +1447,21 @@ const PENDING_IDENTITY_STATUS_WITHHELD_FIELDS: &[&str] = &[
     "state",
     "role",
     "display_name",
+    "presentation_group",
     "labels",
     "addressability",
     "model_capabilities",
 ];
 
 /// Topology facts a pending node withholds.
-const PENDING_TOPOLOGY_WITHHELD_FIELDS: &[&str] =
-    &["label", "role", "state", "wired_to", "addressable"];
+const PENDING_TOPOLOGY_WITHHELD_FIELDS: &[&str] = &[
+    "label",
+    "role",
+    "state",
+    "wired_to",
+    "addressable",
+    "presentation_group",
+];
 
 /// The sidebar row of an identity answered pending: its identity binding
 /// moved and the read model had not re-collected it by the refresh deadline.
@@ -1676,6 +1694,9 @@ fn build_console_experience_contract(
                             "runtime_mode": if is_aggregate_console { "console_aggregator" } else { "mob_agent" },
                         },
                     });
+                    if let Some(group) = live_snapshot.presentation_groups.get(&member.agent_identity) {
+                        record["presentation_group"] = Value::String(group.clone());
+                    }
                     if let Some(phase) = response_phases.get(console_identity) {
                         record["response_phase"] = serde_json::json!(phase);
                     }
@@ -1722,6 +1743,14 @@ fn build_console_experience_contract(
                 );
                 record.insert("label".to_string(), Value::String(agent.label.clone()));
                 record.insert("kind".to_string(), Value::String(agent.kind.clone()));
+                if !pending.contains(agent.identity.as_deref().unwrap_or(&agent.member_id))
+                    && let Some(group) = live_snapshot.presentation_groups.get(&agent.agent_id)
+                {
+                    record.insert(
+                        "presentation_group".to_string(),
+                        Value::String(group.clone()),
+                    );
+                }
                 if let Some(role) = &agent.role {
                     record.insert("role".to_string(), Value::String(role.clone()));
                 }
@@ -1882,7 +1911,7 @@ fn build_console_experience_contract(
                 "supported_scopes": ["mob", "agent"],
             },
             "list_item_contract": {
-                "fields": ["agent_id", "member_id", "identity", "label", "kind", "role", "state", "progress", "model_capabilities", "response_phase", "last_activity_ms", "wired_to", "labels", "group", "addressable", "affordances", "watched", "alertLevel", "degraded", "degradedReason", "mob_id"],
+                "fields": ["agent_id", "member_id", "identity", "label", "kind", "role", "state", "progress", "model_capabilities", "response_phase", "last_activity_ms", "wired_to", "labels", "group", "presentation_group", "addressable", "affordances", "watched", "alertLevel", "degraded", "degradedReason", "mob_id"],
                 "agent_id_field": "agent_id",
                 "member_id_field": "member_id",
                 "group_by_field": "group",
@@ -1892,7 +1921,7 @@ fn build_console_experience_contract(
                     "singleton": "set \"true\" to prevent retire (e.g. review, summarizer agents)",
                     "group": "sidebar group name; overrides profile-based grouping",
                 },
-                "refresh_projection": "source_method returns ConsoleMember rows (agent_identity, role, state, model_capabilities, wired_to, labels). Clients must project: agent_id=agent_identity, member_id=agent_identity, identity=labels.agent_identity||agent_identity, label=labels.display_name||agent_identity, group=labels.group||role, addressable=labels.addressable!='false', model_capabilities.image_input default false, affordances derived from labels.singleton and addressable.",
+                "refresh_projection": "source_method returns ConsoleMember rows (agent_identity, role, state, model_capabilities, wired_to, labels, optional presentation_group). Keep presentation_group outside labels. For sidebar grouping prefer host selectors, then labels.console_group, presentation_group, and finally the legacy group. Clients must project: agent_id=agent_identity, member_id=agent_identity, identity=labels.agent_identity||agent_identity, label=labels.display_name||agent_identity, group=labels.group||role, addressable=labels.addressable!='false', model_capabilities.image_input default false, affordances derived from labels.singleton and addressable.",
             },
             "live_snapshot": {
                 "agents": sidebar_agents,
@@ -1995,7 +2024,8 @@ fn build_console_experience_contract(
                 // Mob runtime: identity-native topology from members.
                 serde_json::json!({
                     "nodes": live_snapshot.members.iter().map(|member| {
-                        let mut node = if pending.contains(console_member_console_identity(member)) {
+                        let is_pending = pending.contains(console_member_console_identity(member));
+                        let mut node = if is_pending {
                             pending_topology_node(member)
                         } else {
                             let addressable = member.state == "active" && member
@@ -2012,6 +2042,9 @@ fn build_console_experience_contract(
                                 "addressable": addressable,
                             })
                         };
+                        if !is_pending && let Some(group) = live_snapshot.presentation_groups.get(&member.agent_identity) {
+                            node["presentation_group"] = Value::String(group.clone());
+                        }
                         name_entry_member(&mut node, live_snapshot, member);
                         node
                     }).collect::<Vec<_>>(),
@@ -2157,6 +2190,9 @@ fn build_identity_status_rows(sidebar_agents: &[Value], pending: &BTreeSet<Strin
             }
             if let Some(role) = role {
                 row["role"] = Value::String(role.to_string());
+            }
+            if let Some(group) = agent.get("presentation_group") {
+                row["presentation_group"] = group.clone();
             }
             if let Some(generation) = agent.get("generation").and_then(Value::as_u64) {
                 row["generation"] = Value::from(generation);
@@ -3745,6 +3781,78 @@ mod access_priming_tests {
         }
     }
 
+    #[test]
+    fn presentation_groups_do_not_change_group_label_access() {
+        let controller = AccessController::new(AccessControlConfig {
+            enabled: true,
+            admins: vec!["root@example.test".to_string()],
+            rules: vec![
+                AccessRule {
+                    id: "everyone-views".to_string(),
+                    actions: vec![ACTION_AGENT_VIEW.to_string()],
+                    agents: vec!["*".to_string()],
+                    ..AccessRule::default()
+                },
+                AccessRule {
+                    id: "deny-secret".to_string(),
+                    effect: AccessEffect::Deny,
+                    actions: vec![ACTION_AGENT_VIEW.to_string()],
+                    match_labels: BTreeMap::from([("group".to_string(), "secret".to_string())]),
+                    ..AccessRule::default()
+                },
+            ],
+            ..AccessControlConfig::default()
+        })
+        .expect("controller");
+        let member_in = |name: &str, group: &str| {
+            let mut row = member(name, "worker", "public");
+            row.labels.insert("group".to_string(), group.to_string());
+            row
+        };
+        let mut snapshot = ConsoleLiveSnapshot::new(
+            None,
+            Some(true),
+            Vec::new(),
+            Vec::new(),
+            vec![member_in("scout", "public"), member_in("hidden", "secret")],
+            true,
+        );
+        snapshot.presentation_groups = BTreeMap::from([
+            ("scout".to_string(), "secret".to_string()),
+            ("hidden".to_string(), "public".to_string()),
+        ]);
+        prime_access_attributes(&controller, &snapshot, None);
+        filter_snapshot_for_access(&mut snapshot, &controller.view_for_subject(None));
+        assert_eq!(snapshot.members.len(), 1);
+        let rows = |pending: &BTreeSet<String>| {
+            build_console_experience_contract(&[], &snapshot, &ConsolePolicy::default(), pending)
+        };
+        let body = rows(&BTreeSet::new());
+        let refresh = rows(&BTreeSet::from(["scout".to_string()]));
+        for path in [
+            "/agent_sidebar/live_snapshot/agents/0",
+            "/identity_status/rows/0",
+            "/health_overview/live_snapshot/identities/0",
+            "/topology/live_snapshot/nodes/0",
+        ] {
+            let row = body.pointer(path).expect(path);
+            assert_eq!(row["identity"], "scout", "{path}");
+            assert_eq!(row["presentation_group"], "secret", "{path}");
+            assert!(row["labels"].get("presentation_group").is_none(), "{path}");
+            assert!(
+                refresh
+                    .pointer(path)
+                    .expect(path)
+                    .get("presentation_group")
+                    .is_none(),
+                "{path}"
+            );
+        }
+        let sidebar = &body["agent_sidebar"]["live_snapshot"]["agents"][0];
+        assert_eq!(sidebar["labels"]["group"], "public");
+        assert_eq!(sidebar["group"], "public");
+    }
+
     /// A roster that names an identity both as an agent and as a member
     /// changes no access fact however often the console polls it unchanged:
     /// the member's richer attributes are what is recorded, an agent-only
@@ -3785,6 +3893,7 @@ mod access_priming_tests {
             has_mob_runtime: true,
             unobserved: None,
             last_activity_ms: BTreeMap::new(),
+            presentation_groups: BTreeMap::new(),
             mob_id: None,
             mobs: Vec::new(),
         };
@@ -3869,6 +3978,7 @@ mod access_priming_tests {
             has_mob_runtime: true,
             unobserved: None,
             last_activity_ms: BTreeMap::new(),
+            presentation_groups: BTreeMap::new(),
             mob_id: None,
             mobs: Vec::new(),
         };
@@ -3959,6 +4069,7 @@ mod access_priming_tests {
             has_mob_runtime: true,
             unobserved: None,
             last_activity_ms: BTreeMap::new(),
+            presentation_groups: BTreeMap::new(),
             mob_id: None,
             mobs: Vec::new(),
         };
@@ -4032,6 +4143,7 @@ mod access_priming_tests {
             has_mob_runtime: true,
             unobserved: None,
             last_activity_ms: BTreeMap::new(),
+            presentation_groups: BTreeMap::new(),
             mob_id: None,
             mobs: Vec::new(),
         };
@@ -4161,6 +4273,7 @@ mod access_priming_tests {
             has_mob_runtime: true,
             unobserved: None,
             last_activity_ms: BTreeMap::new(),
+            presentation_groups: BTreeMap::new(),
             mob_id: None,
             mobs: Vec::new(),
         };
@@ -4249,6 +4362,7 @@ mod access_priming_tests {
             has_mob_runtime: true,
             unobserved: None,
             last_activity_ms: BTreeMap::new(),
+            presentation_groups: BTreeMap::new(),
             mob_id: None,
             mobs: Vec::new(),
         };
@@ -4314,6 +4428,7 @@ mod access_priming_tests {
             has_mob_runtime: true,
             unobserved: None,
             last_activity_ms: BTreeMap::new(),
+            presentation_groups: BTreeMap::new(),
             mob_id: Some("launch".to_string()),
             mobs: Vec::new(),
         };

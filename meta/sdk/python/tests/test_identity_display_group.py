@@ -1,13 +1,15 @@
-"""An agent's display group: one member in the SDK, the label ``group`` on the wire.
-
-The Console lists an agent under its label ``group``. ``display_group``
-names that label on a create and on an update, with one rule for its value;
-an agent's record reads it back. Nothing here starts a gateway.
-"""
+"""Display-only presentation groups and the independent legacy group label."""
 
 import pytest
 
-from meerkat_meta import DISPLAY_GROUP_LABEL, AgentRecord, AgentSet, AgentSpec
+from meerkat_meta import (
+    DISPLAY_GROUP_LABEL,
+    AgentPage,
+    AgentRecord,
+    AgentSet,
+    AgentSpec,
+)
+from meerkat_meta.errors import ContractMismatchError
 
 DIGEST = "sha256:" + "a" * 64
 
@@ -16,12 +18,12 @@ def spec(**members):
     return AgentSpec(name="scout", profile="researcher", **members).to_dict()
 
 
-def record(labels=None):
+def record(labels=None, **fields):
     raw = {"name": "scout", "profile": "researcher", "spec_digest": DIGEST, "archived": False,
            "readiness": "dormant"}
     if labels is not None:
         raw["labels"] = labels
-    return AgentRecord.from_dict(raw)
+    return AgentRecord.from_dict({**raw, **fields})
 
 
 def test_the_display_group_is_the_label_group():
@@ -43,6 +45,7 @@ def test_a_display_group_is_trimmed_at_its_ends_and_kept_inside():
     assert spec(display_group=" \t\n\r\x0b\x0cResearch \t\n\r\x0b\x0c")["labels"] == {"group": "Research"}
     assert spec(display_group="Field  team")["labels"] == {"group": "Field  team"}
     # Any other character stays, at an end too: a no-break space is part of the name.
+    assert spec(display_group="\u00a0")["labels"] == {"group": "\u00a0"}
     assert spec(display_group="\u00a0Research")["labels"] == {"group": "\u00a0Research"}
 
 
@@ -145,3 +148,63 @@ def test_an_agents_record_reads_its_display_group_back():
     assert dict(record({"group": "Field", "team": "north"}).labels) == {"group": "Field", "team": "north"}
     assert dict(record({"group": " Field\n"}).labels) == {"group": " Field\n"}
     assert dict(record({"group": ""}).labels) == {"group": ""}
+
+
+def test_presentation_group_is_independent_of_the_group_label():
+    name = " \t\n\r\x0b\x0c\u00a0Field  Team \t\n\r\x0b\x0c"
+    assert spec(presentation_group=name) == {
+        "name": "scout", "profile": "researcher", "presentation_group": "\u00a0Field  Team",
+    }
+    assert "presentation_group" not in spec(display_group="Policy")
+    created = spec(display_group="Policy", presentation_group=" Editorial ")
+    assert created["labels"] == {"group": "Policy"}
+    assert created["presentation_group"] == "Editorial"
+    agent = record(created["labels"], presentation_group=" Editorial ")
+    assert agent.presentation_group == "Editorial"
+    assert agent.display_group == "Policy"
+    assert record({"group": "Policy"}).presentation_group is None
+    assert record(presentation_group=None).presentation_group is None
+    assert record(presentation_group="Editorial").display_group is None
+
+
+def test_presentation_group_updates_set_clear_and_omit_independently():
+    assert AgentSet(presentation_group=" Team ").to_dict() == {"presentation_group": "Team"}
+    assert AgentSet(clear_presentation_group=True).to_dict() == {"clear_presentation_group": True}
+    assert AgentSet(clear_presentation_group=False).to_dict() == {}
+    assert AgentSet(presentation_group="Team", clear_display_group=True).to_dict() == {
+        "presentation_group": "Team", "labels_remove": ["group"],
+    }
+    assert AgentSet(clear_presentation_group=True, display_group="Policy").to_dict() == {
+        "clear_presentation_group": True, "labels": {"group": "Policy"},
+    }
+    with pytest.raises(ValueError, match="clear_presentation_group"):
+        AgentSet(presentation_group="Team", clear_presentation_group=True).to_dict()
+    with pytest.raises(TypeError, match="clear_presentation_group"):
+        AgentSet(clear_presentation_group=1).to_dict()
+
+
+@pytest.mark.parametrize("value", [
+    7, False, ["Team"], "", " \n\t", "\u00a0", " \u2003\u3000 ", "A\tB", "A\x85B", "A\x1f",
+])
+def test_presentation_group_rejects_invalid_text(value):
+    with pytest.raises(ValueError, match="presentation_group"):
+        spec(presentation_group=value)
+    with pytest.raises(ValueError, match="presentation_group"):
+        AgentSet(presentation_group=value).to_dict()
+    with pytest.raises(ContractMismatchError, match="presentation_group"):
+        record(presentation_group=value)
+
+
+def test_summary_and_record_preserve_old_constructor_arguments_and_omitted_values():
+    base = {"name": "scout", "profile": "researcher", "spec_digest": DIGEST,
+            "archived": False, "readiness": "dormant"}
+    page = AgentPage.from_dict({"agents": [base, {**base, "presentation_group": " Team "}]})
+    assert [agent.presentation_group for agent in page.agents] == [None, "Team"]
+    record = AgentRecord(
+        "scout", "researcher", DIGEST, False, "dormant", None, None, None, (), None,
+        None, False, ("Read",), {}, {"group": "Policy"}, ("peer",), "model", "override",
+    )
+    assert record.instructions == ("Read",)
+    assert record.model_override == "override"
+    assert record.display_group == "Policy"
+    assert record.presentation_group is None

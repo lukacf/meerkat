@@ -32,6 +32,7 @@ from meerkat_meta import (
     AgentRef,
     AgentSet,
     AgentSpec,
+    ConsoleIdentityRecord,
     CreateAgents,
     IDENTITY_REFUSAL_KINDS,
     INSTRUCTION_OUTCOME_KINDS,
@@ -421,48 +422,56 @@ async def test_update_changes_an_agent_and_says_when_instructions_apply(tmp_path
 
 
 async def test_a_display_group_is_the_label_group_wherever_the_agent_is_read(tmp_path):
-    """``display_group`` writes the label ``group``, and no request member
-    of its own: the agent's record, its member in the mob and the Console's
-    listing all read it, after a create, an update and a clear."""
+    """Read the independent presentation group and legacy label after each change."""
     async with started(tmp_path, open_console=True) as runtime:
         identities = runtime.identities
 
-        async def listed_labels(record_labels: dict) -> dict:
-            """The agent's labels in the Console's listing. The listing is a
-            read model, and an answer given while it is being refreshed may
-            predate the agent or its last change: it is read again, for ten
-            seconds at most, until it agrees with the agent's record."""
+        async def listed_editor(record: AgentRecord) -> ConsoleIdentityRecord:
+            """Wait up to ten seconds for the Console read model to catch up."""
             deadline = time.monotonic() + 10
             while True:
                 listed = next(
                     (one for one in await runtime.list_identities() if one.identity == "editor"),
                     None,
                 )
-                labels = listed.labels if listed is not None else {}
-                agrees = listed is not None and all(
-                    labels.get(key) == record_labels.get(key) for key in ("group", "area")
+                agrees = (
+                    listed is not None
+                    and listed.presentation_group == record.presentation_group
+                    and all(
+                        listed.labels.get(key) == record.labels.get(key)
+                        for key in ("group", "area")
+                    )
                 )
                 if agrees or time.monotonic() >= deadline:
-                    return labels
+                    assert listed is not None, "the Console lists the editor"
+                    return listed
                 await asyncio.sleep(0.1)
 
         async def read() -> dict:
             record = await identities.get("editor")
+            summary = next(a for a in (await identities.list()).agents if a.name == "editor")
+            assert summary.presentation_group == record.presentation_group
             member = next(
                 member for member in await runtime.mob_handle().list_members()
                 if member.agent_identity == "editor"
             )
-            console = await listed_labels(record.labels)
+            console = await listed_editor(record)
             return {
                 "display_group": record.display_group,
+                "presentation_group": record.presentation_group,
+                "console_presentation_group": console.presentation_group,
                 "record": record.labels.get("group"),
                 "member": member.labels.get("group"),
-                "console": console.get("group"),
-                "area": (record.labels.get("area"), member.labels.get("area"), console.get("area")),
+                "console": console.labels.get("group"),
+                "area": (
+                    record.labels.get("area"), member.labels.get("area"), console.labels.get("area")
+                ),
             }
 
-        def everywhere(group: str | None) -> dict:
+        def everywhere(group: str | None, presentation: str | None = None) -> dict:
             return {
+                "presentation_group": presentation,
+                "console_presentation_group": presentation,
                 "display_group": group, "record": group, "member": group, "console": group,
                 # The agent's other label is kept through every change.
                 "area": ("features",) * 3,
@@ -475,12 +484,13 @@ async def test_a_display_group_is_the_label_group_wherever_the_agent_is_read(tmp
                     profile="writer",
                     labels={"area": "features"},
                     display_group=" Review ",
+                    presentation_group=" Editorial ",
                 )
             ],
             request_id="create-editor",
         )
         assert isinstance(created, IdentityDone), created
-        assert await read() == everywhere("Review")
+        assert await read() == everywhere("Review", "Editorial")
 
         updated = await identities.update(
             "editor",
@@ -489,11 +499,29 @@ async def test_a_display_group_is_the_label_group_wherever_the_agent_is_read(tmp
             set=AgentSet(display_group="Desk"),
         )
         assert isinstance(updated, IdentityDone), updated
+        assert await read() == everywhere("Desk", "Editorial")
+
+        regrouped = await identities.update(
+            "editor",
+            expected_spec_digest=updated.agents[0].spec_digest,
+            request_id="presentation-set",
+            set=AgentSet(presentation_group=" News "),
+        )
+        assert isinstance(regrouped, IdentityDone), regrouped
+        assert await read() == everywhere("Desk", "News")
+
+        reset = await identities.update(
+            "editor",
+            expected_spec_digest=regrouped.agents[0].spec_digest,
+            request_id="presentation-cleared",
+            set=AgentSet(clear_presentation_group=True),
+        )
+        assert isinstance(reset, IdentityDone), reset
         assert await read() == everywhere("Desk")
 
         cleared = await identities.update(
             "editor",
-            expected_spec_digest=updated.agents[0].spec_digest,
+            expected_spec_digest=reset.agents[0].spec_digest,
             request_id="group-cleared",
             set=AgentSet(clear_display_group=True),
         )

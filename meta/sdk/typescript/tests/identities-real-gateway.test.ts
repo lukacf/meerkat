@@ -575,28 +575,45 @@ describe("identity family on a real gateway", () => {
     });
   });
 
-  // `displayGroup` writes the label `group`, and no request member of its
-  // own: the agent's record and its member in the mob both read it, after a
-  // create, an update and a clear.
+  // Read the independent presentation group and legacy label after each change.
   it("a display group is the label group wherever the agent is read", { skip }, async () => {
-    await withGateway(async (identities, _rpc, mob) => {
+    await withGateway(async (identities, _rpc, mob, runtime) => {
       const read = async () => {
         const record = await identities.get("editor");
+        const summary = (await identities.list()).agents.find((agent) => agent.name === "editor");
+        assert.ok(summary);
+        assert.equal(summary.presentationGroup, record.presentationGroup);
         const member = (await mob.listMembers()).find((one) => one.agentIdentity === "editor");
         assert.ok(member !== undefined, "the agent has a member in the mob");
+        // The roster can briefly predate the last update.
+        const listed = await eventually(
+          async () => (await runtime.listIdentities()).find((one) => one.identity === "editor"),
+          (one) =>
+            one !== undefined &&
+            one.presentationGroup === record.presentationGroup &&
+            one.labels.group === record.labels.group &&
+            one.labels.area === record.labels.area,
+        );
+        assert.ok(listed, "the Console lists the editor");
         return {
+          consolePresentationGroup: listed.presentationGroup,
+          console: listed.labels.group,
           displayGroup: record.displayGroup,
+          presentationGroup: record.presentationGroup,
           record: record.labels.group,
           member: member.labels.group,
-          area: [record.labels.area, member.labels.area],
+          area: [record.labels.area, member.labels.area, listed.labels.area],
         };
       };
-      const everywhere = (group: string | undefined) => ({
+      const everywhere = (group: string | undefined, presentationGroup?: string) => ({
+        presentationGroup,
+        consolePresentationGroup: presentationGroup,
+        console: group,
         displayGroup: group,
         record: group,
         member: group,
         // The agent's other label is kept through every change.
-        area: ["features", "features"],
+        area: ["features", "features", "features"],
       });
       const digestOf = (outcome: { agents: readonly { specDigest: string | null }[] }): string => {
         const digest = outcome.agents[0].specDigest;
@@ -605,11 +622,17 @@ describe("identity family on a real gateway", () => {
       };
 
       const createdAgent = await identities.create(
-        [{ name: "editor", profile: "writer", labels: { area: "features" }, displayGroup: " Review " }],
+        [{
+          name: "editor",
+          profile: "writer",
+          labels: { area: "features" },
+          displayGroup: " Review ",
+          presentationGroup: " Editorial ",
+        }],
         { requestId: "create-editor" },
       );
       assert.ok(createdAgent.outcome === "done", JSON.stringify(createdAgent));
-      assert.deepEqual(await read(), everywhere("Review"));
+      assert.deepEqual(await read(), everywhere("Review", "Editorial"));
 
       const updated = await identities.update("editor", {
         expectedSpecDigest: digestOf(createdAgent),
@@ -617,10 +640,26 @@ describe("identity family on a real gateway", () => {
         set: { displayGroup: "Desk" },
       });
       assert.ok(updated.outcome === "done", JSON.stringify(updated));
+      assert.deepEqual(await read(), everywhere("Desk", "Editorial"));
+
+      const regrouped = await identities.update("editor", {
+        expectedSpecDigest: digestOf(updated),
+        requestId: "presentation-set",
+        set: { presentationGroup: " News " },
+      });
+      assert.ok(regrouped.outcome === "done", JSON.stringify(regrouped));
+      assert.deepEqual(await read(), everywhere("Desk", "News"));
+
+      const reset = await identities.update("editor", {
+        expectedSpecDigest: digestOf(regrouped),
+        requestId: "presentation-cleared",
+        set: { clearPresentationGroup: true },
+      });
+      assert.ok(reset.outcome === "done", JSON.stringify(reset));
       assert.deepEqual(await read(), everywhere("Desk"));
 
       const cleared = await identities.update("editor", {
-        expectedSpecDigest: digestOf(updated),
+        expectedSpecDigest: digestOf(reset),
         requestId: "group-cleared",
         set: { clearDisplayGroup: true },
       });
@@ -636,7 +675,7 @@ describe("identity family on a real gateway", () => {
       });
       assert.ok(raw.outcome === "done", JSON.stringify(raw));
       assert.deepEqual(await read(), { ...everywhere(""), displayGroup: undefined });
-    });
+    }, HOST_MAY_CHANGE_AGENTS, true);
   });
 
   // `listIdentities` reads the roster over the gateway's Console route. Each

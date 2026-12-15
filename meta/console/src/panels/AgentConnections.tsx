@@ -1,3 +1,4 @@
+import { displayAgentGroup } from "../lib/agent-buckets";
 import React from "react";
 import {
   AgentName, EmptyState, KitGlyph, agentDisplayName, humanizeEnum, plural, useAgentDirectory,
@@ -14,7 +15,7 @@ const PAGE_SIZE = 16;
 
 function peerSummary(agent: ConsoleAgent) {
   const role = humanizeEnum(agent.role || "");
-  const group = agent.group || agent.labels?.console_group || "";
+  const group = displayAgentGroup(agent) || "";
   return [role, distinctAgentGroup(role, group), agent.subgroup].filter(Boolean).join(" · ");
 }
 

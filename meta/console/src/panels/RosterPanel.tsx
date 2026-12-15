@@ -8,7 +8,7 @@ import { agentDisplayTitle, responsePhaseWords } from "../lib/agents";
 import { peerDirectory, type FindPeer } from "../lib/agent-peers";
 import { AgentConnections } from "./AgentConnections";
 import { resetOffered, restartOffered } from "../lib/side-chat";
-import { agentSectionRuleFor, orderSections, spawnChain } from "../lib/agent-buckets";
+import { agentSectionRuleFor, displayAgentGroup, orderSections, spawnChain } from "../lib/agent-buckets";
 import {
   AGENT_TYPE_NAMES as TYPE_NAMES, agentHealth, agentParentReference, agentStateWord as stateWord,
   distinctAgentGroup, isAgentRetired as isRetired, isAgentWorking as isWorking,
@@ -210,7 +210,7 @@ function roleWords(agent: ConsoleAgent): string {
  * role ("Coordinator · Coordinators") or the section the card sits in. */
 export function roleAndGroup(agent: ConsoleAgent, section?: string): string {
   const role = roleWords(agent);
-  const group = agent.group ? humanizeEnum(agent.group) : "";
+  const group = humanizeEnum(displayAgentGroup(agent) || "");
   return joinMeta(role, distinctAgentGroup(role, group, section));
 }
 
@@ -386,7 +386,7 @@ export function RosterPanel({
       if (!matchesState(entry, stateFilter)) return false;
       if (!words.length) return true;
       const agent = entry.agent;
-      const hay = `${entry.name} ${agent.label} ${agent.role || ""} ${agent.kind || ""} ${agent.group || ""} ${entry.bucket} ${agent.labels?.console_group || ""} ${agent.labels?.group || ""} ${agent.member_id} ${agent.identity || ""}`.toLowerCase();
+      const hay = `${entry.name} ${agent.label} ${agent.role || ""} ${agent.kind || ""} ${agent.group || ""} ${agent.presentation_group || ""} ${entry.bucket} ${agent.labels?.console_group || ""} ${agent.labels?.group || ""} ${agent.member_id} ${agent.identity || ""}`.toLowerCase();
       return words.every(word => hay.includes(word));
     });
   }, [entries, query, group, stateFilter, membership, parent]);

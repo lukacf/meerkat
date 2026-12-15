@@ -93,7 +93,7 @@ use crate::console_aggregator::{
 use crate::console_aggregator::{
     ConsoleSendRecovery, ConsoleSendScope, INTERACTIVE_SEND_READ_BOUND, NativeSendObservation,
     ScopedReservation, TIMELINE_RAW_SCAN_PAGE_LIMIT, TimelineFrameDecider, TimelineFrameFilter,
-    timeline_frame_visible_to,
+    presentation, timeline_frame_visible_to,
 };
 use crate::contact_directory::ContactDirectory;
 use crate::http_sse::{DEFAULT_KEEP_ALIVE_INTERVAL, KEEP_ALIVE_TEXT};
@@ -403,6 +403,9 @@ struct ConsoleSnapshotReadModelState {
     /// snapshot hot path just clones from here so it never touches
     /// `MobHandle` async methods.
     primary_members: Vec<ConsoleMember>,
+    /// Store-owned display groups by source mob and projected member.
+    /// Kept apart from the labels consulted by access and host policy.
+    presentation_groups: BTreeMap<(Option<String>, String), String>,
     /// Every other mob of the walk ([`console_mob_walk`]), in walk order,
     /// with its members pre-projected (each carrying its `source_mob_id`
     /// and, with a known creator, `delegate_host_identity` and `group`
@@ -6348,7 +6351,7 @@ async fn console_identities_handler(
     .await
     {
         Ok(identities) => {
-            let mut body = json!({ "identities": identities });
+            let mut body = Box::pin(aggregator.presented_identities(&identities)).await;
             // The route is the launch mob's alone: its entries are named
             // by the default mob the host told the console.
             if let Some(default_mob) = aggregator.default_mob() {
@@ -17470,8 +17473,10 @@ async fn member_entry_to_console_json(
     runtime: &MobRuntime,
     model_registry: Option<&meerkat_core::ModelRegistry>,
     entry: &meerkat_mob::runtime::MobMemberListEntry,
+    group: Option<&String>,
 ) -> Value {
     let mut value = member_entry_to_json(entry);
+    presentation::insert(&mut value, group);
     if let Some(object) = value.as_object_mut() {
         object.insert(
             "model_capabilities".to_string(),
@@ -19307,12 +19312,19 @@ async fn respawn_live_console_member_response(
                     .await;
             }
             let mut body = match lookup_member_with_session(handle, &mid).await {
-                Some((entry, session_id)) => console_identity_status_json_for_identity(
-                    &alias.identity,
-                    &entry,
-                    session_id,
-                    None,
-                ),
+                Some((entry, session_id)) => {
+                    Box::pin(presentation::presented(
+                        handle,
+                        Some(entry.agent_identity.clone()),
+                        console_identity_status_json_for_identity(
+                            &alias.identity,
+                            &entry,
+                            session_id,
+                            None,
+                        ),
+                    ))
+                    .await
+                }
                 None => json!({ "identity": alias.identity }),
             };
             if let Some(warning) = topology_restore_warning {
@@ -19643,7 +19655,7 @@ async fn handle_console_aggregator_rpc(
             };
             match Box::pin(visible_identity_records(aggregator, access_view)).await {
                 Ok(identities) => {
-                    response_value(response_id, Some(json!({ "identities": identities })), None)
+                    response_value(response_id, Some(Box::pin(aggregator.presented_identities(&identities)).await), None)
                 }
                 Err(err) => internal_error(response_id, format!("list_identities failed: {err}")),
             }
@@ -19658,7 +19670,7 @@ async fn handle_console_aggregator_rpc(
             match Box::pin(aggregator.inspect_identity(identity)).await {
                 Ok(Some(inspection)) => response_value(
                     response_id,
-                    Some(serde_json::to_value(inspection).unwrap_or(Value::Null)),
+                    Some(Box::pin(aggregator.presented_inspection(None, &inspection)).await),
                     None,
                 ),
                 Ok(None) => response_value(
@@ -21504,7 +21516,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             };
             match Box::pin(visible_identity_records(aggregator, access_view)).await {
                 Ok(identities) => {
-                    let mut body = json!({ "identities": identities });
+                    let mut body = Box::pin(aggregator.presented_identities(&identities)).await;
                     name_listed_members(&mut body, runtime.mob_id());
                     response_value(response_id, Some(body), None)
                 }
@@ -21552,7 +21564,10 @@ async fn handle_console_runtime_rpc_with_visibility(
             .await
             {
                 Ok(Some(inspection)) => {
-                    let mut answer = serde_json::to_value(inspection).unwrap_or(Value::Null);
+                    let mut answer = Box::pin(aggregator.presented_inspection(
+                        governance.served_mob.stored.as_ref(),
+                        &inspection,
+                    )).await;
                     name_inspected_member(&mut answer, runtime.mob_id());
                     response_value(response_id, Some(answer), None)
                 }
@@ -21810,6 +21825,10 @@ async fn handle_console_runtime_rpc_with_visibility(
         "meta/list_members" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             let handle = runtime.handle();
             let entries = handle.list_members_including_retiring().await;
+            let groups = Box::pin(presentation::groups(
+                &handle,
+                entries.iter().map(|entry| entry.agent_identity.clone()).collect(),
+            )).await;
             let model_registry = console_member_model_registry(runtime);
             let mut members = Vec::with_capacity(entries.len());
             for entry in &entries {
@@ -21826,7 +21845,12 @@ async fn handle_console_runtime_rpc_with_visibility(
                     continue;
                 }
                 members.push(
-                    member_entry_to_console_json(runtime, model_registry.as_ref(), entry).await,
+                    member_entry_to_console_json(
+                        runtime,
+                        model_registry.as_ref(),
+                        entry,
+                        groups.get(&entry.agent_identity),
+                    ).await,
                 );
             }
             retain_visible_member_rows(&mut members, runtime, &entries, access_view).await;
@@ -21979,18 +22003,16 @@ async fn handle_console_runtime_rpc_with_visibility(
             let identity = crate::member_comms_id::roster_member_id_for_supplied_id(member_id);
             let entries = handle.list_members_including_retiring().await;
             match entries.into_iter().find(|e| e.agent_identity == identity) {
-                Some(entry) => response_value(
-                    response_id,
-                    Some(
-                        member_entry_to_console_json(
-                            runtime,
-                            console_member_model_registry(runtime).as_ref(),
-                            &entry,
-                        )
-                        .await,
-                    ),
-                    None,
-                ),
+                Some(entry) => {
+                    let groups = Box::pin(presentation::groups(&handle, vec![entry.agent_identity.clone()])).await;
+                    let row = member_entry_to_console_json(
+                        runtime,
+                        console_member_model_registry(runtime).as_ref(),
+                        &entry,
+                        groups.get(&entry.agent_identity),
+                    ).await;
+                    response_value(response_id, Some(row), None)
+                }
                 None => invalid_params(response_id, format!("member not found: {member_id}")),
             }
         })
@@ -22018,6 +22040,10 @@ async fn handle_console_runtime_rpc_with_visibility(
                     return invalid_params(response_id, format!("member lookup failed: {err}"));
                 }
             };
+            let groups = Box::pin(presentation::groups(
+                &handle,
+                entries.iter().map(|entry| entry.agent_identity.clone()).collect(),
+            )).await;
             let model_registry = console_member_model_registry(runtime);
             let mut matches = Vec::with_capacity(entries.len());
             for entry in &entries {
@@ -22034,7 +22060,12 @@ async fn handle_console_runtime_rpc_with_visibility(
                     continue;
                 }
                 matches.push(
-                    member_entry_to_console_json(runtime, model_registry.as_ref(), entry).await,
+                    member_entry_to_console_json(
+                        runtime,
+                        model_registry.as_ref(),
+                        entry,
+                        groups.get(&entry.agent_identity),
+                    ).await,
                 );
             }
             retain_visible_member_rows(&mut matches, runtime, &entries, access_view).await;
@@ -22088,13 +22119,12 @@ async fn handle_console_runtime_rpc_with_visibility(
                         {
                             return response_value(response_id, None, Some(error));
                         }
-                        return response_value(
-                            response_id,
-                            Some(console_identity_status_json_from_identity_status(
-                                &status, phase,
-                            )),
-                            None,
+                        let member = crate::identity_creation::core_member_name(status.identity.as_str());
+                        let row = console_identity_status_json_from_identity_status(
+                            &status, phase,
                         );
+                        let body = Box::pin(presentation::presented(&handle, member, row)).await;
+                        return response_value(response_id, Some(body), None);
                     }
                     Err(crate::identity_first::IdentityRuntimeError::UnknownIdentity(_)) => {}
                     Err(err) => {
@@ -22116,14 +22146,12 @@ async fn handle_console_runtime_rpc_with_visibility(
                         } else {
                             None
                         };
-                        response_value(
-                            response_id,
-                            Some(console_identity_status_json_from_record(
-                                &inspection.identity,
-                                phase,
-                            )),
-                            None,
-                        )
+                        let row = console_identity_status_json_from_record(
+                            &inspection.identity,
+                            phase,
+                        );
+                        let body = Box::pin(aggregator.presented_identity(&inspection.identity, row)).await;
+                        response_value(response_id, Some(body), None)
                     }
                     Ok(None) => response_value(
                         response_id,
@@ -22165,16 +22193,15 @@ async fn handle_console_runtime_rpc_with_visibility(
             } else {
                 None
             };
-            response_value(
-                response_id,
-                Some(console_identity_status_json_for_identity(
-                    &alias.identity,
-                    &alias.member,
-                    alias.session_id,
-                    phase,
-                )),
-                None,
-            )
+            let member = Some(alias.member.agent_identity.clone());
+            let row = console_identity_status_json_for_identity(
+                &alias.identity,
+                &alias.member,
+                alias.session_id,
+                phase,
+            );
+            let body = Box::pin(presentation::presented(&handle, member, row)).await;
+            response_value(response_id, Some(body), None)
         })
         .await,
         // The state of an input in a session the identity has had: the
@@ -22413,15 +22440,14 @@ async fn handle_console_runtime_rpc_with_visibility(
                         {
                             return response_value(response_id, None, Some(error));
                         }
-                        return response_value(
-                            response_id,
-                            Some(console_identity_inspect_json_from_identity_status(
-                                &status,
-                                live_alias.as_ref(),
-                                phase,
-                            )),
-                            None,
+                        let member = crate::identity_creation::core_member_name(status.identity.as_str());
+                        let row = console_identity_inspect_json_from_identity_status(
+                            &status,
+                            live_alias.as_ref(),
+                            phase,
                         );
+                        let body = Box::pin(presentation::presented(&handle, member, row)).await;
+                        return response_value(response_id, Some(body), None);
                     }
                     Err(crate::identity_first::IdentityRuntimeError::UnknownIdentity(_)) => {}
                     Err(err) => {
@@ -22443,14 +22469,12 @@ async fn handle_console_runtime_rpc_with_visibility(
                         } else {
                             None
                         };
-                        response_value(
-                            response_id,
-                            Some(console_identity_inspect_json_from_record(
-                                &inspection,
-                                phase,
-                            )),
-                            None,
-                        )
+                        let row = console_identity_inspect_json_from_record(
+                            &inspection,
+                            phase,
+                        );
+                        let body = Box::pin(aggregator.presented_identity(&inspection.identity, row)).await;
+                        response_value(response_id, Some(body), None)
                     }
                     Ok(None) => response_value(
                         response_id,
@@ -22492,16 +22516,15 @@ async fn handle_console_runtime_rpc_with_visibility(
             } else {
                 None
             };
-            response_value(
-                response_id,
-                Some(console_identity_inspect_json_for_identity(
-                    &alias.identity,
-                    &alias.member,
-                    alias.session_id,
-                    phase,
-                )),
-                None,
-            )
+            let member = Some(alias.member.agent_identity.clone());
+            let row = console_identity_inspect_json_for_identity(
+                &alias.identity,
+                &alias.member,
+                alias.session_id,
+                phase,
+            );
+            let body = Box::pin(presentation::presented(&handle, member, row)).await;
+            response_value(response_id, Some(body), None)
         })
         .await,
         "meta/retire" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
@@ -23981,7 +24004,11 @@ async fn handle_console_runtime_rpc_with_visibility(
                 Ok(_outcome) => {
                     let _ = reconcile_console_topology(runtime, topology).await;
                     let body = match lookup_member_with_session(&handle, &mid).await {
-                        Some((entry, _sid)) => member_entry_to_json(&entry),
+                        Some((entry, _sid)) => Box::pin(presentation::presented(
+                            &handle,
+                            Some(entry.agent_identity.clone()),
+                            member_entry_to_json(&entry),
+                        )).await,
                         None => Value::Null,
                     };
                     response_value(response_id, Some(body), None)
@@ -26796,6 +26823,17 @@ async fn build_live_snapshot(
             .iter()
             .map(|group| group.mob.clone()),
     );
+    let presentation_groups = members
+        .iter()
+        .filter_map(|member| {
+            let key = (
+                member.labels.get("source_mob_id").cloned(),
+                member.agent_identity.clone(),
+            );
+            let group = read_model_state.presentation_groups.get(&key)?;
+            Some((member.agent_identity.clone(), group.clone()))
+        })
+        .collect();
     let mut snapshot = ConsoleLiveSnapshot::new(
         Some(mob_id.clone()),
         running,
@@ -26806,6 +26844,7 @@ async fn build_live_snapshot(
     )
     .with_mob_id(Some(mob_id))
     .with_mobs(mobs);
+    snapshot.presentation_groups = presentation_groups;
     snapshot.narrow_mobs();
     (snapshot, pending)
 }
@@ -26953,7 +26992,7 @@ async fn walk_console_snapshot_read_model(
         .session_service()
         .and_then(|service| crate::mob_handle_runtime::observed_runtime_adapter(service.as_ref()));
     let member_model_config = runtime.member_model_config();
-    let (primary_members, _primary_owner_index) = project_console_members_from_handle(
+    let (primary_members, _primary_owner_index, groups) = project_console_members_from_handle(
         &handle,
         member_model_config.as_deref(),
         runtime_machine.as_deref(),
@@ -26964,6 +27003,11 @@ async fn walk_console_snapshot_read_model(
     )
     .await;
     state.primary_members = primary_members;
+    state.presentation_groups.extend(
+        groups
+            .into_iter()
+            .map(|(name, group)| ((None, name), group)),
+    );
 
     // Every other mob the console lists, as the shared walk finds and places
     // it, its members projected under their console names (their mob and
@@ -26979,7 +27023,7 @@ async fn walk_console_snapshot_read_model(
             &mut state,
         )
         .await;
-        let (mut members, _owner_index) = project_console_members_from_handle(
+        let (mut members, _owner_index, groups) = project_console_members_from_handle(
             &walked.handle,
             member_model_config.as_deref(),
             runtime_machine.as_deref(),
@@ -26989,6 +27033,11 @@ async fn walk_console_snapshot_read_model(
             &registered_labels,
         )
         .await;
+        state.presentation_groups.extend(
+            groups
+                .into_iter()
+                .map(|(name, group)| ((Some(walked.mob_id.clone()), name), group)),
+        );
         // A member with no private owner of its own takes its mob's: the
         // person the mob is private to, or the owner no caller is for a mob
         // whose owner cannot be told.
@@ -29382,7 +29431,11 @@ async fn project_console_members_from_handle(
     source_mob_id: Option<&str>,
     read_model: &ConsoleSnapshotReadModelState,
     registered_labels: &crate::console_spawn::SpawnRegistry,
-) -> (Vec<ConsoleMember>, BTreeMap<String, String>) {
+) -> (
+    Vec<ConsoleMember>,
+    BTreeMap<String, String>,
+    BTreeMap<String, String>,
+) {
     // Meerkat 0.7: lifecycle status is machine-projected onto
     // `MobMemberListEntry`; the structural `list_all_members` roster no longer
     // carries it, so the console projection reads the operational list.
@@ -29408,6 +29461,15 @@ async fn project_console_members_from_handle(
     let model_registry = member_model_registry(member_model_config, handle.definition());
     let mut members = Vec::with_capacity(entries.len());
     let mut session_owner_by_id = BTreeMap::new();
+    let groups = Box::pin(presentation::groups(
+        handle,
+        entries
+            .iter()
+            .map(|entry| entry.agent_identity.clone())
+            .collect(),
+    ))
+    .await;
+    let mut presentation_groups = BTreeMap::new();
     for entry in &entries {
         // Roster ids are comms-safe encodings (meerkat 0.7 MemberCommsName);
         // console members surface the public alias, and a nested mob's
@@ -29417,6 +29479,9 @@ async fn project_console_members_from_handle(
         let Some(identity) = console_member_name(&alias, source_mob_id) else {
             continue;
         };
+        if let Some(group) = groups.get(&entry.agent_identity) {
+            presentation_groups.insert(identity.clone(), group.clone());
+        }
         let session_id = read_model.session_id_by_identity.get(&identity).cloned();
         if let Some(session_id) = session_id.as_ref() {
             session_owner_by_id.insert(session_id.clone(), identity.clone());
@@ -29469,7 +29534,7 @@ async fn project_console_members_from_handle(
         });
     }
     attach_member_progress(handle, runtime_machine, &entries, &mut members).await;
-    (members, session_owner_by_id)
+    (members, session_owner_by_id, presentation_groups)
 }
 
 /// Console progress projection cap: the experience endpoint refreshes every
@@ -29862,7 +29927,17 @@ async fn build_aggregator_live_snapshot(
         [only] => Some(only.runtime.handle().mob_id().to_string()),
         _ => None,
     };
-    Ok(ConsoleLiveSnapshot::new(
+    // Sidebar rows use their public identity as the key. Never attach a
+    // group across two distinct aggregate records with the same spelling.
+    let groups = Box::pin(aggregator.presentation_groups(None, &identities)).await;
+    let mut unique = BTreeMap::new();
+    for (record, group) in identities.iter().zip(groups) {
+        unique
+            .entry(record.identity.clone())
+            .and_modify(|value| *value = None)
+            .or_insert(group);
+    }
+    let mut snapshot = ConsoleLiveSnapshot::new(
         Some("console-aggregator".to_string()),
         aggregator.registered_runtimes_running(),
         loaded_modules,
@@ -29870,7 +29945,12 @@ async fn build_aggregator_live_snapshot(
         members,
         true,
     )
-    .with_mob_id(mob_id))
+    .with_mob_id(mob_id);
+    snapshot.presentation_groups = unique
+        .into_iter()
+        .filter_map(|(name, group)| Some((name, group?)))
+        .collect();
+    Ok(snapshot)
 }
 
 /// The console document may only be framed by its own origin. A host page
@@ -41395,7 +41475,7 @@ comms = true
             .await?;
 
         let empty_read_model = ConsoleSnapshotReadModelState::default();
-        let (members, session_owner_by_id) = project_console_members_from_handle(
+        let (members, session_owner_by_id, _) = project_console_members_from_handle(
             &runtime.handle(),
             None,
             None,
@@ -41414,7 +41494,7 @@ comms = true
         let refreshed_read_model =
             collect_console_snapshot_read_model(&runtime, None, &super::WalkedHook::default())
                 .await;
-        let (members, session_owner_by_id) = project_console_members_from_handle(
+        let (members, session_owner_by_id, _) = project_console_members_from_handle(
             &runtime.handle(),
             None,
             None,
@@ -42600,7 +42680,7 @@ comms = true
         )
         .await?;
         let handle = runtime.handle();
-        let (mut members, _) = project_console_members_from_handle(
+        let (mut members, _, _) = project_console_members_from_handle(
             &handle,
             None,
             runtime_machine.as_deref(),
@@ -42679,7 +42759,7 @@ comms = true
             console_progress_runtime("console-preview-fallback", temp_dir.path(), &["solo"])
                 .await?;
         let handle = runtime.handle();
-        let (mut members, _) = project_console_members_from_handle(
+        let (mut members, _, _) = project_console_members_from_handle(
             &handle,
             None,
             runtime_machine.as_deref(),
@@ -42761,7 +42841,7 @@ comms = true
             .map(serde_json::to_value)
             .transpose()?
             .expect("meerkat reports progress for a local member");
-        let (members, _) = project_console_members_from_handle(
+        let (members, _, _) = project_console_members_from_handle(
             &handle,
             None,
             runtime_machine.as_deref(),
@@ -42860,7 +42940,7 @@ comms = true
                 .expect("acquire the runtime machine")
         });
 
-        let (members, _) = project_console_members_from_handle(
+        let (members, _, _) = project_console_members_from_handle(
             &handle,
             None,
             runtime_machine.as_deref(),

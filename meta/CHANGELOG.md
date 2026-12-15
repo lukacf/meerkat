@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- An idle gateway could leave an unanswered `ask_user` question set or an
+  unacknowledged `alert_user` alert open past its deadline, delaying the
+  requesting agent's `timed_out` input until unrelated activity. The gateway
+  now processes these timeouts without waiting for another request. Approval
+  expiry still depends on a gating operation.
+
 ## [0.9.24] - 2026-12-15
 
 ### Breaking

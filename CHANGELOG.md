@@ -35,6 +35,22 @@ them.
 
 ## [Unreleased]
 
+### Added
+
+- WorkGraph operational snapshots show claim expiry, visible dependencies,
+  recent evidence and the next eligible work. A live flow task can supply
+  a queued or running observation for the current attempt. An operator can
+  save a wait reason and resume condition alongside an item's targets.
+- Hosts can set a default duration for new claims and an interval for
+  reviewing claims without recent progress. Existing claims keep their terms.
+- WorkGraph supports atomic consolidation, supersession and cancellation of
+  a reviewed group, with revision checks and an operator receipt. Memory
+  and SQLite retain the receipt. SQLite uses a separate
+  `workgraph-dispositions` domain. Back up the complete store before a
+  downgrade. Older writers may discard new wait notes when rewriting an
+  item. Older tools may flag the receipt domain as unknown. Changing
+  software versions leaves committed links and cancellations in place.
+
 ## [0.9.25] - 2026-12-15
 
 ### Breaking

@@ -9905,7 +9905,11 @@ impl MobHandle {
             }
             MobMachineCommand::FlowStatus { run_id } => {
                 let status = self
-                    .send_actor_command(|reply_tx| MobCommand::FlowStatus { run_id, reply_tx })
+                    .send_actor_command(|reply_tx| MobCommand::FlowStatus {
+                        run_id,
+                        live_only: false,
+                        reply_tx,
+                    })
                     .await??;
                 Ok(MobMachineCommandResult::FlowStatus(status))
             }
@@ -16795,6 +16799,20 @@ impl MobHandle {
                 "unexpected command result variant".into(),
             )),
         }
+    }
+
+    /// WorkGraph needs a live task for both pending and running observations.
+    /// Ask the same actor with the same command authority.
+    pub(crate) async fn observed_live_flow(
+        &self,
+        run_id: RunId,
+    ) -> Result<Option<MobRun>, MobError> {
+        self.send_actor_command(|reply_tx| MobCommand::FlowStatus {
+            run_id,
+            live_only: true,
+            reply_tx,
+        })
+        .await?
     }
 
     /// Fetch a flow run snapshot from the run store.

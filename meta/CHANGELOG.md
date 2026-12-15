@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- The WorkGraph queue shows current work, waits, expiry and recent progress.
+  Operators can record what they need and when to resume, defer an open
+  item until a chosen time and review related changes together.
+- Work orders distinguish acceptance from an observed queue or run.
+  An idle team with only a message or parent item can check whether
+  anyone actually accepted the assignment. Missing observations leave
+  the start unconfirmed.
+
 ## [0.9.25] - 2026-12-15
 
 ### Breaking

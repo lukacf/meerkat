@@ -702,11 +702,21 @@ struct KindHeads {
     conflicts: Vec<ScopeConflict>,
 }
 
-/// One kind's listing as a re-acquire keeps it: every visible scope's
-/// version (not its head), and every conflicted scope.
+/// The possible changes to one scope that this writer sent to the host
+/// without an acknowledgement. Its last known head is also possible.
+/// A deletion leaves no head to carry its commit id.
+#[derive(Debug, Default)]
+struct Unsettled {
+    writes: Vec<(ScopeVersion, CommitId)>,
+    deleted: bool,
+}
+
+/// One kind's listing as a re-acquire keeps it. Only a scope with an
+/// outstanding batch needs the commit id from its head.
 #[derive(Debug, Default)]
 struct KindVersions {
-    versions: Vec<(ScopeName, ScopeVersion)>,
+    versions: Vec<(String, ScopeVersion)>,
+    commit_ids: Vec<(String, CommitId)>,
     conflicts: Vec<ScopeConflict>,
 }
 
@@ -715,6 +725,8 @@ struct KindVersions {
 struct Listing {
     /// Every visible scope's version.
     heads: HashMap<(ScopeKind, String), ScopeVersion>,
+    /// The listed commit ids of scopes with an outstanding batch.
+    commit_ids: HashMap<(ScopeKind, String), CommitId>,
     /// Every conflicted scope.
     conflicts: Vec<ScopeConflict>,
 }
@@ -973,10 +985,8 @@ pub struct SpiRealm {
     known_heads: StdMutex<Option<HashMap<(ScopeKind, String), ScopeVersion>>>,
     /// Scopes touched by a batch that was handed to the host and is not
     /// acknowledged (its settle is running, ended with the outcome unknown,
-    /// or was dropped with its call), with every version (`None`: absent)
-    /// each may be at: the batch may or may not have landed. A re-acquire
-    /// accepts any of them; a landed batch on the scope settles it.
-    uncertain: StdMutex<HashMap<(ScopeKind, String), Vec<Option<ScopeVersion>>>>,
+    /// or was dropped with its call). A landed batch on the scope settles it.
+    uncertain: StdMutex<HashMap<(ScopeKind, String), Unsettled>>,
     cells: StdMutex<HashMap<ScopeId, Arc<ScopeCell>>>,
     /// What an adapter published of a scope's committed state for a reader
     /// that does not take the scope ([`Self::publish_committed_view`]), by
@@ -2325,8 +2335,8 @@ impl SpiRealm {
     /// Whether a fresh listing shows only batches this writer wrote: every
     /// scope at the version this writer last saw or wrote, or, for a scope
     /// touched by a batch the host never acknowledged (its outcome unknown,
-    /// or its call dropped), at any version that batch leaves possible; and
-    /// exactly the recorded conflicts
+    /// or its call dropped), deleted by that batch or showing both its
+    /// version and its commit id. The recorded conflicts must match too
     /// ([`listed_conflicts_match`]). `None` while the open has not installed
     /// the baseline: such a listing proves nothing either way.
     fn listing_matches(&self, listed: &Listing) -> Option<bool> {
@@ -2350,9 +2360,20 @@ impl SpiRealm {
             .collect();
         let heads_match = keys.into_iter().all(|key| {
             let seen = listed.heads.get(key).copied();
-            match uncertain.get(key) {
-                Some(possible) => possible.contains(&seen) || seen == known.get(key).copied(),
-                None => seen == known.get(key).copied(),
+            if seen == known.get(key).copied() {
+                return true;
+            }
+            let Some(possible) = uncertain.get(key) else {
+                return false;
+            };
+            // A second writer starting from our last known head would
+            // produce the same next version with a different commit id.
+            match seen {
+                None => possible.deleted,
+                Some(version) => possible
+                    .writes
+                    .iter()
+                    .any(|(sent, id)| *sent == version && listed.commit_ids.get(key) == Some(id)),
             }
         });
         Some(heads_match && listed_conflicts_match(listed, &versions, &commit_ids))
@@ -2364,20 +2385,26 @@ impl SpiRealm {
     async fn list_versions(&self) -> Result<Listing, SpiError> {
         let mut listing = Listing::default();
         let kinds = self
-            .list_kinds(|kept: &mut KindVersions, page: HeadPage| {
-                kept.versions.extend(
-                    page.heads
-                        .into_iter()
-                        .map(|scope| (scope.name, scope.head.version)),
-                );
+            .list_kinds(|kind, kept: &mut KindVersions, page: HeadPage| {
+                // The fence gate excludes commits for the full listing.
+                // Keep no head bytes or commit ids of settled scopes.
+                let uncertain = lock(&self.uncertain);
+                for scope in page.heads {
+                    let key = (kind, scope.name.as_str().to_string());
+                    if uncertain.contains_key(&key) {
+                        kept.commit_ids.push((key.1.clone(), scope.head.commit_id));
+                    }
+                    kept.versions.push((key.1, scope.head.version));
+                }
                 kept.conflicts.extend(page.conflicts);
             })
             .await?;
         for (kind, kept) in kinds {
             for (name, version) in kept.versions {
-                listing
-                    .heads
-                    .insert((kind, name.as_str().to_string()), version);
+                listing.heads.insert((kind, name), version);
+            }
+            for (name, id) in kept.commit_ids {
+                listing.commit_ids.insert((kind, name), id);
             }
             listing.conflicts.extend(kept.conflicts);
         }
@@ -2392,7 +2419,7 @@ impl SpiRealm {
     /// installs nothing of it, and lists again only after a fresh acquire.
     async fn list_kinds<T: Default>(
         &self,
-        keep: impl Fn(&mut T, HeadPage) + Sync,
+        keep: impl Fn(ScopeKind, &mut T, HeadPage) + Sync,
     ) -> Result<Vec<(ScopeKind, T)>, SpiError> {
         let keep = &keep;
         let listed =
@@ -2407,7 +2434,7 @@ impl SpiRealm {
     async fn list_kind<T: Default>(
         &self,
         kind: ScopeKind,
-        keep: &(impl Fn(&mut T, HeadPage) + Sync),
+        keep: &(impl Fn(ScopeKind, &mut T, HeadPage) + Sync),
     ) -> Result<T, SpiError> {
         let mut kept = T::default();
         let mut after: Option<ScopeName> = None;
@@ -2417,7 +2444,7 @@ impl SpiRealm {
                 .list_heads(kind, after.as_ref(), LIST_PAGE_HEADS)
                 .await?;
             let next = page.next.clone();
-            keep(&mut kept, page);
+            keep(kind, &mut kept, page);
             match next {
                 Some(next) => after = Some(next),
                 None => return Ok(kept),
@@ -2460,11 +2487,12 @@ impl SpiRealm {
         for update in batch.updates() {
             let key = (update.scope.kind, update.scope.name.as_str().to_string());
             let possible = uncertain.entry(key).or_default();
-            let after = (!update.delete).then_some(update.next);
-            for version in [update.previous, after] {
-                if !possible.contains(&version) {
-                    possible.push(version);
-                }
+            if update.delete {
+                possible.deleted = true;
+            } else {
+                possible
+                    .writes
+                    .push((update.next, batch.commit_id().clone()));
             }
         }
     }
@@ -2640,7 +2668,7 @@ impl SpiRealm {
         let mut known: HashMap<(ScopeKind, String), ScopeVersion> = HashMap::new();
         let mut conflicts = Vec::new();
         let kinds = self
-            .list_kinds(|kept: &mut KindHeads, page: HeadPage| {
+            .list_kinds(|_, kept: &mut KindHeads, page: HeadPage| {
                 kept.heads.extend(page.heads);
                 kept.conflicts.extend(page.conflicts);
             })

@@ -844,7 +844,11 @@ The store relies on Core keeping these rules:
 - **Commit ids.** Core never reuses a commit id for different content, and
   never commits a scope's next version while an earlier commit touching that
   scope has an unknown outcome. It settles the unknown first, by retrying the
-  same batch or by loading the head.
+  same batch or by loading the head. On re-acquire, if the listing shows
+  the next version an unacknowledged batch would have written, Core also
+  checks the head's `commit_id` against that batch. Another writer can start
+  from the same previous version. A different commit id at the expected
+  version keeps the stopped writer from resuming.
 
 ## How Core Lays Out A Realm
 

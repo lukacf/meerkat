@@ -430,6 +430,12 @@ export function createTwoRootGateway(initial: TwoRootGatewayOptions = {}): TwoRo
     const refuse = (code: number, message: string, data?: unknown) =>
       json({ jsonrpc: "2.0", id: request.id, error: { code, message, ...(data === undefined ? {} : { data }) } });
     const mobId = options.addressing ? params.mob_id : undefined;
+    // Standing is an observation of the host. It never loads a team.
+    if (request.method === "meta/mobs/standing") {
+      if (mobId === LAUNCH_MOB) return answer({ mob_id: mobId, standing: "idle" });
+      if (mobId === HOSTED_MOB && hostedLoaded()) return answer({ mob_id: mobId, standing: "busy" });
+      return answer({ mob_id: mobId, standing: "unknown" });
+    }
     // Serving a request that names a mob loads the mob: whatever the request
     // is, a mob that was asleep is awake after it.
     // A mob that is unavailable cannot be loaded: a request that names it is

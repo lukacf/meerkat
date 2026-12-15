@@ -972,6 +972,19 @@ recipient before that agent acts. These quiet recipients don’t increase
 the active count. The working count covers the whole list. Collapse
 **Agent activity** to leave more room for the story.
 
+Open **Coordination** from the tool summary or the Today menu and choose
+an agent. Compare the two halves of the window or split at a recorded
+instruction change. The share divides recognized coordination calls by
+all observed tool calls. Mixed and unattributed calls stay in the total.
+With no observed calls, the share is unavailable.
+
+The comparison uses only activity and history already visible to you.
+Gaps can hide calls and instruction changes. A possible stall means an
+observed run was still open after at least five quiet minutes. Missing
+events can produce the same pattern. Duration and token counts appear
+only where measured. The Console has no price measurement for these
+events. Changes in the numbers cannot establish cause or performance.
+
 In a short pane, **Show summary** reveals the totals. If the chart starts
 folded, choose **Agent activity** to open it. Your choice stays in effect
 when you resize the pane. In the shortest panes, **Event type** combines
@@ -1921,6 +1934,20 @@ gateway serves work orders to you) lists the work orders the gateway shows
 you in one list, with one order in a detail view beside it. Agents make
 work orders, with their own tools: the panel has no form to offer work.
 [Work orders](/guides/work-orders) describes what an order is.
+
+Team standing and unresolved orders appear together. An idle team can
+still have offers waiting for acceptance or blocked work. Counts cover
+the loaded orders. The panel marks an incomplete list and distinguishes
+a reading of visible members from a reading of the whole team.
+
+Choose **Check handoffs** where WorkGraph is available to you. The panel
+reads a snapshot for this team, including finished work. Open an order
+to compare its recorded acceptance and outcome with the item's holder
+and visible dependencies at the time of the snapshot. A claim alone
+cannot establish acceptance. Missing or outdated evidence leaves details
+unknown. Team counts cannot tell you whether a particular order is
+running or queued. Reading the orders again refreshes the comparison.
+After switching teams, choose **Check handoffs** again.
 
 - **What is listed.** Your own orders, newest first, with the offers that
   wait for your answer on top. An operator of the host is also listed every

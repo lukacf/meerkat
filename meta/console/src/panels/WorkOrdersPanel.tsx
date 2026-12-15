@@ -2,6 +2,8 @@ import React from "react";
 
 import { RangePager, pageRange } from "../../../packages/console-components/src/panel-kit/page-controls";
 import { filterWords } from "./record-pages";
+import { handoffReport, type HandoffContext } from "../lib/handoff-standing";
+import { HandoffDetail, HandoffFlag, HandoffStanding } from "./HandoffStanding";
 import { createConsoleId } from "../lib/id";
 import {
   CLOSE_OUTCOMES,
@@ -259,6 +261,7 @@ export function WorkOrdersPanel({
   actKeys = PAGE_ACT_KEYS,
   teamControl,
   teamNote,
+  handoffs,
   now,
 }: {
   api: WorkOrdersApi;
@@ -280,6 +283,8 @@ export function WorkOrdersPanel({
   teamControl?: React.ReactNode;
   /** What the console says of the teams beside the chosen one. */
   teamNote?: string | null;
+  /** Standing and work already scoped to the same team and caller as the orders. */
+  handoffs?: HandoffContext;
   /** A fixed clock (tests, snapshots); the console's own otherwise. */
   now?: () => number;
 }): React.JSX.Element {
@@ -338,6 +343,8 @@ export function WorkOrdersPanel({
   const lists = operator ? OPERATOR_LISTS : OWN_LISTS;
   const asked = React.useRef(lists);
   asked.current = lists;
+  const refreshHandoffs = React.useRef(handoffs?.refresh);
+  refreshHandoffs.current = handoffs?.refresh;
   const read = React.useRef(api.read);
   read.current = api.read;
   const clock = React.useRef(now ?? Date.now);
@@ -350,6 +357,7 @@ export function WorkOrdersPanel({
   const turn = React.useRef(0);
   const reload = React.useCallback(() => {
     const mine = (turn.current += 1);
+    refreshHandoffs.current?.();
     const reading = asked.current;
     setInFlight(reading.length);
     setMore("idle");
@@ -548,6 +556,8 @@ export function WorkOrdersPanel({
   const orders = React.useMemo(() => listedWorkOrders(
     Object.fromEntries(lists.map(({ key }) => [key, pageOf(key)])),
   ), [lists, pageOf]);
+  const report = React.useMemo(() => handoffs ? handoffReport(orders, handoffs, memberTitle) : undefined,
+    [orders, handoffs, memberTitle]);
   const anyPage = lists.some(({ key }) => loads[key]?.kind === "page");
   // The gateway answered the list of every order: the caller's own orders are a part of what is listed.
   const everyOrderListed = operator && loads.all?.kind === "page";
@@ -598,6 +608,8 @@ export function WorkOrdersPanel({
     { unreadable: 0, repeated: 0 },
   );
   const notShownWords = workOrdersNotShownWords(notShown);
+  const partial = refreshing || failures.length > 0 || withMore.length > 0 || more !== "idle" ||
+    notShown.unreadable > 0 || notShown.repeated > 0;
   const open = selected ? orders.find((listed) => listed.order.id === selected) ?? null : null;
   const locked = busy !== null || refreshing;
 
@@ -817,6 +829,7 @@ export function WorkOrdersPanel({
     const terms = workOrderTermsLines(order, formatAbsoluteTime);
     const history = workOrderHistory(listed, memberTitle);
     const taken = workOrderTaken(listed);
+    const handoff = report?.rows.get(order.id);
     const result = order.closure?.result;
     // What the work is, as it was described: the offer's own description
     // of new work, or the description of the item the order is about,
@@ -854,6 +867,7 @@ export function WorkOrdersPanel({
             ]}
           />
         </DrawerSection>
+        {handoff ? <HandoffDetail row={handoff} capturedAt={report?.capturedAt} /> : null}
         <DrawerSection label="How it stands" testId="work-order-detail-standing">
           {standing.map((line, index) => <p className="work-orders__text" key={index}>{line}</p>)}
         </DrawerSection>
@@ -898,6 +912,7 @@ export function WorkOrdersPanel({
     const shown = workOrderShown(order, viewer, formatAbsoluteTime);
     const changed = workOrderLastChangeMs(order);
     const waits = workOrderWaitsForCaller(listed);
+    const handoff = report?.rows.get(order.id);
     return (
       <ListRow
         key={order.id}
@@ -909,6 +924,7 @@ export function WorkOrdersPanel({
             {waits
               ? <StatusPill tone="warn" testId="work-order-needs-answer">Needs your answer</StatusPill>
               : <StatusPill tone={TONE[shown.tone] ?? "neutral"} variant="quiet" testId="work-order-state">{shown.label}</StatusPill>}
+            {handoff ? <HandoffFlag row={handoff} /> : null}
             {changed !== undefined ? <RelativeTime value={changed} now={now?.()} /> : null}
           </>
         )}
@@ -981,6 +997,20 @@ export function WorkOrdersPanel({
         testId="work-orders-error"
       />
     );
+  } else if (handoffs && partial && orders.length === 0) {
+    body = (
+      <EmptyState
+        illustration="work"
+        title="No orders in the available results"
+        body="The order list is incomplete. Other handoffs are unknown."
+        testId="work-orders-empty"
+        action={withMore.length ? (
+          <Button size="sm" disabled={more === "reading" || refreshing} onClick={showMore} data-testid="work-orders-more">
+            Load more
+          </Button>
+        ) : undefined}
+      />
+    );
   } else if (orders.length === 0) {
     body = (
       <EmptyState
@@ -1039,6 +1069,10 @@ export function WorkOrdersPanel({
     <PanelShell className="work-orders-panel" testId="work-orders-panel" density={density} showTechnicalIds={showTechnicalIds}>
       {header}
       {teamNote ? <p className="work-orders__note work-orders__band" data-testid="work-orders-team-note">{teamNote}</p> : null}
+      {handoffs && report && !firstLoad ? (
+        <HandoffStanding context={handoffs} report={report} orders={orders} partial={partial}
+          scope={!anyPage ? "unavailable" : everyOrderListed ? "all" : "own"} />
+      ) : null}
       {anyPage && orders.length > 0 ? (
         <FilterBar
           className={filtersOpen ? "work-orders__filters is-expanded" : "work-orders__filters"}

@@ -909,6 +909,35 @@ describe("the Work orders panel in the mounted app", () => {
     expect(screen.queryByTestId("work-orders-unavailable") === null).toBe(true);
   }, 120_000);
 
+  it("keeps team standing and explicit handoff checks on the selected team", async () => {
+    const standing = "meta/mobs/standing";
+    const read = "meta/workgraph/snapshot";
+    const twoRoot = await startOnTwoTeams({
+      launch: [orderOf(LAUNCH_MOB, LAUNCH_TITLE)], hosted: [orderOf(HOSTED_MOB, HOSTED_TITLE)],
+    }, {
+      methods: [...Object.values(CONSOLE_RPC_METHODS), standing],
+      features: ["work_orders.v1", "mob_standing"],
+      workGraph: { launch: [], hosted: [] },
+    });
+    const line = () => screen.getByTestId("handoff-standing").textContent ?? "";
+    await waitingShown(LAUNCH_TITLE);
+    await waitFor(() => expect(line()).toContain("Team idle"), PAGE);
+    expect(line()).toContain("1 awaiting acceptance");
+    expect(sentTo(twoRoot, [read])).toEqual([]);
+    fireEvent.click(screen.getByTestId("handoff-check"));
+    await waitFor(() => expect(line()).toContain("Visible work"), PAGE);
+    expect(sentTo(twoRoot, [read]).map(row => row.params.mob_id)).toEqual([undefined]);
+
+    chooseTeam(SUPPORT_TEAM);
+    await waitingShown(HOSTED_TITLE);
+    await waitFor(() => expect(line()).toContain("Team busy"), PAGE);
+    expect(line()).not.toContain("Visible work");
+    expect(sentTo(twoRoot, [standing]).at(-1)?.params.mob_id).toBe(HOSTED_MOB);
+    fireEvent.click(screen.getByTestId("handoff-check"));
+    await waitFor(() => expect(line()).toContain("Visible work"), PAGE);
+    expect(sentTo(twoRoot, [read]).map(row => row.params.mob_id)).toEqual([undefined, HOSTED_MOB]);
+  }, 120_000);
+
   it("titles an order's item from the chosen team's own door: an item the app does not hold is read there by its id, once, and the launch team's items are not a hosted team's", async () => {
     // Each team's work graph holds an item of the same id: an item id can be the same in both teams.
     const held = { id: "goal-1", title: "Ship the release", status: "in_progress", revision: 4, claim: { owner: { key: { kind: "principal", id: "operator@example.test" } } } };

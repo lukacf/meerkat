@@ -69,12 +69,15 @@ import {
   type TodayView,
 } from "./activity/story-model";
 import { ActivityAgentPicker } from "./activity/agent-picker";
+import { CoordinationTrends, type CoordinationInput } from "./CoordinationTrends";
 import { historyFact, historyHint } from "./activity/history-coverage";
 import { BACKFILL_AGENTS, useHistoryBackfill, type HistoryLoader } from "./activity/use-history-backfill";
 import { VirtualRows } from "../../../packages/console-components/src/panel-kit/virtual-rows";
 import type { PendingApprovalLike } from "./activity/signals-model";
 
 interface TimelinePanelProps {
+  /** Observations already scoped to a member of this roster. */
+  coordination?: CoordinationInput;
   /** The console's live activity buffer, newest first. */
   frames: ConsoleFrame[];
   /** The agents' loaded history logs, in any order. */
@@ -134,6 +137,7 @@ type StoryItem =
   | { kind: "row"; key: string; row: StoryRow; depth: 0 | 1 };
 
 type Selection = (
+  | { kind: "coordination" }
   | { kind: "row"; key: string }
   | { kind: "span"; id: string; agent: string; interactionId?: string; runId?: string }
   | { kind: "entry"; key: string }
@@ -228,6 +232,7 @@ function Sentence({ entry, link }: { entry: Pick<ActivityEntry, "segments">; lin
 const ActivityChart = React.memo(Swimlanes);
 
 export const TimelinePanel = React.memo(function TimelinePanel({
+  coordination,
   frames,
   historyFrames,
   agents,
@@ -482,7 +487,7 @@ export const TimelinePanel = React.memo(function TimelinePanel({
   })), [lanes, nameOf, located, canOpenAgent, movePage, openDetails]);
 
   const selectedRow = React.useMemo<StoryRow | undefined>(() => {
-    if (!selection) return undefined;
+    if (!selection || selection.kind === "coordination") return undefined;
     if (selection.kind === "row") {
       for (const hour of story) {
         for (const row of hour.rows) {
@@ -514,7 +519,13 @@ export const TimelinePanel = React.memo(function TimelinePanel({
     return null;
   })();
 
+  const comparing = selection?.kind === "coordination";
+  const toggleCoordination = () => setSelection(comparing ? null : { kind: "coordination" });
   const menuItems = standardPanelMenu({
+    viewOptions: coordination ? [{
+      kind: "item", id: "coordination", label: comparing ? "Close coordination" : "Coordination",
+      onSelect: toggleCoordination, testId: "timeline-menu:coordination",
+    }] : [],
     density,
     onDensityChange: setDensity,
     showTechnicalIds,
@@ -710,7 +721,17 @@ export const TimelinePanel = React.memo(function TimelinePanel({
     );
   };
 
-  const drawer = selection ? (
+  const drawer = comparing ? coordination && (
+    <CoordinationTrends
+      input={coordination}
+      agents={agents}
+      initialAgent={located}
+      nameOf={nameOf}
+      range={range}
+      coverage={history.coverage}
+      onClose={() => setSelection(null)}
+    />
+  ) : selection ? (
     <TodayDrawer
       nearby={selection.group && <NearbyMarks group={selection.group} onSelect={onLaneSelect} />}
       row={selectedRow}
@@ -898,7 +919,11 @@ export const TimelinePanel = React.memo(function TimelinePanel({
         <FigureTile
           label="Tools used"
           value={totals.toolCalls}
-          foot={toolProblems ? plural(toolProblems, "tool problem") : "no tool problems"}
+          foot={toolProblems ? plural(toolProblems, "tool problem") + (coordination ? " · Coordination" : "")
+            : coordination ? "Coordination" : "no tool problems"}
+          onActivate={coordination ? toggleCoordination : undefined}
+          pressed={comparing}
+          title={coordination ? "Compare coordination calls by agent" : undefined}
           testId="timeline-glance:tools"
         />
         <FigureTile

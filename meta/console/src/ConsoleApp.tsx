@@ -289,6 +289,8 @@ import { HealthPanel } from "./panels/HealthPanel";
 import type { ConsoleHealthSnapshot, WorkGraphWireItem } from "./types";
 import { SchedulesSection } from "./panels/SchedulesSection";
 import { SchedulesPanel } from "./panels/SchedulesPanel";
+import { WorkOrderObservations } from "./lib/work-order-observations";
+import { trendFrames } from "./lib/trend-frames";
 import { WorkOrdersPanel, type WorkOrderActKeys } from "./panels/WorkOrdersPanel";
 import { createWorkOrderItemTitles, type WorkOrderItemTitles } from "./lib/work-order-item-titles";
 import {
@@ -300,6 +302,7 @@ import {
   workOrderOwnerTitle,
   workOrderTeamItems,
   workOrderTeamOption,
+  workOrderTeamParams,
   workOrderTeams,
   workOrderTeamsNote,
   workOrderRunTelling,
@@ -1576,6 +1579,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           : undefined,
         upload: source.upload ? input => change(expectedCallerScope => source.upload!({ ...input, expectedCallerScope })) : undefined,
         openMob: source.openMob ? mobId => call(() => source.openMob!(mobId)) : undefined,
+        readMobStanding: source.readMobStanding ? mobId => call(() => source.readMobStanding!(mobId)) : undefined,
         readBlob: source.readBlob ? input => call(() => source.readBlob!(input)) : undefined,
         blobUrl: source.blobUrl ? id => { current(); return source.blobUrl!(id); } : undefined,
         // What the connection knows of the gateway's mobs, for the request
@@ -1848,6 +1852,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // Work orders: whether this gateway serves them to this caller (the
   // feature `work_orders.v1` in `meta/capabilities`), and which of their
   // methods it lists.
+  const [standingOffered, setStandingOffered] = React.useState(false);
+  const [workSnapshotOffered, setWorkSnapshotOffered] = React.useState(false);
   const [workOrdersOffer, setWorkOrdersOffer] = React.useState<ConsoleWorkOrdersOffer>(NO_CONSOLE_WORK_ORDERS);
   // Whether the gateway serves the reads of the agents' records: the
   // details pane then shows who asked for an agent and when, and the roster
@@ -4133,6 +4139,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         setPersonalMcpOffered(capabilities.featureCapabilities?.includes("console_mcp_personal") === true);
         setInboxOffered(memberInboxOffered(capabilities.methods));
         setWorkOrdersOffer(consoleWorkOrdersOffer(capabilities));
+        setStandingOffered(capabilities.featureCapabilities?.includes("mob_standing") === true &&
+          capabilities.methods.includes("meta/mobs/standing"));
+        setWorkSnapshotOffered(capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.workgraphSnapshot)));
         setAgentRecordOffered(
           capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.getAgentRecord)),
         );
@@ -4153,6 +4162,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         setPersonalMcpOffered(false);
         setInboxOffered(false);
         setWorkOrdersOffer(NO_CONSOLE_WORK_ORDERS);
+        setStandingOffered(false);
+        setWorkSnapshotOffered(false);
         setAgentRecordOffered(false);
         setAgentListOffered(false);
         setRoutingOffered(false);
@@ -6248,6 +6259,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     timelineScopeRef.current = { owner: consoleController, dedupe: createConsoleTimelineDedupe(), ledger: createActivityLedger(), activity: new LiveActivityHistory() };
   }
   const timelineScope = timelineScopeRef.current;
+  const coordinationForAgent = React.useCallback((identity: string, bounds: Parameters<typeof trendFrames>[1]) =>
+    trendFrames(identity, bounds, agents, timelineScope.activity.history(),
+      identityLogRef.current[identity]?.events ?? [], consoleTransport.mobAddressing?.sharedKey(identity) === true),
+  [agents, timelineScope, consoleTransport]);
   const bufferScopeRef = React.useRef(timelineScope);
   // The ledger names peers the way the roster does, and links open the agent a name resolves to.
   const agentResolver = React.useMemo(() => createAgentResolver(agents), [agents]);
@@ -8597,6 +8612,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           onBrowseAgents={browseAgents}
           frames={timelineScope.activity.history()}
           historyFrames={historyFramesOf(identityLogRef.current, false)}
+          coordination={coordinationForAgent}
           agents={agents}
           approvals={activeApprovals?.requests}
           loadHistory={loadDayHistory}
@@ -8852,7 +8868,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       const waking = workOrderTeamWaking;
       // The work items the app holds are the launch door's (on a shared
       // console, one runtime's): another team's are not read here.
-      const teamItems = workOrderTeamItems(team, { items: workGraphData.items, runtimeKey: workGraphDataRuntimeKey });
+      const teamItems = workGraphData.denied || workGraphData.unavailable || workGraphData.error || workGraphData.moved
+        ? undefined : workOrderTeamItems(team, { items: workGraphData.items, runtimeKey: workGraphDataRuntimeKey });
+      const mobId = team.runtimeKey ? undefined : team.mobId ?? consoleTransport.mobAddressing?.table.launchMobId ?? primaryMobId;
+      const loaded = team.standing === "loaded" && !waking;
+      const mayReadStanding = loaded && standingOffered && !!mobId && !!consoleTransport.readMobStanding;
+      const mayReadSnapshot = loaded && workSnapshotOffered &&
+        experience?.workgraph?.available === true && experience.workgraph.can_view === true;
       return (
         <TeamPanel
           name="Work orders team"
@@ -8872,23 +8894,39 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
                 </PanelShell>
               )}
             >
-              <WorkOrdersPanel
-                // One panel per team: its list, its drafts and what it said are that team's.
-                key={team.key}
-                api={consoleWorkOrdersApi({
-                  door,
-                  run: waking ? workOrderRunTelling(executeWorkOrderCommand, (answered) => workOrderWakeAnswered(waking, answered)) : executeWorkOrderCommand,
-                  team,
-                })}
-                // An owner's key names its mob: the roster reads it as the
-                // member of that mob, whichever team is shown.
-                memberTitle={(ownerId) => workOrderOwnerTitle(ownerId, agentDirectory)}
-                itemTitle={workOrderItemTitles(teamItems)}
-                readTitles={workOrderReadTitlesOf(team.key)}
-                actKeys={workOrderKeysOf(team.key)}
-                teamControl={teamControl}
-                teamNote={teamsNote}
-              />
+              <WorkOrderObservations
+                key={JSON.stringify([teamVisit, team.key])}
+                mobId={mobId}
+                readStanding={mayReadStanding ? id => consoleTransport.readMobStanding!(id) : undefined}
+                readSnapshot={mayReadSnapshot ? async params => {
+                  if (teamVisitRef.current !== teamVisit ||
+                      (team.mobId && consoleTransport.mobAddressing?.table.notLoaded.has(team.mobId))) return null;
+                  return await executeWorkOrderCommand(CONSOLE_COMMAND_NAMES.workgraphSnapshot, {
+                    ...params, ...workOrderTeamParams(team),
+                  }) as WorkGraphSnapshotResult | null;
+                } : undefined}
+              >
+                {handoffs => (
+                  <WorkOrdersPanel
+                    // One panel per team: its list, its drafts and what it said are that team's.
+                    key={team.key}
+                    handoffs={handoffs}
+                    api={consoleWorkOrdersApi({
+                      door,
+                      run: waking ? workOrderRunTelling(executeWorkOrderCommand, (answered) => workOrderWakeAnswered(waking, answered)) : executeWorkOrderCommand,
+                      team,
+                    })}
+                    // An owner's key names its mob: the roster reads it as the
+                    // member of that mob, whichever team is shown.
+                    memberTitle={(ownerId) => workOrderOwnerTitle(ownerId, agentDirectory)}
+                    itemTitle={workOrderItemTitles(teamItems)}
+                    readTitles={workOrderReadTitlesOf(team.key)}
+                    actKeys={workOrderKeysOf(team.key)}
+                    teamControl={teamControl}
+                    teamNote={teamsNote}
+                  />
+                )}
+              </WorkOrderObservations>
             </WorkOrdersTeamMount>
           )}
         </TeamPanel>

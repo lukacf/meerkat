@@ -490,7 +490,9 @@ Contract and limits: `docs/guides/durable-runs.mdx`.
   `MobError::MemberReloadRequired` when its write failed (reload, settle
   again; on a host store realm, a write the store refused or left unsettled
   poisons the session's scopes, and the reload fails while the store
-  refuses the session's scope, so the member stays held meanwhile) or its
+  refuses the session's scope, leaving the member degraded: it stays held
+  meanwhile, and a reload asked again once the store serves the scope
+  succeeds) or its
   tail repair failed
   (reload; the member then keeps no run),
   `MobError::MemberSessionNotLive` when the session leaves the process

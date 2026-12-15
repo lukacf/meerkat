@@ -721,11 +721,14 @@ pub(crate) enum SessionStoreFailureClass {
     /// degraded, an internal store fault, or a source that is not a session
     /// store error.
     Unavailable,
-    /// The store refuses the session until its realm is reopened: a host
-    /// store whose scope of the session, or whose realm, is poisoned (a
-    /// runtime store's `ScopeRefused` or `RealmRefused`). Every read answers
-    /// the same until the process opens the realm again, so it is never
-    /// retried as an outage, and a status read answers it from its record.
+    /// The store refuses the session now: a host store whose scope of the
+    /// session is poisoned or quarantined, or whose realm is lost (a runtime
+    /// store's `ScopeRefused` or `RealmRefused`). Asking again in place does
+    /// not lift it (the store recovers a poisoned scope at a later call, once
+    /// its writer holds the fence again; a quarantined scope and a lost realm
+    /// stay refused until the realm is reopened), so it is never retried as
+    /// an outage. It answers the read it was given for and no later one: a
+    /// later status read asks the store again.
     RefusedUntilReopen,
 }
 
@@ -737,9 +740,10 @@ pub(crate) fn session_store_failure_class(
     use meerkat_core::SessionStoreError;
 
     // A runtime store read a host store realm answers through: stored data
-    // that does not decode is malformed; a refusal until the realm reopens
-    // is its own class; any other (a store that could not serve now
-    // included) is unavailable, as an unknown source is.
+    // that does not decode is malformed; a refusal of the store (a poisoned
+    // or quarantined scope, a lost realm) is its own class; any other (a
+    // store that could not serve now included) is unavailable, as an unknown
+    // source is.
     if let Some(runtime) = source.downcast_ref::<meerkat_runtime::store::RuntimeStoreError>() {
         return match runtime {
             meerkat_runtime::store::RuntimeStoreError::Corrupt(_) => {
@@ -771,9 +775,9 @@ pub(crate) fn session_store_failure_class(
     }
 }
 
-/// The store's refusal of a session read that lasts until the realm is
-/// reopened ([`SessionStoreFailureClass::RefusedUntilReopen`]), carried as
-/// the boxed source of a [`meerkat_core::service::SessionError::Store`].
+/// The store's refusal of a session read that asking again in place does not
+/// lift ([`SessionStoreFailureClass::RefusedUntilReopen`]), carried as the
+/// boxed source of a [`meerkat_core::service::SessionError::Store`].
 pub(crate) fn store_refusal_of(
     error: &meerkat_core::service::SessionError,
 ) -> Option<meerkat_runtime::store::RuntimeStoreError> {
@@ -794,10 +798,11 @@ pub(crate) fn store_refusal_of(
 /// unknown failures remain retryable. Display text is diagnostic only. A store
 /// failure is read through [`session_store_failure_class`]: only a malformed
 /// persisted state is permanent here, and the identity machine reads a
-/// missing or refusing one again on its retry. A refusal until the realm
-/// reopens is unavailable to the identity machine, the observation it got
-/// before the refusal was typed: what the identity machine decides of it is
-/// its own, and this classification leaves its inputs unchanged.
+/// missing or refusing one again on its retry. A refusal of the store
+/// ([`SessionStoreFailureClass::RefusedUntilReopen`]) is unavailable to the
+/// identity machine, the observation it got before the refusal was typed:
+/// what the identity machine decides of it is its own, and this
+/// classification leaves its inputs unchanged.
 fn identity_session_load_error_class(
     error: &meerkat_core::service::SessionError,
 ) -> IdentitySessionLoadErrorClass {
@@ -16812,19 +16817,13 @@ impl MobActor {
         if target.unborn_seat {
             return (observation, None);
         }
-        // A session whose read the store refused until its realm is reopened
-        // answers from the recorded refusal: every read would refuse again.
-        if let Some(refusal) = view_reads.recorded_refusal(session_id, target) {
-            observation.preview_unavailable =
-                Some(super::handle::MemberPreviewUnavailable::StoreRefused);
-            observation.store_refusal = Some(refusal);
-            return (observation, None);
-        }
         // Preview and token count come from the session view, which serves
         // the live actor's published state or the committed durable head and
         // never waits on the member's session task. At most one underlying
         // view read of a session runs at a time: a read still running from an
-        // earlier observation is waited on, never duplicated.
+        // earlier observation is waited on, never duplicated. A read the
+        // store refused before is asked for again: no refusal is remembered
+        // as an answer.
         let deadline_reached = || {
             MemberStatusSessionViewRead::Unavailable(
                 super::handle::MemberPreviewUnavailable::ObservationDeadline,
@@ -16860,24 +16859,32 @@ impl MobActor {
                 output_preview,
                 tokens_used,
             } => {
+                // The store answered: a refusal that follows is logged again.
+                view_reads.clear_refusal_mark(session_id);
                 observation.output_preview = output_preview;
                 observation.tokens_used = tokens_used;
             }
             MemberStatusSessionViewRead::Absent { genuinely_absent } => {
+                // The store answered (the session has no view): as above.
+                view_reads.clear_refusal_mark(session_id);
                 observation.genuinely_absent = genuinely_absent;
                 observation.preview_unavailable =
                     Some(super::handle::MemberPreviewUnavailable::SessionAbsent);
             }
+            // A read that failed or met the deadline says nothing of what
+            // the store would answer: the mark stays as it is.
             MemberStatusSessionViewRead::Unavailable(marker) => {
                 observation.preview_unavailable = Some(marker);
             }
             MemberStatusSessionViewRead::StoreRefused(refusal) => {
-                if view_reads.record_refusal(session_id, target, refusal.clone()) {
+                // The refusal answers this read alone. It is logged once for
+                // the session and target, not once per read.
+                if view_reads.mark_refusal_logged(session_id, target) {
                     tracing::warn!(
                         %agent_identity,
                         bridge_session_id = %session_id,
                         error = %refusal,
-                        "member status session view read refused by the host store (the error says what lifts it); later status reads answer from this refusal"
+                        "member status session view read refused by the host store (the error says what lifts it); a later status read asks the store again"
                     );
                 }
                 observation.preview_unavailable =
@@ -16915,8 +16922,8 @@ impl MobActor {
         let view = match session_service.observe_member_status_view(session_id).await {
             Ok(view) => view,
             Err(error) => {
-                // A refusal until the realm reopens is recorded, and logged
-                // once, by the observation.
+                // The store's refusal answers this read alone; the
+                // observation logs it once.
                 if let Some(refusal) = store_refusal_of(&error) {
                     return MemberStatusSessionViewRead::StoreRefused(refusal);
                 }

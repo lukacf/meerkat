@@ -1,11 +1,15 @@
 //! What a poisoned host store scope does to a mob, and what it leaves
 //! serving: a lazy boot plans only the poisoned member as holding work, the
-//! delivery owner drains every healthy runtime, a status read answers a
-//! refused member from its recorded refusal, and a wait on it ends with the
-//! refusal. A quarantined scope (the store reports a conflict for it) leaves
-//! the same serving, its runtime named or not. The runtime store is the host
-//! store adapter over the reference in-memory host store, whose commits a
-//! row can refuse and whose scopes a row can make load as a conflict.
+//! delivery owner drains every healthy runtime, a status read of a refused
+//! member asks the store every time and reads `store_refused` while it
+//! refuses, and a wait on it ends with the refusal. A quarantined scope (the
+//! store reports a conflict for it) leaves the same serving, its runtime
+//! named or not. The runtime store is the host store adapter over the
+//! reference in-memory host store, whose commits a row can refuse and whose
+//! scopes a row can make load as a conflict. The status and wait rows refuse
+//! and answer a member's session read on command, at the mob's session
+//! service double: they prove what the mob does with the store's answer, not
+//! the store's recovery.
 
 use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
@@ -225,19 +229,31 @@ fn poisoned_scope_refusal(session_id: &SessionId) -> RuntimeStoreError {
 }
 
 /// The refusal a host store answers for a read of a session whose scope is
-/// quarantined (the store reports a conflict for it), as the session layer
-/// hands it on.
-fn quarantined_session_read(session_id: &SessionId) -> SessionError {
-    SessionError::Store(Box::new(
-        SpiError::ScopeQuarantined {
-            scope: format!("rt:{}", LogicalRuntimeId::for_session(session_id).0),
-            cause: "conflicted in the store at version 2: repair the scope in the store, then \
-                    reopen the realm"
-                .to_string(),
-        }
-        .into_read(),
-    ))
+/// quarantined (the store reports a conflict for it).
+fn quarantined_scope_refusal(session_id: &SessionId) -> RuntimeStoreError {
+    SpiError::ScopeQuarantined {
+        scope: format!("rt:{}", LogicalRuntimeId::for_session(session_id).0),
+        cause: "conflicted in the store at version 2: repair the scope in the store, then \
+                reopen the realm"
+            .to_string(),
+    }
+    .into_read()
 }
+
+/// The refusal a host store answers for a read of a session whose realm is
+/// lost.
+fn lost_realm_refusal(_session_id: &SessionId) -> RuntimeStoreError {
+    SpiError::RealmPoisoned("fenced out".to_string()).into_read()
+}
+
+/// The three refusals a host store answers a session read with until
+/// something outside the read lifts them: a poisoned scope, a quarantined
+/// scope, a lost realm. Each with a name for a row's member.
+const REFUSALS: [(&str, fn(&SessionId) -> RuntimeStoreError); 3] = [
+    ("poisoned", poisoned_scope_refusal),
+    ("quarantined", quarantined_scope_refusal),
+    ("lost-realm", lost_realm_refusal),
+];
 
 /// A lazy boot over a realm whose runtime scope of one seated member is
 /// poisoned stays observed: it plans the poisoned member as holding work (its
@@ -623,9 +639,9 @@ async fn a_healthy_runtime_backlog_drains_while_an_unnamed_runtime_scope_is_quar
     );
 }
 
-/// A session read refused by a poisoned scope has a class of its own: the
-/// store refuses until the realm is reopened. It is not a store that could
-/// not serve now, so nothing retries it as one.
+/// A session read refused by a poisoned scope or a lost realm has a class of
+/// its own: the store refuses, and asking again in place does not lift it.
+/// It is not a store that could not serve now, so nothing retries it as one.
 #[test]
 fn a_poisoned_scope_refusal_has_its_own_class_and_is_not_retried() {
     use crate::runtime::actor::{SessionStoreFailureClass, session_store_failure_class};
@@ -649,19 +665,76 @@ fn a_poisoned_scope_refusal_has_its_own_class_and_is_not_retried() {
             !crate::runtime::builder::session_error_is_retryable(&SessionError::Store(Box::new(
                 refusal.clone()
             ))),
-            "a refusal until the realm reopens is not retried: {refusal:?}"
+            "a store refusal is not retried as an outage: {refusal:?}"
         );
     }
 }
 
-/// A member whose session read is refused until the realm reopens is read
-/// once: the refusal is recorded, and every later status read answers from
-/// it, with no read of the session. Before, every status read read again
-/// and logged again.
+/// A member whose session read the store refuses is asked for again at
+/// every status read, for a poisoned scope, a quarantined scope and a lost
+/// realm alike: the status read does not tell the three apart and remembers
+/// none of them as an answer. Each read answers `store_refused`,
+/// and each of them asks the store, which answers a quarantined scope and a
+/// lost realm from what it holds, with no call to its host. Before, the
+/// first refusal was recorded and every later status read answered from
+/// that record without asking.
 #[tokio::test]
-async fn a_refused_member_status_is_answered_from_the_recorded_refusal() {
+async fn a_refused_member_status_asks_the_store_at_every_read() {
     let (handle, service) = create_test_mob(sample_definition()).await;
-    let member = AgentIdentity::from("refused-status");
+    // The store reads five status reads cost, for each refusal: gathered
+    // for all three before any is judged, so that one row shows them all.
+    let mut store_reads = Vec::new();
+    for (name, refusal) in REFUSALS {
+        let member = AgentIdentity::from(format!("{name}-status").as_str());
+        let session_id = handle
+            .spawn(ProfileName::from("worker"), member.clone(), None)
+            .await
+            .expect("spawn")
+            .bridge_session_id()
+            .expect("session-backed member")
+            .clone();
+        let refused_session = session_id.clone();
+        service.refuse_status_view_reads(&session_id, move || {
+            SessionError::Store(Box::new(refusal(&refused_session)))
+        });
+        let before = service
+            .durable_reads_of(&session_id)
+            .member_status_durable_head;
+        for _ in 0..5 {
+            let snapshot = handle.member_status(&member).await.expect("status");
+            assert_eq!(
+                snapshot.preview_unavailable,
+                Some(crate::runtime::handle::MemberPreviewUnavailable::StoreRefused),
+                "{name}: the preview is unavailable, not empty"
+            );
+        }
+        store_reads.push((
+            name,
+            service
+                .durable_reads_of(&session_id)
+                .member_status_durable_head
+                - before,
+        ));
+    }
+    assert_eq!(
+        store_reads,
+        [("poisoned", 5), ("quarantined", 5), ("lost-realm", 5)],
+        "every status read asks the store, for each refusal: none is remembered as an answer"
+    );
+}
+
+/// The status read that follows the store's recovery of a member's scope is
+/// served. Before, the refusal recorded at the first read answered every
+/// later status read of the member, so it stayed refused in its status
+/// after the store had recovered its scope, for as long as its binding
+/// stayed the same.
+///
+/// This row proves the status read. Whether the member can be woken again
+/// is its runtime registration's reload, a separate fact.
+#[tokio::test]
+async fn a_member_status_is_served_once_the_store_answers_again() {
+    let (handle, service) = create_test_mob(sample_definition()).await;
+    let member = AgentIdentity::from("recovered-status");
     let session_id = handle
         .spawn(ProfileName::from("worker"), member.clone(), None)
         .await
@@ -671,67 +744,34 @@ async fn a_refused_member_status_is_answered_from_the_recorded_refusal() {
         .clone();
     let refused_session = session_id.clone();
     service.refuse_status_view_reads(&session_id, move || poisoned_session_read(&refused_session));
-    let before = service
-        .durable_reads_of(&session_id)
-        .member_status_durable_head;
-    for _ in 0..50 {
-        let snapshot = handle.member_status(&member).await.expect("status");
-        assert!(
-            snapshot.preview_unavailable.is_some(),
-            "the preview is unavailable, not empty"
-        );
-        assert_eq!(
-            snapshot.preview_unavailable,
-            Some(crate::runtime::handle::MemberPreviewUnavailable::StoreRefused)
-        );
-    }
+    let refused = handle.member_status(&member).await.expect("status");
     assert_eq!(
-        service
-            .durable_reads_of(&session_id)
-            .member_status_durable_head
-            - before,
-        1,
-        "one read of the refused session, then its recorded refusal answers"
+        refused.preview_unavailable,
+        Some(crate::runtime::handle::MemberPreviewUnavailable::StoreRefused),
+        "the store refuses the read now"
+    );
+
+    // The store has recovered the scope: it answers the next read.
+    service.answer_status_view_reads(&session_id);
+    let served = handle.member_status(&member).await.expect("status");
+    assert_eq!(
+        served.preview_unavailable, None,
+        "the status read after the store's recovery is served, not the earlier refusal"
     );
 }
 
-/// A member whose session read is refused because its scope is quarantined
-/// (the store reports a conflict for it) reads `store_refused`, as a member
-/// whose scope is poisoned does: no later read brings its preview back
-/// before the scope is repaired and the realm reopened.
+/// A refusal answers no read and is logged once for the member's session
+/// and the projection target it was read for, however many reads meet it:
+/// for a poisoned scope, a quarantined scope and a lost realm alike. Once
+/// the member is rebound (its fence token changes) the refusal is logged
+/// once more, for the new target. A read that fails with no refusal of the
+/// store leaves the mark as it is: the refusal behind it is not logged
+/// again. A read the store answers is served for the very target the
+/// refusal was logged for, and it drops the mark: a refusal that comes
+/// after it is logged again, once. A read that finds no view for the
+/// session is an answer of the store too, and drops the mark as well.
 #[tokio::test]
-async fn a_quarantined_member_status_reads_store_refused() {
-    let (handle, service) = create_test_mob(sample_definition()).await;
-    let member = AgentIdentity::from("quarantined-status");
-    let session_id = handle
-        .spawn(ProfileName::from("worker"), member.clone(), None)
-        .await
-        .expect("spawn")
-        .bridge_session_id()
-        .expect("session-backed member")
-        .clone();
-    let refused_session = session_id.clone();
-    service.refuse_status_view_reads(&session_id, move || {
-        quarantined_session_read(&refused_session)
-    });
-    for _ in 0..3 {
-        let snapshot = handle.member_status(&member).await.expect("status");
-        assert_eq!(
-            snapshot.preview_unavailable,
-            Some(crate::runtime::handle::MemberPreviewUnavailable::StoreRefused),
-            "a quarantined member's preview reads store_refused"
-        );
-    }
-}
-
-/// A refusal is recorded for the member's projection target it was read
-/// for, and logged once for it: a status read for that target answers from
-/// the record without reading. Once the member is rebound (its fence token
-/// changes) or woken, the record is dropped and the session read again, so a
-/// stale refusal is never served: a read the store refuses again is recorded
-/// and logged once more, and a read it answers is served.
-#[tokio::test]
-async fn a_recorded_refusal_answers_only_for_the_target_it_was_read_for() {
+async fn a_refusal_is_logged_once_for_its_target_and_answers_no_read() {
     use crate::runtime::actor::MobActor;
     use crate::runtime::actor::member_status_lane::MemberStatusViewReads;
     use crate::runtime::handle::MemberPreviewUnavailable;
@@ -756,117 +796,213 @@ async fn a_recorded_refusal_answers_only_for_the_target_it_was_read_for() {
         observation
     }
 
+    /// Whether `observed` is the refusal `expected`, by its type and the
+    /// scopes it names. No text is compared.
+    fn same_refusal(observed: &RuntimeStoreError, expected: &RuntimeStoreError) -> bool {
+        match (observed, expected) {
+            (
+                RuntimeStoreError::ScopeRefused { scopes: observed },
+                RuntimeStoreError::ScopeRefused { scopes: expected },
+            ) => observed == expected,
+            (RuntimeStoreError::RealmRefused { .. }, RuntimeStoreError::RealmRefused { .. }) => {
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// What the observations of one refusal showed.
+    #[derive(Debug, PartialEq)]
+    struct Seen {
+        refusal: &'static str,
+        /// Store reads after three observations for the bound target, and
+        /// after three more for the rebound one.
+        store_reads: [u64; 2],
+        /// Refusals logged after: the bound target's observations; the
+        /// rebound target's; a read that failed with no refusal of the store
+        /// and the refusal behind it; the read the store answered; the two
+        /// refusals behind that; a read that found no view for the session
+        /// and the refusal behind it.
+        logged: [usize; 6],
+        /// The read that failed with no refusal of the store read as a
+        /// failed read, with no store refusal.
+        read_failed: bool,
+        /// The read the store answered was served, for the very target the
+        /// refusal was logged for, and carried no refusal.
+        served: bool,
+        /// The read that found no view for the session read as an absent
+        /// session, with no store refusal.
+        view_absent: bool,
+    }
+
     let (handle, service) = create_test_mob(sample_definition()).await;
-    let member = AgentIdentity::from("rebound-refused-status");
-    let session_id = handle
-        .spawn(ProfileName::from("worker"), member.clone(), None)
-        .await
-        .expect("spawn")
-        .bridge_session_id()
-        .expect("session-backed member")
-        .clone();
     let (captured, _capture) = capture_warnings();
-    let refused_session = session_id.clone();
-    service.refuse_status_view_reads(&session_id, move || poisoned_session_read(&refused_session));
-    let scope = format!("rt:{}", LogicalRuntimeId::for_session(&session_id).0);
-    let reads = || {
-        service
-            .durable_reads_of(&session_id)
-            .member_status_durable_head
-    };
-    let logged = || {
-        let session = session_id.to_string();
-        captured
-            .lock()
-            .expect("captured warnings lock")
-            .iter()
-            .filter(|fields| {
-                field(fields, "bridge_session_id") == Some(session.as_str())
-                    && field(fields, "message").is_some_and(|message| {
-                        message
-                            .contains("member status session view read refused by the host store")
-                    })
-            })
-            .count()
-    };
-    let assert_refused = |observation: &MemberStatusSessionObservation| {
-        assert_eq!(
-            observation.preview_unavailable,
-            Some(MemberPreviewUnavailable::StoreRefused)
-        );
-        assert!(
-            matches!(
-                &observation.store_refusal,
-                Some(RuntimeStoreError::ScopeRefused { scopes })
-                    if scopes.len() == 1 && scopes[0].scope == scope
-            ),
-            "the observation carries the store's typed refusal: {:?}",
-            observation.store_refusal
-        );
-    };
+    // Gathered for all three refusals before any is judged, so that one row
+    // shows them all.
+    let mut seen = Vec::new();
+    for (name, refusal) in REFUSALS {
+        let member = AgentIdentity::from(format!("{name}-logged").as_str());
+        let session_id = handle
+            .spawn(ProfileName::from("worker"), member.clone(), None)
+            .await
+            .expect("spawn")
+            .bridge_session_id()
+            .expect("session-backed member")
+            .clone();
+        let refuse = || {
+            let refused_session = session_id.clone();
+            service.refuse_status_view_reads(&session_id, move || {
+                SessionError::Store(Box::new(refusal(&refused_session)))
+            });
+        };
+        let the_refusal = refusal(&session_id);
+        let reads = || {
+            service
+                .durable_reads_of(&session_id)
+                .member_status_durable_head
+        };
+        let logged = || {
+            let session = session_id.to_string();
+            captured
+                .lock()
+                .expect("captured warnings lock")
+                .iter()
+                .filter(|fields| {
+                    field(fields, "bridge_session_id") == Some(session.as_str())
+                        && field(fields, "message").is_some_and(|message| {
+                            message.contains(
+                                "member status session view read refused by the host store",
+                            )
+                        })
+                })
+                .count()
+        };
+        let assert_refused = |observation: &MemberStatusSessionObservation| {
+            assert_eq!(
+                observation.preview_unavailable,
+                Some(MemberPreviewUnavailable::StoreRefused),
+                "{name}"
+            );
+            assert!(
+                observation
+                    .store_refusal
+                    .as_ref()
+                    .is_some_and(|observed| same_refusal(observed, &the_refusal)),
+                "{name}: the observation carries the store's typed refusal: {:?}",
+                observation.store_refusal
+            );
+        };
 
-    let view_reads = MemberStatusViewReads::default();
-    let bound = MemberStatusProjectionTarget {
-        bridge_session_id: Some(session_id.clone()),
-        include_local_session_details: true,
-        agent_runtime_id: Some(crate::ids::AgentRuntimeId::new(
-            member.clone(),
-            crate::ids::Generation::new(0),
-        )),
-        fence_token: Some(crate::ids::FenceToken::new(1)),
-        dormant: true,
-        unborn_seat: false,
-    };
-    let before = reads();
-    for _ in 0..3 {
-        assert_refused(&observe(&service, &member, &bound, &view_reads).await);
-    }
-    assert_eq!(reads() - before, 1, "one read for the bound target");
-    assert_eq!(
-        logged(),
-        1,
-        "the refusal is logged once for the bound target"
-    );
+        refuse();
+        let view_reads = MemberStatusViewReads::default();
+        let bound = MemberStatusProjectionTarget {
+            bridge_session_id: Some(session_id.clone()),
+            include_local_session_details: true,
+            agent_runtime_id: Some(crate::ids::AgentRuntimeId::new(
+                member.clone(),
+                crate::ids::Generation::new(0),
+            )),
+            fence_token: Some(crate::ids::FenceToken::new(1)),
+            dormant: true,
+            unborn_seat: false,
+        };
+        let before = reads();
+        for _ in 0..3 {
+            assert_refused(&observe(&service, &member, &bound, &view_reads).await);
+        }
+        let (reads_bound, logged_bound) = (reads() - before, logged());
 
-    let rebound = MemberStatusProjectionTarget {
-        fence_token: Some(crate::ids::FenceToken::new(2)),
-        ..bound.clone()
-    };
-    for _ in 0..3 {
+        // The member is rebound: its fence token changes.
+        let rebound = MemberStatusProjectionTarget {
+            fence_token: Some(crate::ids::FenceToken::new(2)),
+            ..bound.clone()
+        };
+        for _ in 0..3 {
+            assert_refused(&observe(&service, &member, &rebound, &view_reads).await);
+        }
+        let (reads_rebound, logged_rebound) = (reads() - before, logged());
+
+        // A read that fails with no refusal of the store (the store could
+        // not serve it now) says nothing of the refusal: the mark stays as
+        // it is, and the refusal behind it is not logged again. In an outage
+        // such reads and refusals can alternate.
+        service.refuse_status_view_reads(&session_id, || {
+            SessionError::Store(Box::new(std::io::Error::other(
+                "the store cannot serve the read now",
+            )))
+        });
+        let failed = observe(&service, &member, &rebound, &view_reads).await;
+        let read_failed = failed.preview_unavailable == Some(MemberPreviewUnavailable::ReadFailed)
+            && failed.store_refusal.is_none();
+        refuse();
         assert_refused(&observe(&service, &member, &rebound, &view_reads).await);
-    }
-    assert_eq!(
-        reads() - before,
-        2,
-        "the rebound member's session is read again, once"
-    );
-    assert_eq!(
-        logged(),
-        2,
-        "the refusal recorded for the rebound target is logged once"
-    );
+        let logged_after_failed_read = logged();
 
-    service.answer_status_view_reads(&session_id);
-    let woken = MemberStatusProjectionTarget {
-        dormant: false,
-        ..rebound.clone()
-    };
-    let served = observe(&service, &member, &woken, &view_reads).await;
-    assert_eq!(
-        served.preview_unavailable, None,
-        "the woken member's read is served, not the stale refusal"
-    );
-    assert!(served.store_refusal.is_none());
-    assert!(
-        view_reads.recorded_refusal(&session_id, &rebound).is_none(),
-        "the rebound target's record was dropped"
-    );
-    assert_eq!(logged(), 2, "a served read logs no refusal");
+        // The store answers again: the read is asked for the very target
+        // the refusal was logged for.
+        service.answer_status_view_reads(&session_id);
+        let answered = observe(&service, &member, &rebound, &view_reads).await;
+        let served = answered.preview_unavailable.is_none() && answered.store_refusal.is_none();
+        let logged_answered = logged();
+
+        // A read the store answered drops the mark: a refusal after it is
+        // logged again, once.
+        refuse();
+        for _ in 0..2 {
+            assert_refused(&observe(&service, &member, &rebound, &view_reads).await);
+        }
+        let logged_after_answered = logged();
+
+        // A read that finds no view for the session is an answer of the
+        // store too: it drops the mark, and the refusal behind it is logged
+        // again.
+        service.answer_status_view_reads(&session_id);
+        service.fail_next_session_read_as_absent();
+        let absent = observe(&service, &member, &rebound, &view_reads).await;
+        let view_absent = absent.preview_unavailable
+            == Some(MemberPreviewUnavailable::SessionAbsent)
+            && absent.store_refusal.is_none();
+        refuse();
+        assert_refused(&observe(&service, &member, &rebound, &view_reads).await);
+        seen.push(Seen {
+            refusal: name,
+            store_reads: [reads_bound, reads_rebound],
+            logged: [
+                logged_bound,
+                logged_rebound,
+                logged_after_failed_read,
+                logged_answered,
+                logged_after_answered,
+                logged(),
+            ],
+            read_failed,
+            served,
+            view_absent,
+        });
+    }
+    let expected: Vec<Seen> = REFUSALS
+        .iter()
+        .map(|&(refusal, _)| Seen {
+            refusal,
+            // Every observation asks the store: three for the bound target,
+            // three more for the rebound one.
+            store_reads: [3, 6],
+            // One line for the bound target and one more for the rebound
+            // one; none for the refusal behind a failed read; none for the
+            // answered read; one more for the refusals behind it; one more
+            // for the refusal behind an absent view.
+            logged: [1, 2, 2, 2, 3, 4],
+            read_failed: true,
+            served: true,
+            view_absent: true,
+        })
+        .collect();
+    assert_eq!(seen, expected);
 }
 
-/// A wait on a member whose session read is refused until the realm reopens
-/// ends with that refusal, both for one member and for several. Before, it
-/// polled the member's status for as long as the caller waited.
+/// A wait on a member whose session read the store refuses ends at once with
+/// that refusal, both for one member and for several. Before, it polled the
+/// member's status for as long as the caller waited.
 #[tokio::test]
 async fn a_wait_on_a_store_refused_member_ends_with_the_refusal() {
     let (handle, service) = create_test_mob(sample_definition()).await;
@@ -905,9 +1041,83 @@ async fn a_wait_on_a_store_refused_member_ends_with_the_refusal() {
     );
 }
 
+/// A wait that ends with the store's refusal remembers nothing: the wait
+/// that follows asks the store again, and ends with the refusal the store
+/// answers then. Before, the first refusal was recorded and every later
+/// wait on the member ended from that record, with no read of its session.
+#[tokio::test]
+async fn each_wait_on_a_store_refused_member_asks_the_store() {
+    let (handle, service) = create_test_mob(sample_definition()).await;
+    let member = AgentIdentity::from("refused-waits");
+    let session_id = handle
+        .spawn(ProfileName::from("worker"), member.clone(), None)
+        .await
+        .expect("spawn")
+        .bridge_session_id()
+        .expect("session-backed member")
+        .clone();
+    let refused_session = session_id.clone();
+    service.refuse_status_view_reads(&session_id, move || poisoned_session_read(&refused_session));
+    let before = service
+        .durable_reads_of(&session_id)
+        .member_status_durable_head;
+    for wait in 1..=3_u64 {
+        let ended = tokio::time::timeout(Duration::from_secs(3), handle.wait_one(&member)).await;
+        assert!(
+            matches!(&ended, Ok(Err(error)) if is_refusal_of(error, &session_id)),
+            "wait {wait} ends with the store's typed refusal: {ended:?}"
+        );
+        assert_eq!(
+            service
+                .durable_reads_of(&session_id)
+                .member_status_durable_head
+                - before,
+            wait,
+            "wait {wait} asked the store: no earlier refusal ended it"
+        );
+    }
+}
+
+/// Once the store answers the member's session read again, a wait on the
+/// member no longer ends with the refusal an earlier wait ended with: it
+/// waits for the member, as a wait on any member that is not final does.
+/// Before, the refusal recorded at the first read ended every later wait on
+/// the member, for as long as the member's binding stayed the same.
+///
+/// This row proves the wait's status read. Whether the member can be woken
+/// again is its runtime registration's reload, a separate fact.
+#[tokio::test]
+async fn a_wait_after_the_store_answers_again_waits_for_the_member() {
+    let (handle, service) = create_test_mob(sample_definition()).await;
+    let member = AgentIdentity::from("recovered-wait");
+    let session_id = handle
+        .spawn(ProfileName::from("worker"), member.clone(), None)
+        .await
+        .expect("spawn")
+        .bridge_session_id()
+        .expect("session-backed member")
+        .clone();
+    let refused_session = session_id.clone();
+    service.refuse_status_view_reads(&session_id, move || poisoned_session_read(&refused_session));
+    let refused = tokio::time::timeout(Duration::from_secs(3), handle.wait_one(&member)).await;
+    assert!(
+        matches!(&refused, Ok(Err(error)) if is_refusal_of(error, &session_id)),
+        "the wait ends with the store's typed refusal while the store refuses: {refused:?}"
+    );
+
+    // The store has recovered the scope: it answers the next read.
+    service.answer_status_view_reads(&session_id);
+    let waiting = tokio::time::timeout(Duration::from_secs(1), handle.wait_one(&member)).await;
+    assert!(
+        waiting.is_err(),
+        "the member is not final and the store answers its read: the wait goes on, it does \
+         not end with the earlier refusal: {waiting:?}"
+    );
+}
+
 /// A kickoff wait on an autonomous member whose kickoff is still pending and
-/// whose session read is refused until the realm reopens ends with that
-/// refusal, before its own timeout. Before, it polled until the timeout.
+/// whose session read the store refuses ends with that refusal, before its
+/// own timeout. Before, it polled until the timeout.
 #[tokio::test]
 async fn a_kickoff_wait_on_a_store_refused_member_ends_with_the_refusal() {
     let (handle, service) = create_test_mob(sample_definition()).await;

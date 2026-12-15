@@ -962,13 +962,15 @@ impl From<meerkat_core::service::SessionControlError> for LiveResponsesOutcomeAp
 /// runtime or session is momentarily busy, unavailable or held for recovery.
 /// Every other error (a deleted destination, a refused recovery, an
 /// unsupported or disabled capability, a fence conflict, a store that refuses
-/// the session until its realm is reopened) settles once.
+/// the session) settles once.
 fn session_error_is_transient(error: &meerkat_core::service::SessionError) -> bool {
     use meerkat_core::service::SessionError;
     match error {
         SessionError::WithSettlementFailures { error, .. } => session_error_is_transient(error),
-        // A host store that refuses the session's scope until the realm is
-        // reopened answers every attempt the same: retrying cannot clear it.
+        // A host store that refuses the session's scope answers an attempt
+        // made again in place the same: resending cannot clear it. The store
+        // serves a poisoned scope again only once its writer holds the fence
+        // again, and a quarantined scope or a lost realm only after a reopen.
         SessionError::Store(source)
             if source
                 .downcast_ref::<meerkat_runtime::store::RuntimeStoreError>()
@@ -13034,9 +13036,9 @@ mod tests {
         assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
-    /// A session whose host store scope refuses until the realm is reopened
-    /// settles an outcome append once: every retry would meet the same
-    /// refusal. A store that could not serve now stays transient.
+    /// A session whose host store scope the store refuses settles an outcome
+    /// append once: a resend made in place would meet the same refusal. A
+    /// store that could not serve now stays transient.
     #[test]
     fn a_store_refusal_until_reopen_settles_the_append_once() {
         use meerkat_core::service::SessionError;

@@ -2553,6 +2553,9 @@ struct MockSessionService {
     /// Sessions whose every member-status view read refuses, with the error
     /// each refusal answers (built per read: a session error is not `Clone`).
     status_view_refusals_for: std::sync::Mutex<HashMap<SessionId, StatusViewRefusal>>,
+    /// Sessions whose every resume-authority observation refuses, with the
+    /// error each refusal answers (built per read, as above).
+    resume_authority_refusals_for: std::sync::Mutex<HashMap<SessionId, StatusViewRefusal>>,
     /// Whether a durable fork commits its child with its source's build
     /// state, projected as the persistent service's fork projects it.
     fork_carries_source_build_state: AtomicBool,
@@ -2962,6 +2965,7 @@ impl MockSessionService {
             fail_live_durable_source_observation: AtomicBool::new(false),
             persisted_session_read_refusals_for: std::sync::Mutex::new(HashMap::new()),
             status_view_refusals_for: std::sync::Mutex::new(HashMap::new()),
+            resume_authority_refusals_for: std::sync::Mutex::new(HashMap::new()),
             fork_carries_source_build_state: AtomicBool::new(false),
             load_persisted_session_calls: AtomicU64::new(0),
             load_persisted_session_metadata_calls: AtomicU64::new(0),
@@ -4156,6 +4160,39 @@ impl MockSessionService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(session_id.clone(), count);
+    }
+
+    /// Make every resume-authority observation of `session_id`
+    /// ([`MobSessionService::observe_session_resume_authority`]) refuse with
+    /// the error `refusal` builds, as a store refuses a read of a session
+    /// whose scope it refuses, until
+    /// [`Self::answer_resume_authority_observes`].
+    #[cfg_attr(
+        any(not(feature = "runtime-adapter"), target_arch = "wasm32"),
+        allow(dead_code)
+    )]
+    fn refuse_resume_authority_observes(
+        &self,
+        session_id: &SessionId,
+        refusal: impl Fn() -> SessionError + Send + Sync + 'static,
+    ) {
+        self.resume_authority_refusals_for
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.clone(), Arc::new(refusal));
+    }
+
+    /// Let resume-authority observations of `session_id` answer again after
+    /// [`Self::refuse_resume_authority_observes`].
+    #[cfg_attr(
+        any(not(feature = "runtime-adapter"), target_arch = "wasm32"),
+        allow(dead_code)
+    )]
+    fn answer_resume_authority_observes(&self, session_id: &SessionId) {
+        self.resume_authority_refusals_for
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
     }
 
     /// Commit a store-only write of `session_id` during each of its next
@@ -6991,6 +7028,15 @@ impl MobSessionService for MockSessionService {
             return Err(SessionError::Store(Box::new(std::io::Error::other(
                 "mock resume authority observation failure",
             ))));
+        }
+        let refusal = self
+            .resume_authority_refusals_for
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned();
+        if let Some(refusal) = refusal {
+            return Err(refusal());
         }
         let _authority_guard = self.resume_authority_gate.lock().await;
         let session = self

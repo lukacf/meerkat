@@ -419,13 +419,19 @@ committed. Four steps, per member:
    poisoned its session's scopes (`SpiRealm::poisoned_scopes` lists them).
    Its settle answers `MemberReloadRequired` every time, and its reload
    fails while the store refuses the scope. The member stays held and
-   nothing of its run runs. The store serves the scope again, at the next
+   nothing of its run runs. A reload the store refuses leaves the member as
+   it was, degraded and not Broken, and keeps nothing of the refusal: ask
+   it again once the store serves the scope, and it succeeds. The store
+   serves the scope again, at the next
    call that needs it, once the realm's writer has stopped and acquired its
    fence again since the poison (see [Failures](#failures)); a scope
    poisoned under a writer that never stopped stays refused until the realm
    is opened again (in a new process, or with a new open of the realm in
    this one), and a start over the reopened realm, under the hold again,
-   recovers the member.
+   recovers the member. A member that is woken while the store refuses its
+   session's scope (for example by a delivery or a schedule) is recorded
+   Broken, and it stays Broken after the store serves the scope again: the
+   store's recovery does not revive it, its host does.
 
 ```rust
 use meerkat_mob::{AgentIdentity, HostRunStartHoldReason, MobBuilder, MobError, MobHandle};
@@ -535,9 +541,10 @@ when the mob's actor is gone or the realm lost its fence, which ends the
 recovery in this process (see step 4). On a host store realm, a member whose
 settlement write the store refused, or left unsettled, does not leave it
 while the store refuses its session's scope: its reload fails meanwhile
-(see step 4). Keep its hold, and settle it only after a reload has
-succeeded; `SpiRealm::poisoned_scopes` lists the scope until the store has
-recovered it.
+(see step 4), which leaves the member degraded, and a reload asked again
+once the store serves the scope succeeds. Keep its hold, and settle it only
+after a reload has succeeded; `SpiRealm::poisoned_scopes` lists the scope
+until the store has recovered it.
 
 A retry is safe. A settle that arrives while an earlier one is still
 settling the same run joins it and gets the same answer. A retry after the

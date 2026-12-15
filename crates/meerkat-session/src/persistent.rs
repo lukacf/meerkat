@@ -128,12 +128,12 @@ fn activation_store_error_to_session_error(error: RuntimeStoreError) -> SessionE
 /// Map a committed-WholeBlob read failure to the typed session error hosts
 /// classify on: the audited-endpoint divergence means "this session needs the
 /// sanctioned repair"; a store that could not serve now, stored data that
-/// does not decode, and a store that refuses until its realm is reopened (a
-/// host store whose scope of the session, or whose realm, is poisoned) keep
-/// their typed store error (`SessionError::Store`), so a classifier tells an
-/// outage a later read may get past from state that needs a repair and from
-/// a refusal that no read gets past until the reopen; everything else stays
-/// an internal agent error.
+/// does not decode, and a store that refuses the session (a host store whose
+/// scope of the session is poisoned or quarantined, or whose realm is lost)
+/// keep their typed store error (`SessionError::Store`), so a classifier
+/// tells an outage a later read may get past from state that needs a repair
+/// and from a refusal that asking again in place does not lift; everything
+/// else stays an internal agent error.
 fn whole_blob_read_error_to_session_error(
     session_id: &SessionId,
     role: &str,
@@ -203,7 +203,7 @@ fn whole_blob_checkpoint_write_error(
 }
 
 /// Map a failed read of a HeadCanonical session's boundary authority: a
-/// store refusal until the realm is reopened keeps its typed store error
+/// store refusal keeps its typed store error
 /// ([`refusal_or_internal_error`]).
 fn head_canonical_authority_read_error(
     session_id: &SessionId,
@@ -216,8 +216,8 @@ fn head_canonical_authority_read_error(
 }
 
 /// Map a failed read of a session's committed snapshot under its
-/// provisional tail: a store refusal until the realm is reopened keeps its
-/// typed store error, and any other failure becomes an internal agent error.
+/// provisional tail: a store refusal keeps its typed store error, and any
+/// other failure becomes an internal agent error.
 fn committed_snapshot_under_tail_read_error(
     session_id: &SessionId,
     error: meerkat_runtime::recovery::DurableTailRecoveryError,
@@ -273,8 +273,8 @@ mod whole_blob_read_error_tests {
     #[cfg(not(target_arch = "wasm32"))]
     type KeepsTheRefusal = fn(&RuntimeStoreError) -> bool;
 
-    /// The two refusals until the realm is reopened, as the host store
-    /// adapter answers a read of a poisoned scope and of a poisoned realm,
+    /// Two store refusals, as the host store adapter answers a read of a
+    /// poisoned scope and of a poisoned realm,
     /// each with the check that a mapped error keeps exactly that refusal:
     /// the scope refused with its cause, or the realm with its cause. A
     /// mapping to a retryable `Unavailable`, to `Corrupt`, to `ReadFailed` or
@@ -312,7 +312,7 @@ mod whole_blob_read_error_tests {
     #[track_caller]
     fn assert_keeps_the_refusal(mapped: &SessionError, keeps: KeepsTheRefusal) {
         let SessionError::Store(source) = mapped else {
-            panic!("a refusal until the realm reopens stays a store error: {mapped:?}");
+            panic!("a store refusal stays a store error: {mapped:?}");
         };
         assert!(
             source
@@ -324,10 +324,9 @@ mod whole_blob_read_error_tests {
 
     /// A WholeBlob session's committed read that a host store refused
     /// because the session's scope (or the realm) is poisoned keeps its
-    /// typed store error too: the refusal lasts until the realm is reopened,
-    /// and only a typed refusal lets a status read answer it without reading
-    /// again, or a wait end on it. Before, it was flattened into an internal
-    /// agent error.
+    /// typed store error too: only a typed refusal lets a status read report
+    /// it as the store's refusal, or a wait end on it. Before, it was
+    /// flattened into an internal agent error.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_poisoned_scope_refusal_keeps_its_typed_store_error() {
@@ -351,9 +350,9 @@ mod whole_blob_read_error_tests {
     }
 
     /// A HeadCanonical session's boundary authority read that a host store
-    /// refused until its realm is reopened keeps its typed store error; any
-    /// other failure of it stays an internal agent error. Before, every
-    /// failure was flattened into an internal agent error.
+    /// refused keeps its typed store error; any other failure of it stays an
+    /// internal agent error. Before, every failure was flattened into an
+    /// internal agent error.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_refused_head_canonical_authority_read_keeps_its_typed_store_error() {
@@ -379,9 +378,9 @@ mod whole_blob_read_error_tests {
     }
 
     /// A read of a session's committed snapshot under its provisional tail
-    /// that a host store refused until its realm is reopened keeps its typed
-    /// store error; any other failure of it stays an internal agent error.
-    /// Before, every failure was flattened into an internal agent error.
+    /// that a host store refused keeps its typed store error; any other
+    /// failure of it stays an internal agent error. Before, every failure
+    /// was flattened into an internal agent error.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_refused_committed_snapshot_read_under_a_tail_keeps_its_typed_store_error() {

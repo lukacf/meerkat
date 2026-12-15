@@ -275,11 +275,11 @@ pub(in crate::runtime) enum MemberStatusSessionViewRead {
         genuinely_absent: bool,
     },
     Unavailable(super::super::handle::MemberPreviewUnavailable),
-    /// The store refuses to read the session until its realm is reopened (a
-    /// host store whose scope of the session, or whose realm, is poisoned):
-    /// every later read answers the same, so the observation records the
-    /// refusal ([`MemberStatusViewReads::record_refusal`]) and later
-    /// observations answer from it.
+    /// The store refuses to read the session now (a host store whose scope
+    /// of the session is poisoned or quarantined, or whose realm is lost).
+    /// The refusal answers this read alone: a later read asks the store
+    /// again. The observation logs it once for its session and target
+    /// ([`MemberStatusViewReads::mark_refusal_logged`]).
     StoreRefused(meerkat_runtime::store::RuntimeStoreError),
 }
 
@@ -307,8 +307,7 @@ struct MemberStatusViewReadEntry {
 }
 
 /// Underlying member-status session-view reads in flight, at most one per
-/// session, and the sessions whose read the store refused until its realm is
-/// reopened.
+/// session, and the sessions whose refused read was logged.
 ///
 /// A session-view read can outlive the observation that started it: a
 /// durable read may run on a blocking thread that dropping its future does
@@ -320,24 +319,20 @@ struct MemberStatusViewReadEntry {
 /// owner is dropped (the owning task aborted at actor exit), so the registry
 /// holds exactly the reads that are being driven.
 ///
-/// A refused session is recorded once, with the store's refusal and the
-/// member's projection target it was read for: the refusal lasts until the
-/// realm is reopened, and a realm is reopened by a new process, with a new
-/// actor. A status read of the session for the same target answers from the
-/// record without reading; a read for another target (the member was
-/// rebound, reloaded or woken since) drops the record and reads again, so a
-/// stale refusal is never served.
+/// A refusal of the store is no answer to a later read: every status read
+/// asks the store, which can recover a poisoned scope while the process runs
+/// and answers a quarantined scope or a lost realm from what it holds, with
+/// no call to its host. What is kept for a refused session is only the
+/// member's projection target its refusal was logged for, so a refusal is
+/// logged once for its session and target however many reads meet it. A
+/// read the store answers drops the mark: a refusal that follows it is
+/// logged again.
 #[derive(Clone, Default)]
 pub(in crate::runtime) struct MemberStatusViewReads {
     reads: Arc<std::sync::Mutex<HashMap<SessionId, MemberStatusViewReadEntry>>>,
-    refused: Arc<std::sync::Mutex<HashMap<SessionId, RecordedStoreRefusal>>>,
-}
-
-/// A session's read the store refused until its realm is reopened, and the
-/// member's projection target it was read for.
-struct RecordedStoreRefusal {
-    target: super::super::state::MemberStatusProjectionTarget,
-    refusal: meerkat_runtime::store::RuntimeStoreError,
+    refusal_logged: Arc<
+        std::sync::Mutex<HashMap<SessionId, super::super::state::MemberStatusProjectionTarget>>,
+    >,
 }
 
 impl MemberStatusViewReads {
@@ -347,55 +342,43 @@ impl MemberStatusViewReads {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn lock_refused(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, RecordedStoreRefusal>> {
-        self.refused
+    fn lock_refusal_logged(
+        &self,
+    ) -> std::sync::MutexGuard<
+        '_,
+        HashMap<SessionId, super::super::state::MemberStatusProjectionTarget>,
+    > {
+        self.refusal_logged
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// The store's refusal of `session_id`, when a read of it for `target`
-    /// was refused until the realm is reopened. A record made for another
-    /// target is dropped, and the session is read again.
-    pub(in crate::runtime) fn recorded_refusal(
+    /// Mark that the store's refusal of `session_id`, read for `target`, is
+    /// logged. Answers whether to log it now: `true` when no mark is held
+    /// for this session and target (none at all, or one for another target:
+    /// the member was rebound, reloaded or woken since), so a refusal is
+    /// logged once for its session and target and not once per read. The
+    /// mark answers no read.
+    pub(in crate::runtime) fn mark_refusal_logged(
         &self,
         session_id: &SessionId,
         target: &super::super::state::MemberStatusProjectionTarget,
-    ) -> Option<meerkat_runtime::store::RuntimeStoreError> {
-        let mut refused = self.lock_refused();
-        match refused.get(session_id) {
-            Some(recorded) if recorded.target == *target => Some(recorded.refusal.clone()),
-            Some(_) => {
-                refused.remove(session_id);
-                None
-            }
-            None => None,
-        }
-    }
-
-    /// Record that the store refused `session_id`, read for `target`, until
-    /// its realm is reopened. Answers whether the record is new (none was
-    /// held for this target), so each refusal is logged once.
-    pub(in crate::runtime) fn record_refusal(
-        &self,
-        session_id: &SessionId,
-        target: &super::super::state::MemberStatusProjectionTarget,
-        refusal: meerkat_runtime::store::RuntimeStoreError,
     ) -> bool {
-        let mut refused = self.lock_refused();
-        if refused
+        let mut logged = self.lock_refusal_logged();
+        if logged
             .get(session_id)
-            .is_some_and(|recorded| recorded.target == *target)
+            .is_some_and(|marked| marked == target)
         {
             return false;
         }
-        refused.insert(
-            session_id.clone(),
-            RecordedStoreRefusal {
-                target: target.clone(),
-                refusal,
-            },
-        );
+        logged.insert(session_id.clone(), target.clone());
         true
+    }
+
+    /// Drop the mark of `session_id`: the store answered a read of it, so a
+    /// refusal that follows is logged again.
+    pub(in crate::runtime) fn clear_refusal_mark(&self, session_id: &SessionId) {
+        self.lock_refusal_logged().remove(session_id);
     }
 
     /// Join the read of `session_id` in flight, or become the owner of a new

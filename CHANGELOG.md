@@ -79,6 +79,16 @@ them.
   operations left behind so another cleanup attempt can finish without
   retiring a replacement operation.
 
+### Fixed
+
+- Member status reads and waits ask the host store again after a
+  refusal. `preview_unavailable: "store_refused"` now describes the
+  current read. Once the store serves the scope, the next read can
+  return a preview and the next wait can succeed without rebinding the
+  member. Repeated refusals for the same binding log one warning until
+  a successful read. Quarantined scopes and lost realms still refuse
+  reads. The wire shape is unchanged.
+
 ## [0.9.25] - 2026-12-15
 
 ### Breaking

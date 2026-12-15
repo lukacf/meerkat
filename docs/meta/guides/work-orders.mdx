@@ -4,7 +4,7 @@ description: "Offer work to a member or a person, decide the offers made to you,
 icon: "handshake"
 ---
 
-*Mirrored from Meerkat Meta main at [2626efda51ba](https://github.com/lukacf/meerkat/commit/2626efda51ba7188621d8d6440d51aaedc1bf970) on 2026-12-10; Meta version 0.9.22 at that commit.*
+*Mirrored from Meerkat Meta main at [627d548b0e54](https://github.com/lukacf/meerkat/commit/627d548b0e54ed6588e050afdd61596471afdf78) on 2026-12-15; Meta version 0.9.24 at that commit.*
 
 A work order is an offer of work from one party to another. You offer a
 piece of work to a member of your mob or to a person; they accept it or
@@ -196,6 +196,10 @@ yours.
 
 To offer to a person, name their owner key in place of the member:
 `"acceptor": {"kind": "local", "key": {"kind": "principal", "id": "dana@example.test"}}`.
+An agent key that holds a member's name alone
+(`{"kind": "agent", "id": "intake"}`), the key a member writes as the owner
+of an item it claims as itself, names the member of the request's mob with
+that name, as `member` does.
 
 A member that is private to a person takes no work order: it is built
 without the WorkGraph tools and could decide nothing. An offer to one is
@@ -487,6 +491,15 @@ The declaration does two things you can see:
   That holds for every offer to that member, from a colleague in its own
   mob too. A member no row names takes offers from its colleagues with no
   host step at all.
+
+A row names its accepting member by the member's name or by its member id,
+and holds the member either way. A member is seated under a member id,
+which is its name only where the name has the shape of one; a name such as
+`team:alice` is seated as `mk--team_calice`, and a row with
+`acceptor_member = "team:alice"` names that member. The read shows the text
+you wrote. The members of `offerer_members` are read as written, and work
+from another mob reaches only an accepting member that its row names by
+member id: name those by member id.
 
 Both stand on the operator's apply: a member that may offer under a row
 sends work to the other mob only from a seat an apply confirmed, and the

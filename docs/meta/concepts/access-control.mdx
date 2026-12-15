@@ -4,7 +4,7 @@ description: "Optional ABAC for the console: control which users can see which a
 icon: "lock"
 ---
 
-*Mirrored from Meerkat Meta main at [2626efda51ba](https://github.com/lukacf/meerkat/commit/2626efda51ba7188621d8d6440d51aaedc1bf970) on 2026-12-10; Meta version 0.9.22 at that commit.*
+*Mirrored from Meerkat Meta main at [627d548b0e54](https://github.com/lukacf/meerkat/commit/627d548b0e54ed6588e050afdd61596471afdf78) on 2026-12-15; Meta version 0.9.24 at that commit.*
 
 Meta ships an optional attribute-based access control (ABAC) layer for everything that flows through the console and observation surfaces. When it is off — the default — nothing changes. When it is on, every console caller only sees and operates exactly what their attributes grant: the agent sidebar, roster, topology, timeline, event streams, sends, and lifecycle actions are all filtered or gated per principal, invisibly. A restricted user doesn't see denied agents or disabled buttons explained; they just get a console shaped to what they're allowed.
 
@@ -653,9 +653,37 @@ Access control layers on top of console authentication (`require_app_auth` + the
 
 A run's requester is the person the agent works for (Meerkat's `ToolDispatchContext::requester`): on a console that requires sign-in, a person's console send names that person. An open console's own sends name no requester, a verified token a person volunteered included, and its messages carry no sender label. Open means that no sign-in is required, not that a verified identity is dropped: the message's `sender` still names the person, and a host that governs console sends receives the verified person and may bind them as the requester of the work it binds (a governed send carries its association's requester). A send without a token, or with a token that does not verify, is an anonymous caller's and names no requester on either path.
 
+## Pages of another gateway
+
+A host can let the console page of another gateway read this gateway: it
+lists that page's origin at launch (`console_allowed_origins`, see
+[A console page of another gateway](/meta/guides/authentication#a-console-page-of-another-gateway)).
+The page asks this gateway from the person's browser, with the credential
+the browser holds for this gateway, and the rules of this page apply to such
+a request exactly as they apply to a request of this gateway's own console
+page: the caller is whoever that credential names here, and every read and
+every write is judged for that caller. Nothing the other gateway knows and
+nothing its page says names the caller or widens a grant. In short: listing
+an origin lets that origin's pages act at the second gateway as whoever is
+signed in there, within its rules.
+
+The rules are all that decides what such a page gets, so a gateway answers a
+listed origin only while access control is on. While it is off, the gateway
+allows every caller everything, so a request from a listed origin is refused
+with 403 `remote_reach_refused` (reason `access_control_off`) before any
+route runs: nothing is read or written for it. Switching access control off
+ends the streams opened from a listed origin, and their reopening is
+refused; switching it on lets the next request through. The gateway's own
+page is answered as before either way.
+
+The gateways a console page shows (`[[gateways]]` in the
+[console configuration](/meta/reference/configuration#listed-gateways)) are an
+address book, not a rule: the list tells the page where to ask and grants
+nothing at either gateway.
+
 ## Timeline frames of members that changed or left
 
-When the console records a member's timeline frame, it also records the member's attributes at that moment: its identity, role and labels, and the spawn ancestors its lineage names. Each timeline surface (the REST window, `meta/console/query_timeline`, and the snapshot and live frames of the timeline streams) decides `agent.view` on every frame with those recorded attributes, before the frame is shaped for the caller, so a page limit counts only frames the caller may see. The recorded attributes never leave the server.
+When the console records a member's timeline frame, it also records the member's attributes: its identity, role and labels, and the spawn ancestors its lineage names. They are the attributes the console last read for the member's session. On main after Meta 0.9.22, it reads them at the session's first event, at each run, interaction and turn start, at each sweep of its runtime (every five seconds), at a read of the identities and at a run's end, so a change of a member's attributes reaches the frames of a session in the middle of a turn at the next of these, and the frames recorded before it carry the attributes from before the change. Through 0.9.22 it also read them after each streamed text delta, each tool call's request and the start of its execution, each completed reasoning block and each system notice of the session, so such a change reached the frames with the event after next. Each timeline surface (the REST window, `meta/console/query_timeline`, and the snapshot and live frames of the timeline streams) decides `agent.view` on every frame with those recorded attributes, before the frame is shaped for the caller, so a page limit counts only frames the caller may see. The recorded attributes never leave the server.
 
 From 0.9.15 a frame carries the attributes of the exact member its record names, and on a Console that can identify a person a frame recorded without member attributes, like the kinds on `_system` named below, is shown to an administrator only. In 0.9.14 a frame without member attributes is decided by its identity, except under a deny rule the identity alone cannot decide.
 

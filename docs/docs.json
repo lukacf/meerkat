@@ -282,6 +282,7 @@
                   "meta/guides/agents-create-agents",
                   "meta/guides/module-system",
                   "meta/guides/console",
+                  "meta/guides/console-mcp",
                   "meta/guides/long-term-agents",
                   "meta/guides/work-orders",
                   "meta/guides/flow-editor",

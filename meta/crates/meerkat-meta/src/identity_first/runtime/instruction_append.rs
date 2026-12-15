@@ -80,6 +80,8 @@
 //! the mob's records revokes the record of every agent the mob holds as
 //! removed.
 
+pub(crate) mod console;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use meerkat_core::types::SessionId;

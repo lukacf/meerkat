@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Preview and apply instruction replacements for several agents from the
+  Console roster. Review each change separately and check the saved record,
+  session, work and instruction status. Agent Details can also compare
+  configured and effective models, live tools and recorded builds.
+
 - Choose a Console group without changing agent labels or access. Use the
   Group field, Python's `presentation_group` or TypeScript's
   `presentationGroup`. The older `display_group` and `displayGroup` helpers

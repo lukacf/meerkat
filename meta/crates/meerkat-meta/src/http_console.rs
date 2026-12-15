@@ -20424,7 +20424,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             ),
             tools: console_surface_tools(access_view, launchs_own_family),
         };
-        if let Some(response) = crate::rpc::identity_methods::handle_identity_family_rpc(
+        if let Some(mut response) = crate::rpc::identity_methods::handle_identity_family_rpc(
             &surface,
             request.method.as_str(),
             response_id.clone(),
@@ -20432,6 +20432,23 @@ async fn handle_console_runtime_rpc_with_visibility(
         )
         .await
         {
+            // Only the launch's own authorized record can speak about a
+            // member of this handle. No listing, caller-selected slot or
+            // operator instruction method is exposed to the Console.
+            if launchs_own_family
+                && request.method == crate::rpc::identity_methods::IDENTITY_GET
+                && response.error.is_none()
+                && governance.served_mob.stored.as_ref()
+                    .or(governance.served_mob.host_default_mob.as_ref())
+                    .is_none_or(|id| id == handle.mob_id())
+                && let Some(name) = request.params.get("name").and_then(Value::as_str)
+                && let Some(record) = response.result.as_mut()
+                && let Some(status) = Box::pin(crate::identity_first::runtime::console_instruction_status(
+                    &handle, name, record,
+                )).await
+            {
+                record["instruction_status"] = status;
+            }
             return response_value(response_id, response.result, response.error);
         }
     }

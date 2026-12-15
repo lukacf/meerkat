@@ -234,6 +234,8 @@ export interface AgentSummary {
 }
 
 export interface AgentRecord extends AgentSummary {
+  /** Untrusted observation. Only read it against this exact record and live member. */
+  instructionStatus?: unknown;
   /** Configuration, not a report of a running session. */
   model?: string;
   modelOverride?: string;
@@ -316,6 +318,7 @@ export function parseAgentRecord(value: unknown): AgentRecord | null {
   }
   return {
     ...summary,
+    ...(raw.instruction_status != null ? { instructionStatus: raw.instruction_status } : {}),
     ...(isModelId(raw.model) ? { model: raw.model } : {}),
     ...(isModelId(raw.model_override) ? { modelOverride: raw.model_override } : {}),
     instructions: textsOf(raw.instructions),

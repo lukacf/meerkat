@@ -4263,7 +4263,7 @@
               "labels",
               "peers"
             ],
-            "note": "One agent in full. display_name, spec_revision, provenance {entered, requester_kind, requester, at_ms, consent} (when its record says), context is present when set. open_operations is the ids of the operations open for the agent that the caller may read (its own, and every one with runtime.admin): the create of an agent that waits for its host's preparation, and each change of the agent that is held for a decision or approved and not yet carried out. It is absent when none is open, never an empty list. When the team's held changes cannot be read, the read is refused -32058 kind approval_unavailable with a detail that says to read again; it is never answered as if nothing were open. addressability is present as internal_only (an addressable agent says nothing), and runtime_mode_override as autonomous_host or turn_driven (an agent that runs as its profile says says nothing). roster_listing_superseded is present as true, and only then, for an agent the host's configuration lists while it is served from its own record: that entry is not applied, and a change of the agent changes its record. peers names the peers the caller may view. The read never wakes the agent."
+            "note": "One agent in full. display_name, spec_revision, provenance {entered, requester_kind, requester, at_ms, consent} (when its record says), context is present when set. open_operations is the ids of the operations open for the agent that the caller may read (its own, and every one with runtime.admin): the create of an agent that waits for its host's preparation, and each change of the agent that is held for a decision or approved and not yet carried out. It is absent when none is open, never an empty list. When the team's held changes cannot be read, the read is refused -32058 kind approval_unavailable with a detail that says to read again; it is never answered as if nothing were open. addressability is present as internal_only (an addressable agent says nothing), and runtime_mode_override as autonomous_host or turn_driven (an agent that runs as its profile says says nothing). roster_listing_superseded is present as true, and only then, for an agent the host's configuration lists while it is served from its own record: that entry is not applied, and a change of the agent changes its record. peers names the peers the caller may view. The read never wakes the agent. The optional instruction_status on an authorized, versioned record names identity, mob_id, session_id, spec_digest, spec_revision and the matching instruction slot revision. The slot reports state (effective, pending or blocked), reason when applicable and any recorded_revision and effective_revision. A missing or mismatched observation means unknown."
           },
           "errors": [
             {
@@ -4364,6 +4364,54 @@
             }
           ],
           "mob_scope": "one_mob"
+        },
+        "meta/identity/routing_status": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "required_fields": [
+              "identity"
+            ],
+            "note": "Requires agent.view for this member of the launch mob."
+          },
+          "success": {
+            "required_fields": [
+              "identity",
+              "session_id",
+              "baseline_model",
+              "effective_model"
+            ],
+            "note": "Read the session model and any active turn or operation overrides and pending switch. An absent session_provider is unknown."
+          },
+          "mob_scope": "launch_mob_only",
+          "member_params": [
+            "identity"
+          ]
+        },
+        "meta/identity/resolved_tools": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "required_fields": [
+              "identity"
+            ],
+            "note": "Requires agent.view for this member of the launch mob."
+          },
+          "success": {
+            "required_fields": [
+              "identity",
+              "session_id",
+              "tools",
+              "tools_source"
+            ],
+            "note": "The source is live, recorded or no_build_recorded. A recorded build may include record_revision and published_at_ms. Tool names alone do not establish usability."
+          },
+          "mob_scope": "launch_mob_only",
+          "member_params": [
+            "identity"
+          ]
         },
         "meta/identity/tools": {
           "policy_error_refs": [

@@ -1,4 +1,6 @@
 import React from "react";
+import type { ConsoleAgent } from "../types";
+import { InstructionFacts } from "./InstructionVerification";
 import { AGENT_BUCKET_ORDER } from "../lib/agent-buckets";
 
 import {
@@ -2137,9 +2139,11 @@ export function PendingIdentityRequests({ api }: { api: IdentityChangesApi }): R
  */
 export function AgentRecordFacts({
   load,
+  agent,
   name,
   refreshToken,
 }: {
+  agent?: ConsoleAgent;
   /** Reads the agent's record. */
   load: (name: string) => Promise<AgentRecord>;
   name: string;
@@ -2189,6 +2193,7 @@ export function AgentRecordFacts({
               : null,
           ]}
         />
+        {agent ? <InstructionFacts agent={agent} record={record} /> : null}
         <TechnicalDetails
           items={[
             { label: "Name", value: record.name },

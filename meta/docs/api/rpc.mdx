@@ -3558,6 +3558,15 @@ runtime_mode_override?}`.
 answers the same members and `instructions`, `context?`, `labels` and
 `peers`.
 
+On the Console RPC, an authorized `get` can also include
+`instruction_status` for a stored agent. Match its `identity`, `mob_id`,
+`session_id`, `spec_digest` and `spec_revision` to the member and record
+you are checking. Its `revision` counts changes of the instruction slot.
+The optional `recorded_revision` and `effective_revision` refer to that
+counter. The `state` is `effective`, `pending` or `blocked`. The latter two
+carry a `reason`. Preserve reasons you do not recognize. A missing or
+mismatched status gives no evidence of delivery or use.
+
 Since 0.9.24, `get` returns the configured `model` when known. Only
 an agent with its own model choice also returns `model_override`.
 A running session may be using a different model.

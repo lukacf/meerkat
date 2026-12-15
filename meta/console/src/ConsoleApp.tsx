@@ -153,7 +153,7 @@ import {
 } from "./lib/workgraph-actions";
 import {
   WORKGRAPH_COUNT_AGE_MS, WORKGRAPH_INITIAL_PAGES,
-  hasUnloadedFailures, readWorkGraphActivity, readWorkGraphPanel, workGraphItemReadRefused,
+  hasUnloadedFailures, readWorkGraphActivity, readWorkGraphPanel, readWorkGraphWorkingSet, workGraphItemReadRefused,
   type WorkGraphPanelRead, type WorkGraphPanelReadMemory,
 } from "./lib/workgraph-read";
 import {
@@ -640,6 +640,7 @@ export function agentWorkItems(
   items: readonly WorkGraphWireItem[] | undefined,
   identity: string,
   agent: ConsoleAgent | undefined,
+  limit = 8,
 ): AgentWorkItem[] {
   const keys = new Set([identity, agent?.identity, agent?.member_id].filter((key): key is string => Boolean(key)));
   // A lowered key names its member under its mob: the member of that mob,
@@ -657,7 +658,7 @@ export function agentWorkItems(
   return (items || [])
     .filter((item) => item.id && open.has(item.status || "") && (names(item.claim?.owner?.key) || names(item.owner?.key)))
     .sort((left, right) => (left.status === "in_progress" ? 0 : 1) - (right.status === "in_progress" ? 0 : 1))
-    .slice(0, 8)
+    .slice(0, limit)
     .map((item) => ({
       id: item.id!,
       title: item.title || item.id!,
@@ -1855,6 +1856,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const [agentListOffered, setAgentListOffered] = React.useState(false);
   // Whether the gateway serves the read of an agent's tools. Until it says
   // so, and for a gateway that does not, nothing of tools is read or shown.
+  const [routingOffered, setRoutingOffered] = React.useState(false);
+  const [resolvedOffered, setResolvedOffered] = React.useState(false);
   const [agentToolsOffered, setAgentToolsOffered] = React.useState(false);
   // The agents whose record, as the details pane last read it, says that
   // the host's configuration lists their name too: the pane says it at the
@@ -2347,6 +2350,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     params?: Record<string, unknown>,
     by?: ConsoleRequestBy,
   ): Promise<unknown> {
+    // These two session reads are launch-only. Never send a hosted
+    // member's name to the launch door, even when names coincide.
+    if ((command === CONSOLE_COMMAND_NAMES.getRoutingStatus || command === CONSOLE_COMMAND_NAMES.getResolvedTools)
+        && typeof params?.identity === "string" && memberDoorForRequest(params.identity).mobId !== null) {
+      throw new Error("Session details are unavailable for this team.");
+    }
     const automatic = by?.automatic === true;
     if (automatic) {
       const ofTarget = (target as { identity?: unknown }).identity;
@@ -4130,6 +4139,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         setAgentListOffered(
           capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.listAgentRecords)),
         );
+        setRoutingOffered(capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.getRoutingStatus)));
+        setResolvedOffered(capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.getResolvedTools)));
         setAgentToolsOffered(
           capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.getAgentTools)),
         );
@@ -4144,12 +4155,57 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         setWorkOrdersOffer(NO_CONSOLE_WORK_ORDERS);
         setAgentRecordOffered(false);
         setAgentListOffered(false);
+        setRoutingOffered(false);
+        setResolvedOffered(false);
         setAgentToolsOffered(false);
       });
     return () => {
       active = false;
     };
   }, [consoleTransport, canSpawnMembers, sendScope]);
+  // Read one visible working set per preview, apply or verification. Never
+  // attribute a launch team's work to another team or infer an empty ledger
+  // from a partial read. A newer panel read can also invalidate a preview.
+  const workSample = React.useRef<{
+    visit: typeof teamVisit;
+    previous: WorkGraphPanelData;
+    items?: WorkGraphWireItem[];
+  } | null>(null);
+  function workMember(name: string) {
+    if (experience?.panel_runtimes?.length || memberDoorForRequest(name).mobId !== null ||
+        memberHeldBackForRequest(name)) return;
+    const agent = agents.find(row => (row.identity || row.member_id || row.agent_id) === name);
+    const launch = consoleTransport.mobAddressing?.table.launchMobId;
+    if (agent?.mob_id && launch && agent.mob_id !== launch) return;
+    return agent;
+  }
+  async function refreshTeamWork(names: string[]) {
+    const sample: NonNullable<typeof workSample.current> = { visit: teamVisit, previous: workGraphData };
+    try {
+      if (emptyPanelRegistry || !names.some(workMember) || workGraphData.unavailable || workGraphData.denied) return;
+      const ledger = await readWorkGraphWorkingSet(async params => await readTeamPanel(
+        CONSOLE_COMMAND_NAMES.workgraphSnapshot, controlWorkbenchTarget("workgraph"), params, AUTOMATIC,
+      ) as WorkGraphSnapshotResult | null, WORKGRAPH_SNAPSHOT_LIMIT);
+      if (teamVisitRef.current === teamVisit && ledger.liveComplete && !ledger.moved && ledger.capturedAt) {
+        sample.items = ledger.items;
+      }
+    } catch {
+      // An unavailable work read cannot establish continuity.
+    } finally {
+      if (teamVisitRef.current === teamVisit) workSample.current = sample;
+    }
+  }
+  function observedWorkIds(name: string) {
+    const agent = workMember(name);
+    const sample = workSample.current;
+    if (!agent || !sample || sample.visit !== teamVisit) return;
+    const items = sample.previous.items === workGraphData.items && !workGraphData.error &&
+        !workGraphData.denied && !workGraphData.unavailable ? sample.items
+      : workGraphDataRuntimeKey === panelRuntimeKey && workGraphData.capturedAt &&
+        workGraphData.liveComplete && !workGraphData.moved && !workGraphData.error &&
+        !workGraphData.denied && !workGraphData.unavailable ? workGraphData.items : undefined;
+    return items && agentWorkItems(items, name, agent, Infinity).map(item => item.id).sort();
+  }
   // Changes of the team's long-term agents (New agent, Edit, Archive,
   // Unarchive, Remove): offered as the gateway's experience read says, and
   // never while this console is read-only. The gateway judges every change
@@ -4159,6 +4215,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     flags: identityChangeFlags(consoleReadOnly ? null : experience),
     readable: agentListOffered,
     toolsReadable: agentToolsOffered,
+    recordReadable: agentRecordOffered,
+    routingReadable: routingOffered,
+    resolvedReadable: resolvedOffered,
+    workIds: observedWorkIds,
+    refreshWork: refreshTeamWork,
     // A command of an agent's change is sent for the agent the person acted on.
     run: (command: IdentityCommand, params, about, by) =>
       executeHeadlessCommand(
@@ -4202,7 +4263,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       throw error;
     }
     noteSuperseded(record?.rosterListingSuperseded === true);
-    if (!record) throw new Error("The gateway's answer was not an agent's record.");
+    if (!record || record.name !== name) throw new Error("No matching agent record.");
     return record;
   }
   // The Details pane's own read of an agent's inbox, when it opens and
@@ -8241,6 +8302,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           reset: canReset ? { label: configuredActionLabels.reset, onClick: () => void onLifecycleAction(target.identity, "meta/reset") } : undefined,
           retire: canRetire ? { label: configuredActionLabels.retire, onClick: () => void onLifecycleAction(target.identity, "meta/retire") } : undefined,
         }}
+        observationApi={identityChanges ? undefined : {
+          loadRoutingStatus: routingOffered ? identity => executeHeadlessCommand(
+            CONSOLE_COMMAND_NAMES.getRoutingStatus, identityWorkbenchTarget(identity, "inspect"), { identity }, AUTOMATIC,
+          ) : undefined,
+          loadResolvedTools: resolvedOffered ? identity => executeHeadlessCommand(
+            CONSOLE_COMMAND_NAMES.getResolvedTools, identityWorkbenchTarget(identity, "inspect"), { identity }, AUTOMATIC,
+          ) : undefined,
+        }}
         identityChanges={identityChanges
           ? { api: identityChanges, controls: agentIdentityControls(identityChanges.flags, agent?.affordances) }
           : null}
@@ -8254,7 +8323,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         <AgentDirectoryProvider directory={agentDirectoryOfDoor(memberDoorForRequest(target.identity).mobId)}>
           {agentRecordOffered && !identityHeldBack(target.identity) ? (
             <AgentRecordFacts
-              key={`record:${target.identity}`}
+              key={JSON.stringify([target.identity, agent?.mob_id, agent?.session_id, agent?.generation, read?.readAt, identityChanges?.revision])}
+              agent={agent}
               load={loadAgentRecord}
               name={target.identity}
               refreshToken={identityChanges?.revision ?? 0}

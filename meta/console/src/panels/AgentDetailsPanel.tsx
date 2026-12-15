@@ -6,6 +6,7 @@ import type { ConsoleAgent } from "../types";
 import { agentDisplayTitle } from "../lib/agents";
 import { peerDirectory, type FindPeer } from "../lib/agent-peers";
 import { AgentConnections } from "./AgentConnections";
+import { AgentModelAndTools, type AgentObservationApi } from "./AgentModelAndTools";
 import { agentHealth, agentStateWord, distinctAgentGroup, isAgentWorking, type AgentHealth } from "../lib/agent-status";
 import { useActivityLedger, type LedgerRunSpan } from "../lib/activity-ledger";
 import {
@@ -223,6 +224,7 @@ export function AgentDetailsPanel({
   spawnedBy,
   now,
   identityChanges,
+  observationApi,
   rosterListingSuperseded,
   asleepTeam,
   teamUnavailable = false,
@@ -252,6 +254,8 @@ export function AgentDetailsPanel({
   /** The changes of this agent's record (Edit, Archive, Remove) the
    * gateway offers this viewer. */
   identityChanges?: { api: IdentityChangesApi; controls: AgentIdentityControls } | null;
+  /** Session reads can be available independently of agent records and changes. */
+  observationApi?: AgentObservationApi | null;
   /** The agent's record says that the host's configuration lists this name
    * too (`roster_listing_superseded` of `meta/identity/get`). The note at
    * the status says it, as it does when the details answer says so. */
@@ -354,6 +358,7 @@ export function AgentDetailsPanel({
     menuItems.push({ kind: "item", id: "retire", label: `${actions.retire.label}…`, textValue: actions.retire.label, destructive: true, onSelect: () => setConfirming("retire"), testId: `inspect-action:${identity}:retire` });
   }
   if (menuItems.length) menuItems.push({ kind: "separator", id: "lifecycle" });
+  const sessionReads = observationApi ?? identityChanges?.api;
   const identityControls = identityChanges?.controls;
   const setChanging = (change: OpenAgentChange) =>
     setChangingState((current) => (current && current.identity === identity
@@ -647,6 +652,15 @@ export function AgentDetailsPanel({
                   })}
                 </div>
               </PanelSection>
+            ) : null}
+            {sessionReads && asleepTeam === undefined && !teamUnavailable ? (
+              <AgentModelAndTools
+                identity={identity}
+                view={view}
+                agent={agent}
+                api={sessionReads}
+                work={work}
+              />
             ) : null}
             <div className="agent-details__tech">
               <TechnicalDetails

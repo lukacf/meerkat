@@ -17,8 +17,15 @@ correlated requests; it is not durable shared work state.
   keep-alive lifecycle.
 - Use one-way messages for ordinary coordination and request/response only
   when you need a correlated answer.
-- Call `peers` before sending and address the canonical `peer_id`. Names are
-  display labels, not identity, and peers can expose different send kinds.
+- Use `peers` to discover a canonical `peer_id` and supported send kinds.
+  Reuse a current trusted result. Refresh when the roster changes or the
+  target is uncertain. Display names can repeat.
+- Mark updates as FYI. For a handoff, name one owner, the outcome and
+  any dependency. Confirm acceptance before relying on it. Delivery
+  alone proves neither acceptance nor completion.
+- Send one update when the outcome, blocker or decision changes. Skip
+  routine echoes and repeated status polls. Honor required receipts,
+  reports and approvals. Avoid adding approval steps of your own.
 - Use `reply_to_peer` for the message that triggered the current turn,
   `send_message` for unsolicited one-way outreach, and
   `send_request`/`send_response` only for typed correlated contracts.

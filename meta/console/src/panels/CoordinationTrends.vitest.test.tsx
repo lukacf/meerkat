@@ -92,6 +92,7 @@ describe("Coordination in Today", () => {
       frame("turn", "turn_completed", 10, { usage: { input_tokens: 70, output_tokens: 10, accounting: {
         presented_tokens: 90, provider: "openai", model: "gpt-5.5", convention: "test", aggregation: "test",
       } } }),
+      frame("missing", "turn_completed", 9, {}),
       call("other", "send_message", 12, "another"),
     ];
     const page = render(drawer(input(frames)));
@@ -102,9 +103,10 @@ describe("Coordination in Today", () => {
     expect(columns(page.container, "Unattributed")).toEqual(["1", "0"]);
     expect(columns(page.container, "Other")).toEqual(["1", "0"]);
     expect(page.getByRole("img", { name: "1 coordination call out of 4 observed tool calls" })).toBeTruthy();
-    expect(columns(page.container, "Tool duration")).toEqual(["82 ms 1 call", "—"]);
-    expect(columns(page.container, "Tokens")).toEqual(["—", "100 1 turn"]);
+    expect(columns(page.container, "Tool duration")).toEqual(["82 ms 1 of 4 calls", "—"]);
+    expect(columns(page.container, "Tokens")).toEqual(["—", "100 1 of 2 turns"]);
     expect(page.queryByText("Cost (USD)")).toBeNull();
+    expect(page.container.textContent).toContain("Charge data is unavailable in this view.");
     expect(page.container.textContent).not.toContain("gpt-5.5");
     expect(page.container.textContent).not.toContain("another");
     expect(page.container.textContent).toContain("cannot establish cause or measure performance");
@@ -120,6 +122,7 @@ describe("Coordination in Today", () => {
     for (const metric of ["Tokens", "Cost (USD)", "Tool duration", "Possible stall"]) {
       expect(page.queryByText(metric)).toBeNull();
     }
+    expect(page.container.textContent).toContain("Charge data is unavailable in this view.");
     page.rerender(drawer(() => null));
     expect(page.queryByRole("table")).toBeNull();
     expect(page.container.textContent).toContain("Comparison unavailable");

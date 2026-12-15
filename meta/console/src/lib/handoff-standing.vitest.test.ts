@@ -81,17 +81,24 @@ describe("team and handoff evidence", () => {
     for (const status of ["open", "completed", "failed", "cancelled"]) {
       const result = view({}, { items: [item, { ...dependency, status },
         { ...dependency, id: "foreign", namespace: "foreign", title: "Private title" }], edges: [...edges, ...edges] });
-      expect(result.dependencies).toEqual([{ relation: "Prerequisite", title: "Check result", status: expect.any(String) }]);
+      expect(result.dependencies).toEqual([{
+        relation: "Prerequisite", title: "Check result", status: expect.any(String), unresolved: status !== "completed",
+      }]);
       expect(result.blocked).toBe(status !== "completed");
       expect(JSON.stringify(result)).not.toMatch(/private|foreign/i);
     }
     const incomplete = view({}, { items: [item, dependency], edges });
     expect(incomplete.blocked).toBe(false);
     expect(incomplete.dependencies?.[0].status).toBe("Unknown");
+    for (const status of ["completed", "unknown"]) {
+      const unchecked = view({}, { items: [{ ...item, status }, { ...dependency, status: "open" }], edges });
+      expect(unchecked.dependencies?.[0].unresolved).toBe(false);
+      expect(unchecked.blocked).toBe(false);
+    }
     const child = view({}, { items: [item, { ...dependency, status: "open" }], edges: [
       { kind: "parent", from_id: "dep", to_id: "item" }, { kind: "blocks", from_id: "item", to_id: "dep" },
     ] });
-    expect(child.dependencies).toEqual([{ relation: "Child", title: "Check result", status: "Open" }]);
+    expect(child.dependencies).toEqual([{ relation: "Child", title: "Check result", status: "Open", unresolved: false }]);
     expect(child.blocked).toBe(false);
     expect(view({}, { items: [item, { ...dependency, status: "cancelled" }], edges: [
       ...edges, { kind: "parent", from_id: "dep", to_id: "item" },

@@ -4,7 +4,7 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
-## 0.9.24
+## 0.9.25
 
 ### Added
 
@@ -13,6 +13,11 @@ All notable changes to the Python SDK are documented here.
   `AgentSummary`, `AgentRecord` and `ConsoleIdentityRecord`, or clear it with
   `clear_presentation_group=True`. The legacy `display_group` helper still
   writes the `group` label.
+
+## 0.9.24
+
+### Added
+
 - `AgentSpec.model` requests an override when planning or creating an agent.
   Omit it to inherit the profile's model. See `DirectoryProfile.model_choices`
   for available IDs and `AgentRecord.model_override` for the saved choice.

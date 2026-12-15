@@ -35,6 +35,37 @@ them.
 
 ## [Unreleased]
 
+## [0.9.25] - 2026-12-15
+
+### Breaking
+
+- **Host store writer recovery.** Update literals of
+  `HostStoreWriterFenceMachineState` and the generated kernel's `State`
+  with the `poison_tokens` and `scope_generations` maps. They start empty
+  in a fresh realm. Update exhaustive matches for these additions in
+  `meerkat_machine_schema::catalog::dsl::host_store_writer_fence` and
+  `meerkat_machine_kernels::generated::host_store_writer_fence`.
+  - `HostStoreWriterFenceInput`, `HostStoreWriterFenceInputVariant`,
+    `Input` and `InputKind` gain `RecoverScope`.
+  - `HostStoreWriterFenceEffect`, `HostStoreWriterFenceEffectVariant`,
+    `Effect` and `EffectKind` gain `ScopeRecovered` and
+    `ScopeRecoveryRefused`. The latter carries a `ScopeRecoveryRefusal`.
+  - `TransitionId` gains `RecoverScope`, `RecoverScopeTokenNotAbove`,
+    `RecoverScopeNeverLifted`, `RecoverScopeQuarantined`,
+    `RecoverScopeNotPoisoned`, `RecoverScopeNotLiveStopped`,
+    `RecoverScopeNotLiveAcquiring`, `RecoverScopeNotLiveProving`,
+    `RecoverScopeNotLiveResuming`, `RecoverScopeNotLiveWaitingOut`,
+    `RecoverScopeUnopened` and `RecoverScopeLost`.
+- **Stored handles and recovery.** A poisoned scope can recover while
+  `RuntimeStoreError::is_refused_until_reopen` still describes the
+  original refusal. Ask the store for the current state. An earlier
+  handle can return `SpiError::StaleGeneration`. See Changed below.
+- **Downgrades after Console grouping.** Before saving a
+  `presentation_group` on a `meerkat_mob::CreatedIdentitySpec`, stop
+  writers and back up the store and configuration together. The 0.9.24
+  reader rejects records containing this field. Restore the matching
+  backup before downgrading. An unset group adds no field.
+
 ### Added
 
 - A host store realm serves a poisoned session scope again without a restart.
@@ -101,6 +132,9 @@ them.
 
 ### Changed
 
+- Collaboration guidance now distinguishes FYIs from handoffs, asks for
+  explicit acceptance and discourages repeated peer lookups, status polls
+  and redundant replies. Required acknowledgements and approvals still apply.
 - Over a host store, the refusal in the fourth of the five points a reader
   of a session can rely on (0.9.23, "a read of a session no longer waits
   for a save of that session") can end without a reopen: after a save that
@@ -63923,7 +63957,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.24...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.25...HEAD
+[0.9.25]: https://github.com/lukacf/meerkat/compare/v0.9.24...v0.9.25
 [0.9.24]: https://github.com/lukacf/meerkat/compare/v0.9.23...v0.9.24
 [0.9.23]: https://github.com/lukacf/meerkat/compare/v0.9.22...v0.9.23
 [0.9.22]: https://github.com/lukacf/meerkat/compare/v0.9.21...v0.9.22

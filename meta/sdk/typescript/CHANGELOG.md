@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 0.9.24
+## 0.9.25
 
 ### Added
 
@@ -11,6 +11,11 @@
   `AgentSummary`, `AgentRecord` and `ConsoleIdentityRecord`, or clear it with
   `clearPresentationGroup: true`. The legacy `displayGroup` helper still
   writes the `group` label.
+
+## 0.9.24
+
+### Added
+
 - `AgentSpec.model` requests an override when planning or creating an agent.
   Omit it to inherit the profile's model. See `DirectoryProfile.modelChoices`
   for available IDs and `AgentRecord.modelOverride` for the saved choice.

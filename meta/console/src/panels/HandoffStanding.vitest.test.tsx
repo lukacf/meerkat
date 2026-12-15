@@ -50,6 +50,12 @@ describe("handoffs alongside Work orders", () => {
     expect(readStanding).toHaveBeenCalledWith("desk");
     expect(readStanding).toHaveBeenCalledTimes(1);
     expect(readSnapshot).not.toHaveBeenCalled();
+    expect((await screen.findByTestId("handoff-idle-warning")).textContent).toContain("accepted orders");
+    fireEvent.click(screen.getByRole("button", { name: "Review handoff" }));
+    expect(screen.getByTestId("handoff-detail").textContent).toContain("Recorded");
+    expect(screen.queryByTestId("handoff-review")).toBeNull();
+    expect(readStanding).toHaveBeenCalledTimes(1);
+    expect(readSnapshot).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Check handoffs" }));
     expect(await screen.findByText("Work blocked")).toBeTruthy();
     expect(readSnapshot).toHaveBeenCalledTimes(1);
@@ -66,6 +72,7 @@ describe("handoffs alongside Work orders", () => {
     const view = render(<WorkOrdersPanel api={read} handoffs={{ ...context, graph: undefined, checkWork }} />);
     await screen.findByTestId("work-orders-empty");
     expect(screen.getByTestId("handoff-standing").textContent).toContain("Team idle");
+    expect(screen.queryByTestId("handoff-idle-warning")).toBeNull();
     expect(checkWork).not.toHaveBeenCalled();
     fireEvent.click(screen.getByTestId("handoff-check"));
     expect(checkWork).toHaveBeenCalledTimes(1);
@@ -74,6 +81,59 @@ describe("handoffs alongside Work orders", () => {
     view.rerender(<WorkOrdersPanel api={read} handoffs={{ ...context, workRead: "unavailable" }} />);
     expect(screen.queryByTestId("handoff-check")).toBeNull();
     expect(screen.getByTestId("handoff-standing").textContent).toContain("WorkGraph unavailable");
+  });
+
+  it("reviews loaded offers and blocked orders before other acceptances without reading or answering again", async () => {
+    const read = vi.fn<WorkOrdersApi["read"]>(async asked => ({ orders: asked.list === "pending" ? [
+      { ...order, id: "offer", state: "offered", carried: "carried", subject: { proposed: { title: "Confirm" } } },
+    ] : asked.list === "mine" && asked.side === "offerer" ? [
+      { ...order, id: "accepted", subject: { item: { item_id: "other", item_revision: 5 } } },
+      { ...order, id: "stale", standing: "holder_lapsed_unobserved" },
+      { ...order, id: "expired", state: "offered", standing: "offer_expired_unobserved" },
+      { ...order, id: "unknown", standing: "unclassified" },
+      order,
+    ] : [] }));
+    const readItem = vi.fn(async () => null);
+    const door = api({ read, readItem });
+    const refresh = vi.fn(), checkWork = vi.fn();
+    render(<WorkOrdersPanel api={door} handoffs={{ ...context, refresh, checkWork }} />);
+    const warning = await screen.findByTestId("handoff-idle-warning");
+    expect(warning.textContent).toContain("Review unanswered offers");
+    expect(warning.textContent).toContain("Check unresolved prerequisites");
+    const initialReads = read.mock.calls.length;
+    const initialItems = readItem.mock.calls.length;
+    fireEvent.click(screen.getByRole("button", { name: "Review handoff" }));
+    expect(screen.getByTestId("work-order-detail:offer").textContent).toContain("Awaiting acceptance");
+    const next = () => fireEvent.click(screen.getByRole("button", { name: "Next handoff" }));
+    next();
+    expect(screen.getByTestId("work-order-detail:one").textContent).toContain("Unresolved prerequisite");
+    expect(warning.textContent).toContain("Viewing 2 of 3");
+    next();
+    expect(screen.getByTestId("work-order-detail:accepted")).toBeTruthy();
+    next();
+    expect(screen.getByTestId("work-order-detail:offer")).toBeTruthy();
+    expect(read).toHaveBeenCalledTimes(initialReads);
+    expect(readItem).toHaveBeenCalledTimes(initialItems);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(checkWork).not.toHaveBeenCalled();
+    expect(door.send).not.toHaveBeenCalled();
+  });
+
+  it("withdraws the warning when team standing or evidence no longer supports it", async () => {
+    const door = api();
+    const view = render(<WorkOrdersPanel api={door} handoffs={context} />);
+    expect((await screen.findByTestId("handoff-idle-warning")).textContent).toContain("unresolved prerequisites");
+    view.rerender(<WorkOrdersPanel api={door} handoffs={{ ...context, workRead: "denied" }} />);
+    expect(screen.getByTestId("handoff-idle-warning").textContent).not.toContain("prerequisites");
+    for (const standing of [
+      { mob_id: "other", standing: "idle" }, { mob_id: "desk", standing: "busy" },
+      { mob_id: "desk", standing: "unknown", counts: { runs: 0 } },
+      { mob_id: "desk", standing: "idle", members_standing: { standing: "idle", members_read: 1 } },
+    ]) {
+      view.rerender(<WorkOrdersPanel api={door} handoffs={{ ...context, standing }} />);
+      expect(screen.queryByTestId("handoff-idle-warning")).toBeNull();
+      expect(screen.queryByTestId("handoff-review")).toBeNull();
+    }
   });
 
   it("shows explicit team standing, outstanding offers and visible blockers without attributing a run", async () => {
@@ -89,7 +149,7 @@ describe("handoffs alongside Work orders", () => {
     const view = render(<WorkOrdersPanel api={door} handoffs={{ ...context, refresh }} />);
     const summary = (await screen.findByTestId("handoff-standing")).textContent;
     expect(summary).toContain("Team idle");
-    expect(summary).toContain("0 runs");
+    expect(summary).toContain("0 runs accepted or in flight");
     expect(summary).toContain("1 awaiting acceptance");
     expect(summary).toContain("1 accepted");
     expect(summary).toContain("1 out of date");
@@ -148,6 +208,7 @@ describe("handoffs alongside Work orders", () => {
     }] }) });
     render(<WorkOrdersPanel api={closed} handoffs={{ ...context, graph: { ...context.graph!, liveComplete: false } }} />);
     expect((await screen.findByTestId("handoff-standing")).textContent).toContain("Partial WorkGraph snapshot");
+    expect(screen.queryByTestId("handoff-idle-warning")).toBeNull();
     fireEvent.click(screen.getByTestId("work-order:acceptor:one"));
     expect(within(screen.getByTestId("handoff-detail")).getByText("failed")).toBeTruthy();
   });

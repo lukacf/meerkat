@@ -48,7 +48,7 @@ describe("coordinationTrend", () => {
     ];
     const { previous, current } = trend(frames);
     expect(previous).toMatchObject({ total: 1, coordination: 1, share: 1, durationMs: 37, durationCalls: 1 });
-    expect(current).toMatchObject({ total: 0, share: null, events: 4, lastActivityMs: split + 3, durationMs: null });
+    expect(current).toMatchObject({ total: 0, share: null, events: 0, lastActivityMs: split + 3, durationMs: null });
     expect(frames[0]).toBe(done);
   });
 
@@ -99,8 +99,8 @@ describe("coordinationTrend", () => {
       frame("b", "tool_call", split, { id: "b", name: "send_message" }),
       frame("future", "tool_call", until, { id: "future", name: "council" }),
     ]);
-    expect(previous).toMatchObject({ total: 1, other: 1, events: 2, coverage: "complete" });
-    expect(current).toMatchObject({ total: 1, coordination: 1, events: 1, coverage: "complete" });
+    expect(previous).toMatchObject({ total: 1, other: 1, events: 0, coverage: "complete" });
+    expect(current).toMatchObject({ total: 1, coordination: 1, events: 0, coverage: "complete" });
   });
 
   it("preserves earlier call anchors across unavailable coverage and refuses conflicting scopes", () => {
@@ -108,7 +108,7 @@ describe("coordinationTrend", () => {
     const start = frame("start", "tool_call", from - 1, call, { runtimeKey: "one" });
     const done = frame("done", "tool_execution_completed", split, call);
     expect(trend([start, done], { previousCoverage: "unavailable" }).current)
-      .toMatchObject({ events: 1, total: 0, share: null });
+      .toMatchObject({ events: 0, total: 0, share: null });
     expect(trend([start, { ...done, runtimeKey: "two" }]).current.coverage).toBe("unavailable");
     expect(trend([{ ...start, mobId: "a" }, { ...done, mobId: "b" }]).current.coverage).toBe("unavailable");
   });
@@ -164,6 +164,70 @@ describe("coordinationTrend", () => {
     ], { instructionMarkers: [until, from - 1, split + 1, split + 3, split] });
     expect(previous.instructionMarkers).toEqual([from]);
     expect(current.instructionMarkers).toEqual([split, split + 1, split + 3]);
+  });
+
+  it("counts typed provider invocations once across phases, saved blocks and ordinary tool echoes", () => {
+    const search = (id: string, type: string) => ({ id, kind: { kind: "web_search" }, content: { type } });
+    const { previous, current } = trend([
+      frame("start", "server_tool_content", split - 2, search("x", "response.web_search_call.in_progress")),
+      frame("searching", "server_tool_content", split - 1, search("x", "response.web_search_call.searching")),
+      frame("end", "server_tool_content", split, search("x", "response.web_search_call.completed")),
+      frame("canonical", "server_tool_content", split, search("x", "web_search_call")),
+      frame("regular", "tool_call_requested", split, { id: "x", name: "web_search" }),
+      frame("use", "server_tool_content", split, search("y", "server_tool_use")),
+      frame("result", "server_tool_content", split, search("y", "web_search_tool_result")),
+      frame("saved", "text_complete", split + 1, { message: { role: "block_assistant", blocks: [
+        { block_type: "server_tool_content", data: search("x", "web_search_call") },
+        { block_type: "server_tool_content", data: search("z", "web_search_call") },
+        { block_type: "tool_use", data: { id: "q", name: "workgraph_claim" } },
+        { block_type: "tool_use", data: { id: "p", name: "send_request" } },
+      ] } }, { sourceKind: "session_history" }),
+      frame("outgoing", "tool_call_requested", split + 1, { id: "p", name: "send_request" }),
+      frame("bare", "tool_execution_completed", split + 2, { id: "q" }),
+    ]);
+    expect(previous).toMatchObject({ total: 1, other: 1, coordination: 0, share: 0 });
+    expect(current).toMatchObject({ total: 4, other: 2, coordination: 2, share: 0.5, durationMs: null });
+  });
+
+  it("requires provider call evidence and never infers coordination from provider text or names", () => {
+    const server = (id: string, type: string, kind: unknown = { kind: "web_search" }) =>
+      frame(id, "server_tool_content", split, { id, kind, content: { type, name: "workgraph_claim" } });
+    const { current } = trend([
+      server("a", "message_annotations"), server("b", "text_citations"),
+      server("c", "grounding_metadata", { kind: "google_search" }),
+      server("d", "server_tool_use", { kind: "provider_native", name: "send_message" }),
+      server("e", "web_search_call", { kind: "custom" }),
+      frame("missing", "server_tool_content", split, { kind: { kind: "web_search" }, content: { type: "web_search_call" } }),
+      frame("spoof", "text_complete", split, { message: { role: "block_assistant", blocks: [
+        { block_type: "tool_use", data: { id: "secret", name: "send_request" } },
+      ] } }),
+      { ...server("hidden", "web_search_call"), identity: "peer" },
+    ]);
+    expect(current).toMatchObject({ total: 1, unattributed: 1, coordination: 0, coverage: "partial" });
+  });
+
+  it("prefers the latest correction at equal version even when the session was enriched", () => {
+    const old = frame("one", "tool_call_requested", split, { id: "call", name: "shell" },
+      { sessionId: undefined, frameVersion: 2, updatedAtMs: split });
+    const latest = frame("one", "tool_call_requested", split + 1, { id: "call", name: "send_request" },
+      { frameVersion: 2, updatedAtMs: split + 1 });
+    for (const frames of [[old, latest], [latest, old]]) {
+      expect(trend(frames).current).toMatchObject({ events: 1, total: 1, coordination: 1, lastActivityMs: split + 1 });
+    }
+  });
+
+  it("counts visible events separately from model liveness and ignores stream housekeeping", () => {
+    const start = frame("start", "run_started", split, { run_id: "r" });
+    const { current } = trend([
+      start, frame("a", "tool_call_requested", split, { name: "shell", id: "x" }, { runId: "r" }),
+      frame("b", "tool_call_requested", until - 11, { name: "shell", id: "x" }, { sourceKind: "session_history" }),
+      frame("delta", "text_delta", split + 1), frame("thinking", "reasoning_delta", split + 2),
+      frame("snapshot", "assistant_history_snapshot", until - 10),
+      frame("keep", "keep-alive", until - 9), frame("gap", "stream_lagged", until - 8),
+    ]);
+    expect(current).toMatchObject({ events: 1, coverage: "partial", lastActivityMs: split + 2, possibleStall: true });
+    const done = frame("done", "run_completed", split, { run_id: "r" });
+    expect(trend([done, start]).current.possibleStall).toBe(false);
   });
 
   it("flags only a quiet, observed open run, resolving interaction-only ends and late activity", () => {

@@ -7,13 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.25] - 2026-12-15
+
+### Breaking
+
+- **Downgrades after Console grouping.** Before saving a presentation
+  group, stop writers and back up the store and configuration together.
+  The 0.9.24 reader rejects saved identity records containing
+  `presentation_group`. Restore the matching backup before downgrading.
+  Leaving the group unset preserves the earlier record format.
+
 ### Added
 
 - Compare a team’s standing and unresolved offers in **Work orders**.
   **Check handoffs** shows visible holders and dependencies alongside
-  recorded acceptance and outcomes.
+  recorded acceptance and outcomes. When the team reports it is idle,
+  review unanswered offers and unresolved dependencies from the warning.
 - Open **Coordination** in **Today** to compare one agent’s observed tool
   calls across intervals and see where instruction changes were recorded.
+  Check how many timed calls and measured turns contributed to each total.
+  The share measures calls. The view has no charge data.
 
 - Preview and apply instruction replacements for several agents from the
   Console roster. Review each change separately and check the saved record,
@@ -24,9 +37,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   Group field, Python's `presentation_group` or TypeScript's
   `presentationGroup`. The older `display_group` and `displayGroup` helpers
   still edit the `group` label, which a host may use in access rules.
-  Before saving a presentation group, back up the stopped store and
-  configuration together. The 0.9.24 reader rejects identity records with
-  this new field. Restore the matching backup to roll back.
 
 ### Fixed
 

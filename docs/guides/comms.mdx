@@ -647,6 +647,17 @@ Each of these refuses the call before anything is sent:
 
 ## LLM-facing tools
 
+For a handoff, name one owner, the expected result and any dependency.
+Use a work order where available and check that it was accepted. A
+message can reach a peer while the work still has no owner. Mark
+information that needs no action as FYI.
+
+Reuse the canonical peer ID from a current, trusted roster. Refresh
+the roster when membership changes or the address is uncertain. Use
+delivery status when the result affects your next step. Send an update
+when a decision, blocker or result changes. Always honor required
+acknowledgements and approvals.
+
 Seven tools are exposed to the LLM when comms is enabled, `acknowledge_arrival`
 only in a session whose host attached that session's acknowledgement
 authority.

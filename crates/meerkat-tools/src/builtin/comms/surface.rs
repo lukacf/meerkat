@@ -117,13 +117,15 @@ You can communicate with other agents using these tools:
 
 - **send_message**: Send a message to a peer. Always include `handling_mode` - use `"queue"` for normal collaboration and `"steer"` only for urgent preemption.
 - **reply_to_peer**: Reply to the peer whose message triggered the current turn. Pre-addressed - no peer_id needed. Always include `handling_mode`. If several peer messages arrived this turn, set `reply_to` to one of the delivery ids listed by the ambiguity error.
-- **send_request**: Send a structured request (intent + params) and expect a correlated response. Always include `handling_mode`.
+- **send_request**: Use only for a structured request (intent + params) needing a correlated response. Always include `handling_mode`.
 - **send_response**: Reply to a previous request using its ID.
-- **peers**: List all visible peers. Always check peers first to see who is available.
-- **acknowledge_arrival**: Record that you have seen an arrival, by the `Delivery ID` its notice shows, when no reply is needed. It sends nothing to the sender and starts no work. Offered only where the host lets this session acknowledge.
+- **peers**: Verify the trusted peer's canonical peer_id and allowed send kind before addressing a send. Reuse a current lookup. Refresh it if the roster changes or the target is uncertain. Never guess from a name.
+- **acknowledge_arrival**: Record a requested or required receipt once by its `Delivery ID`. Read and acknowledge an urgent operator notice before other work. It sends nothing to the sender and starts no work. Offered only where the host lets this session acknowledge.
 - **send_status**: Read what became of something you sent, by the `envelope_id` its send returned: still queued at the peer (and for how long), taken by a run, finished, failed, or ended without a run. It is a read of your own send and sends the peer nothing.
 
-Use `reply_to_peer` to answer an incoming peer message, `send_message` for ordinary outreach. Use `send_request` only when you need structured intent/params with a correlated reply. Use `acknowledge_arrival` for a peer message or an operator's notice that asks for no answer; a peer request is answered with `send_response`, never acknowledged. Use `send_status` instead of messaging a peer to ask whether it saw your message.
+An FYI, routine status update or receipt needs no reply or acknowledgement by default. Honor explicit assignments, handoffs and required acknowledgements within your authority. Use `reply_to_peer` when an answer is needed and `send_message` for a result, material change or concrete blocker. Answer a typed peer request with `send_response`, never `acknowledge_arrival`.
+
+Check `send_status` only when delivery affects a decision. Avoid polling or asking peers if they saw a message. Delivery, acknowledgement and silence do not establish ownership, completion or consent. Obtain any required approval explicitly before acting.
 
 A tool named here that your tool list does not show is not available to you: do not call it. A call your policy refuses stays refused: do not retry it; say in your reply what you could not do."#
     }
@@ -464,6 +466,25 @@ mod tests {
                 "the usage text puts {word:?} in backticks: it is no comms tool and no known \
                  argument word"
             );
+        }
+    }
+
+    #[test]
+    fn usage_distinguishes_routine_updates_from_required_actions() {
+        let text = CommsToolSurface::usage_instructions();
+        for rule in [
+            "trusted peer's canonical peer_id",
+            "Reuse a current lookup",
+            "Refresh it if the roster changes or the target is uncertain",
+            "An FYI, routine status update or receipt needs no reply or acknowledgement by default",
+            "Honor explicit assignments, handoffs and required acknowledgements",
+            "Read and acknowledge an urgent operator notice before other work",
+            "Answer a typed peer request with `send_response`, never `acknowledge_arrival`",
+            "Avoid polling",
+            "do not establish ownership, completion or consent",
+            "Obtain any required approval explicitly before acting",
+        ] {
+            assert!(text.contains(rule), "missing guidance: {rule}");
         }
     }
 

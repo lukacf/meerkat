@@ -79340,6 +79340,15 @@ var RUN_END = /* @__PURE__ */ new Set([
   "run_canceled"
 ]);
 var QUIET_MS = 5 * 6e4;
+var STREAM_GAPS = /* @__PURE__ */ new Set(["stream_truncated", "replay_unavailable", "stream_lagged"]);
+var MODEL_ACTIVITY = /* @__PURE__ */ new Set([
+  "turn_started",
+  "turn_completed",
+  "text_delta",
+  "reasoning_delta",
+  "text_complete",
+  "reasoning_complete"
+]);
 function object2(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : {};
 }
@@ -79377,19 +79386,72 @@ function interval2(fromMs, untilMs, coverage = "partial") {
 function gap(row) {
   if (row.coverage === "complete") row.coverage = "partial";
 }
-function observeTool(call, event, at, data) {
-  const edge = START.has(event) ? "start" : "end";
-  call[edge] = Math.min(call[edge] ?? at, at);
-  for (const name2 of [data.name, data.tool_name]) {
-    if (!text16(name2)) continue;
-    const kind = classifyCoordinationTool(name2);
-    if (!call.kind) call.kind = kind;
-    else if (call.kind !== kind) {
-      call.kind = call.kind === "unattributed" || kind === "unattributed" ? "unattributed" : "mixed";
+function combine(a2, b2) {
+  if (!a2 || a2 === b2) return b2;
+  if (!b2) return a2;
+  return a2 === "unattributed" || b2 === "unattributed" ? "unattributed" : "mixed";
+}
+var SEARCH_CALLS = /* @__PURE__ */ new Set([
+  "server_tool_use",
+  "web_search_call",
+  "response.web_search_call.in_progress",
+  "response.web_search_call.searching"
+]);
+var SEARCH_RESULTS = /* @__PURE__ */ new Set([
+  "web_search_tool_result",
+  "web_search_result",
+  "response.web_search_call.completed"
+]);
+function providerTool(data) {
+  const kind = object2(data.kind);
+  const type = text16(object2(data.content).type);
+  const id = text16(data.id);
+  if (kind.kind === "web_search") {
+    if (SEARCH_CALLS.has(type)) return { id, edge: "start", kind: "other" };
+    if (SEARCH_RESULTS.has(type)) return { id, edge: "end", kind: "other" };
+  }
+  if (kind.kind === "provider_native" && text16(kind.name) && type === "server_tool_use") {
+    return { id, edge: "start", kind: "unattributed" };
+  }
+}
+function toolObservations(frame2, data) {
+  const event = frame2.event;
+  if (START.has(event) || END.has(event)) {
+    const id = text16(data.tool_call_id) || text16(data.id) || text16(data.tool_use_id);
+    const name2 = text16(data.name);
+    const alias = text16(data.tool_name);
+    return [{
+      id,
+      edge: START.has(event) ? "start" : "end",
+      kind: combine(name2 ? classifyCoordinationTool(name2) : void 0, alias ? classifyCoordinationTool(alias) : void 0),
+      duration: event === "tool_execution_completed" && count2(data.duration_ms) ? data.duration_ms : void 0
+    }];
+  }
+  if (event === "server_tool_content") {
+    const tool = providerTool(data);
+    return tool ? [tool] : [];
+  }
+  if (frame2.sourceKind !== "session_history" || event !== "text_complete" && event !== "assistant_message") return [];
+  const message = object2(data.message);
+  if (message.role !== "block_assistant" || !Array.isArray(message.blocks)) return [];
+  const tools = [];
+  for (const value of message.blocks) {
+    const block = object2(value);
+    const body = object2(block.data);
+    if (block.block_type === "server_tool_content") {
+      const tool = providerTool(body);
+      if (tool) tools.push(tool);
+    } else if (block.block_type === "tool_use") {
+      tools.push({ id: text16(body.id), edge: "start", kind: classifyCoordinationTool(body.name) });
     }
   }
-  if (event === "tool_execution_completed" && count2(data.duration_ms)) {
-    call.duration = call.duration === void 0 || call.duration === data.duration_ms ? data.duration_ms : null;
+  return tools;
+}
+function observeTool(call, tool, at) {
+  call[tool.edge] = Math.min(call[tool.edge] ?? at, at);
+  call.kind = combine(call.kind, tool.kind);
+  if (tool.duration !== void 0) {
+    call.duration = call.duration === void 0 || call.duration === tool.duration ? tool.duration : null;
   }
 }
 function completedTurn(row, data) {
@@ -79406,6 +79468,13 @@ function completedTurn(row, data) {
 function possibleStall(row, open, last) {
   row.possibleStall = row.coverage !== "unavailable" && open.size > 0 && last !== null && row.untilMs - last >= QUIET_MS;
 }
+function associate(index3, key, value) {
+  if (key && value) index3.set(key, !index3.has(key) || index3.get(key) === value ? value : null);
+}
+function sessionOf(frame2) {
+  const data = object2(frame2.data);
+  return frame2.sessionId || text16(data.session_id) || text16(object2(data.identity).session_id);
+}
 function coordinationTrend(input) {
   const { identity, fromMs, splitMs, untilMs } = input;
   const previous3 = interval2(fromMs, splitMs, input.previousCoverage);
@@ -79416,7 +79485,8 @@ function coordinationTrend(input) {
     return result;
   }
   const at = (time5) => time5 < splitMs ? previous3 : current;
-  const frames = /* @__PURE__ */ new Map();
+  const byFrame = /* @__PURE__ */ new Map();
+  const visible = [];
   let runtime;
   let mob;
   for (const frame2 of input.frames) {
@@ -79437,29 +79507,39 @@ function coordinationTrend(input) {
       if (frame2.timestampMs >= fromMs) gap(at(frame2.timestampMs));
       continue;
     }
-    const key = JSON.stringify([frame2.sessionId, frame2.id]);
+    associate(byFrame, frame2.id, sessionOf(frame2));
+    visible.push(frame2);
+  }
+  const frames = /* @__PURE__ */ new Map();
+  for (const frame2 of visible) {
+    const session = sessionOf(frame2) || byFrame.get(frame2.id);
+    if (session === null) {
+      if (frame2.timestampMs >= fromMs) gap(at(frame2.timestampMs));
+      continue;
+    }
+    const key = JSON.stringify([session, frame2.id]);
     const old = frames.get(key);
-    if (!old || (frame2.frameVersion ?? 0) > (old.frameVersion ?? 0)) frames.set(key, frame2);
+    if (!old || isNewerFrameVersion(frame2, old)) frames.set(key, frame2);
   }
   const byInteraction = /* @__PURE__ */ new Map();
   const byTool = /* @__PURE__ */ new Map();
-  function associate(index3, key, run) {
-    if (key && run) index3.set(key, !index3.has(key) || index3.get(key) === run ? run : null);
-  }
-  const ordered = [...frames.values()].sort((a2, b2) => a2.timestampMs - b2.timestampMs).map((frame2) => {
+  const chronological = [...frames.values()].sort((a2, b2) => a2.timestampMs - b2.timestampMs || Number(RUN_END.has(a2.event)) - Number(RUN_END.has(b2.event)));
+  const ordered = chronological.map((frame2) => {
     const data = object2(frame2.data);
     const lineage = object2(data.identity);
-    const scope = frame2.sessionId || text16(data.session_id) || text16(lineage.session_id);
+    const scope = sessionOf(frame2) || byFrame.get(frame2.id) || "";
     const run = frame2.runId || text16(data.run_id) || text16(lineage.run_id);
     const interaction = frame2.interactionId || text16(data.interaction_id) || text16(lineage.interaction_id);
     const alias = interaction && JSON.stringify([scope, interaction]);
     associate(byInteraction, alias, run);
-    const tool = START.has(frame2.event) || END.has(frame2.event);
-    const id = tool && (text16(data.tool_call_id) || text16(data.id) || text16(data.tool_use_id));
-    const callKey = id ? JSON.stringify([scope, id]) : "";
-    associate(byTool, callKey, run);
-    return { frame: frame2, data, scope, run, alias, tool, callKey };
+    const tools = toolObservations(frame2, data).map((tool) => {
+      const callKey = tool.id ? JSON.stringify([scope, tool.id]) : "";
+      associate(byTool, callKey, run);
+      return { tool, callKey };
+    });
+    return { frame: frame2, data, scope, run, alias, tools };
   });
+  const visibleEvents = /* @__PURE__ */ new Set();
   const calls = /* @__PURE__ */ new Map();
   const turns = /* @__PURE__ */ new Set();
   const markers = new Set(input.instructionMarkers);
@@ -79467,7 +79547,7 @@ function coordinationTrend(input) {
   const open = /* @__PURE__ */ new Set();
   let last = null;
   let passedSplit = false;
-  for (const { frame: frame2, data, scope, run, alias, tool, callKey } of ordered) {
+  for (const { frame: frame2, data, scope, run, alias, tools } of ordered) {
     const time5 = frame2.timestampMs;
     if (!passedSplit && time5 >= splitMs) {
       possibleStall(previous3, open, last);
@@ -79475,18 +79555,18 @@ function coordinationTrend(input) {
     }
     const row = at(time5);
     const { event } = frame2;
-    if (tool) {
+    for (const { tool, callKey } of tools) {
       const owner = run || byTool.get(callKey);
       if (time5 >= fromMs && (!callKey || owner === null)) gap(row);
       if (owner !== null && (callKey || event === "tool_call_requested")) {
         const key = JSON.stringify([callKey, owner, callKey ? null : frame2.id]);
         const call = calls.get(key) ?? {};
-        observeTool(call, event, time5, data);
+        observeTool(call, tool, time5);
         calls.set(key, call);
       }
     }
     if (time5 < fromMs) continue;
-    if (event === "stream_truncated" || event === "replay_unavailable") {
+    if (STREAM_GAPS.has(event)) {
       gap(row);
       continue;
     }
@@ -79502,8 +79582,17 @@ function coordinationTrend(input) {
       if (!entries.has(key)) markers.add(time5);
       entries.add(key);
     }
-    row.events++;
-    row.lastActivityMs = last = time5;
+    const classified = classifyFrame(frame2);
+    if (!classified.internal) {
+      const owner = run || (tools.length === 1 ? byTool.get(tools[0].callKey) : byInteraction.get(alias));
+      const eventKey = JSON.stringify([scope, owner, classified.eventKey]);
+      if (visibleEvents.has(eventKey)) continue;
+      visibleEvents.add(eventKey);
+      row.events++;
+    }
+    if (!classified.internal || tools.length || MODEL_ACTIVITY.has(event) || RUN_START.has(event) || RUN_END.has(event)) {
+      row.lastActivityMs = last = time5;
+    }
     if (run || alias) {
       const linked = run || byInteraction.get(alias);
       const key = JSON.stringify([scope, linked, linked ? null : alias]);
@@ -79581,12 +79670,16 @@ function Share({ interval: interval3 }) {
     )
   ] });
 }
-function measured(value, count5, unit, display) {
+function measured(value, count5, total, unit, display) {
   if (value === null || !count5) return /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("span", { "aria-label": "Not measured", children: "\u2014" });
   return /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)(import_jsx_runtime103.Fragment, { children: [
     display(value),
     " ",
-    /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("small", { children: plural(count5, unit) })
+    /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("small", { children: [
+      count5.toLocaleString(),
+      " of ",
+      plural(total, unit)
+    ] })
   ] });
 }
 function Comparison({ previous: previous3, current }) {
@@ -79628,11 +79721,12 @@ function Comparison({ previous: previous3, current }) {
     ] }),
     (duration3 || tokens || cost) && /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("tbody", { children: [
       /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("tr", { children: /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("th", { colSpan: 3, scope: "rowgroup", children: "Measured totals" }) }),
-      duration3 && row("Tool duration", (i2) => measured(i2.durationMs, i2.durationCalls, "call", (n2) => "".concat(n2.toLocaleString(), " ms"))),
-      tokens && row("Tokens", (i2) => measured(i2.tokens, i2.tokenTurns, "turn", (n2) => n2.toLocaleString())),
+      duration3 && row("Tool duration", (i2) => measured(i2.durationMs, i2.durationCalls, i2.total, "call", (n2) => "".concat(n2.toLocaleString(), " ms"))),
+      tokens && row("Tokens", (i2) => measured(i2.tokens, i2.tokenTurns, i2.turns, "turn", (n2) => n2.toLocaleString())),
       cost && row("Cost (USD)", (i2) => measured(
         i2.costUsd,
         i2.costTurns,
+        i2.turns,
         "turn",
         (n2) => n2.toLocaleString(void 0, { maximumSignificantDigits: 6 })
       ))
@@ -79703,6 +79797,10 @@ function CoordinationTrends({ input, agents, nameOf, initialAgent, range, covera
           !trend || lostMarker ? /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("p", { className: "today__drawer-text", children: trend ? "Choose another split to compare." : "Comparison unavailable for this interval." }) : /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)(import_jsx_runtime103.Fragment, { children: [
             /* @__PURE__ */ (0, import_jsx_runtime103.jsx)(Comparison, { previous: trend.previous, current: trend.current }),
             /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("p", { className: "coordination-trends__note", children: "Share counts coordination calls among all observed tool calls. Mixed and unattributed calls stay in the total. With no observed calls, the share is unavailable." }),
+            /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("p", { className: "coordination-trends__note", children: [
+              "Duration covers timed calls. Tokens include only turns with reported usage.",
+              trend.previous.costUsd === null && trend.current.costUsd === null && " Charge data is unavailable in this view."
+            ] }),
             trend.previous.possibleStall || trend.current.possibleStall ? /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("p", { className: "coordination-trends__note", children: "An open run went quiet. Gaps in activity can look like a stall." }) : null,
             /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("p", { className: "coordination-trends__note", children: "Gaps can hide activity and instruction changes. These observations cannot establish cause or measure performance." })
           ] })
@@ -101367,10 +101465,9 @@ function describe3(listed2, graph, memberTitle) {
     const dependency = graph.items.get(id);
     if (!dependency || !sameScope2(dependency, order2)) continue;
     const status = statusOf(dependency);
-    row.dependencies.push({ title: text19(dependency.title) || "Untitled work item", relation, status });
-    if (!terminal && relation === "Prerequisite" && status !== "Unknown" && !workGraphBlockerResolved(dependency)) {
-      row.blocked = true;
-    }
+    const unresolved = !terminal && row.item !== "Unknown" && relation === "Prerequisite" && status !== "Unknown" && !workGraphBlockerResolved(dependency);
+    row.dependencies.push({ title: text19(dependency.title) || "Untitled work item", relation, status, unresolved });
+    if (unresolved) row.blocked = true;
   }
   const claim = item.claim;
   const key = claim?.owner?.key;
@@ -101405,13 +101502,15 @@ function handoffReport(orders, context, memberTitle) {
 
 // src/panels/HandoffStanding.tsx
 var import_jsx_runtime142 = require("react/jsx-runtime");
-function HandoffStanding({ context, report, orders, partial: partial2, scope }) {
+function HandoffStanding({ context, report, orders, partial: partial2, scope, refreshing, selected, onReview }) {
   const team = teamStanding(context);
   const activity2 = [
-    team.runs !== void 0 ? plural(team.runs, "run") : "",
+    team.runs !== void 0 ? "".concat(plural(team.runs, "run"), " accepted or in flight") : "",
     team.parked !== void 0 ? plural(team.parked, "parked command") : ""
   ].filter(Boolean);
   let waiting = 0, accepted = 0, stale = 0, blocked = 0, unknown2 = 0;
+  let unresolvedPrerequisites = false;
+  const priority = [], other = [];
   for (const { order: order2 } of orders) {
     const row = report.rows.get(order2.id);
     const mark2 = workOrderMark(order2);
@@ -101419,8 +101518,15 @@ function HandoffStanding({ context, report, orders, partial: partial2, scope }) 
     if (mark2 === "accepted") accepted++;
     if (mark2 === "not_known") unknown2++;
     if (row?.stale) stale++;
-    if (row?.blocked && (mark2 === "offered" || mark2 === "accepted")) blocked++;
+    if (mark2 !== "offered" && mark2 !== "accepted") continue;
+    if (row?.blocked) blocked++;
+    if (row?.dependencies?.some((dependency) => dependency.unresolved)) unresolvedPrerequisites = true;
+    if (mark2 === "offered" || row?.blocked) priority.push(order2.id);
+    else other.push(order2.id);
   }
+  const review = team.standing === "idle" && scope !== "unavailable" && !refreshing ? [...priority, ...other] : [];
+  const index3 = selected === null ? -1 : review.indexOf(selected);
+  const next = review.length ? review[(index3 + 1) % review.length] : void 0;
   const facts = [
     "".concat(waiting, " awaiting acceptance"),
     "".concat(accepted, " accepted"),
@@ -101429,11 +101535,18 @@ function HandoffStanding({ context, report, orders, partial: partial2, scope }) 
     unknown2 ? "".concat(unknown2, " status unknown") : ""
   ].filter(Boolean);
   return /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("div", { className: "work-orders__more", "data-testid": "handoff-standing", role: "status", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)(StatusPill, { tone: team.standing === "busy" ? "live" : "neutral", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)(StatusPill, { tone: review.length ? "warn" : team.standing === "busy" ? "live" : "neutral", children: [
       "Team ",
       team.standing
     ] }),
     /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "work-orders__note", children: [
+      review.length ? /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("strong", { className: "work-orders__text", "data-testid": "handoff-idle-warning", children: [
+        "Unresolved handoffs. ",
+        waiting ? "Review unanswered offers. " : "",
+        unresolvedPrerequisites ? "Check unresolved prerequisites. " : blocked ? "Check blocked work. " : "",
+        !waiting && !blocked ? "Follow up on accepted orders. " : "",
+        index3 >= 0 && review.length > 1 ? "Viewing ".concat(index3 + 1, " of ").concat(review.length, ". ") : ""
+      ] }) : null,
       team.members ? /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)(import_jsx_runtime142.Fragment, { children: [
         "Visible members only \xB7 ",
         team.members.read,
@@ -101457,6 +101570,7 @@ function HandoffStanding({ context, report, orders, partial: partial2, scope }) 
       report.coverage,
       "."
     ] }),
+    next && next !== selected && onReview ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(Button, { size: "sm", onClick: () => onReview(next), "data-testid": "handoff-review", children: index3 === -1 ? "Review handoff" : "Next handoff" }) : null,
     context.checkWork ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(Button, { size: "sm", disabled: context.workRead === "loading", onClick: context.checkWork, "data-testid": "handoff-check", children: "Check handoffs" }) : null
   ] });
 }
@@ -101472,13 +101586,16 @@ function HandoffDetail({ row, capturedAt }) {
       row.outcome ? { label: "Order outcome", value: row.outcome } : null,
       { label: "Work item", value: row.item ?? "Unknown" },
       { label: "Holder at snapshot", value: row.holder ?? "Unknown" },
-      { label: "Visible dependencies", value: !row.dependencies ? "Unknown" : row.dependencies.length ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("ul", { className: "work-orders__history", children: row.dependencies.map(({ title, relation, status }, index3) => /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("li", { children: /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "work-orders__step", children: [
-        relation,
-        " \xB7 ",
-        title,
-        " \xB7 ",
-        status
-      ] }) }, index3)) }) : "None shown" },
+      { label: "Visible dependencies", value: !row.dependencies ? "Unknown" : row.dependencies.length ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("ul", { className: "work-orders__history", children: row.dependencies.map(({ title, relation, status, unresolved }, index3) => /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("li", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "work-orders__step", children: [
+          relation,
+          " \xB7 ",
+          title,
+          " \xB7 ",
+          status
+        ] }),
+        unresolved ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(StatusPill, { tone: "warn", variant: "quiet", children: "Unresolved prerequisite" }) : null
+      ] }, index3)) }) : "None shown" },
       row.item && capturedAt !== void 0 ? { label: "Snapshot", value: formatAbsoluteTime(capturedAt) } : null,
       { label: "Runs or queue for this order", value: "Unknown" }
     ] }),
@@ -102265,6 +102382,9 @@ function WorkOrdersPanel({
         report,
         orders,
         partial: partial2,
+        selected,
+        onReview: locked || opened ? void 0 : select,
+        refreshing,
         scope: !anyPage ? "unavailable" : everyOrderListed ? "all" : "own"
       }
     ) : null,
@@ -120145,7 +120265,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "08e3435a476c".trim() : "";
+  const named = true ? "b16085ecb4b1".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

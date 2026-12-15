@@ -219,7 +219,17 @@ async fn builder_refuses_a_state_directory_another_runtime_holds() {
                 .build(),
         )
     };
+    let persisted_authority = || {
+        let bytes = std::fs::read(state.join("topology-control.json")).expect("read topology");
+        let topology: Value = serde_json::from_slice(&bytes).expect("persisted topology JSON");
+        topology["authority"]
+            .as_str()
+            .expect("bound authority")
+            .to_owned()
+    };
     let first = build().await.expect("first runtime");
+    let authority = first.mob_id();
+    assert_eq!(persisted_authority(), authority);
     let Err(refused) = build().await else {
         panic!("a second runtime on a held state directory must be refused");
     };
@@ -247,6 +257,8 @@ async fn builder_refuses_a_state_directory_another_runtime_holds() {
     let again = build()
         .await
         .expect("the same mob builds on the directory once the first runtime is gone");
+    assert_eq!(again.mob_id(), authority);
+    assert_eq!(persisted_authority(), authority);
     again.shutdown().await;
 }
 

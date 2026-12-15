@@ -8,6 +8,7 @@ on:
       - '.github/workflows/meta-windows-startup.yml'
       - 'meta/crates/meerkat-meta/src/state_dir_claim.rs'
       - 'meta/crates/meerkat-meta/src/native_startup.rs'
+      - 'meta/crates/meerkat-meta/src/topology_control.rs'
       - 'meta/crates/meerkat-meta/src/storage_migrate_native/layout_status.rs'
       - 'meta/crates/meerkat-meta/tests/storage_layout_boot.rs'
 
@@ -22,7 +23,7 @@ jobs:
   startup:
     name: Start Meta under its Windows state directory claim
     runs-on: windows-2025-vs2026
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:

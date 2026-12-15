@@ -1634,8 +1634,13 @@ fn persist_state(path: &Path, state: &TopologyIntentState) -> Result<(), Topolog
         .map_err(|error| TopologyControlError::Persistence(error.to_string()))?;
     file.sync_all()
         .map_err(|error| TopologyControlError::Persistence(error.to_string()))?;
+    drop(file);
     std::fs::rename(&temp, path)
         .map_err(|error| TopologyControlError::Persistence(error.to_string()))?;
+    // Windows cannot open a directory as a regular file to sync its entries.
+    // As in the first-boot manifest, the file sync and rename above are required
+    // everywhere. Unix also persists the directory entry explicitly.
+    #[cfg(unix)]
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {

@@ -141,6 +141,32 @@ member of another mob, with the same offer tool: see
 The rest of this page is for the two callers that are not members: the host
 and a person signed in to the Console.
 
+## Delegate a check without losing the handoff
+
+A coordinator holds a release item and needs a tester to check one corrected
+candidate. A message saying that the candidate is ready can be useful as an
+FYI. Queuing that message and acknowledging its arrival leave the tester's
+assignment undecided.
+
+1. Check for an existing order for this check. The coordinator can use
+   `workgraph_order_list` with `parent_item_id`. Reuse a matching order.
+2. For a new check, use `workgraph_order_offer` with `kind: "assign"`, the
+   tester as acceptor and the held item's ID in `parent.item_id`. Describe
+   the start condition and result in `subject.proposed.description`. For
+   example, “Start now with the corrected package. Record the commands and
+   results or the discrepancy on the item.” Use `transfer` only to hand
+   over the entire item you hold.
+3. The tester reads the offer and accepts or declines it. Acceptance of the
+   assignment creates the claimed child item. The coordinator can check
+   the order by ID. Acceptance alone leaves execution unconfirmed.
+4. Report checks as running only with evidence of this check starting.
+   The tester records the results on the child item and cites that evidence
+   when closing the order as completed.
+
+If the team lacks order tools, name the owner, start condition and expected
+result explicitly in the message. An exchange of messages alone creates no
+order for the Console to show.
+
 ## Offer an item to a member
 
 1. **Hold the item.** The item must be in progress and claimed by you. On

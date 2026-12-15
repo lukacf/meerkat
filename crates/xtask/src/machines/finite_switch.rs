@@ -183,18 +183,22 @@ fn prepare(dir: &Path, approval: Approval, scoped: bool, baseline: bool, phases:
     prepare_artifacts(dir, original(), approval, scoped, baseline, phases);
 }
 
+fn budget() -> TlcRunBudget {
+    TlcRunBudget {
+        workers: 4,
+        cap: Duration::from_mins(3),
+        gc_threads: Some(4),
+        heap_mb: Some(10240),
+    }
+}
+
 fn capture(dir: &Path) -> TlcCapture {
     run_tlc_capture(
         dir,
         "finite-switch-control",
         CONFIG,
         VerifyProfile::Ci,
-        TlcRunBudget {
-            workers: 4,
-            cap: Duration::from_mins(3),
-            gc_threads: Some(4),
-            heap_mb: Some(10240),
-        },
+        budget(),
         true,
     )
 }
@@ -206,6 +210,15 @@ fn ensure_coverage(
 ) -> Result<()> {
     let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
     let wrappers = machine_exclusivity_transition_names(&schema)?;
+    require_successors(&wrappers, coverage, approval, phases)
+}
+
+fn require_successors(
+    wrappers: &BTreeMap<String, String>,
+    coverage: &TlcCoverageSummary,
+    approval: Approval,
+    phases: &[&str],
+) -> Result<()> {
     for phase in phases {
         let action = format!("RequestFiniteSwitchTurn{}{phase}", approval.family());
         let wrapper = wrappers.get(&action).context("finite-switch action")?;
@@ -431,6 +444,244 @@ fn finite_switch_approval_tlc_controls() {
                 "finite-switch removed-guard control: {guard} {phase}\n{}",
                 found.output
             );
+        }
+    }
+}
+
+// A separate witness inside the generated Deep domains. Its counters never
+// enter either profile's full-machine census.
+const DEEP_CASES: [Approval; 3] = [
+    Approval::Unavailable,
+    Approval::Denied,
+    Approval::NotRequired,
+];
+
+// Select a tuple *inside* the generated quantifiers. Keep every original
+// binder, fixed argument, phase test and checked call. A sample removed from
+// any domain must lose its successor even if the guard ignores that field.
+fn deep_choice(next: &str, sample: &str) -> Result<String> {
+    let Some((name, values)) = sample.split_once('(') else {
+        let marker = format!(r"    \/ {sample}");
+        if next.lines().filter(|line| *line == marker).count() != 1 {
+            bail!("missing or duplicate Deep action {sample}");
+        }
+        return Ok(sample.to_owned());
+    };
+    let marker = format!(" : {name}(");
+    let mut lines = next
+        .lines()
+        .filter_map(|line| line.strip_prefix(r"    \/ ")?.split_once(&marker));
+    let (binders, args) = lines
+        .next()
+        .context("missing finite-switch Deep disjunct")?;
+    let args = args.strip_suffix(')').context("checked arguments")?;
+    let values = values.strip_suffix(')').context("sample arguments")?;
+    if lines.next().is_some()
+        || !binders.contains(r"\E ")
+        || binders.contains("Checked_")
+        || args.contains("Checked_")
+        || args.split(", ").count() != values.split(", ").count()
+    {
+        bail!("changed finite-switch Deep disjunct for {name}");
+    }
+    Ok(format!(
+        r"{binders} : <<{args}>> = <<{values}>> /\ {name}({args})"
+    ))
+}
+
+fn deep_profile(
+    artifacts: &meerkat_machine_codegen::MachineVerificationArtifacts,
+) -> Result<String> {
+    const HEADER: &str = "\nExclusivityNext ==\n";
+    let companion = &artifacts.exclusivity_model;
+    let config = &artifacts.exclusivity_deep_cfg;
+    if companion.matches(HEADER).count() != 1
+        || !config.starts_with("SPECIFICATION ExclusivitySpec\n")
+        || !companion
+            .contains(r"ExclusivitySpec == ExclusivityInit /\ [][ExclusivityNext]_exclusivity_vars")
+        || !companion.contains("\nExclusivityInit == Init /\\ ambiguous_transition = FALSE\n")
+        || !artifacts
+            .model
+            .contains("DeepStateConstraint == /\\ model_step_count <= 8 /\\ ")
+        || !config.contains("CONSTRAINTS\n  DeepStateConstraint\n")
+        || !config.contains("  NoAmbiguousTransition\n")
+    {
+        bail!("finite-switch Deep anchors changed");
+    }
+    let (body, rest) = companion.split_once(HEADER).context("Deep next")?;
+    let (next, footer) = rest.split_once("\n\n").context("Deep next end")?;
+    let mut witness = format!("{body}{HEADER}");
+    for (step, sample) in [
+        "Checked_Initialize",
+        r#"Checked_RegisterSessionIdle("sessionid_1", None, {})"#,
+        r#"Checked_SetModelRoutingBaselineIdle("alpha", FALSE)"#,
+        r#"Checked_BeginImageOperationAcceptedIdle("sessionid_1", "alpha", FALSE, FALSE, TRUE, FALSE, None, FALSE, TRUE)"#,
+        r#"Checked_ActivateImageOperationOverrideIdle("sessionid_1", "alpha", FALSE)"#,
+        r#"Checked_PrepareBindingsIdle("agentruntimeid_1", 1, Some(1), None, "sessionid_1", "Session")"#,
+        r#"Checked_PrepareAttached("sessionid_1", "runid_1")"#,
+    ].iter().enumerate() {
+        let choice = deep_choice(next, sample)?;
+        witness.push_str(&format!("    \\/ model_step_count = {step} /\\ {choice}\n"));
+    }
+    for (offset, phase) in PHASES.iter().enumerate() {
+        let step = 5 + offset;
+        for approval in DEEP_CASES {
+            let sample = probe(phase, approval)
+                .replace("\"switch_probe\"", "\"alpha\"")
+                .replace("\"model_1\"", "\"alpha\"");
+            let choice = deep_choice(next, &sample)?;
+            let denial = approval.denial();
+            // Keep each disjunct on one line so TLC's source location
+            // identifies a single checked operator.
+            let scoped = r#"model_routing_baseline_model = Some("alpha") /\ model_routing_operation_override_id = Some("sessionid_1") /\ "alpha" \notin DOMAIN model_routing_switch_denials"#;
+            let mut result = format!(
+                r#"phase' = phase /\ model_step_count' = model_step_count + 1 /\ model_routing_switch_terminal'["alpha"] = "Denied" /\ model_routing_switch_denials'["alpha"] = "{denial}""#
+            );
+            if matches!(approval, Approval::Denied) {
+                result.push_str(
+                    r#" /\ model_routing_approval_phases'["alpha"] = "Denied" /\ model_routing_approval_parent_kind'["alpha"] = "SwitchTurn" /\ model_routing_switch_approval_reasons'["alpha"] = "SafetyHold""#,
+                );
+            }
+            witness.push_str(&format!(
+                "    \\/ model_step_count = {step} /\\ {scoped} /\\ {choice} /\\ Assert(ambiguous_transition' \\/ ({result}), \"FiniteSwitch_{denial}{phase}\")\n"
+            ));
+        }
+        // One probe per path. Continue through the original bound without
+        // disabling deadlock checking or reusing an earlier denial.
+        let continuation = deep_choice(next, &format!("Checked_ClearSessionLlmState{phase}"))?;
+        witness.push_str(&format!(
+            "    \\/ model_step_count > {step} /\\ {continuation}\n"
+        ));
+    }
+    witness.push('\n');
+    witness.push_str(footer);
+    Ok(witness)
+}
+
+#[test]
+fn deep_finite_switch_keeps_generated_binders_and_rejects_drift() {
+    let typed = meerkat_machine_schema::catalog::dsl::dsl_typed_meerkat_machine();
+    let mut source = render_typed_machine_artifacts(&typed)
+        .expect("typed authority")
+        .verification;
+    let witness = deep_profile(&source).expect("Deep profile");
+    let (body, rest) = source
+        .exclusivity_model
+        .split_once("\nExclusivityNext ==\n")
+        .expect("next");
+    let (_, footer) = rest.split_once("\n\n").expect("footer");
+    assert!(witness.starts_with(body) && witness.ends_with(footer));
+    let mut expected = std::collections::BTreeSet::new();
+    for family in ["ApprovalUnavailable", "ApprovalDenied", "ScopedConflict"] {
+        for phase in ["Idle", "Attached", "Running"] {
+            expected.insert(format!("Checked_RequestFiniteSwitchTurn{family}{phase}"));
+        }
+    }
+    // TLC coverage is attributed by source line. A second checked action
+    // on a probe line could otherwise take credit for its neighbour.
+    for line in witness
+        .lines()
+        .filter(|line| line.contains("FiniteSwitch_"))
+    {
+        let mut actions = line
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|name| name.starts_with("Checked_"));
+        assert!(
+            expected.remove(actions.next().expect("probe action")),
+            "{line}"
+        );
+        assert_eq!(actions.next(), None, "{line}");
+    }
+    assert!(expected.is_empty(), "missing probes {expected:?}");
+    assert_eq!(
+        witness
+            .matches("<<request_id, target_model, turns,")
+            .count(),
+        9
+    );
+    assert_eq!(witness.matches(r"\E turns \in 0..2 :").count(), 9);
+    let sample = probe("Running", Approval::Denied);
+    let line = rest
+        .lines()
+        .find(|line| line.contains(" : Checked_RequestFiniteSwitchTurnApprovalDeniedRunning("))
+        .expect("Running probe");
+    let shared = line.replacen(r"\/ ", r"\/ Checked_Initialize /\ ", 1);
+    assert!(deep_choice(&shared, &sample).is_err());
+    assert!(deep_choice("", &sample).is_err());
+    assert!(deep_choice(&format!("{line}\n{line}"), &sample).is_err());
+    assert!(deep_choice(&line.replace("turns, ", ""), &sample).is_err());
+    source.exclusivity_deep_cfg = source
+        .exclusivity_deep_cfg
+        .replace("  NoAmbiguousTransition\n", "");
+    assert!(deep_profile(&source).is_err());
+}
+
+#[test]
+fn deep_finite_switch_domain_tlc_controls() {
+    if std::env::var("MEERKAT_EXCLUSIVITY_TLC").as_deref() != Ok("1") {
+        return;
+    }
+    let typed = meerkat_machine_schema::catalog::dsl::dsl_typed_meerkat_machine();
+    let rendered = render_typed_machine_artifacts(&typed).expect("typed authority");
+    let source = &rendered.verification;
+    let witness = deep_profile(source).expect("Deep finite-switch profile");
+    let execute = |next: &str| {
+        let dir = tempdir().expect("Deep finite-switch directory");
+        fs::write(dir.path().join("model.tla"), &source.model).expect("original model");
+        fs::write(dir.path().join("exclusivity.tla"), next).expect("scheduled companion");
+        fs::write(
+            dir.path().join("exclusivity-deep.cfg"),
+            &source.exclusivity_deep_cfg,
+        )
+        .expect("original Deep config");
+        let run = run_tlc_capture(
+            dir.path(),
+            "finite-switch-deep",
+            "exclusivity-deep.cfg",
+            VerifyProfile::Deep,
+            budget(),
+            true,
+        );
+        println!("{}", run.output);
+        run.result
+            .expect("Deep witness passed TLC")
+            .expect("Deep checked counters")
+    };
+    let positive = execute(&witness);
+    for approval in DEEP_CASES {
+        require_successors(&rendered.transition_names, &positive, approval, PHASES)
+            .expect("all scoped Deep outcomes must fire");
+    }
+
+    // Only the requested tuple changes. The original turn-count domain must
+    // prevent the out-of-range request from generating a checked successor.
+    let action = "RequestFiniteSwitchTurnApprovalDeniedRunning";
+    let line = witness
+        .lines()
+        .find(|line| line.contains("FiniteSwitch_DeniedDuringApprovalRunning"))
+        .expect("Running denial");
+    let sample = r#"<<"alpha", "alpha", 2,"#;
+    assert_eq!(line.matches(sample).count(), 1);
+    let mutant = witness.replacen(
+        line,
+        &line.replacen(sample, r#"<<"alpha", "alpha", 3,"#, 1),
+        1,
+    );
+    let negative = execute(&mutant);
+    for approval in DEEP_CASES {
+        for phase in PHASES {
+            let result =
+                require_successors(&rendered.transition_names, &negative, approval, &[*phase]);
+            if format!("RequestFiniteSwitchTurn{}{phase}", approval.family()) == action {
+                assert!(
+                    result
+                        .expect_err("out-of-domain request")
+                        .to_string()
+                        .contains(action)
+                );
+            } else {
+                result.expect("other eight successors retained");
+            }
         }
     }
 }

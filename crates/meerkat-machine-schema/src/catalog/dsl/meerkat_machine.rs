@@ -40241,6 +40241,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && self.live_execution_fence_by_channel.get_copied(channel_id) == Some(fence_token)
                 && self.live_execution_generation_by_channel.get_copied(channel_id) == Some(generation)
             }
+            // A deferred edge can compare two absent sessions as equal.
+            // Requiring this channel's session rules out replay in that case.
+            guard "channel_binding_present" {
+                self.live_channel_session_by_channel.contains_key(channel_id)
+            }
             guard "delivered_edge_is_covered" {
                 next_cursor == previous_cursor + 1
                 && self.live_context_delivered_append_ids.contains(append_id)

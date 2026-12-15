@@ -5840,7 +5840,7 @@ fn check_exclusivity_domain_ratchet(
     // Mob includes pairs whose record domains alias empty *ValuesCi
     // operators, as evaluated by TLC (not just literal {} in the config).
     let ceiling = match (profile, schema.machine.as_str()) {
-        (VerifyProfile::Ci, "MeerkatMachine") => 81,
+        (VerifyProfile::Ci, "MeerkatMachine") => 69,
         (VerifyProfile::Ci, "MobMachine") => 59,
         _ => 0,
     };

@@ -2068,7 +2068,7 @@ fn exclusivity_empty_domain_ratchet_refuses_increases_on_every_machine() {
     for schema in canonical_machine_schemas() {
         for profile in [VerifyProfile::Ci, VerifyProfile::Deep] {
             let ceiling = match (profile, schema.machine.as_str()) {
-                (VerifyProfile::Ci, "MeerkatMachine") => 81,
+                (VerifyProfile::Ci, "MeerkatMachine") => 69,
                 (VerifyProfile::Ci, "MobMachine") => 59,
                 _ => 0,
             };
@@ -2899,8 +2899,8 @@ fn exclusivity_ci_ratchets_reject_lost_successors_and_new_empty_domains() {
     assert_eq!(
         measured_pattern,
         ExclusivityActionCensus {
-            total: 87,
-            both: 81,
+            total: 75,
+            both: 69,
             neither: 6,
         }
     );
@@ -2908,8 +2908,8 @@ fn exclusivity_ci_ratchets_reject_lost_successors_and_new_empty_domains() {
         check_exclusivity_action_ratchet(&schema, VerifyProfile::Ci, &measured_pattern).is_ok()
     );
     for name in [
-        "AuthorizeLiveContextAppendDeferredByCloseAttached",
-        "AuthorizeLiveContextAppendDeliveredReplayAttached",
+        "AuthorizeLiveContextAppendDeferredByConversationAttached",
+        "AuthorizeLiveContextAppendDeferredByTurnAttached",
     ] {
         let counts = coverage
             .counts_by_operator
@@ -2953,8 +2953,8 @@ fn exclusivity_ci_ratchets_reject_lost_successors_and_new_empty_domains() {
     assert_eq!(
         domains,
         ExclusivityDomainCensus {
-            total: 87,
-            empty: 81
+            total: 75,
+            empty: 69
         }
     );
     assert!(check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains).is_ok());
@@ -2967,8 +2967,8 @@ fn exclusivity_ci_ratchets_reject_lost_successors_and_new_empty_domains() {
     assert_eq!(
         domains,
         ExclusivityDomainCensus {
-            total: 87,
-            empty: 87
+            total: 75,
+            empty: 75
         }
     );
     assert!(check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains).is_err());

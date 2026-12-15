@@ -22072,6 +22072,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor)
 - Guards:
   - `exact_binding`
+  - `channel_binding_present`
   - `delivered_edge_is_covered`
 - Emits: `LiveContextAppendAlreadyCovered`
 - To: `Idle`
@@ -22081,6 +22082,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor)
 - Guards:
   - `exact_binding`
+  - `channel_binding_present`
   - `delivered_edge_is_covered`
 - Emits: `LiveContextAppendAlreadyCovered`
 - To: `Attached`
@@ -22090,6 +22092,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor)
 - Guards:
   - `exact_binding`
+  - `channel_binding_present`
   - `delivered_edge_is_covered`
 - Emits: `LiveContextAppendAlreadyCovered`
 - To: `Running`

@@ -364,9 +364,9 @@ read of that session meanwhile is answered as follows.
 4. Once a save's call has returned successfully, every read that begins
    after it answers that save's state or a later one. After a save that
    failed, or whose outcome is unknown, every read of the session answers
-   the session's typed refusal until the realm is reopened, not its earlier
-   state; a read that was waiting for the session at that moment answers
-   the refusal too.
+   the session's typed refusal, not its earlier state, until the host store
+   has recovered the session's scope or the realm is reopened; a read that
+   was waiting for the session at that moment answers the refusal too.
 5. After a crash the host holds the state the last read reported or a later
    one, never an older one. A later one can be the save that was outstanding
    at that read, or one that began after it.

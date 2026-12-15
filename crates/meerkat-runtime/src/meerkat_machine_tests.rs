@@ -68540,6 +68540,186 @@ async fn degraded_registration_holding_live_operations_refuses_the_reroute() {
     );
 }
 
+/// The unregister owner guard, pinned in its two halves (this row and the
+/// next). No other row of this crate's library suite holds it: with the
+/// guard dropped from the claim loop they all answer as before.
+///
+/// A degraded registration that no unregister owns is reloaded by the
+/// registration that meets it. One whose unregister is running is not: the
+/// reload that registration would mint refuses an entry an unregister owns,
+/// and that refusal would be the caller's answer while the unregister is
+/// still on its way. Registration joins the unregister instead, as it does
+/// for a healthy registration.
+///
+/// The unregister is held in its drain window, where it has let go of the
+/// registration transaction and of the mutation gate, so the registration
+/// under test reads the entry with the unregister's coordinator installed.
+/// The session is made to wait for a reload inside that window. The machine
+/// witnesses the wait the registration dispatches, so no scheduling decides
+/// what is observed, and every wait is bounded.
+///
+/// What registration answers afterwards is the joined unregister's end and
+/// not this row's fact: here the session degraded inside the window, so that
+/// unregister ends refused.
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn degraded_registration_owned_by_a_running_unregister_is_joined_not_reloaded() {
+    let machine = persistent_health_probe_machine();
+    let session_id = SessionId::new();
+    machine
+        .register_session(session_id.clone())
+        .await
+        .expect("register persistent session");
+
+    let (drain_window_entered, release_drain_window) =
+        machine.test_hold_next_unregister_drain_window();
+    machine.test_set_unregister_caller_wait_grace(Duration::ZERO);
+    let started = machine.unregister_session(&session_id).await;
+    assert!(
+        matches!(
+            started,
+            Err(RuntimeDriverError::UnregisterInProgress { .. })
+        ),
+        "the plain unregister answers its held teardown in progress: {started:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), drain_window_entered)
+        .await
+        .expect("the unregister reaches its drain window in time")
+        .expect("the held unregister reports its drain window");
+    assert!(
+        machine
+            .force_session_durability_reload_required_for_test(&session_id)
+            .await,
+        "the fixture needs a genuinely degraded durability gate"
+    );
+
+    // The act under test: the ordinary registration entry point meets the
+    // degraded registration while its unregister is running.
+    let mut registration_wait = machine.test_witness_next_unregister_wait();
+    let registering = machine
+        .register_session_with_executor(session_id.clone(), Box::new(HealthProbeNoopExecutor));
+    tokio::pin!(registering);
+    let first_step = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::select! {
+            biased;
+            answer = &mut registering => Err(answer),
+            wait = &mut registration_wait => Ok(wait),
+        }
+    })
+    .await;
+    let _ = release_drain_window.send(());
+    let joined_wait = match first_step
+        .expect("registration joins the running unregister or answers, within its bound")
+    {
+        Ok(wait) => wait.expect("the machine reports the wait it dispatched"),
+        Err(answer) => panic!(
+            "registration answered {answer:?} while the unregister that owns the degraded \
+             registration was still running, instead of joining it"
+        ),
+    };
+    assert_eq!(
+        joined_wait,
+        crate::UnregisterTeardownWaitWitness::UntilTerminal,
+        "registration joins the unregister that owns the degraded registration until terminal"
+    );
+    let _the_unregisters_end = tokio::time::timeout(Duration::from_secs(10), &mut registering)
+        .await
+        .expect("registration answers once the unregister it joined has ended");
+}
+
+/// The other half of the unregister owner guard: a finalization that is
+/// pending.
+///
+/// An unregister whose final write was not acknowledged leaves the
+/// registration as its retry anchor, with the finalization pending and no
+/// unregister running. Registration settles that finalization through an
+/// unregister before it registers the session anew, and it does so for a
+/// degraded anchor too: a reload minted over the pending finalization is
+/// refused, so taking the degraded arm here would answer that refusal on
+/// every call while the settlement that frees the session was never run.
+#[tokio::test]
+async fn degraded_registration_with_a_pending_unregister_finalization_is_settled_not_reloaded() {
+    let inner = Arc::new(crate::store::InMemoryRuntimeStore::new());
+    let store = Arc::new(RuntimeCommitAtomicityStore::commit_then_report_unknown(
+        Arc::clone(&inner),
+    ));
+    let machine = Arc::new(
+        MeerkatMachine::persistent(
+            store.clone() as Arc<dyn crate::store::RuntimeStore>,
+            memory_blob_store(),
+        )
+        .expect("persistent machine"),
+    );
+    let session_id = SessionId::new();
+    machine
+        .register_session(session_id.clone())
+        .await
+        .expect("register session");
+    let error = machine
+        .unregister_session(&session_id)
+        .await
+        .expect_err("a lost acknowledgement of the finalization leaves a retry anchor");
+    assert!(
+        matches!(
+            error,
+            RuntimeDriverError::UnregisterFinalizationOutcomeUnknown { .. }
+        ),
+        "unexpected answer of the unregister: {error}"
+    );
+    {
+        let sessions = machine.sessions.read().await;
+        let entry = sessions
+            .get(&session_id)
+            .expect("the retry anchor stays registered");
+        assert!(
+            entry.pending_unregister_finalization.is_some(),
+            "the fixture needs a pending finalization"
+        );
+        assert!(
+            entry.unregister_coordinator.is_none(),
+            "the fixture needs the finalization pending with no unregister running"
+        );
+    }
+    assert!(
+        machine
+            .force_session_durability_reload_required_for_test(&session_id)
+            .await,
+        "the fixture needs a genuinely degraded durability gate"
+    );
+    let finalizations_before = store.unregister_finalization_calls();
+
+    // The act under test: the ordinary registration entry point meets the
+    // degraded retry anchor.
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        machine
+            .register_session_with_executor(session_id.clone(), Box::new(HealthProbeNoopExecutor)),
+    )
+    .await
+    .expect("registration answers in time")
+    .expect(
+        "registration settles the pending finalization and registers the session anew; a reload \
+         minted over the pending finalization is refused",
+    );
+
+    assert!(
+        store.unregister_finalization_calls() > finalizations_before,
+        "the settlement retried the exact finalization before the session was registered anew"
+    );
+    assert!(
+        machine
+            .session_has_executor(&session_id)
+            .await
+            .expect("observe the new registration"),
+        "the session is registered anew with its executor"
+    );
+    assert_eq!(
+        machine.reload_required_session_count(),
+        Some(0),
+        "and the new registration owes no reload"
+    );
+}
+
 /// `None` is the load-bearing half of both signatures, so it is pinned against
 /// the real condition it names rather than left as a documented intention.
 ///

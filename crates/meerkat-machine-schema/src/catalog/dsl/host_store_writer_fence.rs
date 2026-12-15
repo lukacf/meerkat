@@ -33,8 +33,34 @@
 //!   quarantined or poisoned and keeps the cause texts; the machine owns
 //!   which scopes are quarantined (for a conflict the store reports, with
 //!   each conflicted incarnation's version and commit ids) or poisoned
-//!   (with the first cause), and the realm caches each scope's
-//!   classification on its cell.
+//!   (with the first cause and the token the writer held then), which
+//!   poisoned scope is recovered and how often each scope was, and the
+//!   realm caches each scope's classification on its cell.
+//! - **Reading the store for a recovery.** A recovered scope is served from
+//!   what the store holds for it. The realm reads that, and puts it in the
+//!   place of what the process holds, before it asks the machine, which
+//!   decides whether the scope is served. The machine judges the token at
+//!   the request alone, and that is half of the rule. The other half is the
+//!   realm's: its read of the store must BEGIN under a token above the one
+//!   recorded at the poison, because a read made under the poison's own
+//!   token can miss the batch in doubt, which the store refuses only from
+//!   the next token on. So the realm asks a copy of this machine before it
+//!   reads anything, and reads only when the copy recovers the scope.
+//! - **A conflict on a poisoned scope.** The machine refuses to quarantine a
+//!   poisoned scope and records nothing of such a report. The realm sends
+//!   none: its open lists before any call can poison a scope, a load refuses
+//!   a poisoned scope first, and a recovery's reads classify nothing. A
+//!   recovery whose read meets a conflict recovers nothing, and the scope
+//!   stays poisoned for its first cause. A conflict the store comes to hold
+//!   in a poisoned scope, or in a chunk it owns, is therefore on no record
+//!   while the scope stays poisoned. An acquire's listing that shows it
+//!   meanwhile shows a conflict the machine has no record of: the realm
+//!   reports that listing as foreign, and the realm is lost. No scope is
+//!   recovered over its own conflicted incarnation. The owner of a
+//!   conflicted chunk whose record stands under the chunk's name may be
+//!   recovered by a recovery that reads nothing of the chunk, as it may be
+//!   served before any poison, and is quarantined when a load of it meets
+//!   the chunk.
 //!
 //! # Totality discipline
 //!
@@ -234,7 +260,12 @@ pub enum WriterFenceLostCause {
 
 /// Why a scope of the realm was poisoned: the decision site. Every one
 /// leaves the scope's memory possibly ahead of the store, so the scope
-/// refuses every call until the realm is reopened.
+/// refuses every call until it is recovered or the realm is reopened. The
+/// first five say that the process may hold a change the store did not get,
+/// or does not know whether the store got it: a scope poisoned for one of
+/// them is recovered from what the store holds once the writer has acquired
+/// its fence again. The last three say something else is wrong with the
+/// scope, and only a reopen lifts them.
 #[derive(
     Debug,
     Clone,
@@ -316,6 +347,44 @@ pub enum WriterFenceRefusal {
     Poisoned,
 }
 
+/// Why a poisoned scope was not recovered.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ScopeRecoveryRefusal {
+    /// The realm has not opened.
+    #[default]
+    NotOpened,
+    /// The writer lost the realm: nothing is recovered before a reopen.
+    Lost,
+    /// The writer is not live: until it holds the fence again it proves
+    /// nothing about what the store holds.
+    WriterNotLive,
+    /// The scope is quarantined: what the store holds for it is in
+    /// question.
+    Quarantined,
+    /// The scope is not poisoned: there is nothing to recover.
+    NotPoisoned,
+    /// The scope was poisoned for a cause a reload of the scope does not
+    /// lift.
+    NeverLifted,
+    /// The writer holds no token above the one it held when the scope was
+    /// poisoned: a batch sent under that token may still land.
+    TokenNotAbove,
+}
+
 machine! {
     machine HostStoreWriterFenceMachine {
         version: 1,
@@ -362,8 +431,16 @@ machine! {
             // store did not name them).
             quarantine_commit_ids: Map<String, Set<String>>,
             // Scopes poisoned, keyed as the quarantined keys, each with
-            // the first cause. Only grows until a reopen.
+            // the first cause. An entry leaves only when its scope is
+            // recovered.
             poisoned_scopes: Map<String, Enum<ScopePoisonCause>>,
+            // The token the writer held when each poisoned scope was
+            // poisoned: set with the poison, removed with it.
+            poison_tokens: Map<String, u64>,
+            // How often each scope was recovered, keyed as the poisoned
+            // scopes: the scope's writer generation. A scope never recovered
+            // has no entry. Only grows, and no entry is removed.
+            scope_generations: Map<String, u64>,
         }
 
         init(Unopened) {
@@ -381,6 +458,8 @@ machine! {
             quarantine_versions = EmptyMap,
             quarantine_commit_ids = EmptyMap,
             poisoned_scopes = EmptyMap,
+            poison_tokens = EmptyMap,
+            scope_generations = EmptyMap,
         }
 
         terminal [Lost]
@@ -440,6 +519,9 @@ machine! {
             ScopeQuarantined { key: String, name: String, version: u64, commit_ids: Set<String> },
             // A decision site poisoned `scope`.
             ScopePoisoned { scope: String, cause: Enum<ScopePoisonCause> },
+            // The realm holds what the store holds for the poisoned scope
+            // `scope` and asks to serve the scope from it.
+            RecoverScope { scope: String },
         }
 
         effect HostStoreWriterFenceEffect {
@@ -473,6 +555,12 @@ machine! {
             // A scope's poison was recorded: the realm caches it, with its
             // cause text, on the scope's cell.
             ScopePoisonRecorded { scope: String, cause: Enum<ScopePoisonCause> },
+            // A poisoned scope was recovered: the realm serves it again, and
+            // refuses every writer that took its stamp under an earlier
+            // generation of the scope.
+            ScopeRecovered { scope: String, generation: u64 },
+            // A scope was not recovered. Nothing changed.
+            ScopeRecoveryRefused { scope: String, reason: Enum<ScopeRecoveryRefusal> },
         }
 
         // An unopened writer holds no token and no attempt.
@@ -489,6 +577,8 @@ machine! {
                     && self.quarantined_keys.len() == 0
                     && self.quarantine_versions.keys().len() == 0
                     && self.poisoned_scopes.keys().len() == 0
+                    && self.poison_tokens.keys().len() == 0
+                    && self.scope_generations.keys().len() == 0
                 )
         }
 
@@ -500,6 +590,18 @@ machine! {
         // A conflicted incarnation's record has both parts.
         invariant quarantine_records_are_whole {
             self.quarantine_versions.keys() == self.quarantine_commit_ids.keys()
+        }
+
+        // A poisoned scope's token is recorded, and no other scope's.
+        invariant poison_tokens_follow_the_poisons {
+            self.poison_tokens.keys() == self.poisoned_scopes.keys()
+        }
+
+        // A scope was poisoned under a token the writer held: none is above
+        // the token it holds now.
+        invariant no_poison_token_is_above_the_token {
+            for_all(scope in self.poison_tokens.keys(),
+                self.poison_tokens.get_cloned(scope).get("value") <= self.token)
         }
 
         // A live writer has not stopped since it last resumed.
@@ -571,6 +673,10 @@ machine! {
         // Classifications: the realm caches them on the scope's cell.
         disposition ScopeQuarantineRecorded => local seam SurfaceResultAlignment,
         disposition ScopePoisonRecorded => local seam SurfaceResultAlignment,
+        // Recoveries: the realm puts the scope's recovered state on its
+        // cell, or mirrors the refusal in its answer.
+        disposition ScopeRecovered => local seam SurfaceResultAlignment,
+        disposition ScopeRecoveryRefused => local seam SurfaceResultAlignment,
 
         // ------------------------------------------------------------------
         // Open
@@ -1314,8 +1420,8 @@ machine! {
 
         // ------------------------------------------------------------------
         // ScopePoisoned
-        // The first cause stands, and nothing removes an entry before a
-        // reopen.
+        // The first cause stands, with the token the writer held then. Only
+        // a recovery removes an entry before a reopen.
         // ------------------------------------------------------------------
 
         transition ScopePoisoned {
@@ -1325,6 +1431,7 @@ machine! {
             guard "not_quarantined" { !self.quarantined_keys.contains(scope) }
             update {
                 self.poisoned_scopes.insert(scope, cause);
+                self.poison_tokens.insert(scope, self.token);
             }
             to Live
             emit ScopePoisonRecorded { scope: scope, cause: cause }
@@ -1364,6 +1471,142 @@ machine! {
             update {}
             to Lost
             emit RequestRefused { reason: WriterFenceRefusal::Lost }
+        }
+
+        // ------------------------------------------------------------------
+        // RecoverScope
+        // A poisoned scope is recovered only while the writer is live under
+        // a token above the one it held when the scope was poisoned, and
+        // only from a cause a reload of the scope lifts. Once the writer has
+        // acquired again, no batch it sent under the poison's token can
+        // land, so what the store holds for the scope is final. The poison
+        // leaves with its token, and the scope's generation advances by one.
+        // Every other request is refused and changes nothing.
+        // ------------------------------------------------------------------
+
+        transition RecoverScope {
+            on input RecoverScope { scope }
+            guard "live" { self.lifecycle_phase == Phase::Live }
+            guard "poisoned" { self.poisoned_scopes.contains_key(scope) }
+            guard "a_cause_a_reload_lifts" {
+                self.poisoned_scopes.get_cloned(scope) == Some(ScopePoisonCause::PlanFailed)
+                || self.poisoned_scopes.get_cloned(scope) == Some(ScopePoisonCause::Unsettled)
+                || self.poisoned_scopes.get_cloned(scope) == Some(ScopePoisonCause::Refused)
+                || self.poisoned_scopes.get_cloned(scope) == Some(ScopePoisonCause::Dropped)
+                || self.poisoned_scopes.get_cloned(scope) == Some(ScopePoisonCause::PrepareFailed)
+            }
+            guard "a_token_above_the_poisons" {
+                self.poison_tokens.contains_key(scope)
+                && self.token > self.poison_tokens.get_cloned(scope).get("value")
+            }
+            update {
+                self.poisoned_scopes.remove(scope);
+                self.poison_tokens.remove(scope);
+                self.scope_generations.insert(
+                    scope,
+                    if self.scope_generations.contains_key(scope) {
+                        self.scope_generations.get_cloned(scope).get("value") + 1
+                    } else {
+                        1
+                    }
+                );
+            }
+            to Live
+            emit ScopeRecovered {
+                scope: scope,
+                generation: self.scope_generations.get_cloned(scope).get("value")
+            }
+        }
+
+        // Under the token the scope was poisoned under, a batch in doubt may
+        // still land: the writer has to acquire again first.
+        transition RecoverScopeTokenNotAbove {
+            on input RecoverScope { scope }
+            guard "live" { self.lifecycle_phase == Phase::Live }
+            guard "poisoned" { self.poisoned_scopes.contains_key(scope) }
+            guard "a_cause_a_reload_lifts" {
+                self.poisoned_scopes.get_cloned(scope) == Some(ScopePoisonCause::PlanFailed)
+                || self.poisoned_scopes.get_cloned(scope) == Some(ScopePoisonCause::Unsettled)
+                || self.poisoned_scopes.get_cloned(scope) == Some(ScopePoisonCause::Refused)
+                || self.poisoned_scopes.get_cloned(scope) == Some(ScopePoisonCause::Dropped)
+                || self.poisoned_scopes.get_cloned(scope) == Some(ScopePoisonCause::PrepareFailed)
+            }
+            guard "no_token_above_the_poisons" {
+                !self.poison_tokens.contains_key(scope)
+                || self.token <= self.poison_tokens.get_cloned(scope).get("value")
+            }
+            update {}
+            to Live
+            emit ScopeRecoveryRefused { scope: scope, reason: ScopeRecoveryRefusal::TokenNotAbove }
+        }
+
+        // A body that did not import, a change outside the locked scopes and
+        // a broken adapter rule are not lifted by a reload, under any token.
+        transition RecoverScopeNeverLifted {
+            on input RecoverScope { scope }
+            guard "live" { self.lifecycle_phase == Phase::Live }
+            guard "poisoned" { self.poisoned_scopes.contains_key(scope) }
+            guard "a_cause_no_reload_lifts" {
+                !(
+                    self.poisoned_scopes.get_cloned(scope) == Some(ScopePoisonCause::PlanFailed)
+                    || self.poisoned_scopes.get_cloned(scope) == Some(ScopePoisonCause::Unsettled)
+                    || self.poisoned_scopes.get_cloned(scope) == Some(ScopePoisonCause::Refused)
+                    || self.poisoned_scopes.get_cloned(scope) == Some(ScopePoisonCause::Dropped)
+                    || self.poisoned_scopes.get_cloned(scope) == Some(ScopePoisonCause::PrepareFailed)
+                )
+            }
+            update {}
+            to Live
+            emit ScopeRecoveryRefused { scope: scope, reason: ScopeRecoveryRefusal::NeverLifted }
+        }
+
+        // What the store holds for a quarantined scope is in question.
+        transition RecoverScopeQuarantined {
+            on input RecoverScope { scope }
+            guard "live" { self.lifecycle_phase == Phase::Live }
+            guard "not_poisoned" { !self.poisoned_scopes.contains_key(scope) }
+            guard "quarantined" { self.quarantined_keys.contains(scope) }
+            update {}
+            to Live
+            emit ScopeRecoveryRefused { scope: scope, reason: ScopeRecoveryRefusal::Quarantined }
+        }
+
+        transition RecoverScopeNotPoisoned {
+            on input RecoverScope { scope }
+            guard "live" { self.lifecycle_phase == Phase::Live }
+            guard "not_poisoned" { !self.poisoned_scopes.contains_key(scope) }
+            guard "not_quarantined" { !self.quarantined_keys.contains(scope) }
+            update {}
+            to Live
+            emit ScopeRecoveryRefused { scope: scope, reason: ScopeRecoveryRefusal::NotPoisoned }
+        }
+
+        // A writer that is not live proves nothing about the store: a
+        // stopped one, one whose acquire, listing or first renew is in
+        // flight (its new token installed or not), and one that waits out a
+        // holder.
+        transition RecoverScopeNotLive {
+            per_phase [Stopped, Acquiring, Proving, Resuming, WaitingOut]
+            on input RecoverScope { scope }
+            update {}
+            to Stopped
+            emit ScopeRecoveryRefused { scope: scope, reason: ScopeRecoveryRefusal::WriterNotLive }
+        }
+
+        transition RecoverScopeUnopened {
+            on input RecoverScope { scope }
+            guard "unopened" { self.lifecycle_phase == Phase::Unopened }
+            update {}
+            to Unopened
+            emit ScopeRecoveryRefused { scope: scope, reason: ScopeRecoveryRefusal::NotOpened }
+        }
+
+        transition RecoverScopeLost {
+            on input RecoverScope { scope }
+            guard "lost" { self.lifecycle_phase == Phase::Lost }
+            update {}
+            to Lost
+            emit ScopeRecoveryRefused { scope: scope, reason: ScopeRecoveryRefusal::Lost }
         }
     }
 }

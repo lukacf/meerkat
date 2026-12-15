@@ -6,10 +6,10 @@
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "e399dcf730177151f75b42021bcd84f7634f3b1269362f9265ef491561558530",
-    "config_sha256": "3234be5f9cf96ef5860095beb17ae538b75e715eb674a6543ccebee039b743c0",
-    "incoming_companion_sha256": "cd41a5e447663bc0a2f9cccc24e63af67dc109174922e0379e9bc395cb256a84",
-    "output_companion_sha256": "16f3367a63f8f545e3071ac298a6a5ee5ec25b4b55a61421514868916e649653",
+    "model_sha256": "0da8281d86b27d308b39abfb2459123b935d21126e5d9f0308ae12537f3d7e24",
+    "config_sha256": "ae230112f77545bdc4474ce74287fe8da91540e863b216c1176c28a82d6eb396",
+    "incoming_companion_sha256": "e49b234a3e8d7599b364c2c516fb0a565c60b34e38781eb325ad453ec70df9e4",
+    "output_companion_sha256": "f12cb72b1350203216972c8528fe4e9ba80a32ee4c167476c6b705db17ed4e30",
     "admitted_transitions": {
       "AcquireAnsweredLost": [
         "WriterFenceAcquireOutcomeValues",
@@ -166,6 +166,27 @@
       ],
       "PoisonUnopened": [
         "WriterFenceLostCauseValues"
+      ],
+      "RecoverScopeLost": [
+        "StringValues"
+      ],
+      "RecoverScopeNotLiveAcquiring": [
+        "StringValues"
+      ],
+      "RecoverScopeNotLiveProving": [
+        "StringValues"
+      ],
+      "RecoverScopeNotLiveResuming": [
+        "StringValues"
+      ],
+      "RecoverScopeNotLiveStopped": [
+        "StringValues"
+      ],
+      "RecoverScopeNotLiveWaitingOut": [
+        "StringValues"
+      ],
+      "RecoverScopeUnopened": [
+        "StringValues"
       ],
       "RenewAnsweredLost": [
         "WriterFenceRenewOutcomeValues",
@@ -519,6 +540,27 @@
       "PoisonUnopened": [
         "cause"
       ],
+      "RecoverScopeLost": [
+        "scope"
+      ],
+      "RecoverScopeNotLiveAcquiring": [
+        "scope"
+      ],
+      "RecoverScopeNotLiveProving": [
+        "scope"
+      ],
+      "RecoverScopeNotLiveResuming": [
+        "scope"
+      ],
+      "RecoverScopeNotLiveStopped": [
+        "scope"
+      ],
+      "RecoverScopeNotLiveWaitingOut": [
+        "scope"
+      ],
+      "RecoverScopeUnopened": [
+        "scope"
+      ],
       "RenewAnsweredLost": [
         "outcome",
         "renewed",
@@ -797,6 +839,27 @@
       "PoisonUnopened": [
         "cause"
       ],
+      "RecoverScopeLost": [
+        "scope"
+      ],
+      "RecoverScopeNotLiveAcquiring": [
+        "scope"
+      ],
+      "RecoverScopeNotLiveProving": [
+        "scope"
+      ],
+      "RecoverScopeNotLiveResuming": [
+        "scope"
+      ],
+      "RecoverScopeNotLiveStopped": [
+        "scope"
+      ],
+      "RecoverScopeNotLiveWaitingOut": [
+        "scope"
+      ],
+      "RecoverScopeUnopened": [
+        "scope"
+      ],
       "RenewAnsweredLost": [
         "current",
         "in_window",
@@ -906,10 +969,10 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "e399dcf730177151f75b42021bcd84f7634f3b1269362f9265ef491561558530",
-    "config_sha256": "b25c1bdadc0ce055b287eedbcaf43711eff4eb46dc96bb2e897270011e009499",
-    "incoming_companion_sha256": "cd41a5e447663bc0a2f9cccc24e63af67dc109174922e0379e9bc395cb256a84",
-    "output_companion_sha256": "16f3367a63f8f545e3071ac298a6a5ee5ec25b4b55a61421514868916e649653",
+    "model_sha256": "0da8281d86b27d308b39abfb2459123b935d21126e5d9f0308ae12537f3d7e24",
+    "config_sha256": "fdbd6e178e6c4c0dba8c33d8ced21160f2fcfdca579ce3f3cda9b00cf620cc8d",
+    "incoming_companion_sha256": "e49b234a3e8d7599b364c2c516fb0a565c60b34e38781eb325ad453ec70df9e4",
+    "output_companion_sha256": "f12cb72b1350203216972c8528fe4e9ba80a32ee4c167476c6b705db17ed4e30",
     "admitted_transitions": {
       "AcquireAnsweredLost": [
         "WriterFenceAcquireOutcomeValues",
@@ -1066,6 +1129,27 @@
       ],
       "PoisonUnopened": [
         "WriterFenceLostCauseValues"
+      ],
+      "RecoverScopeLost": [
+        "StringValues"
+      ],
+      "RecoverScopeNotLiveAcquiring": [
+        "StringValues"
+      ],
+      "RecoverScopeNotLiveProving": [
+        "StringValues"
+      ],
+      "RecoverScopeNotLiveResuming": [
+        "StringValues"
+      ],
+      "RecoverScopeNotLiveStopped": [
+        "StringValues"
+      ],
+      "RecoverScopeNotLiveWaitingOut": [
+        "StringValues"
+      ],
+      "RecoverScopeUnopened": [
+        "StringValues"
       ],
       "RenewAnsweredLost": [
         "WriterFenceRenewOutcomeValues",
@@ -1419,6 +1503,27 @@
       "PoisonUnopened": [
         "cause"
       ],
+      "RecoverScopeLost": [
+        "scope"
+      ],
+      "RecoverScopeNotLiveAcquiring": [
+        "scope"
+      ],
+      "RecoverScopeNotLiveProving": [
+        "scope"
+      ],
+      "RecoverScopeNotLiveResuming": [
+        "scope"
+      ],
+      "RecoverScopeNotLiveStopped": [
+        "scope"
+      ],
+      "RecoverScopeNotLiveWaitingOut": [
+        "scope"
+      ],
+      "RecoverScopeUnopened": [
+        "scope"
+      ],
       "RenewAnsweredLost": [
         "outcome",
         "renewed",
@@ -1696,6 +1801,27 @@
       ],
       "PoisonUnopened": [
         "cause"
+      ],
+      "RecoverScopeLost": [
+        "scope"
+      ],
+      "RecoverScopeNotLiveAcquiring": [
+        "scope"
+      ],
+      "RecoverScopeNotLiveProving": [
+        "scope"
+      ],
+      "RecoverScopeNotLiveResuming": [
+        "scope"
+      ],
+      "RecoverScopeNotLiveStopped": [
+        "scope"
+      ],
+      "RecoverScopeNotLiveWaitingOut": [
+        "scope"
+      ],
+      "RecoverScopeUnopened": [
+        "scope"
       ],
       "RenewAnsweredLost": [
         "current",

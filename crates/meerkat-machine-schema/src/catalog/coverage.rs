@@ -5115,6 +5115,18 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "ScopePoisonedQuarantinedWaitingOut",
                         "ScopePoisonedUnopened",
                         "ScopePoisonedLost",
+                        "RecoverScope",
+                        "RecoverScopeTokenNotAbove",
+                        "RecoverScopeNeverLifted",
+                        "RecoverScopeQuarantined",
+                        "RecoverScopeNotPoisoned",
+                        "RecoverScopeNotLiveStopped",
+                        "RecoverScopeNotLiveAcquiring",
+                        "RecoverScopeNotLiveProving",
+                        "RecoverScopeNotLiveResuming",
+                        "RecoverScopeNotLiveWaitingOut",
+                        "RecoverScopeUnopened",
+                        "RecoverScopeLost",
                     ])
                     .effects(&[
                         "WriterOpened",
@@ -5130,6 +5142,8 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "RequestRefused",
                         "ScopeQuarantineRecorded",
                         "ScopePoisonRecorded",
+                        "ScopeRecovered",
+                        "ScopeRecoveryRefused",
                     ])
                     .invariants(&[
                         "unopened_holds_nothing",
@@ -5142,6 +5156,8 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                         "waited_holder_needs_a_timed_out_acquire",
                         "no_scope_is_quarantined_and_poisoned",
                         "quarantine_records_are_whole",
+                        "poison_tokens_follow_the_poisons",
+                        "no_poison_token_is_above_the_token",
                     ]),
             )],
             &[
@@ -5327,6 +5343,31 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "no_scope_is_quarantined_and_poisoned",
                             "quarantine_records_are_whole",
                             "unopened_holds_nothing",
+                        ]),
+                ),
+                scenario(
+                    "writer_fence_scope_recovery",
+                    "host_store_writer_fence_machine.rs::a_scope_poison_records_the_token_it_was_poisoned_under, a_scope_poison_records_the_token_the_writer_holds_while_it_reacquires, a_poisoned_scope_is_recovered_only_under_a_token_above_its_poisons, a_recovery_waits_for_a_live_writer, a_recovery_lifts_only_the_causes_a_reload_lifts, a_recovered_scope_is_poisoned_and_recovered_again, a_recovery_changes_its_own_scope_alone, a_quarantined_scope_is_not_recovered and a_recovery_is_refused_unopened_or_lost record the writer's token with a poison, recover a poisoned scope only while the writer is live under a token above that one and only from a cause a reload lifts, remove the poison with its token and advance that scope's generation by one, and refuse every other request for a typed reason, changing nothing",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "RecoverScope",
+                            "RecoverScopeTokenNotAbove",
+                            "RecoverScopeNeverLifted",
+                            "RecoverScopeQuarantined",
+                            "RecoverScopeNotPoisoned",
+                            "RecoverScopeNotLiveStopped",
+                            "RecoverScopeNotLiveAcquiring",
+                            "RecoverScopeNotLiveProving",
+                            "RecoverScopeNotLiveResuming",
+                            "RecoverScopeNotLiveWaitingOut",
+                            "RecoverScopeUnopened",
+                            "RecoverScopeLost",
+                        ])
+                        .effects(&["ScopeRecovered", "ScopeRecoveryRefused"])
+                        .invariants(&[
+                            "poison_tokens_follow_the_poisons",
+                            "no_poison_token_is_above_the_token",
+                            "no_scope_is_quarantined_and_poisoned",
                         ]),
                 ),
                 scenario(

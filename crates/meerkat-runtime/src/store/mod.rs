@@ -3014,14 +3014,19 @@ pub enum RuntimeStoreError {
     /// A host store refuses the call: scopes the call needs are poisoned or
     /// quarantined. A poisoned scope's batch failed, or its outcome stayed
     /// unknown, after the process's memory changed, so that memory may hold
-    /// what the host does not: it refuses until the process opens the realm
-    /// again. A quarantined scope is one the store reports a conflict for
+    /// what the host does not: it refuses until the scope is recovered or
+    /// the process opens the realm again. A host store adapter recovers the
+    /// scope once its writer holds its fence again, at the next call through
+    /// the store itself that needs the scope or when a generation of its
+    /// runtime is opened ([`RuntimeStore::open_runtime_generation`]); a
+    /// handle stamped with an earlier writer generation stays refused. A
+    /// quarantined scope is one the store reports a conflict for
     /// (two batches hold one of its versions): it refuses until it is
     /// repaired in the store and the realm is reopened, and a reopen without
     /// the repair quarantines it again. Nothing was read or written. Every
-    /// later call that needs one of these scopes answers the same, and a call
-    /// that needs none of them is served: this is no outage a later call gets
-    /// past, and a caller does not retry it.
+    /// later call that needs one of these scopes answers the same until
+    /// then, and a call that needs none of them is served: this is no outage
+    /// a retry at once gets past.
     #[error("{}", ScopeRefusedDisplay(scopes))]
     ScopeRefused {
         /// The refused scopes the call needs, each with its cause: a
@@ -3043,9 +3048,9 @@ pub enum RuntimeStoreError {
     /// store may have ended by then. A batch that was sent may or may not
     /// have landed; one never sent did not.
     /// The scopes it touched are poisoned: a later call that needs one of
-    /// them is refused ([`Self::ScopeRefused`]) until the realm is reopened,
-    /// and the reopened realm shows the batch if it landed. The realm keeps
-    /// its fence.
+    /// them is refused ([`Self::ScopeRefused`]) until the scope is recovered
+    /// or the realm is reopened, and the scope then shows the batch if it
+    /// landed. The realm keeps its fence.
     #[error("Store write left unsettled when its fence window closed: {cause}")]
     UnsettledAtFenceWindow {
         /// The batch's account: its token, the attempts sent and the last
@@ -3058,8 +3063,9 @@ pub enum RuntimeStoreError {
     /// The batch may or may not have landed, as one stopped at its fence
     /// window ([`Self::UnsettledAtFenceWindow`]). The scopes it touched are
     /// poisoned: a later call that needs one of them is refused
-    /// ([`Self::ScopeRefused`]) until the realm is reopened, and the reopened
-    /// realm shows the batch if it landed. The realm keeps its fence.
+    /// ([`Self::ScopeRefused`]) until the scope is recovered or the realm is
+    /// reopened, and the scope then shows the batch if it landed. The realm
+    /// keeps its fence.
     #[error("Store write left unsettled past its retry budget: {cause}")]
     UnsettledPastRetryBudget {
         /// The batch's account: the attempts sent and the last answer.
@@ -3069,33 +3075,89 @@ pub enum RuntimeStoreError {
 
 impl RuntimeStoreError {
     /// Whether the store refuses this call until its realm is reopened, or
-    /// beyond ([`Self::ScopeRefused`], [`Self::RealmRefused`]): every later
-    /// call that needs the same scopes answers the same, so the refusal can
-    /// be remembered and is never retried as an outage. A quarantined
-    /// scope's refusal outlasts a reopen: it lasts until the scope is
-    /// repaired in the store and the realm is reopened.
+    /// beyond ([`Self::ScopeRefused`], [`Self::RealmRefused`]), or until a
+    /// poisoned scope the call needs is recovered. The refusal is never
+    /// retried as an outage. A lost realm's lasts until the reopen. A
+    /// quarantined scope's outlasts a reopen: it lasts until the scope is
+    /// repaired in the store and the realm is reopened. A poisoned scope's
+    /// can end before one: a host store adapter recovers the scope once its
+    /// writer holds its fence again, at the next call through the store
+    /// itself that needs it or when a writer generation of its runtime is
+    /// opened ([`RuntimeStore::open_runtime_generation`]). Every handle of
+    /// an earlier generation is refused as before, so what such a handle's
+    /// holder remembered stays true of it. A caller that reads through the
+    /// store itself and remembers a poisoned scope's refusal asks the store
+    /// again before it answers from what it remembered: the next call may
+    /// be served. [`Self::is_poisoned_scope_refusal`] tells that refusal
+    /// from the ones no recovery lifts.
     #[must_use]
     pub fn is_refused_until_reopen(&self) -> bool {
         matches!(self, Self::ScopeRefused { .. } | Self::RealmRefused { .. })
     }
+
+    /// Whether this is the refusal of poisoned scopes and of nothing else:
+    /// [`Self::ScopeRefused`] whose every scope is poisoned. It is the one
+    /// refusal that can end without a reopen. A host store adapter recovers
+    /// a poisoned scope once its writer holds its fence again, at the next
+    /// call through the store itself that needs the scope or when a writer
+    /// generation of its runtime is opened
+    /// ([`RuntimeStore::open_runtime_generation`]).
+    ///
+    /// `true` says that the store can serve the call again without a
+    /// reopen, not that it will. A scope poisoned for a cause its adapter
+    /// never recovers and a writer that does not get its fence back each
+    /// leave the refusal standing until the reopen. Nor is it a promise to a
+    /// handle stamped with a writer generation: once the scope is recovered
+    /// that handle is refused as a handle of an earlier generation, and its
+    /// holder opens a generation again.
+    ///
+    /// `false` for every refusal no recovery lifts: one that names a
+    /// quarantined scope, whatever else it names, since that scope needs
+    /// its repair in the store and the reopen; one that came through a
+    /// handle of an earlier writer generation; and a lost realm's
+    /// ([`Self::RealmRefused`]). `false` for every other error. A refusal
+    /// that names no scope reads as its text does, as a poisoned scope's.
+    #[must_use]
+    pub fn is_poisoned_scope_refusal(&self) -> bool {
+        match self {
+            Self::ScopeRefused { scopes } => scopes
+                .iter()
+                .all(|scope| scope.state == RefusedScopeState::Poisoned),
+            _ => false,
+        }
+    }
 }
 
 /// One host store scope a refused call needs
-/// ([`RuntimeStoreError::ScopeRefused`]): a poisoned scope, refused until the
-/// realm is reopened, or a quarantined one (the store reports a conflict for
-/// it), refused until it is repaired in the store and the realm is reopened.
+/// ([`RuntimeStoreError::ScopeRefused`]): a poisoned scope, refused until it
+/// is recovered or the realm is reopened, a quarantined one (the store
+/// reports a conflict for it), refused until it is repaired in the store and
+/// the realm is reopened, or a scope that is served, named by a call that
+/// came through a handle of an earlier writer generation of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct RefusedScope {
     /// The scope, as its family tag and key: `<tag>:<key>`. A runtime's
     /// scope is `rt:<runtime id>`.
     pub scope: String,
-    /// Why the scope is refused: its poison cause, or the conflict that
-    /// quarantined it, with the repair.
+    /// Why the scope is refused: its poison cause, the conflict that
+    /// quarantined it, with the repair, or the generation the handle holds
+    /// and the one the scope is at.
     pub cause: String,
-    /// Whether the store quarantined the scope (a poisoned one otherwise):
-    /// what the refusal's text says lifts it.
-    quarantined: bool,
+    /// What refuses the scope: what the refusal's text says lifts it.
+    state: RefusedScopeState,
+}
+
+/// What refuses a [`RefusedScope`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefusedScopeState {
+    /// The scope is poisoned.
+    Poisoned,
+    /// The store quarantined the scope.
+    Quarantined,
+    /// The scope is served, and the call named it through a handle stamped
+    /// with an earlier writer generation of it.
+    StaleHandle,
 }
 
 impl RefusedScope {
@@ -3105,7 +3167,7 @@ impl RefusedScope {
         Self {
             scope: scope.into(),
             cause: cause.into(),
-            quarantined: false,
+            state: RefusedScopeState::Poisoned,
         }
     }
 
@@ -3115,16 +3177,27 @@ impl RefusedScope {
         Self {
             scope: scope.into(),
             cause: cause.into(),
-            quarantined: true,
+            state: RefusedScopeState::Quarantined,
+        }
+    }
+
+    /// The refusal of a scope to a handle stamped with an earlier writer
+    /// generation of it.
+    #[must_use]
+    pub(crate) fn of_stale_handle(scope: impl Into<String>, cause: impl Into<String>) -> Self {
+        Self {
+            scope: scope.into(),
+            cause: cause.into(),
+            state: RefusedScopeState::StaleHandle,
         }
     }
 
     /// The state the refusal's text names.
     fn state(&self) -> &'static str {
-        if self.quarantined {
-            "quarantined"
-        } else {
-            "poisoned"
+        match self.state {
+            RefusedScopeState::Poisoned => "poisoned",
+            RefusedScopeState::Quarantined => "quarantined",
+            RefusedScopeState::StaleHandle => "written by a later writer generation",
         }
     }
 }
@@ -3142,19 +3215,37 @@ impl std::fmt::Display for RefusedScope {
 }
 
 /// A [`RuntimeStoreError::ScopeRefused`]: what lifts the refusal, then its
-/// scopes. Only a reopen lifts a poisoned scope's; a quarantined scope's
-/// needs its repair in the store first.
+/// scopes. A poisoned scope's text names its recovery and the reopen, either
+/// of which lifts it; a scope the store's adapter does not recover is lifted
+/// by the reopen alone. A quarantined scope's needs its repair in the store
+/// first, and a refusal that names one says that for all its scopes. A
+/// refusal through a handle of an earlier writer generation names that: its
+/// scope is served, and no recovery and no reopen gives the handle back.
 struct ScopeRefusedDisplay<'a>(&'a [RefusedScope]);
 
 impl std::fmt::Display for ScopeRefusedDisplay<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.0.iter().any(|scope| scope.quarantined) {
+        let quarantined = self
+            .0
+            .iter()
+            .any(|scope| scope.state == RefusedScopeState::Quarantined);
+        let stale_handle = !self.0.is_empty()
+            && self
+                .0
+                .iter()
+                .all(|scope| scope.state == RefusedScopeState::StaleHandle);
+        if quarantined {
             f.write_str(
                 "Store refused until the quarantined scopes are repaired in the store and the \
                  realm is reopened: ",
             )?;
+        } else if stale_handle {
+            f.write_str("Store refused through a handle of an earlier writer generation: ")?;
         } else {
-            f.write_str("Store refused until the host store realm is reopened: ")?;
+            f.write_str(
+                "Store refused until the scope is recovered or the host store realm is \
+                 reopened: ",
+            )?;
         }
         RefusedScopesDisplay(self.0).fmt(f)
     }
@@ -3169,7 +3260,9 @@ impl std::fmt::Display for RefusedScopesDisplay<'_> {
             [] => f.write_str("a host store scope is poisoned"),
             [only] => only.fmt(f),
             several => {
-                let poisoned = several.iter().all(|scope| !scope.quarantined);
+                let poisoned = several
+                    .iter()
+                    .all(|scope| scope.state == RefusedScopeState::Poisoned);
                 f.write_str("host store scopes ")?;
                 for (index, scope) in several.iter().enumerate() {
                     if index > 0 {
@@ -3199,8 +3292,9 @@ impl std::fmt::Display for RefusedScopesDisplay<'_> {
 }
 
 /// A runtime a store-wide read could not answer for: the store refuses the
-/// runtime's scope, poisoned until its realm is reopened, or quarantined
-/// until the scope is repaired in the store and the realm is reopened
+/// runtime's scope, poisoned until it is recovered or its realm is reopened,
+/// or quarantined until the scope is repaired in the store and the realm is
+/// reopened
 /// ([`RuntimeStore::list_runtime_delivery_authorities_or_unavailable`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -3254,7 +3348,8 @@ pub struct RuntimeDeliveryAuthorityListing {
     /// Every runtime the store answers for that holds a delivery authority,
     /// with its record.
     pub records: Vec<(LogicalRuntimeId, RuntimeDeliveryAuthorityRecord)>,
-    /// Every runtime the store refuses until it is reopened, or until its
+    /// Every runtime the store refuses: until its poisoned scope is
+    /// recovered or the realm is reopened, or until its
     /// quarantined scope is repaired and the realm reopened. Any of them may
     /// hold a delivery authority with pending rows: none is reported absent.
     pub unavailable: Vec<UnavailableRuntime>,
@@ -10287,15 +10382,78 @@ pub trait RuntimeStore: Send + Sync {
     /// store and the realm is reopened). Nothing a caller writes for the
     /// runtime lands before that, so the store keeps the runtime's inputs as
     /// it last committed them, for the next start. A store answers `true`
-    /// exactly while every call that needs the runtime's state answers such a
-    /// refusal ([`RuntimeStoreError::ScopeRefused`] or
+    /// while the calls that need the runtime's state answer such a refusal
+    /// ([`RuntimeStoreError::ScopeRefused`] or
     /// [`RuntimeStoreError::RealmRefused`]), and `false` otherwise; the
     /// runtime then tells the waiters of the inputs the store keeps that
-    /// they stay queued. A store with no such refusal answers `false`, the
+    /// they stay queued. A poisoned scope's refusal ends before a reopen when
+    /// the store recovers the scope, which a host store adapter does once
+    /// the scope's writer holds its fence again, at a call through the store
+    /// itself that needs the runtime's state or when a generation is opened
+    /// ([`Self::open_runtime_generation`]): the answer is `false` from then
+    /// on, except through a handle of an earlier writer generation, whose
+    /// calls for the runtime stay refused. This answer recovers nothing: it
+    /// is `true` until such a call has recovered the scope, also while the
+    /// next one would. A store with no such refusal answers `false`, the
     /// default. Decorators must forward their inner store's answer.
     fn refuses_runtime_until_reopen(&self, runtime_id: &LogicalRuntimeId) -> bool {
         let _ = runtime_id;
         false
+    }
+
+    /// A handle on this store stamped with `runtime_id`'s writer generation,
+    /// for a caller that builds a registration from the store, or `None`,
+    /// the default, for a store that keeps no generations.
+    ///
+    /// A store that keeps generations advances a runtime's generation only
+    /// when it recovers that runtime's state after a failure that left it
+    /// refused. It may recover the state at any call that needs it, not
+    /// only here: the generation advances whenever it does. A caller that
+    /// builds a registration from the store asks for
+    /// this handle first and hands it to what the registration writes
+    /// through (its driver, its operations snapshot worker). The call itself
+    /// advances nothing unless it recovered the runtime: two registrations
+    /// built one after the other hold the same generation, and both write.
+    /// Once a generation advanced, the store refuses every call that names
+    /// the runtime through a handle stamped before, whoever still holds it
+    /// and whenever it wakes, with [`RuntimeStoreError::ScopeRefused`];
+    /// calls for any other runtime pass through a stamped handle unchanged.
+    /// Generations are kept in memory only: a store that is opened again
+    /// starts with none, and another process's writers are held off by the
+    /// store's own fence, not by this.
+    ///
+    /// With `None` the caller goes on with the handle it holds. A decorator
+    /// asks its inner store and, when that answers a handle, answers a
+    /// decorator of its own over that handle. One that keeps this default
+    /// hands out no stamped handle, so what is built from it writes through
+    /// a handle with no generation; one that answers the inner store's
+    /// handle as it is takes itself out of every call made through it.
+    async fn open_runtime_generation(
+        &self,
+        runtime_id: &LogicalRuntimeId,
+    ) -> Result<Option<Arc<dyn RuntimeStore>>, RuntimeStoreError> {
+        let _ = runtime_id;
+        Ok(None)
+    }
+
+    /// A handle on this store stamped with `runtime_id`'s current writer
+    /// generation, read without waiting for the runtime's state, or `None`,
+    /// the default, for a store that keeps no generations
+    /// ([`Self::open_runtime_generation`]).
+    ///
+    /// It is for a writer that is no registration and replaces what the store
+    /// holds without comparing: such a writer takes the view before it reads
+    /// what it is about to write and writes through it, so a write whose
+    /// reading came before the runtime's state was recovered is refused
+    /// instead of replacing the recovered state. A decorator forwards as for
+    /// [`Self::open_runtime_generation`]: it answers a decorator of its own
+    /// over the handle its inner store answers.
+    fn runtime_generation_view(
+        &self,
+        runtime_id: &LogicalRuntimeId,
+    ) -> Option<Arc<dyn RuntimeStore>> {
+        let _ = runtime_id;
+        None
     }
 
     /// The runtime scopes this store refuses that it cannot name by runtime

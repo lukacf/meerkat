@@ -13,6 +13,8 @@ use meerkat_core::lifecycle::{RunBoundaryReceipt, RunId};
 use meerkat_core::types::{Message, UserMessage};
 
 use super::super::segments::SegmentedDocuments;
+use super::scope_recovery::the_writer_is_back;
+use super::writer_generation::{fast_host, interrupt_a_write, refused};
 use super::*;
 use crate::store::memory::journal::TouchScope;
 use crate::store::memory::journal_image::ScopeExport;
@@ -590,8 +592,9 @@ async fn a_changed_declaration_takes_effect_at_each_documents_next_save() {
 }
 
 // A save the host refuses changes nothing on the host: the runtime refuses
-// until the realm is reopened, as after any refused batch, and the reopen
-// reads the documents of the last save that landed.
+// from then on, as after any refused batch (its writer never stops in this
+// row, so nothing recovers the scope), and the reopen reads the documents of
+// the last save that landed.
 #[tokio::test]
 async fn a_refused_segmented_save_leaves_the_last_saved_documents() {
     let host = segmented_host();
@@ -625,7 +628,7 @@ async fn a_refused_segmented_save_leaves_the_last_saved_documents() {
             .load_whole_blob_provisional_tail(&runtime_id)
             .await
             .is_err(),
-        "the runtime refuses until the realm is reopened"
+        "the runtime refuses once its save was refused"
     );
 
     let reopened = reopen(&host, opened).await;
@@ -1120,6 +1123,190 @@ async fn a_load_that_answers_corrupt_leaves_nothing_in_memory_and_nothing_record
         "in the next process too"
     );
     assert!(!opened.0.has_poisoned_scopes(), "no scope is poisoned");
+}
+
+// A recovery that reads the store and cannot import what it read recovers
+// nothing, and is tried again. A recovery reads first, then drops what the
+// process holds for the runtime, then installs what it read. Here the first
+// segment of the committed document is gone from the host behind Core, so
+// the reads answer and the install fails: the open answers the scope's
+// refusal, the scope stays poisoned for its first cause, and the process
+// holds nothing of the runtime's document any more, which it serves to
+// nobody while the scope refuses. Nothing is remembered of the attempt: the
+// next call that needs the scope reads the store again and fails the same
+// way. With the segment back on the host, the next open recovers the scope
+// in the same process, and the committed document reads back.
+#[tokio::test(start_paused = true)]
+async fn a_recovery_that_cannot_import_what_it_read_leaves_the_scope_refused_and_is_tried_again() {
+    let host = fast_host();
+    host.declare_segmented_documents(true);
+    let opened = open(&host).await;
+    let mut session = long_session(6, 64 * 1024);
+    let base = document(&session);
+    let runtime_id = LogicalRuntimeId::for_session(session.id());
+    commit_base(&opened.1, &runtime_id, &session).await;
+    // A run in flight: recovery must act on the runtime, so a recovery of
+    // its scope reads its body.
+    let mut run = Run::start(&opened.1, &runtime_id).await;
+    append_round(&mut session, 0);
+    run.round(&opened.1, &runtime_id, &session)
+        .await
+        .expect("the round commits");
+    let held = opened.0.fence();
+    interrupt_a_write(&host, &opened, &runtime_id, false).await;
+    the_writer_is_back(&opened.0, held).await;
+    let poisoned = opened.0.poisoned_scopes();
+    assert!(
+        opened
+            .1
+            .export_runtime_for_test(&runtime_id.0)
+            .await
+            .contains_key("ss"),
+        "before the recovery the process holds the runtime's document"
+    );
+
+    let saved = host_rows(&host, &runtime_id);
+    alter_first_segment(&host, &runtime_id, |key, _| RowOp::Delete(key));
+    for attempt in ["the first open", "the next open"] {
+        let reads = host.read_count();
+        let answer = opened
+            .1
+            .open_runtime_generation(&runtime_id)
+            .await
+            .map(|handle| handle.is_some());
+        assert!(
+            refused(&answer),
+            "{attempt}: a recovery that cannot import what it read answers the scope's refusal: \
+             {answer:?}"
+        );
+        assert!(
+            host.read_count() > reads,
+            "{attempt}: the recovery read the store before it failed"
+        );
+        assert_eq!(
+            opened.0.poisoned_scopes(),
+            poisoned,
+            "{attempt}: the scope stays poisoned for its first cause"
+        );
+        assert!(
+            !opened
+                .1
+                .export_runtime_for_test(&runtime_id.0)
+                .await
+                .contains_key("ss"),
+            "{attempt}: the process holds nothing of the runtime's document"
+        );
+    }
+
+    restore_host_rows(&host, &runtime_id, &saved);
+    let recovered = opened
+        .1
+        .open_runtime_generation(&runtime_id)
+        .await
+        .map(|handle| handle.is_some());
+    assert!(
+        matches!(recovered, Ok(true)),
+        "with the segment back, the next open recovers the scope: {recovered:?}"
+    );
+    assert!(!opened.0.has_poisoned_scopes(), "no scope is poisoned");
+    assert!(
+        committed_document(&opened.1, &runtime_id).await == base,
+        "the same process reads the committed document"
+    );
+}
+
+// A recovery that meets a conflict in a chunk of the scope recovers nothing
+// and records nothing. A host that declares no segments keeps each of the
+// runtime's documents, the committed one and its run's candidate, as one
+// value in a chunk of its own. After the writer's listing each chunk comes
+// to hold two batches at one version, so the recovery's read of the
+// runtime's body answers a typed conflict. A load would quarantine the chunk
+// and its owner for that and take the chunk out of the writer's baseline. A
+// recovery reads a scope that is poisoned and leaves what the realm knows of
+// it as it is: the open answers the scope's refusal, the scope stays
+// poisoned for its first cause, nothing is quarantined, and the process
+// holds for the runtime what it held. A second open meets the same. With the
+// chunks repaired in the store, the next open recovers the scope in the same
+// process, and the committed document reads back.
+#[tokio::test(start_paused = true)]
+async fn a_recovery_that_meets_a_conflict_in_a_chunk_of_the_scope_records_nothing() {
+    let host = fast_host();
+    let opened = open(&host).await;
+    let mut session = long_session(6, 64 * 1024);
+    let base = document(&session);
+    let runtime_id = LogicalRuntimeId::for_session(session.id());
+    commit_base(&opened.1, &runtime_id, &session).await;
+    // A run in flight: recovery must act on the runtime, so a recovery of
+    // its scope reads its body.
+    let mut run = Run::start(&opened.1, &runtime_id).await;
+    append_round(&mut session, 0);
+    run.round(&opened.1, &runtime_id, &session)
+        .await
+        .expect("the round commits");
+    let token = opened.0.fence();
+    interrupt_a_write(&host, &opened, &runtime_id, false).await;
+    the_writer_is_back(&opened.0, token).await;
+    let poisoned = opened.0.poisoned_scopes();
+    let held = opened.1.export_runtime_for_test(&runtime_id.0).await;
+
+    let chunks: Vec<String> = host
+        .scopes_of(ScopeKind::Record)
+        .into_keys()
+        .filter(|name| name.starts_with("ch:"))
+        .collect();
+    assert!(
+        !chunks.is_empty(),
+        "the runtime's documents are kept in chunks"
+    );
+    for chunk in &chunks {
+        host.conflict_scope_after_listing(ScopeKind::Record, chunk)
+            .unwrap_or_else(|| panic!("the chunk {chunk} is conflicted; the chunks: {chunks:?}"));
+    }
+
+    for attempt in ["the first open", "the next open"] {
+        let answer = opened
+            .1
+            .open_runtime_generation(&runtime_id)
+            .await
+            .map(|handle| handle.is_some());
+        assert!(
+            refused(&answer),
+            "{attempt}: a recovery that meets a conflict in a chunk answers the scope's refusal: \
+             {answer:?}"
+        );
+        assert_eq!(
+            opened.0.poisoned_scopes(),
+            poisoned,
+            "{attempt}: the scope stays poisoned for its first cause"
+        );
+        assert!(
+            opened.0.quarantined_scopes().is_empty(),
+            "{attempt}: a recovery quarantines nothing: {:?}",
+            opened.0.quarantined_scopes()
+        );
+        assert!(
+            opened.1.export_runtime_for_test(&runtime_id.0).await == held,
+            "{attempt}: the process holds for the runtime what it held"
+        );
+    }
+
+    for chunk in &chunks {
+        host.repair_conflict(ScopeKind::Record, chunk);
+    }
+    let recovered = opened
+        .1
+        .open_runtime_generation(&runtime_id)
+        .await
+        .map(|handle| handle.is_some());
+    assert!(
+        matches!(recovered, Ok(true)),
+        "with the chunks repaired, the next open recovers the scope: {recovered:?}"
+    );
+    assert!(!opened.0.has_poisoned_scopes(), "no scope is poisoned");
+    assert!(
+        committed_document(&opened.1, &runtime_id).await == base,
+        "the same process reads the committed document"
+    );
 }
 
 // The same for a load that fails half way. A runtime that ended while a run's

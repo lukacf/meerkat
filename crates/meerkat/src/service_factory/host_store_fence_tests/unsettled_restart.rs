@@ -188,6 +188,40 @@ impl Process {
         .expect("materialize the session and its executor");
         created.session_id
     }
+
+    /// Reload the session's registration when it waits for a reload, as the
+    /// host that owns a registration does before it materializes the
+    /// session again in the same process. A registration whose save the
+    /// store left unsettled waits for one: its own discard was refused
+    /// while the runtime's scope was poisoned, and a materialization takes
+    /// an existing registration as it is. The reload replaces it with a
+    /// registration loaded from what the store holds. A session with no
+    /// registration, or with a ready one, is left as it is.
+    pub(super) async fn reload_a_waiting_registration(&self, session_id: &meerkat_core::SessionId) {
+        if self
+            .machine
+            .durability_reload_required(session_id)
+            .await
+            .is_none()
+        {
+            return;
+        }
+        let witness = self
+            .machine
+            .current_session_registration_witness(session_id)
+            .await
+            .expect("the registration that waits for a reload");
+        let disposition = self
+            .machine
+            .recover_or_discard_reload_required_registration_if_current(&witness)
+            .await
+            .expect("the machine reloads the registration from what the store holds");
+        assert_eq!(
+            disposition,
+            meerkat_runtime::ReloadRequiredRegistrationDisposition::Discarded,
+            "the registration that waited for a reload was replaced by one loaded from the store"
+        );
+    }
 }
 
 /// What the first process did before it ended.

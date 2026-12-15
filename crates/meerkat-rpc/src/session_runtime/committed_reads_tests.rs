@@ -1616,12 +1616,13 @@ async fn a_sessions_summary_is_what_the_listing_answers_for_it_whole_blob() {
 }
 
 /// A store failure of one session's summary is that session's own. Over a
-/// host store, a session whose save the host refused answers its refusal
-/// for its summary, worded as the read of that session's entry; the summary
-/// of a session beside it still answers; and the listing, which answers for
-/// every session, refuses with its own wording.
+/// host store, a session whose save the host refused answers the store's
+/// refusal for its summary, typed and naming that session's scope; the
+/// summary of a session beside it still answers; and the listing, which
+/// answers for every session, answers the store's refusal of that scope
+/// too.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_refused_sessions_summary_fails_alone_and_names_the_read_that_failed() {
+async fn a_refused_sessions_summary_fails_alone_with_the_stores_refusal_of_its_scope() {
     let root = tempfile::tempdir().expect("tempdir");
     let surface = HostStoreSurface::open(root.path()).await;
     let beside = one_turn_session(&surface.runtime).await;
@@ -1640,15 +1641,33 @@ async fn a_refused_sessions_summary_fails_alone_and_names_the_read_that_failed()
     assert!(turn.is_err(), "the turn's save failed: {turn:?}");
 
     let service = &surface.runtime.service;
+    // The store's refusal of a poisoned scope, typed, that names the
+    // refused session's runtime scope.
+    let refuses_the_refused_session = |error: &SessionError| {
+        matches!(
+            error,
+            SessionError::Store(source)
+                if source
+                    .downcast_ref::<meerkat_runtime::RuntimeStoreError>()
+                    .is_some_and(|refusal| {
+                        refusal.is_poisoned_scope_refusal()
+                            && matches!(
+                                refusal,
+                                meerkat_runtime::RuntimeStoreError::ScopeRefused { scopes }
+                                    if scopes
+                                        .iter()
+                                        .any(|scope| scope.scope.ends_with(&refused.to_string()))
+                            )
+                    })
+        )
+    };
     let failed = service
         .session_summary(&refused)
         .await
-        .expect_err("the refused session's summary fails")
-        .to_string();
+        .expect_err("the refused session's summary fails");
     assert!(
-        failed.contains("failed to read the runtime-owned session catalog entry of session")
-            && failed.contains(&refused.to_string()),
-        "the failure names the read and the session: {failed}"
+        refuses_the_refused_session(&failed),
+        "the failure is the store's refusal of the session's scope: {failed:?}"
     );
     assert!(
         service
@@ -1661,11 +1680,11 @@ async fn a_refused_sessions_summary_fails_alone_and_names_the_read_that_failed()
     let listing = service
         .list(SessionQuery::default())
         .await
-        .expect_err("the listing refuses while one session does")
-        .to_string();
+        .expect_err("the listing refuses while one session does");
     assert!(
-        listing.contains("failed to list runtime-owned session catalog"),
-        "the listing's failure is worded as a listing: {listing}"
+        refuses_the_refused_session(&listing),
+        "the listing's failure is the store's refusal of the refused session's scope: \
+         {listing:?}"
     );
 }
 

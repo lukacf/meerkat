@@ -1,5 +1,5 @@
 //! A batch whose outcome stays unknown past its retry budget is judged by
-//! the reopen alone.
+//! what the store holds for its scope, read again: never by the writer.
 //!
 //! An adapter may answer a commit `Indeterminate` (the batch may or may not
 //! have landed) and then, as its outage goes on, `Unavailable` to every retry
@@ -8,8 +8,9 @@
 //! typed (`RuntimeStoreError::UnsettledPastRetryBudget`), and poisons the
 //! scopes the batch touched, and the realm keeps its fence. The writer judges
 //! nothing itself, neither from the last answer nor once the store answers
-//! again: the poisoned scope refuses until a reopen loads what the store
-//! holds.
+//! again: the poisoned scope refuses until a reopen, or a recovery of the
+//! scope after its writer acquired its fence again, loads what the store
+//! holds. In these rows the writer never stops, so the reopen loads it.
 //!
 //! The rows run on real time, as the realm's clock is the runtime's clock on
 //! this branch and the system clock before it, with a short retry budget.

@@ -35,6 +35,180 @@ them.
 
 ## [Unreleased]
 
+### Added
+
+- A host store realm serves a poisoned session scope again without a restart.
+  A session's scope is poisoned when a batch of it fails, or its outcome stays
+  unknown, after the process's memory changed; until now only opening the
+  realm again lifted that. Once the realm's writer has stopped and acquired
+  its fence again since the poison, it holds a token above the one the batch
+  in doubt carried, and a store that meets obligation 5 refuses that batch
+  from then on. The next call through the store that needs the scope then
+  recovers it: a write, a read of the session's committed state, a listing
+  across the sessions, or the opening of a writer generation
+  (`RuntimeStore::open_runtime_generation`, which a registration asks before
+  it is built from the store). The adapter drops what the process holds for
+  the session's runtime, loads what the store holds, and advances the
+  scope's writer generation; a read of the session that arrives meanwhile
+  answers the scope's refusal at once and does not wait. Every store handle
+  stamped with an earlier generation (`RuntimeStore::open_runtime_generation`,
+  `RuntimeStore::runtime_generation_view`: two provided methods, which a
+  store that keeps no generations leaves to their defaults) is refused from
+  then on, a read and a write alike: a registration built before the
+  recovery cannot write through its handle, and a whole-document save that
+  read the store before the recovery is refused and repeated. A live session
+  the session service still holds from before the recovery is brought to
+  what the store holds, or dropped, before a system context append, an
+  operator instruction write, an instruction activation or staged tool
+  results are applied to it. If you wrap a
+  runtime store in a decorator of your own, forward both methods and answer
+  a decorator of your own over the handle the inner store answered. A scope
+  poisoned under a writer that never stopped stays refused until the realm
+  is opened again: the writer still holds the token the batch in doubt
+  carried, and that batch may still land. Not recovered either: a scope
+  whose stored body did not import, a scope a call changed outside the
+  scopes it locked or an adapter reported a broken rule for, a quarantined
+  scope, a lost realm, and every scope that is not a session's (a mob's, a
+  Meta document's, a continuation key's binding, so a delivery under a
+  continuation key whose batch was left in doubt cannot be retried under
+  that key before the realm is opened again). A recovery that cannot read
+  the store, or cannot import what it read, recovers nothing: the scope
+  stays refused for its first cause, and the next call that needs it reads
+  the store again. Recovering the scope does not reload the session's
+  registration: a session-owned session whose registration degraded while
+  its scope was refused still needs a fresh process. The JSON-RPC server
+  refuses its next turn in the same process and the facade refuses to
+  materialize it; the REST and MCP servers build a session on the same
+  path. A Rust host reloads the registration with
+  `MeerkatMachine::recover_or_discard_reload_required_registration_if_current`;
+  a session whose unregister had already begun in the store when its
+  registration degraded is refused in the process either way. The writer
+  fence machine owns the rule (`RecoverScope`, the token recorded with each
+  poison, each scope's generation); its generated state fields, inputs,
+  effects and transitions grow at the tail of their lists, and the
+  hand-written TLC audit checks the rule in a part of its own. See
+  "Recovering A Poisoned Scope" in the host store reference.
+
+- The host store conformance chapter has a row for a writer that takes a
+  new fence token on its own handle (`a_writer_supersedes_its_own_token`):
+  a batch the writer built under its earlier token and sends afterwards is
+  refused or stays invisible, what it committed before stays, and its
+  earlier token renews as fenced out. Core relies on this when a writer
+  that stopped re-acquires its fence. A store that passed the chapter
+  before can fail this row. For an operator a failure means that a batch
+  of unknown outcome may still appear after its writer took a new token,
+  which a restart over that store already relies on not happening.
+
+### Changed
+
+- Over a host store, the refusal in the fourth of the five points a reader
+  of a session can rely on (0.9.23, "a read of a session no longer waits
+  for a save of that session") can end without a reopen: after a save that
+  failed, or whose outcome is unknown, every read of the session answers
+  the session's typed refusal until the host store has recovered the
+  session's scope or the realm is reopened, where the point said until the
+  realm is reopened. A read that was waiting for the session at that
+  moment answers the refusal too, as before. See "A host store realm
+  serves a poisoned session scope again without a restart" under Added.
+
+- The refusal of a poisoned host store scope now reads "Store refused until
+  the scope is recovered or the host store realm is reopened: ..."; it named
+  the reopen alone. A call through a store handle of an earlier writer
+  generation (new, see Added) reads "Store refused through a handle of an
+  earlier writer generation: ...". The quarantined scope's and the lost
+  realm's texts are unchanged, and all of them are still
+  `RuntimeStoreError::ScopeRefused` or `RealmRefused`.
+  `RuntimeStoreError::is_refused_until_reopen` keeps its name and answers
+  `true` for each as before, but its name now says less than the text: a
+  poisoned scope's refusal can end before a reopen, so a caller that
+  remembered it asks the store again before it answers from what it
+  remembered, and still never retries it as an outage.
+  `RuntimeStoreError::is_poisoned_scope_refusal` is new and tells that
+  refusal from the others: it answers `true` only when every scope the
+  refusal names is poisoned, and `false` when a quarantined scope is among
+  them, for a call through a handle of an earlier writer generation and for
+  a lost realm. Core's readers of `is_refused_until_reopen` do with it
+  what they did: the session service keeps the typed store error for a
+  refused read (the two helpers of its reads), the mob keeps a class of
+  its own for a member's refused store read (two places), and live
+  delegation does not treat it as transient. Two more places in the
+  session service now read it and keep a store's refusal typed by it: the
+  two mappings of a durable-tail recovery's failure (see the next entry).
+
+- More reads of the session service keep the host store's typed refusal. A
+  read that the store refuses until the scope is recovered or the realm is
+  reopened (`RuntimeStoreError::is_refused_until_reopen`) answered
+  `SessionError::Store` at the committed reads and, at the service's other
+  reads, an internal agent error with the refusal in its text, of which no
+  caller could ask the store's predicate. It now answers
+  `SessionError::Store`, its source the store's `RuntimeStoreError`, also
+  from: the observations of a resume's preparation
+  (`prepare_committed_boundary_resume`); every durable-tail recovery the
+  service runs, which share one mapping of their failure: the one before a
+  start, a resume, an actor's materialization or a cold attach, the settle
+  of an earlier run before a store-only write of a session, and an
+  archive's; the session error that a cold predecessor settlement's error
+  converts into (`From<ColdPredecessorSettleError> for SessionError`), for
+  a refusal that the settlement's durable-tail recovery met;
+  `observe_live_durable_source`, the body-free observation that
+  live readiness and the guard of a live session's mutations ask;
+  `load_authoritative_session_metadata` and
+  `load_authoritative_session_build_state`; the read that decides how an
+  actor is seeded (`prepare_actor_session_seed`, and the create entries
+  that take a reserved admission); and the service's observations and
+  listings: `session_archived_by_authority` (and its `_with_terminal`
+  sibling), `session_summary`, `persisted_runtime_state`,
+  `observe_persisted_session_authority`, `provisional_tail_stands`,
+  `live_actor_continues_open_run_tail`, `SessionService::list`,
+  `settle_owed_compaction_projections`,
+  `session_known_to_archive_authority`, `predecessor_tool_restrictions`,
+  the first read of an archived session's revival, and what the service's
+  other paths read through the runtime state read and the persisted
+  authority observation. The message is then the store's own and no
+  longer names the read that met it. A failure of the store that is not
+  such a refusal stays the internal error it was. Unchanged, and still an
+  internal error whatever the store answered: the reads that a write of
+  the service's own makes (a running actor's checkpoint, commit and
+  acknowledgement, a transcript rewrite, the audited-endpoint repair, and
+  the detached persist of a HeadCanonical session); and three kinds of
+  read that stand behind an earlier read of the same call: the reads of an
+  actor's creation that follow a successful preparation, the two reads
+  that seed a continued run (its committed base, and its provisional tail
+  when a live actor is reseeded for the resumed run), and the read of the
+  committed snapshot under a session's own provisional tail that the
+  service's body loads make after their first read met that tail
+  (`observe_authoritative_session_body_tolerating_tail` keeps the typed
+  refusal for the same read). See Upgrade notes for what a Rust host that
+  matches on these errors sees.
+
+- Registering a session whose runtime scope the host store refuses now fails
+  at the registration's first store call, the opening of the writer
+  generation ("failed to open the store's writer generation ..."), with the
+  store's refusal in the message; before, it failed one call later ("failed
+  to initialize ops lifecycle authority ..."). A store that keeps no
+  generations fails where it did.
+
+### Upgrade notes
+
+- Rust hosts that match on the error of a session read against a host store
+  scope the store refuses. The session service's reads named under Changed
+  ("More reads of the session service keep the host store's typed refusal"),
+  the durable-tail recovery it runs before a start, a resume, an actor's
+  materialization, a cold attach, a store-only write and an archive, and
+  the session error that a cold predecessor settlement's error converts
+  into, now answer `SessionError::Store` for a refusal that lasts until
+  the scope is recovered or the realm is reopened, where they answered
+  `SessionError::Agent`. For such an error `SessionError::code` is
+  `SESSION_STORE_ERROR` (was `AGENT_ERROR`),
+  `meerkat_core::service::transport::jsonrpc_code` answers `-32006` (was
+  `-32000`), and a wire error built from it (`WireError::from`) carries
+  `INTERNAL_ERROR` (was `AGENT_ERROR`); the HTTP status stays 500. What the
+  stock surfaces answer does not change: a JSON-RPC session method and the
+  `rkat` exit status report `INTERNAL_ERROR` for both forms, and the REST
+  and MCP servers answer the codes they answered. Only the message differs:
+  it is the store's own. Nothing stored changes, and nothing has to be done
+  before going back to 0.9.23.
+
 ## [0.9.24] - 2026-12-15
 
 ### Breaking

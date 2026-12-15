@@ -12,9 +12,17 @@
 //! instead of holding it. The custody rows ask the same for every call that
 //! waited for a controller custody of the image, made by tasks of the row's
 //! own runtime.
+//!
+//! Two rows ask it for the share of the gate that a read of a session's
+//! committed state holds while it recovers the session's scope. Such a read
+//! takes its share outside a call's locks and lets it go at a place of its
+//! own.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
+use super::held_save_reads::{answer_of, committed_session};
+use super::scope_recovery::the_writer_is_back;
+use super::writer_generation::write_input;
 use super::*;
 use crate::store::spi::RUNTIME_FAMILY;
 
@@ -393,6 +401,144 @@ fn gate_share_row(wait: Wait) -> Outside {
     outside.expect("the row's task reports")
 }
 
+/// The read of a session's committed state the next rows make: one of the
+/// reads that recover a poisoned scope themselves.
+const RECOVERING_READ: &str = "load_runtime_session_catalog_entry";
+
+/// What a row of a read that recovers a scope saw.
+struct RecoveringRead {
+    /// What the row's read answered, as text.
+    answer: String,
+    /// Whether a call that takes the gate whole was queued behind the
+    /// read's share when the store answered the recovery.
+    call_queued: bool,
+    /// What the thread outside the row's runtime saw.
+    outside: Outside,
+}
+
+/// A host whose writer renews once a second and whose lease lasts half a
+/// minute. The rows' clock is not paused: a writer that a loaded machine
+/// keeps from its renews for seconds must not stop for it.
+fn patient_host() -> Arc<TestHost> {
+    let timing = FenceTiming::try_new(Duration::from_secs(1), Duration::from_secs(30))
+        .expect("the rows' fence timing");
+    Arc::new(TestHost::with_timing(timing))
+}
+
+/// The store's gate, with a share held by a read of a session's committed
+/// state while that read recovers the session's scope. The scope is poisoned
+/// as a dropped call leaves it and its writer stopped and acquired again, so
+/// the read recovers it, and the store holds the recovery's read of the
+/// runtime's rows. Meanwhile a call that takes the gate whole queues behind
+/// the read's share from a task of the row's runtime; then the store
+/// answers. The read ends on the row's task, which lets the share go there,
+/// and the row's task waits for a read of ANOTHER runtime made on another
+/// thread.
+fn recovering_read_row(wait: Wait) -> RecoveringRead {
+    let runtime = two_workers();
+    let row_runtime = runtime.handle().clone();
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<RecoveringRead>();
+    runtime.spawn(async move {
+        let host = patient_host();
+        let (realm, store) = open(&host).await;
+        let store = Arc::new(store);
+        let (_session, runtime_id, _base) = committed_session(store.as_ref()).await;
+        // An accepted input is work the runtime owes, so a recovery reads
+        // the runtime's rows: the read the store holds below.
+        write_input(store.as_ref(), &runtime_id)
+            .await
+            .expect("the runtime's input lands");
+        let other_runtime = LogicalRuntimeId::new("another-runtime");
+
+        // Poisoned as a call dropped while its change was armed leaves it,
+        // under the token the writer holds. One renew fails: the writer
+        // stops, and its next tick acquires again, under the next token.
+        let scope = ScopeId::new(RUNTIME_FAMILY, runtime_id.0.clone());
+        let held = realm.fence();
+        let mut dropped = store
+            .locked_for_test(std::slice::from_ref(&scope))
+            .await
+            .expect("a call's locks");
+        dropped.arm();
+        drop(dropped);
+        host.faults.lock().unwrap().renew_unavailable = 1;
+        the_writer_is_back(&realm, held).await;
+
+        let (go, report) = outside_read(row_runtime, Arc::clone(&store), other_runtime);
+        let answers = Arc::new(tokio::sync::Notify::new());
+        *host.session_read_gate.lock().unwrap() = Some(Arc::clone(&answers));
+        let read = host.session_reads_started.load(Ordering::Acquire);
+        let call_queued = Arc::new(AtomicBool::new(false));
+        // From another task: once the recovery's read of the runtime's rows
+        // is with the store, the row's read holds its share of the gate. A
+        // call that takes the gate whole queues behind that share, and then
+        // the store answers that read and every later one. The answer comes
+        // from a thread of no runtime, so the row's task is next polled
+        // from its runtime's queue, where a worker's LIFO slot is in use.
+        let _queues_and_answers = tokio::spawn({
+            let host = Arc::clone(&host);
+            let store = Arc::clone(&store);
+            let call_queued = Arc::clone(&call_queued);
+            async move {
+                while host.session_reads_started.load(Ordering::Acquire) == read {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let _whole = tokio::spawn({
+                    let store = Arc::clone(&store);
+                    async move { drop(store.hold_whole_gate_for_test().await) }
+                });
+                let asked = std::time::Instant::now();
+                while asked.elapsed() < BOUND {
+                    if store.whole_gate_calls_for_test().1 == Some("hold_whole_gate_for_test") {
+                        call_queued.store(true, Ordering::Release);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                tokio::time::sleep(SETTLE).await;
+                std::thread::spawn(move || {
+                    *host.session_read_gate.lock().unwrap() = None;
+                    answers.notify_one();
+                });
+            }
+        });
+
+        // This task's read recovers the scope and lets its share of the gate
+        // go as the recovery ends, and this task goes on to its wait without
+        // yielding in between.
+        let answer = answer_of(store.as_ref(), &runtime_id, RECOVERING_READ).await;
+        let call_queued = call_queued.load(Ordering::Acquire);
+        let _ = go.send(());
+        let outside = report_of(report, wait).await;
+        let _ = done_tx.send(RecoveringRead {
+            answer,
+            call_queued,
+            outside,
+        });
+    });
+    let saw = done_rx.recv_timeout(BOUND * 8);
+    runtime.shutdown_background();
+    saw.expect("the row's task reports")
+}
+
+fn assert_recovered_and_served(saw: &RecoveringRead) {
+    assert!(
+        saw.call_queued,
+        "no call queued for the gate whole while the store held a read of the recovery: the \
+         recovery read no rows of the runtime, or the read held no share of the gate across \
+         it; the row shows nothing"
+    );
+    assert!(
+        !saw.answer.starts_with("refused"),
+        "the row's read recovers the scope and answers: {}",
+        saw.answer
+    );
+    assert_served(
+        &saw.outside,
+        "the share of the gate its read recovered a scope under",
+    );
+}
+
 /// The store's gate, held whole as a cross-scope read holds it. Reads made
 /// by tasks of the row's runtime queue for it, and the row's task lets the
 /// gate go and waits for their answers.
@@ -567,6 +713,20 @@ fn a_gate_share_let_go_by_a_task_that_then_waits_leaves_the_gate_to_a_queued_lis
 #[test]
 fn a_gate_share_let_go_by_a_task_that_then_yields_leaves_the_gate_to_a_queued_listing() {
     assert_served(&gate_share_row(Wait::Yielding), "its share of the gate");
+}
+
+// The same for the share a read of a session's committed state holds while
+// it recovers the session's scope: the read lets it go through the realm's
+// record, as a call lets its share go.
+#[test]
+fn a_gate_share_let_go_by_a_recovering_read_that_then_waits_leaves_the_gate_to_a_queued_call() {
+    assert_recovered_and_served(&recovering_read_row(Wait::InPlace));
+}
+
+// The control: the same, and the task gives its worker up while it waits.
+#[test]
+fn a_gate_share_let_go_by_a_recovering_read_that_then_yields_leaves_the_gate_to_a_queued_call() {
+    assert_recovered_and_served(&recovering_read_row(Wait::Yielding));
 }
 
 #[test]

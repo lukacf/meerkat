@@ -286,8 +286,10 @@ segments:
    names each session it could not examine or save, with the cause: a scope
    the store refuses (poisoned or quarantined), a document that does not hold
    together, a batch that did not land. A session whose batch did not land
-   refuses every call until the realm is reopened, as after any batch that
-   did not land, and while a session's scope refuses that way the session
+   refuses every call until its scope is recovered or the realm is reopened,
+   as after any batch that did not land
+   ([Recovering a poisoned scope](#recovering-a-poisoned-scope)), and while a
+   session's scope refuses that way the session
    listing, the delivery authority listing and the controller custody refuse
    for the whole realm. So make the call when the process can be restarted:
    after such a failure, restart and call again. The call can be made as
@@ -394,11 +396,12 @@ error. Either way every scope the batch
 would have changed is poisoned; `FencedOut` poisons the whole realm. A
 poisoned scope refuses every later call on it, reads included, with a typed
 refusal (`RuntimeStoreError::ScopeRefused`, naming the scope and its cause;
-`RealmRefused` for a poisoned realm) that answers the same until the realm is
-opened again, so a caller never retries it as an outage. Calls on other
-scopes keep serving. Only opening the realm again lifts the poison: the next
-open loads what your store holds, so a batch that did land after all is part
-of the realm, and one that did not is not.
+`RealmRefused` for a poisoned realm), so a caller never retries it as an
+outage. Calls on other scopes keep serving. Opening the realm again lifts
+every poison: the next open loads what your store holds, so a batch that did
+land after all is part of the realm, and one that did not is not. A
+session's scope can also be served again without a reopen: see
+[Recovering a poisoned scope](#recovering-a-poisoned-scope).
 
 A call that reads across scopes, such as a listing, depends only on the
 scope families it reads: a poisoned scope of another family (a mob's event
@@ -412,6 +415,64 @@ delivery owner drains every other runtime. The reads that cannot answer for
 a poisoned runtime refuse typed while one exists: the session catalog listing
 (`sessions/list`), the controller custody of governed administration, and the
 delivery backlog total.
+
+### Recovering A Poisoned Scope
+
+A poisoned session scope is served again in the same process once what your
+store holds for it is final. That is so when the realm's writer has stopped
+and acquired its fence again since the scope was poisoned (a failed renew or
+a closed self-fence window stops it, and it acquires again by itself): it
+then holds a token above the one the batch in doubt carried, and by
+obligation 5 your store refuses that batch from then on.
+
+The next call through the store that needs the scope then recovers it: a
+write, a read of the session's committed state, a listing across the
+sessions, or the opening of a writer generation before a registration is
+built. The adapter drops what the process holds for the session's runtime,
+loads what your store holds, and advances the scope's writer generation.
+If you open several `SpiRuntimeStore` adapters on the same `SpiRealm`, they
+share the imported state, the lock for cross-session calls and the execution
+claims. A recovery through any of them updates the image they all use.
+
+Every store handle stamped with an earlier generation is refused from then
+on, typed (`RuntimeStoreError::ScopeRefused`, "Store refused through a
+handle of an earlier writer generation", naming the handle's generation and
+the scope's): a registration built before the recovery cannot write through
+its handle, and a whole-document save that read the store before the
+recovery is refused and repeated. A live session the session service still
+holds from before the recovery is brought to what the store holds, or
+dropped, before a system context append, an operator instruction write, an
+instruction activation or staged tool results are applied to it. Until the
+recovery the scope's refusal reads "Store refused until the scope is recovered or the
+host store realm is reopened". A read of the session that arrives while the
+recovery reads your store answers that refusal at once and does not wait.
+
+What is not recovered, and stays refused until the realm is opened again:
+
+- A scope poisoned under a writer that never stopped. The writer still
+  holds the token the batch in doubt carried, and that batch may still land.
+- A scope whose loaded body did not import, a scope a call changed outside
+  the scopes it locked, and a scope an adapter reported a broken rule for.
+- A quarantined scope (see [A conflicted scope](#a-conflicted-scope)), and
+  every scope of a realm that lost its fence.
+- A scope that is not a session's: a mob's scopes, a Meta document's, and
+  the record scopes of the runtime store itself. A delivery made under a
+  continuation key writes the session's scope and the key's binding in one
+  batch: when that batch is left in doubt the session is recovered and the
+  binding's scope (`ck:`) is not, so a retry under the same key is refused
+  until the realm is opened again.
+
+A recovery that cannot read your store, or cannot import what it read,
+recovers nothing and remembers nothing: the scope stays refused for its
+first cause, and the next call that needs it reads your store again.
+
+Recovering the scope gives back the store's side. A session's registration
+that degraded while the scope was refused is a second fact, and the
+[durable runs guide](/guides/durable-runs#failures) says what reloads it.
+
+Core relies on obligation 5 for a writer that supersedes its own token: the
+conformance row "A writer supersedes its own token" checks it (see
+[Conformance](#conformance)).
 
 ## Obligations
 
@@ -821,7 +882,9 @@ The store relies on Core keeping these rules:
   at its token's self-fence deadline is not refused but stopped: its scopes
   are poisoned (see
   [How Core Settles A Commit](#how-core-settles-a-commit)), so writing them
-  again is refused until the realm is opened again. When no
+  again is refused until they are recovered or the realm is opened again:
+  the holder's next acquire is what lets a session's scope be recovered
+  ([Recovering a poisoned scope](#recovering-a-poisoned-scope)). When no
   acquire succeeds within a run's wait and no other process shows up (a
   fence gap), the runtime suspends the run with its inputs bound to it and
   resumes it once the fence is back; the gap may last as long as the store
@@ -1034,7 +1097,11 @@ poisons the session's scope (see [Errors](#errors)). From then on these reads
 answer the scope's refusal, as every call on the session does, and a read
 that was waiting for the session at that moment answers it too. They do not
 answer the state from before the save, because the batch may have landed.
-A read of another session still answers.
+A read of another session still answers. Once the scope can be recovered,
+the first of these reads that can take the scope without waiting recovers
+it and answers what your store holds; reads that arrive meanwhile answer the
+refusal and do not wait
+([Recovering a poisoned scope](#recovering-a-poisoned-scope)).
 
 Still waiting for a save in flight:
 
@@ -1218,6 +1285,7 @@ Its rows run in order:
 | Token order | Every grant answers a token above every earlier grant: two takeovers of the holder's own lease through the handle that holds it, then a takeover by a new process |
 | Kill | A writer dies before, during or after a batch over two scopes; the next writer sees it in both or neither, and settles an unknown batch the way Core does |
 | Stale fence | The current holder's first renew succeeds, even if its lease lapsed during the rows before; a superseded writer can neither keep the fence nor make a batch visible; an exclusive acquire waits out a live holder's lease and no longer |
+| A writer supersedes its own token | A writer that acquires again on its own handle holds a higher token: a batch it built under its earlier token and sends afterwards is refused or stays invisible, what it committed before stays, and its earlier token renews as fenced out. Core relies on this when it recovers a poisoned scope after its writer acquired again ([Recovering a poisoned scope](#recovering-a-poisoned-scope)) |
 | Takeover with a commit in flight | The old writer's in-flight commit shows wholly or never, the same to every load |
 | An acquire decides the cut | What a new writer lists and loads right after its acquire returned is what every later load shows once the old writer's commit in flight settled: a batch ordered before the acquire shows from that first listing on, one ordered after it never does. Against a remote store a pass is necessary, not proof: the row cannot make a backend apply a request it accepted late, so the store's acquire must meet the rule of `HostStore::acquire_fence` (see the append-only recipe's fence line) by its own argument |
 | Same version twice | Every load resolves two batches for one version the same way, and the loser is invisible in all its scopes |

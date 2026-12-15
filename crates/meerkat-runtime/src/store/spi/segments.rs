@@ -404,8 +404,9 @@ type Stored = [Option<Arc<Manifest>>; 2];
 /// A runtime's record is read and written only under that runtime's scope
 /// lock: by the call that loads its body, and by the call that commits a
 /// change of its documents. A record is replaced before its batch lands; a
-/// batch that does not land poisons the scope, and a poisoned scope makes no
-/// further call until the realm is reopened.
+/// batch that does not land poisons the scope, and a poisoned scope serves no
+/// further call until it is recovered or the realm is reopened. A recovery
+/// forgets the runtime's record and takes it again from what the store holds.
 #[derive(Debug)]
 pub(super) struct SegmentedDocuments {
     /// Whether a save writes a document as segments.

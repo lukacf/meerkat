@@ -131,6 +131,28 @@
 //! adapter's tests names the functions that take a scope, and fails when
 //! another one does.
 //!
+//! A recovery of a runtime's scope keeps the condition in a third way. It
+//! holds the scope across its reads of the host, and the scope refuses
+//! every call for all of that time, so a read of the runtime answers that
+//! refusal at once and does not wait. Once its last step has made the scope
+//! usable again, the recovery publishes the runtime's view before it asks
+//! the host for anything else: a read that falls between the two waits for
+//! memory's reads of that publish and for nothing of the host.
+//!
+//! Any call that needs a runtime's poisoned scope starts such a recovery
+//! once the scope's writer holds its fence again: a call that takes the
+//! scope recovers it at the take, a read across the runtimes recovers the
+//! scopes that refuse it before it takes the gate, and a read of a
+//! runtime's committed state recovers the scope when a share of the gate
+//! and the scope are both free at once. That read joins no queue: when
+//! either is taken it answers the scope's refusal as before, so one read
+//! waits for the host's answers to a recovery, the one that started it.
+//! While it does, it holds its share of the gate, so a read across the
+//! runtimes waits for that recovery as it waits behind any call that holds
+//! a share across a call to the host. A
+//! handle stamped with a writer generation of the runtime recovers nothing
+//! by a call of its own; its holder opens a generation again.
+//!
 //! The view is the committed state because the realm, which owns the slot,
 //! takes it out wherever a scope's committed state changes or stops being
 //! known: at every adopted batch (a delete included), at every poison and
@@ -219,9 +241,21 @@ pub enum SpiError {
     #[error("host store realm is poisoned: {0}")]
     RealmPoisoned(String),
     /// A batch touching this scope failed after memory changed: the scope
-    /// refuses every call until the realm is reopened.
+    /// refuses every call until it is recovered or the realm is reopened.
     #[error("host store scope {scope} is poisoned: {cause}")]
     ScopePoisoned { scope: String, cause: String },
+    /// The call came through a handle stamped with an earlier writer
+    /// generation of this scope: the scope's generation advanced since, and
+    /// the handle refuses every call that names the scope from then on.
+    #[error(
+        "host store scope {scope} is written by a later writer generation: this handle holds \
+         generation {held} and the scope is at {current}"
+    )]
+    StaleGeneration {
+        scope: String,
+        held: u64,
+        current: u64,
+    },
     /// The store reports a conflict for this scope (two batches hold one of
     /// its versions): the realm quarantined it, and it refuses every call
     /// until it is repaired in the store and the realm is reopened. `cause`
@@ -229,7 +263,8 @@ pub enum SpiError {
     #[error("host store scope {scope} is quarantined: {cause}")]
     ScopeQuarantined { scope: String, cause: String },
     /// A read across the scopes of some families met poisoned ones: it
-    /// refuses until the realm is reopened. Names each with its cause.
+    /// refuses until they are recovered or the realm is reopened. Names each
+    /// with its cause.
     #[error("{}", PoisonedScopesDisplay(scopes))]
     ScopesPoisoned { scopes: Vec<PoisonedScope> },
     /// A read across the scopes of some families met quarantined ones, and
@@ -323,8 +358,9 @@ impl SpiError {
     /// serve now reads as [`RuntimeStoreError::Unavailable`], and
     /// data that does not decode or fails the host's own integrity check as
     /// [`RuntimeStoreError::Corrupt`], so a reader can tell a refusal that
-    /// lasts until the realm reopens and an outage a later read may get past
-    /// from state that needs a repair. A read that changed memory commits
+    /// lasts until the realm reopens or its scope is recovered, and an
+    /// outage a later read may get past, from state that needs a repair. A
+    /// read that changed memory commits
     /// like a write, and a batch it left unsettled answers its typed stop, as
     /// a write's does ([`Self::into_write`]).
     #[must_use]
@@ -341,8 +377,9 @@ impl SpiError {
         }
     }
 
-    /// The typed error a read and a write both answer: a refusal until the
-    /// realm is reopened ([`Self::into_refusal`]), or a batch left unsettled
+    /// The typed error a read and a write both answer: the refusal of a
+    /// poisoned realm or of a poisoned or quarantined scope
+    /// ([`Self::into_refusal`]), or a batch left unsettled
     /// when its fence window closed or its retry budget ran out. Any other
     /// error comes back unchanged.
     fn into_typed(self) -> Result<RuntimeStoreError, Self> {
@@ -362,17 +399,30 @@ impl SpiError {
         }
     }
 
-    /// The typed refusal a poisoned realm or scope answers until the realm
-    /// is reopened, and a quarantined scope until it is repaired in the
+    /// The typed refusal a poisoned realm answers until it is reopened, a
+    /// poisoned scope until it is recovered or the realm is reopened, and a
+    /// quarantined scope until it is repaired in the
     /// store and the realm is reopened: [`RuntimeStoreError::RealmRefused`]
     /// for a realm that lost its fence, [`RuntimeStoreError::ScopeRefused`]
-    /// naming each poisoned or quarantined scope the call needs. Any other
-    /// error comes back unchanged.
+    /// naming each poisoned or quarantined scope the call needs. A call
+    /// through a handle of an earlier writer generation answers
+    /// [`RuntimeStoreError::ScopeRefused`] too, naming the scope and the two
+    /// generations. Any other error comes back unchanged.
     fn into_refusal(self) -> Result<RuntimeStoreError, Self> {
         match self {
             Self::RealmPoisoned(cause) => Ok(RuntimeStoreError::RealmRefused { cause }),
             Self::ScopePoisoned { scope, cause } => Ok(RuntimeStoreError::ScopeRefused {
                 scopes: vec![RefusedScope::new(scope, cause)],
+            }),
+            Self::StaleGeneration {
+                scope,
+                held,
+                current,
+            } => Ok(RuntimeStoreError::ScopeRefused {
+                scopes: vec![RefusedScope::of_stale_handle(
+                    scope,
+                    format!("the handle holds generation {held} and the scope is at {current}"),
+                )],
             }),
             Self::ScopeQuarantined { scope, cause } => Ok(RuntimeStoreError::ScopeRefused {
                 scopes: vec![RefusedScope::of_quarantined(scope, cause)],

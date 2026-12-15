@@ -332,7 +332,7 @@ mod tests {
         };
         check(|page| page.mob_id = MobId::from("other"));
         check(|page| {
-            page.desired[0].content_sha256 = Some(InstructionContentDigest::for_body("old"))
+            page.desired[0].content_sha256 = Some(InstructionContentDigest::for_body("old"));
         });
         check(|page| page.desired[0].target = OperatorInstructionTarget::Mob);
         check(|page| {
@@ -344,10 +344,10 @@ mod tests {
         check(|page| page.members[0].agent_identity = AgentIdentity::from("other"));
         check(|page| page.desired[0].slot = instruction_slot("other").expect("other slot"));
         check(|page| {
-            page.members[0].slots[0].slot = instruction_slot("other").expect("other slot")
+            page.members[0].slots[0].slot = instruction_slot("other").expect("other slot");
         });
         check(|page| {
-            page.members[0].slots[0].desired.revision = InstructionRevision::new(4).expect("later")
+            page.members[0].slots[0].desired.revision = InstructionRevision::new(4).expect("later");
         });
         check(|page| page.members[0].slots[0].state = MemberInstructionSlotState::Effective);
         check(|page| page.members[0].residency = MemberInstructionResidency::Unborn);

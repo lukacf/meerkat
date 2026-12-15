@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   **Check handoffs** shows visible holders and dependencies alongside
   recorded acceptance and outcomes. When the team reports it is idle,
   review unanswered offers and unresolved dependencies from the warning.
+  The work orders guide shows how to delegate a check under an existing
+  item. A message alone creates no order for this view to inspect.
 - Open **Coordination** in **Today** to compare one agent’s observed tool
   calls across intervals and see where instruction changes were recorded.
   Check how many timed calls and measured turns contributed to each total.

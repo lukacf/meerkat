@@ -132,9 +132,14 @@ them.
 
 ### Changed
 
-- Collaboration guidance now distinguishes FYIs from handoffs, asks for
-  explicit acceptance and discourages repeated peer lookups, status polls
-  and redundant replies. Required acknowledgements and approvals still apply.
+- Delayed cleanup after a session reload now unregisters only the original
+  registration. It leaves the replacement in place even when both have
+  the same operation epoch.
+
+- Collaboration guidance points agents to existing orders or
+  `workgraph_order_offer` for tracked assignments. It distinguishes an FYI,
+  acceptance and execution, and discourages repeated peer lookups, status
+  polls and redundant replies. Required acknowledgements and approvals still apply.
 - Over a host store, the refusal in the fourth of the five points a reader
   of a session can rely on (0.9.23, "a read of a session no longer waits
   for a save of that session") can end without a reopen: after a save that

@@ -5,17 +5,12 @@
   "status": "Stable inputs of the next Linux target. forge-release.py does not read this file; the Linux target in forge-release-inputs.json changes only when every pending input is final.",
   "files": {
     "guide/rpc_gateway": {
-      "url": "https://github.com/lukacf/meerkat/releases/download/meta-v0.9.23/meta-rpc-gateway-0.9.23-x86_64-unknown-linux-gnu.tar.gz",
-      "archive_size": 146278035,
-      "archive_sha256": "a1fccbd7edeaa009f888a90ca82f3d8ec589d071fb7816c219543f8e87939ffe",
+      "url": "https://github.com/lukacf/meerkat/releases/download/meta-v0.9.24/meta-rpc-gateway-0.9.24-x86_64-unknown-linux-gnu.tar.gz",
+      "archive_size": 145804674,
+      "archive_sha256": "5da3b608789d5555498f612c55d7b447ec2900beedf19614a7d5d00830c07357",
       "member": "rpc_gateway",
-      "size": 637575216,
-      "sha256": "36a26ea3b80bf19c6bbf3f7341a0d68ff961f274ce6d42675b73ad134df7a4ae"
-    },
-    "guide/meerkat_meta-0.9.23-py3-none-any.whl": {
-      "url": "https://files.pythonhosted.org/packages/37/a1/c3005ae6cf56d8714a6ac03b54ad9caf845feb55914bb8bf5ffb64ef71ce/meerkat_meta-0.9.23-py3-none-any.whl",
-      "size": 345037,
-      "sha256": "9dfcb7ec78de2fc827af8a85a2e29b7f89a8e77e7535eeda36d11ebd69b8eddd"
+      "size": 639359800,
+      "sha256": "de7eac31e5808e5d0ad73cd01921d1ccbf8b7eb9cf75a2c555a264c44f439e9a"
     },
     "native/collection/evidence.json": {
       "url": "https://github.com/lukacf/meerkat-meta/releases/download/forge-native-v0.3.1/forge-service-host-0.3.1-linux-x86_64.evidence.json",
@@ -105,11 +100,16 @@
       "url": "https://github.com/lukacf/meerkat/releases/download/connect-v0.9.10/source-manifest.json",
       "size": 674503,
       "sha256": "e411b67a9b45370468e04ca62584e1b34d6dd3e1ce14601f31db01ecf2ea6095"
+    },
+    "guide/meerkat_meta-0.9.24-py3-none-any.whl": {
+      "url": "https://files.pythonhosted.org/packages/39/e8/92b8292a48b52de5bccd2380f6331f69a3186800f964577391d21bf32fe9/meerkat_meta-0.9.24-py3-none-any.whl",
+      "size": 346586,
+      "sha256": "e6f4ed870b0b24078739e3c5bf6348e93e65cf57be3a295d981cd7e9628c039a"
     }
   },
   "pending_files": {},
   "gateway": "guide/rpc_gateway",
-  "guide_sdk": "guide/meerkat_meta-0.9.23-py3-none-any.whl",
+  "guide_sdk": "guide/meerkat_meta-0.9.24-py3-none-any.whl",
   "ordinary_gateway": "ordinary/rpc_gateway",
   "native_programs": {
     "collection": {

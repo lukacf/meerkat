@@ -211,11 +211,20 @@ shows each set to people as one card in the [Console](/guides/console#question-s
 in the inbox and in the asking agent's conversation. The call returns to the
 agent at once; the answers reach it later as an input of their own.
 
-A question set is not a gating request. It is a durable decision of kind
-`ask_user.questions`, so it survives a restart, it ends at its deadline (the
-tool's `timeout_seconds`, one hour by default), and its result is delivered
-to the asking agent once. It is not part of `meta/gating/pending`; the open
-sets are read with [`meta/gating/questions`](/api/rpc#meta%2Fgating%2Fquestions).
+A question set is a durable decision of kind `ask_user.questions`. It survives
+restart. The agent sets the deadline with `timeout_seconds` (one hour by
+default). Read open sets with
+[`meta/gating/questions`](/api/rpc#meta%2Fgating%2Fquestions), not
+`meta/gating/pending`.
+
+**Timeouts on an idle gateway.** In Meta 0.9.24, an unanswered question set
+or an unacknowledged alert can remain open past its deadline until unrelated
+activity wakes the member decision driver. The agent's `timed_out` input can
+therefore arrive late. On main after 0.9.24, a running gateway processes
+these deadlines and sends the timeout result to the requesting agent without
+waiting for another request. The deadline is not a guarantee of when the
+agent will run. This change does not affect approval requests: their expiry
+is still checked lazily by gating operations.
 
 - **Who may answer.** On the Console, a signed-in person with `gating.decide`
   who can view the asking agent. The person comes from the connection, as
@@ -380,12 +389,12 @@ recorded nowhere and tells the agent nothing; the acknowledgement is the
 signed-in person's own request, and the decision keeps who gave it, the
 digest of what they were shown and the time the gateway took it.
 
-An alert is a durable decision of kind `alert_user.alert`, beside the
-question sets' kind, so it survives a restart, it ends at its deadline (one
-hour by default) and its result is delivered to the raising agent once. It is
-not part of `meta/gating/pending` and not part of `meta/gating/questions`;
-the open alerts are read with
-[`meta/gating/alerts`](/api/rpc#meta%2Fgating%2Falerts).
+An alert is a durable decision of kind `alert_user.alert`. It survives
+restart. The default deadline is one hour. An unacknowledged alert has the
+same [idle gateway timeout behavior as a question set](#question-sets),
+including the possible delay in 0.9.24. Read open alerts with
+[`meta/gating/alerts`](/api/rpc#meta%2Fgating%2Falerts), not
+`meta/gating/pending` or `meta/gating/questions`.
 
 - **What the agent learns.** One input, keyed by the alert's id:
   `acknowledged` with the time of the acknowledgement, `timed_out` (nobody

@@ -1,0 +1,226 @@
+---
+title: "The Console over MCP"
+description: "Enable the Console MCP endpoint, generate a personal access token and use a client to send an agent a message and follow its reply."
+icon: "plug"
+---
+
+*Mirrored from Meerkat Meta main at [627d548b0e54](https://github.com/lukacf/meerkat/commit/627d548b0e54ed6588e050afdd61596471afdf78) on 2026-12-15; Meta version 0.9.24 at that commit.*
+
+Starting with 0.9.24 you can connect a Model Context Protocol client to
+`POST /console/mcp` on a gateway's Console listener. A personal access
+token lets your client identify you, discover agents, send a message and
+read the reply. The Console checks your permissions on each operation.
+[Approvals](#approvals-and-other-console-operations) stay in the Console.
+
+## Switch it on
+
+By default the route is absent. Enable it only for callers you would allow
+to use the Console. In particular, **an open Console also opens the MCP
+endpoint to anyone who can reach the listener**.
+
+| You launch | Ask with |
+|------------|----------|
+| `rpc_gateway` through the Python SDK | `Meta.builder().console_mcp()` |
+| `rpc_gateway` through the TypeScript SDK | `Meta.builder().consoleMcp()` |
+| `rpc_gateway` yourself | `runtime_options.console_mcp: true` in `meta/init` |
+| `meta_gateway` | `console_mcp: true` in the `meta/init` params, or `META_CONSOLE_MCP=true` |
+| A Rust host that builds the runtime | `UnifiedRuntimeBuilder::console_mcp(true)`, or `UnifiedRuntime::serve_console_mcp(true)` before it builds its Console router |
+
+The gateways read the option in different places. Sending `console_mcp` at
+the top level to `rpc_gateway` fails. Use `runtime_options.console_mcp`.
+
+Check for `console_mcp` in the `feature_capabilities` of `meta/capabilities`
+over stdio or the Console before giving the URL to a client. Older versions
+of `rpc_gateway` reject the unknown option. Older versions of
+`meta_gateway` ignore it.
+
+```python
+runtime = await Meta.builder().mob("mob.toml").console_mcp().build()
+capabilities = await runtime.mob_handle().capabilities()
+assert supports_console_mcp(capabilities)
+print(runtime.console_mcp_url)   # http://127.0.0.1:<port>/console/mcp
+```
+
+```typescript
+const runtime = await Meta.builder().mob("mob.toml").consoleMcp().build();
+const capabilities = await runtime.mobHandle().capabilities();
+assert(supportsConsoleMcp(capabilities));
+console.log(runtime.consoleMcpUrl); // http://127.0.0.1:<port>/console/mcp
+```
+
+Both SDKs return the gateway's public address (`http_public_base_url`
+when configured) with `/console/mcp` appended.
+
+## Credentials
+
+### Generate a personal token
+
+1. Open the gateway's own Console over HTTPS or on loopback. Sign in
+   with a personal account. A shared account, service identity, open
+   Console, read-only Console or another gateway's page cannot issue a
+   personal token.
+2. Open your identity menu. Choose **Personal MCP token**, then
+   **Generate token**. Copy it before closing the menu. Only the issuance
+   response contains the token. If you lose it, choose **Revoke token**
+   first, then generate another.
+3. Use the displayed URL with a Streamable HTTP client and put the
+   token in its secret store. Send `Authorization: Bearer <token>` on
+   each request. Keep it out of URLs, prompts and source files.
+4. Call `meta_whoami` and `meta_list_agents`. To send a message, pass
+   `identity` and `content` to `meta_send_message`. Match its
+   `interaction_id` to the reply in `meta_read_timeline`.
+
+These are the four tools a personal token can call. Each operation uses your
+current Console permissions. The token cannot create another token, manage
+schedules, approve requests or authenticate a regular Console RPC. The
+gateway stores a digest and the verified login identity in memory. Only
+one token per person is active on this Console. A new token replaces the
+previous one. The earlier of your login expiry and one hour ends it, as
+does revoking it, signing out through the Console, revoking the login or
+restarting the gateway.
+
+The Console offers this control for a gateway that advertises
+`console_mcp_personal` and requires sign-in. Issuance requires a verified
+personal login with a subject and expiry. OIDC uses personal accounts
+by default. A JWT sign-in front defaults to shared accounts. Set
+`auth_config.accounts` to `"personal"` only when each subject identifies
+one person.
+
+The stock Console sends the browser's same-origin credentials. Your
+sign-in proxy must verify that session and forward the signed-in
+operator's bearer header to `POST /console/mcp/token` just as it does
+for `POST /console/rpc`. Enforce origin and CSRF checks at the proxy.
+For `POST /console/mcp`, preserve the client's own bearer header.
+Direct both requests to the same gateway instance.
+
+### Existing Console credentials
+
+A client can also use an existing Console sign-in or service credential.
+Send it in the `Authorization: Bearer <token>` header. The Console applies
+its usual authentication and access rules. An expired or revoked login
+loses access here too. A bearer token in the URL is insufficient. A
+request without valid credentials to a protected endpoint receives
+`401` with `WWW-Authenticate: Bearer` before the gateway reads its body.
+
+The Console's [host checks](/meta/guides/console#authentication) apply to MCP.
+An open Console refuses requests naming an unserved host with
+`403 host_not_served`. The [listed gateway rules](/meta/guides/authentication#a-console-page-of-another-gateway)
+apply to `/console/mcp` just as they do to `/console/rpc`. A listed
+origin uses the sign-in in front of the gateway and receives
+`403 remote_reach_refused` while access control is off. The token
+management endpoint does not allow listed origins.
+
+## The protocol
+
+Use MCP Streamable HTTP. Each request sends one JSON-RPC message by
+`POST` with `Content-Type: application/json` and an `Accept` header
+covering both `application/json` and `text/event-stream`. The endpoint
+returns JSON. Every request authenticates independently. There is no
+MCP session ID or event stream to resume.
+
+`initialize` selects the client's requested revision when supported and
+the newest supported revision otherwise. Only tools are available.
+Calling a Console method directly as a JSON-RPC method returns `-32601`.
+Other HTTP methods return `405`. An unsupported content type returns
+`415`, a missing host returns `400` and a body over 2 MiB returns `413`.
+
+## The tools
+
+Existing Console credentials support six read tools and five write tools.
+Personal tokens allow only the [four tools above](#generate-a-personal-token).
+See the [RPC reference](/meta/api/rpc) for each method's parameters.
+
+| Tool | What it does | Console method | Arguments |
+|------|--------------|----------------|-----------|
+| `meta_whoami` | Show your principal, authentication method and permissions | `meta/console/whoami` | none |
+| `meta_list_agents` | The agents of the gateway's launch mob that this Console shows the caller | `meta/console/list_identities` | none |
+| `meta_agent_status` | One agent's record and the agents it is wired to | `meta/console/inspect_identity` | `identity`, optional `mob_id` |
+| `meta_read_timeline` | Read messages, replies and activity on the timeline | `meta/console/query_timeline` | optional `identity`, `conversation_id`, `mode`, `after`, `before`, `limit`, `mob_id`, `mobs` |
+| `meta_list_schedules` | One agent's console schedules and the other schedules that target it | `meta/schedule/list` | `identity`, optional `mob_id` |
+| `meta_list_pending_approvals` | The actions that wait for a person's approval | `meta/gating/pending` | optional `mobs` |
+| `meta_send_message` | Send one agent a message as the caller | `meta/console/send` | `identity`, `content`, optional `idempotency_key`, `mob_id` |
+| `meta_create_schedule` | Define a message the Console sends one agent later, as the caller | `meta/schedule/create` | `identity`, `content`, `trigger`, optional `name`, `mob_id` |
+| `meta_pause_schedule` | Pause a console schedule | `meta/schedule/pause` | `identity`, `schedule_id`, optional `mob_id` |
+| `meta_resume_schedule` | Resume a paused console schedule, as the caller | `meta/schedule/resume` | `identity`, `schedule_id`, optional `expected_revision`, `take_over_sender`, `mob_id` |
+| `meta_delete_schedule` | Delete a console schedule | `meta/schedule/delete` | `identity`, `schedule_id`, optional `mob_id` |
+
+Use `mob_id` to address an agent in a particular mob. The default is the
+launch mob. `meta_list_agents` lists only that mob's agents. Obtain names
+and IDs for other mobs separately. `meta_whoami` always describes the
+same caller.
+
+With `mobs: "*"`, `meta_list_pending_approvals` and `meta_read_timeline`
+cover every mob the caller can address. Omit `mob_id` and `identity`
+when using this selector.
+
+The six reads advertise `readOnlyHint: true`. Write tools leave
+`destructiveHint` unspecified, so clients should treat writes as
+potentially destructive. `meta_send_message` also advertises
+`openWorldHint: true` because the agent can act on your message.
+
+A [read-only Console](/meta/reference/configuration#consolepolicy) lists only
+reads. An explicit write attempt with existing Console credentials
+returns a Console error with `data.kind` set to `read_only`. Schedule
+changes and refusals appear in the Console's audit log.
+
+### What a tool answers
+
+Successful tool calls put the Console result under `result`.
+
+```json
+{
+  "content": [{ "type": "text", "text": "{\"result\":{...}}" }],
+  "structuredContent": { "result": { "...": "..." } },
+  "isError": false
+}
+```
+
+If the Console refuses a call, the client receives its error code, message
+and optional data. A permission refusal looks like this.
+
+```json
+{
+  "content": [{ "type": "text", "text": "{\"error\":{...}}" }],
+  "structuredContent": {
+    "error": { "code": -32030, "message": "...", "data": { "kind": "access_denied" } }
+  },
+  "isError": true
+}
+```
+
+Clients that read only text get the same JSON as `structuredContent`.
+Match on `code` and `data` using the [RPC reference](/meta/api/rpc).
+[Access control](/meta/concepts/access-control) governs what the Console
+can disclose about agents you cannot see.
+
+Unknown tools and calls outside a personal token's scope return the
+protocol error `-32602` before dispatch to the Console. These do not
+create Console audit entries.
+
+### Sending a message
+
+`meta_send_message` records your message on the Console timeline.
+You see "You asked Router through MCP" for a message to Router. Others
+see your name. The endpoint always sets `origin` to `mcp`. It defaults
+`origin_kind` to `operator`. The Console accepts `operator` and
+`operator_probe` and rejects internal kinds.
+
+The tool returns an `interaction_id` when the Console accepts the
+message. Read `meta_read_timeline` until a completed reply matches
+that ID. Supply an `idempotency_key` and reuse it on retries to avoid
+sending twice. Without a key each call creates a separate send.
+
+### Schedules
+
+With existing Console credentials you can create, pause, resume and
+delete schedules. A schedule sends as its creator and appears in the
+Console's [schedule list](/meta/guides/console#schedules).
+
+## Approvals and other Console operations
+
+A client using existing Console credentials can list pending approvals.
+Decide them in the Console. No tool exposes `meta/gating/decide`,
+`meta/memory/quarantine/decide` or `meta/workgraph/goal/confirm`.
+Managing agents and access, changing topology, writing to WorkGraph,
+using the memory panel, voice, MCP Apps and uploads also stay in the
+[Console](/meta/guides/console).

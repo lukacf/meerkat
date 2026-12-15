@@ -1276,27 +1276,26 @@ impl MobOpsAdapter {
         successor_registry: Arc<dyn OpsLifecycleRegistry>,
     ) -> Result<PreparedSessionRegistryRebind, MobError> {
         let member_key = MemberOpsKey::Session(child_session_id.clone());
-        let mut bindings = self
-            .member_bindings
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let current = bindings.active.get_mut(&member_key).ok_or_else(|| {
+        // A successor's listing may wait. Keep the bindings available to the
+        // mob actor, then compare the entire binding again before installing.
+        let copied = self.binding_for_key(&member_key).ok_or_else(|| {
             MobError::Internal(format!(
                 "operation-registry binding for session '{child_session_id}' disappeared during durability-reload recovery"
             ))
         })?;
-        if current.binding_id != expected.binding_id
-            || current.owner_bridge_session_id != expected.owner_bridge_session_id
-            || !Arc::ptr_eq(&current.registry, &expected.registry)
-            || current.display_name.is_some()
-            || current.operation_source != OperationSource::session_child(child_session_id.clone())
-            || current.exact_operation_id.is_some()
-        {
-            return Err(MobError::Internal(format!(
+        let changed = || {
+            MobError::Internal(format!(
                 "operation-registry binding for session '{child_session_id}' changed during durability-reload recovery"
-            )));
+            ))
+        };
+        if copied.binding_id != expected.binding_id
+            || copied.owner_bridge_session_id != expected.owner_bridge_session_id
+            || !Arc::ptr_eq(&copied.registry, &expected.registry)
+            || !copied.is_generic_session_child(child_session_id)
+        {
+            return Err(changed());
         }
-        if current.provision_claim.is_some() {
+        if copied.provision_claim.is_some() {
             return Err(MobError::Internal(format!(
                 "operation-registry binding for session '{child_session_id}' still has an exact provision claim during durability-reload recovery"
             )));
@@ -1304,14 +1303,14 @@ impl MobOpsAdapter {
         let successor_operations = successor_registry
             .list_operations()
             .map_err(|error| MobError::Internal(error.to_string()))?;
-        let exact_operation_present = successor_operations
-            .iter()
-            .any(|snapshot| snapshot.id == expected.operation_id);
+        let exact_operation_present = successor_operations.iter().any(|snapshot| {
+            snapshot.id == expected.operation_id
+                && snapshot.owner_session_id == copied.owner_bridge_session_id
+                && Self::snapshot_matches_binding(&copied, snapshot)
+        });
         let competing_active = successor_operations.iter().any(|snapshot| {
             snapshot.id != expected.operation_id
-                && snapshot.kind == OperationKind::MobMemberChild
-                && snapshot.operation_source
-                    == Some(OperationSource::session_child(child_session_id.clone()))
+                && Self::snapshot_matches_binding(&copied, snapshot)
                 && !Self::snapshot_is_terminal(snapshot)
         });
         if !exact_operation_present || competing_active {
@@ -1319,6 +1318,15 @@ impl MobOpsAdapter {
                 "operation-registry successor for session '{child_session_id}' does not preserve the exact recovered operation identity"
             )));
         }
+        let mut bindings = self
+            .member_bindings
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = bindings
+            .active
+            .get_mut(&member_key)
+            .filter(|binding| binding.is_as_copied(&copied))
+            .ok_or_else(changed)?;
         let prior_registry = Arc::clone(&current.registry);
         current.registry = Arc::clone(&successor_registry);
         Ok(PreparedSessionRegistryRebind {
@@ -6233,6 +6241,148 @@ mod tests {
             adapter.capture_session_binding_witness(&session_id),
             Some(rebound)
         );
+    }
+
+    async fn reload_rebind_fixture() -> (
+        Arc<MobOpsAdapter>,
+        SessionId,
+        ReloadRequiredSessionOpsBindingWitness,
+        OperationSpec,
+    ) {
+        let adapter = Arc::new(MobOpsAdapter::new());
+        let child = SessionId::new();
+        adapter
+            .bind_session_registry(
+                child.clone(),
+                child.clone(),
+                Arc::new(RuntimeOpsLifecycleRegistry::new()),
+            )
+            .unwrap();
+        let id = adapter
+            .mark_member_provisioned(&child, "mob/member/reload")
+            .await
+            .unwrap();
+        let ReloadRequiredSessionBindingCapture::Witnessed(witness) = adapter
+            .capture_reload_required_session_binding_witness(&child)
+            .unwrap()
+        else {
+            panic!("the binding must name the published operation");
+        };
+        let spec = OperationSpec {
+            id,
+            kind: OperationKind::MobMemberChild,
+            owner_session_id: child.clone(),
+            display_name: "mob/member/reload".into(),
+            source_label: "mob_member".into(),
+            operation_source: Some(OperationSource::session_child(child.clone())),
+            child_session_id: Some(child.clone()),
+            expect_peer_channel: true,
+        };
+        (adapter, child, witness, spec)
+    }
+
+    fn reload_successor(spec: OperationSpec) -> RuntimeOpsLifecycleRegistry {
+        let registry = RuntimeOpsLifecycleRegistry::new();
+        let id = spec.id.clone();
+        registry.register_operation(spec).unwrap();
+        registry.provisioning_succeeded(&id).unwrap();
+        registry
+    }
+
+    #[tokio::test]
+    async fn reload_rebind_checks_kind_source_and_owner_even_when_the_id_matches() {
+        let (adapter, child, witness, spec) = reload_rebind_fixture().await;
+        let original = adapter.capture_session_binding_witness(&child).unwrap();
+        let peer = SessionId::new();
+        let cases = [
+            OperationSpec {
+                kind: OperationKind::BackgroundToolOp,
+                ..spec.clone()
+            },
+            OperationSpec {
+                operation_source: Some(OperationSource::session_child(peer.clone())),
+                child_session_id: Some(peer.clone()),
+                ..spec.clone()
+            },
+            OperationSpec {
+                owner_session_id: peer,
+                ..spec.clone()
+            },
+        ];
+        for wrong in cases {
+            let candidate = Arc::new(reload_successor(wrong.clone()));
+            let outcome = adapter
+                .prepare_session_registry_rebind_after_reload_discard(&child, &witness, candidate);
+            assert!(
+                outcome.is_err(),
+                "accepted a different operation: {wrong:?}"
+            );
+            assert_eq!(
+                adapter.capture_session_binding_witness(&child).as_ref(),
+                Some(&original)
+            );
+        }
+
+        let exact: Arc<dyn OpsLifecycleRegistry> = Arc::new(reload_successor(spec));
+        adapter
+            .prepare_session_registry_rebind_after_reload_discard(
+                &child,
+                &witness,
+                Arc::clone(&exact),
+            )
+            .expect("an exact live successor may still replace the old registry")
+            .commit();
+        assert!(Arc::ptr_eq(
+            &adapter.binding_registry_for_test(&child).unwrap(),
+            &exact,
+        ));
+    }
+
+    #[tokio::test]
+    async fn reload_rebind_rechecks_the_binding_after_listing_the_successor() {
+        let (adapter, child, witness, spec) = reload_rebind_fixture().await;
+        let original = adapter.capture_session_binding_witness(&child).unwrap();
+        let (entered_tx, entered) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let listing = Arc::new(HeldListing {
+            inner: reload_successor(spec),
+            entered: entered_tx,
+            released: Mutex::new(released),
+        });
+        let preparing = std::thread::spawn({
+            let adapter = Arc::clone(&adapter);
+            let child = child.clone();
+            move || {
+                adapter
+                    .prepare_session_registry_rebind_after_reload_discard(&child, &witness, listing)
+                    .is_err()
+            }
+        });
+        entered.recv_timeout(ROW_BOUND).expect("listing in flight");
+
+        // A replacement may take the binding while the registry is busy.
+        // On failure dropping the sender releases the waiting registry too.
+        assert!(
+            adapter.member_bindings.try_lock().is_ok(),
+            "a registry read held all member bindings"
+        );
+        assert_eq!(
+            adapter
+                .release_session_binding_for_explicit_resume(&child, Some(original))
+                .unwrap(),
+            ExplicitResumeSessionBindingRelease::Cleared,
+        );
+        let replacement: Arc<dyn OpsLifecycleRegistry> =
+            Arc::new(RuntimeOpsLifecycleRegistry::new());
+        adapter
+            .bind_session_registry(child.clone(), child.clone(), Arc::clone(&replacement))
+            .unwrap();
+        release.send(()).unwrap();
+        assert!(preparing.join().unwrap(), "the old witness must be refused");
+        assert!(Arc::ptr_eq(
+            &adapter.binding_registry_for_test(&child).unwrap(),
+            &replacement,
+        ));
     }
 
     #[tokio::test]

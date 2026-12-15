@@ -348,9 +348,12 @@ then settles it by retrying the same batch or by loading the head.
 
 ### How Core Settles A Commit
 
-After `Indeterminate`, Core first loads the head of the batch's first scope:
-when the head names the batch's commit id (for a deleting update, when the
-scope is gone), the batch landed. Otherwise, and after `Unavailable`, Core
+After `Indeterminate`, Core loads the head of the first scope the batch
+writes. A matching version and commit id establish that the whole batch
+landed, including any scopes it deleted. For a batch of deletions alone,
+Core accepts the first scope's absence only while the same writer still
+holds its fence within the self-fence window. Otherwise, and after
+`Unavailable`, Core
 sends the same batch again, with the same commit id (obligation 3), after a
 pause that starts at 100 ms and doubles up to 3.2 s, until the batch lands
 or its retry budget runs out (`SpiRealmConfig::commit_retry_budget`, 30 s by
@@ -848,7 +851,10 @@ The store relies on Core keeping these rules:
   the next version an unacknowledged batch would have written, Core also
   checks the head's `commit_id` against that batch. Another writer can start
   from the same previous version. A different commit id at the expected
-  version keeps the stopped writer from resuming.
+  version keeps the stopped writer from resuming. The listing must also
+  show a consistent outcome for the entire batch. If a batch deletes a
+  binding and records a receipt, the binding's absence alone cannot
+  account for the change. The matching receipt must be present too.
 
 ## How Core Lays Out A Realm
 

@@ -126,6 +126,9 @@ pub(crate) struct Faults {
     pub(crate) grant_reuses_token: u32,
     /// Head loads that answer `Unavailable`.
     pub(crate) load_head_unavailable: u32,
+    /// The next head read meets the test here twice, on arrival and when
+    /// the test lets it observe the store. Further reads pass through.
+    pub(crate) load_head_gate: Option<Arc<tokio::sync::Barrier>>,
     /// Retries of a batch that already landed that answer `Unavailable`
     /// instead of `Ok`.
     pub(crate) landed_retry_unavailable: u32,
@@ -684,12 +687,17 @@ impl HostStore for TestHost {
             kind: scope.kind,
             name: scope.name.as_str().to_string(),
         });
-        {
+        let gate = {
             let mut faults = self.faults();
             if faults.load_head_unavailable > 0 {
                 faults.load_head_unavailable -= 1;
                 return Err(HostStoreError::Unavailable("injected".into()));
             }
+            faults.load_head_gate.take()
+        };
+        if let Some(gate) = gate {
+            gate.wait().await;
+            gate.wait().await;
         }
         if let Some(conflict) = self.conflict_of(scope) {
             return Err(conflict);

@@ -1860,18 +1860,18 @@ impl MeerkatMachine {
 
     async fn cleanup_failed_materialization_claim(
         &self,
-        session_id: &SessionId,
+        registration: &RuntimeSessionRegistrationWitness,
         inserted_by_call: bool,
-        epoch_id: &meerkat_core::RuntimeEpochId,
         claim_id: Option<uuid::Uuid>,
         claim_state: &Arc<std::sync::Mutex<crate::RuntimeActorMaterializationClaimState>>,
     ) {
+        let session_id = registration.session_id();
         if let Some(claim_id) = claim_id {
             if let Err(error) = self
                 .abort_prepared_session_materialization_claim(
                     session_id,
                     claim_id,
-                    Some(epoch_id),
+                    Some(registration.epoch_id()),
                     Some(claim_state),
                     false,
                     super::UnregisterDisposition::KEEP,
@@ -1885,9 +1885,7 @@ impl MeerkatMachine {
                 );
             }
         } else if inserted_by_call
-            && let Err(error) = self
-                .unregister_session_inner_if_epoch(session_id, epoch_id)
-                .await
+            && let Err(error) = self.unregister_rejected_materialization(registration).await
         {
             tracing::warn!(
                 %session_id,
@@ -2648,7 +2646,7 @@ impl MeerkatMachine {
         drop(registration_guard);
         let (
             driver_handle,
-            epoch_id,
+            registration,
             ops_lifecycle,
             cursor_state,
             tool_visibility_owner,
@@ -2666,7 +2664,7 @@ impl MeerkatMachine {
                 )))?;
             (
                 Arc::clone(&entry.driver),
-                entry.epoch_id.clone(),
+                self.registration_for_entry(&session_id, entry),
                 Arc::clone(&entry.ops_lifecycle),
                 Arc::clone(&entry.cursor_state),
                 Arc::clone(&entry.tool_visibility_owner),
@@ -2677,7 +2675,8 @@ impl MeerkatMachine {
                 Arc::clone(&entry.materialization_claim_state),
             )
         };
-        let terminal_supervisor_cleanup_bindings = matches!(
+        let epoch_id = registration.epoch_id().clone();
+            let terminal_supervisor_cleanup_bindings = matches!(
             self.existing_session_runtime_state(&session_id).await,
             Some(RuntimeState::Destroyed)
         ) && self
@@ -2763,9 +2762,8 @@ impl MeerkatMachine {
             );
             drop(mutation_guard);
             self.cleanup_failed_materialization_claim(
-                &session_id,
+                &registration,
                 inserted_by_call,
-                &epoch_id,
                 materialization_claim_id,
                 &materialization_claim_state,
             )
@@ -2826,9 +2824,8 @@ impl MeerkatMachine {
                 );
                 drop(mutation_guard);
                 self.cleanup_failed_materialization_claim(
-                    &session_id,
+                    &registration,
                     inserted_by_call,
-                    &epoch_id,
                     materialization_claim_id,
                     &materialization_claim_state,
                 )
@@ -2886,9 +2883,8 @@ impl MeerkatMachine {
                     );
                     drop(mutation_guard);
                     self.cleanup_failed_materialization_claim(
-                        &session_id,
+                        &registration,
                         inserted_by_call,
-                        &epoch_id,
                         materialization_claim_id,
                         &materialization_claim_state,
                     )
@@ -2929,9 +2925,8 @@ impl MeerkatMachine {
                         );
                         drop(mutation_guard);
                         self.cleanup_failed_materialization_claim(
-                            &session_id,
+                            &registration,
                             inserted_by_call,
-                            &epoch_id,
                             materialization_claim_id,
                             &materialization_claim_state,
                         )
@@ -2996,9 +2991,8 @@ impl MeerkatMachine {
                     );
                     drop(mutation_guard);
                     self.cleanup_failed_materialization_claim(
-                        &session_id,
+                        &registration,
                         inserted_by_call,
-                        &epoch_id,
                         materialization_claim_id,
                         &materialization_claim_state,
                     )
@@ -3016,9 +3010,8 @@ impl MeerkatMachine {
                 );
                 drop(mutation_guard);
                 self.cleanup_failed_materialization_claim(
-                    &session_id,
+                    &registration,
                     inserted_by_call,
-                    &epoch_id,
                     materialization_claim_id,
                     &materialization_claim_state,
                 )
@@ -3039,9 +3032,8 @@ impl MeerkatMachine {
                 );
                 drop(mutation_guard);
                 self.cleanup_failed_materialization_claim(
-                    &session_id,
+                    &registration,
                     inserted_by_call,
-                    &epoch_id,
                     materialization_claim_id,
                     &materialization_claim_state,
                 )
@@ -3068,9 +3060,8 @@ impl MeerkatMachine {
                 );
                 drop(mutation_guard);
                 self.cleanup_failed_materialization_claim(
-                    &session_id,
+                    &registration,
                     inserted_by_call,
-                    &epoch_id,
                     materialization_claim_id,
                     &materialization_claim_state,
                 )
@@ -3131,9 +3122,8 @@ impl MeerkatMachine {
                 );
                 drop(mutation_guard);
                 self.cleanup_failed_materialization_claim(
-                    &session_id,
+                    &registration,
                     inserted_by_call,
-                    &epoch_id,
                     materialization_claim_id,
                     &materialization_claim_state,
                 )
@@ -3220,9 +3210,8 @@ impl MeerkatMachine {
                 );
                 drop(mutation_guard);
                 self.cleanup_failed_materialization_claim(
-                    &session_id,
+                    &registration,
                     inserted_by_call,
-                    &epoch_id,
                     materialization_claim_id,
                     &materialization_claim_state,
                 )

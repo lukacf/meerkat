@@ -21,6 +21,12 @@
   },
   "breaking_changes": [],
   "mob_addressing": {
+    "identity_if_loaded": {
+      "listed_in": "meta/capabilities result.feature_capabilities",
+      "name": "identity_if_loaded",
+      "methods": ["meta/identity/get", "meta/identity/tools", "meta/identity/plan", "meta/identity/update"],
+      "note": "Set only_if_loaded to true to refuse a named team that is no longer loaded. The gateway checks caller access and selects the loaded team without triggering a load. An absent or false flag keeps the normal addressing behaviour. Other values are invalid. The routing_status and resolved_tools reads always require a loaded team. A client requiring this guarantee must see the capability before addressing a hosted team."
+    },
     "note": "A Console of a gateway that hosts more than one mob. A request names the mob it is for; a request that names none is for the launch mob (the mob the gateway's launch names) and is served the bytes of contract v0.5.0. Nothing here adds a method or a route. Two refusal kinds are added, both of the naming of a member (#/mob_addressing/member_mob_id/refusals).",
     "capability": {
       "name": "mob_addressing",
@@ -4373,7 +4379,7 @@
             "required_fields": [
               "identity"
             ],
-            "note": "Requires agent.view for this member of the launch mob."
+            "note": "Requires agent.view for the member in the selected team. An omitted mob_id selects the launch team. This read never loads a hosted team."
           },
           "success": {
             "required_fields": [
@@ -4384,7 +4390,7 @@
             ],
             "note": "Read the session model and any active turn or operation overrides and pending switch. An absent session_provider is unknown."
           },
-          "mob_scope": "launch_mob_only",
+          "mob_scope": "one_mob",
           "member_params": [
             "identity"
           ]
@@ -4397,7 +4403,7 @@
             "required_fields": [
               "identity"
             ],
-            "note": "Requires agent.view for this member of the launch mob."
+            "note": "Requires agent.view for the member in the selected team. An omitted mob_id selects the launch team. This read never loads a hosted team."
           },
           "success": {
             "required_fields": [
@@ -4408,7 +4414,7 @@
             ],
             "note": "The source is live, recorded or no_build_recorded. A recorded build may include record_revision and published_at_ms. Tool names alone do not establish usability."
           },
-          "mob_scope": "launch_mob_only",
+          "mob_scope": "one_mob",
           "member_params": [
             "identity"
           ]

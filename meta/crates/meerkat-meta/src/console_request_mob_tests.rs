@@ -114,6 +114,7 @@ async fn a_console_request_is_served_for_the_mob_the_hosts_resolver_resolves() {
         Some(&resolver),
         &unnamed,
         "meta/list_members",
+        ConsoleMobLoad::MayLoad,
     )
     .await
     .expect("a method that serves one mob resolves");
@@ -131,16 +132,30 @@ async fn a_console_request_is_served_for_the_mob_the_hosts_resolver_resolves() {
     // dispatch the state's values, as a door that asked the resolver to
     // resolve would not.
     for method in HOST_SCOPED_CONSOLE_METHODS {
-        let served = console_request_mob(&state, state_runtime, Some(&resolver), &unnamed, method)
-            .await
-            .expect("a method of the host is served");
+        let served = console_request_mob(
+            &state,
+            state_runtime,
+            Some(&resolver),
+            &unnamed,
+            method,
+            ConsoleMobLoad::MayLoad,
+        )
+        .await
+        .expect("a method of the host is served");
         assert_eq!(served.runtime.mob_id(), &captured_id, "{method}");
         assert!(served.mob_events.is_none(), "{method}");
     }
 
-    let served = console_request_mob(&state, state_runtime, None, &unnamed, "meta/list_members")
-        .await
-        .expect("a door without a resolver serves its state's mob");
+    let served = console_request_mob(
+        &state,
+        state_runtime,
+        None,
+        &unnamed,
+        "meta/list_members",
+        ConsoleMobLoad::MayLoad,
+    )
+    .await
+    .expect("a door without a resolver serves its state's mob");
     assert_eq!(served.runtime.mob_id(), &captured_id);
 
     let absent = NamedMob::from_query(Some("console-door-absent-mob".to_string()));
@@ -150,6 +165,7 @@ async fn a_console_request_is_served_for_the_mob_the_hosts_resolver_resolves() {
         Some(&resolver),
         &absent,
         "meta/list_members",
+        ConsoleMobLoad::MayLoad,
     )
     .await
     .err();
@@ -273,11 +289,18 @@ async fn console_events_handed(
     named: Option<&meerkat_mob::MobId>,
 ) -> ConsoleEventStore {
     let named = NamedMob::from_query(named.map(|mob| mob.as_str().to_string()));
-    console_request_mob(state, runtime, resolver, &named, "meta/list_members")
-        .await
-        .expect("the request's mob resolves")
-        .console_events
-        .expect("the console keeps console events")
+    console_request_mob(
+        state,
+        runtime,
+        resolver,
+        &named,
+        "meta/list_members",
+        ConsoleMobLoad::MayLoad,
+    )
+    .await
+    .expect("the request's mob resolves")
+    .console_events
+    .expect("the console keeps console events")
 }
 
 /// The console's dispatch is handed the console events of the mob its
@@ -2086,6 +2109,7 @@ async fn the_request_door_states_the_served_mob_and_its_hosts_default_mob() {
         Some(&resolver),
         &NamedMob::from_query(Some(second_id.to_string())),
         "meta/schedule/list",
+        ConsoleMobLoad::MayLoad,
     )
     .await
     .expect("the second mob resolves");
@@ -2107,6 +2131,7 @@ async fn the_request_door_states_the_served_mob_and_its_hosts_default_mob() {
             resolver,
             &NamedMob::default(),
             "meta/schedule/list",
+            ConsoleMobLoad::MayLoad,
         )
         .await
         .expect("a request that names no mob is served");
@@ -3244,6 +3269,14 @@ const TOLD_APART_BY_ANOTHER_ROW: &[(&str, &str)] = &[
         "the_consoles_methods_of_the_family_tell_two_mobs_apart",
     ),
     (
+        "meta/identity/resolved_tools",
+        "console_hosted_mobs_tests::session_observations_use_only_the_named_loaded_team",
+    ),
+    (
+        "meta/identity/routing_status",
+        "console_hosted_mobs_tests::session_observations_use_only_the_named_loaded_team",
+    ),
+    (
         "meta/identity/tools",
         "the_consoles_methods_of_the_family_tell_two_mobs_apart",
     ),
@@ -4136,6 +4169,7 @@ async fn a_requests_governance_reads_the_runtime_of_the_mob_it_is_served_for() {
         Some(&resolver),
         &NamedMob::from_query(Some(second_id.to_string())),
         "meta/list_members",
+        ConsoleMobLoad::MayLoad,
     )
     .await
     .expect("the second mob resolves");
@@ -4200,6 +4234,7 @@ async fn a_request_for_a_mob_whose_runtime_governs_sends_is_governed_on_any_cons
         Some(&resolver),
         &NamedMob::from_query(Some(second_id.to_string())),
         "meta/list_members",
+        ConsoleMobLoad::MayLoad,
     )
     .await
     .expect("the second mob resolves");

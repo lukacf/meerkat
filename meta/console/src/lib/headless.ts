@@ -791,6 +791,7 @@ export function createHttpConsoleTransport({
   // caller may address, and every frame and acceptance is handed on under
   // the console's own key for its member.
   const mobs = createConsoleMobAddressing();
+  let identityIfLoaded = false;
   const doorOf = (identity: string | undefined): MemberDoor | null => {
     const named = identity?.trim();
     return named ? mobs.door(named) : null;
@@ -820,11 +821,13 @@ export function createHttpConsoleTransport({
       } catch (error) {
         // A gateway that has no such method has answered: it hosts one mob.
         // Any other failure says nothing of what the gateway hosts.
+        identityIfLoaded = false;
         if (isJsonRpcMethodNotFoundError(error)) mobs.noteFeatures(null);
         throw error;
       }
       const capabilities = normalizeCapabilities(answer);
       mobs.noteFeatures(capabilities.featureCapabilities);
+      identityIfLoaded = capabilities.featureCapabilities?.includes("identity_if_loaded") === true;
       return capabilities;
     },
     whoami,
@@ -999,6 +1002,17 @@ export function createHttpConsoleTransport({
         params = { ...params, ...mobIdParam(doorMob) };
         doorMobId = doorMob;
       }
+      // A member's team can go to sleep after it was listed. Older
+      // gateways cannot promise a check or change will leave it asleep.
+      const sessionRead = spec.method === CONSOLE_RPC_METHODS.identityRoutingStatus ||
+        spec.method === CONSOLE_RPC_METHODS.identityResolvedTools;
+      const loadedOnly = input.automatic && (spec.method === CONSOLE_RPC_METHODS.identityGet ||
+        spec.method === CONSOLE_RPC_METHODS.identityTools || spec.method === CONSOLE_RPC_METHODS.identityPlan ||
+        spec.method === CONSOLE_RPC_METHODS.identityUpdate);
+      if (doorMobId && (sessionRead || loadedOnly)) {
+        if (!identityIfLoaded) throw new Error("The gateway cannot check this team without loading it.");
+        if (loadedOnly) params.only_if_loaded = true;
+      }
       // A list of the host that names agents answers, of the entries agents
       // made, those of the launch mob's agents alone unless it is asked for
       // every mob. It is asked so wherever the gateway judges a request's
@@ -1019,6 +1033,13 @@ export function createHttpConsoleTransport({
           throw error;
         }
         result = await callConsoleRpc<unknown>(baseUrl, LEGACY_INSPECT_IDENTITY_METHOD, params, timeout(), input.signal);
+      }
+      if (doorMobId && sessionRead) {
+        const subject = result as { identity?: unknown; mob_id?: unknown } | null;
+        if (!subject || subject.identity !== params.identity ||
+            (subject.mob_id !== undefined && subject.mob_id !== doorMobId)) {
+          throw new Error("The session observation belongs to another member.");
+        }
       }
       return {
         command: input.command,

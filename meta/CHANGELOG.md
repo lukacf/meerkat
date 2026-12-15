@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- On Windows, a Meta runtime can now start with a valid persistent state
+  directory, save its topology and reopen the same mob after a clean shutdown.
+  Startup could fail while reading its own locked `meta-runtime.lock` or
+  while saving `topology-control.json`. The runtime keeps its exclusive
+  claim throughout startup. It skips the top-level claim file only if empty
+  during the scan. A second runtime still cannot use the directory while
+  the first holds it. An unrelated unreadable file still stops startup,
+  and the error identifies the file.
+
 - An idle gateway could leave an unanswered `ask_user` question set or an
   unacknowledged `alert_user` alert open past its deadline, delaying the
   requesting agent's `timed_out` input until unrelated activity. The gateway

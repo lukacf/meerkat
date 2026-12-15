@@ -1299,6 +1299,7 @@ impl InteractionTerminalPublicationError {
             | crate::RuntimeDriverError::InputTerminalWithoutReceipt { .. }
             | crate::RuntimeDriverError::ScopedResultWithheld { .. }
             | crate::RuntimeDriverError::HostingClaimInvariantViolated { .. }
+            | crate::RuntimeDriverError::ReloadOperationNotKept { .. }
             | crate::RuntimeDriverError::RecoveryRepairBlocked { .. } => Self::Corrupt(detail),
             crate::RuntimeDriverError::ControllerReadinessUnavailable { .. }
             | crate::RuntimeDriverError::ControllerInUse

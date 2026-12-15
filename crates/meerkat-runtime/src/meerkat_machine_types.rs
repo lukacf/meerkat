@@ -1809,6 +1809,13 @@ meerkat_machine_later_runtime_internal_inputs!(
     RunExecutionLifecycle => [
         RecordRecoveryDiscardedCursorInput,
     ],
+    // The reload of a registration records, on the operations registry of
+    // the registration it replaces, each operation that has not ended there
+    // and that the registration in its place does not hold
+    // (`RuntimeOpsLifecycleRegistry::record_operations_left_at_owner_reload`).
+    OperationLifecycle => [
+        RecordOperationLeftAtOwnerReload,
+    ],
 );
 
 macro_rules! meerkat_machine_fieldless_runtime_internal_inputs {

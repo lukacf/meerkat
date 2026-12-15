@@ -770,7 +770,7 @@ pub use meerkat_machine_types::{
 pub use operator_notice::OperatorNoticeState;
 pub use ops_lifecycle::{
     OpsLifecycleConfig, OpsLifecyclePersistenceRequest, PersistedOpsSnapshot,
-    RuntimeOpsLifecycleRegistry,
+    ReloadOperationRefusal, RuntimeOpsLifecycleRegistry,
 };
 pub use queued_input_recall::QueuedInputRecall;
 pub use resumed_run_admission::{

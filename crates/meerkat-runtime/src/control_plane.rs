@@ -90,6 +90,7 @@ impl RunlessTerminalConvergenceError {
             | RuntimeDriverError::InputTerminalWithoutReceipt { .. }
             | RuntimeDriverError::ScopedResultWithheld { .. }
             | RuntimeDriverError::HostingClaimInvariantViolated { .. }
+            | RuntimeDriverError::ReloadOperationNotKept { .. }
             | RuntimeDriverError::RecoveryRepairBlocked { .. }) => Self::Corrupt { context, error },
             error @ (RuntimeDriverError::ControllerReadinessUnavailable { .. }
             | RuntimeDriverError::ControllerInUse

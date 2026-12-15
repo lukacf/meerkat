@@ -164,6 +164,22 @@ pub enum RuntimeDriverError {
         reason: String,
     },
 
+    /// A reload that was asked to keep one operation cannot keep it
+    /// ([`crate::MeerkatMachine::recover_or_discard_reload_required_registration_with_operation_if_current`]
+    /// and the reload entries that take the same request). `refusal` says
+    /// why. No successor registration was published, nothing of the
+    /// registration the reload would have replaced was written once the
+    /// store refused its handle, and the registration still waits for a
+    /// reload. Not retryable as asked: the same request answers the same.
+    /// What changes the answer is the operation's owner asking for the
+    /// reload without that operation, or disposing of the registration.
+    #[error("the reload of session {session_id} cannot keep operation {operation_id}: {refusal}")]
+    ReloadOperationNotKept {
+        session_id: meerkat_core::SessionId,
+        operation_id: meerkat_core::ops_lifecycle::OperationId,
+        refusal: crate::ops_lifecycle::ReloadOperationRefusal,
+    },
+
     /// An input's terminal is not readable yet: its session's durability
     /// degraded while a commit past its deadline still holds the session's
     /// runtime driver. Retryable: the reload settles that commit, and a

@@ -1339,6 +1339,9 @@ impl From<crate::traits::RuntimeDriverError> for LiveBridgeOutcomeBindingError {
             | E::InputTerminalWithoutReceipt { .. }
             | E::ScopedResultWithheld { .. }
             | E::RecoveryRepairBlocked { .. }
+            // A reload's refusal to keep an operation answers the same when
+            // it is asked again.
+            | E::ReloadOperationNotKept { .. }
             // Superseded exact witnesses: a same-state retry is wrong.
             | E::StaleAuthority { .. }
             | E::MaterializationRegistrationNotCurrent { .. }

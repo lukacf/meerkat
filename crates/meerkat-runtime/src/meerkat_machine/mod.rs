@@ -12951,6 +12951,9 @@ pub struct MeerkatMachineShared {
     /// of retaining or fabricating that consumed guard.
     #[cfg(test)]
     test_fail_post_stop_unregister_after_fence: StdMutex<Option<SessionId>>,
+    /// Fail one cold replacement's persistence worker start before publication.
+    #[cfg(test)]
+    test_fail_next_reload_worker_start: std::sync::atomic::AtomicBool,
     /// One-shot fault at the typed DSL apply boundary after generated state
     /// commits but before routed effects settle. This proves callers can
     /// reconcile a committed transition after a recoverable dispatch error.
@@ -15022,6 +15025,8 @@ impl MeerkatMachine {
                 #[cfg(test)]
                 test_fail_post_stop_unregister_after_fence: StdMutex::new(None),
                 #[cfg(test)]
+                test_fail_next_reload_worker_start: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
                 test_fail_next_typed_dsl_post_commit_dispatch: std::sync::atomic::AtomicBool::new(
                     false,
                 ),
@@ -15319,6 +15324,8 @@ impl MeerkatMachine {
                 test_registration_transaction_contention_probe: StdMutex::new(None),
                 #[cfg(test)]
                 test_fail_post_stop_unregister_after_fence: StdMutex::new(None),
+                #[cfg(test)]
+                test_fail_next_reload_worker_start: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 test_fail_next_typed_dsl_post_commit_dispatch: std::sync::atomic::AtomicBool::new(
                     false,

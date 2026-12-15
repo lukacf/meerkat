@@ -2044,6 +2044,42 @@ async fn join_ops_lifecycle_persistence_worker(
     })
 }
 
+/// What a reload asks the registration it builds to keep.
+pub(super) struct ReloadOperationPreservation {
+    /// The operation to keep, as its owner names it.
+    pub(super) request: meerkat_core::OperationRetentionRequest,
+    /// The sealed operations snapshot of the registration the reload
+    /// replaces, when it was not stored: the store refuses that
+    /// registration's handle (its runtime's generation advanced, or its
+    /// scope is still refused), so nothing of that registration is written.
+    /// The registration being built takes the kept operation's record from
+    /// it, and nothing else.
+    pub(super) handed: Option<crate::ops_lifecycle::PersistedOpsSnapshot>,
+}
+
+/// What a reload answers when the registration it builds was not recovered
+/// with the operation it was asked to keep. A refusal to keep the operation
+/// answers [`RuntimeDriverError::ReloadOperationNotKept`], which names the
+/// session, the operation and why it is not kept.
+fn reload_operation_retention_error(
+    session_id: &SessionId,
+    error: crate::ops_lifecycle::OperationRetentionError,
+) -> RuntimeDriverError {
+    match error {
+        crate::ops_lifecycle::OperationRetentionError::Refused {
+            operation_id,
+            refusal,
+        } => RuntimeDriverError::ReloadOperationNotKept {
+            session_id: session_id.clone(),
+            operation_id,
+            refusal,
+        },
+        crate::ops_lifecycle::OperationRetentionError::Lifecycle(error) => {
+            RuntimeDriverError::Internal(error.to_string())
+        }
+    }
+}
+
 /// Seal the operations registry of a registration that is removed from the
 /// session table without an unregister: the one a predecessor settlement
 /// published for its drain, and the one an archive recovered.
@@ -3711,7 +3747,7 @@ impl MeerkatMachine {
         &self,
         session_id: SessionId,
         durable_lifecycle_was_quiescent: bool,
-        operation_preservation: Option<meerkat_core::OperationRetentionRequest>,
+        operation_preservation: Option<ReloadOperationPreservation>,
     ) -> Result<super::PreparedArchiveSessionRegistration, RuntimeDriverError> {
         let mut prepared = self
             .prepare_mechanical_session_registration(session_id, operation_preservation, None)
@@ -3746,7 +3782,7 @@ impl MeerkatMachine {
     async fn prepare_mechanical_session_registration(
         &self,
         session_id: SessionId,
-        operation_preservation: Option<meerkat_core::OperationRetentionRequest>,
+        operation_preservation: Option<ReloadOperationPreservation>,
         placement_witness: Option<&crate::input_state::InteractionTerminalPlacement>,
     ) -> Result<super::PreparedArchiveSessionRegistration, RuntimeDriverError> {
         let hosting_claim = self.grant_registration_hosting(&session_id)?;
@@ -3803,10 +3839,16 @@ impl MeerkatMachine {
             entry.ops_lifecycle = Arc::new(
                 crate::ops_lifecycle::RuntimeOpsLifecycleRegistry::from_recovered_preserving_operation(
                     snapshot,
-                    &preservation,
+                    &session_id,
+                    &preservation.request,
+                    preservation.handed.as_ref(),
                 )
-                .map_err(|error| RuntimeDriverError::Internal(error.to_string()))?,
+                .map_err(|error| reload_operation_retention_error(&session_id, error))?,
             );
+            // This registry replaces the one bound during ordinary cold recovery.
+            entry
+                .ops_lifecycle
+                .bind_session_quiescence_counter(entry.quiescence.clone());
         }
         let ops_lifecycle_persistence_receiver = if self.store.is_some() {
             let (persist_tx, persist_rx) = crate::tokio::sync::mpsc::unbounded_channel::<
@@ -7257,8 +7299,18 @@ impl MeerkatMachine {
     ///
     /// This is recovery disposal, not lifecycle retirement: it persists no
     /// stop, retirement, input abandonment or live lifecycle write, and the
-    /// durable RuntimeStore remains the sole source for the next cold
-    /// registration. A runtime loop that is still attached is detached
+    /// durable RuntimeStore remains the source for the next cold
+    /// registration. One thing crosses from the discarded registration, and
+    /// only when its owner asks for it: the operation a reload is asked to
+    /// keep
+    /// ([`Self::recover_or_discard_reload_required_registration_with_operation_if_current`]).
+    /// While the discarded registration's store handle still writes, its
+    /// sealed operations snapshot is stored through that handle and the next
+    /// registration finds the operation in the store. Once the store refuses
+    /// that handle (the runtime's writer generation advanced, or its scope is
+    /// still refused), nothing of the discarded registration is stored: the
+    /// kept operation's record is handed to the next registration in the
+    /// process. A runtime loop that is still attached is detached
     /// through the session's degraded gate settlement, as a ready-gated
     /// caller that meets the degraded session detaches it: once the mutation
     /// gate is free, the settlement drops the attachment and hard-cancels the
@@ -7276,9 +7328,20 @@ impl MeerkatMachine {
         .await
     }
 
-    /// Reload one exact typed durable operation into the cold successor.
-    /// The opaque registration witness still fences every process-local owner;
-    /// the operation identity only selects durable authority to retain.
+    /// Reload the registration and keep one exact typed operation in the
+    /// cold successor. The opaque registration witness still fences every
+    /// process-local owner; the operation identity only selects the one
+    /// record to keep. The successor finds it in the store, where the
+    /// discarded registration's sealed snapshot is written while that
+    /// registration's store handle still writes, or is handed it in the
+    /// process once the store refuses that handle (see
+    /// [`Self::recover_or_discard_reload_required_registration_if_current`]).
+    ///
+    /// The operation must still be live and match the requested ID, owner
+    /// session, kind and source. The stored row must have the same epoch.
+    /// A mismatch in owner, kind, source or epoch, or an operation that
+    /// ended, returns [`RuntimeDriverError::ReloadOperationNotKept`]. The
+    /// refusal names the operation. No successor is published.
     pub async fn recover_or_discard_reload_required_registration_with_operation_if_current(
         &self,
         witness: &RuntimeSessionRegistrationWitness,
@@ -7720,9 +7783,11 @@ impl MeerkatMachine {
             // Non-terminal operations persist only on terminal transitions,
             // so the exact operation named by a retention request may exist
             // solely in the sealed process registry. Capture its final state
-            // now; it is written to the durable store below (after the
-            // persistence worker drains) so the typed preservation check in
-            // the cold successor reads real durable authority.
+            // now. Below, after the persistence worker drains, it is written
+            // to the durable store while this registration's handle still
+            // writes, so that the typed preservation check in the cold
+            // successor reads it there; once the store refuses that handle,
+            // it is handed to the successor's build instead.
             let sealed_ops_snapshot = match operation_preservation.as_ref() {
                 Some(_) => Some(
                     entry
@@ -7807,32 +7872,52 @@ impl MeerkatMachine {
         if let Some(persistence_worker) = persistence_worker {
             join_ops_lifecycle_persistence_worker(persistence_worker).await?;
         }
-        if let Some(sealed_ops_snapshot) = sealed_ops_snapshot.as_ref() {
-            // Written after the drained worker so this exact sealed snapshot
-            // is the durable state the retention-validating successor loads.
-            // A failed write fails the discard closed; retry re-seals and
-            // re-captures the same registry. The snapshot is the replaced
-            // registration's memory, so it goes through the handle that
-            // registration was built on: a store that keeps writer
-            // generations refuses it once the runtime's generation advanced.
-            let store = replaced_registration_store.handle().ok_or_else(|| {
-                RuntimeDriverError::Internal(
-                    "ReloadRequired operation preservation requires a durable store".to_string(),
-                )
-            })?;
-            store
-                .persist_ops_lifecycle(
-                    &Self::logical_runtime_id(witness.session_id()),
-                    sealed_ops_snapshot,
-                )
-                .await
-                .map_err(|error| {
-                    RuntimeDriverError::Internal(format!(
-                        "failed to persist sealed ops-lifecycle snapshot for session {}: {error}",
-                        witness.session_id()
-                    ))
+        // The sealed snapshot carries the operation the reload is asked to
+        // keep to the registration it builds. It is the replaced
+        // registration's memory, so it is written only through the handle
+        // that registration was built on, and only while that handle still
+        // writes: after the drained worker, so that this exact snapshot is
+        // the durable state the retention-validating successor loads. A
+        // failed write fails the discard closed; retry re-seals and
+        // re-captures the same registry. A write the store comes to refuse
+        // between the asking and the write fails this reload the same way,
+        // and the next one hands the snapshot over.
+        //
+        // Once the store refuses that handle (the runtime's writer
+        // generation advanced when its scope was recovered, or the scope is
+        // still refused), nothing of the replaced registration is written,
+        // through that handle or any other: what the store holds is what a
+        // recovery took, or will take, from the store, and a snapshot read
+        // before that recovery must not replace it. The snapshot is handed
+        // to the successor's build instead, which takes the kept operation's
+        // record from it, and nothing else, onto what it recovers from the
+        // store through its own handle.
+        let handed_ops_snapshot = match sealed_ops_snapshot {
+            Some(sealed_ops_snapshot) => {
+                let store = replaced_registration_store.handle().ok_or_else(|| {
+                    RuntimeDriverError::Internal(
+                        "ReloadRequired operation preservation requires a durable store"
+                            .to_string(),
+                    )
                 })?;
-        }
+                let runtime_id = Self::logical_runtime_id(witness.session_id());
+                if store.refuses_runtime_until_reopen(&runtime_id) {
+                    Some(sealed_ops_snapshot)
+                } else {
+                    store
+                        .persist_ops_lifecycle(&runtime_id, &sealed_ops_snapshot)
+                        .await
+                        .map_err(|error| {
+                            RuntimeDriverError::Internal(format!(
+                                "failed to persist sealed ops-lifecycle snapshot for session {}: {error}",
+                                witness.session_id()
+                            ))
+                        })?;
+                    None
+                }
+            }
+            None => None,
+        };
 
         // From this point every non-clone process owner is settled. The exact
         // teardown slot and surface cleanup handle remain entry-owned, so a
@@ -7914,7 +7999,10 @@ impl MeerkatMachine {
             .prepare_archive_session_registration(
                 witness.session_id().clone(),
                 false,
-                operation_preservation,
+                operation_preservation.map(|request| ReloadOperationPreservation {
+                    request,
+                    handed: handed_ops_snapshot,
+                }),
             )
             .await?;
         let super::PreparedArchiveSessionRegistration {
@@ -8022,12 +8110,33 @@ impl MeerkatMachine {
                 recovered_entry.composition_signal_dispatcher = Some(Arc::clone(dispatcher));
                 recovered_entry.composition_materialization_claim_id = None;
             }
+            // A holder can read the sealed registry without taking the session
+            // map lock. Keep these records private until the replacement is in
+            // the map. A failed worker start drops them before releasing readers.
+            let prior_registry = Arc::clone(&entry.ops_lifecycle);
+            let pending_records = prior_registry
+                .prepare_operations_left_at_owner_reload(&recovered_entry.ops_lifecycle)
+                .map_err(|error| {
+                    RuntimeDriverError::Internal(format!(
+                        "failed to record the operations left at the reload of session {}: {error}",
+                        witness.session_id()
+                    ))
+                })?;
             // The prepared candidate owns only the unstarted receiver until
             // every T/L/M witness has been revalidated. Starting the worker
             // earlier lets a stale-return or cancelled waiter detach its
             // JoinHandle. Spawn at the exact publication point so every
             // started worker is owned by the inserted registration. It is
             // started on the handle the successor was built on.
+            #[cfg(test)]
+            if self
+                .test_fail_next_reload_worker_start
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(RuntimeDriverError::Internal(
+                    "injected reload persistence worker start failure".into(),
+                ));
+            }
             recovered_entry.ops_lifecycle_persistence_worker = match (
                 recovered_entry.registration_store.handle().cloned(),
                 recovered_ops_lifecycle_persistence_receiver,
@@ -8055,10 +8164,9 @@ impl MeerkatMachine {
             // The successor's first use, read where it is published: no one
             // can have adopted it yet.
             let successor_use = recovered_entry.registration_use();
-            (
-                sessions.insert(recovered_session_id, recovered_entry),
-                (successor, successor_use),
-            )
+            let replaced = sessions.insert(recovered_session_id, recovered_entry);
+            pending_records.commit();
+            (replaced, (successor, successor_use))
         };
         // The degraded registration is replaced: its agent binding ends here,
         // while the replacement's mutation interval is still held.

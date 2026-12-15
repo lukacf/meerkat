@@ -2303,6 +2303,183 @@ fn meerkat_agreeing_handoff_replays_preserve_claimed_and_realized_records() {
     }
 }
 
+/// Exercise dispatch from recovered states. A missing operation and an explicit
+/// Absent status are separate refusals. Seed both marker bits independently,
+/// including old marks on closed operations, to catch edits on refusal or replay.
+#[test]
+fn meerkat_owner_reload_records_only_open_operations_and_preserves_every_other_field() {
+    use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
+        MeerkatMachineAuthority as Authority, MeerkatMachineInput as Input,
+        MeerkatMachineMutator as Mutator, MeerkatMachineState as State,
+        MeerkatMachineTransitionError as Error, MeerkatMachineTransitionTrigger as Trigger,
+        MeerkatPhase as Phase, OperationStatus as Status, PreRunPhase, RunId,
+    };
+    use std::collections::BTreeSet;
+
+    const TARGET: &str = "leaving";
+    const PEER: &str = "peer";
+    let kernel = GeneratedMachineKernel::new(meerkat_machine());
+    let machine = MachineId::parse("MeerkatMachine").expect("machine id");
+    let initial = kernel.initial_state().expect("initial state");
+    let marker = field("op_left_at_owner_reload");
+    assert_eq!(
+        initial.fields.get(&marker),
+        Some(&KernelValue::Set(BTreeSet::new()))
+    );
+    assert!(State::default().op_left_at_owner_reload.is_empty());
+
+    let request = KernelInput {
+        variant: input("RecordOperationLeftAtOwnerReload"),
+        fields: BTreeMap::from([(field("operation_id"), KernelValue::String(TARGET.into()))]),
+    };
+    let record = Input::RecordOperationLeftAtOwnerReload {
+        operation_id: TARGET.into(),
+    };
+    let set = |ids: &BTreeSet<String>| {
+        KernelValue::Set(ids.iter().cloned().map(KernelValue::String).collect())
+    };
+    let markers: [&[&str]; 4] = [&[], &[PEER], &[TARGET], &[TARGET, PEER]];
+    let mut accepted = 0;
+    let mut refused = 0;
+    for (name, source) in [
+        ("Initializing", Phase::Initializing),
+        ("Idle", Phase::Idle),
+        ("Attached", Phase::Attached),
+        ("Running", Phase::Running),
+        ("Retired", Phase::Retired),
+        ("Stopped", Phase::Stopped),
+        ("Destroyed", Phase::Destroyed),
+    ] {
+        for (label, status) in [
+            ("missing", None),
+            ("Absent", Some(Status::Absent)),
+            ("Provisioning", Some(Status::Provisioning)),
+            ("Running", Some(Status::Running)),
+            ("Retiring", Some(Status::Retiring)),
+            ("Completed", Some(Status::Completed)),
+            ("Failed", Some(Status::Failed)),
+            ("Aborted", Some(Status::Aborted)),
+            ("Cancelled", Some(Status::Cancelled)),
+            ("Retired", Some(Status::Retired)),
+            ("Terminated", Some(Status::Terminated)),
+        ] {
+            let open = matches!(
+                status,
+                Some(Status::Provisioning | Status::Running | Status::Retiring)
+            );
+            let allow = open && !matches!(source, Phase::Initializing | Phase::Destroyed);
+            for marks in markers {
+                let running = source == Phase::Running;
+                let mut typed = State {
+                    lifecycle_phase: source,
+                    current_run_id: running.then(|| RunId("run".into())),
+                    pre_run_phase: running.then_some(PreRunPhase::Idle),
+                    op_statuses: BTreeMap::from([(PEER.into(), Status::Running)]),
+                    op_progress_counts: BTreeMap::from([(PEER.into(), 17)]),
+                    active_op_count: if open { 2 } else { 1 },
+                    op_left_at_owner_reload: marks.iter().map(|id| String::from(*id)).collect(),
+                    ..State::default()
+                };
+                let mut statuses = BTreeMap::from([(
+                    KernelValue::String(PEER.into()),
+                    named_variant("OperationStatus", "Running"),
+                )]);
+                if let Some(value) = status {
+                    typed.op_statuses.insert(TARGET.into(), value);
+                    statuses.insert(
+                        KernelValue::String(TARGET.into()),
+                        named_variant("OperationStatus", label),
+                    );
+                }
+                let mut state = initial.clone();
+                state.phase = phase(name);
+                state
+                    .fields
+                    .insert(field("op_statuses"), KernelValue::Map(statuses));
+                state.fields.insert(
+                    field("op_progress_counts"),
+                    KernelValue::Map(BTreeMap::from([(
+                        KernelValue::String(PEER.into()),
+                        KernelValue::U64(17),
+                    )])),
+                );
+                state.fields.insert(
+                    field("active_op_count"),
+                    KernelValue::U64(typed.active_op_count),
+                );
+                state
+                    .fields
+                    .insert(marker.clone(), set(&typed.op_left_at_owner_reload));
+                if running {
+                    state.fields.insert(
+                        field("current_run_id"),
+                        option_some(named_string("RunId", "run")),
+                    );
+                    state.fields.insert(
+                        field("pre_run_phase"),
+                        option_some(named_variant("PreRunPhase", "Idle")),
+                    );
+                }
+                let mut authority =
+                    Authority::recover_from_state(typed.clone()).expect("valid recovered state");
+                let mut expected = state.clone();
+                if allow {
+                    typed.op_left_at_owner_reload.insert(TARGET.into());
+                    expected
+                        .fields
+                        .insert(marker.clone(), set(&typed.op_left_at_owner_reload));
+                }
+
+                for attempt in 1..=2 {
+                    let case = format!("{name}, {label}, marks {marks:?}, attempt {attempt}");
+                    let interpreted = kernel.transition(&state, &request);
+                    let native = Mutator::apply(&mut authority, record.clone());
+                    if allow {
+                        accepted += 1;
+                        let outcome = interpreted.unwrap_or_else(|e| panic!("{case}: {e}"));
+                        assert_eq!(
+                            outcome.transition,
+                            transition(&format!("RecordOperationLeftAtOwnerReload{name}")),
+                            "{case}"
+                        );
+                        assert!(outcome.effects.is_empty(), "{case}");
+                        state = outcome.next_state;
+                        let applied = native.unwrap_or_else(|e| panic!("{case}: {e}"));
+                        assert_eq!(
+                            (applied.from_phase, applied.to_phase),
+                            (source, source),
+                            "{case}"
+                        );
+                        assert!(applied.effects().is_empty(), "{case}");
+                    } else {
+                        refused += 1;
+                        assert_eq!(
+                            interpreted,
+                            Err(TransitionRefusal::NoMatchingTransition {
+                                machine: machine.clone(),
+                                phase: phase(name),
+                                trigger: RouteVariantId::Input(request.variant.clone()),
+                            }),
+                            "{case}"
+                        );
+                        assert_eq!(
+                            native,
+                            Err(Error::GuardRejected {
+                                phase: source,
+                                trigger: Trigger::Input(record.variant())
+                            }),
+                            "{case}"
+                        );
+                    }
+                    assert_eq!(state, expected, "{case}");
+                    assert!(authority.state() == &typed, "{case}");
+                }
+            }
+        }
+    }
+    assert_eq!((accepted, refused), (120, 496));
+}
+
 /// Destroy in every live phase, for every runtime binding the state
 /// invariants admit (a fence without a runtime id is not a state). A destroyed
 /// runtime is announced with its id and its fence. With either absent there

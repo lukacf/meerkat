@@ -1601,6 +1601,62 @@ fn meerkat_recovery_discarded_cursor_input_members_follow_every_published_varian
     );
 }
 
+/// MeerkatMachine's record of an operation that the reload of its owner's
+/// registration left behind is appended after every published member. Its
+/// input stands after `RecordRecoveryDiscardedCursorInput`, the last input
+/// 0.9.23 published, which keeps index 464 in `Input` and `InputKind`. Its
+/// five arms stand after `ObserveLiveProviderTurnStartedOverHeldTurnRunning`,
+/// the last `TransitionId` variant 0.9.23 published, which keeps index 3275,
+/// next to each other and in declared order. So no published discriminant
+/// moves. The row names no member that is not published: such members may
+/// stand between the published ones and these.
+#[test]
+fn meerkat_operation_left_at_owner_reload_members_follow_every_published_variant() {
+    let rendered = render_machine_kernel_module(&meerkat_machine());
+    for list in ["Input", "InputKind"] {
+        let inputs = enum_variant_names(&rendered, list);
+        // The last input 0.9.23 published.
+        let published_last = inputs
+            .iter()
+            .position(|variant| variant == "RecordRecoveryDiscardedCursorInput")
+            .expect("the last published input is a rendered variant");
+        assert_eq!(
+            published_last, 464,
+            "the last input 0.9.23 published keeps its index in `{list}`"
+        );
+        let record = inputs
+            .iter()
+            .position(|variant| variant == "RecordOperationLeftAtOwnerReload")
+            .expect("the left operation's input is a rendered variant");
+        assert!(
+            record > published_last,
+            "the left operation's input stands after the last input 0.9.23 published in `{list}`"
+        );
+    }
+    let variants = transition_id_variants(&rendered);
+    let index = |name: &str| {
+        variants
+            .iter()
+            .position(|variant| variant == name)
+            .expect("the named variant is a rendered TransitionId variant")
+    };
+    // The last TransitionId variant 0.9.23 published.
+    let published_last = index("ObserveLiveProviderTurnStartedOverHeldTurnRunning");
+    assert_eq!(published_last, 3275);
+    let arms = ["Idle", "Attached", "Running", "Retired", "Stopped"]
+        .map(|phase| format!("RecordOperationLeftAtOwnerReload{phase}"));
+    let first = index(&arms[0]);
+    assert!(
+        first > published_last,
+        "the left operation's arms stand after the last variant 0.9.23 published"
+    );
+    assert_eq!(
+        variants[first..first + arms.len()].to_vec(),
+        arms.to_vec(),
+        "the left operation's arms stand next to each other, in declared order"
+    );
+}
+
 /// The evidence a switch request carries about its target and the reasoning
 /// effort level the session holds has exactly these five values, in this
 /// order: `Refused` denies, the other four admit. The switch arms name the

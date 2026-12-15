@@ -3288,9 +3288,11 @@ async fn run_pre_boundary_step_test_gate(session_id: &SessionId) {
     }
 }
 
-/// Test hook: the next durability reload the turn-finalization boundary of a
-/// session's disposal asks for answers the runtime's repair-blocked refusal,
-/// once.
+/// Test hooks for the durability reload the turn-finalization boundary of a
+/// session's disposal asks for: the next one answers the runtime's
+/// repair-blocked refusal, once; or its answer is replaced, once, by the
+/// runtime's refusal to keep the session's operation, for the reason the
+/// row names.
 #[cfg(test)]
 pub(crate) mod disposal_reload_test_hooks {
     use meerkat_core::types::SessionId;
@@ -3332,6 +3334,56 @@ pub(crate) mod disposal_reload_test_hooks {
             }
             None => false,
         }
+    }
+
+    pub(super) struct BoundaryReply {
+        pub(super) operation_id: meerkat_core::ops_lifecycle::OperationId,
+        pub(super) refusal: meerkat_runtime::ReloadOperationRefusal,
+    }
+
+    static ANSWERED_BOUNDARY_RELOADS: Mutex<Vec<(SessionId, BoundaryReply)>> =
+        Mutex::new(Vec::new());
+
+    /// The next reload the disposal of `session` asks for at its
+    /// turn-finalization boundary is answered, once, as the runtime's
+    /// refusal to keep `operation_id` for `refusal`, whatever the
+    /// runtime answered. The boundary's second asking is the runtime's own.
+    pub(crate) fn answer_next_boundary_reload_as(
+        session: &SessionId,
+        operation_id: meerkat_core::ops_lifecycle::OperationId,
+        refusal: meerkat_runtime::ReloadOperationRefusal,
+    ) {
+        ANSWERED_BOUNDARY_RELOADS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((
+                session.clone(),
+                BoundaryReply {
+                    operation_id,
+                    refusal,
+                },
+            ));
+    }
+
+    /// Whether the answer [`answer_next_boundary_reload_as`] armed for
+    /// `session` is still waiting: the session's disposal has asked for no
+    /// reload at its turn-finalization boundary since.
+    pub(crate) fn boundary_reload_answer_is_armed(session: &SessionId) -> bool {
+        ANSWERED_BOUNDARY_RELOADS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .any(|(candidate, _)| candidate == session)
+    }
+
+    pub(super) fn take_boundary_reload_answer(session: &SessionId) -> Option<BoundaryReply> {
+        let mut armed = ANSWERED_BOUNDARY_RELOADS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let index = armed
+            .iter()
+            .position(|(candidate, _)| candidate == session)?;
+        Some(armed.remove(index).1)
     }
 }
 
@@ -3453,6 +3505,106 @@ pub(super) enum DegradedUnregisterStep {
     TimedOut,
     /// The discard failed.
     Failed(String),
+}
+
+/// Whether the runtime refused a reload because the operation it was asked
+/// to keep has ended
+/// ([`meerkat_runtime::RuntimeDriverError::ReloadOperationNotKept`] with
+/// [`meerkat_runtime::ReloadOperationRefusal::Ended`]).
+///
+/// A teardown takes that as the word on the member's operation: it has
+/// ended, in the store or in the registration itself, so the teardown has
+/// nothing of it to keep. It asks the same reload once more without the
+/// operation and goes on. The member's binding then follows the successor
+/// as it does after any reload: the successor's registry holds the
+/// operation as the store holds it, ended, which a retirement takes as it
+/// takes an operation that a hard cancel ended first. An end the
+/// registration itself holds is in the store too: a registry keeps an end
+/// only once its write landed, and takes back one the store refused. A
+/// reload that is not part of a teardown is not asked again: the refusal is
+/// its answer.
+///
+/// A different epoch is also handled (`reload_refused_for_another_epoch`).
+/// A mismatch in owner session, kind or source leaves the member bound
+/// and stops teardown. A refusal about another operation does as well.
+#[cfg(feature = "runtime-adapter")]
+fn reload_refused_for_an_ended_operation(error: &meerkat_runtime::RuntimeDriverError) -> bool {
+    matches!(
+        error,
+        meerkat_runtime::RuntimeDriverError::ReloadOperationNotKept {
+            refusal: meerkat_runtime::ReloadOperationRefusal::Ended,
+            ..
+        }
+    )
+}
+
+/// Whether the runtime refused a reload because the stored operations row is
+/// another registration's
+/// ([`meerkat_runtime::RuntimeDriverError::ReloadOperationNotKept`] with
+/// [`meerkat_runtime::ReloadOperationRefusal::AnotherEpoch`]): the row
+/// carries an epoch the registration the reload replaces never had.
+///
+/// On a store that keeps writer generations this is answered only once this
+/// writer holds the realm's fence again, and a re-acquire that lists a batch
+/// of another writer loses the realm instead. The row is therefore this
+/// writer's own, as a restart of the process would find it, and a teardown
+/// takes it as a restart would. It asks the same reload once more without
+/// the operation, which adopts the stored row, and goes on to its normal
+/// end, whose exact unregister retires the adopted row's epoch.
+///
+/// The registration built from that row does not hold the member's
+/// operation. The runtime records that on the registry of the registration
+/// it replaced, which the member's binding names, before the new
+/// registration can be read; the mob reads it there and writes nothing of
+/// its own (`ReloadRequiredSessionBindingCapture::OperationLeftAtReload`):
+/// nothing is rebound, and the member's retirement clears the binding. A
+/// reload that is not part of a teardown is not asked again: the refusal is
+/// its answer.
+#[cfg(feature = "runtime-adapter")]
+fn reload_refused_for_another_epoch(error: &meerkat_runtime::RuntimeDriverError) -> bool {
+    matches!(
+        error,
+        meerkat_runtime::RuntimeDriverError::ReloadOperationNotKept {
+            refusal: meerkat_runtime::ReloadOperationRefusal::AnotherEpoch,
+            ..
+        }
+    )
+}
+
+/// A joining teardown receives the leader's result. It may retry without
+/// the member's operation only if the refusal was for that exact request.
+/// An unbound caller has already asked for a reload without an operation.
+#[cfg(feature = "runtime-adapter")]
+fn teardown_reloads_without_the_operation(
+    error: &meerkat_runtime::RuntimeDriverError,
+    session_id: &SessionId,
+    requested: Option<&super::ops_adapter::ReloadRequiredSessionOpsBindingWitness>,
+) -> bool {
+    matches!(
+        error,
+        meerkat_runtime::RuntimeDriverError::ReloadOperationNotKept {
+            session_id: refused_session,
+            operation_id,
+            ..
+        } if refused_session == session_id
+            && requested.is_some_and(|binding| binding.operation_id() == operation_id)
+    ) && (reload_refused_for_an_ended_operation(error) || reload_refused_for_another_epoch(error))
+}
+
+/// The line a teardown writes when it goes on without an operation the
+/// runtime refused to keep: the refusal names the session and the operation,
+/// so that a host can read why a registration that held the operation
+/// running was replaced without it.
+#[cfg(feature = "runtime-adapter")]
+fn note_teardown_reload_without_operation<T>(
+    refused: &Result<T, meerkat_runtime::RuntimeDriverError>,
+) {
+    if let Err(refusal) = refused {
+        tracing::warn!(
+            %refusal,
+            "a teardown reloads the member's registration without its operation, which the reload cannot keep"
+        );
+    }
 }
 
 /// Why a durability reload
@@ -4546,6 +4698,12 @@ impl MemberSessionDisposalArc {
     /// registry for the binding to follow: the flow sends no preservation
     /// request and makes no rebind, the binding stays with the owner's
     /// registry, and the member's operation stands there untouched.
+    ///
+    /// A binding whose operation a reload left carries none either
+    /// ([`super::ops_adapter::ReloadRequiredSessionBindingCapture::OperationLeftAtReload`]):
+    /// nothing continues the operation, so the flow sends no preservation
+    /// request and makes no rebind, and the member's retirement clears the
+    /// binding.
     fn recoverable_ops_binding_witness(
         ops_adapter: Option<&Arc<super::ops_adapter::MobOpsAdapter>>,
         session_id: &SessionId,
@@ -4562,8 +4720,28 @@ impl MemberSessionDisposalArc {
                 Ok((!witness.is_parent_owned(session_id)).then_some(witness))
             }
             super::ops_adapter::ReloadRequiredSessionBindingCapture::NeverBound
-            | super::ops_adapter::ReloadRequiredSessionBindingCapture::OperationFree => Ok(None),
+            | super::ops_adapter::ReloadRequiredSessionBindingCapture::OperationFree
+            | super::ops_adapter::ReloadRequiredSessionBindingCapture::OperationLeftAtReload => {
+                Ok(None)
+            }
         }
+    }
+
+    /// Whether the member's binding holds an operation that a reload left
+    /// ([`super::ops_adapter::ReloadRequiredSessionBindingCapture::OperationLeftAtReload`]).
+    fn ops_binding_left_at_reload(
+        ops_adapter: Option<&Arc<super::ops_adapter::MobOpsAdapter>>,
+        session_id: &SessionId,
+    ) -> Result<bool, SessionError> {
+        let Some(ops_adapter) = ops_adapter else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            ops_adapter
+                .capture_reload_required_session_binding_witness(session_id)
+                .map_err(|error| Self::runtime_archive_error(error.to_string()))?,
+            super::ops_adapter::ReloadRequiredSessionBindingCapture::OperationLeftAtReload
+        ))
     }
 
     async fn acquire_quiescent_runtime_turn_finalization_boundary(
@@ -4602,45 +4780,40 @@ impl MemberSessionDisposalArc {
                         self.ops_adapter.as_ref(),
                         session_id,
                     )?;
-                    let remaining = Self::retirement_remaining(
-                        session_id,
+                    let settlement = Self::reload_with_captured_operation_until(
+                        adapter,
+                        &registration,
+                        prior_ops_binding.as_ref(),
                         deadline,
-                        "durability_reload_discard",
-                    )?;
-                    let disposition = tokio::time::timeout(
-                        remaining,
-                        adapter.recover_or_discard_reload_required_registration_with_operation_if_current(
-                            &registration,
-                            prior_ops_binding
-                                .as_ref()
-                                .map(|witness| witness.retention_request()),
-                        ),
+                        #[cfg(test)]
+                        disposal_reload_test_hooks::take_boundary_reload_answer(session_id),
                     )
                     .await
-                    .map_err(|_| {
-                        Self::runtime_retirement_in_progress(
+                    .map_err(|failure| failure.into_retire_error(session_id))?;
+                    if let meerkat_runtime::ReloadRequiredRegistrationSettlement::Discarded {
+                        successor,
+                    } = settlement
+                    {
+                        // The reload has published its successor. Its answer
+                        // can be that of a reload another caller started,
+                        // with or without the operation, so what the
+                        // member's binding holds is read again here: the
+                        // runtime recorded an operation the successor does
+                        // not hold before the successor could be read. Such
+                        // a binding is not carried, and the boundary has
+                        // nothing to rebind. Any other binding is carried as
+                        // it was witnessed before the reload, and the
+                        // rebind's exact compare still refuses one that
+                        // changed since.
+                        let carried_ops_binding = if Self::ops_binding_left_at_reload(
+                            self.ops_adapter.as_ref(),
                             session_id,
-                            "durability_reload_discard",
-                        )
-                    })?
-                    .map_err(|error| {
-                        DurabilityReloadFailure::Refused(error).into_retire_error(session_id)
-                    })?;
-                    if matches!(
-                        disposition,
-                        meerkat_runtime::ReloadRequiredRegistrationDisposition::Discarded
-                    ) {
-                        recovered_cold_successor = Some((
-                            adapter
-                                .current_session_registration_witness(session_id)
-                                .await
-                                .ok_or_else(|| {
-                                    Self::runtime_archive_error(format!(
-                                        "durability-reload cold successor registration for {session_id} published no exact registration witness"
-                                    ))
-                                })?,
-                            prior_ops_binding,
-                        ));
+                        )? {
+                            None
+                        } else {
+                            prior_ops_binding
+                        };
+                        recovered_cold_successor = Some((successor, carried_ops_binding));
                     }
                 }
             }
@@ -4661,6 +4834,7 @@ impl MemberSessionDisposalArc {
             };
             if let Some((expected_successor, prior_ops_binding)) = recovered_cold_successor.as_ref()
             {
+                Self::require_current_reload_successor(adapter, expected_successor).await?;
                 if let Some(prior_ops_binding) = prior_ops_binding {
                     let successor_registry = adapter
                         .ops_lifecycle_registry_if_current_registration(expected_successor)
@@ -4770,6 +4944,27 @@ impl MemberSessionDisposalArc {
         }
     }
 
+    // A cold successor may be gone by the time the reload returns. A
+    // different ownerless registration must never inherit its exemption
+    // from cancellation or become the target of an old disposal.
+    async fn require_current_reload_successor(
+        adapter: &MeerkatMachine,
+        successor: &RuntimeSessionRegistrationWitness,
+    ) -> Result<(), SessionError> {
+        let session_id = successor.session_id();
+        if adapter
+            .current_session_registration_witness(session_id)
+            .await
+            .as_ref()
+            != Some(successor)
+        {
+            return Err(Self::runtime_archive_error(format!(
+                "durability-reload successor registration for {session_id} changed before teardown"
+            )));
+        }
+        Ok(())
+    }
+
     async fn cancel_active_runtime_turn_before_retire(
         &self,
         session_id: &SessionId,
@@ -4823,7 +5018,11 @@ impl MemberSessionDisposalArc {
     /// retirement that follows records its fate instead of losing it with
     /// the in-memory run. A registration that is not degraded, or no longer
     /// current, is left untouched (`NotDegraded`, `NotCurrent`). A refusal
-    /// from the runtime stays typed ([`DurabilityReloadFailure::Refused`]).
+    /// from the runtime stays typed ([`DurabilityReloadFailure::Refused`]),
+    /// except the refusal to keep a bound operation that has ended, or to
+    /// keep one on a stored operations row of another registration: the
+    /// reload is then asked once more without the operation
+    /// (`teardown_reloads_without_the_operation`).
     pub(super) async fn reload_durability_degraded_registration_until(
         adapter: &Arc<MeerkatMachine>,
         ops_adapter: Option<&Arc<super::ops_adapter::MobOpsAdapter>>,
@@ -4856,31 +5055,83 @@ impl MemberSessionDisposalArc {
         deadline: Instant,
     ) -> Result<meerkat_runtime::ReloadRequiredRegistrationSettlement, DurabilityReloadFailure>
     {
-        use meerkat_runtime::{
-            ReloadRequiredRegistrationSettlement as Settlement,
-            ReloadRequiredRegistrationUseSettlement as UseSettlement,
-        };
         // A reload-required discard atomically replaces the registration
         // with a cold successor. The exact bound operation identity must
         // ride that replacement as a durable retention request so the
         // later finalization-boundary rebind finds it in the successor
         // registry instead of failing closed on a stripped operation.
         let prior_ops_binding = Self::recoverable_ops_binding_witness(ops_adapter, session_id)?;
+        Self::reload_with_captured_operation_until(
+            adapter,
+            registration,
+            prior_ops_binding.as_ref(),
+            deadline,
+            #[cfg(test)]
+            None,
+        )
+        .await
+    }
+
+    async fn reload_with_captured_operation_until(
+        adapter: &MeerkatMachine,
+        registration: &RuntimeSessionRegistrationWitness,
+        prior_ops_binding: Option<&super::ops_adapter::ReloadRequiredSessionOpsBindingWitness>,
+        deadline: Instant,
+        #[cfg(test)] boundary_reply: Option<disposal_reload_test_hooks::BoundaryReply>,
+    ) -> Result<meerkat_runtime::ReloadRequiredRegistrationSettlement, DurabilityReloadFailure>
+    {
+        use meerkat_runtime::{
+            ReloadRequiredRegistrationSettlement as Settlement,
+            ReloadRequiredRegistrationUseSettlement as UseSettlement,
+        };
+        let session_id = registration.session_id();
         let remaining =
             Self::retirement_remaining(session_id, deadline, "durability_reload_discard")?;
-        let settlement = tokio::time::timeout(
+        let mut reloaded = tokio::time::timeout(
             remaining,
             adapter.reload_required_registration_settlement_if_current(
                 registration,
                 None,
-                prior_ops_binding
-                    .as_ref()
-                    .map(|witness| witness.retention_request()),
+                prior_ops_binding.map(|witness| witness.retention_request()),
             ),
         )
         .await
-        .map_err(|_| Self::runtime_retirement_in_progress(session_id, "durability_reload_discard"))?
-        .map_err(DurabilityReloadFailure::Refused)?;
+        .map_err(|_| {
+            Self::runtime_retirement_in_progress(session_id, "durability_reload_discard")
+        })?;
+        #[cfg(test)]
+        if let Some(reply) = boundary_reply {
+            reloaded = Err(
+                meerkat_runtime::RuntimeDriverError::ReloadOperationNotKept {
+                    session_id: session_id.clone(),
+                    operation_id: reply.operation_id,
+                    refusal: reply.refusal,
+                },
+            );
+        }
+        if reloaded.as_ref().is_err_and(|error| {
+            teardown_reloads_without_the_operation(error, session_id, prior_ops_binding)
+        }) {
+            // The member's operation has ended, or the stored operations
+            // row is another registration's: the teardown keeps nothing of
+            // the operation, and asks the reload again without it.
+            note_teardown_reload_without_operation(&reloaded);
+            let remaining =
+                Self::retirement_remaining(session_id, deadline, "durability_reload_discard")?;
+            reloaded = tokio::time::timeout(
+                remaining,
+                adapter.reload_required_registration_settlement_if_current(
+                    registration,
+                    None,
+                    None,
+                ),
+            )
+            .await
+            .map_err(|_| {
+                Self::runtime_retirement_in_progress(session_id, "durability_reload_discard")
+            })?;
+        }
+        let settlement = reloaded.map_err(DurabilityReloadFailure::Refused)?;
         match settlement {
             UseSettlement::NotCurrent => Ok(Settlement::NotCurrent),
             UseSettlement::NotDegraded => Ok(Settlement::NotDegraded),
@@ -4906,7 +5157,11 @@ impl MemberSessionDisposalArc {
     /// operation as retire's discard does, and the caller unregisters that
     /// successor: the exact registration the discard returns as published,
     /// never the session's registration read after the discard returned,
-    /// which can already be a later owner's.
+    /// which can already be a later owner's. A bound operation that has
+    /// ended is not kept, and none is kept on a stored operations row of
+    /// another registration: when the runtime refuses the discard for either,
+    /// the discard is asked once more without the operation
+    /// (`teardown_reloads_without_the_operation`).
     ///
     /// With `expected_use`, the discard runs only while the registration's
     /// use is still that one: a caller that handed the registration back
@@ -4937,7 +5192,7 @@ impl MemberSessionDisposalArc {
                 ));
             }
         };
-        let discarded = tokio::time::timeout(
+        let mut discarded = tokio::time::timeout(
             deadline.saturating_duration_since(Instant::now()),
             adapter.reload_required_registration_settlement_if_current(
                 registration,
@@ -4948,6 +5203,26 @@ impl MemberSessionDisposalArc {
             ),
         )
         .await;
+        if matches!(
+            &discarded,
+            Ok(Err(error)) if teardown_reloads_without_the_operation(error, session_id, prior_ops_binding.as_ref())
+        ) {
+            // The member's operation has ended, or the stored operations
+            // row is another registration's: the teardown keeps nothing of
+            // the operation, and asks the discard again without it.
+            if let Ok(refused) = &discarded {
+                note_teardown_reload_without_operation(refused);
+            }
+            discarded = tokio::time::timeout(
+                deadline.saturating_duration_since(Instant::now()),
+                adapter.reload_required_registration_settlement_if_current(
+                    registration,
+                    expected_use,
+                    None,
+                ),
+            )
+            .await;
+        }
         match discarded {
             Err(_) => DegradedUnregisterStep::TimedOut,
             Ok(Ok(meerkat_runtime::ReloadRequiredRegistrationUseSettlement::Discarded {
@@ -4999,7 +5274,7 @@ impl MemberSessionDisposalArc {
             {
                 return Ok(());
             }
-            let disposition = Self::reload_durability_degraded_registration_until(
+            let settlement = Self::reload_durability_degraded_registration_settlement_until(
                 adapter,
                 ops_adapter,
                 &registration,
@@ -5008,24 +5283,16 @@ impl MemberSessionDisposalArc {
             )
             .await
             .map_err(|failure| failure.into_retire_error(session_id))?;
-            if matches!(
-                disposition,
-                meerkat_runtime::ReloadRequiredRegistrationDisposition::Discarded
-            ) {
-                let successor = adapter
-                    .current_session_registration_witness(session_id)
-                    .await
-                    .ok_or_else(|| {
-                        Self::runtime_archive_error(format!(
-                            "durability-reload replacement for {session_id} published no exact successor witness"
-                        ))
-                    })?;
+            if let meerkat_runtime::ReloadRequiredRegistrationSettlement::Discarded { successor } =
+                settlement
+            {
                 if adapter
                     .registration_is_current_without_runtime_owner(&successor)
                     .await
                 {
                     return Ok(());
                 }
+                Self::require_current_reload_successor(adapter, &successor).await?;
             }
         }
         let cleanup_spawner = meerkat_runtime::RuntimeCleanupTaskSpawner::acquire()
@@ -18194,10 +18461,23 @@ impl MobProvisioner for SessionBackend {
                             .map(|witness| witness.retention_request()),
                     )
                     .await
-                    .map_err(|error| {
-                        MobError::Internal(format!(
+                    .map_err(|error| match error {
+                        // The reload cannot keep the member's operation, and
+                        // the same request answers the same: told apart by
+                        // type from an internal failure and from a refusal
+                        // a later call can clear.
+                        meerkat_runtime::RuntimeDriverError::ReloadOperationNotKept {
+                            operation_id,
+                            refusal,
+                            ..
+                        } => MobError::MemberReloadOperationNotKept {
+                            session_id: session_id.clone(),
+                            operation_id,
+                            refusal,
+                        },
+                        error => MobError::Internal(format!(
                             "durability-reload disposal failed for {session_id}: {error}"
-                        ))
+                        )),
                     })?;
                 match settlement {
                     meerkat_runtime::ReloadRequiredRegistrationSettlement::Discarded {

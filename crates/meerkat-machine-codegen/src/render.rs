@@ -1196,6 +1196,14 @@ const MEERKAT_TRANSITION_ENUM_LATE_TAIL: &[&str] = &[
     "ObserveLiveProviderTurnStartedOverHeldTurnIdle",
     "ObserveLiveProviderTurnStartedOverHeldTurnAttached",
     "ObserveLiveProviderTurnStartedOverHeldTurnRunning",
+    // An operation that the reload of its owner's registration left
+    // behind. The record's input is declared after every published one, and
+    // its arms stand after every variant listed above.
+    "RecordOperationLeftAtOwnerReloadIdle",
+    "RecordOperationLeftAtOwnerReloadAttached",
+    "RecordOperationLeftAtOwnerReloadRunning",
+    "RecordOperationLeftAtOwnerReloadRetired",
+    "RecordOperationLeftAtOwnerReloadStopped",
 ];
 
 /// One published `TransitionId` variant whose transition no longer exists.

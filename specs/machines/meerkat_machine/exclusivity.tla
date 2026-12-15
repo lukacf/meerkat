@@ -457,6 +457,7 @@ ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ResolveRuntimeOpsLifecycleDurabi
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:PeerSendRecorded " \o IF ((0..2) # {} /\ (PeerCorrelationIdValues) # {} /\ (PeerIdValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:PeerSendStateObserved " \o IF ((PeerCorrelationIdValues) # {} /\ (PeerIdValues) # {} /\ (PeerSendStateValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecordRecoveryDiscardedCursorInput " \o IF ((RunIdValues) # {} /\ (StringValues) # {}) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RecordOperationLeftAtOwnerReload " \o IF ((StringValues) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:Initialize " \o IF (TRUE) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:BoundaryApplied " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN signal:DrainQueuedRun " \o IF ((RunIdValues) # {}) THEN "eligible" ELSE "empty")
@@ -20822,6 +20823,26 @@ GuardEnabled_RecordRecoveryDiscardedCursorInputAttached(run_id, input_id) ==
     /\ phase = "Attached"
     /\ (resumable_run_id = Some(run_id))
     /\ ~((input_id \in DOMAIN input_phases))
+
+GuardEnabled_RecordOperationLeftAtOwnerReloadIdle(operation_id) ==
+    /\ phase = "Idle"
+    /\ (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Retiring"))))
+
+GuardEnabled_RecordOperationLeftAtOwnerReloadAttached(operation_id) ==
+    /\ phase = "Attached"
+    /\ (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Retiring"))))
+
+GuardEnabled_RecordOperationLeftAtOwnerReloadRunning(operation_id) ==
+    /\ phase = "Running"
+    /\ (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Retiring"))))
+
+GuardEnabled_RecordOperationLeftAtOwnerReloadRetired(operation_id) ==
+    /\ phase = "Retired"
+    /\ (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Retiring"))))
+
+GuardEnabled_RecordOperationLeftAtOwnerReloadStopped(operation_id) ==
+    /\ phase = "Stopped"
+    /\ (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Provisioning")) THEN TRUE ELSE (IF ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Running")) THEN TRUE ELSE ((IF (operation_id \in DOMAIN op_statuses) THEN Some((IF operation_id \in DOMAIN op_statuses THEN op_statuses[operation_id] ELSE "None")) ELSE None) = Some("Retiring"))))
 
 Checked_Initialize ==
     /\ Initialize
@@ -42355,6 +42376,26 @@ Checked_RecordRecoveryDiscardedCursorInputAttached(run_id, input_id) ==
     /\ RecordRecoveryDiscardedCursorInputAttached(run_id, input_id)
     /\ ambiguous_transition' = FALSE
 
+Checked_RecordOperationLeftAtOwnerReloadIdle(operation_id) ==
+    /\ RecordOperationLeftAtOwnerReloadIdle(operation_id)
+    /\ ambiguous_transition' = FALSE
+
+Checked_RecordOperationLeftAtOwnerReloadAttached(operation_id) ==
+    /\ RecordOperationLeftAtOwnerReloadAttached(operation_id)
+    /\ ambiguous_transition' = FALSE
+
+Checked_RecordOperationLeftAtOwnerReloadRunning(operation_id) ==
+    /\ RecordOperationLeftAtOwnerReloadRunning(operation_id)
+    /\ ambiguous_transition' = FALSE
+
+Checked_RecordOperationLeftAtOwnerReloadRetired(operation_id) ==
+    /\ RecordOperationLeftAtOwnerReloadRetired(operation_id)
+    /\ ambiguous_transition' = FALSE
+
+Checked_RecordOperationLeftAtOwnerReloadStopped(operation_id) ==
+    /\ RecordOperationLeftAtOwnerReloadStopped(operation_id)
+    /\ ambiguous_transition' = FALSE
+
 ExclusivityTerminalStutter == TerminalStutter /\ UNCHANGED ambiguous_transition
 
 ExclusivityNext ==
@@ -45631,6 +45672,11 @@ ExclusivityNext ==
     \/ (phase = "Initializing") /\ \E run_id \in RunIdValues : \E input_id \in StringValues : Checked_RecordRecoveryDiscardedCursorInputInitializing(run_id, input_id)
     \/ (phase = "Idle") /\ \E run_id \in RunIdValues : \E input_id \in StringValues : Checked_RecordRecoveryDiscardedCursorInputIdle(run_id, input_id)
     \/ (phase = "Attached") /\ \E run_id \in RunIdValues : \E input_id \in StringValues : Checked_RecordRecoveryDiscardedCursorInputAttached(run_id, input_id)
+    \/ (phase = "Idle") /\ \E operation_id \in StringValues : Checked_RecordOperationLeftAtOwnerReloadIdle(operation_id)
+    \/ (phase = "Attached") /\ \E operation_id \in StringValues : Checked_RecordOperationLeftAtOwnerReloadAttached(operation_id)
+    \/ (phase = "Running") /\ \E operation_id \in StringValues : Checked_RecordOperationLeftAtOwnerReloadRunning(operation_id)
+    \/ (phase = "Retired") /\ \E operation_id \in StringValues : Checked_RecordOperationLeftAtOwnerReloadRetired(operation_id)
+    \/ (phase = "Stopped") /\ \E operation_id \in StringValues : Checked_RecordOperationLeftAtOwnerReloadStopped(operation_id)
     \/ ExclusivityTerminalStutter
 
 \* Every explored input is checked against its sibling guards.

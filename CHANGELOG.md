@@ -139,7 +139,8 @@ them.
 - Collaboration guidance points agents to existing orders or
   `workgraph_order_offer` for tracked assignments. It distinguishes an FYI,
   acceptance and execution, and discourages repeated peer lookups, status
-  polls and redundant replies. Required acknowledgements and approvals still apply.
+  polls and redundant replies. A queued message does not create an order.
+  Required acknowledgements and approvals still apply.
 - Over a host store, the refusal in the fourth of the five points a reader
   of a session can rely on (0.9.23, "a read of a session no longer waits
   for a save of that session") can end without a reopen: after a save that

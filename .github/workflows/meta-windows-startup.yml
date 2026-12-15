@@ -1,0 +1,47 @@
+name: Meta Windows startup
+
+# Windows enforces the state directory's exclusive file lock on reads
+# through a second handle, including handles opened by the claiming process.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/meta-windows-startup.yml'
+      - 'meta/crates/meerkat-meta/src/state_dir_claim.rs'
+      - 'meta/crates/meerkat-meta/src/native_startup.rs'
+      - 'meta/crates/meerkat-meta/src/storage_migrate_native/layout_status.rs'
+      - 'meta/crates/meerkat-meta/tests/storage_layout_boot.rs'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: meta-windows-startup-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  startup:
+    name: Start Meta under its Windows state directory claim
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@f08ac54821369508305fcb9e0121ec6e30ae9ada # 1.97.0
+      - name: Boot, refuse a second runtime and reject an unreadable neighbor
+        shell: bash
+        env:
+          CARGO_TARGET_DIR: target
+          CARGO_BUILD_JOBS: "2"
+          CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+        run: |
+          set -euo pipefail
+          tests=(
+            builder_refuses_a_state_directory_another_runtime_holds
+            startup_under_claim_still_refuses_an_unreadable_neighbor
+          )
+          ./scripts/repo-cargo test --locked -p meerkat-meta --test storage_layout_boot \
+            -- --exact "${tests[@]}" --format pretty | tee startup.log
+          for test_name in "${tests[@]}"; do
+            grep -F "test ${test_name} ... ok" startup.log
+          done

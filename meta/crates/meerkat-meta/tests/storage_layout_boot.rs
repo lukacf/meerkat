@@ -250,6 +250,55 @@ async fn builder_refuses_a_state_directory_another_runtime_holds() {
     again.shutdown().await;
 }
 
+/// The startup scan runs while the runtime still holds its directory claim.
+/// Only the empty claim file is special. A second lock file that cannot be
+/// read must still stop startup and identify the offending file.
+#[tokio::test]
+async fn startup_under_claim_still_refuses_an_unreadable_neighbor() {
+    use meerkat_meta::native_startup::refuse_unready_state_dir;
+    use meerkat_meta::state_dir_claim::StateDirClaim;
+    use meerkat_meta::storage_layout::StorageLayoutError;
+    use meerkat_meta::storage_migrate_native::{NativeLayoutReason, NativeLayoutStatus};
+
+    let tmp = TempDir::new().expect("temp dir");
+    let claim = StateDirClaim::acquire(tmp.path()).expect("exclusive state directory claim");
+    let state = claim.state_dir();
+    refuse_unready_state_dir(state, None)
+        .await
+        .expect("startup under the directory's own claim");
+
+    let neighbor = state.join("other.lock");
+    #[cfg(windows)]
+    let _held = {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(&neighbor)
+            .expect("hold an unrelated empty file against reads")
+    };
+    #[cfg(not(windows))]
+    {
+        // A malformed SQLite file fails even when the test runs as root.
+        let mut broken = b"SQLite format 3\0".to_vec();
+        broken.extend_from_slice(&[0xff; 512]);
+        std::fs::write(&neighbor, broken).expect("write an unreadable database");
+    }
+    let refused = refuse_unready_state_dir(state, None)
+        .await
+        .expect_err("the unrelated file must be probed");
+    assert!(
+        matches!(
+            &refused,
+            StorageLayoutError::NativeStorageMigrationRequired {
+                status: NativeLayoutStatus::NeedsMigration { reasons }, ..
+            } if matches!(reasons.as_slice(), [NativeLayoutReason::Unreadable { file, .. }] if file == "other.lock")
+        ),
+        "{refused}"
+    );
+}
+
 /// The builder claims its state directory only once the configuration is
 /// coherent: a configuration it refuses leaves the directory untouched.
 #[tokio::test]

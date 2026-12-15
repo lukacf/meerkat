@@ -183,7 +183,7 @@ fn description(name: &str) -> String {
              {WHAT_A_LONG_TERM_AGENT_IS}\n\n\
              Each agent takes a unique `name` and a `profile` of the mob, which gives its \
              model, tools and skills. Call identity_directory first: it lists the profiles \
-             you may use and the agents you may name as peers. Optional: `display_name`; \
+             you may use and the agents you may name as peers. Optional: `display_name`; `presentation_group` for Console display; \
              `instructions`, its standing brief; `context`, descriptive data about it; \
              `labels`; `peers`, the agents it can message; `first_message`.\n\n\
              `peers`: nothing is wired to you unless you list your own name. The agents of \
@@ -317,7 +317,7 @@ fn description(name: &str) -> String {
              to exist. An agent of a profile you may not create agents of is listed too: \
              `identity_directory` says what you may create and name. Read only: it never \
              wakes an agent and loads nothing.\n\n\
-             Each entry of `agents` has `name`, `display_name`, `profile`, `spec_digest` \
+             Each entry of `agents` has `name`, `display_name`, optional `presentation_group`, `profile`, `spec_digest` \
              (what a change sends as `expected_spec_digest`), `spec_revision`, `archived` \
              and `readiness`. `readiness` is `dormant` (nothing is loaded; its next delivery \
              wakes it), `live`, `broken`, `preparation_pending` (it waits for its host to \
@@ -332,7 +332,7 @@ fn description(name: &str) -> String {
         ),
         IDENTITY_GET => format!(
             "Read one long-term agent of your mob by name: what identity_list says of it \
-             (`name`, `display_name`, `profile`, `spec_digest`, `spec_revision`, `archived`, \
+             (`name`, `display_name`, optional `presentation_group`, `profile`, `spec_digest`, `spec_revision`, `archived`, \
              `readiness`, and `addressability` and `runtime_mode_override` when the agent \
              has them) and the rest of what a create or an update sets: its \
              `instructions`, `context`, `labels` and `peers` (the peers its changes listed, \
@@ -428,6 +428,10 @@ fn input_schema(name: &str) -> Value {
                                     agent's model, tools and skills. identity_directory \
                                     lists the profiles you may use.",
                             },
+                            "presentation_group": {
+                                "type": "string",
+                                "description": "Optional Console section. Leaves all labels unchanged.",
+                            },
                             "display_name": {
                                 "type": "string",
                                 "description": "The name people see for it. It can be \
@@ -489,6 +493,14 @@ fn input_schema(name: &str) -> Value {
                     "additionalProperties": false,
                     "description": "What changes. A member you leave out stays as it is.",
                     "properties": {
+                        "presentation_group": {
+                            "type": "string",
+                            "description": "Console section. Leaves all labels unchanged.",
+                        },
+                        "clear_presentation_group": {
+                            "type": "boolean",
+                            "description": "Clear the Console section. Omit presentation_group when clearing it.",
+                        },
                         "display_name": {
                             "type": "string",
                             "description": "The name people see for it.",

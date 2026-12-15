@@ -64983,6 +64983,121 @@ function workGraphEventSentence(event, context) {
   }
 }
 
+// src/lib/agent-buckets.ts
+var AGENT_BUCKET_ORDER = ["Personal", "Coordinators", "Domains", "Internal", "Other"];
+function bucketNamedByGroup(group) {
+  const g2 = group.toLowerCase();
+  if (g2.includes("coordinator")) return "Coordinators";
+  if (g2.includes("personal")) return "Personal";
+  if (g2.includes("internal")) return "Internal";
+  if (g2.includes("domain") || g2.includes("responder") || g2.includes("communication") || g2.includes("specialist")) return "Domains";
+  return null;
+}
+function bucketOf(a2) {
+  const named = bucketNamedByGroup(a2.group || "");
+  if (named) return named;
+  const p2 = (a2.role || a2.kind || "").toLowerCase();
+  if (p2.includes("coord") || p2.includes("triage") || p2.includes("router") || p2.includes("commander")) return "Coordinators";
+  if (p2.includes("personal") || p2.includes("identity") || p2.includes("lead")) return "Personal";
+  if (p2.includes("gate") || p2.includes("monitor") || p2.includes("scribe")) return "Internal";
+  return "Domains";
+}
+function explicitAgentGroup(agent) {
+  return agent.labels?.console_group?.trim() || agent.presentation_group?.trim() || agent.labels?.group?.trim() || null;
+}
+function displayAgentGroup(agent) {
+  return agent ? explicitAgentGroup(agent) || agent.group?.trim() || null : null;
+}
+function sectionOfExplicitGroup(group) {
+  const named = bucketNamedByGroup(group);
+  if (named) return named;
+  const lower = group.toLowerCase();
+  return lower === "other" || lower === "others" ? "Other" : group;
+}
+function agentSelectorValue(agent, selector2) {
+  const normalized = selector2.trim();
+  if (!normalized) return null;
+  if (normalized.startsWith("labels.")) return agent.labels?.[normalized.slice("labels.".length)]?.trim() || null;
+  if (normalized.startsWith("label:")) return agent.labels?.[normalized.slice("label:".length)]?.trim() || null;
+  switch (normalized) {
+    case "group":
+      return agent.group?.trim() || null;
+    case "subgroup":
+      return agent.subgroup?.trim() || null;
+    case "role":
+      return agent.role?.trim() || null;
+    case "kind":
+      return agent.kind?.trim() || null;
+    case "identity":
+      return agent.identity?.trim() || null;
+    case "member_id":
+      return agent.member_id?.trim() || null;
+    case "agent_id":
+      return agent.agent_id?.trim() || null;
+    default:
+      return agent.labels?.[normalized]?.trim() || null;
+  }
+}
+function configuredList(values) {
+  return (values || []).map((value) => value.trim()).filter(Boolean);
+}
+function withoutBlankGroupLabel(agent) {
+  const label2 = agent.labels?.group;
+  if (label2 === void 0 || label2 === null || label2.trim()) return agent;
+  return { ...agent, group: agent.role };
+}
+function agentSectionRule(config2) {
+  const selectors = configuredList(config2?.group_by);
+  const configuredOrder = configuredList(config2?.section_order);
+  const fallback = config2?.fallback_group?.trim() || "Agents";
+  return {
+    sectionOf(spawnChainFromRoot) {
+      const chain = spawnChainFromRoot.map(withoutBlankGroupLabel);
+      const root4 = chain[0];
+      if (!root4) return selectors.length > 0 ? fallback : "Domains";
+      for (const candidate of chain) {
+        for (const selector2 of selectors) {
+          const value = agentSelectorValue(candidate, selector2);
+          if (value) return value;
+        }
+      }
+      const explicit = explicitAgentGroup(root4);
+      if (explicit) return sectionOfExplicitGroup(explicit);
+      return selectors.length > 0 ? fallback : bucketOf(root4);
+    },
+    order: selectors.length > 0 ? configuredOrder : configuredOrder.length > 0 ? [...configuredOrder, ...AGENT_BUCKET_ORDER] : AGENT_BUCKET_ORDER
+  };
+}
+var ruleByConfig = /* @__PURE__ */ new WeakMap();
+var DEFAULT_RULE = agentSectionRule(null);
+function agentSectionRuleFor(config2) {
+  if (!config2) return DEFAULT_RULE;
+  const cached2 = ruleByConfig.get(config2);
+  if (cached2) return cached2;
+  const rule = agentSectionRule(config2);
+  ruleByConfig.set(config2, rule);
+  return rule;
+}
+function orderSections(names, order2) {
+  const rank2 = new Map(order2.map((name2, index3) => [name2.toLowerCase(), index3]));
+  return Array.from(new Set(names)).sort((a2, b2) => {
+    const ar = rank2.get(a2.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
+    const br = rank2.get(b2.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
+    return ar !== br ? ar - br : compareDisplayNames(a2, b2);
+  });
+}
+function spawnChain(agent, parentOf) {
+  const chain = [];
+  const seen = /* @__PURE__ */ new Set();
+  let current = agent;
+  while (current && !seen.has(current.member_id)) {
+    seen.add(current.member_id);
+    chain.push(current);
+    current = parentOf(current.member_id);
+  }
+  return chain.reverse();
+}
+
 // src/lib/council-entries.ts
 var COUNCIL_TOOL_NAME = "council";
 var COUNCIL_TOOL_EVENTS = /* @__PURE__ */ new Set([
@@ -69832,6 +69947,7 @@ function normalizeAgents(experience, modules) {
         ...(entry.response_phase === null || responsePhase !== null) && { response_phase: responsePhase },
         ...entry.wired_to !== void 0 && { wired_to: entry.wired_to },
         ...statusRow?.labels && Object.keys(statusRow.labels).length > 0 ? { labels: statusRow.labels } : entry.labels !== void 0 ? { labels: entry.labels } : {},
+        ...typeof entry.presentation_group === "string" && entry.presentation_group.trim() ? { presentation_group: entry.presentation_group } : {},
         ...entry.group !== void 0 && { group: String(entry.group) },
         ...entry.subgroup !== void 0 && { subgroup: String(entry.subgroup) },
         ...entry.addressable !== void 0 ? { addressable: Boolean(entry.addressable) } : statusRow?.addressability ? { addressable: statusRow.addressability === "addressable" } : {},
@@ -70081,8 +70197,9 @@ function workPanelAssignees(agents, door) {
     if (!key || seen.has(key) || isAgentRetired(agent) || door(key).mobId !== null) continue;
     seen.add(key);
     const label2 = agentDisplayTitle(agent);
-    const detail = [agent.group || agent.role, key].filter(Boolean).join(" \xB7 ");
-    const search2 = [label2, key, agent.group, agent.role].join(" ").toLowerCase();
+    const group = displayAgentGroup(agent);
+    const detail = [group || agent.role, key].filter(Boolean).join(" \xB7 ");
+    const search2 = [label2, key, group, agent.group, agent.role].join(" ").toLowerCase();
     options.push({ key, label: label2, detail, search: search2 });
   }
   return options.sort((a2, b2) => compareDisplayNames(a2.label, b2.label) || compareDisplayNames(a2.key, b2.key));
@@ -73063,6 +73180,7 @@ function normalizeConsoleTopologyQuery(value, options = {}) {
       wired_to: Array.from(actualPeers.get(identity) || []).sort(),
       labels: { ...fallback?.labels || {}, ...agent?.labels || {}, ...node2.labels || {} },
       group: fallback?.group || agent?.group,
+      presentation_group: agent?.presentation_group ?? fallback?.presentation_group,
       subgroup: fallback?.subgroup || agent?.subgroup,
       addressable: fallback?.addressable ?? agent?.addressable
     };
@@ -73431,118 +73549,6 @@ async function resolveAmbiguousConsoleTopologyMutation(ambiguous, execute) {
     receipt: await resolveTopologyOperationReceipt(receipt, request, execute),
     error: null
   };
-}
-
-// src/lib/agent-buckets.ts
-var AGENT_BUCKET_ORDER = ["Personal", "Coordinators", "Domains", "Internal", "Other"];
-function bucketNamedByGroup(group) {
-  const g2 = group.toLowerCase();
-  if (g2.includes("coordinator")) return "Coordinators";
-  if (g2.includes("personal")) return "Personal";
-  if (g2.includes("internal")) return "Internal";
-  if (g2.includes("domain") || g2.includes("responder") || g2.includes("communication") || g2.includes("specialist")) return "Domains";
-  return null;
-}
-function bucketOf(a2) {
-  const named = bucketNamedByGroup(a2.group || "");
-  if (named) return named;
-  const p2 = (a2.role || a2.kind || "").toLowerCase();
-  if (p2.includes("coord") || p2.includes("triage") || p2.includes("router") || p2.includes("commander")) return "Coordinators";
-  if (p2.includes("personal") || p2.includes("identity") || p2.includes("lead")) return "Personal";
-  if (p2.includes("gate") || p2.includes("monitor") || p2.includes("scribe")) return "Internal";
-  return "Domains";
-}
-function explicitAgentGroup(agent) {
-  return agent.labels?.console_group?.trim() || agent.labels?.group?.trim() || null;
-}
-function sectionOfExplicitGroup(group) {
-  const named = bucketNamedByGroup(group);
-  if (named) return named;
-  const lower = group.toLowerCase();
-  return lower === "other" || lower === "others" ? "Other" : group;
-}
-function agentSelectorValue(agent, selector2) {
-  const normalized = selector2.trim();
-  if (!normalized) return null;
-  if (normalized.startsWith("labels.")) return agent.labels?.[normalized.slice("labels.".length)]?.trim() || null;
-  if (normalized.startsWith("label:")) return agent.labels?.[normalized.slice("label:".length)]?.trim() || null;
-  switch (normalized) {
-    case "group":
-      return agent.group?.trim() || null;
-    case "subgroup":
-      return agent.subgroup?.trim() || null;
-    case "role":
-      return agent.role?.trim() || null;
-    case "kind":
-      return agent.kind?.trim() || null;
-    case "identity":
-      return agent.identity?.trim() || null;
-    case "member_id":
-      return agent.member_id?.trim() || null;
-    case "agent_id":
-      return agent.agent_id?.trim() || null;
-    default:
-      return agent.labels?.[normalized]?.trim() || null;
-  }
-}
-function configuredList(values) {
-  return (values || []).map((value) => value.trim()).filter(Boolean);
-}
-function withoutBlankGroupLabel(agent) {
-  const label2 = agent.labels?.group;
-  if (label2 === void 0 || label2 === null || label2.trim()) return agent;
-  return { ...agent, group: agent.role };
-}
-function agentSectionRule(config2) {
-  const selectors = configuredList(config2?.group_by);
-  const configuredOrder = configuredList(config2?.section_order);
-  const fallback = config2?.fallback_group?.trim() || "Agents";
-  return {
-    sectionOf(spawnChainFromRoot) {
-      const chain = spawnChainFromRoot.map(withoutBlankGroupLabel);
-      const root4 = chain[0];
-      if (!root4) return selectors.length > 0 ? fallback : "Domains";
-      for (const candidate of chain) {
-        for (const selector2 of selectors) {
-          const value = agentSelectorValue(candidate, selector2);
-          if (value) return value;
-        }
-      }
-      const explicit = explicitAgentGroup(root4);
-      if (explicit) return sectionOfExplicitGroup(explicit);
-      return selectors.length > 0 ? fallback : bucketOf(root4);
-    },
-    order: selectors.length > 0 ? configuredOrder : configuredOrder.length > 0 ? [...configuredOrder, ...AGENT_BUCKET_ORDER] : AGENT_BUCKET_ORDER
-  };
-}
-var ruleByConfig = /* @__PURE__ */ new WeakMap();
-var DEFAULT_RULE = agentSectionRule(null);
-function agentSectionRuleFor(config2) {
-  if (!config2) return DEFAULT_RULE;
-  const cached2 = ruleByConfig.get(config2);
-  if (cached2) return cached2;
-  const rule = agentSectionRule(config2);
-  ruleByConfig.set(config2, rule);
-  return rule;
-}
-function orderSections(names, order2) {
-  const rank2 = new Map(order2.map((name2, index3) => [name2.toLowerCase(), index3]));
-  return Array.from(new Set(names)).sort((a2, b2) => {
-    const ar = rank2.get(a2.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
-    const br = rank2.get(b2.toLowerCase()) ?? Number.MAX_SAFE_INTEGER;
-    return ar !== br ? ar - br : compareDisplayNames(a2, b2);
-  });
-}
-function spawnChain(agent, parentOf) {
-  const chain = [];
-  const seen = /* @__PURE__ */ new Set();
-  let current = agent;
-  while (current && !seen.has(current.member_id)) {
-    seen.add(current.member_id);
-    chain.push(current);
-    current = parentOf(current.member_id);
-  }
-  return chain.reverse();
 }
 
 // src/lib/topology-relations.ts
@@ -79155,7 +79161,7 @@ function ActivityAgentPicker({ agents, counts, identities, nameOf, value, onChan
     const sorted = [...keys2].map((key) => {
       const agent = roster.get(key);
       const label2 = nameOf(key);
-      const group = agent?.group?.trim() || agent?.role?.trim() || "";
+      const group = displayAgentGroup(agent) || agent?.role?.trim() || "";
       return { key, label: label2, group, count: counts?.get(key), search: [label2, group, agent?.role, key].join(" ").toLowerCase() };
     }).sort((a2, b2) => compareDisplayNames(a2.label, b2.label) || compareDisplayNames(a2.key, b2.key));
     return sorted.map((choice, i2) => ({
@@ -89713,7 +89719,7 @@ var import_jsx_runtime126 = require("react/jsx-runtime");
 var PAGE_SIZE2 = 16;
 function peerSummary(agent) {
   const role = humanizeEnum(agent.role || "");
-  const group = agent.group || agent.labels?.console_group || "";
+  const group = displayAgentGroup(agent) || "";
   return [role, distinctAgentGroup(role, group), agent.subgroup].filter(Boolean).join(" \xB7 ");
 }
 function AgentConnections({ peers, findPeer, onSelect, map: map4 }) {
@@ -91393,11 +91399,15 @@ function provenanceOf(value) {
     consentForm: textOf7(rawOf2(raw.consent)?.form) ?? ""
   };
 }
+function presentationGroupOf(value) {
+  return value?.trim() ? value.replace(/^[ \t\n\r\v\f]+|[ \t\n\r\v\f]+$/g, "") : "";
+}
 function summaryOf(raw) {
   const name2 = textOf7(raw.name);
   const specDigest = textOf7(raw.spec_digest);
   if (!name2 || !specDigest) return null;
   const displayName = textOf7(raw.display_name);
+  const presentationGroup = presentationGroupOf(textOf7(raw.presentation_group));
   const specRevision = numberOf2(raw.spec_revision);
   const provenance = provenanceOf(raw.provenance);
   const addressability = textOf7(raw.addressability);
@@ -91405,6 +91415,7 @@ function summaryOf(raw) {
   return {
     name: name2,
     ...displayName ? { displayName } : {},
+    ...presentationGroup ? { presentationGroup } : {},
     profile: textOf7(raw.profile) ?? "",
     specDigest,
     ...specRevision !== void 0 ? { specRevision } : {},
@@ -91595,7 +91606,6 @@ function answeredRefusalOf(error48) {
   }
   return null;
 }
-var DISPLAY_GROUP_LABEL = "group";
 var EMPTY_NEW_AGENT_DRAFT = {
   profile: "",
   name: "",
@@ -91609,7 +91619,7 @@ var EMPTY_NEW_AGENT_DRAFT = {
 };
 function createAgentsRequest(draft, toolOverrides) {
   const displayName = draft.displayName.trim();
-  const group = (draft.group ?? "").trim();
+  const group = presentationGroupOf(draft.group);
   return {
     agents: [{
       name: draft.name.trim(),
@@ -91617,7 +91627,7 @@ function createAgentsRequest(draft, toolOverrides) {
       ...draft.model ? { model: draft.model } : {},
       ...displayName ? { display_name: displayName } : {},
       ...draft.instructions.trim() ? { instructions: [draft.instructions] } : {},
-      ...group ? { labels: { [DISPLAY_GROUP_LABEL]: group } } : {},
+      ...group ? { presentation_group: group } : {},
       ...draft.firstMessage.trim() ? { first_message: draft.firstMessage } : {},
       ...draft.peers.length ? { peers: [...draft.peers] } : {},
       ...draft.addressability && draft.addressability !== "addressable" ? { addressability: draft.addressability } : {},
@@ -91631,8 +91641,8 @@ function editDraftOf(record15) {
     displayName: record15.displayName ?? "",
     instructions: record15.instructions.length ? [...record15.instructions] : [""],
     context: record15.context === void 0 ? "" : JSON.stringify(record15.context, null, 2),
-    labels: Object.entries(record15.labels).filter(([key]) => key !== DISPLAY_GROUP_LABEL).map(([key, value]) => ({ key, value })),
-    group: record15.labels[DISPLAY_GROUP_LABEL] ?? "",
+    labels: Object.entries(record15.labels).filter(([key]) => key !== "console_group").map(([key, value]) => ({ key, value })),
+    group: record15.presentationGroup ?? "",
     profile: record15.profile,
     peers: [...record15.peers],
     addressability: record15.addressability ?? "addressable",
@@ -91661,17 +91671,23 @@ function updateAgentRequest(record15, draft) {
     return { contextError: "A context can be replaced, not removed." };
   }
   const labels2 = {};
-  const ownsGroup = draft.group !== void 0;
   for (const { key, value } of draft.labels) {
-    if (key.trim() && !(ownsGroup && key.trim() === DISPLAY_GROUP_LABEL)) labels2[key.trim()] = value;
+    const name2 = Object.hasOwn(record15.labels, key) ? key : key.trim();
+    if (name2 === "console_group") return { labelsError: "The host reserves the console_group label." };
+    if (name2) labels2[name2] = value;
   }
-  const group = (draft.group ?? "").trim();
-  if (ownsGroup && group) labels2[DISPLAY_GROUP_LABEL] = group;
+  if (draft.group !== void 0) {
+    const group = presentationGroupOf(draft.group);
+    if (group !== (record15.presentationGroup ?? "")) {
+      if (group) set3.presentation_group = group;
+      else set3.clear_presentation_group = true;
+    }
+  }
   const labelsSet = {};
   for (const [key, value] of Object.entries(labels2)) {
     if (record15.labels[key] !== value) labelsSet[key] = value;
   }
-  const labelsRemove = Object.keys(record15.labels).filter((key) => !Object.hasOwn(labels2, key));
+  const labelsRemove = Object.keys(record15.labels).filter((key) => key !== "console_group" && !Object.hasOwn(labels2, key));
   if (Object.keys(labelsSet).length) set3.labels = labelsSet;
   if (labelsRemove.length) set3.labels_remove = labelsRemove;
   if (draft.profile && draft.profile !== record15.profile) set3.profile = draft.profile;
@@ -91710,6 +91726,7 @@ var CREATE_FIELDS = {
   profile: "profile",
   model: "model",
   display_name: "display_name",
+  presentation_group: "group",
   instructions: "instructions",
   first_message: "first_message",
   peers: "peers",
@@ -91718,6 +91735,8 @@ var CREATE_FIELDS = {
 };
 var UPDATE_FIELDS = {
   "set.display_name": "display_name",
+  "set.presentation_group": "group",
+  "set.clear_presentation_group": "group",
   "set.instructions": "instructions",
   "set.context": "context",
   "set.labels": "labels",
@@ -91733,11 +91752,10 @@ function refusalFormField(change, path2) {
   const member = path2.replace(/\[\d+\]$/, "");
   if (change === "create") {
     const own9 = /^agents\[0\]\.(.+)$/.exec(member);
-    if (own9 && (own9[1] === "labels" || own9[1].startsWith("labels."))) return "group";
     return own9 ? CREATE_FIELDS[own9[1]] ?? null : null;
   }
   if (change === "update") {
-    if (member === "set.labels.".concat(DISPLAY_GROUP_LABEL)) return "group";
+    if (member.startsWith("set.labels.")) return "labels";
     return UPDATE_FIELDS[member] ?? null;
   }
   return null;
@@ -92906,7 +92924,7 @@ function GroupField({ value, onChange, error: error48, hostGroup }) {
     {
       field: "group",
       label: "Group",
-      hint: hostGroup ? "The host has set this agent's group to \"".concat(hostGroup, "\" (its console_group label). The host's console_group label is read before this field's value. Display only.") : "Optional. The section the agent is listed in; choose one or type a name. A host's console_group label, where set, is read before this field's value. Display only.",
+      hint: hostGroup ? "The host's console_group label (\"".concat(hostGroup, '") takes precedence. This display setting leaves labels and permissions unchanged.') : "Choose a section, type a name, or leave blank for the default. Host grouping rules take precedence. This display setting leaves labels and permissions unchanged.",
       error: error48,
       children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
         /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
@@ -93350,6 +93368,10 @@ function EditAgentForm({
       setErrors({ context: { sentence: built.contextError } });
       return;
     }
+    if ("labelsError" in built) {
+      setErrors({ labels: { sentence: built.labelsError } });
+      return;
+    }
     const told = toolsSectionNow.current;
     const judgedIn = told && toolsSectionOfRecord(told, record15.specDigest) && toolsSectionOnProfile(told, draft.profile) ? told : null;
     const tools = !toolsDraft || !toolChoicesDifferFromStored(record15.toolOverrides, toolsDraft) ? { kind: "unchanged" } : judgedIn ? toolsSaveOf(judgedIn, toolsDraft) : { kind: "blocked", why: TOOL_CHOICES_NOT_JUDGED };
@@ -93489,7 +93511,7 @@ function EditAgentForm({
               value: draft.group ?? "",
               onChange: (value) => set3("group", "group", value),
               error: errors.group,
-              hostGroup: draft.labels.find((row) => row.key.trim() === "console_group")?.value.trim() || null
+              hostGroup: record15.labels.console_group?.trim() || null
             }
           ),
           /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(
@@ -93990,6 +94012,7 @@ function AgentRecordFacts({
             // How the agent runs, as its record says; who reaches it is
             // the status's word, in the pane's overview.
             { label: "How it runs", value: runModeWords(record15.runtimeMode) },
+            record15.presentationGroup ? { label: "Group", value: record15.presentationGroup } : null,
             record15.openOperations.length ? { label: "Open requests", value: "".concat(record15.openOperations.length, " waiting") } : null
           ]
         }
@@ -94052,7 +94075,7 @@ function roleWords(agent) {
 }
 function roleAndGroup(agent, section) {
   const role = roleWords(agent);
-  const group = agent.group ? humanizeEnum(agent.group) : "";
+  const group = humanizeEnum(displayAgentGroup(agent) || "");
   return joinMeta(role, distinctAgentGroup(role, group, section));
 }
 function lastChange(agent) {
@@ -94185,7 +94208,7 @@ function RosterPanel({
       if (!matchesState(entry, stateFilter)) return false;
       if (!words3.length) return true;
       const agent = entry.agent;
-      const hay = "".concat(entry.name, " ").concat(agent.label, " ").concat(agent.role || "", " ").concat(agent.kind || "", " ").concat(agent.group || "", " ").concat(entry.bucket, " ").concat(agent.labels?.console_group || "", " ").concat(agent.labels?.group || "", " ").concat(agent.member_id, " ").concat(agent.identity || "").toLowerCase();
+      const hay = "".concat(entry.name, " ").concat(agent.label, " ").concat(agent.role || "", " ").concat(agent.kind || "", " ").concat(agent.group || "", " ").concat(agent.presentation_group || "", " ").concat(entry.bucket, " ").concat(agent.labels?.console_group || "", " ").concat(agent.labels?.group || "", " ").concat(agent.member_id, " ").concat(agent.identity || "").toLowerCase();
       return words3.every((word) => hay.includes(word));
     });
   }, [entries, query, group, stateFilter, membership, parent]);
@@ -95477,7 +95500,7 @@ function AgentDetailsPanel({
   }, [view?.topology_peers, agent?.wired_to, identity]);
   const lastActivity = view?.last_activity_ms && view.last_activity_ms > 0 ? view.last_activity_ms : activity2.lastActivityMs;
   const roleWords2 = humanizeEnum(role || "");
-  const roleGroup = [roleWords2, distinctAgentGroup(roleWords2, humanizeEnum(agent?.group || ""))].filter(Boolean).join(" \xB7 ");
+  const roleGroup = [roleWords2, distinctAgentGroup(roleWords2, humanizeEnum(displayAgentGroup(agent) || ""))].filter(Boolean).join(" \xB7 ");
   const sideChatOf = agent?.side_chat_of || agent?.labels?.side_chat_of;
   const menuItems = [];
   if (actions.respawn) {
@@ -98840,7 +98863,7 @@ function SchedulesPanel({
           choices: () => changeable.map((key) => {
             const agent = byIdentity.get(key);
             const label2 = nameOf(key);
-            const group = agent?.group || agent?.labels?.console_group;
+            const group = displayAgentGroup(agent);
             const search2 = [key, label2, group, agent?.subgroup, agent?.agent_id, agent?.member_id].join(" ").toLowerCase();
             return { key, label: label2, detail: group ? "".concat(group, " \xB7 ").concat(key) : key, search: search2 };
           }),
@@ -109350,6 +109373,7 @@ function sidebarSearchIndex(classified) {
         agent.member_id,
         agent.role,
         agent.group,
+        agent.presentation_group,
         agent.labels?.console_group,
         agent.labels?.group,
         section,
@@ -114016,7 +114040,7 @@ function chatRoleGroupWords(agent, agentLabel) {
   const role = humanizeEnum(agent.role || "");
   const name2 = agentLabel.trim().toLowerCase();
   const roleWords2 = role && role.toLowerCase() !== name2 ? role : "";
-  const group = (agent.group || agent.labels?.group || "").trim();
+  const group = displayAgentGroup(agent) || "";
   const groupWords = group.toLowerCase() === name2 ? "" : distinctAgentGroup(role, group);
   return [roleWords2, groupWords].filter(Boolean).join(" \xB7 ");
 }
@@ -118480,7 +118504,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "d9375721f152".trim() : "";
+  const named = true ? "4a8416d5a304".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

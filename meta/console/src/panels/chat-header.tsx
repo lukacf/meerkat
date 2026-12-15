@@ -5,6 +5,7 @@
 // act. Status words come from the shared agent status rules, so the header
 // says what the sidebar, the roster and Health say.
 
+import { displayAgentGroup } from "../lib/agent-buckets";
 import React from "react";
 import type { ConversationTimelineEntry } from "@console-core";
 import {
@@ -153,7 +154,7 @@ export function chatRoleGroupWords(agent: ConsoleAgent | null, agentLabel: strin
   const role = humanizeEnum(agent.role || "");
   const name = agentLabel.trim().toLowerCase();
   const roleWords = role && role.toLowerCase() !== name ? role : "";
-  const group = (agent.group || agent.labels?.group || "").trim();
+  const group = displayAgentGroup(agent) || "";
   const groupWords = group.toLowerCase() === name ? "" : distinctAgentGroup(role, group);
   return [roleWords, groupWords].filter(Boolean).join(" · ");
 }

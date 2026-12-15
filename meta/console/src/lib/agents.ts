@@ -219,6 +219,8 @@ export function normalizeAgents(
           : entry.labels !== undefined
             ? { labels: entry.labels as Record<string, string> }
             : {}),
+        ...(typeof entry.presentation_group === "string" && entry.presentation_group.trim()
+          ? { presentation_group: entry.presentation_group } : {}),
         ...(entry.group !== undefined && { group: String(entry.group) }),
         ...(entry.subgroup !== undefined && { subgroup: String(entry.subgroup) }),
         ...(entry.addressable !== undefined

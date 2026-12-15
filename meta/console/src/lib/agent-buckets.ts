@@ -16,10 +16,11 @@ export interface AgentBucketFields {
   kind?: string | null;
 }
 
-/** The fields the section rule reads: the bucket fields, the explicit group
+/** The fields the section rule reads: the bucket fields, display group,
  * labels and whatever a host's `agent_list.group_by` selectors name. */
 export interface AgentSectionFields extends AgentBucketFields {
   labels?: Readonly<Record<string, string>> | null;
+  presentation_group?: string | null;
   subgroup?: string | null;
   identity?: string | null;
   member_id?: string | null;
@@ -55,10 +56,14 @@ export function bucketOf(a: AgentBucketFields): AgentBucket {
   return "Domains";
 }
 
-/** The group an agent's labels choose explicitly: `console_group` (a host's
- * declaration) where present, else `group`; trimmed, null when empty. */
-export function explicitAgentGroup(agent: Pick<AgentSectionFields, "labels">): string | null {
-  return agent.labels?.console_group?.trim() || agent.labels?.group?.trim() || null;
+/** A host declaration wins over the display field, then the legacy label. */
+export function explicitAgentGroup(agent: Pick<AgentSectionFields, "labels" | "presentation_group">): string | null {
+  return agent.labels?.console_group?.trim() || agent.presentation_group?.trim() || agent.labels?.group?.trim() || null;
+}
+
+/** Group text for a single agent's details, independent of section selectors. */
+export function displayAgentGroup(agent?: AgentSectionFields | null): string | null {
+  return agent ? explicitAgentGroup(agent) || agent.group?.trim() || null : null;
 }
 
 /** The section an explicit group files an agent under: the bucket its words
@@ -119,7 +124,7 @@ function withoutBlankGroupLabel<T extends AgentSectionFields>(agent: T): T {
 /**
  * The one section rule: the host's `agent_list.group_by` selectors where its
  * console configuration names any (searched from the chain's root down), then
- * the root's explicit group (`labels.console_group`, else `labels.group`),
+ * the root's explicit group (host label, presentation field, legacy label),
  * then the default: the configuration's fallback group when it names
  * selectors, else the root's bucket.
  */

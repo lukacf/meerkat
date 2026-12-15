@@ -236,9 +236,8 @@ def _envelope(
     return params
 
 
-#: The label a display group is kept under. The Console lists an agent
-#: under it. It is display only: a host whose access rules select agents by
-#: this label reads a display group as an access attribute too.
+#: The legacy display group label. Hosts may use this label for access
+#: decisions. Prefer presentation_group for display-only grouping.
 DISPLAY_GROUP_LABEL = "group"
 
 
@@ -260,6 +259,22 @@ def _display_group(value: Any, where: str) -> str:
     if any(unicodedata.category(character) == "Cc" for character in group):
         raise ValueError(f"{where} holds no control character")
     return group
+
+
+def _presentation_group(value: Any, where: str) -> str:
+    group = _display_group(value, where)
+    if group.isspace():
+        raise ValueError(f"{where} must contain more than whitespace")
+    return group
+
+
+def _read_presentation_group(value: Any, what: str) -> str | None:
+    if value is None:
+        return None
+    try:
+        return _presentation_group(value, "presentation_group")
+    except ValueError as exc:
+        raise ContractMismatchError(f"invalid presentation_group in {what}") from exc
 
 
 def _labels_with_display_group(
@@ -297,11 +312,11 @@ class AgentSpec:
     out means, or ``internal_only``); ``runtime_mode_override``, how it runs
     (``autonomous_host`` or ``turn_driven``; left out, as its profile says).
     The last two are the members and values of a roster row, with the same
-    meaning. ``display_group`` is the group the Console lists the agent
-    under, whatever its profile is called: it is the label ``group``,
-    trimmed and not empty, and display only (a host whose access rules
-    select agents by that label reads it as an access attribute too). Name
-    the group by this member or by that label, not by both with two values.
+    meaning. Prefer ``presentation_group`` to group agents in the Console
+    without changing labels. The legacy ``display_group`` helper writes
+    the ``group`` label, which may participate in access policy. Both
+    fields can be set independently. A supplied ``labels["group"]`` must
+    agree with ``display_group`` when using that helper.
     """
 
     name: str
@@ -316,11 +331,16 @@ class AgentSpec:
     runtime_mode_override: str | None = None
     display_group: str | None = None
     model: str | None = None
+    presentation_group: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         agent: dict[str, Any] = {"name": self.name, "profile": self.profile}
         if self.display_name is not None:
             agent["display_name"] = self.display_name
+        if self.presentation_group is not None:
+            agent["presentation_group"] = _presentation_group(
+                self.presentation_group, "presentation_group"
+            )
         if self.instructions:
             agent["instructions"] = list(self.instructions)
         if self.context is not None:
@@ -388,11 +408,11 @@ class AgentSet:
     tools, on the same conversation. ``addressability`` and
     ``runtime_mode_override`` take the values they take on a create
     (:class:`AgentSpec`); an update sets a runtime mode and cannot return
-    the agent to its profile's. ``display_group`` sets the group the
-    Console lists the agent under (the label ``group``, as on a create);
-    ``clear_display_group`` removes it, and the agent is listed as one
-    without a display group again. Set it or clear it, not both, and do not
-    name the label ``group`` beside either with another meaning.
+    the agent to its profile's. Use ``presentation_group`` to change
+    Console grouping or ``clear_presentation_group=True`` to clear it.
+    Both leave labels alone. The legacy ``display_group`` and
+    ``clear_display_group`` helpers set or remove the ``group`` label
+    independently. Choose at most one action per field.
     """
 
     display_name: str | None = None
@@ -405,6 +425,8 @@ class AgentSet:
     runtime_mode_override: str | None = None
     display_group: str | None = None
     clear_display_group: bool = False
+    presentation_group: str | None = None
+    clear_presentation_group: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         changes: dict[str, Any] = {}
@@ -414,6 +436,16 @@ class AgentSet:
             changes["instructions"] = list(self.instructions)
         if self.context is not None:
             changes["context"] = self.context
+        if not isinstance(self.clear_presentation_group, bool):
+            raise TypeError("set.clear_presentation_group must be a boolean")
+        if self.clear_presentation_group:
+            if self.presentation_group is not None:
+                raise ValueError("set.presentation_group and set.clear_presentation_group conflict")
+            changes["clear_presentation_group"] = True
+        elif self.presentation_group is not None:
+            changes["presentation_group"] = _presentation_group(
+                self.presentation_group, "set.presentation_group"
+            )
         labels = None if self.labels is None else dict(self.labels)
         labels_remove = list(self.labels_remove)
         if self.clear_display_group:
@@ -917,6 +949,7 @@ class AgentProvenance:
 def _summary_members(data: Mapping[str, Any], what: str) -> dict[str, Any]:
     provenance = data.get("provenance")
     return {
+        "presentation_group": _read_presentation_group(data.get("presentation_group"), what),
         "name": _required(data, "name", str, what),
         "profile": _required(data, "profile", str, what),
         "spec_digest": _required(data, "spec_digest", str, what),
@@ -956,6 +989,7 @@ class AgentSummary:
     adopted agent whose roster still lists it, for one): the roster's entry
     for the name is not applied, and a change of the agent is a change of
     its record. The gateway writes it only when it is so.
+    ``presentation_group`` is the display-only group, or ``None`` if absent.
     """
 
     name: str
@@ -970,6 +1004,8 @@ class AgentSummary:
     addressability: str | None = None
     runtime_mode_override: str | None = None
     roster_listing_superseded: bool = False
+    # Keep the positional fields of the derived AgentRecord in their original slots.
+    presentation_group: str | None = dataclasses.field(default=None, kw_only=True)
 
     @classmethod
     def from_dict(cls, raw: Any) -> AgentSummary:
@@ -982,7 +1018,9 @@ class AgentRecord(AgentSummary):
     """One agent in full: what a list says of it, and the rest of what a
     create or an update may set, under the names they set it by.
     ``model`` is the configured model ID. ``model_override`` is the ID
-    selected explicitly, or ``None`` when the gateway omits it."""
+    selected explicitly, or ``None`` when the gateway omits it.
+    ``presentation_group`` reads the display-only group independently of
+    the legacy ``group`` label."""
 
     instructions: tuple[str, ...] = ()
     context: Any | None = None
@@ -993,10 +1031,7 @@ class AgentRecord(AgentSummary):
 
     @property
     def display_group(self) -> str | None:
-        """The group the Console lists the agent under, as a create or an
-        update named it: its label ``group``, trimmed. ``None`` where the
-        agent carries none, or one that is empty once trimmed, which the
-        Console reads as no display group too."""
+        """The trimmed legacy ``group`` label, or ``None`` if absent or blank."""
         group = self.labels.get(DISPLAY_GROUP_LABEL)
         if not isinstance(group, str):
             return None

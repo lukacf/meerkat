@@ -880,6 +880,8 @@ describe("agent tools: the SDK sends no choice", () => {
     runtimeModeOverride: "turn_driven",
     displayGroup: "Archive",
     clearDisplayGroup: false,
+    presentationGroup: "Editorial",
+    clearPresentationGroup: false,
   } as const satisfies Required<AgentSet>;
 
   it("an update of an agent that holds a choice leaves the choice", async () => {
@@ -926,9 +928,7 @@ describe("agent tools: the SDK sends no choice", () => {
       assert.ok(!("tool_overrides" in params.set));
       assert.ok(!JSON.stringify(params).includes("tool_overrides"));
     }
-    // Every member the SDK's update can set was given: the set below is the
-    // whole of what it writes into `set`. The display group has no member
-    // of its own there: it is set, and cleared, as the label `group`.
+    // Both groups are set. Only the legacy helper writes the group label.
     assert.deepEqual(Object.keys(updates[0].set).sort(), [
       "addressability",
       "context",
@@ -936,9 +936,11 @@ describe("agent tools: the SDK sends no choice", () => {
       "instructions",
       "labels",
       "labels_remove",
+      "presentation_group",
       "profile",
       "runtime_mode_override",
     ]);
+    assert.equal(updates[0].set.presentation_group, "Editorial");
     assert.deepEqual(updates[0].set.labels, { area: "archives", group: "Archive" });
     assert.deepEqual(updates[1].set, {});
   });

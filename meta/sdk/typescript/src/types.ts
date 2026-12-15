@@ -15,6 +15,7 @@ import {
 } from "./models.js";
 // errors.ts imports nothing, so this runtime import adds no cycle.
 import { ContractMismatchError } from "./errors.js";
+import { readPresentationGroup } from "./identities.js";
 
 // -- Helpers (internal) ---------------------------------------------------
 
@@ -5191,6 +5192,8 @@ export interface ConsoleIdentityRecord {
    * when unknown, and for a raw runtime-alias record.
    */
   readonly memberId: string | null;
+  /** Display-only group, independent of the legacy group label. */
+  readonly presentationGroup?: string;
 }
 
 /**
@@ -5213,6 +5216,7 @@ export function parseConsoleIdentityRecord(raw: unknown): ConsoleIdentityRecord 
     sessionId: typeof d.session_id === "string" ? d.session_id : null,
     topologyPeers: asStringArray(d.topology_peers),
     labels: asStringRecord(d.labels),
+    ...readPresentationGroup(d.presentation_group, "Console identity record"),
     memberId: typeof d.member_id === "string" ? d.member_id : null,
   };
 }

@@ -8,6 +8,7 @@ from enum import Enum
 from typing import Any, Literal
 
 from .errors import ContractMismatchError
+from .identities import _read_presentation_group
 
 from .models import ToolArtifactRef, validate_tool_discovery
 
@@ -2147,6 +2148,8 @@ class ConsoleIdentityRecord:
     #: :attr:`IdentityStatus.member_id`; ``None`` when unknown, and for
     #: a raw runtime-alias record.
     member_id: str | None = None
+    #: Display-only group, independent of the legacy group label.
+    presentation_group: str | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ConsoleIdentityRecord:
@@ -2162,4 +2165,7 @@ class ConsoleIdentityRecord:
             topology_peers=[str(peer) for peer in data.get("topology_peers", [])],
             labels={str(k): str(v) for k, v in (data.get("labels") or {}).items()},
             member_id=data.get("member_id"),
+            presentation_group=_read_presentation_group(
+                data.get("presentation_group"), "Console identity record"
+            ),
         )

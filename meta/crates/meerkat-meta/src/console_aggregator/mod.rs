@@ -42,6 +42,7 @@ mod mob_read_bound_tests;
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod mob_registration_tests;
 pub(crate) mod mob_writers;
+pub(crate) mod presentation;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod provenance_search_tests;
@@ -19863,6 +19864,8 @@ comms = true
 
         // The agent created at run time: Core seats it from its row, and the
         // change path registers the row.
+        let mut spec = meerkat_mob::CreatedIdentitySpec::new("keeper", "worker");
+        spec.presentation_group = Some("Duty roster".to_string());
         let created = handle
             .create_store_owned_identities(
                 meerkat_mob::StoreOwnedIdentityCreate::new(
@@ -19872,9 +19875,7 @@ comms = true
                             .as_str(),
                     ),
                     meerkat_mob::IdentityChangeRequesterInput::host("console"),
-                    vec![meerkat_mob::CreatedIdentityRequest::new(
-                        meerkat_mob::CreatedIdentitySpec::new("keeper", "worker"),
-                    )],
+                    vec![meerkat_mob::CreatedIdentityRequest::new(spec)],
                 ),
                 meerkat_mob::IdentityChangeConsentInput::Policy(
                     meerkat_mob::IdentityPolicyOutcome::Allow,
@@ -19926,6 +19927,41 @@ comms = true
             .get("identity-first")
             .cloned()
             .ok_or("the runtime is registered")?;
+
+        // A status-only record and a live binding on the same mob get
+        // their group from the same store. A mislabeled record gets none.
+        let status = identity_runtime.status(&keeper).await?;
+        let mut unbound = identity_record_for_status(&entry, &status);
+        unbound.runtime_member_id = "keeper".to_string();
+        unbound.member_id = None;
+        unbound.session_id = None;
+        let mut wrong_binding = identity_record_for_status(&entry, &status);
+        wrong_binding.member_id = Some("twin".to_string());
+        let mut wrong_mob = unbound.clone();
+        wrong_mob
+            .labels
+            .insert("source_mob_id".to_string(), "other".to_string());
+        let presented = aggregator
+            .presented_identities(&[unbound, wrong_binding, wrong_mob])
+            .await;
+        let rows = &presented["identities"];
+        assert_eq!(rows[0]["presentation_group"], "Duty roster");
+        assert!(rows[0]["labels"].get("presentation_group").is_none());
+        assert!(rows[1].get("presentation_group").is_none());
+        assert!(rows[2].get("presentation_group").is_none());
+        for name in ["keeper", "twin"] {
+            let inspection = aggregator
+                .inspect_identity(name)
+                .await?
+                .ok_or("identity is listed")?;
+            let body = aggregator.presented_inspection(None, &inspection).await;
+            assert_eq!(
+                body["identity"]
+                    .get("presentation_group")
+                    .and_then(Value::as_str),
+                (name == "keeper").then_some("Duty roster")
+            );
+        }
 
         let keeper_answers =
             binding_answers(&aggregator, &entry, &identity_runtime, "keeper").await;

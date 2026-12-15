@@ -612,6 +612,7 @@ impl AgentFacts {
         AgentSummary {
             name: self.name.clone(),
             display_name: self.spec.display_name.clone(),
+            presentation_group: self.spec.presentation_group.clone(),
             profile: self.spec.profile.as_str().to_owned(),
             spec_digest: self.spec_digest.clone(),
             spec_revision: self.revision,
@@ -950,6 +951,8 @@ fn names_tools_alone(update: &UpdateAgent) -> bool {
     let set = &update.set;
     set.tool_overrides.is_some()
         && set.display_name.is_none()
+        && set.presentation_group.is_none()
+        && !set.clear_presentation_group
         && set.instructions.is_none()
         && set.context.is_none()
         && set.labels.is_none()

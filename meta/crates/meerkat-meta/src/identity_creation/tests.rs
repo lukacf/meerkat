@@ -280,6 +280,7 @@ fn golden_spec() -> CreatedSpec {
             ),
         ]),
         tool_overrides: AgentToolOverrides::default(),
+        presentation_group: None,
     }
 }
 
@@ -347,6 +348,7 @@ fn golden_runtime_create() -> IdentityRequest {
                 spec,
                 peers: BTreeMap::new(),
                 tool_overrides: AgentToolOverrides::default(),
+                presentation_group: None,
             }],
         },
         consequences: BTreeSet::new(),
@@ -382,6 +384,8 @@ fn golden_update() -> IdentityRequest {
             )]),
             peers_remove: strings(["core-1"]),
             tool_overrides: None,
+            presentation_group: None,
+            clear_presentation_group: false,
         })),
         consequences: BTreeSet::new(),
     }
@@ -4465,4 +4469,88 @@ fn refusal_data_carries_the_kind_its_field_and_its_payload() {
     for (refusal, data) in cases {
         assert_eq!(refusal.to_data(), data, "{refusal}");
     }
+}
+
+#[test]
+fn presentation_group_never_sets_a_label_or_changes_the_rule_that_matches() {
+    let policy = parse(&json!({
+        "enabled": true,
+        "approval": {"rules": [
+            {"change": ["create", "descriptive"], "outcome": {"kind": "allow"}},
+            {"change": ["create", "descriptive"], "target": {"labels": {"group": "private"}},
+             "outcome": {"kind": "deny"}}
+        ]}
+    }));
+    let host = RequesterFacts::host("console");
+    let mut requested = spec("helper");
+    requested.presentation_group = Some("  private\t".into());
+    let made = create(&policy, &host, &[requested.clone()]).unwrap();
+    let created = only_created(&made.request);
+    assert_eq!(created.presentation_group.as_deref(), Some("private"));
+    assert!(!created.spec.labels.contains_key("group"));
+    assert!(render(&made.request).as_str().contains("private"));
+    for key in ["group", "console_group"] {
+        set_labels(&mut requested, &[(key, "private")]);
+        assert_eq!(
+            create(&policy, &host, &[requested.clone()])
+                .unwrap_err()
+                .to_data()["kind"],
+            "reserved_key"
+        );
+    }
+    let protected = entry_with("assistant", &[("group", "private")]);
+    let regular = entry();
+    for set in [
+        json!({"presentation_group": "private"}),
+        json!({"clear_presentation_group": true}),
+    ] {
+        let allowed =
+            update_with(&policy, &host, &regular, &update_of(&regular, set.clone())).unwrap();
+        let RequestAction::Update(change) = &allowed.request.action else {
+            panic!("expected update")
+        };
+        assert_eq!(
+            change.change_classes(),
+            BTreeSet::from([ChangeClass::Descriptive])
+        );
+        assert!(change.authority_fields.is_none() && change.descriptive_labels.is_none());
+        assert_eq!(
+            update_with(&policy, &host, &protected, &update_of(&protected, set))
+                .unwrap_err()
+                .to_data(),
+            json!({"kind": "change_denied", "change": "descriptive"})
+        );
+    }
+}
+
+#[test]
+fn presentation_group_is_in_the_decision_and_conflicting_changes_are_refused() {
+    let host = RequesterFacts::host("console");
+    let entry = entry();
+    let change = |set| update(&host, &entry, &update_of(&entry, set));
+    let choose = change(json!({"presentation_group": "  Editorial "})).unwrap();
+    let clear = change(json!({"clear_presentation_group": true})).unwrap();
+    assert_eq!(choose.plan.kind(), ApprovalKind::Notify);
+    assert_eq!(clear.plan.kind(), ApprovalKind::Notify);
+    assert_ne!(
+        choose.request.request_digest().unwrap(),
+        clear.request.request_digest().unwrap()
+    );
+    assert!(render(&choose.request).as_str().contains("Editorial"));
+    assert!(
+        render(&clear.request)
+            .as_str()
+            .contains("Presentation group")
+    );
+    assert_ne!(
+        render(&choose.request).subject_digest(),
+        render(&clear.request).subject_digest()
+    );
+    for value in ["", "  ", "a\nb", "\u{85}test"] {
+        let err = change(json!({"presentation_group": value})).unwrap_err();
+        assert_eq!(err.to_data()["field"], "set.presentation_group");
+    }
+    let err = change(json!({"presentation_group": "News", "clear_presentation_group": true}))
+        .unwrap_err();
+    assert_eq!(err.to_data()["field"], "set.clear_presentation_group");
 }

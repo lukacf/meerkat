@@ -2739,7 +2739,7 @@ describe("long-term agents in the console", () => {
     const { view } = await openRoster(family);
 
     // New agent: the Group field offers the sections and takes any name; it
-    // is sent as the label `group`, trimmed.
+    // is sent as a separate display field, trimmed.
     const form = await openNewAgent(view);
     const field = within(form).getByTestId("identity-field:group") as HTMLInputElement;
     const offered = Array.from(document.getElementById(field.getAttribute("list") || "")?.querySelectorAll("option") || [])
@@ -2752,18 +2752,23 @@ describe("long-term agents in the console", () => {
     await find(view, "identity-notice");
     expect(calls(family, "meta/identity/create")).toEqual([{
       request_id: expect.stringMatching(/\S/),
-      agents: [{ name: "scout", profile: "worker", labels: { group: "Ops" } }],
+      agents: [{ name: "scout", profile: "worker", presentation_group: "Ops" }],
     }]);
     fireEvent.click(view.getByTestId("identity-cancel"));
     await gone(view, "identity-new-agent");
 
-    // Edit: the field shows the stored group; the label rows do not list it.
+    // A legacy label and the display group can coexist and differ.
+    const read = () => family.handle("meta/identity/get", { name: "scout" }).result;
+    expect(read()).toMatchObject({ presentation_group: "Ops", labels: {} });
+    const labels = { group: "Legacy", team: "records" };
+    family.agents.get("scout").labels = { ...labels };
     await selectAgent(view, "scout");
     fireEvent.click(view.getByTestId("roster-action:scout:edit"));
     let edit = await find(view, "identity-edit:scout");
     const group = await within(edit).findByTestId("identity-field:group", undefined, { timeout: 5_000 }) as HTMLInputElement;
     expect(group.value).toBe("Ops");
-    expect(within(edit).queryAllByDisplayValue("group")).toHaveLength(0);
+    expect(within(edit).getByDisplayValue("group")).toBeTruthy();
+    expect(within(edit).getByDisplayValue("Legacy")).toBeTruthy();
     let digest = family.handle("meta/identity/get", { name: "scout" }).result.spec_digest;
     setField(edit, "identity-field:group", "Coordinators");
     fireEvent.submit(edit);
@@ -2772,11 +2777,12 @@ describe("long-term agents in the console", () => {
       request_id: expect.stringMatching(/\S/),
       name: "scout",
       expected_spec_digest: digest,
-      set: { labels: { group: "Coordinators" } },
+      set: { presentation_group: "Coordinators" },
     }]);
     fireEvent.click(view.getByTestId("identity-cancel"));
 
-    // Emptying the field takes the label off.
+    expect(read()).toMatchObject({ presentation_group: "Coordinators", labels });
+    // Emptying the field restores the legacy fallback and preserves labels.
     await selectAgent(view, "scout");
     fireEvent.click(view.getByTestId("roster-action:scout:edit"));
     edit = await find(view, "identity-edit:scout");
@@ -2789,19 +2795,21 @@ describe("long-term agents in the console", () => {
       request_id: expect.stringMatching(/\S/),
       name: "scout",
       expected_spec_digest: digest,
-      set: { labels_remove: ["group"] },
+      set: { clear_presentation_group: true },
     });
     fireEvent.click(view.getByTestId("identity-cancel"));
 
-    // Where the host has set console_group, the field does not look like it
-    // decides: its hint names the host's group and says it is read before
-    // the field's value.
+    expect(read()).not.toHaveProperty("presentation_group");
+    expect(read().labels).toEqual(labels);
+    // A host declaration appears as a hint and cannot be edited.
     family.agents.get("scout").labels = { console_group: "Front desk", group: "Ops" };
     await selectAgent(view, "scout");
     fireEvent.click(view.getByTestId("roster-action:scout:edit"));
     edit = await find(view, "identity-edit:scout");
     await within(edit).findByTestId("identity-field:group", undefined, { timeout: 5_000 });
-    expect(within(edit).getByText(/The host has set this agent's group to "Front desk" \(its console_group label\)\. The host's console_group label is read before this field's value\./)).toBeTruthy();
-    expect(within(edit).queryByText(/Optional\. The section the agent is listed in/)).toBeNull();
+    expect((within(edit).getByTestId("identity-field:group") as HTMLInputElement).value).toBe("");
+    expect(within(edit).getByText(/The host's console_group label \("Front desk"\) takes precedence/)).toBeTruthy();
+    expect(within(edit).queryByDisplayValue("console_group")).toBeNull();
+    expect(within(edit).getByDisplayValue("Ops")).toBeTruthy();
   }, 60_000);
 });

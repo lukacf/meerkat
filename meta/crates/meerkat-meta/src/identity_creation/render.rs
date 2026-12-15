@@ -172,6 +172,8 @@ pub mod labels {
     pub const TEXT_OF_IDENTITY: &str = "Text of identity";
     /// The display name.
     pub const DISPLAY_NAME: &str = "Display name";
+    /// The agent’s optional display section in Console.
+    pub const PRESENTATION_GROUP: &str = "Presentation group";
     /// How many additional instructions there are.
     pub const ADDITIONAL_INSTRUCTIONS: &str = "Additional instructions";
     /// One additional instruction, before its ordinal.
@@ -400,7 +402,7 @@ fn render(
             consequence_blocks(&mut text, &request.consequences, &host_lines, tools);
             for (position, created) in identities.iter().enumerate() {
                 text.block();
-                created_text(&mut text, position + 1, count, &created.spec)?;
+                created_text(&mut text, position + 1, count, created)?;
             }
         }
         RequestAction::Update(update) => {
@@ -617,8 +619,9 @@ fn created_text(
     text: &mut Text,
     position: usize,
     count: usize,
-    spec: &DurableAgentSpec,
+    created: &CreatedSpec,
 ) -> Result<(), IdentityRefusal> {
+    let spec = &created.spec;
     let DurableAgentSpec {
         identity,
         profile: _,
@@ -642,6 +645,9 @@ fn created_text(
         display_name.as_ref().map(DisplayName::as_str),
         labels::NONE,
     );
+    if let Some(group) = &created.presentation_group {
+        text.text(labels::PRESENTATION_GROUP, group);
+    }
     text.instructions(additional_instructions);
     match initial_message {
         None => text.field(labels::INITIAL_MESSAGE, labels::NONE),
@@ -690,6 +696,8 @@ fn update_fields(text: &mut Text, update: &UpdatedSpec) {
         peers_add,
         peers_remove,
         tool_overrides,
+        presentation_group: _,
+        clear_presentation_group: _,
     } = update;
     text.field(labels::UPDATE_OF, &quoted(identity));
     match profile {
@@ -768,6 +776,8 @@ fn update_text(text: &mut Text, update: &UpdatedSpec) {
         peers_add: _,
         peers_remove: _,
         tool_overrides: _,
+        presentation_group,
+        clear_presentation_group,
     } = update;
     text.field(labels::TEXT_OF, &quoted(identity));
     text.optional_text(
@@ -775,6 +785,11 @@ fn update_text(text: &mut Text, update: &UpdatedSpec) {
         display_name.as_ref().map(DisplayName::as_str),
         labels::UNCHANGED,
     );
+    if *clear_presentation_group {
+        text.field(labels::PRESENTATION_GROUP, labels::NONE);
+    } else if let Some(group) = presentation_group {
+        text.text(labels::PRESENTATION_GROUP, group);
+    }
     match additional_instructions {
         Some(instructions) => text.instructions(instructions),
         None => text.field(labels::ADDITIONAL_INSTRUCTIONS, labels::UNCHANGED),

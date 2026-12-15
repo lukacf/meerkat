@@ -107,6 +107,7 @@ export interface ConsoleAgent extends SidebarWatchFields {
   response_phase?: ResponsePhase;
   wired_to?: string[];
   labels?: Record<string, string>;
+  presentation_group?: string;
   group?: string;
   subgroup?: string;
   addressable?: boolean;
@@ -142,6 +143,7 @@ export interface ConsoleExperienceAgentSnapshotRow extends Partial<IdentityStatu
   response_phase?: ResponsePhase;
   wired_to?: string[];
   labels?: Record<string, string>;
+  presentation_group?: string;
   group?: string;
   subgroup?: string;
   addressable?: boolean;
@@ -307,6 +309,7 @@ export interface ConsoleTopologyNode {
   state?: string;
   wired_to?: string[];
   labels?: Record<string, string>;
+  presentation_group?: string;
   group?: string;
   subgroup?: string;
   addressable?: boolean;

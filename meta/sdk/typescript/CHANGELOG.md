@@ -6,6 +6,11 @@
 
 ### Added
 
+- Use `AgentSpec.presentationGroup` or `AgentSet.presentationGroup` to group
+  agents in the Console without changing labels. Read the value on
+  `AgentSummary`, `AgentRecord` and `ConsoleIdentityRecord`, or clear it with
+  `clearPresentationGroup: true`. The legacy `displayGroup` helper still
+  writes the `group` label.
 - `AgentSpec.model` requests an override when planning or creating an agent.
   Omit it to inherit the profile's model. See `DirectoryProfile.modelChoices`
   for available IDs and `AgentRecord.modelOverride` for the saved choice.

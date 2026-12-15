@@ -1,11 +1,4 @@
-/**
- * An agent's display group: one member in the SDK, the label `group` on the
- * wire.
- *
- * The Console lists an agent under its label `group`. `displayGroup` names
- * that label on a create and on an update, with one rule for its value; an
- * agent's record reads it back. Nothing here starts a gateway.
- */
+/** Display-only presentation groups and the independent legacy group label. */
 
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
@@ -13,6 +6,7 @@ import assert from "node:assert/strict";
 import {
   DISPLAY_GROUP_LABEL,
   createAgentsParams,
+  parseAgentPage,
   parseAgentRecord,
   updateAgentParams,
 } from "../src/identities.js";
@@ -38,7 +32,7 @@ function set(members: AgentSet): unknown {
   }).set;
 }
 
-function record(labels?: Record<string, unknown>) {
+function record(labels?: Record<string, unknown>, fields: Record<string, unknown> = {}) {
   return parseAgentRecord({
     name: "scout",
     profile: "researcher",
@@ -46,6 +40,7 @@ function record(labels?: Record<string, unknown>) {
     archived: false,
     readiness: "dormant",
     ...(labels !== undefined ? { labels } : {}),
+    ...fields,
   });
 }
 
@@ -83,6 +78,7 @@ describe("identity family: an agent's display group", () => {
     });
     assert.deepEqual(spec({ displayGroup: "Field  team" }).labels, { group: "Field  team" });
     // Any other character stays, at an end too: a no-break space is part of the name.
+    assert.deepEqual(spec({ displayGroup: "\u00a0" }).labels, { group: "\u00a0" });
     assert.deepEqual(spec({ displayGroup: "\u00a0Research" }).labels, { group: "\u00a0Research" });
   });
 
@@ -211,5 +207,58 @@ describe("identity family: an agent's display group", () => {
     });
     assert.deepEqual(record({ group: " Field\n" }).labels, { group: " Field\n" });
     assert.deepEqual(record({ group: "" }).labels, { group: "" });
+  });
+});
+
+describe("identity family: presentation groups", () => {
+  it("sends and reads a display-only group independently of the group label", () => {
+    const presentationGroup = " \t\n\r\v\f\u00a0Field  Team \t\n\r\v\f";
+    assert.deepEqual(spec({ presentationGroup }), {
+      name: "scout", profile: "researcher", presentation_group: "\u00a0Field  Team",
+    });
+    assert.equal("presentation_group" in spec({ displayGroup: "Policy" }), false);
+    const created = spec({ displayGroup: "Policy", presentationGroup: " Editorial " });
+    assert.deepEqual(created.labels, { group: "Policy" });
+    assert.equal(created.presentation_group, "Editorial");
+    const agent = record({ group: "Policy" }, { presentation_group: " Editorial " });
+    assert.equal(agent.presentationGroup, "Editorial");
+    assert.equal(agent.displayGroup, "Policy");
+    assert.equal("presentationGroup" in record({ group: "Policy" }), false);
+    assert.equal("presentationGroup" in record(undefined, { presentation_group: null }), false);
+    assert.equal(record(undefined, { presentation_group: "Editorial" }).displayGroup, undefined);
+  });
+
+  it("reads presentation groups on list summaries and supports older gateways", () => {
+    const base = {
+      name: "scout", profile: "researcher", spec_digest: DIGEST, archived: false, readiness: "dormant",
+    };
+    const { agents } = parseAgentPage({ agents: [base, { ...base, presentation_group: " Team " }] });
+    assert.equal("presentationGroup" in agents[0], false);
+    assert.equal(agents[1].presentationGroup, "Team");
+  });
+
+  it("sets, clears and omits the presentation group independently of legacy operations", () => {
+    assert.deepEqual(set({ presentationGroup: " Team " }), { presentation_group: "Team" });
+    assert.deepEqual(set({ clearPresentationGroup: true }), { clear_presentation_group: true });
+    assert.deepEqual(set({ clearPresentationGroup: false }), {});
+    assert.deepEqual(set({ presentationGroup: "Team", clearDisplayGroup: true }), {
+      presentation_group: "Team", labels_remove: ["group"],
+    });
+    assert.deepEqual(set({ clearPresentationGroup: true, displayGroup: "Policy" }), {
+      clear_presentation_group: true, labels: { group: "Policy" },
+    });
+    assert.throws(() => set({ presentationGroup: "Team", clearPresentationGroup: true }), /clearPresentationGroup/);
+    assert.throws(() => set({ clearPresentationGroup: 1 as unknown as boolean }), /clearPresentationGroup/);
+  });
+
+  it("rejects invalid presentation group text", () => {
+    for (const value of [
+      7, false, ["Team"], "", " \n\t", "\u00a0", " \u2003\u3000 ", "A\tB", "A\x85B", "A\x1f",
+    ]) {
+      const presentationGroup = value as unknown as string;
+      assert.throws(() => spec({ presentationGroup }), /presentationGroup/);
+      assert.throws(() => set({ presentationGroup }), /presentationGroup/);
+      assert.throws(() => record(undefined, { presentation_group: value }), sdk.ContractMismatchError);
+    }
   });
 });

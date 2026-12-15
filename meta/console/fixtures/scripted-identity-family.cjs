@@ -762,6 +762,7 @@ function createScriptedIdentityFamily(options = {}) {
     return sha256(stable({
       name: agent.name, profile: agent.profile, display_name: agent.display_name ?? null,
       ...(agent.model_override ? { model: agent.model_override } : {}),
+      ...(agent.presentation_group ? { presentation_group: agent.presentation_group } : {}),
       instructions: agent.instructions, context: agent.context ?? null, labels: agent.labels, peers: agent.peers,
       addressability: agent.addressability, runtime_mode_override: agent.runtime_mode_override ?? null,
       // Written only where the agent has a choice of its own: an agent
@@ -784,6 +785,7 @@ function createScriptedIdentityFamily(options = {}) {
       instructions: agent.instructions || [],
       context: agent.context,
       labels: agent.labels || {},
+      presentation_group: agent.presentation_group,
       peers: agent.peers || [],
       // Who reaches it (`addressable` or `internal_only`) and how it runs
       // (`autonomous_host`, `turn_driven`, or nothing: as its profile says).
@@ -837,6 +839,7 @@ function createScriptedIdentityFamily(options = {}) {
       // The display name is written only where the agent has one.
       ...(agent.display_name ? { display_name: agent.display_name } : {}),
       profile: agent.profile,
+      ...(agent.presentation_group ? { presentation_group: agent.presentation_group } : {}),
       spec_digest: digestOf(agent),
       spec_revision: agent.spec_revision,
       archived: agent.archived,
@@ -1395,6 +1398,7 @@ function createScriptedIdentityFamily(options = {}) {
         name: spec.name, display_name: spec.display_name, profile: spec.profile,
         model_override: spec.model,
         instructions: spec.instructions || [], context: spec.context, labels: spec.labels || {},
+        presentation_group: spec.presentation_group,
         peers: spec.peers || [], provenance: provenance(consent),
         addressability: spec.addressability, runtime_mode_override: spec.runtime_mode_override,
         tool_overrides: kept.has(spec.name) ? { families: kept.get(spec.name) } : undefined,
@@ -1610,6 +1614,7 @@ function createScriptedIdentityFamily(options = {}) {
     // and its other labels, who reaches it and how it runs, its peers, the
     // labels the rules select by, the move.
     const describes = set.display_name !== undefined || set.instructions !== undefined || set.context !== undefined
+      || set.presentation_group !== undefined || set.clear_presentation_group === true
       || Object.keys(set.labels || {}).some(key => !authorityLabels.has(key))
       || (set.labels_remove || []).some(key => !authorityLabels.has(key));
     // The classes the update touches, in the order they are asked in. Tool
@@ -1680,6 +1685,8 @@ function createScriptedIdentityFamily(options = {}) {
       if (set.display_name !== undefined) agent.display_name = set.display_name;
       if (set.instructions !== undefined) agent.instructions = set.instructions;
       if (set.context !== undefined) agent.context = set.context;
+      if (set.presentation_group !== undefined) agent.presentation_group = set.presentation_group;
+      if (set.clear_presentation_group === true) delete agent.presentation_group;
       if (set.labels !== undefined) agent.labels = { ...agent.labels, ...set.labels };
       for (const key of set.labels_remove || []) delete agent.labels[key];
       if (set.profile !== undefined) agent.profile = set.profile;
@@ -2290,6 +2297,7 @@ function createScriptedIdentityFamily(options = {}) {
           kind: "identity",
           profile: agent.profile,
           role: agent.profile,
+          ...(agent.presentation_group ? { presentation_group: agent.presentation_group } : {}),
           state: "active",
           addressable: true,
           affordances: {

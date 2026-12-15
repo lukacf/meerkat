@@ -80,6 +80,7 @@ const SCOUT = {
   addressable: true,
   health: "ready",
   labels: { role: "researcher", group: "Review" },
+  presentation_group: " News ",
   topology_peers: ["editor"],
 };
 
@@ -110,6 +111,7 @@ describe("identity listing over the Console route", () => {
         topologyPeers: ["editor"],
         labels: { role: "researcher", group: "Review" },
         memberId: "member-scout",
+        presentationGroup: "News",
       },
     ]);
   });
@@ -157,6 +159,13 @@ describe("identity listing over the Console route", () => {
     // The gateway writes `null` for neither; it reads as none all the same.
     const none = parseConsoleIdentityRecord({ identity: "scout", session_id: null, member_id: null });
     assert.deepEqual([none.sessionId, none.memberId], [null, null]);
+  });
+
+  it("refuses malformed presentation groups", () => {
+    assert.throws(
+      () => parseConsoleIdentityRecord({ identity: "editor", presentation_group: 7 }),
+      ContractMismatchError,
+    );
   });
 
   it("refuses a record that names no identity", async () => {

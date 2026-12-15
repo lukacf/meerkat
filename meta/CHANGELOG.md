@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Choose a Console group without changing agent labels or access. Use the
+  Group field, Python's `presentation_group` or TypeScript's
+  `presentationGroup`. The older `display_group` and `displayGroup` helpers
+  still edit the `group` label, which a host may use in access rules.
+  Before saving a presentation group, back up the stopped store and
+  configuration together. The 0.9.24 reader rejects identity records with
+  this new field. Restore the matching backup to roll back.
+
 ### Fixed
 
 - On Windows, a Meta runtime can now start with a valid persistent state

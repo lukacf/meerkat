@@ -191,14 +191,10 @@ export interface AgentSpec {
   peers?: readonly string[];
   addressability?: AgentAddressability;
   runtimeModeOverride?: AgentRuntimeMode;
-  /**
-   * The group the Console lists the agent under, whatever its profile is
-   * called. It is the label `group`, trimmed and not empty, and display
-   * only (a host whose access rules select agents by that label reads it
-   * as an access attribute too). Name the group by this member or by that
-   * label, not by both with two values.
-   */
+  /** Legacy helper for the `group` label, which may participate in access policy. */
   displayGroup?: string;
+  /** Preferred for display-only grouping in the Console. Leaves labels unchanged. */
+  presentationGroup?: string;
 }
 
 /** A create of 1 to 256 agents, all or nothing. They may name each other as peers. */
@@ -232,23 +228,17 @@ export interface AgentSet {
   profile?: string;
   addressability?: AgentAddressability;
   runtimeModeOverride?: AgentRuntimeMode;
-  /**
-   * Sets the group the Console lists the agent under (the label `group`,
-   * as on a create).
-   */
+  /** Sets the legacy `group` label. */
   displayGroup?: string;
-  /**
-   * Removes the display group: the agent is listed as one without a
-   * display group again. Set the group or clear it, not both.
-   */
+  /** Removes the legacy `group` label. */
   clearDisplayGroup?: boolean;
+  /** Sets the display-only Console group independently of the `group` label. */
+  presentationGroup?: string;
+  /** Clears the display-only group. Omit presentationGroup when clearing. */
+  clearPresentationGroup?: boolean;
 }
 
-/**
- * The label a display group is kept under. Display only: a host whose
- * access rules select agents by this label reads a display group as an
- * access attribute too.
- */
+/** Legacy display group label. Hosts can use this label for access decisions. */
 export const DISPLAY_GROUP_LABEL = "group";
 
 const CONTROL_CHARACTER = /\p{Cc}/u;
@@ -267,6 +257,24 @@ function displayGroupValue(value: unknown, where: string): string {
   if (group.length === 0) throw new TypeError(`${where} is not empty`);
   if (CONTROL_CHARACTER.test(group)) throw new TypeError(`${where} holds no control character`);
   return group;
+}
+
+function presentationGroupValue(value: unknown, where: string): string {
+  const group = displayGroupValue(value, where);
+  if (/^\p{White_Space}+$/u.test(group)) {
+    throw new TypeError(`${where} must contain more than whitespace`);
+  }
+  return group;
+}
+
+/** @internal Shared by the agent and Console roster readers. */
+export function readPresentationGroup(value: unknown, what: string): { presentationGroup?: string } {
+  if (value == null) return {};
+  try {
+    return { presentationGroup: presentationGroupValue(value, "presentation_group") };
+  } catch {
+    throw new ContractMismatchError(`invalid presentation_group in ${what}`);
+  }
 }
 
 /**
@@ -378,6 +386,9 @@ function agentSpecParams(agent: AgentSpec): Record<string, unknown> {
     params.model = agent.model;
   }
   if (agent.displayName !== undefined) params.display_name = agent.displayName;
+  if (agent.presentationGroup !== undefined) {
+    params.presentation_group = presentationGroupValue(agent.presentationGroup, "presentationGroup");
+  }
   if (agent.instructions !== undefined && agent.instructions.length > 0) {
     params.instructions = [...agent.instructions];
   }
@@ -412,6 +423,17 @@ export function createAgentsParams(request: CreateAgents): Record<string, unknow
 function agentSetParams(set: AgentSet): Record<string, unknown> {
   const params: Record<string, unknown> = {};
   if (set.displayName !== undefined) params.display_name = set.displayName;
+  if (set.clearPresentationGroup !== undefined && typeof set.clearPresentationGroup !== "boolean") {
+    throw new TypeError("set.clearPresentationGroup must be a boolean");
+  }
+  if (set.clearPresentationGroup) {
+    if (set.presentationGroup !== undefined) {
+      throw new TypeError("set.presentationGroup and set.clearPresentationGroup conflict");
+    }
+    params.clear_presentation_group = true;
+  } else if (set.presentationGroup !== undefined) {
+    params.presentation_group = presentationGroupValue(set.presentationGroup, "set.presentationGroup");
+  }
   if (set.instructions !== undefined) params.instructions = [...set.instructions];
   if (set.context !== undefined && set.context !== null) params.context = set.context;
   let labels: Record<string, string> | undefined =
@@ -906,6 +928,8 @@ export interface AgentSummary {
   readonly addressability: AgentAddressability | (string & {}) | null;
   readonly runtimeModeOverride: AgentRuntimeMode | (string & {}) | null;
   readonly rosterListingSuperseded?: boolean;
+  /** The display-only Console group, independent of the legacy label. */
+  readonly presentationGroup?: string;
 }
 
 function parseAgentSummaryOf(data: Record<string, unknown>, what: string): AgentSummary {
@@ -918,6 +942,7 @@ function parseAgentSummaryOf(data: Record<string, unknown>, what: string): Agent
     specDigest: text(data, "spec_digest", what),
     archived: data.archived,
     readiness: text(data, "readiness", what),
+    ...readPresentationGroup(data.presentation_group, what),
     displayName: optionalText(data, "display_name"),
     specRevision: optionalInteger(data, "spec_revision"),
     provenance:
@@ -949,12 +974,7 @@ export interface AgentRecord extends AgentSummary {
   readonly context: unknown;
   readonly labels: Readonly<Record<string, string>>;
   readonly peers: readonly string[];
-  /**
-   * The group the Console lists the agent under, as a create or an update
-   * named it: its label `group`, trimmed. Absent where the agent carries
-   * none, or one that is empty once trimmed, which the Console reads as no
-   * display group too.
-   */
+  /** The trimmed legacy `group` label, absent when the label is missing or blank. */
   readonly displayGroup?: string;
 }
 

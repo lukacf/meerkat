@@ -101,6 +101,9 @@ pub struct AgentSpec {
     /// agent a request created holds them in its record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_overrides: Option<ToolOverridesRequest>,
+    /// Optional Console section. This value is never a label or a policy input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_group: Option<String>,
 }
 
 impl AgentSpec {
@@ -118,6 +121,7 @@ impl AgentSpec {
             addressability: None,
             runtime_mode_override: None,
             tool_overrides: None,
+            presentation_group: None,
         }
     }
 
@@ -152,6 +156,7 @@ impl AgentSpec {
         });
         spec.peers = self.peers.clone();
         spec.tool_overrides = self.tool_overrides.clone();
+        spec.presentation_group = self.presentation_group.clone();
         Ok(spec)
     }
 }
@@ -253,6 +258,12 @@ pub struct AgentSet {
     /// save revokes no grant already issued and stops no call in flight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_overrides: Option<ToolOverridesRequest>,
+    /// Optional Console section. This value is never a label or a policy input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presentation_group: Option<String>,
+    /// Remove the presentation choice without changing any agent labels.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_presentation_group: bool,
 }
 
 /// An update of one agent, as every surface writes it.
@@ -324,6 +335,8 @@ impl UpdateAgent {
             addressability,
             runtime_mode_override,
             tool_overrides,
+            presentation_group,
+            clear_presentation_group,
         } = &self.set;
         let display_name = display_name
             .as_deref()
@@ -389,6 +402,8 @@ impl UpdateAgent {
                 peers_add: self.peers_add.clone(),
                 peers_remove: self.peers_remove.clone(),
                 tool_overrides: tool_overrides.clone(),
+                presentation_group: presentation_group.clone(),
+                clear_presentation_group: *clear_presentation_group,
                 labels_removed_only: labels.is_none() && !labels_remove.is_empty(),
             },
         })
@@ -878,6 +893,9 @@ pub struct AgentSummary {
     /// Its display name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// Optional Console section. This value is never a label or a policy input.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub presentation_group: Option<String>,
     /// Its profile, which gives its model, tools and skills.
     pub profile: String,
     /// The digest of its spec: Core's digest of the spec in its row form,
@@ -936,6 +954,7 @@ impl AgentSummary {
         Self {
             name: name.into(),
             display_name: None,
+            presentation_group: None,
             profile: profile.into(),
             spec_digest,
             spec_revision: None,

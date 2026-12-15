@@ -1,3 +1,4 @@
+import { displayAgentGroup } from "./agent-buckets";
 import { compareDisplayNames } from "../../../packages/console-core/src/display-order";
 import { operationFeedbackFromFrame } from "../../../packages/console-core/src/operation-feedback";
 import { mcpAppEntryFromFrame } from "../../../packages/console-core/src/mcp-app-projection";
@@ -295,7 +296,7 @@ export function buildControlTarget(kind: ControlTargetKind): MetaDockTarget {
 }
 
 function agentGroupKey(agent: ConsoleAgent): string {
-  return agent.group?.trim() || agent.role?.trim() || agent.kind?.trim() || "Agents";
+  return displayAgentGroup(agent) || agent.role?.trim() || agent.kind?.trim() || "Agents";
 }
 
 function agentStateTone(state: string | undefined): ConsoleSidebarMetaTone {

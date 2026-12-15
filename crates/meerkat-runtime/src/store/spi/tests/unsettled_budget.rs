@@ -202,3 +202,133 @@ async fn a_batch_that_never_landed_unsettled_past_its_budget_is_judged_by_the_re
         .await
         .expect("the runtime writes again");
 }
+
+// A second writer can update an existing scope from the very version the
+// stopped writer last saw. The next version alone then says nothing about
+// whose batch landed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NextVersion {
+    Absent,
+    Ours,
+    Foreign,
+}
+
+async fn reacquire_after_an_unsettled_update(next: NextVersion) {
+    let timing = FenceTiming::try_new(Duration::from_secs(1), Duration::from_secs(3)).unwrap();
+    let host = Arc::new(TestHost::with_timing(timing));
+    let realm = SpiRealm::open(
+        Arc::clone(&host) as _,
+        SpiRealmConfig {
+            commit_retry_budget: Duration::from_millis(50),
+            ..SpiRealmConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    let store = SpiRuntimeStore::open(Arc::clone(&realm)).await.unwrap();
+    let input = || persistable(StoredInputState::new_accepted(InputId::new()));
+    store
+        .persist_input_state(&runtime(), &input())
+        .await
+        .unwrap();
+    let initial = host.scopes_of(ScopeKind::Session);
+    assert_eq!(initial.len(), 1);
+    let (name, before) = initial.first_key_value().unwrap();
+
+    host.take_calls();
+    {
+        let mut faults = host.faults.lock().unwrap();
+        if next == NextVersion::Ours {
+            faults.indeterminate_after_apply = 1;
+        } else {
+            faults.indeterminate_without_apply = 1;
+        }
+        faults.load_head_unavailable = 1;
+    }
+    let write = store.persist_input_state(&runtime(), &input()).await;
+    assert!(matches!(
+        write,
+        Err(RuntimeStoreError::UnsettledPastRetryBudget { .. })
+    ));
+    let attempted = host
+        .take_calls()
+        .into_iter()
+        .find_map(|call| match call {
+            HostCall::Commit { commit_id, .. } => Some(commit_id),
+            _ => None,
+        })
+        .expect("an update was sent");
+    let token = realm.fence();
+    host.faults.lock().unwrap().renew_unavailable = 1;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(!realm.lease_is_live());
+
+    if next == NextVersion::Foreign {
+        host.expire_lease();
+        {
+            let (_other_realm, other) = open(&host).await;
+            other
+                .persist_input_state(&runtime(), &input())
+                .await
+                .unwrap();
+        }
+        host.expire_lease();
+    }
+    let heads = host.scopes_of(ScopeKind::Session);
+    assert_eq!(heads.len(), 1);
+    let after = &heads[name];
+    if next == NextVersion::Absent {
+        assert_eq!(after.version, before.version);
+        assert_eq!(after.commit_id, before.commit_id);
+    } else {
+        assert_eq!(Some(after.version), before.version.next());
+        assert_eq!(
+            after.commit_id.as_str() == attempted,
+            next == NextVersion::Ours
+        );
+    }
+
+    let commits = host.commit_count();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(
+        host.commit_count(),
+        commits,
+        "the old batch was not retried"
+    );
+    if next == NextVersion::Foreign {
+        assert!(
+            realm.realm_poisoned().is_some(),
+            "a different commit at our attempted version must keep this writer down"
+        );
+        assert!(!realm.lease_is_live());
+        assert!(matches!(
+            store
+                .persist_input_state(&LogicalRuntimeId::new("other"), &input())
+                .await,
+            Err(RuntimeStoreError::RealmRefused { .. })
+        ));
+        assert_eq!(host.commit_count(), commits);
+    } else {
+        assert!(realm.lease_is_live());
+        assert!(realm.fence() > token);
+        store
+            .persist_input_state(&LogicalRuntimeId::new("other"), &input())
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unsettled_update_does_not_hide_a_foreign_commit_at_the_same_version() {
+    reacquire_after_an_unsettled_update(NextVersion::Foreign).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unsettled_update_that_landed_is_our_own_on_reacquire() {
+    reacquire_after_an_unsettled_update(NextVersion::Ours).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unsettled_update_that_did_not_land_leaves_the_known_head_on_reacquire() {
+    reacquire_after_an_unsettled_update(NextVersion::Absent).await;
+}

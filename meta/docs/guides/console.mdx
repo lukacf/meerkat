@@ -976,14 +976,20 @@ Open **Coordination** from the tool summary or the Today menu and choose
 an agent. Compare the two halves of the window or split at a recorded
 instruction change. The share divides recognized coordination calls by
 all observed tool calls. Mixed and unattributed calls stay in the total.
-With no observed calls, the share is unavailable.
+With no observed calls, the share is unavailable. A share of 49% means
+49 out of every 100 observed calls were coordination. It tells you
+nothing about the fraction of time or money spent on those calls.
+The comparison counts identifiable provider tool calls once, even
+when a provider reports several phases of the same call. Citations
+alone do not establish a call.
 
 The comparison uses only activity and history already visible to you.
 Gaps can hide calls and instruction changes. A possible stall means an
 observed run was still open after at least five quiet minutes. Missing
 events can produce the same pattern. Duration and token counts appear
-only where measured. The Console has no price measurement for these
-events. Changes in the numbers cannot establish cause or performance.
+only where measured. Check how many calls and turns contributed to
+each total before comparing intervals. The Console has no price
+measurement for these events. Changes in the numbers cannot establish cause or performance.
 
 In a short pane, **Show summary** reveals the totals. If the chart starts
 folded, choose **Agent activity** to open it. Your choice stays in effect
@@ -1939,6 +1945,13 @@ Team standing and unresolved orders appear together. An idle team can
 still have offers waiting for acceptance or blocked work. Counts cover
 the loaded orders. The panel marks an incomplete list and distinguishes
 a reading of visible members from a reading of the whole team.
+
+If the team reports that it is idle with open handoffs, follow the
+warning to **Review handoff** or **Next handoff**. The panel visits
+loaded offers and blocked work first, then other accepted orders.
+Reviewing an order leaves it unchanged. Delivery of an FYI gives
+no evidence that anyone accepted work. For a transfer of work,
+check for an explicit acceptance before relying on the new owner.
 
 Choose **Check handoffs** where WorkGraph is available to you. The panel
 reads a snapshot for this team, including finished work. Open an order

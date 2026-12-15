@@ -69,9 +69,9 @@ function Share({ interval }: { interval: CoordinationInterval }) {
   );
 }
 
-function measured(value: number | null, count: number, unit: string, display: (n: number) => string) {
+function measured(value: number | null, count: number, total: number, unit: string, display: (n: number) => string) {
   if (value === null || !count) return <span aria-label="Not measured">—</span>;
-  return <>{display(value)}{" "}<small>{plural(count, unit)}</small></>;
+  return <>{display(value)}{" "}<small>{count.toLocaleString()} of {plural(total, unit)}</small></>;
 }
 
 function Comparison({ previous, current }: { previous: CoordinationInterval; current: CoordinationInterval }) {
@@ -122,9 +122,9 @@ function Comparison({ previous, current }: { previous: CoordinationInterval; cur
       {(duration || tokens || cost) && (
         <tbody>
           <tr><th colSpan={3} scope="rowgroup">Measured totals</th></tr>
-          {duration && row("Tool duration", i => measured(i.durationMs, i.durationCalls, "call", n => `${n.toLocaleString()} ms`))}
-          {tokens && row("Tokens", i => measured(i.tokens, i.tokenTurns, "turn", n => n.toLocaleString()))}
-          {cost && row("Cost (USD)", i => measured(i.costUsd, i.costTurns, "turn",
+          {duration && row("Tool duration", i => measured(i.durationMs, i.durationCalls, i.total, "call", n => `${n.toLocaleString()} ms`))}
+          {tokens && row("Tokens", i => measured(i.tokens, i.tokenTurns, i.turns, "turn", n => n.toLocaleString()))}
+          {cost && row("Cost (USD)", i => measured(i.costUsd, i.costTurns, i.turns, "turn",
             n => n.toLocaleString(undefined, { maximumSignificantDigits: 6 })))}
         </tbody>
       )}
@@ -187,6 +187,11 @@ export function CoordinationTrends({ input, agents, nameOf, initialAgent, range,
               <p className="coordination-trends__note">
                 Share counts coordination calls among all observed tool calls. Mixed and unattributed calls
                 stay in the total. With no observed calls, the share is unavailable.
+              </p>
+              <p className="coordination-trends__note">
+                Duration covers timed calls. Tokens include only turns with reported usage.
+                {trend.previous.costUsd === null && trend.current.costUsd === null
+                  && " Charge data is unavailable in this view."}
               </p>
               {trend.previous.possibleStall || trend.current.possibleStall ? (
                 <p className="coordination-trends__note">An open run went quiet. Gaps in activity can look like a stall.</p>

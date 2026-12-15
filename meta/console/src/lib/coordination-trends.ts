@@ -1,6 +1,8 @@
 // One agent's visible timeline. Retain only counts and times in the result.
 // The caller supplies frames already scoped to the audience and mob.
+import { isNewerFrameVersion } from "../../../packages/console-core/src/timeline-recovery";
 import type { ConsoleFrame } from "../types";
+import { classifyFrame } from "./frame-classifier";
 
 export type CoordinationCoverage = "complete" | "partial" | "unavailable";
 export type CoordinationClass = "coordination" | "other" | "mixed" | "unattributed";
@@ -97,6 +99,10 @@ const RUN_END = new Set([
   "interaction_complete", "interaction_failed", "run_completed", "run_failed", "run_cancelled", "run_canceled",
 ]);
 const QUIET_MS = 5 * 60_000;
+const STREAM_GAPS = new Set(["stream_truncated", "replay_unavailable", "stream_lagged"]);
+const MODEL_ACTIVITY = new Set([
+  "turn_started", "turn_completed", "text_delta", "reasoning_delta", "text_complete", "reasoning_complete",
+]);
 
 type Data = Record<string, unknown>;
 function object(value: unknown): Data {
@@ -132,22 +138,84 @@ interface Call {
   duration?: number | null;
 }
 
-function observeTool(call: Call, event: string, at: number, data: Data): void {
-  const edge = START.has(event) ? "start" : "end";
-  call[edge] = Math.min(call[edge] ?? at, at);
-  // Session-history results often carry only the ID. A missing name adds
-  // no evidence against a named request. Conflicting observations cannot
-  // contribute a coordination-only call.
-  for (const name of [data.name, data.tool_name]) {
-    if (!text(name)) continue;
-    const kind = classifyCoordinationTool(name);
-    if (!call.kind) call.kind = kind;
-    else if (call.kind !== kind) {
-      call.kind = call.kind === "unattributed" || kind === "unattributed" ? "unattributed" : "mixed";
+interface ToolObservation {
+  id: string;
+  edge: "start" | "end";
+  kind?: CoordinationClass;
+  duration?: number;
+}
+
+function combine(a?: CoordinationClass, b?: CoordinationClass): CoordinationClass | undefined {
+  if (!a || a === b) return b;
+  if (!b) return a;
+  return a === "unattributed" || b === "unattributed" ? "unattributed" : "mixed";
+}
+
+const SEARCH_CALLS = new Set([
+  "server_tool_use", "web_search_call", "response.web_search_call.in_progress", "response.web_search_call.searching",
+]);
+const SEARCH_RESULTS = new Set([
+  "web_search_tool_result", "web_search_result", "response.web_search_call.completed",
+]);
+
+// Core's ServerToolContent also carries citations and grounding metadata.
+// A typed invocation or result needs a joinable provider ID. A native
+// provider tool can have the same name as a local tool without its meaning.
+function providerTool(data: Data): ToolObservation | undefined {
+  const kind = object(data.kind);
+  const type = text(object(data.content).type);
+  const id = text(data.id);
+  if (kind.kind === "web_search") {
+    if (SEARCH_CALLS.has(type)) return { id, edge: "start", kind: "other" };
+    if (SEARCH_RESULTS.has(type)) return { id, edge: "end", kind: "other" };
+  }
+  if (kind.kind === "provider_native" && text(kind.name) && type === "server_tool_use") {
+    return { id, edge: "start", kind: "unattributed" };
+  }
+}
+
+function toolObservations(frame: ConsoleFrame, data: Data): ToolObservation[] {
+  const event = frame.event;
+  if (START.has(event) || END.has(event)) {
+    const id = text(data.tool_call_id) || text(data.id) || text(data.tool_use_id);
+    // Saved results can carry only the ID. A missing name adds no
+    // evidence against a named request.
+    const name = text(data.name);
+    const alias = text(data.tool_name);
+    return [{
+      id, edge: START.has(event) ? "start" : "end",
+      kind: combine(name ? classifyCoordinationTool(name) : undefined, alias ? classifyCoordinationTool(alias) : undefined),
+      duration: event === "tool_execution_completed" && count(data.duration_ms) ? data.duration_ms : undefined,
+    }];
+  }
+  if (event === "server_tool_content") {
+    const tool = providerTool(data);
+    return tool ? [tool] : [];
+  }
+  // Session history includes the committed assistant blocks. A step
+  // with text may have no separate request frame for its tools.
+  if (frame.sourceKind !== "session_history" || (event !== "text_complete" && event !== "assistant_message")) return [];
+  const message = object(data.message);
+  if (message.role !== "block_assistant" || !Array.isArray(message.blocks)) return [];
+  const tools: ToolObservation[] = [];
+  for (const value of message.blocks) {
+    const block = object(value);
+    const body = object(block.data);
+    if (block.block_type === "server_tool_content") {
+      const tool = providerTool(body);
+      if (tool) tools.push(tool);
+    } else if (block.block_type === "tool_use") {
+      tools.push({ id: text(body.id), edge: "start", kind: classifyCoordinationTool(body.name) });
     }
   }
-  if (event === "tool_execution_completed" && count(data.duration_ms)) {
-    call.duration = call.duration === undefined || call.duration === data.duration_ms ? data.duration_ms : null;
+  return tools;
+}
+
+function observeTool(call: Call, tool: ToolObservation, at: number): void {
+  call[tool.edge] = Math.min(call[tool.edge] ?? at, at);
+  call.kind = combine(call.kind, tool.kind);
+  if (tool.duration !== undefined) {
+    call.duration = call.duration === undefined || call.duration === tool.duration ? tool.duration : null;
   }
 }
 
@@ -174,6 +242,15 @@ function possibleStall(row: CoordinationInterval, open: Set<string>, last: numbe
     && last !== null && row.untilMs - last >= QUIET_MS;
 }
 
+function associate(index: Map<string, string | null>, key: string, value: string) {
+  if (key && value) index.set(key, !index.has(key) || index.get(key) === value ? value : null);
+}
+
+function sessionOf(frame: ConsoleFrame) {
+  const data = object(frame.data);
+  return frame.sessionId || text(data.session_id) || text(object(data.identity).session_id);
+}
+
 export function coordinationTrend(input: CoordinationTrendInput): CoordinationTrend {
   const { identity, fromMs, splitMs, untilMs } = input;
   const previous = interval(fromMs, splitMs, input.previousCoverage);
@@ -185,7 +262,8 @@ export function coordinationTrend(input: CoordinationTrendInput): CoordinationTr
     return result;
   }
   const at = (time: number) => time < splitMs ? previous : current;
-  const frames = new Map<string, ConsoleFrame>();
+  const byFrame = new Map<string, string | null>();
+  const visible: ConsoleFrame[] = [];
   let runtime: string | undefined;
   let mob: string | undefined;
   for (const frame of input.frames) {
@@ -208,31 +286,45 @@ export function coordinationTrend(input: CoordinationTrendInput): CoordinationTr
       if (frame.timestampMs >= fromMs) gap(at(frame.timestampMs));
       continue;
     }
-    const key = JSON.stringify([frame.sessionId, frame.id]);
+    associate(byFrame, frame.id, sessionOf(frame));
+    visible.push(frame);
+  }
+  // The live frame can precede session enrichment. Resolve it only
+  // against an unambiguous session and keep the newest correction.
+  const frames = new Map<string, ConsoleFrame>();
+  for (const frame of visible) {
+    const session = sessionOf(frame) || byFrame.get(frame.id);
+    if (session === null) {
+      if (frame.timestampMs! >= fromMs) gap(at(frame.timestampMs!));
+      continue;
+    }
+    const key = JSON.stringify([session, frame.id]);
     const old = frames.get(key);
-    if (!old || (frame.frameVersion ?? 0) > (old.frameVersion ?? 0)) frames.set(key, frame);
+    if (!old || isNewerFrameVersion(frame, old)) frames.set(key, frame);
   }
   // History can omit the run on a replayed call or give only the
   // interaction for an end. Join these aliases only when unambiguous.
   const byInteraction = new Map<string, string | null>();
   const byTool = new Map<string, string | null>();
-  function associate(index: Map<string, string | null>, key: string, run: string) {
-    if (key && run) index.set(key, !index.has(key) || index.get(key) === run ? run : null);
-  }
-  const ordered = [...frames.values()].sort((a, b) => a.timestampMs! - b.timestampMs!).map(frame => {
+  // Live history is newest first. A same-millisecond terminal must win.
+  const chronological = [...frames.values()].sort((a, b) => a.timestampMs! - b.timestampMs!
+    || Number(RUN_END.has(a.event)) - Number(RUN_END.has(b.event)));
+  const ordered = chronological.map(frame => {
     const data = object(frame.data);
     const lineage = object(data.identity);
-    const scope = frame.sessionId || text(data.session_id) || text(lineage.session_id);
+    const scope = sessionOf(frame) || byFrame.get(frame.id) || "";
     const run = frame.runId || text(data.run_id) || text(lineage.run_id);
     const interaction = frame.interactionId || text(data.interaction_id) || text(lineage.interaction_id);
     const alias = interaction && JSON.stringify([scope, interaction]);
     associate(byInteraction, alias, run);
-    const tool = START.has(frame.event) || END.has(frame.event);
-    const id = tool && (text(data.tool_call_id) || text(data.id) || text(data.tool_use_id));
-    const callKey = id ? JSON.stringify([scope, id]) : "";
-    associate(byTool, callKey, run);
-    return { frame, data, scope, run, alias, tool, callKey };
+    const tools = toolObservations(frame, data).map(tool => {
+      const callKey = tool.id ? JSON.stringify([scope, tool.id]) : "";
+      associate(byTool, callKey, run);
+      return { tool, callKey };
+    });
+    return { frame, data, scope, run, alias, tools };
   });
+  const visibleEvents = new Set<string>();
   const calls = new Map<string, Call>();
   const turns = new Set<string>();
   const markers = new Set(input.instructionMarkers);
@@ -240,7 +332,7 @@ export function coordinationTrend(input: CoordinationTrendInput): CoordinationTr
   const open = new Set<string>();
   let last: number | null = null;
   let passedSplit = false;
-  for (const { frame, data, scope, run, alias, tool, callKey } of ordered) {
+  for (const { frame, data, scope, run, alias, tools } of ordered) {
     const time = frame.timestampMs!;
     if (!passedSplit && time >= splitMs) {
       possibleStall(previous, open, last);
@@ -248,7 +340,7 @@ export function coordinationTrend(input: CoordinationTrendInput): CoordinationTr
     }
     const row = at(time);
     const { event } = frame;
-    if (tool) {
+    for (const { tool, callKey } of tools) {
       const owner = run || byTool.get(callKey);
       // A request is primary evidence of a call. Never multiply a broken
       // request by counting unjoinable start/result echoes as new calls.
@@ -256,13 +348,13 @@ export function coordinationTrend(input: CoordinationTrendInput): CoordinationTr
       if (owner !== null && (callKey || event === "tool_call_requested")) {
         const key = JSON.stringify([callKey, owner, callKey ? null : frame.id]);
         const call = calls.get(key) ?? {};
-        observeTool(call, event, time, data);
+        observeTool(call, tool, time);
         calls.set(key, call);
       }
     }
     // Earlier call edges disambiguate a completion inside the window.
     if (time < fromMs) continue;
-    if (event === "stream_truncated" || event === "replay_unavailable") {
+    if (STREAM_GAPS.has(event)) {
       gap(row);
       continue;
     }
@@ -281,8 +373,20 @@ export function coordinationTrend(input: CoordinationTrendInput): CoordinationTr
       if (!entries.has(key)) markers.add(time);
       entries.add(key);
     }
-    row.events++;
-    row.lastActivityMs = last = time;
+    // Use Today's definition of a visible event. Model fragments and
+    // execution edges still show liveness. Snapshots and transport
+    // housekeeping cannot make a quiet agent appear active.
+    const classified = classifyFrame(frame);
+    if (!classified.internal) {
+      const owner = run || (tools.length === 1 ? byTool.get(tools[0]!.callKey) : byInteraction.get(alias));
+      const eventKey = JSON.stringify([scope, owner, classified.eventKey]);
+      if (visibleEvents.has(eventKey)) continue;
+      visibleEvents.add(eventKey);
+      row.events++;
+    }
+    if (!classified.internal || tools.length || MODEL_ACTIVITY.has(event) || RUN_START.has(event) || RUN_END.has(event)) {
+      row.lastActivityMs = last = time;
+    }
     if (run || alias) {
       const linked = run || byInteraction.get(alias);
       const key = JSON.stringify([scope, linked, linked ? null : alias]);

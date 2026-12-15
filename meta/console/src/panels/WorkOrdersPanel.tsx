@@ -1071,6 +1071,7 @@ export function WorkOrdersPanel({
       {teamNote ? <p className="work-orders__note work-orders__band" data-testid="work-orders-team-note">{teamNote}</p> : null}
       {handoffs && report && !firstLoad ? (
         <HandoffStanding context={handoffs} report={report} orders={orders} partial={partial}
+          selected={selected} onReview={locked || opened ? undefined : select} refreshing={refreshing}
           scope={!anyPage ? "unavailable" : everyOrderListed ? "all" : "own"} />
       ) : null}
       {anyPage && orders.length > 0 ? (

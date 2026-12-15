@@ -57,6 +57,7 @@ interface Dependency {
   title: string;
   status: string;
   relation: "Prerequisite" | "Child";
+  unresolved: boolean;
 }
 
 export interface Handoff {
@@ -178,11 +179,11 @@ function describe(
     const dependency = graph.items.get(id);
     if (!dependency || !sameScope(dependency, order)) continue;
     const status = statusOf(dependency);
-    row.dependencies.push({ title: text(dependency.title) || "Untitled work item", relation, status });
     // A parent edge alone says nothing about the child's join policy.
-    if (!terminal && relation === "Prerequisite" && status !== "Unknown" && !workGraphBlockerResolved(dependency)) {
-      row.blocked = true;
-    }
+    const unresolved = !terminal && row.item !== "Unknown" && relation === "Prerequisite" &&
+      status !== "Unknown" && !workGraphBlockerResolved(dependency);
+    row.dependencies.push({ title: text(dependency.title) || "Untitled work item", relation, status, unresolved });
+    if (unresolved) row.blocked = true;
   }
 
   const claim = item.claim;

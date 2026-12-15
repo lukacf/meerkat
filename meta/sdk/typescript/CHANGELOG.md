@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.25
+
 ### Added
 
 - Use `AgentSpec.presentationGroup` or `AgentSet.presentationGroup` to group

@@ -4,6 +4,8 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+## 0.9.25
+
 ### Added
 
 - Use `AgentSpec.presentation_group` or `AgentSet.presentation_group` to group

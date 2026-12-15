@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.25] - 2026-12-15
+
 ### Breaking
 
 - **Downgrades after Console grouping.** Before saving a presentation

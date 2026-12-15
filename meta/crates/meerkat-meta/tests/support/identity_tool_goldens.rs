@@ -12,7 +12,7 @@ pub const PINS: &[(&str, &str, &str)] = &[
 
 A long-term agent is a durable, named member of the mob: it keeps its own conversation and memory across restarts, is addressed by its name, and is the same kind of agent as one the host configured. You are recorded as who asked for it. You do not own it, it does not report to you, and it is not limited to your tools. For a helper that does one task and is discarded, use the worker tools (delegate, fork_off, mob_spawn_member) instead.
 
-Each agent takes a unique `name` and a `profile` of the mob, which gives its model, tools and skills. Call identity_directory first: it lists the profiles you may use and the agents you may name as peers. Optional: `display_name`; `instructions`, its standing brief; `context`, descriptive data about it; `labels`; `peers`, the agents it can message; `first_message`.
+Each agent takes a unique `name` and a `profile` of the mob, which gives its model, tools and skills. Call identity_directory first: it lists the profiles you may use and the agents you may name as peers. Optional: `display_name`; `presentation_group` for Console display; `instructions`, its standing brief; `context`, descriptive data about it; `labels`; `peers`, the agents it can message; `first_message`.
 
 `peers`: nothing is wired to you unless you list your own name. The agents of one call may name each other.
 
@@ -70,6 +70,10 @@ A name that was removed is never available again (`name_taken`)."#,
               "type": "string"
             },
             "type": "array"
+          },
+          "presentation_group": {
+            "description": "Optional Console section. Leaves all labels unchanged.",
+            "type": "string"
           },
           "profile": {
             "description": "One of the mob's profiles. It gives the agent's model, tools and skills. identity_directory lists the profiles you may use.",
@@ -143,6 +147,10 @@ The result's `outcome` is `done`, `pending_decision` or `refused`, and `request_
       "additionalProperties": false,
       "description": "What changes. A member you leave out stays as it is.",
       "properties": {
+        "clear_presentation_group": {
+          "description": "Clear the Console section. Omit presentation_group when clearing it.",
+          "type": "boolean"
+        },
         "context": {
           "description": "Descriptive data about the agent, replaced whole. Any JSON value."
         },
@@ -170,6 +178,10 @@ The result's `outcome` is `done`, `pending_decision` or `refused`, and `request_
             "type": "string"
           },
           "type": "array"
+        },
+        "presentation_group": {
+          "description": "Console section. Leaves all labels unchanged.",
+          "type": "string"
         },
         "profile": {
           "description": "Another profile of the mob: the agent moves to its model, tools and skills on the same conversation.",
@@ -290,7 +302,7 @@ The result's `outcome` is `done` (the agent's `state` is `retiring` while its me
         "identity_list",
         r"List the long-term agents of your mob: every agent that is not private to a person, of any profile, whoever asked for it and however it came to exist. An agent of a profile you may not create agents of is listed too: `identity_directory` says what you may create and name. Read only: it never wakes an agent and loads nothing.
 
-Each entry of `agents` has `name`, `display_name`, `profile`, `spec_digest` (what a change sends as `expected_spec_digest`), `spec_revision`, `archived` and `readiness`. `readiness` is `dormant` (nothing is loaded; its next delivery wakes it), `live`, `broken`, `preparation_pending` (it waits for its host to prepare it: no member, no message taken, nothing runs until the host settles that; no tool of yours does), `retiring` or `unseated` (archived, or its seat is owed). An entry also has `addressability` when the agent is `internal_only` (who reaches it; an addressable agent says nothing) and `runtime_mode_override` (`autonomous_host` or `turn_driven`) when the agent's record names how it runs instead of its profile. `addressability` and `runtime_mode_override` are read back only: the host sets them, and identity_create and identity_update do not take them.
+Each entry of `agents` has `name`, `display_name`, optional `presentation_group`, `profile`, `spec_digest` (what a change sends as `expected_spec_digest`), `spec_revision`, `archived` and `readiness`. `readiness` is `dormant` (nothing is loaded; its next delivery wakes it), `live`, `broken`, `preparation_pending` (it waits for its host to prepare it: no member, no message taken, nothing runs until the host settles that; no tool of yours does), `retiring` or `unseated` (archived, or its seat is owed). An entry also has `addressability` when the agent is `internal_only` (who reaches it; an addressable agent says nothing) and `runtime_mode_override` (`autonomous_host` or `turn_driven`) when the agent's record names how it runs instead of its profile. `addressability` and `runtime_mode_override` are read back only: the host sets them, and identity_create and identity_update do not take them.
 
 `profile` narrows the list to one profile; `include_archived` adds archived agents; when the result has `next`, pass it as `after` to read on.",
         r#"{
@@ -314,7 +326,7 @@ Each entry of `agents` has `name`, `display_name`, `profile`, `spec_digest` (wha
     ),
     (
         "identity_get",
-        r#"Read one long-term agent of your mob by name: what identity_list says of it (`name`, `display_name`, `profile`, `spec_digest`, `spec_revision`, `archived`, `readiness`, and `addressability` and `runtime_mode_override` when the agent has them) and the rest of what a create or an update sets: its `instructions`, `context`, `labels` and `peers` (the peers its changes listed, among the agents you are shown). An archived agent is read too, and so is your own record. An agent that waits for its host's preparation reads `readiness: "preparation_pending"`: it takes no message until the host settles that. Read only: it never wakes an agent and loads nothing.
+        r#"Read one long-term agent of your mob by name: what identity_list says of it (`name`, `display_name`, optional `presentation_group`, `profile`, `spec_digest`, `spec_revision`, `archived`, `readiness`, and `addressability` and `runtime_mode_override` when the agent has them) and the rest of what a create or an update sets: its `instructions`, `context`, `labels` and `peers` (the peers its changes listed, among the agents you are shown). An archived agent is read too, and so is your own record. An agent that waits for its host's preparation reads `readiness: "preparation_pending"`: it takes no message until the host settles that. Read only: it never wakes an agent and loads nothing.
 
 You are not shown who asked for the agent, when, or under which consent. A `name` that no agent holds, and an agent you are not shown (one private to a person), both answer `identity_unknown`. `addressability` and `runtime_mode_override` are read back only: the host sets them, and identity_create and identity_update do not take them.
 

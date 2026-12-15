@@ -2021,6 +2021,7 @@ fn every_schema_names_the_wire_request_without_the_host_plane() {
     let digest = sha("spec");
 
     let mut agent = AgentSpec::new("scout", WORKER);
+    agent.presentation_group = Some("Research".to_owned());
     agent.display_name = Some("Scout".to_owned());
     agent.instructions = vec!["brief".to_owned()];
     agent.context = Some(json!({}));
@@ -2050,6 +2051,7 @@ fn every_schema_names_the_wire_request_without_the_host_plane() {
     );
 
     let mut set = AgentSet::default();
+    set.presentation_group = Some("Review".to_owned());
     set.display_name = Some("Scout".to_owned());
     set.instructions = Some(vec!["brief".to_owned()]);
     set.context = Some(json!({}));
@@ -2071,9 +2073,12 @@ fn every_schema_names_the_wire_request_without_the_host_plane() {
         member_names(&update),
         "identity_update"
     );
+    // Setting and clearing the section are mutually exclusive.
+    let mut clear = AgentSet::default();
+    clear.clear_presentation_group = true;
     assert_eq!(
         &property_names(&schema["properties"]["set"]) | &host_sets,
-        member_names(&set),
+        &member_names(&set) | &member_names(&clear),
         "the set of identity_update"
     );
     assert!(

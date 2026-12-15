@@ -683,6 +683,9 @@ export interface MetaConsoleTransport {
   /// names it, and the mob wakes for it. Nothing is sent for a mob that has
   /// no door of its own.
   openMob?(mobId: string): Promise<void>;
+  /** A capability of the mob host. Asks only for the named mob's
+   * caller-visible standing and never opens the mob. */
+  readMobStanding?(mobId: string): Promise<unknown>;
   /// Reads a stored blob's bytes with this transport's own request
   /// authority, the credentials the host gives every Console request.
   /// The Console shows stored images from these bytes; a bare
@@ -822,6 +825,11 @@ export function createHttpConsoleTransport({
     },
     whoami,
     mobAddressing: mobs,
+    readMobStanding: async (mobId) => {
+      if (!mobId || mobId.trim() !== mobId) throw new Error("A team is required.");
+      return callConsoleRpc<unknown>(baseUrl, "meta/mobs/standing",
+        { mob_id: mobId, ...callerScopeParam(await callerScope(undefined)) }, timeout());
+    },
     openMob: async (mobId) => {
       const door = mobs.table.doors.get(mobId.trim());
       if (!door) return;

@@ -146,6 +146,8 @@ describe("the read of a work order", () => {
   it("reads an order as the gateway writes it for its reader", () => {
     expect(order()).toEqual({
       id: "order-1",
+      realmId: "realm",
+      namespace: "team",
       version: 3,
       kind: "assign",
       offerer: { kind: "local", ownerKind: "principal", ownerId: "ana@example.com" },
@@ -356,6 +358,13 @@ describe("the read of a work order", () => {
     }
     for (const version of ["3", -1, 1.5, null]) expect(parseWorkOrderRead(wireOrder({ version })), String(version)).toBeNull();
     for (const value of [null, "order-1", [], 7]) expect(parseWorkOrderRead(value)).toBeNull();
+  });
+
+  it("retains the ledger scope without assuming a default for older answers", () => {
+    expect(order({})).toMatchObject({ realmId: "realm", namespace: "team" });
+    const unscoped = order({ realm_id: undefined, namespace: null });
+    expect(unscoped).not.toHaveProperty("realmId");
+    expect(unscoped).not.toHaveProperty("namespace");
   });
 
   it("carries only what the read carries: a member that is left out is absent, not filled in", () => {

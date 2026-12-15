@@ -131,6 +131,9 @@ function deliveryOf(value: unknown): WorkOrderDelivery | undefined {
 /** One order as its reader may have it. */
 export interface WorkOrderRead {
   id: string;
+  /** An item is identifiable only within the same ledger scope. */
+  realmId?: string;
+  namespace?: string;
   /** The order's version: what a later input states that it read. */
   version: number;
   /** `transfer` (an item handed over whole) or `assign` (new work asked
@@ -236,6 +239,8 @@ export function parseWorkOrderRead(value: unknown): WorkOrderRead | null {
   const state = textOf(raw?.state);
   const standing = textOf(raw?.standing);
   if (!raw || !id || version === undefined || !state || !standing) return null;
+  const realmId = textOf(raw.realm_id);
+  const namespace = textOf(raw.namespace);
   const closure = rawOf(raw.closure);
   const outcome = textOf(closure?.outcome);
   const result = state === "closed" && outcome === "completed" ? textOf(closure?.result) : undefined;
@@ -249,6 +254,8 @@ export function parseWorkOrderRead(value: unknown): WorkOrderRead | null {
   const declineReason = state === "declined" ? textOf(rawOf(decisionBy(raw.decisions, "decline")?.reason)?.code) : undefined;
   return {
     id,
+    ...(realmId ? { realmId } : {}),
+    ...(namespace ? { namespace } : {}),
     version,
     kind: textOf(raw.kind) ?? "not_known",
     offerer: partyOf(raw.offerer),

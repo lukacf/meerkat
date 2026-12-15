@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- Compare a team’s standing and unresolved offers in **Work orders**.
+  **Check handoffs** shows visible holders and dependencies alongside
+  recorded acceptance and outcomes.
+- Open **Coordination** in **Today** to compare one agent’s observed tool
+  calls across intervals and see where instruction changes were recorded.
+
 - Preview and apply instruction replacements for several agents from the
   Console roster. Review each change separately and check the saved record,
   session, work and instruction status. Agent Details can also compare

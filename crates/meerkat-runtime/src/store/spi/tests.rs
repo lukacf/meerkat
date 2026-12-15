@@ -1602,8 +1602,8 @@ fn every_store_call_names_its_own_method_to_the_scopes_it_locks() {
 //   handle stamped with the scope's current generation. A usable scope it
 //   holds for no wait. A poisoned scope it holds as `locked` holds one it
 //   recovers.
-// - `open_with` and `read_runtime_at_boot` run before the store serves a
-//   call.
+// - `import_image` and `read_runtime_at_boot` run before the realm
+//   publishes its runtime image. All opens wait for that same import.
 // - `runtime_loaded_for_test` is a row's accessor.
 // - In the realm, `lock_scopes_as` is the one function that locks a cell.
 //   `lock_scopes` and `lock_scopes_for` reach it, and `ArmedScopes::lock_for`
@@ -1624,7 +1624,7 @@ fn a_scope_is_taken_only_by_the_functions_this_row_names() {
             include_str!("runtime.rs"),
             &[
                 "read_runtime_at_boot",
-                "open_with",
+                "import_image",
                 "locked",
                 "told_by_a_view_taken_now",
                 "recover_for_a_read",

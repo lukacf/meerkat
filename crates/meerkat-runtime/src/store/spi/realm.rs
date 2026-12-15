@@ -707,8 +707,9 @@ struct KindHeads {
 /// A deletion leaves no head to carry its commit id.
 #[derive(Debug, Default)]
 struct Unsettled {
-    writes: Vec<(ScopeVersion, CommitId)>,
-    deleted: bool,
+    /// A deletion has no resulting version, but it belongs to a particular
+    /// atomic batch just as a write does.
+    updates: Vec<(CommitId, Option<ScopeVersion>)>,
 }
 
 /// One kind's listing as a re-acquire keeps it. Only a scope with an
@@ -2335,8 +2336,9 @@ impl SpiRealm {
     /// Whether a fresh listing shows only batches this writer wrote: every
     /// scope at the version this writer last saw or wrote, or, for a scope
     /// touched by a batch the host never acknowledged (its outcome unknown,
-    /// or its call dropped), deleted by that batch or showing both its
-    /// version and its commit id. The recorded conflicts must match too
+    /// or its call dropped), part of a complete batch outcome. Surviving
+    /// heads must show that batch's version and commit id, and all its
+    /// deletions must be absent. The recorded conflicts must match too
     /// ([`listed_conflicts_match`]). `None` while the open has not installed
     /// the baseline: such a listing proves nothing either way.
     fn listing_matches(&self, listed: &Listing) -> Option<bool> {
@@ -2353,28 +2355,27 @@ impl SpiRealm {
         let known = lock(&self.known_heads);
         let known = known.as_ref()?;
         let uncertain = lock(&self.uncertain);
-        let keys: HashSet<&(ScopeKind, String)> = known
-            .keys()
-            .chain(listed.heads.keys())
-            .chain(uncertain.keys())
-            .collect();
-        let heads_match = keys.into_iter().all(|key| {
-            let seen = listed.heads.get(key).copied();
-            if seen == known.get(key).copied() {
-                return true;
+        // Rule out a whole batch if even one of its updates is missing.
+        // For example, a second writer may delete a binding without ever
+        // writing the revocation receipt that this writer sent with it.
+        let mut ruled_out = HashSet::new();
+        for (key, pending) in &*uncertain {
+            for (id, after) in &pending.updates {
+                if listed.heads.get(key) != after.as_ref()
+                    || (after.is_some() && listed.commit_ids.get(key) != Some(id))
+                {
+                    ruled_out.insert(id);
+                }
             }
-            let Some(possible) = uncertain.get(key) else {
-                return false;
-            };
-            // A second writer starting from our last known head would
-            // produce the same next version with a different commit id.
-            match seen {
-                None => possible.deleted,
-                Some(version) => possible
-                    .writes
-                    .iter()
-                    .any(|(sent, id)| *sent == version && listed.commit_ids.get(key) == Some(id)),
-            }
+        }
+        let heads_match = known.keys().chain(listed.heads.keys()).all(|key| {
+            listed.heads.get(key) == known.get(key)
+                || uncertain.get(key).is_some_and(|pending| {
+                    pending
+                        .updates
+                        .iter()
+                        .any(|(id, _)| !ruled_out.contains(id))
+                })
         });
         Some(heads_match && listed_conflicts_match(listed, &versions, &commit_ids))
     }
@@ -2486,14 +2487,12 @@ impl SpiRealm {
         let mut uncertain = lock(&self.uncertain);
         for update in batch.updates() {
             let key = (update.scope.kind, update.scope.name.as_str().to_string());
-            let possible = uncertain.entry(key).or_default();
-            if update.delete {
-                possible.deleted = true;
-            } else {
-                possible
-                    .writes
-                    .push((update.next, batch.commit_id().clone()));
-            }
+            let after = (!update.delete).then_some(update.next);
+            uncertain
+                .entry(key)
+                .or_default()
+                .updates
+                .push((batch.commit_id().clone(), after));
         }
     }
 
@@ -3789,17 +3788,22 @@ impl SpiRealm {
         self.lease_started() + self.self_fence_window
     }
 
-    /// Whether `batch` landed, read from its first update's scope: the head
-    /// names the batch's commit id, or a deleted scope is gone.
+    /// A surviving head identifies the whole atomic batch. A deletion
+    /// alone cannot distinguish this writer from a later one, so only
+    /// use absence for a delete-only batch within this writer's window.
     async fn landed(&self, batch: &CommitBatch) -> bool {
-        let Some(update) = batch.updates().first() else {
+        let updates = batch.updates();
+        if let Some(update) = updates.iter().find(|update| !update.delete) {
+            return matches!(self.host.load_head(&update.scope).await,
+                Ok(Some(head)) if head.version == update.next && head.commit_id == *batch.commit_id());
+        }
+
+        let Some(deleted) = updates.first() else {
             return false;
         };
-        match self.host.load_head(&update.scope).await {
-            Ok(Some(head)) => !update.delete && head.commit_id == *batch.commit_id(),
-            Ok(None) => update.delete,
-            Err(_) => false,
-        }
+        matches!(self.host.load_head(&deleted.scope).await, Ok(None))
+            && self.fence() == batch.fence()
+            && self.lease_is_live()
     }
 
     async fn write_chunk(&self, pending: &PendingChunk) -> Result<(), SpiError> {

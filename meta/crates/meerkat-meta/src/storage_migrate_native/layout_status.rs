@@ -20,7 +20,7 @@ use serde::Serialize;
 
 use crate::storage_layout::{
     DatabaseSlot, EVENT_LOG_DB_FILE_NAME, EXTENSION_STATE_DB_FILE_NAME,
-    MOB_ANNOUNCEMENTS_DB_FILE_NAME, RUNTIME_DB_FILE_NAME,
+    MOB_ANNOUNCEMENTS_DB_FILE_NAME, RUNTIME_DB_FILE_NAME, STATE_DIR_LOCK_FILE_NAME,
 };
 use crate::workgraph_admission::WORKGRAPH_ADMISSION_SIDECAR_FILE;
 
@@ -269,6 +269,7 @@ pub(crate) enum UnrecognizedFile {
 /// spellings, `runtime.sqlite`, `event_log.sqlite3`, the extension-state
 /// database), the mob announcement database and the workgraph admission
 /// sidecar, which Meta opens itself and never reads as a session database;
+/// the empty state directory claim file;
 /// `-wal`, `-shm` and `-journal` siblings; the registered backup,
 /// rename-marker and quarantine artifacts; the migration's staged stamp; and
 /// every file that does not start with the SQLite header. A candidate is
@@ -301,6 +302,10 @@ pub(crate) fn unrecognized_session_databases(
             detail,
         };
         match std::fs::metadata(&path) {
+            // StateDirClaim holds an exclusive lock through startup. On Windows
+            // even this process cannot read the locked range via a second handle.
+            // The claim writes no bytes. Probe any payload under its name as usual.
+            Ok(metadata) if name == STATE_DIR_LOCK_FILE_NAME && metadata.len() == 0 => continue,
             Ok(metadata) if metadata.is_file() => {}
             Ok(_) => continue,
             Err(error) => {
@@ -906,6 +911,19 @@ mod tests {
             native_layout_status(dir.path()),
             NativeLayoutStatus::Native,
             "a retired stamp under any name is the storage-migrate tripwire, not a database"
+        );
+    }
+
+    #[test]
+    fn a_nonempty_claim_file_still_gets_probed_for_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(STATE_DIR_LOCK_FILE_NAME);
+        drop(meerkat_store::SqliteSessionStore::open(path).unwrap());
+        assert_eq!(
+            reasons(native_layout_status(dir.path())),
+            vec![NativeLayoutReason::UnrecognizedSessionDatabase {
+                file: STATE_DIR_LOCK_FILE_NAME.to_owned()
+            }]
         );
     }
 

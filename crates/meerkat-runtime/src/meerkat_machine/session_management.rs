@@ -5,10 +5,27 @@ type OpsLifecyclePersistenceReceiver = crate::tokio::sync::mpsc::UnboundedReceiv
     crate::ops_lifecycle::OpsLifecyclePersistenceRequest,
 >;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum UnregisterTeardownCaller {
+#[derive(Clone, Copy)]
+enum UnregisterTeardownCaller<'a> {
     Explicit,
-    RuntimeLoopWatcher,
+    /// The caller must drop its registration or mutation lock to join
+    /// teardown. A reload in that window can keep the durable epoch.
+    ObservedRegistration(&'a RuntimeSessionRegistrationWitness),
+    /// A loop can be replaced even within a single registration.
+    RuntimeLoopWatcher(&'a Arc<crate::runtime_loop::RuntimeLoopTeardownSlot>),
+}
+
+impl UnregisterTeardownCaller<'_> {
+    fn still_current(self, entry: &RuntimeSessionEntry) -> bool {
+        match self {
+            Self::Explicit => true,
+            Self::ObservedRegistration(registration) => registration.matches_entry(entry),
+            Self::RuntimeLoopWatcher(slot) => entry
+                .runtime_loop_teardown
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, slot)),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1333,6 +1350,161 @@ pub(super) fn replay_durable_unregister_progress_id(
 #[cfg(test)]
 mod unregister_progress_recovery_tests {
     use super::*;
+
+    // An in-process reload can keep the durable epoch while publishing
+    // a different registration with a new mutation gate. Keep the old
+    // gate alive to exercise delayed callers that still own a reference.
+    async fn reloaded_registration() -> (
+        Arc<MeerkatMachine>,
+        RuntimeSessionRegistrationWitness,
+        SessionMutationGate,
+        RuntimeSessionRegistrationWitness,
+    ) {
+        let machine = Arc::new(
+            MeerkatMachine::persistent_without_blobs(Arc::new(
+                crate::store::InMemoryRuntimeStore::new(),
+            ))
+            .expect("persistent machine"),
+        );
+        let session = SessionId::new();
+        machine
+            .register_session(session.clone())
+            .await
+            .expect("first registration");
+        let before = machine
+            .current_session_registration_witness(&session)
+            .await
+            .expect("exact predecessor");
+        let gate = before.registration_gate().expect("retain predecessor gate");
+        machine
+            .persist_current_ops_lifecycle_for_test(&session)
+            .await
+            .expect("stored epoch");
+        assert!(
+            machine
+                .force_session_durability_reload_required_for_test(&session)
+                .await
+        );
+        assert_eq!(
+            machine
+                .recover_or_discard_reload_required_registration_if_current(&before)
+                .await
+                .expect("reload"),
+            ReloadRequiredRegistrationDisposition::Discarded
+        );
+        let after = machine
+            .current_session_registration_witness(&session)
+            .await
+            .expect("exact successor");
+        assert_eq!(before.epoch_id(), after.epoch_id());
+        assert_ne!(before, after);
+        (machine, before, gate, after)
+    }
+
+    #[tokio::test]
+    async fn a_delayed_cold_drain_cannot_unregister_a_reloaded_session() {
+        let (machine, before, _gate, after) = reloaded_registration().await;
+        machine
+            .conclude_cold_recovered_unregister_drain_before(
+                &before,
+                unregister_caller_wait_deadline(),
+            )
+            .await
+            .expect("obsolete drain is already settled");
+        assert_eq!(
+            machine
+                .current_session_registration_witness(before.session_id())
+                .await,
+            Some(after.clone()),
+        );
+        assert!(
+            machine
+                .unregister_session_registration_until_terminal_if_current(&after)
+                .await
+                .expect("the exact successor can still retire")
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_materialization_cannot_unregister_a_reloaded_session() {
+        let (machine, before, _gate, after) = reloaded_registration().await;
+        machine
+            .unregister_rejected_materialization(&before)
+            .await
+            .expect("rejecting an old materialization is idempotent");
+        assert_eq!(
+            machine
+                .current_session_registration_witness(before.session_id())
+                .await,
+            Some(after.clone()),
+        );
+        machine
+            .unregister_rejected_materialization(&after)
+            .await
+            .expect("a failed materialization may retire its own registration");
+        assert!(
+            machine
+                .current_session_registration_witness(after.session_id())
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delayed_watcher_cannot_unregister_a_reloaded_session() {
+        let (machine, before, _gate, after) = reloaded_registration().await;
+        // The callback observed its slot before the registration changed.
+        // Admission must recheck the slot even when the epoch still agrees.
+        let slot = crate::runtime_loop::RuntimeLoopTeardownSlot::pending();
+        let wait = machine
+            .join_or_start_unregister_teardown_for_watcher(
+                before.session_id(),
+                before.epoch_id(),
+                &slot,
+                unregister_caller_wait_deadline(),
+            )
+            .await
+            .expect("ignore the late watcher");
+        assert!(matches!(wait, RuntimeLoopTeardownWait::Settled));
+        assert_eq!(
+            machine
+                .current_session_registration_witness(before.session_id())
+                .await,
+            Some(after.clone()),
+        );
+        assert!(
+            machine
+                .unregister_session_registration_until_terminal_if_current(&after)
+                .await
+                .expect("the exact successor can still retire")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delayed_unregister_never_waits_on_the_replaced_registration_gate() {
+        let (machine, before, gate, after) = reloaded_registration().await;
+        let _held = gate.try_lock().expect("old gate is free after reload");
+        let changed = crate::tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            machine.unregister_session_registration_until_terminal_if_current(&before),
+        )
+        .await
+        .expect("a stale unregister must not wait on the old gate")
+        .expect("a stale unregister is not a durability error");
+        assert!(!changed);
+        assert_eq!(
+            machine
+                .current_session_registration_witness(before.session_id())
+                .await,
+            Some(after.clone()),
+        );
+        assert!(
+            machine
+                .unregister_session_registration_until_terminal_if_current(&after)
+                .await
+                .expect("the held gate belongs to another registration")
+        );
+    }
 
     #[test]
     fn durable_unregister_progress_replays_through_generated_feedback() {
@@ -2691,15 +2863,12 @@ impl MeerkatMachine {
             )
             .await?;
         if outcome == RegisterSessionInnerOutcome::InsertedColdRecoveredDraining {
-            let epoch_id = {
-                let sessions = self.sessions.read().await;
-                sessions
-                    .get(session_id)
-                    .map(|entry| entry.epoch_id.clone())
-                    .ok_or(RuntimeDriverError::NotReady {
-                        state: RuntimeState::Destroyed,
-                    })?
-            };
+            let registration = self
+                .current_session_registration_witness(session_id)
+                .await
+                .ok_or(RuntimeDriverError::NotReady {
+                    state: RuntimeState::Destroyed,
+                })?;
             drop(registration_guard);
             let wait = attempt
                 .as_ref()
@@ -2708,8 +2877,8 @@ impl MeerkatMachine {
                 });
             self.join_or_start_unregister_teardown_with_admission(
                 session_id,
-                Some(&epoch_id),
-                UnregisterTeardownCaller::Explicit,
+                Some(registration.epoch_id()),
+                UnregisterTeardownCaller::ObservedRegistration(&registration),
                 UnregisterTeardownAdmission::AnyCurrentRegistration,
                 None,
                 wait,
@@ -3775,14 +3944,13 @@ impl MeerkatMachine {
     /// The caller released T first; the teardown takes it.
     pub(super) async fn conclude_cold_recovered_unregister_drain_before(
         &self,
-        session_id: &SessionId,
-        epoch_id: &meerkat_core::RuntimeEpochId,
+        registration: &RuntimeSessionRegistrationWitness,
         deadline: meerkat_core::time_compat::Instant,
     ) -> Result<(), RuntimeDriverError> {
         self.join_or_start_unregister_teardown_with_admission(
-            session_id,
-            Some(epoch_id),
-            UnregisterTeardownCaller::Explicit,
+            registration.session_id(),
+            Some(registration.epoch_id()),
+            UnregisterTeardownCaller::ObservedRegistration(registration),
             UnregisterTeardownAdmission::AnyCurrentRegistration,
             None,
             UnregisterTeardownWait::CallerGrace(deadline),
@@ -4016,15 +4184,14 @@ impl MeerkatMachine {
         .await
     }
 
-    pub(super) async fn unregister_session_inner_if_epoch(
+    pub(super) async fn unregister_rejected_materialization(
         &self,
-        session_id: &SessionId,
-        epoch_id: &meerkat_core::RuntimeEpochId,
+        registration: &RuntimeSessionRegistrationWitness,
     ) -> Result<(), RuntimeDriverError> {
         self.join_or_start_unregister_teardown(
-            session_id,
-            Some(epoch_id),
-            UnregisterTeardownCaller::Explicit,
+            registration.session_id(),
+            Some(registration.epoch_id()),
+            UnregisterTeardownCaller::ObservedRegistration(registration),
         )
         .await
     }
@@ -4850,14 +5017,16 @@ impl MeerkatMachine {
                 entry.composition_materialization_claim_id = None;
             }
             (
-                state.rollback_registration_available,
+                state
+                    .rollback_registration_available
+                    .then(|| self.registration_for_entry(session_id, entry)),
                 (entry.provisional_materialization_claim_id == Some(claim_id))
                     .then_some(entry.post_stop_cleanup_attachment_id)
                     .flatten(),
             )
         };
 
-        if rollback_registration {
+        if let Some(registration) = rollback_registration {
             // Lock ordering is live/lifecycle -> mutation everywhere. The
             // claim inspection above needed the mutation fence first, so drop
             // it, acquire the raw live lease, then re-acquire the mutation
@@ -4887,7 +5056,8 @@ impl MeerkatMachine {
                 let still_owns_rollback = {
                     let sessions = self.sessions.read().await;
                     sessions.get(session_id).is_some_and(|entry| {
-                        !expected_epoch.is_some_and(|epoch| &entry.epoch_id != epoch)
+                        registration.matches_entry(entry)
+                            && !expected_epoch.is_some_and(|epoch| &entry.epoch_id != epoch)
                             && !expected_claim_state.is_some_and(|state| {
                                 !Arc::ptr_eq(&entry.materialization_claim_state, state)
                             })
@@ -4940,8 +5110,8 @@ impl MeerkatMachine {
             // boundary-held rollback on this path.
             self.join_or_start_unregister_teardown_with_queued_inputs(
                 session_id,
-                expected_epoch,
-                UnregisterTeardownCaller::Explicit,
+                Some(registration.epoch_id()),
+                UnregisterTeardownCaller::ObservedRegistration(&registration),
                 UnregisterTeardownAdmission::AnyCurrentRegistration,
                 None,
                 UnregisterTeardownWait::UntilTerminal,
@@ -5270,7 +5440,7 @@ impl MeerkatMachine {
             Blocked(RuntimeDriverError),
             Rejected(String),
             JoinUnregister {
-                epoch_id: meerkat_core::RuntimeEpochId,
+                registration: RuntimeSessionRegistrationWitness,
             },
             /// This exact registration lost durable authority and its runtime
             /// loop has already handed its executor back, so registration can
@@ -5384,7 +5554,7 @@ impl MeerkatMachine {
                             );
                         }
                         break ExistingExecutorClaim::JoinUnregister {
-                            epoch_id: entry.epoch_id.clone(),
+                            registration: self.registration_for_entry(&session_id, entry),
                         };
                     }
                     if let Err(required) = entry.require_durability_ready() {
@@ -5829,7 +5999,7 @@ impl MeerkatMachine {
                     || entry.handle_teardown_gate.is_closed();
                 if cold_recovered_unregister_settlement_required {
                     break ExistingExecutorClaim::JoinUnregister {
-                        epoch_id: entry.epoch_id.clone(),
+                        registration: self.registration_for_entry(&session_id, entry),
                     };
                 }
                 match entry.stage_generated_executor_registration_claim(&session_id) {
@@ -5919,11 +6089,11 @@ impl MeerkatMachine {
                     );
                     continue 'settle_unregister;
                 }
-                ExistingExecutorClaim::JoinUnregister { epoch_id } => {
+                ExistingExecutorClaim::JoinUnregister { registration } => {
                     self.join_or_start_unregister_teardown_with_admission(
                         &session_id,
-                        Some(&epoch_id),
-                        UnregisterTeardownCaller::Explicit,
+                        Some(registration.epoch_id()),
+                        UnregisterTeardownCaller::ObservedRegistration(&registration),
                         UnregisterTeardownAdmission::AnyCurrentRegistration,
                         None,
                         UnregisterTeardownWait::UntilTerminal,
@@ -6703,12 +6873,20 @@ impl MeerkatMachine {
     ) -> Option<RuntimeSessionRegistrationWitness> {
         let sessions = self.sessions.read().await;
         let entry = sessions.get(session_id)?;
-        Some(RuntimeSessionRegistrationWitness::new(
+        Some(self.registration_for_entry(session_id, entry))
+    }
+
+    pub(super) fn registration_for_entry(
+        &self,
+        session_id: &SessionId,
+        entry: &RuntimeSessionEntry,
+    ) -> RuntimeSessionRegistrationWitness {
+        RuntimeSessionRegistrationWitness::new(
             Arc::downgrade(&self.shared),
             session_id.clone(),
             entry.epoch_id.clone(),
             entry.mutation_gate.downgrade(),
-        ))
+        )
     }
 
     /// Every current registration of this machine, each as its exact
@@ -8643,7 +8821,7 @@ impl MeerkatMachine {
             drop(mutation_guard);
             return Ok(false);
         }
-        let registration_phase = {
+        let (registration_phase, registration) = {
             let sessions = self.sessions.read().await;
             let Some(entry) = sessions.get(witness.session_id()) else {
                 drop(mutation_guard);
@@ -8667,7 +8845,10 @@ impl MeerkatMachine {
                 drop(mutation_guard);
                 return Ok(false);
             }
-            registration_phase
+            (
+                registration_phase,
+                self.registration_for_entry(witness.session_id(), entry),
+            )
         };
 
         if registration_phase != dsl::RegistrationPhase::Draining {
@@ -8688,7 +8869,7 @@ impl MeerkatMachine {
         self.join_or_start_unregister_teardown_with_queued_inputs(
             witness.session_id(),
             Some(witness.epoch_id()),
-            UnregisterTeardownCaller::Explicit,
+            UnregisterTeardownCaller::ObservedRegistration(&registration),
             UnregisterTeardownAdmission::AnyCurrentRegistration,
             None,
             UnregisterTeardownWait::UntilTerminal,
@@ -9471,6 +9652,7 @@ impl MeerkatMachine {
                 .join_or_start_unregister_teardown_for_watcher(
                     session_id,
                     &observed_epoch,
+                    &observed_teardown_slot,
                     self.unregister_caller_wait_deadline(),
                 )
                 .await;
@@ -9480,6 +9662,7 @@ impl MeerkatMachine {
                 .join_or_start_unregister_teardown_for_watcher(
                     session_id,
                     &observed_epoch,
+                    &observed_teardown_slot,
                     self.unregister_caller_wait_deadline(),
                 )
                 .await;
@@ -9632,6 +9815,7 @@ impl MeerkatMachine {
         self.join_or_start_unregister_teardown_for_watcher(
             session_id,
             observed_epoch,
+            observed_teardown_slot,
             unregister_caller_wait_deadline(),
         )
         .await
@@ -9657,7 +9841,7 @@ impl MeerkatMachine {
         self.join_or_start_unregister_teardown_with_admission(
             session_id,
             Some(observed_epoch),
-            UnregisterTeardownCaller::RuntimeLoopWatcher,
+            UnregisterTeardownCaller::RuntimeLoopWatcher(observed_teardown_slot),
             UnregisterTeardownAdmission::AnyCurrentRegistration,
             None,
             Self::unregister_wait_for_stop_caller(wait),
@@ -9701,13 +9885,14 @@ impl MeerkatMachine {
         &self,
         session_id: &SessionId,
         observed_epoch: &meerkat_core::RuntimeEpochId,
+        observed_teardown_slot: &Arc<crate::runtime_loop::RuntimeLoopTeardownSlot>,
         deadline: meerkat_core::time_compat::Instant,
     ) -> Result<RuntimeLoopTeardownWait, RuntimeDriverError> {
         match self
             .join_or_start_unregister_teardown_with_admission(
                 session_id,
                 Some(observed_epoch),
-                UnregisterTeardownCaller::RuntimeLoopWatcher,
+                UnregisterTeardownCaller::RuntimeLoopWatcher(observed_teardown_slot),
                 UnregisterTeardownAdmission::AnyCurrentRegistration,
                 None,
                 UnregisterTeardownWait::ReturnCallerGrace(deadline),
@@ -10341,7 +10526,7 @@ impl MeerkatMachine {
         &self,
         session_id: &SessionId,
         expected_epoch: Option<&meerkat_core::RuntimeEpochId>,
-        caller: UnregisterTeardownCaller,
+        caller: UnregisterTeardownCaller<'_>,
     ) -> Result<(), RuntimeDriverError> {
         self.join_or_start_unregister_teardown_with_admission(
             session_id,
@@ -10485,7 +10670,7 @@ impl MeerkatMachine {
         &self,
         session_id: &SessionId,
         expected_epoch: Option<&meerkat_core::RuntimeEpochId>,
-        caller: UnregisterTeardownCaller,
+        caller: UnregisterTeardownCaller<'_>,
         admission: UnregisterTeardownAdmission,
         expected_registration: Option<&RuntimeSessionRegistrationWitness>,
         wait: UnregisterTeardownWait,
@@ -10514,7 +10699,7 @@ impl MeerkatMachine {
         &self,
         session_id: &SessionId,
         expected_epoch: Option<&meerkat_core::RuntimeEpochId>,
-        caller: UnregisterTeardownCaller,
+        caller: UnregisterTeardownCaller<'_>,
         admission: UnregisterTeardownAdmission,
         expected_registration: Option<&RuntimeSessionRegistrationWitness>,
         wait: UnregisterTeardownWait,
@@ -10557,7 +10742,8 @@ impl MeerkatMachine {
                 let sessions = self.sessions.read().await;
                 admission.joins_without_transaction()
                     && sessions.get(session_id).is_some_and(|entry| {
-                        !expected_epoch.is_some_and(|expected| expected != &entry.epoch_id)
+                        caller.still_current(entry)
+                            && !expected_epoch.is_some_and(|expected| expected != &entry.epoch_id)
                             && expected_registration
                                 .is_none_or(|witness| witness.matches_entry(entry))
                             && entry.unregister_coordinator.is_some()
@@ -10573,6 +10759,18 @@ impl MeerkatMachine {
             // path that may install a coordinator holds T first, then the
             // witness's exact M, before taking that map lock.
             let exact_mutation_guard = if registration_transaction_guard.is_some() {
+                // Under the transaction a stale witness cannot become current.
+                // Do not wait on a retained obsolete gate or read its old
+                // durability failure before checking which gate is live.
+                if let Some(witness) = expected_registration {
+                    let sessions = self.sessions.read().await;
+                    if !sessions
+                        .get(session_id)
+                        .is_some_and(|entry| witness.matches_entry(entry))
+                    {
+                        return Ok(UnregisterTeardownWaitOutcome::Completed(false));
+                    }
+                }
                 match expected_registration
                     .and_then(RuntimeSessionRegistrationWitness::registration_gate)
                 {
@@ -10596,8 +10794,9 @@ impl MeerkatMachine {
                         CoordinatorDecision::EpochChanged
                     }
                     Some(entry)
-                        if expected_registration
-                            .is_some_and(|witness| !witness.matches_entry(entry)) =>
+                        if !caller.still_current(entry)
+                            || expected_registration
+                                .is_some_and(|witness| !witness.matches_entry(entry)) =>
                     {
                         CoordinatorDecision::RegistrationChanged
                     }
@@ -10653,7 +10852,7 @@ impl MeerkatMachine {
                                 "unregister teardown for session {session_id} attempted to join its own coordinator task (runtime-stop cleanup)"
                             )));
                         }
-                        if caller == UnregisterTeardownCaller::RuntimeLoopWatcher
+                        if matches!(caller, UnregisterTeardownCaller::RuntimeLoopWatcher(_))
                             && let Some(result) = entry
                                 .runtime_loop_teardown
                                 .as_ref()
@@ -10693,7 +10892,7 @@ impl MeerkatMachine {
                             {
                                 Self::require_terminal_unattached_registration(session_id, entry)?;
                             }
-                            if caller == UnregisterTeardownCaller::Explicit
+                            if !matches!(caller, UnregisterTeardownCaller::RuntimeLoopWatcher(_))
                                 && let Some(teardown_slot) = entry.runtime_loop_teardown.as_ref()
                             {
                                 // A deliberate caller-owned retry supersedes the
@@ -14056,7 +14255,7 @@ Ok::<(), RuntimeDriverError>(())
         session_id: &SessionId,
         bound: std::time::Duration,
     ) -> Result<bool, RuntimeDriverError> {
-        let epoch_id = {
+        let registration = {
             let sessions = self.sessions.read().await;
             let Some(entry) = sessions.get(session_id) else {
                 return Ok(false);
@@ -14072,12 +14271,17 @@ Ok::<(), RuntimeDriverError>(())
                     runtime_id: entry.runtime_id.clone(),
                 });
             }
-            entry.epoch_id.clone()
+            RuntimeSessionRegistrationWitness::new(
+                Arc::downgrade(&self.shared),
+                session_id.clone(),
+                entry.epoch_id.clone(),
+                entry.mutation_gate.downgrade(),
+            )
         };
         self.join_or_start_unregister_teardown_with_admission(
             session_id,
-            Some(&epoch_id),
-            UnregisterTeardownCaller::Explicit,
+            Some(registration.epoch_id()),
+            UnregisterTeardownCaller::ObservedRegistration(&registration),
             UnregisterTeardownAdmission::AnyCurrentRegistration,
             None,
             UnregisterTeardownWait::CallerGrace(meerkat_core::time_compat::Instant::now() + bound),

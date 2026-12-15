@@ -1186,13 +1186,9 @@ impl MeerkatMachine {
             concluded_drain = true;
             // The predecessor's own unregister concludes first, unmarked.
             drop(lease.registration_guard.take());
-            self.conclude_cold_recovered_unregister_drain_before(
-                &session_id,
-                &published.epoch_id,
-                deadline,
-            )
-            .await
-            .map_err(PredecessorSettlementRefusal::Runtime)?;
+            self.conclude_cold_recovered_unregister_drain_before(&published.registration, deadline)
+                .await
+                .map_err(PredecessorSettlementRefusal::Runtime)?;
             lease.registration_guard = Some(
                 self.lock_registration_transaction_before(&session_id, deadline)
                     .await?,

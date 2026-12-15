@@ -132,6 +132,10 @@ them.
 
 ### Changed
 
+- Delayed cleanup after a session reload now unregisters only the original
+  registration. It leaves the replacement in place even when both have
+  the same operation epoch.
+
 - Collaboration guidance points agents to existing orders or
   `workgraph_order_offer` for tracked assignments. It distinguishes an FYI,
   acceptance and execution, and discourages repeated peer lookups, status

@@ -472,6 +472,15 @@ async function runWorkspaceKeyboardProof({ withWorkbench }) {
     await restore.waitFor();
     await title.press("Escape");
     await columns.waitFor();
+    // The divider reappears before ResizeObserver updates the split slots.
+    // Measure only once the second slot reaches the restored dock edge.
+    await page.waitForFunction(() => {
+      const dock = document.querySelector(".dock__surface");
+      const slots = dock?.querySelectorAll(":scope > .dock__slot");
+      if (slots?.length !== 2) return false;
+      const right = slots[1].getBoundingClientRect().right;
+      return Math.abs(right - dock.getBoundingClientRect().right) < 1;
+    });
     await editor.dispose();
 
     // Nest a horizontal divider in the second column. Resizing and

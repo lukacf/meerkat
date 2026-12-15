@@ -552,9 +552,22 @@ impl TwoMobsOfOneName {
             second_registration: _,
             _state_dirs,
         } = self;
+        // This fixture registers both mobs on a third Console. Its live
+        // projections retain the mob handles independently of the runtimes'
+        // own stores. Unregister signals them and backfill waits only for
+        // history, so observe this Console's release before the one-shot
+        // SQLite drain, just as we do for the two runtime Consoles.
+        let console = Arc::downgrade(&aggregator.store());
         drop((launch, second, aggregator, app, resolver));
         released_launch.wait().await;
         released_second.wait().await;
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while console.strong_count() != 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("test Console projections release the shared store");
         for directory in _state_dirs {
             close_mob_state(directory, std::time::Duration::from_secs(20)).await;
         }

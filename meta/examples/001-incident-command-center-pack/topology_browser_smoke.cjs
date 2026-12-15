@@ -218,6 +218,12 @@ async function main() {
         { actual: true, operator_added: true },
       );
 
+      // The direct query can see the write before the Console has refreshed
+      // the revision it will submit for the next edit.
+      await page.getByRole("button", {
+        name: /^Disconnect API Investigator from Incident Commander$/i,
+      }).waitFor({ state: "visible", timeout: 30000 });
+
       // A declared edge proves de-peer is a durable suppression, not merely a
       // one-shot physical unwire that discovery immediately heals.
       await clickTopologyAction(page, /Disconnect Payments SRE from Incident Commander/i);

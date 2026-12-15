@@ -1568,6 +1568,51 @@ answers the same state again and writes nothing twice (the reference states
 the limits:
 [Requests, operations and retries](/api/rpc#requests-operations-and-retries)).
 
+#### Change instructions for several agents
+
+1. In **Roster**, choose **Team instructions**. Select the agents you can
+   edit. Enter the replacement instructions. This replaces every existing
+   instruction section on each selected agent with the one text you enter.
+2. Choose **Preview changes**. Review each agent's current instructions
+   and the gateway's verdict. A preview writes nothing. Agents whose
+   instructions already match need no change.
+3. Check each replacement you want to submit, then choose **Apply reviewed**.
+   Each submission names the record you saw. The gateway judges each one
+   separately. Some may succeed while others need approval or a new preview.
+   Closing stops unsent changes. It cannot cancel a request already sent.
+4. Choose **Verify again** to read the results without resubmitting.
+   Compare the saved revision, session and open work. A change of session
+   or work calls for a fresh look. Work is **Unknown** where the Console
+   has no complete working set for that team. These are separate reads.
+   Other work can change between them.
+
+**Saved** confirms the record. **Effective** confirms that this session uses
+the corresponding instruction revision. **Pending** can mean the record
+still needs delivery or the next run has yet to start. **Blocked** includes
+the gateway's reason. If the change requires a new session, the result
+states that exception. A missing or stale observation is **Unknown**.
+The spec revision counts all edits, so it can differ from the instruction
+revision. You can also check the instructions in **Agent Details → Record**.
+
+The Console leaves a sleeping team asleep. It never starts a run, resumes
+work or resets a conversation as part of this workflow. A request held
+for approval follows the usual decision path. Check its outcome before
+planning another change.
+
+#### Check the model and tools of a session
+
+In **Agent Details**, choose **Check model and tools**. Compare the saved
+model with the session baseline and effective model. Turn and operation
+overrides and a pending switch can explain differences. The provider is
+**Unknown** unless the gateway names it.
+
+**Live tools** lists the tools currently visible to the model. A recorded
+build describes an earlier observation of this session. A family marked
+**Usable** has at least one tool the agent can call. This does not establish
+that every tool in the family is callable. The session reads are available
+for the launch team. For another team, a changed session or incomplete
+information, unavailable values remain **Unknown**. Check again after edits.
+
 #### Tools of one agent
 
 A profile gives every agent of it the same tools. The Tools section of

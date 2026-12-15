@@ -34,6 +34,8 @@ import { useMeasuredWidth } from "../lib/use-element-width";
 import { LifecycleConfirm, type ConfirmedLifecycleAction } from "./LifecycleConfirm";
 import { agentIdentityControls, agentShownName, waitsForItsHost, type AgentIdentityControls } from "../lib/identity-changes";
 import type { IdentityChangesApi } from "../lib/use-identity-changes";
+import { editableTeam } from "../lib/team-instructions";
+import { TeamInstructions } from "./TeamInstructions";
 import {
   AgentChangeButtons,
   AgentChangePanel,
@@ -325,7 +327,8 @@ export function RosterPanel({
   agentListConfig,
   identityChanges,
 }: RosterPanelProps): React.JSX.Element {
-  const [creating, setCreating] = React.useState(false);
+  const [form, setForm] = React.useState<"create" | "team" | null>(null);
+  const teamOffered = React.useMemo(() => Boolean(identityChanges && editableTeam(agents, identityChanges).size), [identityChanges, agents]);
   const [agentChange, setAgentChange] = React.useState<RosterAgentChange | null>(null);
   const ledger = useActivityLedger({ tickMs: 30_000 });
   const nowMs = now ? now() : ledger.nowMs;
@@ -422,7 +425,7 @@ export function RosterPanel({
   const select = (agent: ConsoleAgent) => {
     setSel(agent.member_id);
     setDetailOpen(true);
-    setCreating(false);
+    setForm(null);
     setAgentChange(null);
     onSelect(agent);
   };
@@ -641,22 +644,34 @@ export function RosterPanel({
       />
     </DetailDrawer>
   ) : null;
-  const createDrawer = identityChanges && creating ? (
+  const createDrawer = identityChanges && form === "create" ? (
     <DetailDrawer
       testId="roster-new-agent-drawer"
       className="roster__drawer"
       title="New agent"
       subtitle="A long-term agent of this team"
-      onClose={() => setCreating(false)}
+      onClose={() => setForm(null)}
       closeTestId="roster-new-agent-close"
     >
-      <NewAgentForm api={identityChanges} onClose={() => setCreating(false)} />
+      <NewAgentForm api={identityChanges} onClose={() => setForm(null)} />
     </DetailDrawer>
   ) : null;
-  const drawer = changeDrawer ?? createDrawer ?? (detailOpen ? agentDrawer : null);
+  const teamDrawer = identityChanges?.team && form === "team" ? (
+    <DetailDrawer
+      testId="roster-team-drawer"
+      className="roster__drawer"
+      title="Team instructions"
+      subtitle="Review each agent before applying changes"
+      onClose={() => setForm(null)}
+      closeTestId="roster-team-close"
+    >
+      <TeamInstructions api={identityChanges} agents={agents} onClose={() => setForm(null)} />
+    </DetailDrawer>
+  ) : null;
+  const drawer = changeDrawer ?? createDrawer ?? teamDrawer ?? (detailOpen ? agentDrawer : null);
   const closeDrawer = () => {
     if (changeDrawer) setAgentChange(null);
-    else if (createDrawer) setCreating(false);
+    else if (createDrawer || teamDrawer) setForm(null);
     else setDetailOpen(false);
   };
 
@@ -679,19 +694,23 @@ export function RosterPanel({
         title="Roster"
         summary={summary}
         summaryTestId="roster-summary"
-        actions={identityChanges?.flags.canCreate ? (
-          <Button
-            variant="primary"
-            size="sm"
-            aria-expanded={creating}
-            onClick={() => {
-              setAgentChange(null);
-              setCreating(true);
-            }}
-            data-testid="roster-new-agent"
-          >
-            New agent
-          </Button>
+        actions={teamOffered || identityChanges?.flags.canCreate ? (
+          <>
+            {teamOffered ? (
+              <Button size="sm" aria-expanded={form === "team"}
+                onClick={() => { setAgentChange(null); setForm("team"); }}
+                data-testid="roster-team-instructions">
+                Team instructions
+              </Button>
+            ) : null}
+            {identityChanges?.flags.canCreate ? (
+              <Button variant="primary" size="sm" aria-expanded={form === "create"}
+                onClick={() => { setAgentChange(null); setForm("create"); }}
+                data-testid="roster-new-agent">
+                New agent
+              </Button>
+            ) : null}
+          </>
         ) : undefined}
         view={{
           ariaLabel: "Roster view",
@@ -843,7 +862,7 @@ export function RosterPanel({
               <ArchivedAgents
                 api={identityChanges}
                 onOpen={(agent, change) => {
-                  setCreating(false);
+                  setForm(null);
                   setAgentChange({
                     name: agent.name, displayName: agentShownName(agent), change, controls: { archive: false },
                     waiting: waitsForItsHost(agent),

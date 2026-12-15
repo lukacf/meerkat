@@ -1515,3 +1515,138 @@ async fn the_experience_labels_a_store_owned_agent_by_its_rows_display_name() {
     );
     let _ = runtime.shutdown().await;
 }
+
+/// The Console reads only the authorized agent's record. Before its
+/// first conversation there is no observation. A change after a real
+/// session exists is observed on that session without a second turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn console_instruction_status_reads_the_saved_agents_slot_on_its_own_session() {
+    const NAME: &str = "scout";
+    let state = tempfile::tempdir().unwrap();
+    let mob = format!("console-instructions-{}", uuid::Uuid::new_v4().simple());
+    let definition = MobDefinition::from_toml(&format!(
+        "[mob]\nid = \"{mob}\"\n[profiles.worker]\nmodel = \"gpt-5.5\"\n\
+        runtime_mode = \"turn_driven\"\nexternal_addressable = true\n[profiles.worker.tools]\ncomms = true\n"
+    )).unwrap();
+    let runtime = Box::pin(
+        UnifiedRuntime::builder()
+            .definition(definition)
+            .persistent_state(state.path())
+            .continuity_from_state_dir(state.path())
+            .await
+            .unwrap()
+            .roster_provider(Arc::new(MutableRosterProvider::new(Vec::new())))
+            .identity_runtime_instance_id("console-instructions")
+            .default_llm_client(Arc::new(meerkat_client::TestClient::default()))
+            .build(),
+    )
+    .await
+    .unwrap();
+    let policy = crate::identity_creation::IdentityCreationPolicy::parse(&json!({
+        "enabled":true,
+        "approval":{"rules":[{
+            "change":["create","descriptive","capability"],
+            "requester":{"kind":"host","surface":"console"},
+            "target":{"profile":["worker"]},
+            "outcome":{"kind":"allow"}
+        }]}
+    }))
+    .unwrap()
+    .unwrap();
+    assert!(runtime.attach_identity_policy(
+        Arc::new(policy),
+        crate::identity_creation::IdentityFamilyOptions::new()
+    ));
+    let identities = runtime.identity_runtime().unwrap();
+    let ask = |method: &str, params: Value| {
+        Box::pin(super::handle_console_runtime_rpc(
+            runtime.mob_runtime(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(Arc::clone(identities.runtime())),
+            None,
+            None,
+            super::JsonRpcRequest {
+                jsonrpc: "2.0".to_string(),
+                id: Some(json!(1)),
+                method: method.to_string(),
+                params,
+            },
+            true,
+        ))
+    };
+    let read = || ask("meta/identity/get", json!({"name":NAME}));
+    let created = ask(
+        "meta/identity/create",
+        json!({
+            "request_id":"create-scout","agents":[{"name":NAME,"profile":"worker"}],
+        }),
+    )
+    .await;
+    assert_eq!(created["result"]["outcome"], "done", "{created}");
+    let first = read().await;
+    assert_eq!(first["result"]["name"], NAME, "{first}");
+    assert!(first["result"].get("instruction_status").is_none());
+
+    // Only the test fixture starts a turn, using an in-process TestClient.
+    let member = crate::identity_creation::core_member_name(NAME).unwrap();
+    identities
+        .runtime()
+        .send(
+            &AgentIdentity::parse(NAME).unwrap(),
+            &meerkat_core::ContentInput::Text("First turn".to_string()),
+        )
+        .await
+        .unwrap();
+    let handle = runtime.mob_handle();
+    // Wait for the initial run to have committed its input, so no first
+    // run can race the change and consume it before the assertion.
+    let sessions = runtime.mob_runtime().session_service().unwrap();
+    let session = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(id) = handle.resolve_bridge_session_id(&member).await
+                && !handle.session_unborn(&id)
+                && let Ok(Some(stored)) = sessions.load_persisted_session_tolerating_tail(&id).await
+                && stored
+                    .messages()
+                    .iter()
+                    .any(|message| matches!(message, Message::User(_)))
+            {
+                break id;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let changed = ask(
+        "meta/identity/update",
+        json!({
+            "name":NAME,"request_id":"change-scout",
+            "expected_spec_digest":first["result"]["spec_digest"],
+            "set":{"instructions":["Keep the new standing brief."]},
+        }),
+    )
+    .await;
+    assert_eq!(changed["result"]["outcome"], "done", "{changed}");
+    let second = read().await;
+    let record = &second["result"];
+    let status = &record["instruction_status"];
+    assert_eq!(status["identity"], NAME, "{second}");
+    assert_eq!(status["mob_id"], mob);
+    assert_eq!(status["session_id"], session.to_string());
+    assert_eq!(status["spec_revision"], record["spec_revision"]);
+    assert_eq!(status["spec_digest"], record["spec_digest"]);
+    assert_eq!(status["revision"], 1);
+    assert_eq!(status["state"], "pending", "{second}");
+    assert!(status["reason"].is_string());
+    assert!(!status.to_string().contains("standing brief"));
+    assert_eq!(
+        handle.resolve_bridge_session_id(&member).await,
+        Some(session)
+    );
+    let _ = runtime.shutdown().await;
+}

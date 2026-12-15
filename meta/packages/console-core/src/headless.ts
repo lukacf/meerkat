@@ -230,6 +230,8 @@ export const CONSOLE_COMMAND_NAMES = {
   getAgentChange: "getAgentChange",
   listAgentDirectory: "listAgentDirectory",
   getAgentTools: "getAgentTools",
+  getRoutingStatus: "getRoutingStatus",
+  getResolvedTools: "getResolvedTools",
   planAgentChange: "planAgentChange",
 } as const;
 
@@ -618,6 +620,8 @@ const CONSOLE_COMMAND_SPECS: Record<ConsoleCommandName, ConsoleCommandSpec> = {
   [CONSOLE_COMMAND_NAMES.listAgentRecords]: { method: CONSOLE_RPC_METHODS.identityList, targetKinds: IDENTITY_CHANGE_TARGETS },
   [CONSOLE_COMMAND_NAMES.getAgentChange]: { method: CONSOLE_RPC_METHODS.identityOperation, targetKinds: IDENTITY_CHANGE_TARGETS },
   [CONSOLE_COMMAND_NAMES.listAgentDirectory]: { method: CONSOLE_RPC_METHODS.identityDirectory, targetKinds: IDENTITY_CHANGE_TARGETS },
+  [CONSOLE_COMMAND_NAMES.getRoutingStatus]: { method: CONSOLE_RPC_METHODS.identityRoutingStatus, targetKinds: IDENTITY_CHANGE_TARGETS },
+  [CONSOLE_COMMAND_NAMES.getResolvedTools]: { method: CONSOLE_RPC_METHODS.identityResolvedTools, targetKinds: IDENTITY_CHANGE_TARGETS },
   [CONSOLE_COMMAND_NAMES.getAgentTools]: { method: CONSOLE_RPC_METHODS.identityTools, targetKinds: IDENTITY_CHANGE_TARGETS },
   [CONSOLE_COMMAND_NAMES.planAgentChange]: { method: CONSOLE_RPC_METHODS.identityPlan, targetKinds: IDENTITY_CHANGE_TARGETS },
 };

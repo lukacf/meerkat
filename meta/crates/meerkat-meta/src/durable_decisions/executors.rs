@@ -5,8 +5,8 @@
 //! [`DecisionExecutor`] carry out the held request, settles the permit,
 //! records an expiry and delivers the notice an ended decision owes. A
 //! [`DecisionExecutorDriver`] makes its passes for a runtime: one when it
-//! starts (which settles what an earlier process left), one each time a
-//! decision of the runtime changed in a way that may owe work
+//! starts (which settles what an earlier process left), one when a
+//! change to the runtime's decisions may require work
 //! ([`RuntimeDecisions::notify_work`]: a hold, a decide, a withdrawal), one
 //! at once after a pass that changed a decision (a decision it carried out
 //! owes its notice next), and one per tick while a pass may find work that
@@ -16,8 +16,8 @@
 //! only: it loads no session and wakes no member. A pass that carries a
 //! decision out or delivers its notice does what that work does (a create
 //! with a first message starts that agent's first turn; a notice to an
-//! agent starts a turn of an idle agent). A runtime with no decision of the
-//! driver's kinds makes its first pass and no other.
+//! agent starts a turn of an idle agent). An idle driver waits for the
+//! runtime's next change without polling.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,7 +28,7 @@ use meerkat_runtime::decision::{
     DecisionApproverCurrentness, DecisionExecutor, DecisionExecutorLoop, DecisionExecutorLoopError,
     DecisionExecutorPass, DecisionPassOutcome, DurableDecisionService,
 };
-use tokio::sync::Notify;
+use tokio::sync::futures::Notified;
 
 use super::owner::RuntimeDecisions;
 
@@ -81,15 +81,19 @@ impl DecisionExecutorDriver {
         let made = Arc::clone(&passes);
         let task = tokio::spawn(async move {
             loop {
+                // A broadcast reaches a Notified from its creation, even
+                // before its first poll. Listen before scanning so a change
+                // during the pass or the final count cannot be lost.
+                let changed = work.notified();
                 let pass = executor_loop.pass().await;
                 made.fetch_add(1, Ordering::Relaxed);
                 match after(&pass) {
                     // What the pass changed may owe more: pass again.
                     Next::Now => tokio::task::yield_now().await,
-                    Next::Later => wait_for_work(&work, Some(tick)).await,
+                    Next::Later => wait_for_work(changed, Some(tick)).await,
                     Next::Quiet => {
                         let waits = decisions_wait(&owner, &kinds);
-                        wait_for_work(&work, waits.then_some(tick)).await;
+                        wait_for_work(changed, waits.then_some(tick)).await;
                     }
                 }
             }
@@ -100,9 +104,8 @@ impl DecisionExecutorDriver {
         })
     }
 
-    /// How many passes the driver has finished: one at its start, then one
-    /// for each change of a decision and each tick it waited out. A host
-    /// with no decision of the driver's kinds makes the first and no other.
+    /// How many passes the driver has finished. One pass may observe
+    /// several changes, including changes to kinds another driver owns.
     pub fn passes(&self) -> u64 {
         self.passes.load(Ordering::Relaxed)
     }
@@ -125,15 +128,15 @@ impl Drop for DecisionExecutorDriver {
 }
 
 /// Wait until a decision changed, or, with a tick, until it passed.
-async fn wait_for_work(work: &Notify, tick: Option<Duration>) {
+async fn wait_for_work(changed: Notified<'_>, tick: Option<Duration>) {
     match tick {
         Some(tick) => {
             tokio::select! {
-                () = work.notified() => {}
+                () = changed => {}
                 () = tokio::time::sleep(tick) => {}
             }
         }
-        None => work.notified().await,
+        None => changed.await,
     }
 }
 

@@ -2996,10 +2996,9 @@ impl UnifiedRuntime {
             .take();
     }
 
-    /// How many passes the driver of the members' question sets has
-    /// finished: `None` while it has not started (the runtime never held a
-    /// set), then one at its start and one for each change of a decision
-    /// and each tick it waited out. A diagnostic.
+    /// How many passes the driver for members' questions and alerts has
+    /// finished, or `None` before it starts. Several decision changes can
+    /// share a pass. A change to another kind can also wake this driver.
     pub fn ask_user_driver_passes(&self) -> Option<u64> {
         self.ask_user_driver
             .lock()

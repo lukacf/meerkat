@@ -515,6 +515,18 @@ enum SessionDocuments {
     Refused(String),
 }
 
+/// A realm has one set of scope cells. Its loaded bits, generation
+/// counters and committed views must describe one in-memory image too.
+/// Held by the realm, so this must not own a reference back to it.
+struct RuntimeRealmImage {
+    memory: InMemoryRuntimeStore,
+    gate: Arc<RwLock<()>>,
+    mob_host: Arc<StdMutex<MobHostRecords>>,
+    tool_grants: Arc<StdMutex<ToolGrantRecords>>,
+    unfolded_heads: Arc<StdMutex<HashSet<String>>>,
+    documents: Arc<SegmentedDocuments>,
+}
+
 /// The [`RuntimeStore`] over a host store. See the module documentation.
 pub struct SpiRuntimeStore {
     realm: Arc<SpiRealm>,
@@ -746,6 +758,8 @@ impl SpiRuntimeStore {
     /// Open the runtime store over a realm: claim its families, import every
     /// realm record and every runtime's pinned entries, and load the bodies
     /// recovery must act on. Every other body loads on first use.
+    /// Further opens on the same realm share the import and its gate.
+    /// Each open returns a root handle with no generation stamps.
     ///
     /// The runtimes are read from the host up to 16 at once (their head
     /// entries kept as chunks, and the bodies recovery must act on); one
@@ -780,6 +794,42 @@ impl SpiRuntimeStore {
         documents: SegmentedDocuments,
     ) -> Result<Self, SpiError> {
         realm.check_realm()?;
+        // Reserve the slot before doing host I/O. Import outside the
+        // extension map lock so other adapter families can still open.
+        // A failed or cancelled import leaves the slot free for retry.
+        let slot = realm
+            .extension(|| async {
+                Ok::<_, SpiError>(tokio::sync::OnceCell::<RuntimeRealmImage>::new())
+            })
+            .await?;
+        let image = slot
+            .get_or_try_init(|| Self::import_image(&realm, documents))
+            .await?;
+        realm.check_realm()?;
+        Ok(Self {
+            realm,
+            memory: image.memory.clone(),
+            gate: Arc::clone(&image.gate),
+            mob_host: Arc::clone(&image.mob_host),
+            tool_grants: Arc::clone(&image.tool_grants),
+            unfolded_heads: Arc::clone(&image.unfolded_heads),
+            documents: Arc::clone(&image.documents),
+            stamps: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            recorded_calls: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            armed_callers: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            armed_park: Arc::default(),
+            #[cfg(any(test, feature = "test-support"))]
+            armed_parked: Arc::default(),
+        })
+    }
+
+    async fn import_image(
+        realm: &SpiRealm,
+        documents: SegmentedDocuments,
+    ) -> Result<RuntimeRealmImage, SpiError> {
         let memory = InMemoryRuntimeStore::new_journaled();
         // The open locks the cells of the families it claims directly, here
         // and in `read_runtime_at_boot`, and drops each guard where it
@@ -788,7 +838,7 @@ impl SpiRuntimeStore {
         // (see `super::handoff`).
         for cell in realm.claim(KEY_BINDING_FAMILY)? {
             let mut state = cell.lock().await;
-            let Some(pinned) = record_at_boot(&realm, &mut state).await? else {
+            let Some(pinned) = record_at_boot(realm, &mut state).await? else {
                 continue;
             };
             let (owner, key) = split_binding_key(&state.id().key)?;
@@ -799,7 +849,7 @@ impl SpiRuntimeStore {
         }
         for cell in realm.claim(MEMBER_HIGH_WATER_FAMILY)? {
             let mut state = cell.lock().await;
-            let Some(pinned) = record_at_boot(&realm, &mut state).await? else {
+            let Some(pinned) = record_at_boot(realm, &mut state).await? else {
                 continue;
             };
             memory
@@ -817,7 +867,7 @@ impl SpiRuntimeStore {
         ] {
             for cell in realm.claim(family)? {
                 let mut state = cell.lock().await;
-                let Some(pinned) = record_at_boot(&realm, &mut state).await? else {
+                let Some(pinned) = record_at_boot(realm, &mut state).await? else {
                     continue;
                 };
                 if let Some(value) = pinned.get(RECORD_ENTRY) {
@@ -831,7 +881,7 @@ impl SpiRuntimeStore {
         let mut tool_grants = ToolGrantRecords::default();
         for cell in realm.claim(TOOL_GRANT_FAMILY)? {
             let mut state = cell.lock().await;
-            let Some(pinned) = record_at_boot(&realm, &mut state).await? else {
+            let Some(pinned) = record_at_boot(realm, &mut state).await? else {
                 continue;
             };
             match (
@@ -864,12 +914,11 @@ impl SpiRuntimeStore {
         // read succeeded: the first failure fails the open, with no runtime
         // in memory and no scope marked loaded. The runtimes are then
         // installed one by one in key order, as a serial open installed them.
-        let reader: &SpiRealm = &realm;
         let reads = realm
             .claim(RUNTIME_FAMILY)?
             .into_iter()
             .enumerate()
-            .map(move |(index, cell)| read_runtime_at_boot(reader, index, cell));
+            .map(move |(index, cell)| read_runtime_at_boot(realm, index, cell));
         let mut runtimes: Vec<RuntimeAtBoot> = futures::stream::iter(reads)
             .buffer_unordered(BOOT_LOAD_CONCURRENCY)
             .try_filter_map(|runtime| async move { Ok(runtime) })
@@ -888,23 +937,13 @@ impl SpiRuntimeStore {
         // session beyond what memory needs. A session's first view is built
         // by the first read or call that names it
         // ([`Self::committed_read`], [`Self::locked`]).
-        Ok(Self {
-            realm,
+        Ok(RuntimeRealmImage {
             memory,
             gate: Arc::new(RwLock::new(())),
             mob_host: Arc::new(StdMutex::new(records)),
             tool_grants: Arc::new(StdMutex::new(tool_grants)),
             unfolded_heads: Arc::new(StdMutex::new(unfolded_heads)),
             documents: Arc::new(documents),
-            stamps: Arc::default(),
-            #[cfg(any(test, feature = "test-support"))]
-            recorded_calls: Arc::default(),
-            #[cfg(any(test, feature = "test-support"))]
-            armed_callers: Arc::default(),
-            #[cfg(any(test, feature = "test-support"))]
-            armed_park: Arc::default(),
-            #[cfg(any(test, feature = "test-support"))]
-            armed_parked: Arc::default(),
         })
     }
 

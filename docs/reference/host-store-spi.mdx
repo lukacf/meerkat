@@ -430,6 +430,10 @@ write, a read of the session's committed state, a listing across the
 sessions, or the opening of a writer generation before a registration is
 built. The adapter drops what the process holds for the session's runtime,
 loads what your store holds, and advances the scope's writer generation.
+If you open several `SpiRuntimeStore` adapters on the same `SpiRealm`, they
+share the imported state, the lock for cross-session calls and the execution
+claims. A recovery through any of them updates the image they all use.
+
 Every store handle stamped with an earlier generation is refused from then
 on, typed (`RuntimeStoreError::ScopeRefused`, "Store refused through a
 handle of an earlier writer generation", naming the handle's generation and
@@ -439,8 +443,7 @@ recovery is refused and repeated. A live session the session service still
 holds from before the recovery is brought to what the store holds, or
 dropped, before a system context append, an operator instruction write, an
 instruction activation or staged tool results are applied to it. Until the
-recovery
-the scope's refusal reads "Store refused until the scope is recovered or the
+recovery the scope's refusal reads "Store refused until the scope is recovered or the
 host store realm is reopened". A read of the session that arrives while the
 recovery reads your store answers that refusal at once and does not wait.
 

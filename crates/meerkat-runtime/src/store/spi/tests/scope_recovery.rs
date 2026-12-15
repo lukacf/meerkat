@@ -2260,3 +2260,94 @@ async fn a_listing_of_every_runtime_recovers_the_scopes_that_refuse_it() {
         );
     }
 }
+
+// Separate opens of one realm observe a single session image. In
+// particular, the second opener must not recreate its pre-recovery view
+// when it asks for a fresh generation after the first opener recovered.
+#[tokio::test(start_paused = true)]
+async fn another_open_of_the_same_realm_reads_the_recovered_image() {
+    let host = fast_host();
+    let opened = open(&host).await;
+    let other = SpiRuntimeStore::open(Arc::clone(&opened.0))
+        .await
+        .expect("second open");
+    let stale = open_generation(&other, &runtime()).await;
+    let first = write_input(&opened.1, &runtime())
+        .await
+        .expect("initial input");
+    let landed = interrupt_a_write(&host, &opened, &runtime(), true).await;
+    the_writer_is_back(&opened.0, opened.0.fence()).await;
+    let current = recover(&opened.1).await;
+    assert!(refused(&inputs_of(stale.as_ref(), &runtime()).await));
+    let fresh = open_generation(&other, &runtime()).await;
+    let expected = sorted(&[&first, &landed]);
+    assert_eq!(
+        inputs_of(current.as_ref(), &runtime()).await.unwrap(),
+        expected
+    );
+    assert_eq!(
+        inputs_of(fresh.as_ref(), &runtime()).await.unwrap(),
+        expected
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_open_of_the_same_realm_cannot_erase_the_recovered_batch() {
+    let host = fast_host();
+    let opened = open(&host).await;
+    let other = SpiRuntimeStore::open(Arc::clone(&opened.0))
+        .await
+        .expect("second open");
+    let first = write_input(&opened.1, &runtime())
+        .await
+        .expect("initial input");
+    let landed = interrupt_a_write(&host, &opened, &runtime(), true).await;
+    the_writer_is_back(&opened.0, opened.0.fence()).await;
+    drop(recover(&opened.1).await);
+    let next = write_input(&other, &runtime())
+        .await
+        .expect("write after recovery");
+    assert_eq!(
+        inputs_of(&opened.1, &runtime()).await.unwrap(),
+        sorted(&[&first, &landed, &next]),
+        "the adapter that recovered the batch also sees the next write",
+    );
+    drop(other);
+    let reopened = reopen(&host, opened).await;
+    assert_eq!(
+        inputs_of(&reopened.1, &runtime()).await.unwrap(),
+        sorted(&[&first, &landed, &next]),
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn another_open_of_the_same_realm_shares_execution_custody() {
+    let host = fast_host();
+    let realm = SpiRealm::open(Arc::clone(&host) as _, SpiRealmConfig::default())
+        .await
+        .expect("realm opens");
+    let (a, b) = tokio::join!(
+        SpiRuntimeStore::open(Arc::clone(&realm)),
+        SpiRuntimeStore::open(Arc::clone(&realm)),
+    );
+    let (a, b) = (a.expect("first open"), b.expect("second open"));
+    let claim = a
+        .execution_custody()
+        .expect("first custody")
+        .try_acquire_governed()
+        .expect("claim before recovery");
+    let input = write_input(&a, &runtime()).await.expect("first write");
+    let custody = b.execution_custody().expect("second custody");
+    assert!(custody.owns_governed_claim(&claim));
+    assert!(custody.try_acquire_shared().is_err());
+    drop((a, b));
+    let reopened = SpiRuntimeStore::open(realm).await.expect("same realm");
+    let custody = reopened.execution_custody().expect("same custody");
+    assert!(custody.owns_governed_claim(&claim));
+    drop(claim);
+    assert!(custody.try_acquire_shared().is_ok());
+    assert_eq!(
+        inputs_of(&reopened, &runtime()).await.unwrap(),
+        sorted(&[&input])
+    );
+}

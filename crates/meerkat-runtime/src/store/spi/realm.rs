@@ -96,8 +96,9 @@
 //!
 //! A batch that is refused, or whose outcome stays unknown after the retry
 //! budget, poisons every scope it touched: the process may hold state the
-//! host does not, so those scopes refuse every later call until the process
-//! reopens the realm. A fence loss poisons the whole realm. An unknown
+//! host does not, so those scopes refuse every later call until the scope
+//! is recovered (below) or the process reopens the realm. A fence loss
+//! poisons the whole realm. An unknown
 //! outcome is always settled (by retrying the same batch, or by reading the
 //! head's commit id) before a scope's next version is written, and a
 //! poisoned scope writes no next version at all. A batch is sent, the first
@@ -115,6 +116,29 @@
 //! poisoned scope with its cause ([`SpiRealm::poisoned_scopes`]), and a read
 //! across many scopes refuses only while a scope of a family it reads is
 //! poisoned ([`SpiRealm::check_cross_scope_read_of`]).
+//!
+//! # Recovery
+//!
+//! A poisoned scope is served again without a reopen once what the host
+//! holds for it is final. That is so while the
+//! writer is live under a token above the one it held when the scope was
+//! poisoned: it stopped and acquired its fence again since, and from that
+//! acquire on no batch it sent before can land, so the host shows the batch
+//! in doubt or never will. The adapter then drops what the process holds
+//! for the scope, takes what the host holds, and the scope's writer
+//! generation advances: a handle stamped with an earlier generation is
+//! refused ([`SpiError::StaleGeneration`]), so nothing built on the
+//! dropped state writes on.
+//!
+//! Only a poison a reload lifts is recovered: a commit whose plan or
+//! preparation failed after memory changed, a batch the host refused or
+//! whose outcome stayed unknown, a call dropped while its change was armed.
+//! A scope whose body did not import, one a call changed outside the scopes
+//! it locked, one an adapter reported a broken rule for, a quarantined
+//! scope, and every scope of a lost realm stay refused until a reopen.
+//! While its writer never stops, a scope stays refused too: the writer
+//! still holds the token the scope was poisoned under, and a batch in doubt
+//! under that token may still land.
 //!
 //! # Containment
 //!
@@ -138,11 +162,14 @@
 //! quarantine.
 //!
 //! Which scopes are poisoned or quarantined, and why, is the writer fence
-//! machine's: a scope is usable, poisoned or quarantined for the life of an
-//! open, never both, and the first classification stands. The realm reports
+//! machine's: a scope is usable, poisoned or quarantined, never both, and
+//! the first classification stands until the machine recovers a poisoned
+//! scope, which is usable again from then on; a quarantine stands for the
+//! life of an open. The realm reports
 //! each decision as an input, keeps the texts, and caches each scope's
 //! classification on its cell, written under the cell's lock when the cell
-//! is created and in the call that classified the scope. Lock order: a
+//! is created, in the call that classified the scope, and in the call that
+//! recovered it. Lock order: a
 //! scope's lock, then the cells lock, then the writer fence's; the claimed
 //! lock, then the cells lock, then the writer fence's.
 //!
@@ -367,7 +394,7 @@ impl std::fmt::Display for ScopeId {
 }
 
 /// A poisoned scope ([`SpiRealm::poisoned_scopes`]): it refuses every call
-/// until the realm is reopened.
+/// until it is recovered or the realm is reopened.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PoisonedScope {
@@ -564,8 +591,9 @@ impl ScopeState {
         }
     }
 
-    /// The cause of this scope's refusal, when it refuses every call until
-    /// the realm is reopened: poisoned or quarantined.
+    /// The cause of this scope's refusal, when it refuses every call:
+    /// poisoned, until it is recovered or the realm is reopened, or
+    /// quarantined.
     #[must_use]
     pub fn refusal(&self) -> Option<&str> {
         match &self.classification {
@@ -989,6 +1017,19 @@ pub struct SpiRealm {
     /// or was dropped with its call). A landed batch on the scope settles it.
     uncertain: StdMutex<HashMap<(ScopeKind, String), Unsettled>>,
     cells: StdMutex<HashMap<ScopeId, Arc<ScopeCell>>>,
+    /// The writer generation of each scope that was recovered
+    /// ([`Self::recover_scope`]): how often the writer fence recovered it. A
+    /// scope without an entry is at zero. A cache of the fence's own count,
+    /// written only with its `ScopeRecovered`, under the scope's lock and
+    /// with the writer fence's lock held (this lock is taken after it and
+    /// never before), and kept in memory only.
+    generations: StdMutex<HashMap<ScopeId, u64>>,
+    /// Test support: the advances made on top of the fence's count
+    /// ([`Self::advance_generation`]).
+    #[cfg(any(test, feature = "test-support"))]
+    generation_advances: StdMutex<HashMap<ScopeId, u64>>,
+    #[cfg(test)]
+    advance_at_next_view: StdMutex<Option<ScopeId>>,
     /// What an adapter published of a scope's committed state for a reader
     /// that does not take the scope ([`Self::publish_committed_view`]), by
     /// scope. An entry is taken out wherever the scope's committed state
@@ -1321,6 +1362,11 @@ impl SpiRealm {
             known_heads: StdMutex::new(None),
             uncertain: StdMutex::new(HashMap::new()),
             cells: StdMutex::new(HashMap::new()),
+            generations: StdMutex::new(HashMap::new()),
+            #[cfg(any(test, feature = "test-support"))]
+            generation_advances: StdMutex::new(HashMap::new()),
+            #[cfg(test)]
+            advance_at_next_view: StdMutex::new(None),
             committed_views: StdMutex::new(HashMap::new()),
             view_published: tokio::sync::Notify::new(),
             handoff: HandoffRecord::default(),
@@ -1421,8 +1467,8 @@ impl SpiRealm {
             .is_empty()
     }
 
-    /// Whether the scope `id` is poisoned: it refuses every call until the
-    /// realm is reopened.
+    /// Whether the scope `id` is poisoned: it refuses every call until it
+    /// is recovered or the realm is reopened.
     #[must_use]
     pub fn scope_poisoned(&self, id: &ScopeId) -> bool {
         lock(&self.writer_fence)
@@ -1432,8 +1478,8 @@ impl SpiRealm {
             .contains_key(&codec::scope_key(id.family.tag, &id.key))
     }
 
-    /// Whether the scope `id` refuses every call until the realm is
-    /// reopened: it is poisoned, or quarantined.
+    /// Whether the scope `id` refuses every call: it is poisoned, until it
+    /// is recovered or the realm is reopened, or quarantined.
     #[must_use]
     pub fn scope_refused(&self, id: &ScopeId) -> bool {
         let key = codec::scope_key(id.family.tag, &id.key);
@@ -1468,7 +1514,7 @@ impl SpiRealm {
     }
 
     /// Every poisoned scope, in scope order, with its cause. A scope stays
-    /// poisoned until the realm is reopened.
+    /// poisoned until it is recovered or the realm is reopened.
     #[must_use]
     pub fn poisoned_scopes(&self) -> Vec<PoisonedScope> {
         self.poisoned_where(|_| true)
@@ -1604,9 +1650,10 @@ impl SpiRealm {
             .collect()
     }
 
-    /// The scopes of `family` that refuse every call, poisoned until the
-    /// realm is reopened or quarantined until they are repaired in the
-    /// store and the realm is reopened, each with its refusal: the reads
+    /// The scopes of `family` that refuse every call, poisoned until they
+    /// are recovered or the realm is reopened, or quarantined until they
+    /// are repaired in the store and the realm is reopened, each with its
+    /// refusal: the reads
     /// that list runtimes name each one. The first list holds every such
     /// scope the realm can name by its id, in scope order; the second every
     /// quarantined scope of `family` whose store name hashes its key and
@@ -1755,6 +1802,203 @@ impl SpiRealm {
                 scope: state.id.to_string(),
                 cause: cause.clone(),
             }),
+        }
+    }
+
+    /// The writer generation of the scope `id`: how often it was recovered
+    /// ([`Self::recover_scope`]), zero until then.
+    #[must_use]
+    pub(crate) fn generation_of(&self, id: &ScopeId) -> u64 {
+        #[cfg(any(test, feature = "test-support"))]
+        let advanced = lock(&self.generation_advances)
+            .get(id)
+            .copied()
+            .unwrap_or(0);
+        #[cfg(not(any(test, feature = "test-support")))]
+        let advanced = 0;
+        lock(&self.generations).get(id).copied().unwrap_or(0) + advanced
+    }
+
+    /// Advance the writer generation of `state`'s scope, whose lock the
+    /// caller holds, as a recovery of the scope advances it, and answer its
+    /// new number: from here on a call that an adapter checks against an
+    /// earlier number ([`Self::check_generation`]) is refused. Test support:
+    /// nothing else of a recovery happens. The scope is not read again and
+    /// the writer fence is not asked, so the advance is kept beside the
+    /// fence's count.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn advance_generation(&self, state: &ScopeState) -> u64 {
+        *lock(&self.generation_advances)
+            .entry(state.id.clone())
+            .or_insert(0) += 1;
+        self.generation_of(&state.id)
+    }
+
+    /// [`Self::check_generation`] for a caller that names the scope `id`
+    /// and does not hold its lock: a read that answers without the scope. A
+    /// generation only advances, so a refusal here stands. A pass says only
+    /// that the generation had not advanced when it was read.
+    pub(crate) fn check_generation_of(&self, id: &ScopeId, held: u64) -> Result<(), SpiError> {
+        let current = self.generation_of(id);
+        if held == current {
+            Ok(())
+        } else {
+            Err(SpiError::StaleGeneration {
+                scope: id.to_string(),
+                held,
+                current,
+            })
+        }
+    }
+
+    /// Refuse a call on `state`'s scope, whose lock the caller holds, made
+    /// by a writer that holds the generation `held` once the scope's
+    /// generation advanced.
+    pub(crate) fn check_generation(&self, state: &ScopeState, held: u64) -> Result<(), SpiError> {
+        self.check_generation_of(&state.id, held)
+    }
+
+    /// Whether the writer fence would recover the scope `id` now: the
+    /// machine's own answer, asked of a copy of it, so nothing changes.
+    /// `false` for a scope that refuses nothing, and whenever the fence
+    /// would not recover it: the writer is not live, or it holds no token
+    /// above the one it held when the scope was poisoned, or the scope was
+    /// poisoned for a cause a reload does not lift, or it is quarantined.
+    ///
+    /// Asked without the scope's lock, by a caller that decides whether to
+    /// take the scope at all. The answer binds nothing: a recovery asks
+    /// again once it holds the lock ([`Self::check_recoverable`]), and its
+    /// last step is the fence's own ([`Self::recover_scope`]).
+    #[must_use]
+    pub(crate) fn recovers_now(&self, id: &ScopeId) -> bool {
+        // The window is a clock fact the fence does not read.
+        if !self.lease_is_live() {
+            return false;
+        }
+        let key = codec::scope_key(id.family.tag, &id.key);
+        let mut copy = lock(&self.writer_fence).machine.fork();
+        HostStoreWriterFenceMachineMutator::apply(
+            &mut copy,
+            FenceInput::RecoverScope { scope: key },
+        )
+        .is_ok_and(|transition| {
+            transition
+                .effects()
+                .iter()
+                .any(|effect| matches!(effect, FenceEffect::ScopeRecovered { .. }))
+        })
+    }
+
+    /// Whether the writer fence would recover the refused scope `state`
+    /// now ([`Self::recovers_now`]), asked under the scope's lock, which the
+    /// caller holds. A recovery asks before it reads the store, and that
+    /// order is half of the rule, not a saving alone. The fence judges the
+    /// token at its own step, the recovery's last. A read of the store made
+    /// under the token the scope was poisoned under can miss the batch in
+    /// doubt, which the store refuses only from the writer's next token on:
+    /// if the writer then acquired again before the fence's step, the fence
+    /// would admit what that read took. Asked here first, the recovery
+    /// reads only once the writer holds a token above the poison's, and
+    /// what it reads is final. A scope the fence does not recover also
+    /// costs no store call.
+    ///
+    /// # Errors
+    /// The scope's refusal (or the realm's) when the fence would not
+    /// recover it: the writer is not live, or it holds no token above the
+    /// one it held when the scope was poisoned, or the scope was poisoned
+    /// for a cause a reload does not lift, or it is quarantined.
+    pub(crate) fn check_recoverable(&self, state: &ScopeState) -> Result<(), SpiError> {
+        let refusal = self.refusal_to_recover(state)?;
+        if self.recovers_now(&state.id) {
+            Ok(())
+        } else {
+            Err(refusal)
+        }
+    }
+
+    /// Recover the poisoned scope `state`, whose lock the caller holds:
+    /// `fresh`, the scope's state as the store holds it
+    /// ([`Self::reread_scope`]), takes its place, and the scope's writer
+    /// generation advances. The caller has put what the store holds for the
+    /// scope into its memory before it calls.
+    ///
+    /// The writer fence decides. It lifts the poison only while the writer
+    /// is live under a token above the one it held when the scope was
+    /// poisoned, and only for a cause a reload lifts: a commit whose plan or
+    /// preparation failed, a batch the store refused or whose outcome stayed
+    /// unknown, a call dropped while its change was armed. Once the writer
+    /// has acquired again, no batch it sent under the earlier token can
+    /// land, so what the store holds for the scope is final.
+    ///
+    /// This is the last step of a recovery and the only one that changes
+    /// what the scope answers. Until it returns `Ok` the scope refuses every
+    /// call; from then on the scope is served, and a call checked against an
+    /// earlier generation ([`Self::check_generation`]) is refused. Answers
+    /// the scope's new generation.
+    ///
+    /// # Errors
+    /// The scope's refusal (or the realm's) when the fence does not recover
+    /// it; nothing has changed then.
+    pub(crate) fn recover_scope(
+        &self,
+        state: &mut ScopeState,
+        fresh: ScopeState,
+    ) -> Result<u64, SpiError> {
+        let refusal = self.refusal_to_recover(state)?;
+        if fresh.id != state.id || fresh.classification != Classification::Usable {
+            return Err(SpiError::Misuse(format!(
+                "{} is recovered with a state that is not its own usable one",
+                state.id
+            )));
+        }
+        // The window is a clock fact the fence does not read.
+        if !self.lease_is_live() {
+            return Err(refusal);
+        }
+        let key = codec::scope_key(state.id.family.tag, &state.id.key);
+        let recovered = {
+            let mut fence = lock(&self.writer_fence);
+            let effects = fence.apply(FenceInput::RecoverScope { scope: key.clone() }, |_| {
+                String::new()
+            });
+            let generation = effects.iter().find_map(|effect| match effect {
+                FenceEffect::ScopeRecovered { scope, generation } if *scope == key => {
+                    Some(*generation)
+                }
+                _ => None,
+            });
+            generation.map(|generation| {
+                // With the fence's record, as a poison's text is written.
+                lock(&self.generations).insert(state.id.clone(), generation);
+                (generation, fence.poisoned.remove(&key))
+            })
+        };
+        let Some((generation, poisoned)) = recovered else {
+            return Err(refusal);
+        };
+        *state = fresh;
+        tracing::info!(
+            scope = %state.id,
+            generation,
+            poisoned_for = poisoned.as_ref().map_or("", |scope| scope.cause.as_str()),
+            "host store scope recovered: it is served from what the store holds, and writers \
+             of its earlier generations are refused"
+        );
+        Ok(generation)
+    }
+
+    /// The refusal a recovery of `state`'s scope answers when it recovers
+    /// nothing: the scope's own (or the realm's).
+    ///
+    /// # Errors
+    /// [`SpiError::Misuse`] for a scope that refuses nothing.
+    fn refusal_to_recover(&self, state: &ScopeState) -> Result<SpiError, SpiError> {
+        match self.check_scope(state) {
+            Err(refusal) => Ok(refusal),
+            Ok(()) => Err(SpiError::Misuse(format!(
+                "{} refuses nothing: there is nothing to recover",
+                state.id
+            ))),
         }
     }
 
@@ -2527,7 +2771,8 @@ impl SpiRealm {
         refused_loss(&effects, &text).unwrap_or_else(|| self.lost_realm())
     }
 
-    /// Poison one scope: it refuses every call until the realm reopens.
+    /// Poison one scope: it refuses every call until the realm reopens; a
+    /// scope an adapter poisons here is never recovered.
     /// For adapters whose memory may now differ from the host for it. A
     /// scope already poisoned keeps its first cause, and a quarantined one
     /// stays quarantined: its quarantine already refuses everything a
@@ -2586,7 +2831,8 @@ impl SpiRealm {
                 FenceEffect::ScopePoisonRecorded { .. } => tracing::error!(
                     scope = %state.id,
                     cause = %text,
-                    "host store scope poisoned; it refuses until the realm is reopened"
+                    "host store scope poisoned; it refuses until it is recovered or the realm \
+                     is reopened"
                 ),
                 FenceEffect::RequestRefused {
                     reason: WriterFenceRefusal::NotOpened,
@@ -3032,7 +3278,18 @@ impl SpiRealm {
     /// The view published for the scope `id`
     /// ([`Self::publish_committed_view`]), when it has one now.
     pub(crate) fn committed_view(&self, id: &ScopeId) -> Option<Arc<dyn Any + Send + Sync>> {
+        #[cfg(test)]
+        if let Some(scope) = lock(&self.advance_at_next_view).take_if(|scope| scope == id) {
+            *lock(&self.generation_advances).entry(scope).or_insert(0) += 1;
+        }
         lock(&self.committed_views).get(id).cloned()
+    }
+
+    /// Model the instant a recovered generation becomes visible to a reader
+    /// already on the path to the view. The recovered bytes may be identical.
+    #[cfg(test)]
+    pub(crate) fn advance_at_next_view_for_test(&self, id: ScopeId) {
+        *lock(&self.advance_at_next_view) = Some(id);
     }
 
     /// Take out the view published for `state`'s scope, whose lock the
@@ -3134,6 +3391,120 @@ impl SpiRealm {
     /// The realm's hand-over record, for an adapter's own gate.
     pub(crate) fn handoff(&self) -> &HandoffRecord {
         &self.handoff
+    }
+
+    /// What the host holds for `state`'s scope now, as a state of its own:
+    /// the incarnation the writer's last listing shows for the scope, with
+    /// its head read again, or no incarnation when that listing shows none.
+    /// `state` is left as it is and its classification is not consulted, so
+    /// a scope that refuses every call can be read again while it still
+    /// refuses. The answered state is usable, and its body is not loaded.
+    ///
+    /// The incarnation and its version are the ones this writer last saw or
+    /// wrote, which a re-acquire replaces with a fresh listing. The head read
+    /// here must be at that version: any other is a batch this writer did
+    /// not write, and the read is refused.
+    ///
+    /// # Errors
+    /// Host failures; [`SpiError::Corrupt`] when the listing shows two
+    /// incarnations of the scope, or the store's head is not the listed one.
+    pub(crate) async fn reread_scope(&self, state: &ScopeState) -> Result<ScopeState, SpiError> {
+        self.check_realm()?;
+        let id = state.id.clone();
+        let kind = id.family.kind;
+        let key = codec::scope_key(id.family.tag, &id.key);
+        let listed: Vec<(String, ScopeVersion)> = {
+            let known = lock(&self.known_heads);
+            let Some(known) = known.as_ref() else {
+                return Err(no_baseline());
+            };
+            known
+                .iter()
+                .filter(|((listed_kind, name), _)| {
+                    *listed_kind == kind && codec::is_incarnation_of(name, &key)
+                })
+                .map(|((_, name), version)| (name.clone(), *version))
+                .collect()
+        };
+        let (name, version) = match listed.as_slice() {
+            [] => return Ok(ScopeState::empty(id)),
+            [(name, version)] => (name.clone(), *version),
+            _ => {
+                return Err(SpiError::Corrupt(format!(
+                    "two live incarnations of {id} exist"
+                )));
+            }
+        };
+        let name = ScopeName::try_new(name).map_err(SpiError::Host)?;
+        let scope = ScopeRef::new(kind, name.clone());
+        let head = match self.host.load_head(&scope).await? {
+            Some(head) if head.version == version => head,
+            Some(head) => {
+                return Err(SpiError::Corrupt(format!(
+                    "{scope} is at version {} in the store and at {} in the writer's last listing",
+                    head.version.get(),
+                    version.get()
+                )));
+            }
+            None => {
+                return Err(SpiError::Corrupt(format!(
+                    "{scope} is in the writer's last listing at version {} and the store holds \
+                     no head for it",
+                    version.get()
+                )));
+            }
+        };
+        let decoded = ScopeHeadV1::decode(&head.head)?;
+        if decoded.fam != id.family.tag || decoded.key != id.key {
+            return Err(SpiError::Corrupt(format!(
+                "scope {name} does not hold the head of {id}"
+            )));
+        }
+        ScopeState::from_head(id, name, version, &decoded)
+    }
+
+    /// The pinned values of `fresh`, the state [`Self::reread_scope`]
+    /// answered, chunked ones read and verified, for a recovery. Unlike
+    /// [`Self::pinned_values`] a failed read classifies nothing: the scope
+    /// that is being recovered is poisoned, and a conflict met here must
+    /// leave what the realm knows of it as it is. The error comes back as it
+    /// is.
+    pub(crate) async fn reread_pinned_values(
+        &self,
+        fresh: &ScopeState,
+    ) -> Result<BTreeMap<String, Arc<Vec<u8>>>, SpiError> {
+        self.read_pinned(fresh).await
+    }
+
+    /// The body of `fresh`, the state [`Self::reread_scope`] answered, read
+    /// and folded as [`Self::load_body`] folds it, for a recovery. A failed
+    /// read classifies nothing, as in [`Self::reread_pinned_values`], and
+    /// nothing is deleted: a recovery writes nothing before the scope is
+    /// served again ([`Self::collect_unreferenced_chunks`] follows it). The
+    /// scope counts as loaded once the adapter installed the values and
+    /// called [`ScopeState::mark_loaded`].
+    pub(crate) async fn reread_body(
+        &self,
+        fresh: &mut ScopeState,
+    ) -> Result<BTreeMap<String, Arc<Vec<u8>>>, SpiError> {
+        if fresh.name.is_none() {
+            fresh.body = Body::Loaded;
+            return Ok(BTreeMap::new());
+        }
+        let (values, stamps, row_chunks) = self.fold_body(fresh).await?;
+        fresh.rows = stamps;
+        fresh.row_chunks = row_chunks;
+        Ok(values)
+    }
+
+    /// Delete the chunks a loaded scope owns and no longer references, as a
+    /// body load does once it folded the scope's rows: what a write that
+    /// never landed left behind. Best effort. For a scope a recovery loaded
+    /// ([`Self::reread_body`]), once it is served again.
+    pub(crate) async fn collect_unreferenced_chunks(&self, state: &ScopeState) {
+        if state.is_loaded() {
+            self.collect_owned_garbage(state).await;
+        }
     }
 
     /// The pinned values of a scope, chunked ones read and verified. A
@@ -3561,8 +3932,23 @@ impl SpiRealm {
         if plans.is_empty() {
             return Ok(());
         }
-        // The memory side already changed: from here on, a failure poisons.
-        let outcome = self.write_plans(&mut plans).await;
+        // No batch has left. A stopped writer needs the gate exclusively
+        // to resume, so wait before taking it. Once a batch can leave,
+        // keep its token through adoption or poison, including a drop.
+        let (outcome, _commits) = match self.lease_before_first_batch().await {
+            Err(error) => (Err(error), None),
+            Ok(()) => {
+                let commits = self.fence_gate.read().await;
+                let mut pending = PendingCommit {
+                    realm: self,
+                    scopes,
+                    changed: &changed,
+                };
+                let result = self.write_plans(&mut plans).await;
+                pending.changed = &[];
+                (result, Some(commits))
+            }
+        };
         match outcome {
             Ok(()) => {
                 for plan in plans {
@@ -3614,12 +4000,6 @@ impl SpiRealm {
     }
 
     async fn write_plans(&self, plans: &mut [ScopePlan]) -> Result<(), SpiError> {
-        // Self-fence again: the call may have outlived the window. Memory
-        // changed and nothing was sent yet, so a stopped writer is waited
-        // for before the call's scopes are given up.
-        self.lease_before_first_batch().await?;
-        // Every batch of this call carries one token.
-        let _commits = self.fence_gate.read().await;
         self.fit_batch(plans)?;
         for plan in &*plans {
             for chunk in &plan.new_chunks {
@@ -4329,6 +4709,18 @@ impl ArmedScopes {
         self.guards.append(&mut next);
     }
 
+    /// Take `guard` into these scopes, after the ones they hold: a scope
+    /// its caller took by a try through the hand-over record, without
+    /// waiting ([`Self::lock_next_for`] waits). From here on the scope is
+    /// let go with the others, through the record.
+    pub(crate) fn hold_scope(&mut self, guard: ScopeGuard) {
+        debug_assert!(
+            self.guards.last().is_none_or(|held| held.id() < guard.id()),
+            "scopes are locked in their order, each once"
+        );
+        self.guards.push(guard);
+    }
+
     /// From now on a drop poisons every held scope: call it right before the
     /// in-memory change starts.
     pub fn arm(&mut self) {
@@ -4410,13 +4802,33 @@ impl ArmedScopes {
     }
 }
 
+const DROPPED_CALL: &str =
+    "a call was dropped while it changed this scope; memory may hold a change the host never got";
+
+/// The commit future borrows its scopes. They may outlive that future and
+/// even the next acquire. Classify cancellation while the batch still
+/// holds its fence, before the caller can release the scopes.
+struct PendingCommit<'a, 'scope> {
+    realm: &'a SpiRealm,
+    scopes: &'a mut [&'scope mut ScopeState],
+    changed: &'a [usize],
+}
+
+impl Drop for PendingCommit<'_, '_> {
+    fn drop(&mut self) {
+        for &index in self.changed {
+            self.realm
+                .poison_scope(self.scopes[index], ScopePoisonCause::Dropped, DROPPED_CALL);
+        }
+    }
+}
+
 impl Drop for ArmedScopes {
     fn drop(&mut self) {
         if self.armed {
-            let cause = "a call was dropped while it changed this scope; memory may hold a change the host never got";
             for guard in &mut self.guards {
                 self.realm
-                    .poison_scope(guard, ScopePoisonCause::Dropped, cause);
+                    .poison_scope(guard, ScopePoisonCause::Dropped, DROPPED_CALL);
             }
         }
         // Through the hand-over record: in place when no call is queued for

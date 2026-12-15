@@ -13,8 +13,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use meerkat_core::host_store::{
     AcquireMode, CommitBatch, CommitId, FenceGrant, FenceTiming, FenceToken, HeadPage, HostStore,
-    HostStoreError, Row, RowIndex, ScopeConflict, ScopeHead, ScopeKind, ScopeName, ScopeRef,
-    ScopeVersion, SessionDocumentLayout, VersionedHead,
+    HostStoreError, MAX_COMMIT_ID_BYTES, Row, RowIndex, ScopeConflict, ScopeHead, ScopeKind,
+    ScopeName, ScopeRef, ScopeVersion, SessionDocumentLayout, VersionedHead,
 };
 use tokio::time::Instant;
 
@@ -398,10 +398,7 @@ impl TestHost {
             return None;
         }
         let name = name.clone();
-        let mut commit_ids = vec![
-            stored.commit_id.clone(),
-            CommitId::try_new(format!("late-{name}")).ok()?,
-        ];
+        let mut commit_ids = vec![stored.commit_id.clone(), late_commit_id(&name)?];
         commit_ids.sort();
         let version = stored.version;
         state.conflicts.insert(
@@ -549,6 +546,21 @@ impl TestHost {
             ..grant
         })
     }
+}
+
+/// The id of the late batch a row folds beside `name`'s own: `late-<name>`.
+/// A chunk of a session's runtime can have a name longer than a commit id
+/// may be; its late batch is then named by the name's tail, which is where a
+/// chunk's name differs from its neighbours'.
+fn late_commit_id(name: &str) -> Option<CommitId> {
+    const PREFIX: &str = "late-";
+    let room = MAX_COMMIT_ID_BYTES - PREFIX.len();
+    let start = name
+        .char_indices()
+        .map(|(index, _)| index)
+        .find(|index| name.len() - index <= room)
+        .unwrap_or(name.len());
+    CommitId::try_new(format!("{PREFIX}{}", &name[start..])).ok()
 }
 
 /// An acquire's answer, decided now: a live holder answers an exclusive

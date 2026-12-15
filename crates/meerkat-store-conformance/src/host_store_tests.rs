@@ -2883,8 +2883,8 @@ async fn store_voiding_a_grant_no_call_was_returned_passes_the_host_store_chapte
         (
             granted.voiding(Voids::AtTheDrop),
             vec![
-                "a commit of the holder's token 26 answered Unavailable",
-                "a renew of the holder's token 26 answered Unavailable",
+                "a commit of the holder's token 27 answered Unavailable",
+                "a renew of the holder's token 27 answered Unavailable",
                 "a new process's exclusive acquire was granted token",
             ],
         ),
@@ -2892,10 +2892,10 @@ async fn store_voiding_a_grant_no_call_was_returned_passes_the_host_store_chapte
         (
             granted.voiding(Voids::AfterTheCommit),
             vec![
-                "a commit of the holder's token 26 answered FencedOut naming token 27",
-                "a renew of the holder's token 26 answered Unavailable",
+                "a commit of the holder's token 27 answered FencedOut naming token 28",
+                "a renew of the holder's token 27 answered Unavailable",
                 "the same commit again was refused",
-                "a new process's exclusive acquire was granted token 28",
+                "a new process's exclusive acquire was granted token 29",
             ],
         ),
         // Named to the commit, the renew and the next process, and voided
@@ -2903,10 +2903,10 @@ async fn store_voiding_a_grant_no_call_was_returned_passes_the_host_store_chapte
         (
             granted.voiding(Voids::AtItsNextAcquire),
             vec![
-                "a renew of the holder's token 26 answered FencedOut naming token 27",
-                "a new process's exclusive acquire was held by token 27",
-                "a new process's takeover answered token 28",
-                "the handle's exclusive acquire was held by token 28",
+                "a renew of the holder's token 27 answered FencedOut naming token 28",
+                "a new process's exclusive acquire was held by token 28",
+                "a new process's takeover answered token 29",
+                "the handle's exclusive acquire was held by token 29",
             ],
         ),
         // Granted by the store after the drop, named to the next process,
@@ -2914,10 +2914,10 @@ async fn store_voiding_a_grant_no_call_was_returned_passes_the_host_store_chapte
         (
             granted_later.voiding(Voids::AtItsNextAcquire),
             vec![
-                "a renew of the holder's token 26 answered Unavailable",
-                "a new process's exclusive acquire was held by token 27",
-                "a new process's takeover answered token 28",
-                "the handle's exclusive acquire was held by token 28",
+                "a renew of the holder's token 27 answered Unavailable",
+                "a new process's exclusive acquire was held by token 28",
+                "a new process's takeover answered token 29",
+                "the handle's exclusive acquire was held by token 29",
             ],
         ),
     ] {
@@ -2939,14 +2939,14 @@ async fn store_voiding_a_grant_no_call_was_returned_passes_the_host_store_chapte
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .as_slice(),
-            [FenceToken::new(27)],
+            [FenceToken::new(28)],
             "{shape:?}: the handle voided the dropped acquire's grant"
         );
         assert!(
             said(
                 &factory,
                 1,
-                "a renew of the superseded token 26 answered FencedOut naming the takeover's token"
+                "a renew of the superseded token 27 answered FencedOut naming the takeover's token"
             ),
             "{shape:?}: {:?}",
             factory.notes_of("pass 1: ")
@@ -2985,7 +2985,7 @@ async fn store_undoing_a_fenced_out_token_or_a_named_number_fails_the_host_store
             said(
                 &factory,
                 1,
-                "a commit of the holder's token 26 answered FencedOut naming token 27"
+                "a commit of the holder's token 27 answered FencedOut naming token 28"
             ),
             "{shape:?}: {:?}",
             factory.notes_of("pass 1: ")
@@ -3102,12 +3102,12 @@ async fn a_second_token_no_call_was_returned_passes_once_an_acquire_was_dropped(
         (
             SteppedAcquireFactory::new(granted).granting_at_the_next_open(),
             1,
-            "a new process's exclusive acquire was held by token 28",
+            "a new process's exclusive acquire was held by token 29",
         ),
         (
             SteppedAcquireFactory::new(granted.meeting_a_foreign_grant()),
             1,
-            "the handle's exclusive acquire was held by token 29",
+            "the handle's exclusive acquire was held by token 30",
         ),
     ] {
         chapters::host_store(&factory)
@@ -3117,7 +3117,7 @@ async fn a_second_token_no_call_was_returned_passes_once_an_acquire_was_dropped(
             said(
                 &factory,
                 1,
-                "a renew of the holder's token 26 answered FencedOut naming token 27"
+                "a renew of the holder's token 27 answered FencedOut naming token 28"
             ),
             "{says}: {:?}",
             factory.notes_of("pass 1: ")

@@ -17,6 +17,17 @@ pub(crate) struct BodyReadCountingRuntimeStore {
     pub body_reads: Arc<AtomicUsize>,
 }
 
+impl BodyReadCountingRuntimeStore {
+    /// A counting store over `handle`, a handle the inner store answered,
+    /// that counts into this store's counter.
+    fn counting(&self, handle: Arc<dyn RuntimeStore>) -> Arc<dyn RuntimeStore> {
+        Arc::new(Self {
+            inner: handle,
+            body_reads: Arc::clone(&self.body_reads),
+        })
+    }
+}
+
 #[async_trait::async_trait]
 impl RuntimeStore for BodyReadCountingRuntimeStore {
     fn session_authority_ops(&self) -> &dyn RuntimeSessionAuthorityOps {
@@ -44,6 +55,29 @@ impl RuntimeStore for BodyReadCountingRuntimeStore {
 
     fn refuses_runtime_until_reopen(&self, runtime_id: &LogicalRuntimeId) -> bool {
         self.inner.refuses_runtime_until_reopen(runtime_id)
+    }
+
+    // The stamped handle is the inner store's. It is wrapped in a counting
+    // store of its own, so a body read made through it is counted as one made
+    // through this store is.
+    async fn open_runtime_generation(
+        &self,
+        runtime_id: &LogicalRuntimeId,
+    ) -> Result<Option<Arc<dyn RuntimeStore>>, RuntimeStoreError> {
+        Ok(self
+            .inner
+            .open_runtime_generation(runtime_id)
+            .await?
+            .map(|stamped| self.counting(stamped)))
+    }
+
+    fn runtime_generation_view(
+        &self,
+        runtime_id: &LogicalRuntimeId,
+    ) -> Option<Arc<dyn RuntimeStore>> {
+        self.inner
+            .runtime_generation_view(runtime_id)
+            .map(|stamped| self.counting(stamped))
     }
 
     fn unnamed_refused_runtimes(&self) -> Vec<meerkat_runtime::store::RefusedScope> {
@@ -999,15 +1033,27 @@ mod tests {
     use super::*;
 
     /// The counting store forwards the 0.9 runtime-store methods whose trait
-    /// defaults refuse, answer none or route around the inner store.
+    /// defaults refuse, answer none or route around the inner store. A
+    /// handle its inner store answers for a writer generation is wrapped,
+    /// not handed on: a body read made through it is counted.
     #[tokio::test]
     async fn the_counting_store_forwards_the_09_store_methods() {
         let probe =
             Arc::new(crate::runtime_store_forwarding_probe::ForwardingRuntimeStoreProbe::default());
+        let body_reads = Arc::new(AtomicUsize::new(0));
         let store = BodyReadCountingRuntimeStore {
             inner: probe.clone(),
-            body_reads: Arc::new(AtomicUsize::new(0)),
+            body_reads: Arc::clone(&body_reads),
         };
         crate::runtime_store_forwarding_probe::assert_forwards_to(&store, &probe).await;
+        // The forwarding check reads one session body, and it reads it
+        // through the generation view this store answered. A view handed on
+        // as the inner store answered it would not pass this store, and the
+        // read would not be counted.
+        assert_eq!(
+            body_reads.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a body read made through a stamped handle is counted"
+        );
     }
 }

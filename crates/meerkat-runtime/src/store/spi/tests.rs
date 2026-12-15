@@ -246,9 +246,10 @@ async fn a_failed_batch_poisons_its_scopes_and_nothing_else() {
     );
 }
 
-// A poisoned scope makes no store call: until the realm is reopened, a write
-// or a read of it refuses before any I/O, so it adds nothing to a failing
-// store's load. Through the runtime adapter, and through the realm's own
+// A poisoned scope makes no store call while its writer holds the token the
+// scope was poisoned under: until it is recovered or the realm is reopened, a
+// write or a read of it refuses before any I/O, so it adds nothing to a
+// failing store's load. Through the runtime adapter, and through the realm's own
 // commit (its plan refuses before any batch is built) and body load, as an
 // adapter that commits through the realm directly uses them.
 #[tokio::test]
@@ -1581,25 +1582,40 @@ fn every_store_call_names_its_own_method_to_the_scopes_it_locks() {
 //
 // - `locked` is the one way a store call takes a session's scope and keeps
 //   it across a wait. It publishes the session's status as soon as it has
-//   the scope, before it waits for anything else.
+//   the scope, before it waits for anything else. A poisoned scope it
+//   recovers first: the scope refuses every call while the store is read,
+//   so a read of the session answers that refusal from the realm's record
+//   and waits for nothing. Once the fence's step has made the scope usable
+//   the recovery publishes the session's view before it asks the host for
+//   anything else: a read that falls between the two waits for memory's
+//   reads of that publish and for nothing of the host.
 // - `told_by_a_view_taken_now`, a read's own take, and `prepare_commit`,
 //   which takes a stray scope to poison it, only try the scope, hold it for
 //   work in memory, and let it go.
+// - `recover_for_a_read`, a read's take of a poisoned scope it recovers,
+//   only tries the scope, and holds it only while the scope refuses its
+//   calls, as `locked` holds a scope it recovers.
 // - `mob_host_scopes` takes the adapter's own record scopes, never a
 //   session's, and asserts it.
+// - `open_runtime_generation` takes one session's scope itself, because it
+//   answers a stamped handle and recovers a poisoned scope also through a
+//   handle stamped with the scope's current generation. A usable scope it
+//   holds for no wait. A poisoned scope it holds as `locked` holds one it
+//   recovers.
 // - `open_with` and `read_runtime_at_boot` run before the store serves a
 //   call.
 // - `runtime_loaded_for_test` is a row's accessor.
 // - In the realm, `lock_scopes_as` is the one function that locks a cell.
 //   `lock_scopes` and `lock_scopes_for` reach it, and `ArmedScopes::lock_for`
 //   and `lock_next_for` call the latter. The hand-over record's
-//   `try_or_queue_scope` is the one try.
+//   `try_or_queue_scope` is the one try; `ArmedScopes::hold_scope` takes in
+//   a scope that try answered and takes none itself.
 //
 // A take in a function that is not named fails this row. Such a function
 // publishes the status of a session it takes before it waits, as `locked`
-// does, or holds the scope for no wait, and is then named here with which
-// of the two it does. A function named here that takes a scope no more
-// fails the row too.
+// does, or holds the scope for no wait, or holds it only while the scope
+// refuses its calls, and is then named here with which of these it does. A
+// function named here that takes a scope no more fails the row too.
 #[test]
 fn a_scope_is_taken_only_by_the_functions_this_row_names() {
     let files: [(&str, &str, &[&str]); 3] = [
@@ -1611,8 +1627,10 @@ fn a_scope_is_taken_only_by_the_functions_this_row_names() {
                 "open_with",
                 "locked",
                 "told_by_a_view_taken_now",
+                "recover_for_a_read",
                 "prepare_commit",
                 "mob_host_scopes",
+                "open_runtime_generation",
                 "runtime_loaded_for_test",
             ],
         ),
@@ -1858,15 +1876,20 @@ mod source_guard {
     /// `committed_read`, which asks the session's view (`told_by_the_view`),
     /// asks memory itself when the session has no view and its scope is free
     /// (`told_by_a_view_taken_now`), and goes on through `call` when neither
-    /// holds what the read needs.
-    pub(super) const STORE_CALL_HELPERS: [&str; 13] = [
+    /// holds what the read needs. A read that finds the session's scope
+    /// refused may recover it first (`recover_for_a_read`), and a read
+    /// across the runtimes recovers the scopes that refuse it before it
+    /// takes the gate (`recover_refused_runtimes`, through `locked`).
+    pub(super) const STORE_CALL_HELPERS: [&str; 15] = [
         "committed_read",
         "told_by_the_view",
         "told_by_a_view_taken_now",
+        "recover_for_a_read",
         "call",
         "mutate",
         "mob_host_scopes",
         "cross_scope_read",
+        "recover_refused_runtimes",
         "cross_scope_read_per_runtime",
         "exclusive_gate",
         "lock_session",
@@ -2389,9 +2412,11 @@ async fn a_batch_of_unknown_outcome_does_not_poison_the_realm_at_a_reacquire() {
         realm.realm_poisoned()
     );
     assert!(realm.lease_is_live());
+    // Read from the realm's record: a call through the store would recover
+    // the scope now that its writer acquired again.
     assert!(
-        store.load_input_states(&unknown).await.is_err(),
-        "the unknown batch's scope stays poisoned"
+        realm.scope_poisoned(&ScopeId::new(super::RUNTIME_FAMILY, unknown.0.clone())),
+        "the unknown batch's scope is poisoned, and the realm is not"
     );
     store
         .persist_input_state(
@@ -5033,6 +5058,10 @@ mod session_labels;
 
 /// A batch unsettled past its retry budget is judged by the reopen alone.
 mod unsettled_budget;
+
+/// A writer interrupted with a batch outstanding resumes in the same process.
+mod scope_recovery;
+mod writer_generation;
 
 /// A re-acquire compares a listing only with a baseline the open installed.
 mod open_listing;

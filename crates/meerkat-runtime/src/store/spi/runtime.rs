@@ -539,6 +539,11 @@ pub struct SpiRuntimeStore {
     /// ([`SegmentedDocuments`]). A runtime's part is read and written under
     /// that runtime's scope lock.
     documents: Arc<SegmentedDocuments>,
+    /// Each runtime generation held by this handle or inherited from a
+    /// parent handle. The root has none. Deriving a handle for another
+    /// runtime cannot erase a stamp. Calls share the map until a caller
+    /// opens a generation or takes a view.
+    stamps: Arc<BTreeMap<ScopeId, u64>>,
     /// Test support: the calls recorded since
     /// [`Self::record_calls_for_test`], each by its method's name with
     /// whether the session's committed view answered it. `None` while no
@@ -618,14 +623,9 @@ fn find<'a>(guards: &'a mut [ScopeGuard], id: &ScopeId) -> Result<&'a mut ScopeS
         .ok_or_else(|| SpiError::Misuse(format!("{id} is not locked")))
 }
 
-/// What the open read of one runtime, nothing of it installed yet: its
-/// locked scope, its pinned entries, and its body when recovery must act on
-/// it.
-struct RuntimeAtBoot {
-    /// The runtime's place in the claim (key order), the order the open
-    /// installs the runtimes in.
-    index: usize,
-    state: ScopeGuard,
+/// What a read of one runtime answers, nothing of it installed yet: its
+/// pinned entries, and its body when recovery must act on it.
+struct RuntimeRead {
     pinned: BTreeMap<String, Arc<Vec<u8>>>,
     /// The body, loaded when recovery must act on the runtime.
     body: Option<BTreeMap<String, Arc<Vec<u8>>>>,
@@ -634,33 +634,36 @@ struct RuntimeAtBoot {
     unfolded: bool,
 }
 
-/// Read one runtime for the open: lock its scope, read its pinned entries
-/// (a chunked one from the host), and load its body when recovery must act
-/// on it. Nothing goes to memory and the scope is not marked loaded, so a
-/// read that fails or is dropped leaves the scope as the listing left it.
-/// The scope stays locked across the host reads, as every call's does; no
-/// read here waits for another lock while it holds it. The cell is locked
-/// directly and its guard is dropped where the open drops it: the store does
-/// not exist yet, so no call can be queued for the scope. `None` for a
-/// quarantined runtime: the open's listing quarantined it (the read is
-/// skipped), or a read here met a typed conflict and quarantined it; its
-/// calls refuse typed, and the open goes on.
-async fn read_runtime_at_boot(
-    realm: &SpiRealm,
+/// What the open read of one runtime, nothing of it installed yet: its
+/// locked scope and what was read of it.
+struct RuntimeAtBoot {
+    /// The runtime's place in the claim (key order), the order the open
+    /// installs the runtimes in.
     index: usize,
-    cell: Arc<ScopeCell>,
-) -> Result<Option<RuntimeAtBoot>, SpiError> {
-    let mut state = cell.lock_owned().await;
+    state: ScopeGuard,
+    read: RuntimeRead,
+}
+
+/// Read one runtime whose scope the caller holds: its pinned entries (a
+/// chunked one from the host), and its body when recovery must act on it.
+/// Nothing goes to memory and the scope is not marked loaded, so a read that
+/// fails or is dropped leaves the scope as it was. `None` for a quarantined
+/// runtime: it was quarantined before (the read is skipped), or a read here
+/// met a typed conflict and quarantined it; its calls refuse typed.
+async fn read_runtime(
+    realm: &SpiRealm,
+    state: &mut ScopeState,
+) -> Result<Option<RuntimeRead>, SpiError> {
     if state.quarantine().is_some() {
         return Ok(None);
     }
-    let pinned = match realm.pinned_values(&mut state).await {
+    let pinned = match realm.pinned_values(state).await {
         Ok(pinned) => pinned,
         Err(SpiError::ScopeQuarantined { .. }) => return Ok(None),
         Err(error) => return Err(error),
     };
     let (body, unfolded) = if needs_body_at_boot(&pinned)? {
-        match realm.load_body(&mut state).await {
+        match realm.load_body(state).await {
             Ok(body) => (Some(body), false),
             Err(SpiError::ScopeQuarantined { .. }) => return Ok(None),
             Err(error) => return Err(error),
@@ -668,13 +671,58 @@ async fn read_runtime_at_boot(
     } else {
         (None, head_predates_ops_fold(&pinned)?)
     };
-    Ok(Some(RuntimeAtBoot {
-        index,
-        state,
+    Ok(Some(RuntimeRead {
         pinned,
         body,
         unfolded,
     }))
+}
+
+/// Install in `memory` what was read of one runtime, whose scope the caller
+/// holds: its pinned entries, and its body when one was read, which marks
+/// the scope loaded. Answers whether the runtime's head stays unfolded (no
+/// body was read, and the head predates the ops fold), for the caller's
+/// record of such heads.
+async fn install_runtime(
+    memory: &InMemoryRuntimeStore,
+    documents: &SegmentedDocuments,
+    state: &mut ScopeState,
+    read: RuntimeRead,
+) -> Result<bool, SpiError> {
+    let scope = TouchScope::Runtime(state.id().key.clone());
+    memory
+        .journal_import(&scope, &read.pinned)
+        .await
+        .map_err(memory_error)?;
+    let Some(body) = read.body else {
+        return Ok(read.unfolded);
+    };
+    // A document the host holds as segments is whole again before the
+    // importer sees it.
+    let body = documents.import_body(&state.id().key, body)?;
+    memory
+        .journal_import(&scope, &body)
+        .await
+        .map_err(memory_error)?;
+    state.mark_loaded();
+    Ok(false)
+}
+
+/// Read one runtime for the open: lock its scope and read it
+/// ([`read_runtime`]). The scope stays locked across the host reads, as
+/// every call's does; no read here waits for another lock while it holds
+/// it. The cell is locked directly and its guard is dropped where the open
+/// drops it: the store does not exist yet, so no call can be queued for the
+/// scope. `None` for a quarantined runtime: the open's listing quarantined
+/// it, or a read here did; the open goes on.
+async fn read_runtime_at_boot(
+    realm: &SpiRealm,
+    index: usize,
+    cell: Arc<ScopeCell>,
+) -> Result<Option<RuntimeAtBoot>, SpiError> {
+    let mut state = cell.lock_owned().await;
+    let read = read_runtime(realm, &mut state).await?;
+    Ok(read.map(|read| RuntimeAtBoot { index, state, read }))
 }
 
 /// The pinned entries of a realm record scope the open imports: `None` for
@@ -829,28 +877,10 @@ impl SpiRuntimeStore {
             .await?;
         runtimes.sort_unstable_by_key(|runtime| runtime.index);
         for RuntimeAtBoot {
-            mut state,
-            pinned,
-            body,
-            unfolded,
-            ..
+            mut state, read, ..
         } in runtimes
         {
-            let scope = TouchScope::Runtime(state.id().key.clone());
-            memory
-                .journal_import(&scope, &pinned)
-                .await
-                .map_err(memory_error)?;
-            if let Some(body) = body {
-                // A document the host holds as segments is whole again
-                // before the importer sees it.
-                let body = documents.import_body(&state.id().key, body)?;
-                memory
-                    .journal_import(&scope, &body)
-                    .await
-                    .map_err(memory_error)?;
-                state.mark_loaded();
-            } else if unfolded {
+            if install_runtime(&memory, &documents, &mut state, read).await? {
                 unfolded_heads.insert(state.id().key.clone());
             }
         }
@@ -866,6 +896,7 @@ impl SpiRuntimeStore {
             tool_grants: Arc::new(StdMutex::new(tool_grants)),
             unfolded_heads: Arc::new(StdMutex::new(unfolded_heads)),
             documents: Arc::new(documents),
+            stamps: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
             recorded_calls: Arc::default(),
             #[cfg(any(test, feature = "test-support"))]
@@ -884,6 +915,31 @@ impl SpiRuntimeStore {
     #[cfg(any(test, feature = "test-support"))]
     pub async fn park_armed_calls_for_test(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
         Arc::clone(&self.armed_park).write_owned().await
+    }
+
+    /// Test support: advance the writer generation of `runtime_id`'s scope
+    /// under the scope's lock, as a recovery of that scope does, and change
+    /// nothing else. Every handle stamped for the runtime before this call
+    /// is refused from here on. A scope the store refuses is refused here
+    /// too.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn advance_runtime_generation_for_test(
+        &self,
+        runtime_id: &LogicalRuntimeId,
+    ) -> Result<(), RuntimeStoreError> {
+        let id = runtime_id_scope(runtime_id);
+        let mut scopes = self
+            .locked(
+                "advance_runtime_generation_for_test",
+                std::slice::from_ref(&id),
+                false,
+                false,
+            )
+            .await?;
+        let state = find(scopes.guards_mut(), &id).map_err(SpiError::into_read)?;
+        self.realm.advance_generation(state);
+        Ok(())
     }
 
     /// Test support: the scopes of the mutating calls whose caller waits
@@ -1301,6 +1357,248 @@ impl SpiRuntimeStore {
         }
     }
 
+    /// Drop what this process holds for the runtime of `state`'s scope and
+    /// take what the host holds for it, as the open takes a runtime: its
+    /// pinned entries, and its body when recovery must act on it. `state`,
+    /// whose lock the caller holds, is not changed: the answer is the
+    /// scope's state as the host holds it, for the caller to put in its
+    /// place.
+    ///
+    /// Every host read comes first, and nothing in memory changes before
+    /// the last of them answered: a read that fails, or a caller that gives
+    /// up while one is with the host, leaves memory as it was. From the
+    /// eviction on nothing waits for the host. What was read can still fail
+    /// to import after the eviction: memory then holds what was imported
+    /// before the failure and nothing of the runtime's earlier image. The
+    /// caller leaves the scope poisoned, so neither is served.
+    ///
+    /// The reads classify nothing and delete nothing
+    /// ([`SpiRealm::reread_pinned_values`], [`SpiRealm::reread_body`]): the
+    /// scope is poisoned while they run, and what the realm knows of it
+    /// stays as it is whatever they meet.
+    ///
+    /// No committed view is withdrawn before memory changes, as an eviction
+    /// of a usable scope withdraws one ([`Self::evict_if_archived_idle`]): a
+    /// poisoned scope has none. The poison took it out, and none is
+    /// published for a scope that refuses its calls.
+    async fn reimport_runtime(&self, state: &ScopeState) -> Result<ScopeState, SpiError> {
+        let runtime_id = state.id().key.clone();
+        let mut fresh = self.realm.reread_scope(state).await?;
+        let pinned = self.realm.reread_pinned_values(&fresh).await?;
+        let (body, unfolded) = if needs_body_at_boot(&pinned)? {
+            (Some(self.realm.reread_body(&mut fresh).await?), false)
+        } else {
+            (None, head_predates_ops_fold(&pinned)?)
+        };
+        let read = RuntimeRead {
+            pinned,
+            body,
+            unfolded,
+        };
+        self.memory.journal_evict_runtime(&runtime_id).await;
+        self.documents.forget(&runtime_id);
+        let unfolded = install_runtime(&self.memory, &self.documents, &mut fresh, read).await?;
+        let mut heads = self
+            .unfolded_heads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if unfolded {
+            heads.insert(runtime_id);
+        } else {
+            heads.remove(&runtime_id);
+        }
+        drop(heads);
+        Ok(fresh)
+    }
+
+    /// Recover the poisoned scope `state` of a runtime, whose lock the
+    /// caller holds: serve the runtime from what the store holds for it.
+    ///
+    /// In this order. The writer fence is asked first, on a copy, whether
+    /// it recovers the scope: when it does not, nothing is read. Then what
+    /// the store holds for the runtime is read and put in place of what the
+    /// process holds ([`Self::reimport_runtime`]), with the scope still
+    /// refusing every call. The fence's own step comes last
+    /// ([`SpiRealm::recover_scope`]): it lifts the poison and advances the
+    /// scope's writer generation, or refuses, and then the scope still
+    /// refuses and the process holds for it what the store holds.
+    ///
+    /// A read of the session waits for the store's answers to none of
+    /// this. Until the fence's step the scope refuses, and a read that
+    /// finds it taken answers that refusal from the realm's record
+    /// ([`Self::committed_read`]). Once the fence's step has made the scope
+    /// usable, the recovery publishes the session's view before it asks the
+    /// host for anything else: a read that falls between the two waits for
+    /// memory's reads of that publish and for nothing of the host. Memory
+    /// is then what the store holds, which is the session's committed
+    /// state, and the chunks no row references are deleted after the
+    /// publish.
+    ///
+    /// # Errors
+    /// The scope's refusal (or the realm's) whenever the scope is not
+    /// recovered. A failed read of the store and a failed import of what was
+    /// read are among them, and are logged: the scope keeps its first cause,
+    /// nothing is remembered of the attempt, and the next call that needs
+    /// the scope reads the store again.
+    async fn recover_runtime(&self, state: &mut ScopeState) -> Result<(), SpiError> {
+        self.realm.check_recoverable(state)?;
+        let fresh = match self.reimport_runtime(state).await {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                tracing::warn!(
+                    scope = %state.id(),
+                    %error,
+                    "host store scope not recovered: what the store holds for it could not be \
+                     taken; it stays refused"
+                );
+                return Err(self.realm.check_scope(state).err().unwrap_or(error));
+            }
+        };
+        if let Err(refusal) = self.realm.recover_scope(state, fresh) {
+            tracing::warn!(
+                scope = %state.id(),
+                "host store scope not recovered: the writer fence no longer recovers it (its \
+                 writer stopped, or the realm was lost, while the store was read); it stays \
+                 refused"
+            );
+            return Err(refusal);
+        }
+        // The scope is served again and nothing has changed memory since it
+        // took what the store holds: the session's view is published before
+        // this call waits for the store once more.
+        self.publish_committed_session(state).await;
+        // As a body load does once its rows are folded, now that the scope
+        // is served.
+        self.realm.collect_unreferenced_chunks(state).await;
+        Ok(())
+    }
+
+    /// Whether this handle is stamped with a writer generation of the
+    /// scope `id`.
+    fn is_stamped_for(&self, id: &ScopeId) -> bool {
+        self.stamps.contains_key(id)
+    }
+
+    /// Recover the scope `state`, which this call has just taken, when it
+    /// is a runtime's poisoned scope ([`Self::recover_runtime`]). Any call
+    /// that needs a runtime's scope recovers it this way once the scope's
+    /// writer holds its fence again, a read included: no caller has to open
+    /// a generation first. The rule is the recovery's own, whoever starts
+    /// it, and the writer fence is asked before anything is read: a scope
+    /// the fence does not recover costs this call nothing. A scope the
+    /// fence would recover costs this call the recovery's reads of the
+    /// store, also when one of them fails or what they answered does not
+    /// import.
+    ///
+    /// Whatever the outcome, the caller's own check of the scope decides
+    /// what the call answers: a scope that was not recovered refuses as
+    /// before.
+    ///
+    /// A handle stamped for this scope recovers nothing. What its holder
+    /// built from the store is from before the interruption, and a recovery
+    /// would refuse the handle's own call, which names an earlier
+    /// generation from then on. Its calls are refused as before, and its
+    /// holder opens a generation again, which recovers the scope
+    /// ([`RuntimeStore::open_runtime_generation`]).
+    async fn recover_at_the_take(&self, state: &mut ScopeState) {
+        if state.poison().is_none() || state.id().family.tag != RUNTIME_FAMILY.tag {
+            return;
+        }
+        if self.is_stamped_for(state.id()) {
+            return;
+        }
+        // A scope that is not recovered answers its refusal at the caller's
+        // check, made next.
+        let _ = self.recover_runtime(state).await;
+    }
+
+    /// [`Self::recover_at_the_take`] for a read of a session's committed
+    /// state, which takes no scope while a view answers and answers a
+    /// refused scope's refusal without taking it ([`Self::committed_read`]).
+    /// When the writer fence would recover the scope `id` now, the read
+    /// takes a share of the store's gate and the scope, each only if it is
+    /// free at once, and recovers the scope under them.
+    ///
+    /// The read joins no queue for this. A poisoned scope is held across a
+    /// wait only by a call that recovers it, and a gate with no free share
+    /// has a read across the scopes on it or waiting for it: either way
+    /// this read goes on, answers the scope's refusal at once as before,
+    /// and a later call recovers the scope. So one read waits for the
+    /// store's answers to a recovery, the one that started it, and every
+    /// other read of the session answers the refusal meanwhile.
+    ///
+    /// Each try goes through the realm's hand-over record, as a call's take
+    /// does. A try that is refused is counted in the record as queued until
+    /// it is dropped, which is at once and before this function waits for
+    /// anything: it is a place in the record's count for that instant and
+    /// never a place in the lock's own queue, so nothing is handed to it
+    /// and no wait is left behind.
+    ///
+    /// The share of the gate is needed because a recovery changes memory,
+    /// which a read across the scopes reads with the gate whole. Such a
+    /// read therefore waits for the store's answers to this recovery, as it
+    /// waits behind any call that holds a share across a store call. The
+    /// share is let go through the record on every way out, with the scope
+    /// when the read took it: it is wrapped before the scope is tried.
+    async fn recover_for_a_read(&self, name: &'static str, id: &ScopeId) {
+        if self.is_stamped_for(id) || !self.realm.recovers_now(id) {
+            return;
+        }
+        let gate = match self.realm.handoff().try_or_queue(
+            || Arc::clone(&self.gate).try_read_owned().ok(),
+            || LockKey::gate(&self.gate),
+        ) {
+            Ok(share) => share,
+            Err(queued) => {
+                // Dropped at once, which takes it out of the record's
+                // count: this read waits in no queue.
+                drop(queued);
+                return;
+            }
+        };
+        // From here the share is let go through the record, as every share
+        // a call holds, whether or not the scope is taken next. Nothing is
+        // armed: a read dropped here leaves the scope refused, as a dropped
+        // recovery does.
+        let mut scopes = ArmedScopes::new(Arc::clone(&self.realm), Vec::new()).hold(gate);
+        let cell = self.realm.cell(id);
+        match self
+            .realm
+            .handoff()
+            .try_or_queue_scope(id, &cell, Some(name))
+        {
+            Ok(guard) => scopes.hold_scope(guard),
+            Err(refused) => {
+                drop(refused);
+                return;
+            }
+        }
+        if let Some(state) = scopes.guards_mut().last_mut() {
+            self.recover_at_the_take(state).await;
+        }
+    }
+
+    /// Before a read across the scopes of `families` takes the gate whole:
+    /// recover every poisoned runtime scope the writer fence recovers now,
+    /// each as a call that takes it does ([`Self::locked`]). Such a read is
+    /// refused for every runtime while one runtime scope refuses, so it is
+    /// a call that needs each of them. A scope that is not recovered stays
+    /// refused, and the read's own check then refuses the read as before.
+    async fn recover_refused_runtimes(&self, name: &'static str, families: &[ScopeFamily]) {
+        if !families.contains(&RUNTIME_FAMILY) {
+            return;
+        }
+        for poisoned in self.realm.poisoned_scopes_of(RUNTIME_FAMILY) {
+            if !self.realm.recovers_now(&poisoned.id) {
+                continue;
+            }
+            // The take recovers the scope; nothing is read under it here.
+            let _taken = self
+                .locked(name, std::slice::from_ref(&poisoned.id), false, false)
+                .await;
+        }
+    }
+
     /// This store's handles for a task of its own: the same realm, memory,
     /// gate and records.
     fn handles(&self) -> Self {
@@ -1312,6 +1610,7 @@ impl SpiRuntimeStore {
             tool_grants: Arc::clone(&self.tool_grants),
             unfolded_heads: Arc::clone(&self.unfolded_heads),
             documents: Arc::clone(&self.documents),
+            stamps: Arc::clone(&self.stamps),
             #[cfg(any(test, feature = "test-support"))]
             recorded_calls: Arc::clone(&self.recorded_calls),
             #[cfg(any(test, feature = "test-support"))]
@@ -1323,6 +1622,37 @@ impl SpiRuntimeStore {
         }
     }
 
+    /// Refuse a call that names the scope this handle is stamped for once
+    /// that scope's writer generation advanced. The caller holds the scope's
+    /// lock, under which a generation advances, so a call either passes
+    /// before the advance or is refused after it. A handle without a stamp,
+    /// and a call for any other scope, pass.
+    fn check_stamp(&self, state: &ScopeState) -> Result<(), SpiError> {
+        match self.stamps.get(state.id()) {
+            Some(held) => self.realm.check_generation(state, *held),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::check_stamp`] for a read that names the scope `id` and does
+    /// not take it ([`Self::told_by_the_view`]). The generation is read
+    /// without the scope's lock, as
+    /// [`RuntimeStore::refuses_runtime_until_reopen`] reads it: it only
+    /// advances, so a handle that is refused here stays refused.
+    fn check_stamp_of(&self, id: &ScopeId) -> Result<(), SpiError> {
+        match self.stamps.get(id) {
+            Some(held) => self.realm.check_generation_of(id, *held),
+            None => Ok(()),
+        }
+    }
+
+    /// A handle on this store stamped with `generation` of the scope `id`.
+    fn stamped(&self, id: ScopeId, generation: u64) -> Arc<dyn RuntimeStore> {
+        let mut handle = self.handles();
+        Arc::make_mut(&mut handle.stamps).insert(id, generation);
+        Arc::new(handle)
+    }
+
     /// Lock `ids` for one call: the gate shared, the self-fence (for a
     /// change, again after the lock waits), the locks, the poison checks,
     /// and each scope's body loaded when `bodies` asks. The gate travels
@@ -1330,13 +1660,24 @@ impl SpiRuntimeStore {
     /// answer, changes nothing. `holder` is the name a call that waits for
     /// one of these scopes is told.
     ///
+    /// A handle stamped with a writer generation is checked here too, under
+    /// the scope's lock ([`Self::check_stamp`]).
+    ///
+    /// A runtime's poisoned scope that the writer fence recovers now is
+    /// recovered here, by the call that took it, before the poison checks
+    /// decide what the call answers ([`Self::recover_at_the_take`]).
+    ///
     /// This is the one way a store call takes a session's scope and keeps
     /// it across a wait, and it publishes the session's status as soon as it
     /// has the scope ([`Self::publish_committed_session`]): a read of that
-    /// status then answers whatever this call waits for next. A row of the
-    /// adapter's tests names every function of this file that takes a
-    /// scope; one that is added to it publishes the same way before it
-    /// waits, or holds the scope for no wait.
+    /// status then answers whatever this call waits for next. A scope it
+    /// recovers first refuses every call while the store is read, so a read
+    /// of the session answers that refusal meanwhile, and its view is
+    /// published as soon as the scope is served. A row of the adapter's
+    /// tests names every function of this file that takes a scope; one that
+    /// is added to it publishes the same way before it waits, or holds the
+    /// scope for no wait, or holds it only while the scope refuses its
+    /// calls.
     async fn locked(
         &self,
         holder: &'static str,
@@ -1363,21 +1704,33 @@ impl SpiRuntimeStore {
             self.realm.check_realm().map_err(refuse)?;
         }
         // The scopes are taken one at a time, in their order, each once, and
-        // each is dealt with as soon as this call has it. A scope that
-        // refuses its calls ends the call there. A session that has no
-        // committed view gets one, of its status alone while its body is
-        // not in memory: nothing has changed memory under this lock. So a
-        // read of a session's status waits for nothing this call waits for
-        // once it has the session: not the next scope, not a load of a body
-        // (the session's or another scope's), not a batch. Between the take
-        // and the publish there is the check below, which waits for
-        // nothing, and memory's own reads of the status, which wait for the
-        // in-memory image's lock alone.
+        // each is dealt with as soon as this call has it. A poisoned scope
+        // of a runtime that the writer fence recovers now is recovered
+        // first, by this call. A scope that refuses its calls ends the call
+        // there. A session that has no committed view gets one, of its
+        // status alone while its body is not in memory: nothing has changed
+        // memory under this lock. So a read of a session's status waits for
+        // nothing this call waits for once it has the session: not the next
+        // scope, not a load of a body (the session's or another scope's),
+        // not a batch. Between the take and the publish of a usable scope
+        // there is the check below, which waits for nothing, and memory's
+        // own reads of the status, which wait for the in-memory image's
+        // lock alone. A recovery waits for the store with the scope still
+        // refusing every call, so a read of the session answers that
+        // refusal meanwhile, and publishes the session's view as soon as
+        // the scope is served.
         let in_order: std::collections::BTreeSet<&ScopeId> = ids.iter().collect();
         for id in in_order {
             scopes.lock_next_for(holder, id).await;
+            if let Some(guard) = scopes.guards_mut().last_mut() {
+                self.recover_at_the_take(guard).await;
+            }
             if let Some(guard) = scopes.guards().last() {
                 self.realm.check_scope(guard).map_err(refuse)?;
+                // A handle of an earlier writer generation ends the call
+                // here as a refused scope does, before the publish: its
+                // call publishes nothing. The check waits for nothing.
+                self.check_stamp(guard).map_err(refuse)?;
                 if !self.committed_view_is_current(guard) {
                     self.publish_committed_session(guard).await;
                 }
@@ -1692,6 +2045,11 @@ impl SpiRuntimeStore {
     /// answers at once, without the store's gate and without the session's
     /// scope. A realm that lost its fence refuses first, as it refuses every
     /// call. `name` is the calling method's, as for [`Self::call`].
+    ///
+    /// Take the view before checking the stamp. Recovery advances the
+    /// generation before publishing the replacement view. An earlier
+    /// handle that races with publication can therefore see its own
+    /// immutable view or a refusal, never the replacement's answer.
     fn told_by_the_view<T>(
         &self,
         name: &'static str,
@@ -1699,9 +2057,10 @@ impl SpiRuntimeStore {
         told: &impl Fn(&CommittedSession) -> Option<Result<T, RuntimeStoreError>>,
     ) -> Result<Option<Result<T, RuntimeStoreError>>, RuntimeStoreError> {
         self.realm.check_realm().map_err(SpiError::into_read)?;
-        let answer = self
-            .realm
-            .committed_view(&runtime_id_scope(runtime_id))
+        let id = runtime_id_scope(runtime_id);
+        let view = self.realm.committed_view(&id);
+        self.check_stamp_of(&id).map_err(SpiError::into_read)?;
+        let answer = view
             .and_then(|view| view.downcast::<CommittedSession>().ok())
             .and_then(|committed| told(&committed));
         // The name serves only the record a row keeps of the store's calls.
@@ -1760,6 +2119,9 @@ impl SpiRuntimeStore {
         let scopes = ArmedScopes::new(Arc::clone(&self.realm), vec![guard]);
         for state in scopes.guards() {
             self.realm.check_scope(state).map_err(SpiError::into_read)?;
+            // As in [`Self::locked`]: a read that is refused for its stamp
+            // publishes nothing.
+            self.check_stamp(state).map_err(SpiError::into_read)?;
             self.publish_committed_session(state).await;
         }
         // Asked under the hold: no adopted batch, poison or eviction takes
@@ -1797,15 +2159,20 @@ impl SpiRuntimeStore {
     /// queued for the gate.
     ///
     /// A scope that refuses its calls has no view and gets none. A read
-    /// that finds such a scope taken answers its refusal from the realm's
-    /// record of the scope ([`SpiRealm::scope_refusal`]): it does not wait
-    /// for the call that has the scope, whatever that call waits for. A
+    /// that finds such a scope recovers it first when the writer fence
+    /// recovers it now and the store's gate and the scope are free at once
+    /// ([`Self::recover_for_a_read`]): the read then answers from the view
+    /// the recovery published, or under the scope. Otherwise the read
+    /// answers the scope's refusal from the realm's record of the scope
+    /// ([`SpiRealm::scope_refusal`]): it does not wait for the call that
+    /// has the scope, a recovery included, whatever that call waits for. A
     /// read that is waiting when the scope starts to refuse, or when the
     /// realm loses its fence, is woken by the realm and answers that
     /// refusal then.
     ///
     /// Cancel safety: as [`Self::call`]. Leaving the queue drops a read that
-    /// has armed nothing, which changes nothing.
+    /// has armed nothing, which changes nothing. A read dropped while it
+    /// recovers a scope leaves the scope refused.
     async fn committed_read<T, F>(
         &self,
         name: &'static str,
@@ -1824,6 +2191,13 @@ impl SpiRuntimeStore {
             None => None,
         };
         let id = runtime_id_scope(runtime_id);
+        // A session whose scope refuses its calls has no view. A read of it
+        // is a call that needs the scope: when the writer fence recovers
+        // the scope now, this read recovers it, and then answers below from
+        // the view the recovery published or under the scope.
+        if failed.is_none() && self.realm.scope_refused(&id) {
+            self.recover_for_a_read(name, &id).await;
+        }
         let no_view = self.realm.committed_view(&id).is_none();
         if (no_view || failed.is_some())
             && let Some(answer) = self
@@ -1966,8 +2340,12 @@ impl SpiRuntimeStore {
     /// A cross-scope read of the memory of `families`: exclusive gate (no
     /// commit in flight), and refused typed while the realm, or a scope of
     /// one of those families, is poisoned or quarantined
-    /// ([`SpiRealm::check_cross_scope_read_of`]). `name` is the calling
-    /// method's, as for [`Self::exclusive_gate`].
+    /// ([`SpiRealm::check_cross_scope_read_of`]). Before it takes the gate,
+    /// the read recovers the poisoned runtime scopes the writer fence
+    /// recovers now ([`Self::recover_refused_runtimes`]), so that one
+    /// interrupted runtime does not refuse the read for every runtime once
+    /// its writer is back. `name` is the calling method's, as for
+    /// [`Self::exclusive_gate`].
     async fn cross_scope_read<T, F>(
         &self,
         name: &'static str,
@@ -1978,6 +2356,7 @@ impl SpiRuntimeStore {
         F: std::future::Future<Output = Result<T, RuntimeStoreError>> + Send,
         T: Send,
     {
+        self.recover_refused_runtimes(name, families).await;
         let _gate = self.exclusive_gate(name).await;
         self.realm
             .check_cross_scope_read_of(families)
@@ -2970,10 +3349,89 @@ impl RuntimeStore for SpiRuntimeStore {
     }
 
     /// The realm refuses every call until it is reopened, or the runtime's
-    /// scope does: it is poisoned, or quarantined.
+    /// scope does: it is poisoned, or quarantined. A poisoned scope stops
+    /// refusing when it is recovered, by a call through the store itself
+    /// that needs it or by an open of a generation
+    /// ([`RuntimeStore::open_runtime_generation`]), and this answers `false`
+    /// for it from then on. Until then it answers `true`, also while the
+    /// next such call would recover the scope: nothing is recovered by
+    /// asking. A handle stamped with an earlier writer generation of the
+    /// runtime answers `true`: every call it makes for the runtime is
+    /// refused.
     fn refuses_runtime_until_reopen(&self, runtime_id: &LogicalRuntimeId) -> bool {
+        let scope = runtime_id_scope(runtime_id);
         self.realm.realm_poisoned().is_some()
-            || self.realm.scope_refused(&runtime_id_scope(runtime_id))
+            || self.realm.scope_refused(&scope)
+            || self.check_stamp_of(&scope).is_err()
+    }
+
+    /// A handle stamped with the writer generation of the runtime's scope,
+    /// read under the scope's lock. On a usable scope the generation does
+    /// not advance: a registration built now and one built before it hold
+    /// the same generation.
+    ///
+    /// A poisoned scope is recovered here when it can be: the runtime is
+    /// served from what the store holds, its generation advances, and the
+    /// handle answered is of the new generation, so every handle stamped
+    /// before is refused. A scope that is not recovered (its writer is not
+    /// live or still holds the token it held when the scope was poisoned,
+    /// its cause is one a reload does not lift, a read of the store
+    /// failed), and a quarantined one, opens no generation: the call is
+    /// refused as any other call for the runtime is.
+    ///
+    /// This call takes the session's scope itself and not as every other
+    /// call does: it answers a stamped handle, and it recovers a poisoned
+    /// scope also through a handle stamped with the scope's current
+    /// generation, which recovers nothing by any other call. It keeps for
+    /// the reads of the session's status what every call keeps. A usable
+    /// scope it holds for no wait. A poisoned scope refuses every call
+    /// while the store is read, so a read answers that refusal at once, and
+    /// the recovery publishes the session's view as soon as the scope is
+    /// served again.
+    async fn open_runtime_generation(
+        &self,
+        runtime_id: &LogicalRuntimeId,
+    ) -> Result<Option<Arc<dyn RuntimeStore>>, RuntimeStoreError> {
+        let id = runtime_id_scope(runtime_id);
+        #[cfg(any(test, feature = "test-support"))]
+        self.record_call_for_test("open_runtime_generation", false);
+        // As a reading call takes its scope ([`Self::locked`]), without the
+        // refusal of a poisoned one.
+        let gate = self.shared_gate("open_runtime_generation").await;
+        let mut scopes = ArmedScopes::new(Arc::clone(&self.realm), Vec::new()).hold(gate);
+        self.realm.check_realm().map_err(SpiError::into_read)?;
+        scopes
+            .lock_for("open_runtime_generation", std::slice::from_ref(&id))
+            .await;
+        let state = find(scopes.guards_mut(), &id).map_err(SpiError::into_read)?;
+        if state.poison().is_some() {
+            // A handle of an earlier generation recovers nothing.
+            self.check_stamp(state).map_err(SpiError::into_read)?;
+            self.recover_runtime(state)
+                .await
+                .map_err(SpiError::into_read)?;
+        } else {
+            self.realm.check_scope(state).map_err(SpiError::into_read)?;
+            self.check_stamp(state).map_err(SpiError::into_read)?;
+        }
+        let generation = self.realm.generation_of(&id);
+        drop(scopes);
+        Ok(Some(self.stamped(id, generation)))
+    }
+
+    /// A view inherits any stamp already held for this runtime. Only
+    /// opening a generation under the scope lock can recover the scope
+    /// and return a successor to a handle that was current at the take.
+    fn runtime_generation_view(
+        &self,
+        runtime_id: &LogicalRuntimeId,
+    ) -> Option<Arc<dyn RuntimeStore>> {
+        let id = runtime_id_scope(runtime_id);
+        if self.is_stamped_for(&id) {
+            return Some(Arc::new(self.handles()));
+        }
+        let generation = self.realm.generation_of(&id);
+        Some(self.stamped(id, generation))
     }
 
     /// Every quarantined runtime scope the realm cannot name by its runtime
@@ -2991,13 +3449,16 @@ impl RuntimeStore for SpiRuntimeStore {
         runtime_id: &LogicalRuntimeId,
     ) -> Result<bool, RuntimeStoreError> {
         self.realm.check_realm().map_err(SpiError::into_read)?;
-        if self.realm.scope_refused(&runtime_id_scope(runtime_id)) {
+        let id = runtime_id_scope(runtime_id);
+        self.check_stamp_of(&id).map_err(SpiError::into_read)?;
+        if self.realm.scope_refused(&id) {
             return Ok(true);
         }
-        Ok(self
-            .list_runtimes_with_recovery_work()
-            .await?
-            .contains(runtime_id))
+        let work = self.list_runtimes_with_recovery_work().await?;
+        // The store-wide scan can itself recover a runtime. Do not return
+        // the successor's answer through a registration it superseded.
+        self.check_stamp_of(&id).map_err(SpiError::into_read)?;
+        Ok(work.contains(runtime_id))
     }
 
     async fn commit_prepared_session_boundary_with_fence(

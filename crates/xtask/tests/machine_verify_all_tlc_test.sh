@@ -1351,7 +1351,7 @@ fi
 
 # A host store realm's writer fence (the HostStoreWriterFenceMachine) is
 # driven by a store and by other writers, which the machine's own ci sweep
-# cannot see. A hand-written audit over the same generated model runs in three
+# cannot see. A hand-written audit over the same generated model runs in five
 # parts. Its fence part adds a store that grants tokens in order and records
 # one holder's lease, acquires the writer gave up on that the store still
 # decides later, a second writer that takes the fence over once, renews,
@@ -1360,15 +1360,27 @@ fi
 # chunks parts drive the scope classifications instead (the quarantine set,
 # the poison map) and an open whose listing may fail, the scopes part with
 # two conflicted incarnations of one key, the chunks part with a chunk's
-# conflict met under its own name and its owner's. Under every generated
-# invariant it
-# checks six invariants (the realm is lost only to another writer or to the
+# conflict met under its own name and its owner's. Its recovery part drives
+# the requests to recover a poisoned scope, over an open whose listing
+# passes, one conflicted incarnation and a poison map in which one key may
+# hold a cause no reload lifts. Under every generated invariant each of these parts
+# checks eight invariants (the realm is lost only to another writer or to the
 # documented residual; a live writer resumed through a clean listing; no
 # grant installed over an unseen foreign batch; no holder that renews is
 # waited out again; the token never above the store's; no re-acquire after a
-# failed open listing) and an action property (the classifications only
-# grow), requires its eleven witnesses reached and refuses twelve seeded
-# defects (--mutants). 15 machine steps reach every witness.
+# failed open listing; no scope quarantined and poisoned; every request to
+# recover a scope answered by an arm) and four action properties (the
+# classifications only grow, and a poison leaves only in a step that
+# advances its scope's generation; a poison leaves only in a step that asked
+# to recover that scope, while its writer is live, for a cause a reload
+# lifts, under a token above the one recorded at its poison, and a request
+# that meets all of that is not refused; a scope's generation changes by
+# exactly one, at its own recovery alone; the token recorded with a poison
+# is the writer's in that step and stands with the poison). The frames part
+# checks the exact recovery arm and every state field after a request in
+# each phase. Together the five parts require seventeen reachable witnesses
+# and reject twenty-four seeded defects
+# (--mutants). 15 machine steps reach every witness.
 writer_fence_audit="${workspace_root}/specs/machines/host_store_writer_fence/writer_fence_audit.sh"
 if [[ ! -x "${writer_fence_audit}" ]]; then
   echo "error: writer fence audit runner is missing from workspace runfiles: ${writer_fence_audit}" >&2
@@ -2673,7 +2685,12 @@ run_machine_verify() {
 # 173 s and 177 s, the host store writer fence audit 81 s and 79 s, the
 # tool grant expiry audit 47 s and 46 s. The downgrade cycle run moved to
 # audits-ab: about 505-515 s, and about 790 s at the pace of the shard's
-# slowest run (1152 s);
+# slowest run (1152 s). The writer fence audit's recovery part (four parts,
+# fourteen witnesses, twenty-two seeded defects) took that audit from 64 s
+# to 137-185 s locally with 4 TLC workers, on a host that other builds
+# loaded; it has not run on a hosted runner. An estimate, not a
+# measurement: about 170-230 s at the 1.25x its earlier hosted runs took
+# over that local time, so about 595-665 s for the shard;
 # audits-v = its reseat and names runs: 500-665, the shard 525-690 s;
 # audits-d also runs the durable multi-steer audit with --mutants (eleven
 # runs of the MeerkatMachine model: 75 s locally with 4 TLC workers, beside

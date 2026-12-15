@@ -6457,9 +6457,26 @@ pub fn host_store_writer_fence_schema_metadata() -> MachineSchemaMetadata {
                     "Adapter",
                 ],
             ),
+            NamedTypeBinding::string_enum(
+                "ScopeRecoveryRefusal",
+                &[
+                    "NotOpened",
+                    "Lost",
+                    "WriterNotLive",
+                    "Quarantined",
+                    "NotPoisoned",
+                    "NeverLifted",
+                    "TokenNotAbove",
+                ],
+            ),
         ],
         vec![],
     )
+    // A recovery is the eighth input at the earliest: an open, a stop, a
+    // re-acquire begun and granted, a poison under the token still held, a
+    // clean listing, the resume's renew, and the request. With the default
+    // of six steps the generated sweep never takes the recovering arm.
+    .with_ci_step_limit(8)
 }
 
 pub fn dsl_mob_hosted_set_lifecycle_machine() -> MachineSchema {

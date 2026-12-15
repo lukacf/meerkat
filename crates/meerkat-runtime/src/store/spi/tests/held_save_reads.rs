@@ -88,7 +88,11 @@ fn snapshot_text(snapshot: &crate::store::CommittedWholeBlobSnapshot) -> String 
 
 /// What the read `name` of [`COMMITTED_READS`] answers for one session, as
 /// text, however long it takes.
-async fn answer_of(store: &SpiRuntimeStore, id: &LogicalRuntimeId, name: &'static str) -> String {
+pub(super) async fn answer_of(
+    store: &SpiRuntimeStore,
+    id: &LogicalRuntimeId,
+    name: &'static str,
+) -> String {
     match name {
         "load_committed_whole_blob_bytes" => text_of(
             store

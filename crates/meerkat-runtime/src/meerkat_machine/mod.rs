@@ -1444,6 +1444,8 @@ pub use arrival_acknowledgement::{
 pub(crate) mod peer_send_read;
 mod queued_input_recall;
 mod quiescence_read;
+mod registration_store;
+use registration_store::RegistrationStore;
 mod resumed_run;
 mod retained_resume;
 pub(crate) use retained_resume::SettledRefusedResumes;
@@ -2189,6 +2191,12 @@ struct RuntimeSessionEntry {
     run_start_window: crate::run_progress::SharedRunStartWindowCell,
     /// Shared async-operation lifecycle registry for this runtime/session.
     ops_lifecycle: Arc<crate::ops_lifecycle::RuntimeOpsLifecycleRegistry>,
+    /// The store handle this registration writes through
+    /// ([`RegistrationStore`]): its driver holds the same handle, its
+    /// operations snapshot worker is started on it, and a reload seals this
+    /// registration's snapshot through it. It holds no handle only on a
+    /// machine without a store.
+    registration_store: RegistrationStore,
     /// Joinable durability worker for `ops_lifecycle`. Never detached: final
     /// unregister must prove it has observed the closed producer before the
     /// store records the epoch tombstone.
@@ -9414,9 +9422,11 @@ impl MeerkatMachine {
     }
 
     /// Persist the exact current operation registry using the registration's
-    /// own durable epoch and cursor authority. This is a deterministic fault
-    /// fixture seam: cancellation tests snapshot the real pre-fault authority
-    /// before injecting ReloadRequired, so cold recovery cannot be vacuous.
+    /// own durable epoch and cursor authority, through the handle the
+    /// registration writes through, as its own snapshot worker does. This is
+    /// a deterministic fault fixture seam: cancellation tests snapshot the
+    /// real pre-fault authority before injecting ReloadRequired, so cold
+    /// recovery cannot be vacuous.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
     pub async fn persist_current_ops_lifecycle_for_test(
@@ -9424,14 +9434,15 @@ impl MeerkatMachine {
         session_id: &SessionId,
     ) -> Result<(), String> {
         let (store, runtime_id, snapshot) = {
-            let store = self
-                .store
-                .clone()
-                .ok_or_else(|| "runtime has no durable store".to_string())?;
             let sessions = self.sessions.read().await;
             let entry = sessions
                 .get(session_id)
                 .ok_or_else(|| format!("session {session_id} is not registered"))?;
+            let store = entry
+                .registration_store
+                .handle()
+                .cloned()
+                .ok_or_else(|| "runtime has no durable store".to_string())?;
             let snapshot = entry
                 .ops_lifecycle
                 .capture_persistence_snapshot(entry.epoch_id.clone(), &entry.cursor_state)
@@ -15942,10 +15953,36 @@ impl MeerkatMachine {
         }
     }
 
+    /// The store handle a registration of `runtime_id` built now writes
+    /// through ([`RegistrationStore`]).
+    ///
+    /// Asked before a registration is built from the store: before its
+    /// operations state is recovered, its driver built and anything of the
+    /// registration written. On one road it is not the first store call:
+    /// the conditional registration compares and swaps the runtime's
+    /// lifecycle row first, through the machine's own handle. That is a
+    /// compared write of the store's row and no write of the registration.
+    /// A store that keeps writer generations
+    /// ([`RuntimeStore::open_runtime_generation`]) answers a handle stamped
+    /// with the runtime's generation: once that generation advances, the
+    /// store refuses whatever this registration still writes. A store that
+    /// keeps none answers nothing, and the registration writes through the
+    /// machine's own handle as before.
+    async fn open_registration_store(
+        &self,
+        session_id: &SessionId,
+        runtime_id: &LogicalRuntimeId,
+    ) -> Result<RegistrationStore, RuntimeDriverError> {
+        RegistrationStore::open(self.store.as_ref(), session_id, runtime_id).await
+    }
+
     /// Create a driver entry for a session.
     ///
     /// `quiescence` is the counter created with `dsl_authority` for the
-    /// session entry this driver is built for.
+    /// session entry this driver is built for. `registration_store` is the
+    /// handle the registration writes through
+    /// ([`Self::open_registration_store`]); a registration on a machine
+    /// without a store has none and gets an ephemeral driver.
     fn make_driver(
         &self,
         runtime_id: LogicalRuntimeId,
@@ -15953,6 +15990,7 @@ impl MeerkatMachine {
         quiescence: crate::session_quiescence::SessionQuiescenceCounter,
         initial_runtime_state: RuntimeState,
         durability_health: Option<DurabilityHealthHandle>,
+        registration_store: &RegistrationStore,
     ) -> Result<DriverEntry, RuntimeDriverError> {
         let control_projection = Arc::new(StdRwLock::new(
             crate::driver::ephemeral::RuntimeControlProjection {
@@ -15961,7 +15999,7 @@ impl MeerkatMachine {
                 pre_run_phase: None,
             },
         ));
-        match (&self.store, &self.blob_store) {
+        match (registration_store.handle(), &self.blob_store) {
             (Some(store), Some(blob_store)) => {
                 let durability_health =
                     durability_health.ok_or_else(|| RuntimeDriverError::Internal(
@@ -16018,10 +16056,13 @@ impl MeerkatMachine {
     /// and `ensure_session_with_executor()`'s cold path call this to create
     /// epoch-local state. If a durable store is available, attempts to load
     /// the persisted snapshot; otherwise creates fresh state with a new epoch.
+    /// `registration_store` is the handle the registration being built
+    /// writes through ([`Self::open_registration_store`]).
     async fn recover_or_create_ops_state(
         &self,
         session_id: &SessionId,
         runtime_id: &LogicalRuntimeId,
+        registration_store: &RegistrationStore,
     ) -> Result<
         (
             Arc<crate::ops_lifecycle::RuntimeOpsLifecycleRegistry>,
@@ -16030,7 +16071,7 @@ impl MeerkatMachine {
         ),
         RuntimeDriverError,
     > {
-        if let Some(ref store) = self.store {
+        if let Some(store) = registration_store.handle() {
             let (registry, epoch_id, cursor_state) = Self::fresh_ops_state();
             // The epoch is an owner witness embedded in durable input/outbox
             // records. Atomically initialize its empty authority image before
@@ -16322,6 +16363,12 @@ mod admission_write_not_begun_tests;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod retained_run_fence_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod host_store_refused_scope_tests;
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod writer_generation_tests;
 
 #[cfg(all(test, feature = "live", feature = "test-support"))]
 mod live_bridge_original_work_tests;

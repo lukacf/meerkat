@@ -318,10 +318,11 @@ async fn a_poisoned_mob_host_revocation_scope_refuses_the_revocation_listing_typ
 }
 
 /// A call refused by a poisoned scope says so typed, not as a plain read
-/// or write failure: the refusal lasts until the realm is reopened, and a
-/// caller that reads it as an ordinary failure retries a call that can only
-/// refuse again. Its own writes, its own reads and the store-wide reads that
-/// need it all answer the typed refusal.
+/// or write failure: the refusal lasts until the scope is recovered or the
+/// realm is reopened (here until the reopen: the scope's writer never
+/// stops), and a caller that reads it as an ordinary failure retries a call
+/// that refuses again. Its own writes, its own reads and the store-wide reads
+/// that need it all answer the typed refusal.
 #[tokio::test]
 async fn a_poisoned_scope_refuses_typed_until_the_realm_reopens() {
     let host = Arc::new(TestHost::new());

@@ -489,8 +489,9 @@ Contract and limits: `docs/guides/durable-runs.mdx`.
   commit, or that left the run's tail standing, is never `Settled`:
   `MobError::MemberReloadRequired` when its write failed (reload, settle
   again; on a host store realm, a write the store refused or left unsettled
-  poisons the session's scopes, and the reload fails until the realm is
-  opened again, so the member stays held) or its tail repair failed
+  poisons the session's scopes, and the reload fails while the store
+  refuses the session's scope, so the member stays held meanwhile) or its
+  tail repair failed
   (reload; the member then keeps no run),
   `MobError::MemberSessionNotLive` when the session leaves the process
   (its store realm lost its fence, or an unregister ended the run

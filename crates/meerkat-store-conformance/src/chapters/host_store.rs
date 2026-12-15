@@ -53,6 +53,7 @@ pub async fn host_store(factory: &dyn HostStoreFactory) -> Result<(), Conformanc
     let writer = token_order(&mut chapter, writer).await?;
     let writer = kill(&mut chapter, writer).await?;
     let writer = stale_fence(&mut chapter, writer).await?;
+    let writer = a_writer_supersedes_its_own_token(&mut chapter, writer).await?;
     let writer = takeover_unknown_commit(&mut chapter, writer).await?;
     let writer = an_acquire_decides_the_cut(&mut chapter, writer).await?;
     same_version_twice(&mut chapter, &writer).await?;
@@ -794,6 +795,160 @@ async fn stale_fence(chapter: &mut Chapter<'_>, a: Writer) -> Result<Writer, Con
         store: c_store,
         token: grant.token,
     })
+}
+
+/// A writer that acquires again on its own handle supersedes its own token:
+/// a batch it built under the lower token and never landed does not become
+/// visible afterwards, and what it landed before stays.
+///
+/// Core relies on this when a writer that stopped re-acquires: under its new
+/// token it reads a scope's head once and takes the answer as final for the
+/// batches it sent under the token before, without a restart.
+async fn a_writer_supersedes_its_own_token(
+    chapter: &mut Chapter<'_>,
+    a: Writer,
+) -> Result<Writer, ConformanceFailure> {
+    const STEP: &str = "a_writer_supersedes_its_own_token";
+    let steps = chapter.steps;
+    steps.wrap(STEP, a.store.renew_fence(a.token).await)?;
+    let f = scope_ref(&steps, STEP, ScopeKind::Session, "fence-own")?;
+    let first_id = chapter.mint(STEP)?;
+    chapter
+        .commit(
+            STEP,
+            &a,
+            first_id.clone(),
+            vec![create(&f, "a1", Vec::new())],
+        )
+        .await?;
+    let first = shown(ScopeVersion::FIRST, &first_id, "a1", Vec::new());
+    // A batch under the token the writer holds, not sent yet.
+    let unlanded_id = chapter.mint(STEP)?;
+    let unlanded = batch(
+        &steps,
+        STEP,
+        unlanded_id,
+        &a,
+        vec![update(&f, ScopeVersion::FIRST, Some("a2"), Vec::new())],
+    )?;
+
+    // The writer acquires again on the same handle, as a writer that stopped
+    // does: exclusive first, then a takeover of its own recorded lease when
+    // the store answers that its own token holds the fence.
+    let acquired = a.store.acquire_fence(AcquireMode::Exclusive).await;
+    steps.ensure(
+        STEP,
+        acquired.is_ok()
+            || matches!(&acquired, Err(HostStoreError::Held { holder, .. }) if *holder == a.token),
+        format!(
+            "an exclusive acquire on the holder's own handle must be granted or answer Held by its own token {}, got {acquired:?}",
+            a.token
+        ),
+    )?;
+    let grant = match acquired {
+        Ok(grant) => grant,
+        Err(_) => steps.wrap(STEP, a.store.acquire_fence(AcquireMode::Takeover).await)?,
+    };
+    steps.ensure(
+        STEP,
+        grant.token > a.token,
+        format!(
+            "a writer's new acquire must answer a token above the one it held, {}, got {grant:?}",
+            a.token
+        ),
+    )?;
+    let renewed = a.store.renew_fence(a.token).await;
+    steps.ensure(
+        STEP,
+        renewed
+            == Err(HostStoreError::FencedOut {
+                current: grant.token,
+            }),
+        format!(
+            "a renew of the writer's own superseded token must answer FencedOut with token {}, got {renewed:?}",
+            grant.token
+        ),
+    )?;
+    let witness = chapter.factory.open().await?;
+    for store in [a.store.as_ref(), witness.as_ref()] {
+        ensure_shows(
+            &steps,
+            STEP,
+            store,
+            &f,
+            &first,
+            "a load after a writer's new acquire shows every batch it acknowledged before",
+        )
+        .await?;
+    }
+
+    // The batch under the lower token is sent only now, after the acquire.
+    let answered = a.store.commit(&unlanded).await;
+    steps.ensure(
+        STEP,
+        matches!(answered, Ok(()) | Err(HostStoreError::FencedOut { .. })),
+        format!("a commit under the writer's own superseded token must answer FencedOut or land invisibly (the chapter's last row requires the refusal), got {answered:?}"),
+    )?;
+    for store in [a.store.as_ref(), witness.as_ref()] {
+        ensure_shows(
+            &steps,
+            STEP,
+            store,
+            &f,
+            &first,
+            "a batch under a writer's own superseded token never becomes visible",
+        )
+        .await?;
+    }
+    let b = Writer {
+        store: Arc::clone(&a.store),
+        token: grant.token,
+    };
+    let b_id = chapter.mint(STEP)?;
+    chapter
+        .commit(
+            STEP,
+            &b,
+            b_id.clone(),
+            vec![update(&f, ScopeVersion::FIRST, Some("b2"), Vec::new())],
+        )
+        .await?;
+    let second = shown(V2, &b_id, "b2", Vec::new());
+    for store in [b.store.as_ref(), witness.as_ref()] {
+        ensure_shows(
+            &steps,
+            STEP,
+            store,
+            &f,
+            &second,
+            "a writer's own lower token never beats its higher one at the same version",
+        )
+        .await?;
+    }
+    let again = a.store.commit(&unlanded).await;
+    steps.ensure(
+        STEP,
+        matches!(
+            again,
+            Ok(()) | Err(HostStoreError::FencedOut { .. } | HostStoreError::Conflict { .. })
+        ),
+        format!(
+            "a retry under the writer's own superseded token must be refused or land invisibly, got {again:?}"
+        ),
+    )?;
+    for store in [b.store.as_ref(), witness.as_ref()] {
+        ensure_shows(
+            &steps,
+            STEP,
+            store,
+            &f,
+            &second,
+            "a retried batch under a writer's own superseded token stays invisible",
+        )
+        .await?;
+    }
+    drop(a);
+    Ok(b)
 }
 
 /// A takeover lands while the old writer's commit is in flight: the commit

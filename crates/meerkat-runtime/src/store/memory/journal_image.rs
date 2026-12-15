@@ -621,6 +621,42 @@ fn runtime_is_empty(inner: &Inner, ops: &OpsLifecycleState, rt: &str) -> bool {
         && !ops.retired_epochs.iter().any(|(runtime, _)| runtime == rt)
 }
 
+/// Drop the entries of a runtime's body that the image's lock guards: every
+/// entry of the runtime but its pinned ones and its ops lifecycle entries.
+fn evict_body_entries(inner: &mut Inner, rt: &str) {
+    inner.input_states.untracked().remove(rt);
+    inner.pending_terminal_owners.untracked().remove(rt);
+    inner.recovery_nonterminal_inputs.untracked().remove(rt);
+    inner.recovery_input_set_revisions.untracked().remove(rt);
+    inner.input_idempotency_index.untracked().remove(rt);
+    inner
+        .receipts
+        .untracked()
+        .retain(|key, _| key.runtime_id != rt);
+    inner
+        .recovery_boundaries
+        .untracked()
+        .retain(|(runtime, _), _| runtime != rt);
+    inner.sessions.untracked().remove(rt);
+    inner.session_authorities.untracked().remove(rt);
+    inner.whole_blob_provisional_tails.untracked().remove(rt);
+    inner.projection_quarantine.untracked().remove(rt);
+    inner.compaction_projection_outbox.untracked().remove(rt);
+    inner.runtime_delivery_records.untracked().remove(rt);
+    inner
+        .continuation_admissions
+        .untracked()
+        .retain(|(address, _), _| address != rt);
+}
+
+/// Drop a runtime's ops lifecycle entries, which are part of its body.
+fn evict_ops_entries(ops: &mut OpsLifecycleState, rt: &str) {
+    ops.snapshots.untracked().remove(rt);
+    ops.retired_epochs
+        .untracked()
+        .retain(|(runtime, _)| runtime != rt);
+}
+
 impl InMemoryRuntimeStore {
     /// A store whose maps report their touches to the journal. The same
     /// store as [`InMemoryRuntimeStore::new`]: tracking only records inside
@@ -970,38 +1006,33 @@ impl InMemoryRuntimeStore {
     /// catalog entry, the lifecycle and the delivery authority).
     pub(crate) async fn journal_evict_body(&self, rt: &str) {
         let mut inner = self.inner.lock().await;
-        inner.input_states.untracked().remove(rt);
-        inner.pending_terminal_owners.untracked().remove(rt);
-        inner.recovery_nonterminal_inputs.untracked().remove(rt);
-        inner.recovery_input_set_revisions.untracked().remove(rt);
-        inner.input_idempotency_index.untracked().remove(rt);
-        inner
-            .receipts
-            .untracked()
-            .retain(|key, _| key.runtime_id != rt);
-        inner
-            .recovery_boundaries
-            .untracked()
-            .retain(|(runtime, _), _| runtime != rt);
-        inner.sessions.untracked().remove(rt);
-        inner.session_authorities.untracked().remove(rt);
-        inner.whole_blob_provisional_tails.untracked().remove(rt);
-        inner.projection_quarantine.untracked().remove(rt);
-        inner.compaction_projection_outbox.untracked().remove(rt);
-        inner.runtime_delivery_records.untracked().remove(rt);
-        inner
-            .continuation_admissions
-            .untracked()
-            .retain(|(address, _), _| address != rt);
+        evict_body_entries(&mut inner, rt);
         drop(inner);
         let mut ops = self
             .ops_lifecycle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        ops.snapshots.untracked().remove(rt);
-        ops.retired_epochs
-            .untracked()
-            .retain(|(runtime, _)| runtime != rt);
+        evict_ops_entries(&mut ops, rt);
+    }
+
+    /// Drop everything memory holds for a runtime: its body and its pinned
+    /// entries (the catalog entry, the lifecycle and the delivery
+    /// authority), under one hold of the image's lock. The runtime is then
+    /// as one this store never held, and what the host holds for it can be
+    /// installed in its place: [`Self::journal_import`] only sets the
+    /// entries it is given, so an entry the host does not hold would
+    /// otherwise stay. Nothing is tracked, and no other runtime changes.
+    pub(crate) async fn journal_evict_runtime(&self, rt: &str) {
+        let mut inner = self.inner.lock().await;
+        evict_body_entries(&mut inner, rt);
+        inner.session_catalog.untracked().remove(rt);
+        inner.runtime_lifecycle.untracked().remove(rt);
+        inner.runtime_delivery_authority.untracked().remove(rt);
+        let mut ops = self
+            .ops_lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        evict_ops_entries(&mut ops, rt);
     }
 
     /// Whether a runtime is archived and recovery has nothing to act on:

@@ -555,7 +555,7 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # superseded_ack_retention_audit.sh (schedule_lifecycle) requires its three
 # witnesses violated, and with --mutants each seeded defect's invariant
 # violated.
-# writer_fence_audit.sh (host_store_writer_fence) requires its eleven
+# writer_fence_audit.sh (host_store_writer_fence) requires its seventeen
 # witnesses violated, and with --mutants each seeded defect's invariant or
 # action property violated.
 # member_dispatch_admission_audit.sh (mob_machine) requires a coverage block
@@ -1750,12 +1750,24 @@ printf '%s\n' \
   'echo "Error: Invariant NotAuditWitnessQuarantineKeptAcrossReacquire is violated."' \
   'echo "Error: Invariant NotAuditWitnessPoisonKeptAcrossReacquire is violated."' \
   'echo "Error: Invariant NotAuditWitnessFailedOpenRefusesReacquire is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecoveredAfterReacquire is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecoveredTwice is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecoveredThenQuarantined is violated."' \
+  'echo "Error: Invariant NotAuditWitnessWaitingOutRefusal is violated."' \
+  'echo "Error: Invariant NotAuditWitnessLostRefusal is violated."' \
+  'echo "Error: Invariant NotAuditWitnessRecoveredSubjectOnly is violated."' \
+  'echo "Error: Invariant FrameExactAnswer is violated."' \
+  'echo "Error: Action property RecoveryFrame is violated."' \
   'echo "Error: Invariant NotAuditWitnessChunkOwnerQuarantined is violated."' \
   'echo "Error: Invariant AuditNoFalseLoss is violated."' \
   'echo "Error: Invariant AuditWaitsAgainOnlyUnrenewed is violated."' \
   'echo "Error: Invariant AuditNoResumeWithoutProof is violated."' \
   'echo "Error: Invariant AuditNoResumeOverForeignBatch is violated."' \
   'echo "Error: Action property AuditClassificationsMonotone is violated."' \
+  'echo "Error: Action property AuditRecoveryRule is violated."' \
+  'echo "Error: Action property AuditScopeGenerations is violated."' \
+  'echo "Error: Action property AuditPoisonTokens is violated."' \
+  'echo "Error: Invariant AuditRecoveryAnswered is violated."' \
   'echo "Error: Invariant no_scope_is_quarantined_and_poisoned is violated."' \
   'echo "Error: Invariant AuditNoReacquireAfterFailedOpen is violated."' \
   'for action in ResolveMemberDispatchAdmissionAskHostRunning ResolveMemberDispatchAdmissionInheritRunning ResolveMemberDispatchAdmissionRefusedRunning ResolveMemberDispatchAdmissionNoneRequiredRunning; do echo "<$action line 1, col 1 to line 1, col 2 of module model>: 1:1"; done' \

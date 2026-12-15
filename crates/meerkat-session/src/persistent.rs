@@ -154,12 +154,14 @@ fn whole_blob_read_error_to_session_error(
     }
 }
 
-/// A store refusal that lasts until the host store realm is reopened
-/// ([`RuntimeStoreError::is_refused_until_reopen`]) keeps its typed store
-/// error (`SessionError::Store`): the layers above answer it without reading
-/// again (a member status read) or end on it (a wait), and never retry it as
-/// an outage. Any other store failure becomes the internal agent error
-/// `describe` writes.
+/// A store refusal that lasts until its scope is recovered or the host store
+/// realm is reopened ([`RuntimeStoreError::is_refused_until_reopen`]) keeps
+/// its typed store error (`SessionError::Store`): the layers above ask the
+/// store's own predicates of it and decide
+/// ([`RuntimeStoreError::is_poisoned_scope_refusal`] tells the refusal a
+/// recovery can lift from the others), and none of them takes it for an
+/// outage that passes by itself. Any other store failure becomes the
+/// internal agent error `describe` writes.
 fn refusal_or_internal_error(
     error: RuntimeStoreError,
     describe: impl FnOnce(&RuntimeStoreError) -> String,
@@ -548,6 +550,32 @@ impl<'a> OptimisticReadRetry<'a> {
 #[cfg(test)]
 type ReadWindowHook =
     Arc<dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
+
+/// Where a whole-document save stands when it runs its test-only hook.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveWindow {
+    /// The document to save is in hand; the save has asked the store nothing
+    /// yet.
+    BeforePlanning,
+    /// Every read of the save is done; its commit is next.
+    BeforeCommit,
+    /// The planning read found a transcript rewrite the store does not hold;
+    /// the save's rewrite chain is next.
+    RewritePlanned,
+    /// The rewrite chain has read the committed document and prepared its
+    /// boundary; the chain's commit is next.
+    RewritePrepared,
+}
+
+/// Test-only hook run inside a whole-document save, after its caller took
+/// its gate and read the document, and before the save's commit.
+#[cfg(test)]
+type SaveWindowHook = Arc<
+    dyn Fn(SaveWindow) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + Sync,
+>;
 
 #[cfg(not(test))]
 const ARCHIVE_RUNTIME_RETIRE_TIMEOUT: meerkat_core::time_compat::Duration =
@@ -4303,6 +4331,8 @@ pub struct PersistentSessionService<B: SessionAgentBuilder> {
     event_projection_drains: EventProjectionDrainRegistry,
     #[cfg(test)]
     read_window_hook: std::sync::Mutex<Option<ReadWindowHook>>,
+    #[cfg(test)]
+    save_window_hook: std::sync::Mutex<Option<SaveWindowHook>>,
     /// Runs in a published live-authority question after its observation and
     /// before it reads the committed document.
     #[cfg(test)]
@@ -4444,6 +4474,23 @@ enum LiveDurableSyncPolicy {
     RefuseUncommittedTranscript,
 }
 
+/// The store handle a whole-document save commits through.
+///
+/// A whole-document save replaces the committed document without comparing.
+/// Its caller takes this view once it holds its gate and before it reads the
+/// document it is about to write. On a store that keeps writer generations
+/// ([`RuntimeStore::runtime_generation_view`]) the view is stamped with the
+/// runtime's current generation, so a save whose reading came before the
+/// store's scope of that runtime was recovered is refused instead of
+/// replacing what the recovery loaded. On a store that keeps none it is the
+/// service's own handle, and the save commits as it always did.
+#[derive(Clone)]
+struct SessionSaveView {
+    store: Arc<dyn RuntimeStore>,
+    /// Whether `store` is stamped with a writer generation.
+    stamped: bool,
+}
+
 struct SessionMutationGuard {
     /// Both are `None` only for a fork requested from the source's own running
     /// turn: the runtime loop holds the turn-finalization boundary and the
@@ -4451,6 +4498,16 @@ struct SessionMutationGuard {
     /// already inside both.
     _turn_finalization_guard: Option<TurnBoundaryCustody>,
     _recovery_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
+    /// Taken when the guard was made: after its gates, before the stale
+    /// check and any read of the document a save under this guard writes.
+    save_view: SessionSaveView,
+}
+
+impl SessionMutationGuard {
+    /// The view a whole-document save under this guard commits through.
+    fn save_view(&self) -> &SessionSaveView {
+        &self.save_view
+    }
 }
 
 /// How a [`SessionMutationGuard`] holds the turn-finalization boundary.
@@ -5511,6 +5568,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         write_fence: Option<Arc<dyn RuntimeStoreWriteFence>>,
     ) -> Result<InstructionActivationMutation, SessionError> {
         let _recovery_guard = self.recovery_gate_for_session(id).await.lock_owned().await;
+        let save_view = self.save_view(id);
+        self.settle_live_session_before_control_commit(id, &save_view)
+            .await?;
         if !self.inner.has_live_session(id).await? {
             return Err(SessionError::NotFound { id: id.clone() });
         }
@@ -5524,7 +5584,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             RuntimeSessionPersistenceProfile::WholeBlobV1 => {
                 async {
                     let session = self.inner.export_session(id).await?;
-                    self.save_normalized_session_with_write_fence(session, write_fence)
+                    self.save_normalized_session_with_write_fence(session, write_fence, &save_view)
                         .await
                         .map(|_| ())
                 }
@@ -5614,9 +5674,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .load_runtime_session_catalog_entry(&runtime_id)
             .await
             .map_err(|error| {
-                SessionError::Agent(AgentError::InternalError(format!(
+                refusal_or_internal_error(error, |error| format!(
                     "failed to load RuntimeStore archive catalog authority for session {id}: {error}"
-                )))
+                ))
             })?
             .is_some_and(|entry| {
                 entry.lifecycle_terminal()
@@ -5655,9 +5715,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .load_session_resume_observation(&runtime_id)
             .await
             .map_err(|error| {
-                SessionError::Agent(AgentError::InternalError(format!(
-                    "failed to observe durable source authority for session {id}: {error}"
-                )))
+                refusal_or_internal_error(error, |error| {
+                    format!("failed to observe durable source authority for session {id}: {error}")
+                })
             })?;
         let runtime_state = match observation.lifecycle() {
             meerkat_runtime::store::MachineLifecycleObservation::Missing => None,
@@ -5723,10 +5783,12 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .load_runtime_session_catalog_entry(&Self::runtime_id_for_session(id))
             .await
             .map_err(|error| {
-                SessionError::Agent(AgentError::InternalError(format!(
-                    "failed to read the runtime-owned session catalog entry of session {id}: \
+                refusal_or_internal_error(error, |error| {
+                    format!(
+                        "failed to read the runtime-owned session catalog entry of session {id}: \
                      {error}"
-                )))
+                    )
+                })
             })?;
         let Some(mut summary) = entry
             .filter(|entry| entry.session_id() == id)
@@ -7297,9 +7359,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         meerkat_runtime::store::load_runtime_state(runtime_store.as_ref(), &runtime_id)
             .await
             .map_err(|err| {
-                SessionError::Agent(AgentError::InternalError(format!(
-                    "failed to load runtime state: {err}"
-                )))
+                refusal_or_internal_error(err, |err| format!("failed to load runtime state: {err}"))
             })
     }
 
@@ -8373,6 +8433,16 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             meerkat_runtime::recovery::DurableTailRecoveryError::Store(
                 RuntimeStoreError::AuditedEndpointDivergence { .. },
             ) => SessionError::WholeBlobAuditedEndpointDivergence { id: id.clone() },
+            // Every resume runs this recovery. A store refusal that lasts
+            // until the scope is recovered or the realm is reopened keeps
+            // its typed store error, as a committed read keeps it
+            // ([`refusal_or_internal_error`]): the caller above asks the
+            // store's own predicate of it.
+            meerkat_runtime::recovery::DurableTailRecoveryError::Store(error)
+                if error.is_refused_until_reopen() =>
+            {
+                SessionError::Store(Box::new(error))
+            }
             error => SessionError::Agent(AgentError::InternalError(format!(
                 "durable-tail recovery for session {id}: {error}"
             ))),
@@ -8756,6 +8826,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         &self,
         id: &SessionId,
     ) -> Result<Session, SessionError> {
+        let save_view = self.save_view(id);
         let view = self.read(id).await?;
         if view.state.is_active {
             return Err(SessionError::Busy { id: id.clone() });
@@ -8767,7 +8838,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         let session = match replay.session.take() {
             Some(session) => {
                 if replay.materialized_from_replay {
-                    self.persist_replayed_transcript_projection_for_mutation(&session)
+                    self.persist_replayed_transcript_projection_for_mutation(&session, &save_view)
                         .await?;
                 }
                 self.verify_transcript_rewrite_audit_events_locked(&session, &replay)
@@ -8847,6 +8918,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     async fn persist_replayed_transcript_projection_for_mutation(
         &self,
         session: &Session,
+        view: &SessionSaveView,
     ) -> Result<(), SessionError> {
         // #1813: a store-only write holds the session's hosting claim (shared
         // with its runtime owner's lineage) for its duration, inside its
@@ -8855,7 +8927,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         let hosting = self.grant_session_hosting(session.id())?;
         meerkat_core::session_hosting::with_write_hosting(
             hosting,
-            self.persist_replayed_transcript_projection_for_mutation_hosted(session),
+            self.persist_replayed_transcript_projection_for_mutation_hosted(session, view),
         )
         .await
     }
@@ -8863,13 +8935,16 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     async fn persist_replayed_transcript_projection_for_mutation_hosted(
         &self,
         session: &Session,
+        view: &SessionSaveView,
     ) -> Result<(), SessionError> {
         let session = self
             .normalized_session_for_persistence(session.clone())
             .await?;
         let runtime_session_snapshot =
             serialize_session_document(&session, "replayed transcript projection")?;
-        self.runtime_store
+        #[cfg(test)]
+        self.run_save_window_hook(SaveWindow::BeforeCommit).await;
+        view.store
             .commit_session_snapshot(
                 &Self::runtime_id_for_session(session.id()),
                 SerializedSessionSnapshot {
@@ -8877,10 +8952,15 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 },
             )
             .await
-            .map_err(|err| {
-                SessionError::Agent(meerkat_core::error::AgentError::InternalError(format!(
-                    "runtime replay projection persistence failed: {err}"
-                )))
+            .map_err(|err| match err {
+                RuntimeStoreError::ScopeRefused { .. }
+                    if self.save_view_overtaken(session.id(), view) =>
+                {
+                    Self::save_overtaken_by_recovery(session.id())
+                }
+                err => SessionError::Agent(meerkat_core::error::AgentError::InternalError(
+                    format!("runtime replay projection persistence failed: {err}"),
+                )),
             })?;
         Ok(())
     }
@@ -8901,6 +8981,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         let turn_finalization_guard = self.acquire_runtime_turn_finalization_guard(id).await;
         let recovery_gate = self.recovery_gate_for_session(id).await;
         let recovery_guard = recovery_gate.lock_owned().await;
+        let save_view = self.save_view(id);
         match self.inner.join_active_runtime_context_admission(id).await {
             Ok(Some(active_admission)) => {
                 drop(active_admission);
@@ -8916,6 +8997,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         Ok(SessionMutationGuard {
             _turn_finalization_guard: Some(turn_finalization_guard.into()),
             _recovery_guard: Some(recovery_guard),
+            save_view,
         })
     }
 
@@ -9039,6 +9121,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             );
             return Err(SessionError::Busy { id: id.clone() });
         };
+        let save_view = self.save_view(id);
         match self.inner.join_active_runtime_context_admission(id).await {
             Ok(Some(active_admission)) => {
                 drop(active_admission);
@@ -9054,6 +9137,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         Ok(SessionMutationGuard {
             _turn_finalization_guard: Some(turn_finalization_guard.into()),
             _recovery_guard: Some(recovery_guard),
+            save_view,
         })
     }
 
@@ -9079,10 +9163,13 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     /// committed snapshot read whole, so a concurrent writer of the source
     /// changes nothing the child takes from it; a running source's live
     /// session stays its turn's.
-    fn caller_turn_fork_mutation_guard() -> SessionMutationGuard {
+    fn caller_turn_fork_mutation_guard(&self, id: &SessionId) -> SessionMutationGuard {
         SessionMutationGuard {
             _turn_finalization_guard: None,
             _recovery_guard: None,
+            // The turn that asks holds the gates; the view is taken here,
+            // before the fork reads its source.
+            save_view: self.save_view(id),
         }
     }
 
@@ -10012,7 +10099,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         mob_id: &str,
         member: &str,
     ) -> Result<(), SessionError> {
-        // The opening of `operator_instruction_control`, step for step.
+        // The opening of `operator_instruction_control`, step for step, but
+        // for its settling of a live actor that no longer matches the store:
+        // no actor's document is committed here, a live session is refused.
         let persistence_profile = self.runtime_store.session_persistence_profile();
         let _turn_finalization_guard = self
             .acquire_runtime_turn_finalization_guard(session_id)
@@ -10022,6 +10111,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .await
             .lock_owned()
             .await;
+        let save_view = self.save_view(session_id);
         if let Some(gate) = self.existing_gate_for_session(session_id).await {
             let cancelled = *gate.cancelled.lock().await;
             if cancelled {
@@ -10084,7 +10174,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         })?;
         match persistence_profile {
             RuntimeSessionPersistenceProfile::WholeBlobV1 => {
-                self.save_normalized_session(session).await?;
+                self.save_normalized_session(session, &save_view).await?;
             }
             RuntimeSessionPersistenceProfile::HeadCanonicalV1 => {
                 self.persist_detached_head_canonical_session(session, "seated member binding")
@@ -10124,6 +10214,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         child_session_id: &SessionId,
         member_binding: meerkat_core::MobMemberBinding,
     ) -> Result<(), SessionError> {
+        let save_view = self.save_view(child_session_id);
         let comms_name = member_binding
             .comms_name()
             .map_err(|error| {
@@ -10186,7 +10277,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         })?;
         match self.runtime_store.session_persistence_profile() {
             RuntimeSessionPersistenceProfile::WholeBlobV1 => {
-                self.save_normalized_session(session).await?;
+                self.save_normalized_session(session, &save_view).await?;
             }
             RuntimeSessionPersistenceProfile::HeadCanonicalV1 => {
                 self.persist_detached_head_canonical_session(session, "fork seating identity")
@@ -10292,13 +10383,13 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     .await?
             }
             ForkSourceBoundary::Admission(meerkat_core::DurableForkSourceAdmission::CallerTurn) => {
-                Self::caller_turn_fork_mutation_guard()
+                self.caller_turn_fork_mutation_guard(source_session_id)
             }
             // Nothing the source's turn could extend is observed: no lock,
             // and no running source is refused or waited for.
             ForkSourceBoundary::Admission(
                 meerkat_core::DurableForkSourceAdmission::EmptyPrefix,
-            ) => Self::caller_turn_fork_mutation_guard(),
+            ) => self.caller_turn_fork_mutation_guard(source_session_id),
             ForkSourceBoundary::HeldTurnBoundary {
                 turn_finalization_guard,
                 recovery_gate_bound,
@@ -10465,6 +10556,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         instructions: ForkInstructionPolicies,
         kind: DurableForkKind,
     ) -> Result<SessionForkResult, SessionError> {
+        let save_view = self.save_view(forked.id());
         // The labels a create named are that session's own. The child copied
         // its source's metadata, and with it the source's labels: it starts
         // with none, and the build that first seats it writes its own. A
@@ -10686,7 +10778,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         }
         let saved = match self.runtime_store.session_persistence_profile() {
             RuntimeSessionPersistenceProfile::WholeBlobV1 => {
-                self.save_normalized_session(forked).await?
+                self.save_normalized_session(forked, &save_view).await?
             }
             RuntimeSessionPersistenceProfile::HeadCanonicalV1 => {
                 self.persist_detached_head_canonical_session(forked, "transcript fork root")
@@ -10728,15 +10820,25 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             session,
             std::slice::from_ref(commit),
             converge_live,
+            None,
         )
         .await
     }
 
+    /// Commit `commits` and the document that carries them as one boundary.
+    ///
+    /// `view` is the view of a whole-document save that commits through
+    /// this chain ([`SessionSaveView`]): the chain's commit goes through it,
+    /// so the store refuses, under the scope's lock, the chain of a save a
+    /// recovery overtook. A rewrite verb passes none: it rewrites the
+    /// document it loaded from the store under its own gate, and commits
+    /// through the service's own handle.
     async fn persist_normalized_transcript_rewrite_chain(
         &self,
         session: Session,
         commits: &[meerkat_core::TranscriptRewriteCommit],
         converge_live: bool,
+        view: Option<&SessionSaveView>,
     ) -> Result<Session, SessionError> {
         if commits.is_empty() {
             return Ok(session);
@@ -10752,6 +10854,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 session,
                 commits,
                 converge_live,
+                view,
             ),
         )
         .await
@@ -10762,6 +10865,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         session: Session,
         commits: &[meerkat_core::TranscriptRewriteCommit],
         converge_live: bool,
+        view: Option<&SessionSaveView>,
     ) -> Result<Session, SessionError> {
         if self.runtime_store.session_persistence_profile()
             == RuntimeSessionPersistenceProfile::HeadCanonicalV1
@@ -10823,14 +10927,27 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     )))
                 },
             )?;
-        let committed_authority = self
-            .runtime_store
+        #[cfg(test)]
+        self.run_save_window_hook(SaveWindow::RewritePrepared).await;
+        // A save commits its chain through its view, as it commits a
+        // document without a rewrite: the store refuses the commit of a view
+        // a recovery overtook, under the scope's lock, and the save answers
+        // that nothing was written and the call may be repeated.
+        let store = view.map_or(&self.runtime_store, |view| &view.store);
+        let committed_authority = store
             .commit_prepared_whole_blob_rewrite_boundary(&runtime_id, boundary.store_parts())
             .await
-            .map_err(|error| {
-                SessionError::Agent(AgentError::InternalError(format!(
+            .map_err(|error| match error {
+                RuntimeStoreError::ScopeRefused { .. }
+                    if view.is_some_and(|view| {
+                        self.save_view_overtaken(boundary.successor().id(), view)
+                    }) =>
+                {
+                    Self::save_overtaken_by_recovery(boundary.successor().id())
+                }
+                error => SessionError::Agent(AgentError::InternalError(format!(
                     "WholeBlob transcript rewrite CAS failed: {error}"
-                )))
+                ))),
             })?;
         if !boundary.accepts_committed_authority(&committed_authority) {
             return Err(SessionError::Agent(AgentError::InternalError(format!(
@@ -11021,12 +11138,17 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         &self,
         id: &SessionId,
         max_image_bytes: usize,
-        _mutation_guard: &SessionMutationGuard,
+        mutation_guard: &SessionMutationGuard,
     ) -> Result<(Session, usize), SessionError> {
         let mut session = self.export_realtime_session_authority_snapshot(id).await?;
         if session.pending_realtime_user_content_blob().is_some() {
             let outcome = self
-                .reconcile_pending_realtime_user_content_blob(id, &mut session, None)
+                .reconcile_pending_realtime_user_content_blob(
+                    id,
+                    &mut session,
+                    None,
+                    mutation_guard.save_view(),
+                )
                 .await?;
             if outcome.is_some() {
                 return Err(realtime_user_content_blob_error(
@@ -11777,8 +11899,8 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     }
 
     pub async fn persist_live_session_now(&self, id: &SessionId) -> Result<usize, SessionError> {
-        let _mutation_guard = self.live_persist_mutation_guard(id).await?;
-        self.persist_full_session(id)
+        let mutation_guard = self.live_persist_mutation_guard(id).await?;
+        self.persist_full_session(id, mutation_guard.save_view())
             .await
             .map(|(message_count, _revision)| message_count)
     }
@@ -11788,6 +11910,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         id: &SessionId,
     ) -> Result<usize, SessionError> {
         let _recovery_guard = self.recovery_gate_for_session(id).await.lock_owned().await;
+        let save_view = self.save_view(id);
         let _ = self
             .discard_stale_live_session_if_needed(id, LiveStalenessPosition::TurnBoundaryHeld)
             .await?;
@@ -11796,7 +11919,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 .await
                 .map_err(crate::control_error_into_session_error)?;
         }
-        self.persist_full_session(id)
+        self.persist_full_session(id, &save_view)
             .await
             .map(|(message_count, _revision)| message_count)
     }
@@ -11817,6 +11940,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         record: meerkat_core::types::SystemNoticeRecord,
     ) -> Result<meerkat_core::service::AppendSystemContextStatus, SessionError> {
         let _recovery_guard = self.recovery_gate_for_session(id).await.lock_owned().await;
+        let save_view = self.save_view(id);
         let _ = self
             .discard_stale_live_session_if_needed(id, LiveStalenessPosition::TurnBoundaryHeld)
             .await?;
@@ -11834,7 +11958,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             }
             match self.runtime_store.session_persistence_profile() {
                 RuntimeSessionPersistenceProfile::WholeBlobV1 => {
-                    self.save_normalized_session(session).await?;
+                    self.save_normalized_session(session, &save_view).await?;
                 }
                 RuntimeSessionPersistenceProfile::HeadCanonicalV1 => {
                     self.persist_detached_head_canonical_session(
@@ -11860,7 +11984,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         if status == meerkat_core::service::AppendSystemContextStatus::Duplicate {
             return Ok(status);
         }
-        if let Err(error) = self.persist_full_session(id).await {
+        if let Err(error) = self.persist_full_session(id, &save_view).await {
             // The live actor already holds the notice; drop it so the next
             // materialization reloads committed truth and delivery retries.
             let _ = self.discard_live_session_unfenced(id).await;
@@ -11915,7 +12039,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         let owner = Arc::clone(&self);
         let session_id = id.clone();
         tokio::spawn(async move {
-            let _mutation_guard = mutation_guard;
+            let mutation_guard = mutation_guard;
             let outcome = async {
                 let recorded = owner
                     .inner
@@ -11923,7 +12047,10 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     .await?;
                 if recorded.changed {
                     owner
-                        .persist_full_session_or_discard_live(&session_id)
+                        .persist_full_session_or_discard_live(
+                            &session_id,
+                            mutation_guard.save_view(),
+                        )
                         .await?;
                 }
                 Ok(recorded)
@@ -11988,6 +12115,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         id: &SessionId,
         record: meerkat_core::session::model_routing_control::SessionModelRoutingControlRecord,
     ) -> Result<(), SessionError> {
+        let save_view = self.save_view(id);
         let expected_record = record.clone();
         let mut candidate = self
             .load_authoritative_session_base(id)
@@ -12006,7 +12134,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
 
         let persistence = match self.runtime_store.session_persistence_profile() {
             RuntimeSessionPersistenceProfile::WholeBlobV1 => {
-                self.save_normalized_session(candidate).await
+                self.save_normalized_session(candidate, &save_view).await
             }
             RuntimeSessionPersistenceProfile::HeadCanonicalV1 => {
                 self.persist_detached_head_canonical_session(candidate, "model-routing terminal")
@@ -12108,12 +12236,15 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         call: meerkat_core::ToolCall,
         timeout_policy: meerkat_core::ToolDispatchTimeoutPolicy,
     ) -> Result<meerkat_core::ops::ToolDispatchOutcome, SessionError> {
-        let _mutation_guard = self.live_persist_mutation_guard(id).await?;
+        let mutation_guard = self.live_persist_mutation_guard(id).await?;
         let outcome = self
             .inner
             .dispatch_external_tool_call_with_timeout_policy(id, call, timeout_policy)
             .await?;
-        if let Err(error) = self.persist_full_session(id).await {
+        if let Err(error) = self
+            .persist_full_session(id, mutation_guard.save_view())
+            .await
+        {
             let _ = self.discard_live_session_unfenced(id).await;
             return Err(error);
         }
@@ -12190,11 +12321,13 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     async fn deliver_staged_prompt_for_live_open_under_guard(
         &self,
         id: &SessionId,
-        _mutation_guard: &SessionMutationGuard,
+        mutation_guard: &SessionMutationGuard,
     ) -> Result<crate::StagedPromptLiveOpenDelivery, SessionError> {
         let delivery = self.inner.deliver_staged_prompt_for_live_open(id).await?;
         if matches!(delivery, crate::StagedPromptLiveOpenDelivery::Delivered)
-            && let Err(error) = self.persist_full_session(id).await
+            && let Err(error) = self
+                .persist_full_session(id, mutation_guard.save_view())
+                .await
         {
             let _ = self.discard_live_session_unfenced(id).await;
             return Err(error);
@@ -12207,9 +12340,12 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         id: &SessionId,
         content: meerkat_core::types::ContentInput,
     ) -> Result<(), SessionError> {
-        let _mutation_guard = self.live_persist_mutation_guard(id).await?;
+        let mutation_guard = self.live_persist_mutation_guard(id).await?;
         self.inner.append_external_user_content(id, content).await?;
-        if let Err(error) = self.persist_full_session(id).await {
+        if let Err(error) = self
+            .persist_full_session(id, mutation_guard.save_view())
+            .await
+        {
             let _ = self.discard_live_session_unfenced(id).await;
             return Err(error);
         }
@@ -12223,11 +12359,14 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         stop_reason: meerkat_core::types::StopReason,
         usage: meerkat_core::types::Usage,
     ) -> Result<(), SessionError> {
-        let _mutation_guard = self.live_persist_mutation_guard(id).await?;
+        let mutation_guard = self.live_persist_mutation_guard(id).await?;
         self.inner
             .append_external_assistant_output(id, blocks, stop_reason, usage)
             .await?;
-        if let Err(error) = self.persist_full_session(id).await {
+        if let Err(error) = self
+            .persist_full_session(id, mutation_guard.save_view())
+            .await
+        {
             let _ = self.discard_live_session_unfenced(id).await;
             return Err(error);
         }
@@ -12248,11 +12387,14 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         ) {
             return self.inner.record_live_turn_accounting(id, accounting).await;
         }
-        let _mutation_guard = self.live_persist_mutation_guard(id).await?;
+        let mutation_guard = self.live_persist_mutation_guard(id).await?;
         self.inner
             .record_live_turn_accounting(id, accounting)
             .await?;
-        if let Err(error) = self.persist_full_session(id).await {
+        if let Err(error) = self
+            .persist_full_session(id, mutation_guard.save_view())
+            .await
+        {
             let _ = self.discard_live_session_unfenced(id).await;
             return Err(error);
         }
@@ -12264,8 +12406,8 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         id: &SessionId,
         event: meerkat_core::RealtimeTranscriptEvent,
     ) -> Result<meerkat_core::RealtimeTranscriptApplyOutcome, SessionError> {
-        let _mutation_guard = self.realtime_transcript_mutation_guard(id).await?;
-        self.append_realtime_transcript_event_guarded(id, event)
+        let mutation_guard = self.realtime_transcript_mutation_guard(id).await?;
+        self.append_realtime_transcript_event_guarded(id, event, mutation_guard.save_view())
             .await
     }
 
@@ -12303,7 +12445,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         content_index: u32,
         observation_id: Option<meerkat_core::LiveContextObservationId>,
     ) -> Result<meerkat_core::LiveAssistantPlaybackTarget, SessionError> {
-        let _mutation_guard = self
+        let mutation_guard = self
             .realtime_transcript_mutation_guard_for_channel(id, &channel_id)
             .await?;
         let target = self
@@ -12318,7 +12460,10 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 observation_id,
             )
             .await?;
-        if let Err(error) = self.persist_full_session(id).await {
+        if let Err(error) = self
+            .persist_full_session(id, mutation_guard.save_view())
+            .await
+        {
             let _ = self.discard_live_session_unfenced(id).await;
             return Err(error);
         }
@@ -12403,7 +12548,12 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             None => self.realtime_transcript_mutation_guard(id).await?,
         };
         let outcome = self
-            .append_realtime_transcript_event_guarded_with_origin(id, event, channel_id)
+            .append_realtime_transcript_event_guarded_with_origin(
+                id,
+                event,
+                channel_id,
+                mutation_guard.save_view(),
+            )
             .await?;
         let committed_projection = if outcome.materialized_messages.is_empty() {
             None
@@ -12452,8 +12602,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         &self,
         id: &SessionId,
         event: meerkat_core::RealtimeTranscriptEvent,
+        save_view: &SessionSaveView,
     ) -> Result<meerkat_core::RealtimeTranscriptApplyOutcome, SessionError> {
-        self.append_realtime_transcript_event_guarded_with_origin(id, event, None)
+        self.append_realtime_transcript_event_guarded_with_origin(id, event, None, save_view)
             .await
     }
 
@@ -12462,6 +12613,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         id: &SessionId,
         event: meerkat_core::RealtimeTranscriptEvent,
         channel_id: Option<meerkat_core::LiveChannelId>,
+        save_view: &SessionSaveView,
     ) -> Result<meerkat_core::RealtimeTranscriptApplyOutcome, SessionError> {
         let mut current = self.inner.export_session(id).await?;
         // The session's own store, by its member binding: every blob
@@ -12491,7 +12643,12 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .prepare_realtime_user_content_blob(blobs.as_ref(), &event)
             .await?;
         if let Some(outcome) = self
-            .reconcile_pending_realtime_user_content_blob(id, &mut current, prepared.as_ref())
+            .reconcile_pending_realtime_user_content_blob(
+                id,
+                &mut current,
+                prepared.as_ref(),
+                save_view,
+            )
             .await?
         {
             return Ok(outcome);
@@ -12530,7 +12687,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                         .await?
                 }
             };
-            if let Err(error) = self.persist_full_session(id).await {
+            if let Err(error) = self.persist_full_session(id, save_view).await {
                 let _ = self.discard_live_session_unfenced(id).await;
                 return Err(error);
             }
@@ -12563,7 +12720,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         }
         // Crash point A: the bounded metadata-only anchor becomes durable
         // before put. A failed/uncertain persist performs no blob write.
-        self.persist_realtime_transcript_snapshot(id, &current)
+        self.persist_realtime_transcript_snapshot(id, &current, save_view)
             .await?;
 
         // Crash point B: put/repair is atomic, directory-synced, and read back
@@ -12572,7 +12729,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .await?;
 
         let outcome = self
-            .commit_pending_realtime_user_content_blob(id, &mut current, &prepared)
+            .commit_pending_realtime_user_content_blob(id, &mut current, &prepared, save_view)
             .await?;
         // A receipt is still withheld until a final post-commit verification.
         // If an external actor removed/corrupted the object concurrently, an
@@ -12594,7 +12751,12 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     ) -> Result<meerkat_core::FinalLiveUserTranscriptCommitEvidence, SessionError> {
         let mutation_guard = self.realtime_transcript_mutation_guard(id).await?;
         let evidence = self
-            .commit_live_user_transcript_final_guarded(id, provisional, final_event)
+            .commit_live_user_transcript_final_guarded(
+                id,
+                provisional,
+                final_event,
+                mutation_guard.save_view(),
+            )
             .await?;
         let (committed, token) = self.committed_realtime_projection_guarded(id).await?;
         drop(mutation_guard);
@@ -12641,7 +12803,12 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .realtime_transcript_mutation_guard_with_turn_boundary(id, turn_finalization_guard)
             .await?;
         let evidence = self
-            .commit_live_user_transcript_final_guarded(id, provisional, final_event)
+            .commit_live_user_transcript_final_guarded(
+                id,
+                provisional,
+                final_event,
+                mutation_guard.save_view(),
+            )
             .await?;
         let (committed, token) = self.committed_realtime_projection_guarded(id).await?;
         drop(mutation_guard);
@@ -12715,9 +12882,14 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         provisional: meerkat_core::ProvisionalLiveHandoff,
         final_event: Option<meerkat_core::RealtimeTranscriptEvent>,
     ) -> Result<meerkat_core::FinalLiveUserTranscriptCommitEvidence, SessionError> {
-        let _mutation_guard = self.realtime_transcript_mutation_guard(id).await?;
-        self.commit_live_user_transcript_final_guarded(id, provisional, final_event)
-            .await
+        let mutation_guard = self.realtime_transcript_mutation_guard(id).await?;
+        self.commit_live_user_transcript_final_guarded(
+            id,
+            provisional,
+            final_event,
+            mutation_guard.save_view(),
+        )
+        .await
     }
 
     async fn commit_live_user_transcript_final_guarded(
@@ -12725,12 +12897,13 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         id: &SessionId,
         provisional: meerkat_core::ProvisionalLiveHandoff,
         final_event: Option<meerkat_core::RealtimeTranscriptEvent>,
+        save_view: &SessionSaveView,
     ) -> Result<meerkat_core::FinalLiveUserTranscriptCommitEvidence, SessionError> {
         let evidence = self
             .inner
             .commit_live_user_transcript_final(id, provisional, final_event)
             .await?;
-        if let Err(error) = self.persist_full_session(id).await {
+        if let Err(error) = self.persist_full_session(id, save_view).await {
             let _ = self.discard_live_session_unfenced(id).await;
             return Err(error);
         }
@@ -12804,7 +12977,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         // checkpoint receipt would be gone and its finalization would fail.
         // Close settlement never makes that call; while the turn's commit is
         // still landing it is `Busy` and the owner retries.
-        let _mutation_guard = self
+        let mutation_guard = self
             .realtime_transcript_mutation_guard_with_turn_boundary_and_policy(
                 id,
                 turn_finalization_guard,
@@ -12816,7 +12989,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .resolve_live_assistant_playback_on_channel_close(id, channel_id)
             .await?;
         if receipt.is_some()
-            && let Err(error) = self.persist_full_session(id).await
+            && let Err(error) = self
+                .persist_full_session(id, mutation_guard.save_view())
+                .await
         {
             let _ = self.discard_live_session_unfenced(id).await;
             return Err(error);
@@ -12837,7 +13012,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         content_index: u32,
         evidence: meerkat_core::LiveAssistantPlaybackEvidence,
     ) -> Result<meerkat_core::LiveAssistantPlaybackTruncationEvidence, SessionError> {
-        let _mutation_guard = self
+        let mutation_guard = self
             .realtime_transcript_mutation_guard_for_channel(id, &channel_id)
             .await?;
         let receipt = self
@@ -12852,7 +13027,10 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 evidence,
             )
             .await?;
-        if let Err(error) = self.persist_full_session(id).await {
+        if let Err(error) = self
+            .persist_full_session(id, mutation_guard.save_view())
+            .await
+        {
             let _ = self.discard_live_session_unfenced(id).await;
             return Err(error);
         }
@@ -12871,7 +13049,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         stop_reason: meerkat_core::StopReason,
         usage: meerkat_core::TurnUsage,
     ) -> Result<meerkat_core::LiveAssistantPlaybackTruncationEvidence, SessionError> {
-        let _mutation_guard = self
+        let mutation_guard = self
             .realtime_transcript_mutation_guard_for_channel(id, &channel_id)
             .await?;
         let receipt = self
@@ -12887,7 +13065,10 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 usage,
             )
             .await?;
-        if let Err(error) = self.persist_full_session(id).await {
+        if let Err(error) = self
+            .persist_full_session(id, mutation_guard.save_view())
+            .await
+        {
             let _ = self.discard_live_session_unfenced(id).await;
             return Err(error);
         }
@@ -12926,7 +13107,10 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 usage,
             )
             .await?;
-        if let Err(error) = self.persist_full_session(id).await {
+        if let Err(error) = self
+            .persist_full_session(id, mutation_guard.save_view())
+            .await
+        {
             let _ = self.discard_live_session_unfenced(id).await;
             return Err(error);
         }
@@ -12985,7 +13169,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         stop_reason: meerkat_core::StopReason,
         usage: meerkat_core::TurnUsage,
     ) -> Result<crate::LiveAssistantPlaybackObservationResult, SessionError> {
-        let _mutation_guard = self
+        let mutation_guard = self
             .realtime_transcript_mutation_guard_for_channel(id, &channel_id)
             .await?;
         let outcome = self
@@ -13002,7 +13186,10 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 usage,
             )
             .await?;
-        if let Err(error) = self.persist_full_session(id).await {
+        if let Err(error) = self
+            .persist_full_session(id, mutation_guard.save_view())
+            .await
+        {
             let _ = self.discard_live_session_unfenced(id).await;
             return Err(error);
         }
@@ -13019,7 +13206,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         item_id: String,
         content_index: u32,
     ) -> Result<Option<meerkat_core::LiveAssistantPlaybackTruncationEvidence>, SessionError> {
-        let _mutation_guard = self
+        let mutation_guard = self
             .realtime_transcript_mutation_guard_for_channel(id, &channel_id)
             .await?;
         let receipt = self
@@ -13034,7 +13221,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             )
             .await?;
         if receipt.is_some()
-            && let Err(error) = self.persist_full_session(id).await
+            && let Err(error) = self
+                .persist_full_session(id, mutation_guard.save_view())
+                .await
         {
             let _ = self.discard_live_session_unfenced(id).await;
             return Err(error);
@@ -13159,6 +13348,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         id: &SessionId,
         current: &mut Session,
         request: Option<&PreparedRealtimeUserContentBlob>,
+        save_view: &SessionSaveView,
     ) -> Result<Option<meerkat_core::RealtimeTranscriptApplyOutcome>, SessionError> {
         let Some(pending) = current.pending_realtime_user_content_blob() else {
             return Ok(None);
@@ -13208,7 +13398,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 self.ensure_prepared_realtime_user_content_blob(blobs.as_ref(), request)
                     .await?;
                 let outcome = self
-                    .commit_pending_realtime_user_content_blob(id, current, request)
+                    .commit_pending_realtime_user_content_blob(id, current, request, save_view)
                     .await?;
                 self.ensure_prepared_realtime_user_content_blob(blobs.as_ref(), request)
                     .await?;
@@ -13222,7 +13412,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 self.ensure_prepared_realtime_user_content_blob(blobs.as_ref(), &recovered)
                     .await?;
                 let _ = self
-                    .commit_pending_realtime_user_content_blob(id, current, &recovered)
+                    .commit_pending_realtime_user_content_blob(id, current, &recovered, save_view)
                     .await?;
                 self.ensure_prepared_realtime_user_content_blob(blobs.as_ref(), &recovered)
                     .await?;
@@ -13239,7 +13429,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     })?;
                 // Never delete the content-addressed object here: this slot
                 // does not prove exclusive ownership of a realm-shared blob.
-                self.persist_realtime_transcript_snapshot(id, current)
+                self.persist_realtime_transcript_snapshot(id, current, save_view)
                     .await?;
                 Ok(None)
             }
@@ -13251,6 +13441,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         id: &SessionId,
         current: &mut Session,
         prepared: &PreparedRealtimeUserContentBlob,
+        save_view: &SessionSaveView,
     ) -> Result<meerkat_core::RealtimeTranscriptApplyOutcome, SessionError> {
         let outcome = current.append_realtime_transcript_event(prepared.pending.canonical_event());
         let committed_matches = matches!(
@@ -13266,7 +13457,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         }
         // Crash point C: reducer state may exist in-memory, but no receipt is
         // returned until the final session authority snapshot is durable.
-        self.persist_realtime_transcript_snapshot(id, current)
+        self.persist_realtime_transcript_snapshot(id, current, save_view)
             .await?;
         Ok(outcome)
     }
@@ -13275,11 +13466,12 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         &self,
         id: &SessionId,
         session: &Session,
+        save_view: &SessionSaveView,
     ) -> Result<(), SessionError> {
         self.inner
             .sync_session_from_durable_snapshot(id, session.clone())
             .await?;
-        if let Err(error) = self.persist_full_session(id).await {
+        if let Err(error) = self.persist_full_session(id, save_view).await {
             let _ = self.discard_live_session_unfenced(id).await;
             return Err(error);
         }
@@ -13367,6 +13559,8 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             event_projection_drains: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             read_window_hook: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            save_window_hook: std::sync::Mutex::new(None),
             #[cfg(test)]
             classification_window_hook: std::sync::Mutex::new(None),
         }
@@ -13546,9 +13740,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .load_session_boundary_authority(&Self::runtime_id_for_session(id))
             .await
             .map_err(|error| {
-                SessionError::Agent(AgentError::InternalError(format!(
+                refusal_or_internal_error(error, |error| format!(
                     "failed to observe persisted runtime session authority for session {id}: {error}"
-                )))
+                ))
             })?;
         if let Some(authority) = authority.as_ref() {
             let _ = PreparedRuntimeBoundaryIdentity::from_runtime_authority(authority, id)?;
@@ -13679,9 +13873,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 .load_whole_blob_store_authority(&runtime_id)
                 .await
                 .map_err(|error| {
-                    SessionError::Agent(AgentError::InternalError(format!(
+                    refusal_or_internal_error(error, |error| format!(
                         "failed to resolve WholeBlob actor seed authority for session {session_id}: {error}"
-                    )))
+                    ))
                 })?
                 .is_some(),
             RuntimeSessionPersistenceProfile::HeadCanonicalV1 => self
@@ -13689,9 +13883,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 .load_session_boundary_authority(&runtime_id)
                 .await
                 .map_err(|error| {
-                    SessionError::Agent(AgentError::InternalError(format!(
+                    refusal_or_internal_error(error, |error| format!(
                         "failed to resolve HeadCanonical actor seed authority for session {session_id}: {error}"
-                    )))
+                    ))
                 })?
                 .is_some(),
             profile => {
@@ -15109,8 +15303,103 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         Ok(session)
     }
 
-    async fn save_normalized_session(&self, session: Session) -> Result<Session, SessionError> {
-        self.save_normalized_session_with_write_fence(session, None)
+    /// The view a whole-document save of `id` commits through, as the store
+    /// stands now. A caller takes it once it holds its gate and before it
+    /// reads the document it is about to write ([`SessionSaveView`]).
+    fn save_view(&self, id: &SessionId) -> SessionSaveView {
+        match self
+            .runtime_store
+            .runtime_generation_view(&Self::runtime_id_for_session(id))
+        {
+            Some(store) => SessionSaveView {
+                store,
+                stamped: true,
+            },
+            None => SessionSaveView {
+                store: Arc::clone(&self.runtime_store),
+                stamped: false,
+            },
+        }
+    }
+
+    /// Whether `view` is from before a recovery of the store's scope of
+    /// `id`'s runtime: the view is refused while the store itself serves the
+    /// runtime. Read from the store's own typed answers, never from a
+    /// refusal's text. A scope the store refuses outright answers `false`
+    /// here and keeps its own refusal.
+    fn save_view_overtaken(&self, id: &SessionId, view: &SessionSaveView) -> bool {
+        if !view.stamped {
+            return false;
+        }
+        let runtime_id = Self::runtime_id_for_session(id);
+        view.store.refuses_runtime_until_reopen(&runtime_id)
+            && !self.runtime_store.refuses_runtime_until_reopen(&runtime_id)
+    }
+
+    /// The answer of a whole-document save a recovery overtook: nothing was
+    /// written, and the caller repeats its call, which takes a new view and
+    /// reads the document again.
+    fn save_overtaken_by_recovery(id: &SessionId) -> SessionError {
+        tracing::warn!(
+            session_id = %id,
+            "a whole-document save was refused because the store recovered the session's scope \
+             after the save took its view; nothing was written and the call may be repeated"
+        );
+        SessionError::Busy { id: id.clone() }
+    }
+
+    /// Before a control is applied to a live session and committed through
+    /// `save_view`: on a store that keeps writer generations, bring a live
+    /// actor that no longer matches the store to what the store holds, or
+    /// discard it, as every guarded mutation does
+    /// ([`Self::discard_stale_live_session_if_needed`]). The caller holds
+    /// the session's turn-finalization boundary and its recovery gate.
+    ///
+    /// The control paths that call this commit the live actor's document,
+    /// or its deferred turn state, through a view they take at the call.
+    /// That view is of the store's current generation, so the store accepts
+    /// the commit, and a whole-document save replaces without comparing.
+    /// While a failed save left a store scope refused until the realm was
+    /// reopened, an actor left ahead of the store by that save had its
+    /// commit refused with the scope. A store that recovers the scope in
+    /// the same process serves it again while the actor still holds what
+    /// the interruption left in it, and that is not what the recovery
+    /// loaded.
+    ///
+    /// A store that keeps no generations is asked nothing here: on it these
+    /// paths are as they were.
+    async fn settle_live_session_before_control_commit(
+        &self,
+        id: &SessionId,
+        save_view: &SessionSaveView,
+    ) -> Result<(), SessionError> {
+        if save_view.stamped {
+            let _ = self
+                .discard_stale_live_session_if_needed(id, LiveStalenessPosition::TurnBoundaryHeld)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Run the test-only save window hook, if one is set.
+    #[cfg(test)]
+    async fn run_save_window_hook(&self, window: SaveWindow) {
+        let hook = self
+            .save_window_hook
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(hook) = hook {
+            hook(window).await;
+        }
+    }
+
+    async fn save_normalized_session(
+        &self,
+        session: Session,
+        view: &SessionSaveView,
+    ) -> Result<Session, SessionError> {
+        self.save_normalized_session_with_write_fence(session, None, view)
             .await
     }
 
@@ -15118,6 +15407,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         &self,
         session: Session,
         write_fence: Option<Arc<dyn RuntimeStoreWriteFence>>,
+        view: &SessionSaveView,
     ) -> Result<Session, SessionError> {
         // #1813: a store-only write holds the session's hosting claim (shared
         // with its runtime owner's lineage) for its duration, inside its
@@ -15126,7 +15416,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         let hosting = self.grant_session_hosting(session.id())?;
         meerkat_core::session_hosting::with_write_hosting(
             hosting,
-            self.save_normalized_session_with_write_fence_hosted(session, write_fence),
+            self.save_normalized_session_with_write_fence_hosted(session, write_fence, view),
         )
         .await
     }
@@ -15135,12 +15425,21 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         &self,
         session: Session,
         write_fence: Option<Arc<dyn RuntimeStoreWriteFence>>,
+        view: &SessionSaveView,
     ) -> Result<Session, SessionError> {
         let profile = self.runtime_store.session_persistence_profile();
         if profile != RuntimeSessionPersistenceProfile::WholeBlobV1 {
             return Err(SessionError::Agent(AgentError::InternalError(format!(
                 "whole-document save helper refused runtime persistence profile {profile}; head-canonical callers must prepare a typed suffix/head mutation before encoding"
             ))));
+        }
+        #[cfg(test)]
+        self.run_save_window_hook(SaveWindow::BeforePlanning).await;
+        // A view from before a recovery is refused here, before the save
+        // externalizes or reads anything. The commit below is the check
+        // that holds under the store's own scope lock.
+        if self.save_view_overtaken(session.id(), view) {
+            return Err(Self::save_overtaken_by_recovery(session.id()));
         }
         let session = self.normalized_session_for_persistence(session).await?;
         let plan = self
@@ -15153,8 +15452,23 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                         .to_string(),
                 ));
             }
+            #[cfg(test)]
+            self.run_save_window_hook(SaveWindow::RewritePlanned).await;
+            // The rewrite chain commits its boundary through this save's
+            // view, compared with the document the chain reads first, so the
+            // store refuses the chain of a view a recovery overtook. A view
+            // already overtaken ends the save here, before the chain reads
+            // anything.
+            if self.save_view_overtaken(session.id(), view) {
+                return Err(Self::save_overtaken_by_recovery(session.id()));
+            }
             return self
-                .persist_normalized_transcript_rewrite_chain(session, &plan.commits, false)
+                .persist_normalized_transcript_rewrite_chain(
+                    session,
+                    &plan.commits,
+                    false,
+                    Some(view),
+                )
                 .await;
         }
         let session_id = session.id().clone();
@@ -15174,16 +15488,25 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .row_sha256_token()
             .to_string();
         let request = meerkat_runtime::PreparedRuntimeSessionCommit::snapshot_only(committed);
+        #[cfg(test)]
+        self.run_save_window_hook(SaveWindow::BeforeCommit).await;
         let result = match write_fence {
-            Some(write_fence) => match self
-                .runtime_store
+            Some(write_fence) => match view
+                .store
                 .commit_prepared_session_boundary_with_fence(
                     &Self::runtime_id_for_session(&session_id),
                     request,
                     write_fence,
                 )
                 .await
-                .map_err(activation_store_error_to_session_error)?
+                .map_err(|error| match error {
+                    RuntimeStoreError::ScopeRefused { .. }
+                        if self.save_view_overtaken(&session_id, view) =>
+                    {
+                        Self::save_overtaken_by_recovery(&session_id)
+                    }
+                    other => activation_store_error_to_session_error(other),
+                })?
             {
                 meerkat_runtime::store::FencedPreparedRuntimeSessionCommitOutcome::Applied(
                     result,
@@ -15195,17 +15518,22 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     reason,
                 } => return Err(SessionError::ExternalWriteFenceBackoff { reason }),
             },
-            None => self
-                .runtime_store
+            None => view
+                .store
                 .commit_prepared_session_boundary(
                     &Self::runtime_id_for_session(&session_id),
                     request,
                 )
                 .await
-                .map_err(|err| {
-                    SessionError::Agent(meerkat_core::error::AgentError::InternalError(format!(
-                        "runtime session control snapshot persistence failed: {err}"
-                    )))
+                .map_err(|err| match err {
+                    RuntimeStoreError::ScopeRefused { .. }
+                        if self.save_view_overtaken(&session_id, view) =>
+                    {
+                        Self::save_overtaken_by_recovery(&session_id)
+                    }
+                    err => SessionError::Agent(meerkat_core::error::AgentError::InternalError(
+                        format!("runtime session control snapshot persistence failed: {err}"),
+                    )),
                 })?,
         };
         let authority = result
@@ -16178,6 +16506,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     ) -> Result<SessionMutationGuard, SessionError> {
         let recovery_gate = self.recovery_gate_for_session(id).await;
         let recovery_guard = recovery_gate.lock_owned().await;
+        let save_view = self.save_view(id);
         let _ = self
             .discard_stale_live_session_if_needed(id, LiveStalenessPosition::TurnBoundaryHeld)
             .await?;
@@ -16194,6 +16523,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         Ok(SessionMutationGuard {
             _turn_finalization_guard: Some(turn_finalization_guard.into()),
             _recovery_guard: Some(recovery_guard),
+            save_view,
         })
     }
 
@@ -16305,9 +16635,11 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             _ => Ok(false),
         }
         .map_err(|error| {
-            SessionError::Agent(AgentError::InternalError(format!(
-                "failed to observe whether a provisional tail stands for session {id}: {error}"
-            )))
+            refusal_or_internal_error(error, |error| {
+                format!(
+                    "failed to observe whether a provisional tail stands for session {id}: {error}"
+                )
+            })
         })
     }
 
@@ -16352,9 +16684,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             _ => Ok(None),
         }
         .map_err(|error| {
-            SessionError::Agent(AgentError::InternalError(format!(
-                "failed to observe the provisional tail of session {id}: {error}"
-            )))
+            refusal_or_internal_error(error, |error| {
+                format!("failed to observe the provisional tail of session {id}: {error}")
+            })
         })?;
         let Some(tail) = tail else {
             return Ok(false);
@@ -16615,6 +16947,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         let turn_finalization_guard = turn_finalization_guard.into();
         let recovery_gate = self.recovery_gate_for_session(id).await;
         let recovery_guard = recovery_gate.lock_owned().await;
+        let save_view = self.save_view(id);
         match self.live_session_authority(id).await? {
             LiveSessionAuthority::DurableAuthoritative { reason } => {
                 if self.session_archived_by_runtime_store_authority(id).await? {
@@ -16658,6 +16991,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         Ok(SessionMutationGuard {
             _turn_finalization_guard: Some(turn_finalization_guard),
             _recovery_guard: Some(recovery_guard),
+            save_view,
         })
     }
 
@@ -18706,9 +19040,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .load_session_boundary_authority(&runtime_id)
             .await
             .map_err(|error| {
-                SessionError::Agent(AgentError::InternalError(format!(
-                    "failed to load archived session authority for session {id}: {error}"
-                )))
+                refusal_or_internal_error(error, |error| {
+                    format!("failed to load archived session authority for session {id}: {error}")
+                })
             })?
             .ok_or_else(|| SessionError::NotFound { id: id.clone() })?;
         if authority.session_id() != id
@@ -19737,12 +20071,17 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         } else {
             None
         };
+        // A resume takes its save view under the recovery gate, before it
+        // reads or builds anything; a fresh session's scope has no earlier
+        // writer, so its view is taken where its first document is saved.
+        let mut resume_save_view: Option<SessionSaveView> = None;
         let _resume_recovery_guard =
             if let Some(materialization_session_id) = materialization_session_id {
                 let recovery_gate = self
                     .recovery_gate_for_session(materialization_session_id)
                     .await;
                 let guard = recovery_gate.lock_owned().await;
+                resume_save_view = Some(self.save_view(materialization_session_id));
                 self.converge_rejected_run_cleanup_before_materialization_under_recovery_gate(
                     materialization_session_id,
                 )
@@ -19791,7 +20130,10 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 if Self::callback_pending_terminal(&error).is_some()
                     && let Some(session_id) = callback_session_id
                 {
-                    self.persist_full_session_or_discard_live(&session_id)
+                    let save_view = resume_save_view
+                        .clone()
+                        .unwrap_or_else(|| self.save_view(&session_id));
+                    self.persist_full_session_or_discard_live(&session_id, &save_view)
                         .await?;
                 }
                 return Err(error);
@@ -19887,7 +20229,10 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         // WholeBlob then seeds the checkpointer from the exact store-issued
         // committed authority, never from a digest recomputed over the live
         // Session.
-        self.persist_full_session_or_discard_live(&result.session_id)
+        let save_view = resume_save_view
+            .clone()
+            .unwrap_or_else(|| self.save_view(&result.session_id));
+        self.persist_full_session_or_discard_live(&result.session_id, &save_view)
             .await?;
         if self.runtime_store.session_persistence_profile()
             == RuntimeSessionPersistenceProfile::WholeBlobV1
@@ -19982,6 +20327,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         mut base: Session,
         owed: &[meerkat_runtime::CommittedModelRoutingHandoff],
         archived: &[meerkat_core::image_generation::SwitchTurnRequestId],
+        save_view: &SessionSaveView,
     ) -> Result<(), SessionError> {
         if owed.len() != archived.len()
             || !owed
@@ -20019,9 +20365,10 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             return Ok(());
         }
         match self.runtime_store.session_persistence_profile() {
-            RuntimeSessionPersistenceProfile::WholeBlobV1 => {
-                self.save_normalized_session(base).await.map(|_| ())
-            }
+            RuntimeSessionPersistenceProfile::WholeBlobV1 => self
+                .save_normalized_session(base, save_view)
+                .await
+                .map(|_| ()),
             RuntimeSessionPersistenceProfile::HeadCanonicalV1 => self
                 .persist_detached_head_canonical_session(
                     base,
@@ -20248,6 +20595,10 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             );
         };
         let mut recovery_guard = Some(recovery_guard);
+        // Taken under the recovery gate, before the owed handoffs' base is
+        // read below: the save of that base commits through it, also after
+        // this archive let the gate go and took it again.
+        let archive_save_view = self.save_view(id);
         let archive_lease_owns_recovered_registration = archive_lease
             .as_ref()
             .is_some_and(|lease| lease.owns_recovered_registration());
@@ -20430,6 +20781,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                             base,
                             &owed,
                             &archived_handoffs,
+                            &archive_save_view,
                         )
                         .await?;
                     }
@@ -20524,6 +20876,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                         base,
                         &owed,
                         &archived_handoffs,
+                        &archive_save_view,
                     )
                     .await?;
                 }
@@ -21254,7 +21607,7 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
                 // durable publication. The lease keeps this exact actor alive
                 // while this waits for the model's native boundary.
                 let failures = outcome.settlement_failures();
-                let _mutation_guard = self
+                let mutation_guard = self
                     .live_persist_mutation_guard(&id)
                     .await
                     .map_err(|error| error.with_settlement_failures(failures.clone()))?;
@@ -21272,7 +21625,11 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
                 }
                 let (result, dirty, failures) =
                     admitted.settle(Arc::clone(&control), outcome).await?;
-                if dirty && let Err(error) = self.persist_full_session(&id).await {
+                if dirty
+                    && let Err(error) = self
+                        .persist_full_session(&id, mutation_guard.save_view())
+                        .await
+                {
                     // Seal synchronously before any registry await. Other
                     // entered App leases must not keep this failed projection
                     // serving, and waiting for them while holding the mutation
@@ -21305,10 +21662,13 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
             }
             // Custom SessionAgent implementations retain their prior serialized
             // execution contract and conservative persistence behavior.
-            let _mutation_guard = self.live_persist_mutation_guard(&id).await?;
+            let mutation_guard = self.live_persist_mutation_guard(&id).await?;
             let _settlement_guard = self.tool_application_settlement_gate.read().await;
             let result = self.inner.dispatch_tool_application(control, context).await;
-            if let Err(error) = self.persist_full_session(&id).await {
+            if let Err(error) = self
+                .persist_full_session(&id, mutation_guard.save_view())
+                .await
+            {
                 let _ = self.discard_live_session_unfenced(&id).await;
                 return Err(error);
             }
@@ -21460,13 +21820,13 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
         id: &SessionId,
         filter: meerkat_core::ToolFilter,
     ) -> Result<(), SessionError> {
-        let _mutation_guard = self.live_persist_mutation_guard(id).await?;
+        let mutation_guard = self.live_persist_mutation_guard(id).await?;
         self.inner.set_session_tool_filter(id, filter).await?;
         // Persistence failure discards the mutated actor and forces recovery
         // from durable authority. Reading a rollback value by exporting the
         // full Session made this metadata-only control mutation O(document)
         // under HeadCanonical.
-        self.persist_full_session_or_discard_live(id)
+        self.persist_full_session_or_discard_live(id, mutation_guard.save_view())
             .await
             .map(|_| ())
     }
@@ -21569,9 +21929,9 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
             .list_runtime_session_catalog_entries(SessionFilter::default())
             .await
             .map_err(|error| {
-                SessionError::Agent(AgentError::InternalError(format!(
-                    "failed to list runtime-owned session catalog: {error}"
-                )))
+                refusal_or_internal_error(error, |error| {
+                    format!("failed to list runtime-owned session catalog: {error}")
+                })
             })?;
         // Which sessions run a turn is the live actors' to say: one pass over
         // the live registry, no read of the store.
@@ -21635,11 +21995,11 @@ impl<B: SessionAgentBuilder + 'static> SessionService for PersistentSessionServi
         id: &SessionId,
         authority_context: Option<MobToolAuthorityContext>,
     ) -> Result<(), SessionError> {
-        let _mutation_guard = self.live_persist_mutation_guard(id).await?;
+        let mutation_guard = self.live_persist_mutation_guard(id).await?;
         self.inner
             .update_session_mob_authority_context(id, authority_context)
             .await?;
-        self.persist_full_session_or_discard_live(id)
+        self.persist_full_session_or_discard_live(id, mutation_guard.save_view())
             .await
             .map(|_| ())
     }
@@ -22170,6 +22530,10 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         let persistence_profile = self.runtime_store.session_persistence_profile();
         let _turn_finalization_guard = self.acquire_runtime_turn_finalization_guard(id).await;
         let _projection_guard = self.recovery_gate_for_session(id).await.lock_owned().await;
+        let save_view = self.save_view(id);
+        self.settle_live_session_before_control_commit(id, &save_view)
+            .await
+            .map_err(SessionControlError::Session)?;
         let existing_gate = self.existing_gate_for_session(id).await;
         if let Some(gate) = existing_gate.as_ref() {
             let gate_guard = gate.cancelled.lock().await;
@@ -22218,7 +22582,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                         .export_session(id)
                         .await
                         .map_err(SessionControlError::Session)?;
-                    self.save_normalized_session(session)
+                    self.save_normalized_session(session, &save_view)
                         .await
                         .map(|_| ())
                         .map_err(SessionControlError::Session)
@@ -22308,7 +22672,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         }
         match persistence_profile {
             RuntimeSessionPersistenceProfile::WholeBlobV1 => {
-                self.save_normalized_session(session)
+                self.save_normalized_session(session, &save_view)
                     .await
                     .map_err(SessionControlError::Session)?;
             }
@@ -22419,6 +22783,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         let persistence_profile = self.runtime_store.session_persistence_profile();
         let turn_finalization_guard = self.acquire_runtime_turn_finalization_guard(id).await;
         let projection_guard = self.recovery_gate_for_session(id).await.lock_owned().await;
+        let save_view = self.save_view(id);
+        self.settle_live_session_before_control_commit(id, &save_view)
+            .await?;
         if let Some(gate) = self.existing_gate_for_session(id).await {
             let cancelled = *gate.cancelled.lock().await;
             if cancelled {
@@ -22436,13 +22803,14 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
             let owner = Arc::clone(self);
             let session_id = id.clone();
+            let task_save_view = save_view.clone();
             tokio::spawn(async move {
                 // Held until the control is committed or its actor is gone,
                 // even after the caller stops waiting.
                 let _turn_finalization_guard = turn_finalization_guard;
                 let _projection_guard = projection_guard;
                 let outcome = owner
-                    .apply_live_operator_instruction_control(&session_id, control)
+                    .apply_live_operator_instruction_control(&session_id, control, &task_save_view)
                     .await;
                 let _ = outcome_tx.send(outcome);
             });
@@ -22478,7 +22846,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         }
         match persistence_profile {
             RuntimeSessionPersistenceProfile::WholeBlobV1 => {
-                self.save_normalized_session(session).await?;
+                self.save_normalized_session(session, &save_view).await?;
             }
             RuntimeSessionPersistenceProfile::HeadCanonicalV1 => {
                 self.persist_detached_head_canonical_session(
@@ -22503,6 +22871,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         &self,
         id: &SessionId,
         control: OperatorInstructionControl,
+        save_view: &SessionSaveView,
     ) -> Result<OperatorInstructionReceipt, meerkat_core::service::SessionInstructionError> {
         let receipt = match control {
             OperatorInstructionControl::Set(write) => self
@@ -22527,7 +22896,10 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
         let persisted = match self.runtime_store.session_persistence_profile() {
             RuntimeSessionPersistenceProfile::WholeBlobV1 => {
                 match self.inner.export_session(id).await {
-                    Ok(session) => self.save_normalized_session(session).await.map(|_| ()),
+                    Ok(session) => self
+                        .save_normalized_session(session, save_view)
+                        .await
+                        .map(|_| ()),
                     Err(error) => Err(error),
                 }
             }
@@ -22925,6 +23297,9 @@ impl<B: SessionAgentBuilder + 'static> SessionServiceControlExt for PersistentSe
         // cancelled-gate -> recovery order inverted archive and could deadlock.
         let _turn_finalization_guard = self.acquire_runtime_turn_finalization_guard(id).await;
         let _projection_guard = self.recovery_gate_for_session(id).await.lock_owned().await;
+        let save_view = self.save_view(id);
+        self.settle_live_session_before_control_commit(id, &save_view)
+            .await?;
         let existing_gate = self.existing_gate_for_session(id).await;
         if let Some(state_arc) = self.inner.deferred_turn_state(id).await {
             let created_gate = existing_gate.is_none();
@@ -23073,7 +23448,7 @@ impl<B: SessionAgentBuilder + 'static> SessionServiceControlExt for PersistentSe
                         }
                         write_deferred_turn_state(&mut session, persisted_state)
                             .map_err(crate::control_error_into_session_error)?;
-                        self.save_normalized_session(session).await?;
+                        self.save_normalized_session(session, &save_view).await?;
                     }
                     profile => {
                         return Err(SessionError::Agent(AgentError::InternalError(format!(
@@ -23168,7 +23543,7 @@ impl<B: SessionAgentBuilder + 'static> SessionServiceControlExt for PersistentSe
             .map_err(crate::control_error_into_session_error)?;
         match persistence_profile {
             RuntimeSessionPersistenceProfile::WholeBlobV1 => {
-                self.save_normalized_session(session).await?;
+                self.save_normalized_session(session, &save_view).await?;
             }
             RuntimeSessionPersistenceProfile::HeadCanonicalV1 => {
                 self.persist_detached_head_canonical_session(
@@ -24029,9 +24404,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .load_pending_compaction_projections(&runtime_id)
             .await
             .map_err(|error| {
-                SessionError::Agent(AgentError::InternalError(format!(
-                    "failed to read the compaction outbox of session {id}: {error}"
-                )))
+                refusal_or_internal_error(error, |error| {
+                    format!("failed to read the compaction outbox of session {id}: {error}")
+                })
             })?;
         if intents.is_empty() {
             return Ok(crate::OwedCompactionSettlement::NothingOwed);
@@ -24932,9 +25307,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     .load_session_resume_observation(&runtime_id)
                     .await
                     .map_err(|error| {
-                        SessionError::Agent(AgentError::InternalError(format!(
+                        refusal_or_internal_error(error, |error| format!(
                             "failed to observe resume authority before recovering session {id}: {error}"
-                        )))
+                        ))
                     })?,
             )
         } else {
@@ -24971,9 +25346,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     .load_session_resume_observation(&runtime_id)
                     .await
                     .map_err(|error| {
-                        SessionError::Agent(AgentError::InternalError(format!(
+                        refusal_or_internal_error(error, |error| format!(
                             "failed to observe unprovable resume authority for session {id}: {error}"
-                        )))
+                        ))
                     })?;
                 return Ok(
                     PreparedCommittedBoundaryResume::CommittedBoundaryUnprovable {
@@ -24996,9 +25371,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     .load_session_resume_observation(&runtime_id)
                     .await
                     .map_err(|error| {
-                        SessionError::Agent(AgentError::InternalError(format!(
+                        refusal_or_internal_error(error, |error| format!(
                             "failed to observe resume authority after recovering session {id}: {error}"
-                        )))
+                        ))
                     })?;
                 (before == observation).then_some((Some(body), observation))
             }
@@ -25012,9 +25387,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     .load_session_resume_observation(&runtime_id)
                     .await
                     .map_err(|error| {
-                        SessionError::Agent(AgentError::InternalError(format!(
+                        refusal_or_internal_error(error, |error| format!(
                             "failed to observe resume authority before materializing session {id}: {error}"
-                        )))
+                        ))
                     })?;
                 let session = self.observe_authoritative_session_body(id).await?;
                 let observation = self
@@ -25022,9 +25397,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     .load_session_resume_observation(&runtime_id)
                     .await
                     .map_err(|error| {
-                        SessionError::Agent(AgentError::InternalError(format!(
+                        refusal_or_internal_error(error, |error| format!(
                             "failed to observe resume authority after materializing session {id}: {error}"
-                        )))
+                        ))
                     })?;
                 if before != observation {
                     return Ok(
@@ -25138,9 +25513,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .load_session_resume_observation(&Self::runtime_id_for_session(id))
             .await
             .map_err(|error| {
-                SessionError::Agent(AgentError::InternalError(format!(
+                refusal_or_internal_error(error, |error| format!(
                     "failed to observe resume authority after continuing the open run of session {id}: {error}"
-                )))
+                ))
             })?;
         if before.as_ref() != Some(&observation) {
             return Ok(
@@ -25203,9 +25578,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .load_runtime_session_catalog_entry(&runtime_id)
             .await
             .map_err(|error| {
-                SessionError::Agent(AgentError::InternalError(format!(
-                    "failed to load runtime session catalog for session {id}: {error}"
-                )))
+                refusal_or_internal_error(error, |error| {
+                    format!("failed to load runtime session catalog for session {id}: {error}")
+                })
             })?
             .is_some()
         {
@@ -25216,9 +25591,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .load_session_boundary_authority(&runtime_id)
             .await
             .map_err(|error| {
-                SessionError::Agent(AgentError::InternalError(format!(
-                    "failed to load runtime session authority for session {id}: {error}"
-                )))
+                refusal_or_internal_error(error, |error| {
+                    format!("failed to load runtime session authority for session {id}: {error}")
+                })
             })?
             .is_some())
     }
@@ -25252,9 +25627,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 .load_session_boundary_authority(&runtime_id)
                 .await
                 .map_err(|error| {
-                    SessionError::Agent(AgentError::InternalError(format!(
+                    refusal_or_internal_error(error, |error| format!(
                         "failed to load {role} HeadCanonical authority for session {id}: {error}"
-                    )))
+                    ))
                 })?
             else {
                 return Err(SessionError::NotFound { id: id.clone() });
@@ -25275,9 +25650,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 .load_current_head_canonical_metadata(&runtime_id)
                 .await
                 .map_err(|error| {
-                    SessionError::Agent(AgentError::InternalError(format!(
+                    refusal_or_internal_error(error, |error| format!(
                         "failed to materialize committed HeadCanonical metadata for session {id}: {error}"
-                    )))
+                    ))
                 })?
                 .ok_or_else(|| SessionError::NotFound { id: id.clone() })?;
             return meerkat_core::PredecessorToolRestrictions::from_metadata_map(&metadata)
@@ -25364,9 +25739,11 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
             .load_session_boundary_authority(&runtime_id)
             .await
             .map_err(|error| {
-                SessionError::Agent(AgentError::InternalError(format!(
-                    "failed to load RuntimeStore metadata authority for session {id}: {error}"
-                )))
+                refusal_or_internal_error(error, |error| {
+                    format!(
+                        "failed to load RuntimeStore metadata authority for session {id}: {error}"
+                    )
+                })
             })?
         else {
             return Ok(None);
@@ -25385,9 +25762,11 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     )))
                 };
                 let load_error = |error: RuntimeStoreError| {
-                    SessionError::Agent(AgentError::InternalError(format!(
-                        "failed to load exact WholeBlob metadata authority for session {id}: {error}"
-                    )))
+                    refusal_or_internal_error(error, |error| {
+                        format!(
+                            "failed to load exact WholeBlob metadata authority for session {id}: {error}"
+                        )
+                    })
                 };
                 // Metadata-only partial decode of the exact committed body:
                 // realm scans must not decode, validate, and replay every
@@ -25427,9 +25806,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                     .load_current_head_canonical_metadata(&runtime_id)
                     .await
                     .map_err(|error| {
-                        SessionError::Agent(AgentError::InternalError(format!(
+                        refusal_or_internal_error(error, |error| format!(
                             "failed to materialize committed HeadCanonical metadata for session {id}: {error}"
-                        )))
+                        ))
                     })?
                 else {
                     return Ok(None);
@@ -25453,14 +25832,18 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     ///
     /// WARNs while the save stays pending past the slow-await threshold
     /// (diagnostics only).
-    async fn persist_full_session(&self, id: &SessionId) -> Result<(usize, String), SessionError> {
+    async fn persist_full_session(
+        &self,
+        id: &SessionId,
+        view: &SessionSaveView,
+    ) -> Result<(usize, String), SessionError> {
         // Built in its own frame: boxed here, the save future was first
         // materialized at its full size in this poll frame.
         meerkat_core::slow_await::warn_if_slow(
             id,
             "session: full-session save",
             meerkat_runtime::stack_relief::box_in_own_frame(|| {
-                self.persist_full_session_unwatched(id)
+                self.persist_full_session_unwatched(id, view)
             }),
         )
         .await
@@ -25469,6 +25852,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     async fn persist_full_session_unwatched(
         &self,
         id: &SessionId,
+        view: &SessionSaveView,
     ) -> Result<(usize, String), SessionError> {
         match self.runtime_store.session_persistence_profile() {
             RuntimeSessionPersistenceProfile::WholeBlobV1 => {
@@ -25476,7 +25860,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
                 // Built in its own frame: at opt-level 0 the awaited save
                 // reserved twice its size in this poll frame.
                 let persisted = meerkat_runtime::stack_relief::box_in_own_frame(|| {
-                    self.save_normalized_session(session)
+                    self.save_normalized_session(session, view)
                 })
                 .await?;
                 let message_count = persisted.messages().len();
@@ -25582,8 +25966,9 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
     async fn persist_full_session_or_discard_live(
         &self,
         id: &SessionId,
+        view: &SessionSaveView,
     ) -> Result<String, SessionError> {
-        match self.persist_full_session(id).await {
+        match self.persist_full_session(id, view).await {
             Ok((_message_count, revision)) => Ok(revision),
             Err(error) => {
                 match self.discard_live_session_unfenced(id).await {
@@ -25606,6 +25991,18 @@ impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// The whole-document save as a test calls it directly: it takes its view
+    /// at the call, as a caller that holds its gate does.
+    impl<B: SessionAgentBuilder + 'static> PersistentSessionService<B> {
+        async fn save_normalized_session_now(
+            &self,
+            session: Session,
+        ) -> Result<Session, SessionError> {
+            let view = self.save_view(session.id());
+            self.save_normalized_session(session, &view).await
+        }
+    }
 
     /// Session read and list report a pre-0.8.22 session's raw summed cache
     /// counters normalized, and leave the stored total untouched.
@@ -33775,7 +34172,7 @@ mod tests {
                 memory_blob_store(),
             ));
             let seed = service
-                .save_normalized_session(recoverable_store_row())
+                .save_normalized_session_now(recoverable_store_row())
                 .await
                 .unwrap();
             let id = seed.id().clone();
@@ -33850,7 +34247,7 @@ mod tests {
                 memory_blob_store(),
             ));
             let seed = service
-                .save_normalized_session(recoverable_store_row())
+                .save_normalized_session_now(recoverable_store_row())
                 .await
                 .unwrap();
             let id = seed.id().clone();
@@ -33934,7 +34331,7 @@ mod tests {
             memory_blob_store(),
         ));
         let seed = service
-            .save_normalized_session(recoverable_store_row())
+            .save_normalized_session_now(recoverable_store_row())
             .await
             .unwrap();
         let id = seed.id().clone();
@@ -35595,13 +35992,17 @@ mod tests {
     /// `Indeterminate` first (applying nothing) and `Unavailable` after,
     /// while every head read fails: nothing the writer asks settles a batch.
     /// Renews succeed, so the writer's window stays open. It records the
-    /// commit id of every attempt.
+    /// commit id of every attempt. A row can also have it refuse the next
+    /// commits as invalid (`refused_commits`).
     #[cfg(not(target_arch = "wasm32"))]
     #[derive(Debug, Default)]
     struct UnsettlingHost {
         unsettle: std::sync::atomic::AtomicBool,
         answered_unknown: std::sync::atomic::AtomicBool,
         attempts: std::sync::Mutex<Vec<String>>,
+        /// How many of the next commits the host refuses as invalid, applying
+        /// nothing, whatever `unsettle` says.
+        refused_commits: std::sync::atomic::AtomicUsize,
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -35668,6 +36069,17 @@ mod tests {
             &self,
             batch: &meerkat_core::host_store::CommitBatch,
         ) -> Result<(), meerkat_core::host_store::HostStoreError> {
+            let refused = self
+                .refused_commits
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                    left.checked_sub(1)
+                })
+                .is_ok();
+            if refused {
+                return Err(meerkat_core::host_store::HostStoreError::Invalid(
+                    "the row refuses this batch".to_string(),
+                ));
+            }
             if !self.unsettle.load(Ordering::SeqCst) {
                 return Ok(());
             }
@@ -37213,7 +37625,7 @@ mod tests {
             .rewrite_append_calls
             .load(Ordering::Acquire);
         let persisted = service
-            .persist_normalized_transcript_rewrite_chain(rewritten, &commits, false)
+            .persist_normalized_transcript_rewrite_chain(rewritten, &commits, false, None)
             .await
             .expect("k=32 rewrite chain should persist");
         let rewrite_doc = runtime_store
@@ -37307,7 +37719,7 @@ mod tests {
             .rewrite_append_calls
             .load(Ordering::Acquire);
         let retried = service
-            .persist_normalized_transcript_rewrite_chain(persisted, &commits, false)
+            .persist_normalized_transcript_rewrite_chain(persisted, &commits, false, None)
             .await
             .expect("exact k=32 retry should heal idempotently");
         let retry_receipt_rows_after = recording_events
@@ -38242,7 +38654,7 @@ mod tests {
         seed.push(answer("first answer", first));
         seed.push(user_message("follow up"));
         seed.push(answer("second answer", second));
-        let seed = service.save_normalized_session(seed).await.unwrap();
+        let seed = service.save_normalized_session_now(seed).await.unwrap();
         let session_id = seed.id().clone();
         service.create_session(resume_request(seed)).await.unwrap();
         let assistant_ids = |messages: &[Message]| {
@@ -39859,7 +40271,7 @@ mod tests {
             "committed instructions",
         )));
         seed.push(user_message("committed context"));
-        let seed = service.save_normalized_session(seed).await.unwrap();
+        let seed = service.save_normalized_session_now(seed).await.unwrap();
         let id = seed.id().clone();
         service.create_session(resume_request(seed)).await.unwrap();
         let (committed, committed_authority) = service
@@ -39978,7 +40390,7 @@ mod tests {
             memory_blob_store(),
         ));
         let seed = service
-            .save_normalized_session(recoverable_store_row())
+            .save_normalized_session_now(recoverable_store_row())
             .await
             .unwrap();
         let id = seed.id().clone();
@@ -40017,7 +40429,7 @@ mod tests {
             memory_blob_store(),
         ));
         let seed = service
-            .save_normalized_session(recoverable_store_row())
+            .save_normalized_session_now(recoverable_store_row())
             .await
             .unwrap();
         let id = seed.id().clone();
@@ -40180,7 +40592,7 @@ mod tests {
             memory_blob_store(),
         ));
         let seed = service
-            .save_normalized_session(recoverable_store_row())
+            .save_normalized_session_now(recoverable_store_row())
             .await
             .unwrap();
         let id = seed.id().clone();
@@ -40336,7 +40748,7 @@ mod tests {
             | RunningReadStore::HostStore
             | RunningReadStore::SqliteWholeBlob
             | RunningReadStore::SqliteWholeBlobReopened => service
-                .save_normalized_session(recoverable_store_row())
+                .save_normalized_session_now(recoverable_store_row())
                 .await
                 .unwrap(),
         }
@@ -40578,7 +40990,7 @@ mod tests {
                     StopReason::EndTurn,
                 ),
             ));
-            let seed = service.save_normalized_session(large).await.unwrap();
+            let seed = service.save_normalized_session_now(large).await.unwrap();
             let id = seed.id().clone();
             service.create_session(resume_request(seed)).await.unwrap();
             let small = running_read_seed(store, service.as_ref()).await;
@@ -40642,7 +41054,7 @@ mod tests {
             memory_blob_store(),
         );
         let seed = service
-            .save_normalized_session(recoverable_store_row())
+            .save_normalized_session_now(recoverable_store_row())
             .await
             .unwrap();
         let id = seed.id().clone();
@@ -40656,7 +41068,7 @@ mod tests {
             .expect("the committed document");
         moved.push(user_message("another writer's message"));
         let moved = other_writer
-            .save_normalized_session(moved)
+            .save_normalized_session_now(moved)
             .await
             .expect("another writer commits the session's document");
         assert_eq!(
@@ -40732,7 +41144,7 @@ mod tests {
             .with_whole_blob_body_cache_bytes(0),
         );
         let seed = service
-            .save_normalized_session(recoverable_store_row())
+            .save_normalized_session_now(recoverable_store_row())
             .await
             .unwrap();
         let id = seed.id().clone();
@@ -40951,7 +41363,7 @@ mod tests {
         let mut records = Vec::new();
         for _ in 0..3 {
             let session = service
-                .save_normalized_session(recoverable_store_row())
+                .save_normalized_session_now(recoverable_store_row())
                 .await
                 .unwrap();
             let authority = service
@@ -41207,7 +41619,7 @@ mod tests {
             memory_blob_store(),
         ));
         let seed = service
-            .save_normalized_session(recoverable_store_row())
+            .save_normalized_session_now(recoverable_store_row())
             .await
             .unwrap();
         let id = seed.id().clone();
@@ -41223,7 +41635,8 @@ mod tests {
         let mut moved = committed.clone();
         moved.push(user_message("another writer's message"));
         let saving = Arc::clone(&other_writer);
-        let held_save = tokio::spawn(async move { saving.save_normalized_session(moved).await });
+        let held_save =
+            tokio::spawn(async move { saving.save_normalized_session_now(moved).await });
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
             while host.held.load(Ordering::SeqCst) == 0 {
                 tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -41267,7 +41680,7 @@ mod tests {
             memory_blob_store(),
         ));
         let seed = service
-            .save_normalized_session(recoverable_store_row())
+            .save_normalized_session_now(recoverable_store_row())
             .await
             .unwrap();
         let id = seed.id().clone();
@@ -41371,7 +41784,7 @@ mod tests {
             memory_blob_store(),
         ));
         let seed = service
-            .save_normalized_session(recoverable_store_row())
+            .save_normalized_session_now(recoverable_store_row())
             .await
             .unwrap();
         let id = seed.id().clone();
@@ -41481,7 +41894,7 @@ mod tests {
             output_tokens: 34,
             ..Default::default()
         });
-        let seed = service.save_normalized_session(history).await.unwrap();
+        let seed = service.save_normalized_session_now(history).await.unwrap();
         let committed_tokens = seed.total_tokens();
         let committed_messages = seed.messages().len();
         assert_eq!(committed_tokens, 1234);
@@ -41762,7 +42175,7 @@ mod tests {
             memory_blob_store(),
         );
         let committed = service
-            .save_normalized_session(live_context_summary_source())
+            .save_normalized_session_now(live_context_summary_source())
             .await
             .unwrap();
         let id = committed.id().clone();
@@ -41851,7 +42264,7 @@ mod tests {
             memory_blob_store(),
         );
         let committed = service
-            .save_normalized_session(live_context_summary_source())
+            .save_normalized_session_now(live_context_summary_source())
             .await
             .unwrap();
         let id = committed.id().clone();
@@ -41924,7 +42337,7 @@ mod tests {
             memory_blob_store(),
         );
         let committed = service
-            .save_normalized_session(live_context_summary_source())
+            .save_normalized_session_now(live_context_summary_source())
             .await
             .unwrap();
         let id = committed.id().clone();
@@ -44073,7 +44486,7 @@ mod tests {
             ),
         ));
         let committed = service
-            .save_normalized_session(source)
+            .save_normalized_session_now(source)
             .await
             .expect("commit the snapshot");
         let authority = runtime_store
@@ -44357,7 +44770,7 @@ mod tests {
                 ),
             ));
             let committed = service
-                .save_normalized_session(source)
+                .save_normalized_session_now(source)
                 .await
                 .expect("commit the snapshot");
             let authority = runtime_store
@@ -45341,7 +45754,7 @@ mod tests {
             Err(SessionError::NotFound { .. })
         ));
         let unidentified = service
-            .save_normalized_session(Session::new())
+            .save_normalized_session_now(Session::new())
             .await
             .unwrap();
         assert!(matches!(
@@ -45354,7 +45767,7 @@ mod tests {
         archived
             .set_lifecycle_terminal(SessionLifecycleTerminal::Archived)
             .unwrap();
-        let archived = service.save_normalized_session(archived).await.unwrap();
+        let archived = service.save_normalized_session_now(archived).await.unwrap();
         assert!(matches!(
             service
                 .export_live_context_summary_snapshot(archived.id())
@@ -47272,7 +47685,7 @@ mod tests {
             .await;
 
         event_store.fail_appends();
-        let save_result = service.save_normalized_session(incoming).await;
+        let save_result = service.save_normalized_session_now(incoming).await;
         let err = save_result.expect_err("stale prepared rewrite predecessor must fail closed");
         let rendered = err.to_string();
         assert!(
@@ -47356,7 +47769,7 @@ mod tests {
             .await?;
 
         event_store.fail_appends();
-        let save_result = service.save_normalized_session(incoming).await;
+        let save_result = service.save_normalized_session_now(incoming).await;
         let err = save_result.expect_err("committed rewrite must report its pending receipt");
         assert!(
             err.to_string()
@@ -47450,7 +47863,7 @@ mod tests {
         let incoming_revision = incoming.transcript_revision()?;
 
         let saved_runtime = service
-            .save_normalized_session(incoming)
+            .save_normalized_session_now(incoming)
             .await
             .expect("SessionStore projection must not veto RuntimeStore-owned rewrite authority");
 
@@ -53834,7 +54247,7 @@ mod tests {
             match profile {
                 ArchiveHandoffProfile::WholeBlob => {
                     service
-                        .save_normalized_session(session)
+                        .save_normalized_session_now(session)
                         .await
                         .expect("seed committed WholeBlob handoff");
                 }
@@ -56016,7 +56429,7 @@ mod tests {
             .expect("seed runtime_store at the compacted revision");
 
         service
-            .save_normalized_session(compacted)
+            .save_normalized_session_now(compacted)
             .await
             .expect("compacted RuntimeStore body must ignore foreign SessionStore lag");
 
@@ -61091,7 +61504,7 @@ mod tests {
                     .persist_detached_head_canonical_session(session, "visibility fixture")
                     .await
             } else {
-                writer.save_normalized_session(session).await
+                writer.save_normalized_session_now(session).await
             }
             .expect("commit the fixture document");
             committed.push((id, recorded));
@@ -63928,7 +64341,7 @@ mod tests {
         let service = whole_blob_cache_test_service(&runtime_store);
         let mut session = Session::new();
         session.push(Message::User(UserMessage::text("first")));
-        let saved = service.save_normalized_session(session).await.unwrap();
+        let saved = service.save_normalized_session_now(session).await.unwrap();
         let id = saved.id().clone();
         assert!(
             service.cached_whole_blob_body(&id).is_none(),
@@ -63970,7 +64383,7 @@ mod tests {
         // entry rather than leaving a body that can never be served again.
         let mut next = cached.session.as_ref().clone();
         next.push(Message::User(UserMessage::text("second")));
-        service.save_normalized_session(next).await.unwrap();
+        service.save_normalized_session_now(next).await.unwrap();
         assert!(service.cached_whole_blob_body(&id).is_none());
         assert_eq!(service.whole_blob_body_cache_retained_bytes(), 0);
     }
@@ -68780,6 +69193,1997 @@ mod tests {
                 "while the continued run is current and before its own round commit, the \
                  service's tail recovery commits nothing: the tail stands and the steer stays \
                  bound to the run"
+            );
+        }
+    }
+
+    /// The session service's whole-document save across a recovery of its
+    /// runtime's scope in the host store.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod whole_document_save_view_service {
+        use super::*;
+        use meerkat_runtime::store::spi::{SpiRealm, SpiRealmConfig, SpiRuntimeStore};
+
+        const BOUND: std::time::Duration = std::time::Duration::from_secs(20);
+
+        fn set_save_window_hook(
+            service: &PersistentSessionService<DummyBuilder>,
+            hook: Option<SaveWindowHook>,
+        ) {
+            *service
+                .save_window_hook
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+        }
+
+        /// Whether `error` is the answer of a save that a recovery overtook:
+        /// nothing was written, and the call may be repeated.
+        fn overtaken(error: &SessionError) -> bool {
+            matches!(error, SessionError::Busy { .. })
+        }
+
+        /// What stands in for a recovery of the runtime's scope: the adapter
+        /// advances the runtime's writer generation, as its recovery does.
+        async fn recover(adapter: &SpiRuntimeStore, runtime_id: &LogicalRuntimeId) {
+            adapter
+                .advance_runtime_generation_for_test(runtime_id)
+                .await
+                .expect("the adapter advances the generation");
+        }
+
+        /// What a registration's ordinary cold load asks of the store: the
+        /// current generation, which it does not advance.
+        async fn cold_load(adapter: &SpiRuntimeStore, runtime_id: &LogicalRuntimeId) {
+            adapter
+                .open_runtime_generation(runtime_id)
+                .await
+                .expect("the adapter opens the generation")
+                .expect("the adapter keeps generations");
+        }
+
+        /// A session service over the host store adapter with one live
+        /// session. The host accepts every batch and keeps nothing, until a
+        /// row tells it to leave every batch unsettled; the adapter serves
+        /// reads from its own image.
+        struct Rows {
+            service: PersistentSessionService<DummyBuilder>,
+            adapter: Arc<SpiRuntimeStore>,
+            host: Arc<UnsettlingHost>,
+            session_id: SessionId,
+            runtime_id: LogicalRuntimeId,
+        }
+
+        impl Rows {
+            async fn over_the_adapter() -> Self {
+                Self::over(SpiRealmConfig::default()).await
+            }
+
+            /// [`Self::over_the_adapter`] with the realm's configuration.
+            async fn over(config: SpiRealmConfig) -> Self {
+                let host = Arc::new(UnsettlingHost::default());
+                let realm = SpiRealm::open(
+                    Arc::clone(&host) as Arc<dyn meerkat_core::host_store::HostStore>,
+                    config,
+                )
+                .await
+                .expect("the realm opens");
+                let adapter = Arc::new(
+                    SpiRuntimeStore::open(realm)
+                        .await
+                        .expect("the runtime store opens"),
+                );
+                let runtime_store: Arc<dyn RuntimeStore> = Arc::clone(&adapter) as _;
+                let service = PersistentSessionService::new(
+                    DummyBuilder,
+                    4,
+                    Arc::new(MemoryStore::new()),
+                    runtime_store,
+                    memory_blob_store(),
+                );
+                let session_id = service
+                    .create_session(create_request("seed", InitialTurnPolicy::Defer))
+                    .await
+                    .expect("the session is created")
+                    .session_id;
+                let runtime_id = LogicalRuntimeId::for_session(&session_id);
+                Self {
+                    service,
+                    adapter,
+                    host,
+                    session_id,
+                    runtime_id,
+                }
+            }
+
+            /// The committed document's authority, as the store holds it.
+            async fn committed(&self) -> String {
+                let authority = self
+                    .adapter
+                    .load_whole_blob_store_authority(&self.runtime_id)
+                    .await
+                    .expect("the committed authority is read");
+                format!("{authority:?}")
+            }
+
+            /// Recover the runtime's scope once, when a save stands at
+            /// `window`. The flag says whether a save got there.
+            fn recover_once_at(&self, window: SaveWindow) -> Arc<AtomicBool> {
+                self.once_at(window, true)
+            }
+
+            /// Make a registration's ordinary cold load once, when a save
+            /// stands at `window`. The flag says whether a save got there.
+            fn cold_load_once_at(&self, window: SaveWindow) -> Arc<AtomicBool> {
+                self.once_at(window, false)
+            }
+
+            fn once_at(&self, window: SaveWindow, recovery: bool) -> Arc<AtomicBool> {
+                let fired = Arc::new(AtomicBool::new(false));
+                let hook: SaveWindowHook = {
+                    let adapter = Arc::clone(&self.adapter);
+                    let runtime_id = self.runtime_id.clone();
+                    let fired = Arc::clone(&fired);
+                    Arc::new(move |at| {
+                        let adapter = Arc::clone(&adapter);
+                        let runtime_id = runtime_id.clone();
+                        let fired = Arc::clone(&fired);
+                        Box::pin(async move {
+                            if at == window && !fired.swap(true, Ordering::SeqCst) {
+                                if recovery {
+                                    recover(&adapter, &runtime_id).await;
+                                } else {
+                                    cold_load(&adapter, &runtime_id).await;
+                                }
+                            }
+                        })
+                    })
+                };
+                set_save_window_hook(&self.service, Some(hook));
+                fired
+            }
+        }
+
+        /// The control: a registration's ordinary cold load between a save's
+        /// gate and its commit changes nothing. The save commits as it did.
+        #[tokio::test]
+        async fn a_save_overtaken_by_an_ordinary_cold_load_commits_as_before() {
+            for window in [SaveWindow::BeforePlanning, SaveWindow::BeforeCommit] {
+                let rows = Rows::over_the_adapter().await;
+                let fired = rows.cold_load_once_at(window);
+
+                rows.service
+                    .persist_live_session_now(&rows.session_id)
+                    .await
+                    .expect("a save an ordinary cold load overtook lands");
+                assert!(fired.load(Ordering::SeqCst), "the save stood at {window:?}");
+            }
+        }
+
+        /// A recovery of the runtime's scope between a live session's save
+        /// taking its gate and its commit: the save is refused with the
+        /// answer that says "repeat the call", nothing is written, and the
+        /// repeated call is served. At either point of the save: before its
+        /// planning read, and before its commit.
+        #[tokio::test]
+        async fn a_live_sessions_save_overtaken_by_a_recovery_writes_nothing_and_a_repeat_lands() {
+            for window in [SaveWindow::BeforePlanning, SaveWindow::BeforeCommit] {
+                let rows = Rows::over_the_adapter().await;
+                let before = rows.committed().await;
+                let fired = rows.recover_once_at(window);
+
+                let saved = rows
+                    .service
+                    .persist_live_session_now(&rows.session_id)
+                    .await;
+
+                assert!(fired.load(Ordering::SeqCst), "the save stood at {window:?}");
+                let Err(error) = saved else {
+                    panic!(
+                        "a save whose scope was recovered at {window:?} landed: {saved:?}; the \
+                         store held {before} before and holds {} now",
+                        rows.committed().await
+                    );
+                };
+                assert!(
+                    overtaken(&error),
+                    "a save a recovery overtook at {window:?} answers the class a caller \
+                     repeats: {error:?}"
+                );
+                assert_eq!(rows.committed().await, before, "nothing was written");
+
+                set_save_window_hook(&rows.service, None);
+                rows.service
+                    .persist_live_session_now(&rows.session_id)
+                    .await
+                    .expect("the repeated call is served");
+            }
+        }
+
+        /// The same for a save that takes the gate itself, under a turn
+        /// boundary its caller holds.
+        #[tokio::test]
+        async fn a_turn_boundary_save_overtaken_by_a_recovery_writes_nothing_and_a_repeat_lands() {
+            let rows = Rows::over_the_adapter().await;
+            let boundary = rows
+                .service
+                .acquire_runtime_turn_finalization_guard(&rows.session_id)
+                .await;
+            let before = rows.committed().await;
+            let fired = rows.recover_once_at(SaveWindow::BeforePlanning);
+
+            let saved = rows
+                .service
+                .persist_live_session_now_under_runtime_turn_boundary(&rows.session_id)
+                .await;
+
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "the save stood before its planning"
+            );
+            let Err(error) = saved else {
+                panic!(
+                    "a turn-boundary save whose scope was recovered landed: {saved:?}; the store \
+                     held {before} before and holds {} now",
+                    rows.committed().await
+                );
+            };
+            assert!(
+                overtaken(&error),
+                "a save a recovery overtook answers the class a caller repeats: {error:?}"
+            );
+            assert_eq!(rows.committed().await, before, "nothing was written");
+
+            set_save_window_hook(&rows.service, None);
+            rows.service
+                .persist_live_session_now_under_runtime_turn_boundary(&rows.session_id)
+                .await
+                .expect("the repeated call is served");
+            drop(boundary);
+        }
+
+        /// A document that carries a transcript rewrite the store does not
+        /// hold, as a live session's does after a compaction: the store is
+        /// given a document with one answered question, and the document
+        /// returned rewrites that one.
+        async fn a_rewrite_the_store_does_not_hold(rows: &Rows) -> Session {
+            let mut parent = rows
+                .service
+                .load_authoritative_session_base(&rows.session_id)
+                .await
+                .expect("the committed document is read")
+                .expect("the session has a committed document");
+            parent.push(Message::User(UserMessage::text("a question".to_string())));
+            parent.push(Message::BlockAssistant(
+                meerkat_core::BlockAssistantMessage {
+                    blocks: vec![meerkat_core::AssistantBlock::Text {
+                        text: "an answer".to_string(),
+                        meta: None,
+                    }],
+                    stop_reason: Some(StopReason::EndTurn),
+                    identity: meerkat_core::types::TranscriptMessageIdentity::default(),
+                    created_at: meerkat_core::types::message_timestamp_now(),
+                    assistant_message_id: None,
+                },
+            ));
+            let parent = rows
+                .service
+                .save_normalized_session_now(parent)
+                .await
+                .expect("the document to rewrite lands");
+            let parent_revision = parent
+                .transcript_revision()
+                .expect("the document to rewrite has a revision");
+            let replacement = vec![
+                parent.messages()[0].clone(),
+                Message::User(UserMessage::text(
+                    "[Context compacted] a summary".to_string(),
+                )),
+            ];
+            let mut rewritten = parent.clone();
+            rewritten
+                .commit_transcript_rewrite(
+                    TranscriptRewriteSelection::MessageRange {
+                        start: 0,
+                        end: parent.messages().len(),
+                    },
+                    replacement,
+                    TranscriptRewriteReason::new("compaction"),
+                    Some("meerkat-core".to_string()),
+                    Some(parent_revision),
+                )
+                .expect("the rewrite commits");
+            rewritten
+        }
+
+        /// A save of a document that carries a rewrite the store does not
+        /// hold, with a recovery of the runtime's scope once the save stands
+        /// at `window`: the save is refused with the answer a caller
+        /// repeats, nothing is written, and the repeated save lands the
+        /// rewrite.
+        async fn a_rewrite_save_overtaken_at(window: SaveWindow) {
+            let rows = Rows::over_the_adapter().await;
+            let rewritten = a_rewrite_the_store_does_not_hold(&rows).await;
+            let revision = rewritten
+                .transcript_revision()
+                .expect("the rewritten document has a revision");
+            let before = rows.committed().await;
+            let fired = rows.recover_once_at(window);
+
+            let saved = rows
+                .service
+                .save_normalized_session_now(rewritten.clone())
+                .await;
+
+            assert!(fired.load(Ordering::SeqCst), "the save stood at {window:?}");
+            let Err(error) = saved else {
+                panic!(
+                    "a rewrite save whose scope was recovered at {window:?} landed; the store \
+                     held {before} before and holds {} now",
+                    rows.committed().await
+                );
+            };
+            assert!(
+                overtaken(&error),
+                "a rewrite save a recovery overtook at {window:?} answers the class a caller \
+                 repeats: {error:?}"
+            );
+            assert_eq!(rows.committed().await, before, "nothing was written");
+
+            set_save_window_hook(&rows.service, None);
+            let landed = rows
+                .service
+                .save_normalized_session_now(rewritten)
+                .await
+                .expect("the repeated save is served");
+            assert_eq!(
+                landed
+                    .transcript_revision()
+                    .expect("the landed document has a revision"),
+                revision,
+                "the repeated save lands the rewrite"
+            );
+            assert_ne!(rows.committed().await, before, "the rewrite was committed");
+        }
+
+        /// A save whose document carries a transcript rewrite the store does
+        /// not hold commits through a rewrite chain. A recovery between the
+        /// save's planning read and that chain ends the save before the
+        /// chain reads anything.
+        #[tokio::test]
+        async fn a_rewrite_save_overtaken_before_its_chain_writes_nothing_and_a_repeat_lands() {
+            a_rewrite_save_overtaken_at(SaveWindow::RewritePlanned).await;
+        }
+
+        /// A recovery inside the chain, between the chain's read of the
+        /// committed document and its commit: the store refuses the commit
+        /// under the scope's lock, as it refuses the commit of a save
+        /// without a rewrite.
+        #[tokio::test]
+        async fn a_rewrite_save_overtaken_inside_its_chain_writes_nothing_and_a_repeat_lands() {
+            a_rewrite_save_overtaken_at(SaveWindow::RewritePrepared).await;
+        }
+
+        /// The same save with a registration's ordinary cold load once it
+        /// stands at `window`: the save lands the rewrite as it did.
+        async fn a_rewrite_save_across_a_cold_load_at(window: SaveWindow) {
+            let rows = Rows::over_the_adapter().await;
+            let rewritten = a_rewrite_the_store_does_not_hold(&rows).await;
+            let revision = rewritten
+                .transcript_revision()
+                .expect("the rewritten document has a revision");
+            let fired = rows.cold_load_once_at(window);
+
+            let landed = rows
+                .service
+                .save_normalized_session_now(rewritten)
+                .await
+                .expect("a rewrite save an ordinary cold load overtook lands");
+
+            assert!(fired.load(Ordering::SeqCst), "the save stood at {window:?}");
+            assert_eq!(
+                landed
+                    .transcript_revision()
+                    .expect("the landed document has a revision"),
+                revision,
+                "the save lands the rewrite"
+            );
+        }
+
+        /// The control for a rewrite save: a registration's ordinary cold
+        /// load while the save stands in its window changes nothing.
+        #[tokio::test]
+        async fn a_rewrite_save_overtaken_by_an_ordinary_cold_load_commits_as_before() {
+            a_rewrite_save_across_a_cold_load_at(SaveWindow::RewritePlanned).await;
+            a_rewrite_save_across_a_cold_load_at(SaveWindow::RewritePrepared).await;
+        }
+
+        /// A recovery that completes while a save still waits for its gate
+        /// does not refuse it: the save reads its document after the gate,
+        /// so after the recovery.
+        #[tokio::test]
+        async fn a_recovery_before_a_save_holds_its_gate_does_not_refuse_it() {
+            let rows = Rows::over_the_adapter().await;
+            let gate = rows
+                .service
+                .recovery_gate_for_session(&rows.session_id)
+                .await;
+            let held = gate.lock_owned().await;
+            let save = rows.service.persist_live_session_now(&rows.session_id);
+            tokio::pin!(save);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(200), &mut save)
+                    .await
+                    .is_err(),
+                "the save waits for its gate"
+            );
+
+            recover(&rows.adapter, &rows.runtime_id).await;
+            drop(held);
+
+            tokio::time::timeout(BOUND, &mut save)
+                .await
+                .expect("the save ends once its gate is free")
+                .expect("a save that took its gate after the recovery lands");
+        }
+
+        /// A scope the store refuses outright is not a view that a recovery
+        /// overtook. One save's batch stays unsettled past its retry budget
+        /// under a writer that never stops: the session's scope refuses
+        /// every call, nothing recovers it, and the runtime's writer
+        /// generation does not move. A document is then saved through a view
+        /// stamped with that generation. The view and the store both refuse
+        /// the runtime, so the save keeps the scope's own refusal, typed. It
+        /// is not told to repeat, which a caller that holds its document
+        /// would do for as long as the scope refuses; a path that reads the
+        /// store before it saves meets the refusal at that read.
+        #[tokio::test(start_paused = true)]
+        async fn a_save_on_a_scope_the_store_refuses_outright_keeps_the_scopes_refusal() {
+            let rows = Rows::over(SpiRealmConfig {
+                commit_retry_budget: std::time::Duration::from_secs(2),
+                ..SpiRealmConfig::default()
+            })
+            .await;
+            let document = rows
+                .service
+                .export_session_with_labels(&rows.session_id)
+                .await
+                .expect("the live session's document");
+            rows.host.unsettle.store(true, Ordering::SeqCst);
+            let unsettled = rows
+                .service
+                .persist_live_session_now(&rows.session_id)
+                .await;
+            assert!(
+                unsettled.is_err(),
+                "a save whose batch stays unsettled past its retry budget does not land: \
+                 {unsettled:?}"
+            );
+            assert!(
+                rows.adapter.refuses_runtime_until_reopen(&rows.runtime_id),
+                "the session's scope refuses its calls, and nothing recovered it"
+            );
+
+            let view = rows.service.save_view(&rows.session_id);
+            assert!(view.stamped, "the adapter keeps writer generations");
+            let error = match rows.service.save_normalized_session(document, &view).await {
+                Ok(_) => panic!("a save on a scope the store refuses landed"),
+                Err(error) => error,
+            };
+            assert!(
+                !overtaken(&error),
+                "a save on a scope the store refuses outright is not told to repeat: {error:?}"
+            );
+            let SessionError::Store(source) = &error else {
+                panic!("the save answers the scope's refusal as a store error: {error:?}");
+            };
+            assert!(
+                source
+                    .downcast_ref::<RuntimeStoreError>()
+                    .is_some_and(RuntimeStoreError::is_poisoned_scope_refusal),
+                "the source is the poisoned scope's typed refusal: {source:?}"
+            );
+        }
+
+        /// A store that keeps no writer generations: the save lands as it
+        /// did, whatever is asked of the store while it stands in its window.
+        #[tokio::test]
+        async fn a_save_on_a_store_without_generations_lands_as_before() {
+            let runtime_store: Arc<dyn RuntimeStore> = Arc::new(InMemoryRuntimeStore::new());
+            let service = PersistentSessionService::new(
+                DummyBuilder,
+                4,
+                Arc::new(MemoryStore::new()),
+                Arc::clone(&runtime_store),
+                memory_blob_store(),
+            );
+            let session_id = service
+                .create_session(create_request("seed", InitialTurnPolicy::Defer))
+                .await
+                .expect("the session is created")
+                .session_id;
+            let runtime_id = LogicalRuntimeId::for_session(&session_id);
+            let answered_none = Arc::new(AtomicBool::new(false));
+            let hook: SaveWindowHook = {
+                let answered_none = Arc::clone(&answered_none);
+                Arc::new(move |at| {
+                    let runtime_store = Arc::clone(&runtime_store);
+                    let runtime_id = runtime_id.clone();
+                    let answered_none = Arc::clone(&answered_none);
+                    Box::pin(async move {
+                        if at == SaveWindow::BeforePlanning {
+                            let opened = runtime_store
+                                .open_runtime_generation(&runtime_id)
+                                .await
+                                .expect("the store answers");
+                            answered_none.store(opened.is_none(), Ordering::SeqCst);
+                        }
+                    })
+                })
+            };
+            set_save_window_hook(&service, Some(hook));
+
+            service
+                .persist_live_session_now(&session_id)
+                .await
+                .expect("the save lands");
+            assert!(
+                answered_none.load(Ordering::SeqCst),
+                "the store keeps no generations"
+            );
+        }
+
+        /// A write fence that is always current: it runs the write it is
+        /// handed and answers that it was applied.
+        struct CurrentFence;
+
+        impl meerkat_runtime::store::RuntimeStoreWriteFence for CurrentFence {
+            fn execute_if_current(
+                &self,
+                operation: Box<dyn FnOnce() -> Result<(), RuntimeStoreError> + '_>,
+            ) -> Result<meerkat_runtime::store::RuntimeStoreWriteFenceOutcome, RuntimeStoreError>
+            {
+                operation()?;
+                Ok(meerkat_runtime::store::RuntimeStoreWriteFenceOutcome::Applied)
+            }
+        }
+
+        /// The fenced arm of the save: a recovery between the save's view
+        /// and its fenced commit refuses it with the answer a caller
+        /// repeats, nothing is written, and the repeated save is served.
+        #[tokio::test]
+        async fn a_fenced_save_overtaken_by_a_recovery_writes_nothing_and_a_repeat_lands() {
+            let rows = Rows::over_the_adapter().await;
+            let document = rows
+                .service
+                .export_live_session(&rows.session_id)
+                .await
+                .expect("the live session is exported");
+            let before = rows.committed().await;
+            let view = rows.service.save_view(&rows.session_id);
+            let fired = rows.recover_once_at(SaveWindow::BeforeCommit);
+
+            let saved = rows
+                .service
+                .save_normalized_session_with_write_fence(
+                    document.clone(),
+                    Some(Arc::new(CurrentFence)),
+                    &view,
+                )
+                .await;
+
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "the save stood before its commit"
+            );
+            let Err(error) = saved else {
+                panic!(
+                    "a fenced save whose scope was recovered landed; the store held {before} \
+                     before and holds {} now",
+                    rows.committed().await
+                );
+            };
+            assert!(
+                overtaken(&error),
+                "a fenced save a recovery overtook answers the class a caller repeats: {error:?}"
+            );
+            assert_eq!(rows.committed().await, before, "nothing was written");
+
+            set_save_window_hook(&rows.service, None);
+            let view = rows.service.save_view(&rows.session_id);
+            rows.service
+                .save_normalized_session_with_write_fence(
+                    document,
+                    Some(Arc::new(CurrentFence)),
+                    &view,
+                )
+                .await
+                .expect("the repeated fenced save is served");
+        }
+
+        /// The save of a transcript projection materialized from replay,
+        /// which has a commit of its own: a recovery between its view and
+        /// that commit refuses it with the answer a caller repeats, nothing
+        /// is written, and the repeated save is served.
+        #[tokio::test]
+        async fn a_replayed_projections_save_overtaken_by_a_recovery_writes_nothing_and_a_repeat_lands()
+         {
+            let rows = Rows::over_the_adapter().await;
+            let document = rows
+                .service
+                .export_live_session(&rows.session_id)
+                .await
+                .expect("the live session is exported");
+            let before = rows.committed().await;
+            let view = rows.service.save_view(&rows.session_id);
+            let fired = rows.recover_once_at(SaveWindow::BeforeCommit);
+
+            let saved = rows
+                .service
+                .persist_replayed_transcript_projection_for_mutation(&document, &view)
+                .await;
+
+            assert!(
+                fired.load(Ordering::SeqCst),
+                "the save stood before its commit"
+            );
+            let Err(error) = saved else {
+                panic!(
+                    "a replayed projection's save whose scope was recovered landed; the store \
+                     held {before} before and holds {} now",
+                    rows.committed().await
+                );
+            };
+            assert!(
+                overtaken(&error),
+                "a replayed projection's save a recovery overtook answers the class a caller \
+                 repeats: {error:?}"
+            );
+            assert_eq!(rows.committed().await, before, "nothing was written");
+
+            set_save_window_hook(&rows.service, None);
+            let view = rows.service.save_view(&rows.session_id);
+            rows.service
+                .persist_replayed_transcript_projection_for_mutation(&document, &view)
+                .await
+                .expect("the repeated save is served");
+        }
+
+        /// The row a live session holds from before an interruption and the
+        /// store does not: a system message the actor took and no save
+        /// committed, as a turn whose commit never landed leaves its rows in
+        /// the actor.
+        const ONLY_THE_ACTOR_HELD: &str = "a row only the actor held";
+
+        fn notice(text: &str, key: &str) -> AppendSystemContextRequest {
+            AppendSystemContextRequest {
+                content: meerkat_core::lifecycle::run_primitive::CoreRenderable::text(
+                    text.to_string(),
+                ),
+                source: Some("test".to_string()),
+                idempotency_key: Some(key.to_string()),
+            }
+        }
+
+        /// Whether the committed document of `id` holds a system message
+        /// `text`.
+        async fn committed_holds(
+            service: &PersistentSessionService<DummyBuilder>,
+            id: &SessionId,
+            text: &str,
+        ) -> bool {
+            service
+                .load_authoritative_session(id)
+                .await
+                .expect("the committed document is read")
+                .expect("the session is committed")
+                .messages()
+                .iter()
+                .any(|message| matches!(message, Message::System(system) if system.content == text))
+        }
+
+        /// Whether a live actor of `id` holds a system message `text`:
+        /// `false` when the session has no live actor.
+        async fn a_live_actor_holds(
+            service: &PersistentSessionService<DummyBuilder>,
+            id: &SessionId,
+            text: &str,
+        ) -> bool {
+            match service.inner.export_session(id).await {
+                Ok(live) => live.messages().iter().any(
+                    |message| matches!(message, Message::System(system) if system.content == text),
+                ),
+                Err(SessionError::NotFound { .. }) => false,
+                Err(error) => panic!("the live session is read: {error}"),
+            }
+        }
+
+        /// Give the live actor of `id` one row the store does not hold.
+        async fn leave_the_actor_ahead(
+            service: &PersistentSessionService<DummyBuilder>,
+            id: &SessionId,
+        ) {
+            service
+                .inner
+                .append_system_message_control(id, notice(ONLY_THE_ACTOR_HELD, "only-the-actor"))
+                .await
+                .expect("the actor takes the row");
+            assert!(
+                a_live_actor_holds(service, id, ONLY_THE_ACTOR_HELD).await,
+                "the actor holds the row"
+            );
+            assert!(
+                !committed_holds(service, id, ONLY_THE_ACTOR_HELD).await,
+                "the store does not hold the actor's row"
+            );
+        }
+
+        impl Rows {
+            /// A live session whose actor is one row ahead of the store, and
+            /// then a recovery of the runtime's scope: the store serves what
+            /// it holds, and the actor is from before the recovery.
+            async fn with_an_actor_from_before_a_recovery() -> Self {
+                let rows = Self::over_the_adapter().await;
+                leave_the_actor_ahead(&rows.service, &rows.session_id).await;
+                recover(&rows.adapter, &rows.runtime_id).await;
+                rows
+            }
+        }
+
+        /// A system context append that finds a live session from before a
+        /// recovery of its scope commits the append and not the row that only
+        /// that actor held: the control is applied to what the store holds.
+        #[tokio::test]
+        async fn a_system_context_append_after_a_recovery_writes_no_row_only_the_actor_held() {
+            let rows = Rows::with_an_actor_from_before_a_recovery().await;
+
+            let appended = rows
+                .service
+                .append_system_context(
+                    &rows.session_id,
+                    notice("a notice after the recovery", "after"),
+                )
+                .await
+                .expect("the append is served");
+            assert_eq!(
+                appended.status,
+                meerkat_core::AppendSystemContextStatus::Applied
+            );
+
+            assert!(
+                committed_holds(
+                    &rows.service,
+                    &rows.session_id,
+                    "a notice after the recovery"
+                )
+                .await,
+                "the append is committed"
+            );
+            assert!(
+                !committed_holds(&rows.service, &rows.session_id, ONLY_THE_ACTOR_HELD).await,
+                "the append committed a row that only the actor from before the recovery held"
+            );
+        }
+
+        /// The same for an operator instruction write.
+        #[tokio::test]
+        async fn an_operator_instruction_after_a_recovery_writes_no_row_only_the_actor_held() {
+            let Rows {
+                service,
+                session_id,
+                ..
+            } = Rows::with_an_actor_from_before_a_recovery().await;
+            let service = Arc::new(service);
+
+            let receipt =
+                meerkat_core::service::SessionServiceInstructionExt::set_session_instruction(
+                    Arc::clone(&service),
+                    &session_id,
+                    meerkat_core::SessionInstructionWrite {
+                        slot: meerkat_core::InstructionSlot {
+                            namespace: InstructionNamespace::new("app.example").unwrap(),
+                            key: InstructionKey::new("tone").unwrap(),
+                        },
+                        revision: meerkat_core::InstructionRevision::new(1).unwrap(),
+                        change: meerkat_core::SessionInstructionChange::Activate {
+                            body: "Answer formally.".to_string(),
+                            content_sha256: None,
+                        },
+                    },
+                )
+                .await
+                .expect("the write is recorded");
+            assert_eq!(
+                receipt.disposition,
+                meerkat_core::InstructionWriteDisposition::Recorded
+            );
+
+            let stored = service
+                .load_authoritative_session(&session_id)
+                .await
+                .expect("the committed document is read")
+                .expect("the session is committed");
+            assert!(
+                stored
+                    .instruction_target_state()
+                    .expect("the target reads typed")
+                    .is_some(),
+                "the write is committed"
+            );
+            assert!(
+                !committed_holds(&service, &session_id, ONLY_THE_ACTOR_HELD).await,
+                "the write committed a row that only the actor from before the recovery held"
+            );
+        }
+
+        /// The same for an instruction activation, which is committed under
+        /// the turn boundary its caller holds and needs a live session: it
+        /// is applied to the actor once the actor holds what the store
+        /// holds.
+        #[tokio::test]
+        async fn an_instruction_activation_after_a_recovery_writes_no_row_only_the_actor_held() {
+            let rows = Rows::with_an_actor_from_before_a_recovery().await;
+            let boundary = rows
+                .service
+                .acquire_runtime_turn_finalization_guard(&rows.session_id)
+                .await;
+
+            let activated = rows
+                .service
+                .activate_instruction_under_runtime_turn_boundary(
+                    &rows.session_id,
+                    test_instruction_activation_request(),
+                    None,
+                )
+                .await;
+            drop(boundary);
+
+            assert!(
+                matches!(activated, Ok(InstructionActivationMutation::Appended(_))),
+                "the activation is committed: {activated:?}"
+            );
+            assert!(
+                !committed_holds(&rows.service, &rows.session_id, ONLY_THE_ACTOR_HELD).await,
+                "the activation committed a row that only the actor from before the recovery \
+                 held: {activated:?}"
+            );
+        }
+
+        /// Staged tool results are written into the committed document's own
+        /// transcript, so no row of the actor's reaches the store with them:
+        /// what this path takes from the live actor is its deferred turn
+        /// state. An actor from before a recovery is brought to what the
+        /// store holds, or dropped, before that state is taken.
+        #[tokio::test]
+        async fn staged_tool_results_after_a_recovery_find_no_actor_from_before_it() {
+            let rows = Rows::with_an_actor_from_before_a_recovery().await;
+
+            let staged = rows
+                .service
+                .stage_tool_results(
+                    &rows.session_id,
+                    StageToolResultsRequest {
+                        results: vec![ToolResult::new(
+                            "tool-call-1".to_string(),
+                            "callback result".to_string(),
+                            false,
+                        )],
+                    },
+                )
+                .await
+                .expect("the results are staged");
+            assert_eq!(staged.accepted_result_count, 1);
+
+            assert!(
+                !committed_holds(&rows.service, &rows.session_id, ONLY_THE_ACTOR_HELD).await,
+                "the staging committed a row that only the actor from before the recovery held"
+            );
+            assert!(
+                !a_live_actor_holds(&rows.service, &rows.session_id, ONLY_THE_ACTOR_HELD).await,
+                "the staging took its deferred turn state from a live actor that still holds \
+                 what the store does not"
+            );
+        }
+
+        /// A store that keeps no writer generations is left as it was: a
+        /// control applied to a live session commits the actor's document as
+        /// the actor holds it.
+        #[tokio::test]
+        async fn a_control_on_a_store_without_generations_commits_the_actors_document_as_before() {
+            let service = PersistentSessionService::new(
+                DummyBuilder,
+                4,
+                Arc::new(MemoryStore::new()),
+                Arc::new(InMemoryRuntimeStore::new()),
+                memory_blob_store(),
+            );
+            let session_id = service
+                .create_session(create_request("seed", InitialTurnPolicy::Defer))
+                .await
+                .expect("the session is created")
+                .session_id;
+            leave_the_actor_ahead(&service, &session_id).await;
+
+            service
+                .append_system_context(&session_id, notice("a notice", "after"))
+                .await
+                .expect("the append is served");
+
+            assert!(
+                committed_holds(&service, &session_id, ONLY_THE_ACTOR_HELD).await,
+                "on a store without generations the actor's document is committed as it stands"
+            );
+        }
+    }
+
+    /// A read of a session whose runtime scope the host store refuses keeps
+    /// the store's own refusal, typed (`SessionError::Store`), through the
+    /// session service: the caller above asks the store's predicate of it
+    /// and decides. Written into an internal error's text, as these reads
+    /// had it, the refusal was a fault to every caller.
+    ///
+    /// The rows run the session service over the host store adapter. They
+    /// poison the session's runtime scope while the writer keeps its fence:
+    /// the host refuses the batch of one write to the scope, after the
+    /// adapter's memory changed. The session is dormant: committed, and its
+    /// live actor discarded. The host under the adapter keeps nothing, so
+    /// the rows hold what a read answers while the scope is refused, and not
+    /// what it answers once the store has recovered the scope.
+    #[cfg(not(target_arch = "wasm32"))]
+    mod refused_scope_reads_stay_typed {
+        use super::*;
+        use meerkat_runtime::store::spi::{SpiRealm, SpiRealmConfig, SpiRuntimeStore};
+
+        /// A session service over the host store adapter with one dormant
+        /// session.
+        struct Dormant {
+            service: PersistentSessionService<DummyBuilder>,
+            adapter: Arc<SpiRuntimeStore>,
+            host: Arc<UnsettlingHost>,
+            session_id: SessionId,
+            runtime_id: LogicalRuntimeId,
+            /// The session's document as its live actor held it.
+            document: Session,
+        }
+
+        impl Dormant {
+            async fn over_the_adapter() -> Self {
+                let host = Arc::new(UnsettlingHost::default());
+                let realm = SpiRealm::open(
+                    Arc::clone(&host) as Arc<dyn meerkat_core::host_store::HostStore>,
+                    SpiRealmConfig::default(),
+                )
+                .await
+                .expect("the realm opens");
+                let adapter = Arc::new(
+                    SpiRuntimeStore::open(realm)
+                        .await
+                        .expect("the runtime store opens"),
+                );
+                let runtime_store: Arc<dyn RuntimeStore> = Arc::clone(&adapter) as _;
+                let service = PersistentSessionService::new(
+                    DummyBuilder,
+                    4,
+                    Arc::new(MemoryStore::new()),
+                    runtime_store,
+                    memory_blob_store(),
+                );
+                let session_id = service
+                    .create_session(create_request("seed", InitialTurnPolicy::Defer))
+                    .await
+                    .expect("the session is created")
+                    .session_id;
+                service
+                    .persist_live_session_now(&session_id)
+                    .await
+                    .expect("the session's document is committed");
+                let document = service
+                    .export_session_with_labels(&session_id)
+                    .await
+                    .expect("the live session's document");
+                service
+                    .discard_live_session(&session_id)
+                    .await
+                    .expect("the live actor is discarded");
+                let runtime_id = LogicalRuntimeId::for_session(&session_id);
+                Self {
+                    service,
+                    adapter,
+                    host,
+                    session_id,
+                    runtime_id,
+                    document,
+                }
+            }
+
+            /// Poison the session's runtime scope while the writer keeps its
+            /// fence: the host refuses the batch of one write to the scope,
+            /// after the adapter's memory changed.
+            async fn poison(&self) {
+                self.host.refused_commits.store(1, Ordering::SeqCst);
+                let written = self
+                    .adapter
+                    .compare_and_swap_runtime_delivery_authority(
+                        &self.runtime_id,
+                        None,
+                        meerkat_runtime::store::RuntimeDeliveryAuthorityRecord::from_parts(
+                            1,
+                            br#"{"state":1}"#.to_vec(),
+                        ),
+                        None,
+                    )
+                    .await;
+                assert!(
+                    written.is_err(),
+                    "the write whose batch the host refused was answered as written"
+                );
+                assert_eq!(
+                    self.host.refused_commits.load(Ordering::SeqCst),
+                    0,
+                    "the host's refusal was not spent on the write's batch"
+                );
+                assert!(
+                    self.adapter.refuses_runtime_until_reopen(&self.runtime_id),
+                    "the adapter does not refuse the session's runtime scope"
+                );
+            }
+        }
+
+        /// Whether `error` carries the store's own refusal of a poisoned
+        /// scope, typed.
+        fn the_stores_refusal(error: &SessionError) -> bool {
+            matches!(
+                error,
+                SessionError::Store(source)
+                    if source
+                        .downcast_ref::<RuntimeStoreError>()
+                        .is_some_and(RuntimeStoreError::is_poisoned_scope_refusal)
+            )
+        }
+
+        /// The preparation of a resume reads the session's resume authority
+        /// first. A caller that wakes a dormant session meets the store's
+        /// refusal there.
+        #[tokio::test]
+        async fn a_resume_preparation_on_a_refused_scope_answers_the_stores_refusal() {
+            let rows = Dormant::over_the_adapter().await;
+            if let Err(error) = rows
+                .service
+                .prepare_committed_boundary_resume(&rows.session_id)
+                .await
+            {
+                panic!("the preparation is not served before the scope is refused: {error:?}");
+            }
+            rows.poison().await;
+
+            let error = match rows
+                .service
+                .prepare_committed_boundary_resume(&rows.session_id)
+                .await
+            {
+                Ok(_) => panic!("a resume was prepared on a scope the store refuses"),
+                Err(error) => error,
+            };
+            assert!(
+                the_stores_refusal(&error),
+                "the preparation answered something other than the store's refusal: {error:?}"
+            );
+        }
+
+        /// The observation of a session's durable source reads no body. It
+        /// guards every mutation of a live session and answers the surfaces
+        /// whether a committed session exists.
+        #[tokio::test]
+        async fn a_durable_source_observation_on_a_refused_scope_answers_the_stores_refusal() {
+            let rows = Dormant::over_the_adapter().await;
+            let before = rows
+                .service
+                .observe_live_durable_source(&rows.session_id)
+                .await
+                .expect("the observation is served before the scope is refused");
+            assert!(
+                matches!(
+                    before,
+                    crate::LiveDurableSourceObservation::Committed { .. }
+                ),
+                "the dormant session does not read as committed: {before:?}"
+            );
+            rows.poison().await;
+
+            let error = rows
+                .service
+                .observe_live_durable_source(&rows.session_id)
+                .await
+                .expect_err("an observation on a scope the store refuses was served");
+            assert!(
+                the_stores_refusal(&error),
+                "the observation answered something other than the store's refusal: {error:?}"
+            );
+        }
+
+        /// The metadata of the committed document, read without its
+        /// transcript, and the build state it records: what a restore reads
+        /// of a session before it builds one.
+        #[tokio::test]
+        async fn a_committed_metadata_read_on_a_refused_scope_answers_the_stores_refusal() {
+            let rows = Dormant::over_the_adapter().await;
+            let before = rows
+                .service
+                .load_authoritative_session_metadata(&rows.session_id)
+                .await
+                .expect("the metadata is served before the scope is refused");
+            assert!(
+                before.is_some(),
+                "the dormant session has no committed metadata"
+            );
+            rows.poison().await;
+
+            let error = match rows
+                .service
+                .load_authoritative_session_metadata(&rows.session_id)
+                .await
+            {
+                Ok(_) => panic!("the metadata of a scope the store refuses was served"),
+                Err(error) => error,
+            };
+            assert!(
+                the_stores_refusal(&error),
+                "the metadata read answered something other than the store's refusal: {error:?}"
+            );
+            let error = match rows
+                .service
+                .load_authoritative_session_build_state(&rows.session_id)
+                .await
+            {
+                Ok(_) => panic!("the build state of a scope the store refuses was served"),
+                Err(error) => error,
+            };
+            assert!(
+                the_stores_refusal(&error),
+                "the build state read answered something other than the store's refusal: \
+                 {error:?}"
+            );
+        }
+
+        /// A surface that seats a dormant session asks first whether the
+        /// store holds committed authority for it: the first store read of
+        /// that path.
+        #[tokio::test]
+        async fn an_actor_seed_on_a_refused_scope_answers_the_stores_refusal() {
+            let rows = Dormant::over_the_adapter().await;
+            let request = resume_request(rows.document.clone());
+            if let Err(error) = rows.service.prepare_actor_session_seed(&request).await {
+                panic!("the seed is not prepared before the scope is refused: {error:?}");
+            }
+            rows.poison().await;
+
+            let error = match rows.service.prepare_actor_session_seed(&request).await {
+                Ok(_) => panic!("an actor seed was prepared on a scope the store refuses"),
+                Err(error) => error,
+            };
+            assert!(
+                the_stores_refusal(&error),
+                "the seed answered something other than the store's refusal: {error:?}"
+            );
+        }
+
+        /// Every resume runs the durable-tail recovery after its first
+        /// observation. A refusal the recovery meets, the adapter's own here,
+        /// keeps its type through the service's mapping of a recovery
+        /// failure; a failure that is not a refusal stays the internal error
+        /// it was.
+        #[tokio::test]
+        async fn a_recovery_that_meets_the_stores_refusal_answers_it() {
+            use meerkat_runtime::recovery::DurableTailRecoveryError;
+
+            let rows = Dormant::over_the_adapter().await;
+            rows.poison().await;
+            let refusal = match rows
+                .adapter
+                .load_session_resume_observation(&rows.runtime_id)
+                .await
+            {
+                Ok(_) => panic!("the adapter served a read of the scope it refuses"),
+                Err(refusal) => refusal,
+            };
+
+            let mapped =
+                PersistentSessionService::<DummyBuilder>::store_owned_durable_tail_recovery_error(
+                    &rows.session_id,
+                    DurableTailRecoveryError::Store(refusal),
+                );
+            assert!(
+                the_stores_refusal(&mapped),
+                "a recovery's refusal was answered as something else: {mapped:?}"
+            );
+
+            let other =
+                PersistentSessionService::<DummyBuilder>::store_owned_durable_tail_recovery_error(
+                    &rows.session_id,
+                    DurableTailRecoveryError::Store(RuntimeStoreError::ReadFailed(
+                        "other".to_string(),
+                    )),
+                );
+            assert!(
+                matches!(other, SessionError::Agent(AgentError::InternalError(_))),
+                "a recovery failure that is not a refusal changed its class: {other:?}"
+            );
+        }
+
+        /// A read of the store that a row can arm.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Read {
+            CatalogEntry,
+            CatalogListing,
+            MachineLifecycle,
+            BoundaryAuthority,
+            ResumeObservation,
+            WholeBlobMetadata,
+            WholeBlobSnapshot,
+            WholeBlobTail,
+            HeadCanonicalTail,
+            CompactionOutbox,
+        }
+
+        /// What the armed read answers.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Answer {
+            /// What the store holds.
+            Served,
+            /// The refusal of a poisoned scope, as the host store adapter
+            /// answers a read of one.
+            Refused,
+            /// A failure that is not a refusal.
+            Failed,
+        }
+
+        /// The scope the armed read's refusal names.
+        const REFUSED_SCOPE: &str = "rt:the-row-refuses-this-scope";
+
+        /// An in-memory runtime store with one read armed: from a call of
+        /// that read the row names, it answers a refusal or a failure, and
+        /// every other call is the store's own. It reports the profile a row
+        /// gives it, so that a row reaches the reads the service makes of a
+        /// HeadCanonical store; it holds no HeadCanonical session.
+        struct RefusingReads {
+            inner: InMemoryRuntimeStore,
+            /// The armed read, its answer, and the call of it, counted from
+            /// one, from which the answer is given.
+            armed: std::sync::Mutex<(Read, Answer, usize)>,
+            /// How often the armed read was called since it was armed.
+            calls: AtomicUsize,
+            profile: std::sync::Mutex<RuntimeSessionPersistenceProfile>,
+            /// Whether the store answers the metadata-only read of a
+            /// WholeBlob document as unsupported, as a store without that
+            /// read does: the service then reads the whole snapshot.
+            metadata_read_unsupported: AtomicBool,
+        }
+
+        impl RefusingReads {
+            fn new() -> Self {
+                Self {
+                    inner: InMemoryRuntimeStore::new(),
+                    armed: std::sync::Mutex::new((Read::CatalogEntry, Answer::Served, 1)),
+                    calls: AtomicUsize::new(0),
+                    profile: std::sync::Mutex::new(RuntimeSessionPersistenceProfile::WholeBlobV1),
+                    metadata_read_unsupported: AtomicBool::new(false),
+                }
+            }
+
+            fn arm(&self, read: Read, answer: Answer) {
+                self.arm_from(read, answer, 1);
+            }
+
+            /// Arm `read` to give `answer` from its `call`th call on, the
+            /// earlier ones served.
+            fn arm_from(&self, read: Read, answer: Answer, call: usize) {
+                *self
+                    .armed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = (read, answer, call);
+                self.calls.store(0, Ordering::SeqCst);
+            }
+
+            /// How often the armed read was called since it was armed.
+            fn calls(&self) -> usize {
+                self.calls.load(Ordering::SeqCst)
+            }
+
+            fn report(&self, profile: RuntimeSessionPersistenceProfile) {
+                *self
+                    .profile
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = profile;
+            }
+
+            /// What `read` answers before the store is asked.
+            fn answer(&self, read: Read) -> Result<(), RuntimeStoreError> {
+                let (armed, answer, from) = *self
+                    .armed
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if armed != read {
+                    return Ok(());
+                }
+                let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+                if call < from {
+                    return Ok(());
+                }
+                match answer {
+                    Answer::Served => Ok(()),
+                    Answer::Refused => Err(meerkat_runtime::store::spi::SpiError::ScopePoisoned {
+                        scope: REFUSED_SCOPE.to_string(),
+                        cause: "the row refuses this read".to_string(),
+                    }
+                    .into_read()),
+                    Answer::Failed => Err(RuntimeStoreError::ReadFailed(
+                        "the row fails this read".to_string(),
+                    )),
+                }
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl RuntimeStore for RefusingReads {
+            fn session_authority_ops(
+                &self,
+            ) -> &dyn meerkat_runtime::store::RuntimeSessionAuthorityOps {
+                self.inner.session_authority_ops()
+            }
+
+            fn session_persistence_profile(&self) -> RuntimeSessionPersistenceProfile {
+                *self
+                    .profile
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            }
+
+            fn supports_compaction_projection_outbox(&self) -> bool {
+                true
+            }
+
+            async fn load_session_boundary_authority(
+                &self,
+                runtime_id: &LogicalRuntimeId,
+            ) -> Result<Option<RuntimeSessionAuthority>, RuntimeStoreError> {
+                self.answer(Read::BoundaryAuthority)?;
+                self.inner.load_session_boundary_authority(runtime_id).await
+            }
+
+            async fn load_session_resume_observation(
+                &self,
+                runtime_id: &LogicalRuntimeId,
+            ) -> Result<meerkat_runtime::store::RuntimeSessionResumeObservation, RuntimeStoreError>
+            {
+                self.answer(Read::ResumeObservation)?;
+                self.inner.load_session_resume_observation(runtime_id).await
+            }
+
+            async fn load_committed_whole_blob_metadata(
+                &self,
+                runtime_id: &LogicalRuntimeId,
+            ) -> Result<Option<meerkat_runtime::store::CommittedWholeBlobMetadata>, RuntimeStoreError>
+            {
+                if self.metadata_read_unsupported.load(Ordering::SeqCst) {
+                    return Err(RuntimeStoreError::Unsupported(
+                        "load_committed_whole_blob_metadata".to_string(),
+                    ));
+                }
+                self.answer(Read::WholeBlobMetadata)?;
+                self.inner
+                    .load_committed_whole_blob_metadata(runtime_id)
+                    .await
+            }
+
+            async fn load_runtime_session_catalog_entry(
+                &self,
+                runtime_id: &LogicalRuntimeId,
+            ) -> Result<Option<meerkat_runtime::store::RuntimeSessionCatalogEntry>, RuntimeStoreError>
+            {
+                self.answer(Read::CatalogEntry)?;
+                self.inner
+                    .load_runtime_session_catalog_entry(runtime_id)
+                    .await
+            }
+
+            async fn list_runtime_session_catalog_entries(
+                &self,
+                filter: SessionFilter,
+            ) -> Result<Vec<meerkat_runtime::store::RuntimeSessionCatalogEntry>, RuntimeStoreError>
+            {
+                self.answer(Read::CatalogListing)?;
+                self.inner
+                    .list_runtime_session_catalog_entries(filter)
+                    .await
+            }
+
+            async fn load_whole_blob_provisional_tail(
+                &self,
+                runtime_id: &LogicalRuntimeId,
+            ) -> Result<
+                Option<meerkat_runtime::store::CommittedWholeBlobProvisionalTail>,
+                RuntimeStoreError,
+            > {
+                self.answer(Read::WholeBlobTail)?;
+                self.inner
+                    .load_whole_blob_provisional_tail(runtime_id)
+                    .await
+            }
+
+            async fn load_head_canonical_provisional_tail(
+                &self,
+                _runtime_id: &LogicalRuntimeId,
+            ) -> Result<Option<HeadCanonicalProvisionalTailAuthority>, RuntimeStoreError>
+            {
+                self.answer(Read::HeadCanonicalTail)?;
+                Ok(None)
+            }
+
+            async fn load_pending_compaction_projections(
+                &self,
+                _runtime_id: &LogicalRuntimeId,
+            ) -> Result<Vec<meerkat_core::CompactionProjectionIntent>, RuntimeStoreError>
+            {
+                self.answer(Read::CompactionOutbox)?;
+                Ok(Vec::new())
+            }
+
+            async fn load_machine_lifecycle_record(
+                &self,
+                runtime_id: &LogicalRuntimeId,
+            ) -> Result<Option<Vec<u8>>, RuntimeStoreError> {
+                self.answer(Read::MachineLifecycle)?;
+                self.inner.load_machine_lifecycle_record(runtime_id).await
+            }
+
+            async fn commit_prepared_session_boundary(
+                &self,
+                runtime_id: &LogicalRuntimeId,
+                request: meerkat_runtime::PreparedRuntimeSessionCommit,
+            ) -> Result<meerkat_runtime::store::PreparedRuntimeSessionCommitResult, RuntimeStoreError>
+            {
+                self.inner
+                    .commit_prepared_session_boundary(runtime_id, request)
+                    .await
+            }
+
+            async fn commit_session_snapshot(
+                &self,
+                runtime_id: &LogicalRuntimeId,
+                session_delta: SerializedSessionSnapshot,
+            ) -> Result<(), RuntimeStoreError> {
+                self.inner
+                    .commit_session_snapshot(runtime_id, session_delta)
+                    .await
+            }
+
+            async fn commit_prepared_whole_blob_rewrite_boundary(
+                &self,
+                runtime_id: &LogicalRuntimeId,
+                boundary: meerkat_runtime::store::PreparedWholeBlobRewriteStoreParts,
+            ) -> Result<WholeBlobStoreAuthority, RuntimeStoreError> {
+                self.inner
+                    .commit_prepared_whole_blob_rewrite_boundary(runtime_id, boundary)
+                    .await
+            }
+
+            async fn atomic_apply(
+                &self,
+                runtime_id: &LogicalRuntimeId,
+                session_delta: Option<SerializedSessionSnapshot>,
+                receipt: meerkat_core::lifecycle::RunBoundaryReceipt,
+                input_updates: Vec<InputStatePersistenceRecord>,
+                session_store_key: Option<SessionId>,
+            ) -> Result<(), RuntimeStoreError> {
+                self.inner
+                    .atomic_apply(
+                        runtime_id,
+                        session_delta,
+                        receipt,
+                        input_updates,
+                        session_store_key,
+                    )
+                    .await
+            }
+
+            async fn load_input_states(
+                &self,
+                runtime_id: &LogicalRuntimeId,
+            ) -> Result<Vec<meerkat_runtime::InputStateRow>, RuntimeStoreError> {
+                self.inner.load_input_states(runtime_id).await
+            }
+
+            async fn load_boundary_receipt(
+                &self,
+                runtime_id: &LogicalRuntimeId,
+                run_id: &RunId,
+                sequence: u64,
+            ) -> Result<Option<meerkat_core::lifecycle::RunBoundaryReceipt>, RuntimeStoreError>
+            {
+                self.inner
+                    .load_boundary_receipt(runtime_id, run_id, sequence)
+                    .await
+            }
+
+            async fn load_session_snapshot(
+                &self,
+                runtime_id: &LogicalRuntimeId,
+            ) -> Result<Option<Arc<Vec<u8>>>, RuntimeStoreError> {
+                self.inner.load_session_snapshot(runtime_id).await
+            }
+
+            async fn clear_session_snapshot(
+                &self,
+                runtime_id: &LogicalRuntimeId,
+            ) -> Result<(), RuntimeStoreError> {
+                self.inner.clear_session_snapshot(runtime_id).await
+            }
+
+            async fn replace_session_snapshot_if_current(
+                &self,
+                runtime_id: &LogicalRuntimeId,
+                expected_current: &[u8],
+                replacement: Vec<u8>,
+            ) -> Result<bool, RuntimeStoreError> {
+                self.inner
+                    .replace_session_snapshot_if_current(runtime_id, expected_current, replacement)
+                    .await
+            }
+
+            async fn clear_session_snapshot_if_current(
+                &self,
+                runtime_id: &LogicalRuntimeId,
+                expected_current: &[u8],
+            ) -> Result<bool, RuntimeStoreError> {
+                self.inner
+                    .clear_session_snapshot_if_current(runtime_id, expected_current)
+                    .await
+            }
+
+            async fn persist_input_state(
+                &self,
+                runtime_id: &LogicalRuntimeId,
+                state: &InputStatePersistenceRecord,
+            ) -> Result<(), RuntimeStoreError> {
+                self.inner.persist_input_state(runtime_id, state).await
+            }
+
+            async fn load_input_state(
+                &self,
+                runtime_id: &LogicalRuntimeId,
+                input_id: &InputId,
+            ) -> Result<Option<StoredInputState>, RuntimeStoreError> {
+                self.inner.load_input_state(runtime_id, input_id).await
+            }
+
+            async fn commit_machine_lifecycle(
+                &self,
+                runtime_id: &LogicalRuntimeId,
+                commit: meerkat_runtime::store::MachineLifecycleCommit,
+                input_states: &[InputStatePersistenceRecord],
+            ) -> Result<(), RuntimeStoreError> {
+                self.inner
+                    .commit_machine_lifecycle(runtime_id, commit, input_states)
+                    .await
+            }
+
+            async fn load_whole_blob_store_authority(
+                &self,
+                runtime_id: &LogicalRuntimeId,
+            ) -> Result<Option<WholeBlobStoreAuthority>, RuntimeStoreError> {
+                self.inner.load_whole_blob_store_authority(runtime_id).await
+            }
+
+            async fn load_committed_whole_blob_snapshot(
+                &self,
+                runtime_id: &LogicalRuntimeId,
+            ) -> Result<Option<CommittedWholeBlobSnapshot>, RuntimeStoreError> {
+                self.answer(Read::WholeBlobSnapshot)?;
+                self.inner
+                    .load_committed_whole_blob_snapshot(runtime_id)
+                    .await
+            }
+
+            async fn list_runtimes_with_recovery_work(
+                &self,
+            ) -> Result<Vec<LogicalRuntimeId>, RuntimeStoreError> {
+                self.inner.list_runtimes_with_recovery_work().await
+            }
+        }
+
+        /// A public entry of the service that reads the store through one
+        /// conversion of its own.
+        #[derive(Clone, Copy, Debug)]
+        enum Entry {
+            ArchivedByAuthority,
+            Summary,
+            PersistedRuntimeState,
+            PersistedSessionAuthority,
+            ProvisionalTailStands,
+            LiveActorContinuesOpenRunTail,
+            ReviveArchived,
+            List,
+            SettleOwedCompactionProjections,
+            KnownToArchiveAuthority,
+            PredecessorToolRestrictions,
+        }
+
+        /// Call `entry` for a session the store holds nothing of, and answer
+        /// only whether it failed and how.
+        async fn call(
+            entry: Entry,
+            service: &PersistentSessionService<DummyBuilder>,
+            machine: &meerkat_runtime::MeerkatMachine,
+            id: &SessionId,
+        ) -> Result<(), SessionError> {
+            match entry {
+                Entry::ArchivedByAuthority => service
+                    .session_archived_by_authority_with_terminal(id, None)
+                    .await
+                    .map(|_| ()),
+                Entry::Summary => service.session_summary(id).await.map(|_| ()),
+                Entry::PersistedRuntimeState => {
+                    service.persisted_runtime_state(id).await.map(|_| ())
+                }
+                Entry::PersistedSessionAuthority => service
+                    .observe_persisted_session_authority(id)
+                    .await
+                    .map(|_| ()),
+                Entry::ProvisionalTailStands => {
+                    service.provisional_tail_stands(id).await.map(|_| ())
+                }
+                Entry::LiveActorContinuesOpenRunTail => service
+                    .live_actor_continues_open_run_tail(id)
+                    .await
+                    .map(|_| ()),
+                // The product entry of a revival takes a prepared lease. The
+                // service's test entry runs the same function with the
+                // machine's authority.
+                Entry::ReviveArchived => {
+                    service
+                        .revive_archived_session_with_machine_authority(
+                            id,
+                            machine.session_control_authority(),
+                        )
+                        .await
+                }
+                Entry::List => service.list(SessionQuery::default()).await.map(|_| ()),
+                Entry::SettleOwedCompactionProjections => service
+                    .settle_owed_compaction_projections(id)
+                    .await
+                    .map(|_| ()),
+                Entry::KnownToArchiveAuthority => service
+                    .session_known_to_archive_authority(id)
+                    .await
+                    .map(|_| ()),
+                Entry::PredecessorToolRestrictions => {
+                    service.predecessor_tool_restrictions(id).await.map(|_| ())
+                }
+            }
+        }
+
+        /// Whether `error` is the armed read's refusal, typed.
+        fn the_armed_refusal(error: &SessionError) -> bool {
+            matches!(
+                error,
+                SessionError::Store(source)
+                    if source.downcast_ref::<RuntimeStoreError>().is_some_and(|refusal| {
+                        refusal.is_poisoned_scope_refusal()
+                            && matches!(
+                                refusal,
+                                RuntimeStoreError::ScopeRefused { scopes }
+                                    if scopes.iter().any(|scope| scope.scope == REFUSED_SCOPE)
+                            )
+                    })
+            )
+        }
+
+        /// The service's observations and listings read the store through
+        /// one conversion each. At every one the store's refusal of a
+        /// poisoned scope stays the store's typed error, and a failure that
+        /// is not a refusal stays the internal error it was.
+        ///
+        /// One row for every such entry, over a store double with one read
+        /// armed: each case names the entry and the read it holds, and is
+        /// served without the armed answer, refused with the refusal and
+        /// failed with the failure. The session is one the store holds
+        /// nothing of, so a served entry answers "nothing there" in its own
+        /// way. A case that asks a HeadCanonical store's read sets the
+        /// profile the double reports.
+        #[tokio::test]
+        async fn an_observation_or_listing_on_a_refused_scope_answers_the_stores_refusal() {
+            use RuntimeSessionPersistenceProfile::{HeadCanonicalV1, WholeBlobV1};
+
+            let cases = [
+                (Entry::ArchivedByAuthority, Read::CatalogEntry, WholeBlobV1),
+                (
+                    Entry::ArchivedByAuthority,
+                    Read::MachineLifecycle,
+                    WholeBlobV1,
+                ),
+                (Entry::Summary, Read::CatalogEntry, WholeBlobV1),
+                (
+                    Entry::PersistedRuntimeState,
+                    Read::MachineLifecycle,
+                    WholeBlobV1,
+                ),
+                (
+                    Entry::PersistedSessionAuthority,
+                    Read::BoundaryAuthority,
+                    WholeBlobV1,
+                ),
+                (
+                    Entry::ProvisionalTailStands,
+                    Read::WholeBlobTail,
+                    WholeBlobV1,
+                ),
+                (
+                    Entry::ProvisionalTailStands,
+                    Read::HeadCanonicalTail,
+                    HeadCanonicalV1,
+                ),
+                (
+                    Entry::LiveActorContinuesOpenRunTail,
+                    Read::WholeBlobTail,
+                    WholeBlobV1,
+                ),
+                (
+                    Entry::LiveActorContinuesOpenRunTail,
+                    Read::HeadCanonicalTail,
+                    HeadCanonicalV1,
+                ),
+                (Entry::ReviveArchived, Read::BoundaryAuthority, WholeBlobV1),
+                (Entry::List, Read::CatalogListing, WholeBlobV1),
+                (
+                    Entry::SettleOwedCompactionProjections,
+                    Read::CompactionOutbox,
+                    WholeBlobV1,
+                ),
+                (
+                    Entry::KnownToArchiveAuthority,
+                    Read::CatalogEntry,
+                    WholeBlobV1,
+                ),
+                (
+                    Entry::KnownToArchiveAuthority,
+                    Read::BoundaryAuthority,
+                    WholeBlobV1,
+                ),
+                (
+                    Entry::PredecessorToolRestrictions,
+                    Read::BoundaryAuthority,
+                    HeadCanonicalV1,
+                ),
+            ];
+            let store = Arc::new(RefusingReads::new());
+            let runtime_store: Arc<dyn RuntimeStore> = Arc::clone(&store) as _;
+            let service = PersistentSessionService::new(
+                DummyBuilder,
+                4,
+                Arc::new(MemoryStore::new()),
+                runtime_store,
+                memory_blob_store(),
+            );
+            let machine = meerkat_runtime::MeerkatMachine::persistent(
+                Arc::new(store.inner.clone()) as Arc<dyn RuntimeStore>,
+                memory_blob_store(),
+            )
+            .expect("the runtime authority");
+            let id = SessionId::new();
+
+            let mut wrong = Vec::new();
+            for (entry, read, profile) in cases {
+                store.report(profile);
+                store.arm(read, Answer::Served);
+                let served = call(entry, &service, &machine, &id).await;
+                if matches!(
+                    served,
+                    Err(SessionError::Store(_) | SessionError::Agent(AgentError::InternalError(_)))
+                ) {
+                    wrong.push(format!("{entry:?} with {read:?} served: {served:?}"));
+                }
+                store.arm(read, Answer::Refused);
+                let refused = call(entry, &service, &machine, &id).await;
+                if !matches!(&refused, Err(error) if the_armed_refusal(error)) {
+                    wrong.push(format!("{entry:?} with {read:?} refused: {refused:?}"));
+                }
+                store.arm(read, Answer::Failed);
+                let failed = call(entry, &service, &machine, &id).await;
+                if !matches!(
+                    failed,
+                    Err(SessionError::Agent(AgentError::InternalError(_)))
+                ) {
+                    wrong.push(format!("{entry:?} with {read:?} failed: {failed:?}"));
+                }
+            }
+            assert!(
+                wrong.is_empty(),
+                "{} of {} answers are not of the expected class:\n{}",
+                wrong.len(),
+                cases.len() * 3,
+                wrong.join("\n")
+            );
+        }
+
+        /// An entry whose later read a row arms.
+        #[derive(Clone, Copy, Debug)]
+        enum Later {
+            /// The preparation of a resume of the dormant session.
+            ResumeOfDormant,
+            /// The preparation of a resume of a session the store holds
+            /// nothing of.
+            ResumeOfUnknown,
+            /// The committed metadata of the dormant session.
+            MetadataOfDormant,
+            /// The seed of an actor for a session the store holds nothing of.
+            SeedOfUnknown,
+        }
+
+        async fn call_later(
+            entry: Later,
+            service: &PersistentSessionService<DummyBuilder>,
+            dormant: &SessionId,
+            unknown: &SessionId,
+        ) -> Result<(), SessionError> {
+            match entry {
+                Later::ResumeOfDormant => service
+                    .prepare_committed_boundary_resume(dormant)
+                    .await
+                    .map(|_| ()),
+                Later::ResumeOfUnknown => service
+                    .prepare_committed_boundary_resume(unknown)
+                    .await
+                    .map(|_| ()),
+                Later::MetadataOfDormant => service
+                    .load_authoritative_session_metadata(dormant)
+                    .await
+                    .map(|_| ()),
+                Later::SeedOfUnknown => service
+                    .prepare_actor_session_seed(&resume_request(Session::new()))
+                    .await
+                    .map(|_| ()),
+            }
+        }
+
+        /// The reads of an entry that follow its first one keep the store's
+        /// refusal typed too. The rows over the host store adapter do not
+        /// reach them: there the entry's first read is refused. A resume's
+        /// preparation observes the session's resume authority again after
+        /// its recovery and around the body it reads, the metadata read
+        /// loads the committed WholeBlob document after its authority, and
+        /// an actor's seed asks a HeadCanonical store for the boundary
+        /// authority.
+        ///
+        /// The double serves the armed read's earlier calls and refuses, or
+        /// fails, from one call on. For every case the row first counts the
+        /// calls of the armed read that one served entry makes, and then
+        /// takes each of those calls in turn: it holds every one of them,
+        /// whatever their order is.
+        #[tokio::test]
+        async fn a_later_read_of_an_entry_on_a_refused_scope_answers_the_stores_refusal() {
+            use RuntimeSessionPersistenceProfile::{HeadCanonicalV1, WholeBlobV1};
+
+            let store = Arc::new(RefusingReads::new());
+            let sessions: Arc<dyn meerkat_core::SessionStore> = Arc::new(MemoryStore::new());
+            let blobs = memory_blob_store();
+            // The dormant session is written through the store itself, by a
+            // service of its own: committed, and its live actor discarded.
+            let writer = PersistentSessionService::new(
+                DummyBuilder,
+                4,
+                Arc::clone(&sessions),
+                Arc::new(store.inner.clone()) as Arc<dyn RuntimeStore>,
+                Arc::clone(&blobs),
+            );
+            let dormant = writer
+                .create_session(create_request("seed", InitialTurnPolicy::Defer))
+                .await
+                .expect("the session is created")
+                .session_id;
+            writer
+                .persist_live_session_now(&dormant)
+                .await
+                .expect("the session's document is committed");
+            writer
+                .discard_live_session(&dormant)
+                .await
+                .expect("the live actor is discarded");
+            let unknown = SessionId::new();
+            let service = PersistentSessionService::new(
+                DummyBuilder,
+                4,
+                sessions,
+                Arc::clone(&store) as Arc<dyn RuntimeStore>,
+                blobs,
+            );
+
+            // (entry, armed read, profile the double reports, whether the
+            // store answers the metadata-only read as unsupported, the least
+            // number of calls of the armed read a served entry makes)
+            let cases = [
+                (
+                    Later::ResumeOfDormant,
+                    Read::ResumeObservation,
+                    WholeBlobV1,
+                    false,
+                    2,
+                ),
+                (
+                    Later::ResumeOfUnknown,
+                    Read::ResumeObservation,
+                    WholeBlobV1,
+                    false,
+                    3,
+                ),
+                (
+                    Later::MetadataOfDormant,
+                    Read::WholeBlobMetadata,
+                    WholeBlobV1,
+                    false,
+                    1,
+                ),
+                (
+                    Later::MetadataOfDormant,
+                    Read::WholeBlobSnapshot,
+                    WholeBlobV1,
+                    true,
+                    1,
+                ),
+                (
+                    Later::SeedOfUnknown,
+                    Read::BoundaryAuthority,
+                    HeadCanonicalV1,
+                    false,
+                    1,
+                ),
+            ];
+            let mut wrong = Vec::new();
+            let mut answers = 0;
+            for (entry, read, profile, metadata_unsupported, least) in cases {
+                store.report(profile);
+                store
+                    .metadata_read_unsupported
+                    .store(metadata_unsupported, Ordering::SeqCst);
+                store.arm(read, Answer::Served);
+                let served = call_later(entry, &service, &dormant, &unknown).await;
+                let calls = store.calls();
+                answers += 1;
+                if matches!(
+                    served,
+                    Err(SessionError::Store(_) | SessionError::Agent(AgentError::InternalError(_)))
+                ) || calls < least
+                {
+                    wrong.push(format!(
+                        "{entry:?} with {read:?} served, {calls} calls where at least {least} \
+                         are expected: {served:?}"
+                    ));
+                }
+                for from in 1..=calls {
+                    store.arm_from(read, Answer::Refused, from);
+                    let refused = call_later(entry, &service, &dormant, &unknown).await;
+                    answers += 1;
+                    if !matches!(&refused, Err(error) if the_armed_refusal(error)) {
+                        wrong.push(format!(
+                            "{entry:?} with {read:?} refused at call {from} of {calls}: {refused:?}"
+                        ));
+                    }
+                    store.arm_from(read, Answer::Failed, from);
+                    let failed = call_later(entry, &service, &dormant, &unknown).await;
+                    answers += 1;
+                    if !matches!(
+                        failed,
+                        Err(SessionError::Agent(AgentError::InternalError(_)))
+                    ) {
+                        wrong.push(format!(
+                            "{entry:?} with {read:?} failed at call {from} of {calls}: {failed:?}"
+                        ));
+                    }
+                }
+            }
+            assert!(
+                wrong.is_empty(),
+                "{} of {answers} answers are not of the expected class:\n{}",
+                wrong.len(),
+                wrong.join("\n")
             );
         }
     }

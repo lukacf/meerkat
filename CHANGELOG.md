@@ -35,6 +35,8 @@ them.
 
 ## [Unreleased]
 
+## [0.9.25] - 2026-12-15
+
 ### Breaking
 
 - **Host store writer recovery.** Update literals of
@@ -63955,7 +63957,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.24...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.25...HEAD
+[0.9.25]: https://github.com/lukacf/meerkat/compare/v0.9.24...v0.9.25
 [0.9.24]: https://github.com/lukacf/meerkat/compare/v0.9.23...v0.9.24
 [0.9.23]: https://github.com/lukacf/meerkat/compare/v0.9.22...v0.9.23
 [0.9.22]: https://github.com/lukacf/meerkat/compare/v0.9.21...v0.9.22

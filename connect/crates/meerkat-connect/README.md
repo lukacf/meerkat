@@ -197,27 +197,31 @@ exported by Forge. No Python process participates in the running team.
 1. Verify the entire artifact against the destination's approved digest.
    This includes instructions, provider and model choices. Load the same
    artifact on restart. Project name matching alone cannot validate it.
-2. Call `PortableTeam::parse` with the expected project and original bytes.
-   Supply the resulting definition, roster and edges to the runtime. Use
-   the entrypoint as the initial recipient. Install a topology provider for
-   nonempty edges.
-3. Use the same roster to construct `ReadPlanHook`. The resolver supplies
-   local adapters. The observer gets a weak reference to each dispatcher so
-   a closed session can be dropped.
-4. Register the hook before building the runtime. On each build it checks
-   the runtime-assigned member, profile and realm and resolves that member's
-   operations. An unavailable required operation stops that member's build.
+2. Parse the original bytes for the approved project. Supply destination
+   adapters and a review observer for teams declaring reads. A team without
+   reads can use `team.into_meta_builder(None)?`.
+3. Complete the returned Meta builder with the host's model provider,
+   continuity and module configuration. Send the first message to the
+   returned entrypoint.
 
 ```rust
-use meerkat_connect::{meta::ReadPlanHook, portable::PortableTeam};
-use std::sync::Arc;
+use meerkat_connect::portable::{PortableTeam, host::HostReads};
 
 let team = PortableTeam::parse("launch-brief", approved_bytes)?;
-let hook = ReadPlanHook::new(
-    team.definition.id.clone(), &team.roster, team.plan, resolver, observe,
-)?;
-let builder = builder.definition(team.definition).session_hook(Arc::new(hook));
+let reads = HostReads::new(resolver, observe);
+let (builder, entrypoint) = team.into_meta_builder(Some(reads))?;
 ```
+
+The builder installs a fixed roster, symmetric peer links and the session
+hook. Keep those settings in place. The hook checks the runtime-assigned
+member, profile and realm at each build. A missing required operation stops
+that member's build. The observer gets a weak reference to each dispatcher.
+Hosts composing their own hook chain can install `ReadPlanHook` directly.
+
+The [two-member test](tests/mobkit_setup_member/paired.rs) starts the
+[launch desk](tests/fixtures/portable/paired.json) and checks the live peer
+link. The researcher can read the discussion and the editor can read the
+calendar. Each sees only its own read tool.
 
 The [portable team test](tests/mobkit_setup_member/portable_team.rs) runs
 the single-member [example](tests/fixtures/portable/team.json) twice with

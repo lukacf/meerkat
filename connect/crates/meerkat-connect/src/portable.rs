@@ -8,6 +8,7 @@
 //! This importer checks the resulting definition and rejects reported unknown
 //! profile keys. It never starts a runtime, resolves a credential or grants access.
 
+pub mod host;
 pub mod selection;
 
 use crate::embedded::{PlanError, ReadPlan, valid_member_identity};
@@ -22,9 +23,9 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Inputs for one host build. Give [`crate::meta::ReadPlanHook::new`] this
-/// definition's ID, the same roster and the plan. The host supplies the
-/// resolver, session hook registration, roster and topology providers.
+/// Inputs for one host build. Use [`Self::into_meta_builder`] to install the
+/// roster, peer links and read plan together. Hosts composing a custom hook
+/// can supply these providers and [`crate::meta::ReadPlanHook`] themselves.
 pub struct PortableTeam {
     pub definition: MobDefinition,
     pub roster: Vec<DurableAgentSpec>,

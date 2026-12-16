@@ -275,6 +275,8 @@
       "rpc::topology_methods::tests",
       "rpc::turn_ticket_rpc_tests",
       "rpc::work_order_exchange_methods::tests",
+      "rpc::workgraph_methods::holders::tests",
+      "rpc::workgraph_methods::operational::tests",
       "rpc_gateway::gateway_console_log_option_tests",
       "rpc_gateway::gateway_console_nested_mob_tests",
       "rpc_gateway::gateway_stage_guidance_tests",

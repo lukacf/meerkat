@@ -513,7 +513,8 @@ is already in the agent's record.
   (see
   [Changing labels](/guides/agents-create-agents#changing-labels)). The
   presentation choice follows the same descriptive change rules as a
-  display name. Set `presentation_group` to change it or
+  display name. Before saving a presentation group in 0.9.25, follow the
+  [backup instructions for rollback to 0.9.24](/guides/console#which-section-an-agent-is-listed-in). Set `presentation_group` to change it or
   `clear_presentation_group=True` to clear it (`presentationGroup` or
   `clearPresentationGroup: true` in TypeScript). Clearing it can reveal an
   existing `group` label. The legacy `clear_display_group` and

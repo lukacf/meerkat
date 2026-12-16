@@ -62,6 +62,20 @@ them.
 
 ### Added
 
+- WorkGraph operational snapshots show claim expiry, visible dependencies,
+  recent evidence and the next eligible work. A live flow task can supply
+  a queued or running observation for the current attempt. An operator can
+  save a wait reason and resume condition alongside an item's targets.
+- Hosts can set a default duration for new claims and an interval for
+  reviewing claims without recent progress. Existing claims keep their terms.
+- WorkGraph supports atomic consolidation, supersession and cancellation of
+  a reviewed group, with revision checks and an operator receipt. Memory
+  and SQLite retain the receipt. SQLite uses a separate
+  `workgraph-dispositions` domain. Back up the complete store before a
+  downgrade. Older writers may discard new wait notes when rewriting an
+  item. Older tools may flag the receipt domain as unknown. Changing
+  software versions leaves committed links and cancellations in place.
+
 - After the host store reconciles an outstanding write under a newer
   fence, an explicit owner reload can keep a live member's operation.
   The replacement reads the stored operations row through its own handle.
@@ -104,7 +118,7 @@ them.
   that encounters quarantine or realm loss on wake still becomes Broken
   and needs its host to revive it.
 
-## [0.9.25] - 2026-12-15
+## [0.9.25] - 2026-12-16
 
 ### Breaking
 
@@ -200,6 +214,10 @@ them.
   which a restart over that store already relies on not happening.
 
 ### Changed
+
+- Work order guidance now shows agents how to review pending offers in
+  batches and group notices for the same recipient. Each offer keeps its
+  own acceptance and completion record.
 
 - Delayed cleanup after a session reload now unregisters only the original
   registration. It leaves the replacement in place even when both have

@@ -485,6 +485,7 @@ pub fn mob_scoped_workgraph_service(
     // store the host opened) is a fact of the host, not of a realm: the
     // rescoped copy carries it as the host put it on its service.
     .with_attention_ledger_host(host_service.attention_ledger_host().clone())
+    .with_operational_policy_of(host_service)
     // The members' tools run on this value. It takes the host's membership
     // source, bound to no caller, and never a grant the host set for its
     // own reads: a host's standing is not a member's. Bound to no caller it

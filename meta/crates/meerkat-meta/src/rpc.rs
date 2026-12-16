@@ -6057,30 +6057,35 @@ async fn handle_unified_rpc_json_inner(
                         );
                     }
                     let asked_notice = operator_notice.is_some();
-                    let sent = match operator_notice {
-                        Some(mark) => {
-                            ctx.runtime
-                                .send_keyed_operator_notice(
-                                    &identity,
-                                    expected_alias,
-                                    &content,
-                                    mark,
-                                    idempotency_key,
-                                )
-                                .await
+                    // Debug builds reserve space for every send future even on unrelated RPCs.
+                    // Build them in a separate frame so identity updates fit the worker stack.
+                    let sent = crate::boxed_future::boxed(|| async {
+                        match operator_notice {
+                            Some(mark) => {
+                                ctx.runtime
+                                    .send_keyed_operator_notice(
+                                        &identity,
+                                        expected_alias,
+                                        &content,
+                                        mark,
+                                        idempotency_key,
+                                    )
+                                    .await
+                            }
+                            None => {
+                                ctx.runtime
+                                    .send_keyed_with_handling_mode(
+                                        &identity,
+                                        expected_alias,
+                                        &content,
+                                        handling_mode,
+                                        idempotency_key,
+                                    )
+                                    .await
+                            }
                         }
-                        None => {
-                            ctx.runtime
-                                .send_keyed_with_handling_mode(
-                                    &identity,
-                                    expected_alias,
-                                    &content,
-                                    handling_mode,
-                                    idempotency_key,
-                                )
-                                .await
-                        }
-                    };
+                    })
+                    .await;
                     let response = match sent {
                         Ok(receipt) => match serde_json::to_value(&receipt) {
                             Ok(continuation) => JsonRpcResponse {
@@ -6142,43 +6147,46 @@ async fn handle_unified_rpc_json_inner(
                         .to_string(),
                 );
             }
-            let send_result = if let Some(expected_spec_digest) = expected_spec_digest {
-                // The input was authored from the registered row this digest
-                // names (`meta/registered_spec`); the send re-checks it under
-                // the identity's lifecycle lock before delivery.
-                identity_rt
-                    .send_expecting_registered_spec(
-                        &identity,
-                        expected_alias,
-                        &content,
-                        meerkat_core::types::HandlingMode::Queue,
-                        rpc_track_turn_requested(&request.params),
-                        expected_spec_digest,
-                    )
-                    .await
-            } else if rpc_track_turn_requested(&request.params) {
-                identity_rt
-                    .send_with_turn_ticket(
-                        &identity,
-                        expected_alias,
-                        &content,
-                        meerkat_core::types::HandlingMode::Queue,
-                        None,
-                    )
-                    .await
-                    .map(|ticketed| (ticketed.admission, Some(ticketed.turn)))
-            } else {
-                identity_rt
-                    .send_admission_tracked(
-                        &identity,
-                        expected_alias,
-                        &content,
-                        meerkat_core::types::HandlingMode::Queue,
-                        None,
-                    )
-                    .await
-                    .map(|admission| (admission, None))
-            };
+            let send_result = crate::boxed_future::boxed(|| async {
+                if let Some(expected_spec_digest) = expected_spec_digest {
+                    // The input was authored from the registered row this digest
+                    // names (`meta/registered_spec`); the send re-checks it under
+                    // the identity's lifecycle lock before delivery.
+                    identity_rt
+                        .send_expecting_registered_spec(
+                            &identity,
+                            expected_alias,
+                            &content,
+                            meerkat_core::types::HandlingMode::Queue,
+                            rpc_track_turn_requested(&request.params),
+                            expected_spec_digest,
+                        )
+                        .await
+                } else if rpc_track_turn_requested(&request.params) {
+                    identity_rt
+                        .send_with_turn_ticket(
+                            &identity,
+                            expected_alias,
+                            &content,
+                            meerkat_core::types::HandlingMode::Queue,
+                            None,
+                        )
+                        .await
+                        .map(|ticketed| (ticketed.admission, Some(ticketed.turn)))
+                } else {
+                    identity_rt
+                        .send_admission_tracked(
+                            &identity,
+                            expected_alias,
+                            &content,
+                            meerkat_core::types::HandlingMode::Queue,
+                            None,
+                        )
+                        .await
+                        .map(|admission| (admission, None))
+                }
+            })
+            .await;
             match send_result {
                 Ok((admission, turn)) => {
                     let mut result = serde_json::json!({
@@ -6546,34 +6554,37 @@ async fn handle_unified_rpc_json_inner(
 
             let expected_alias = crate::member_comms_id::is_reserved_generated_alias(identity_str)
                 .then_some(identity_str);
-            let send_result = if rpc_track_turn_requested(&request.params) {
-                // The reserved interaction id rides the admission unchanged;
-                // the ticket is minted per admission, so a caller reusing a
-                // settled interaction id still gets a ticket of its own.
-                identity_rt
-                    .send_with_turn_ticket(
-                        &identity,
-                        expected_alias,
-                        &content,
-                        meerkat_core::types::HandlingMode::Queue,
-                        Some(&interaction_id),
-                    )
-                    .await
-                    .map(|ticketed| (ticketed.admission, Some(ticketed.turn)))
-            } else {
-                // The untracked lane threads the same reserved id, so the
-                // run's typed lineage settles this exact reservation too.
-                identity_rt
-                    .send_admission_tracked(
-                        &identity,
-                        expected_alias,
-                        &content,
-                        meerkat_core::types::HandlingMode::Queue,
-                        Some(&interaction_id),
-                    )
-                    .await
-                    .map(|admission| (admission, None))
-            };
+            let send_result = crate::boxed_future::boxed(|| async {
+                if rpc_track_turn_requested(&request.params) {
+                    // The reserved interaction id rides the admission unchanged;
+                    // the ticket is minted per admission, so a caller reusing a
+                    // settled interaction id still gets a ticket of its own.
+                    identity_rt
+                        .send_with_turn_ticket(
+                            &identity,
+                            expected_alias,
+                            &content,
+                            meerkat_core::types::HandlingMode::Queue,
+                            Some(&interaction_id),
+                        )
+                        .await
+                        .map(|ticketed| (ticketed.admission, Some(ticketed.turn)))
+                } else {
+                    // The untracked lane threads the same reserved id, so the
+                    // run's typed lineage settles this exact reservation too.
+                    identity_rt
+                        .send_admission_tracked(
+                            &identity,
+                            expected_alias,
+                            &content,
+                            meerkat_core::types::HandlingMode::Queue,
+                            Some(&interaction_id),
+                        )
+                        .await
+                        .map(|admission| (admission, None))
+                }
+            })
+            .await;
             match send_result {
                 Ok((admission, turn)) => {
                     let mut result = serde_json::json!({

@@ -70,9 +70,9 @@ use crate::{
 };
 
 /// The WorkGraph service of a host over `store`, its realm's WorkGraph
-/// store, scoped to the realm `realm_id` and carrying what `attention`, the
-/// two keys of the host's configuration documents, states about the
-/// attention weighing ledger.
+/// store, scoped to the realm `realm_id`. The host document carries the
+/// attention ledger settings and any default claim lease and staleness
+/// threshold. The claim settings apply independently of the ledger.
 ///
 /// `state_root` is the realm's root directory: what a backup puts back.
 /// The continuity witness must lie outside it, which the store's entry
@@ -93,6 +93,7 @@ pub fn host_workgraph_service(
     let host = AttentionLedgerHost::new(AttentionLedgerOptIn::from_host_keys(attention))
         .with_continuity_witness_place(witness_place);
     WorkGraphService::with_scope(store, realm_id, WorkNamespace::default())
+        .with_operational_host_keys(attention)
         .with_attention_ledger_host(host)
 }
 
@@ -238,6 +239,31 @@ mod tests {
 
     fn create_item_args() -> Box<RawValue> {
         RawValue::from_string(json!({ "title": "an item" }).to_string()).expect("arguments")
+    }
+
+    #[test]
+    fn host_workgraph_intervals_reach_session_tools_without_enabling_the_ledger() {
+        let config = meerkat_core::WorkGraphAttentionHostKeys::from_toml_str(
+            "[tools]\nworkgraph_default_claim_lease_seconds = 300\nworkgraph_stale_after_seconds = 90\n",
+        )
+        .expect("host config");
+        let service = host_workgraph_service(
+            Arc::new(MemoryWorkGraphStore::new()),
+            "session-tools-realm",
+            &config,
+            None,
+        );
+        let tools = SessionOwnedWorkGraphTools::new(service);
+        let session = tools
+            .of_session(&meerkat_core::SessionId::new())
+            .expect("session tools");
+        let scoped = session.service();
+        assert_eq!(scoped.default_claim_lease_seconds(), Some(300));
+        assert_eq!(scoped.work_staleness_seconds(), Some(90));
+        assert_eq!(
+            scoped.attention_ledger_opt_in(),
+            AttentionLedgerOptIn::OptedOut
+        );
     }
 
     /// A call that carries its session writes under that session's key; a

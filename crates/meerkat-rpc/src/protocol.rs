@@ -1038,7 +1038,7 @@ mod tests {
         let copy = held.clone();
         drop(held);
         assert!(matches!(
-            a.clone().try_admit(1),
+            a.try_admit(1),
             Err(RpcOutboundAdmissionError::Backpressured {
                 max_inflight: 1,
                 ..

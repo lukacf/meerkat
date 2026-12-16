@@ -5840,7 +5840,7 @@ fn check_exclusivity_domain_ratchet(
     // Mob includes pairs whose record domains alias empty *ValuesCi
     // operators, as evaluated by TLC (not just literal {} in the config).
     let ceiling = match (profile, schema.machine.as_str()) {
-        (VerifyProfile::Ci, "MeerkatMachine") => 69,
+        (VerifyProfile::Ci, "MeerkatMachine") => 63,
         (VerifyProfile::Ci, "MobMachine") => 59,
         _ => 0,
     };
@@ -5907,11 +5907,10 @@ fn check_exclusivity_action_ratchet(
     profile: VerifyProfile,
     census: &ExclusivityActionCensus,
 ) -> Result<()> {
-    // Ci includes checked witnesses that Deep does not run. Tighten only the
-    // measured profile; larger Deep payload domains do not imply that its
-    // aggregate checked-action coverage includes those Ci witnesses.
+    // Ci now requires at least one firing arm in every Meerkat pair. Only the
+    // measured profile changed. Larger Deep domains do not guarantee the
+    // checked successors provided by the supplemental Ci witnesses.
     let ceiling = match (profile, schema.machine.as_str()) {
-        (VerifyProfile::Ci, "MeerkatMachine") => 6,
         (VerifyProfile::Deep, "MeerkatMachine") => 12,
         (_, "MobMachine") => 2,
         _ => 0,

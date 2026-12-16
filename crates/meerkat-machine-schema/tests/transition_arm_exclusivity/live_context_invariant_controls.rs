@@ -1,7 +1,15 @@
 use super::*;
+use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
+    AgentRuntimeId, FenceToken, Generation, MeerkatMachineAuthority as Authority,
+    MeerkatMachineEffect as Effect, MeerkatMachineInput as Input, MeerkatMachineMutator,
+    MeerkatMachineSignal as Signal, MeerkatMachineTransitionError as Error, SessionId,
+};
 
 const INVARIANT: &str = "live_execution_binding_is_complete_and_channel_scoped";
 const REPLAY_GUARD: &str = "channel_binding_present";
+const TURN_INVARIANT: &str = "live_provider_turn_requires_started_conversation";
+const ABSENT_GUARD: &str = "provider_turn_absent";
+const CONVERSATION: &str = "AuthorizeLiveContextAppendDeferredByConversation";
 
 fn field(name: &str) -> Expr {
     Expr::Field(FieldId::parse(name).expect("field"))
@@ -21,14 +29,20 @@ fn without_guard(arm: &TransitionSchema, name: &str) -> TransitionSchema {
 
 // Instantiate the declared invariant only after the supplied guards establish
 // membership in its quantified domain.
-fn with_binding_scope(
+fn with_channel_scope(
     schema: &MachineSchema,
     checker: &Refuter<'_>,
+    invariant_name: &str,
+    domain: &str,
     mut facts: Vec<Expr>,
 ) -> Option<Vec<Expr>> {
-    let invariant = schema.invariants.iter().find(|i| i.name == INVARIANT)?;
-    let Expr::And(clauses) = &invariant.expr else {
-        return None;
+    let invariant = schema
+        .invariants
+        .iter()
+        .find(|i| i.name == invariant_name)?;
+    let clauses = match &invariant.expr {
+        Expr::And(clauses) => clauses.as_slice(),
+        clause => std::slice::from_ref(clause),
     };
     let (binding, body) = clauses.iter().find_map(|clause| match clause {
         Expr::Quantified {
@@ -36,14 +50,12 @@ fn with_binding_scope(
             binding,
             over,
             body,
-        } if **over == Expr::MapKeys(Box::new(field("live_execution_runtime_id_by_channel"))) => {
-            Some((binding, body))
-        }
+        } if **over == Expr::MapKeys(Box::new(field(domain))) => Some((binding, body)),
         _ => None,
     })?;
     let channel = Expr::Binding("channel_id".into());
     let member = Expr::MapContainsKey {
-        map: Box::new(field("live_execution_runtime_id_by_channel")),
+        map: Box::new(field(domain)),
         key: Box::new(channel.clone()),
     };
     if !checker.refutes(&facts, &[Expr::Not(Box::new(member))]) {
@@ -51,6 +63,20 @@ fn with_binding_scope(
     }
     facts.extend(checker.facts(&substitute(body, &[(binding.clone(), channel)])));
     Some(facts)
+}
+
+fn with_binding_scope(
+    schema: &MachineSchema,
+    checker: &Refuter<'_>,
+    facts: Vec<Expr>,
+) -> Option<Vec<Expr>> {
+    with_channel_scope(
+        schema,
+        checker,
+        INVARIANT,
+        "live_execution_runtime_id_by_channel",
+        facts,
+    )
 }
 
 fn binding_invariant_separates(
@@ -114,7 +140,7 @@ fn twelve_context_replay_pairs_follow_the_declared_channel_binding_invariant() {
         let original_no_delivered = without_guard(&original, "delivered_edge_is_covered");
         for family in [
             "AuthorizeLiveContextAppendDeferredByClose",
-            "AuthorizeLiveContextAppendDeferredByConversation",
+            CONVERSATION,
             "AuthorizeLiveContextAppendDeferredByRecovery",
             "AuthorizeLiveContextAppendDeferredByTurn",
         ] {
@@ -129,7 +155,13 @@ fn twelve_context_replay_pairs_follow_the_declared_channel_binding_invariant() {
                 "{family}{phase}"
             );
 
-            // Removing the explicit guard restores the original conditional proof.
+            // Restore both original arms before checking the earlier proof.
+            let old_conversation =
+                (family == CONVERSATION).then(|| without_guard(deferred, ABSENT_GUARD));
+            if let Some(old) = &old_conversation {
+                assert!(!checker.refutes(&checker.arm_facts(old), &original_facts));
+            }
+            let deferred = old_conversation.as_ref().unwrap_or(deferred);
             assert!(
                 binding_invariant_separates(&schema, deferred, &original),
                 "{family}{phase}"
@@ -151,6 +183,92 @@ fn twelve_context_replay_pairs_follow_the_declared_channel_binding_invariant() {
                 &original_no_delivered
             ));
         }
+    }
+}
+
+#[test]
+fn conversation_and_turn_deferrals_are_disjoint_without_restricting_valid_conversations() {
+    let schema = meerkat_machine_schema::catalog::dsl::dsl_meerkat_machine();
+    let checker = Refuter {
+        helpers: &schema.helpers,
+    };
+    let mut unnamed = schema.clone();
+    unnamed.invariants.retain(|i| i.name != TURN_INVARIANT);
+    let mut weakened = schema.clone();
+    let invariant = weakened
+        .invariants
+        .iter_mut()
+        .find(|i| i.name == TURN_INVARIANT)
+        .expect("turn invariant");
+    let Expr::Quantified { body, .. } = &mut invariant.expr else {
+        panic!("turn invariant must quantify over channel keys")
+    };
+    **body = Expr::Bool(true);
+
+    let separates = |schema: &MachineSchema, conversation: &TransitionSchema, evidence: &[Expr]| {
+        let mut facts = checker.arm_facts(conversation);
+        facts.extend_from_slice(evidence);
+        with_channel_scope(
+            schema,
+            &checker,
+            TURN_INVARIANT,
+            "live_provider_turn_by_channel",
+            facts,
+        )
+        .is_some_and(|scoped| checker.refutes(&scoped, &[]))
+    };
+    for phase in ["Idle", "Attached", "Running"] {
+        let arm = |family: &str| {
+            schema
+                .transitions
+                .iter()
+                .find(|t| t.name.as_str() == format!("{family}{phase}"))
+                .expect("deferral arm")
+        };
+        let conversation = arm(CONVERSATION);
+        let turn = arm("AuthorizeLiveContextAppendDeferredByTurn");
+        let original = without_guard(conversation, ABSENT_GUARD);
+        let turn_facts = checker.arm_facts(turn);
+        let original_facts = checker.arm_facts(&original);
+        assert!(
+            checker.refutes(&checker.arm_facts(conversation), &turn_facts),
+            "{phase}"
+        );
+        assert!(!checker.refutes(&original_facts, &turn_facts), "{phase}");
+
+        // Prove the old conversation arm implies the guard under the invariant
+        // even for runtime-work rows exempt from turn deferral.
+        // The negated guard supplies the channel key for the universal.
+        let guard = conversation
+            .guards
+            .iter()
+            .find(|g| g.name == ABSENT_GUARD)
+            .expect("turn guard");
+        let present = checker.facts(&negate(guard.expr.clone()));
+        assert!(!checker.refutes(&original_facts, &present), "{phase}");
+        let no_start_check = without_guard(&original, "conversation_not_started");
+        for evidence in [&present, &turn_facts] {
+            assert!(separates(&schema, &original, evidence), "{phase}");
+            assert!(!separates(&unnamed, &original, evidence), "{phase}");
+            assert!(!separates(&weakened, &original, evidence), "{phase}");
+            assert!(!separates(&schema, &no_start_check, evidence), "{phase}");
+        }
+
+        let no_turn_check = without_guard(turn, "provider_turn_owns_boundary");
+        let unbound = checker.arm_facts(&no_turn_check);
+        assert!(
+            !checker.refutes(&checker.arm_facts(conversation), &unbound),
+            "{phase}"
+        );
+        assert!(!separates(&schema, &original, &unbound), "{phase}");
+        let other_channel = substitute(
+            &guard.expr,
+            &[("channel_id".into(), Expr::Binding("other_channel".into()))],
+        );
+        assert!(
+            !separates(&schema, &original, &checker.facts(&negate(other_channel))),
+            "{phase}"
+        );
     }
 }
 
@@ -186,14 +304,7 @@ fn optional_session_equality_needs_the_channel_binding_fact() {
 
 // These are synthetic recovery snapshots. They exercise generated Rust
 // independently of the bounded TLC paths.
-#[test]
-fn recovered_replay_requires_a_session_for_its_own_channel() {
-    use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
-        AgentRuntimeId, FenceToken, Generation, MeerkatMachineAuthority as Authority,
-        MeerkatMachineEffect as Effect, MeerkatMachineInput as Input, MeerkatMachineMutator,
-        MeerkatMachineSignal as Signal, MeerkatMachineTransitionError as Error, SessionId,
-    };
-
+fn recovered_channels(channels: &[&str]) -> Authority {
     let mut machine = Authority::new();
     machine
         .apply_signal(Signal::Initialize)
@@ -206,38 +317,148 @@ fn recovered_replay_requires_a_session_for_its_own_channel() {
         })
         .expect("register");
     let mut state = machine.state().clone();
-    let runtime_id = AgentRuntimeId("runtime".into());
+    for &channel in channels {
+        state
+            .live_execution_runtime_id_by_channel
+            .insert(channel.into(), AgentRuntimeId("runtime".into()));
+        state
+            .live_execution_fence_by_channel
+            .insert(channel.into(), FenceToken(1));
+        state
+            .live_execution_generation_by_channel
+            .insert(channel.into(), Generation(1));
+        state
+            .live_channel_session_by_channel
+            .insert(channel.into(), "session".into());
+    }
+    Authority::recover_from_state(state).expect("bound channels")
+}
+
+fn append() -> Input {
+    Input::AuthorizeLiveContextAppend {
+        channel_id: "channel".into(),
+        runtime_id: AgentRuntimeId("runtime".into()),
+        fence_token: FenceToken(1),
+        generation: Generation(1),
+        append_id: "append".into(),
+        previous_cursor: 0,
+        next_cursor: 1,
+    }
+}
+
+#[test]
+fn recovered_text_chat_waits_for_its_own_conversation_then_its_own_turn() {
+    use meerkat_machine_schema::catalog::dsl::meerkat_machine::{
+        LiveContextPayloadAvailability, LiveContextRowAuthor, LiveContextRowDisposition,
+        LiveContextRowSource, LiveExecutionChannelPhase,
+    };
+
+    let mut state = recovered_channels(&["channel", "other"]).state().clone();
     state
-        .live_execution_runtime_id_by_channel
-        .insert("channel".into(), runtime_id.clone());
+        .live_active_channel_by_session
+        .insert("session".into(), "channel".into());
     state
-        .live_execution_fence_by_channel
-        .insert("channel".into(), FenceToken(1));
+        .live_experimental_execution_channels
+        .insert("channel".into());
     state
-        .live_execution_generation_by_channel
-        .insert("channel".into(), Generation(1));
+        .live_execution_phase_by_channel
+        .insert("channel".into(), LiveExecutionChannelPhase::Active);
+    state
+        .live_context_cursor_by_channel
+        .insert("channel".into(), 0);
+    let mut machine = Authority::recover_from_state(state).expect("active channel");
+    machine
+        .apply(Input::EnqueueLiveContextRow {
+            channel_id: "channel".into(),
+            runtime_id: AgentRuntimeId("runtime".into()),
+            fence_token: FenceToken(1),
+            generation: Generation(1),
+            append_id: "append".into(),
+            canonical_cursor: 1,
+            content_digest: "digest".into(),
+            commit_authority_token: "commit".into(),
+            disposition: LiveContextRowDisposition::MirrorParentText,
+            payload_availability: LiveContextPayloadAvailability::Materializable,
+            row_source: LiveContextRowSource::TextChat,
+            row_author: LiveContextRowAuthor::User,
+            observation_id: None,
+        })
+        .expect("queue quiet history");
+    assert_eq!(
+        machine
+            .state()
+            .live_context_queued_disposition_by_append
+            .get("append"),
+        Some(&LiveContextRowDisposition::ReplayTextChat)
+    );
+
+    for channel in ["other", "channel"] {
+        machine
+            .apply(Input::ObserveLiveProviderTurnStarted {
+                channel_id: channel.into(),
+                runtime_id: AgentRuntimeId("runtime".into()),
+                fence_token: FenceToken(1),
+                generation: Generation(1),
+                interaction_id: format!("interaction-{channel}"),
+                provider_turn_ref: format!("turn-{channel}"),
+            })
+            .expect("start provider turn");
+        let before = machine.state().clone();
+        let own_turn = channel == "channel";
+        assert_eq!(
+            before.live_provider_turn_by_channel.contains_key("channel"),
+            own_turn
+        );
+        assert_eq!(
+            before
+                .live_conversation_started_channels
+                .contains_key("channel"),
+            own_turn
+        );
+        let deferred = machine
+            .apply(append())
+            .expect("wait for conversation or turn");
+        assert!(matches!(
+            deferred.effects(),
+            [Effect::LiveContextAppendDeferred {
+                channel_id,
+                append_id,
+                previous_cursor: 0,
+                next_cursor: 1,
+            }] if channel_id == "channel" && append_id == "append"
+        ));
+        assert_eq!(
+            machine.state(),
+            &before,
+            "deferral must leave the row queued"
+        );
+    }
+
+    // A start on the other channel cannot validate this channel's turn.
+    let mut orphan = machine.state().clone();
+    orphan.live_conversation_started_channels.remove("channel");
+    assert!(
+        orphan
+            .live_conversation_started_channels
+            .contains_key("other")
+    );
+    assert!(matches!(
+        Authority::recover_from_state(orphan),
+        Err(Error::RecoveredStateInvariantRejected { invariant, .. }) if invariant == TURN_INVARIANT
+    ));
+}
+
+#[test]
+fn recovered_replay_requires_a_session_for_its_own_channel() {
+    let mut state = recovered_channels(&["channel"]).state().clone();
     state
         .live_context_cursor_by_channel
         .insert("channel".into(), 1);
     state
         .live_context_delivered_append_ids
         .insert("append".into());
-    state
-        .live_channel_session_by_channel
-        .insert("channel".into(), "session".into());
-
     let mut recovered = Authority::recover_from_state(state.clone()).expect("bound channel");
-    let replay = recovered
-        .apply(Input::AuthorizeLiveContextAppend {
-            channel_id: "channel".into(),
-            runtime_id,
-            fence_token: FenceToken(1),
-            generation: Generation(1),
-            append_id: "append".into(),
-            previous_cursor: 0,
-            next_cursor: 1,
-        })
-        .expect("delivered replay");
+    let replay = recovered.apply(append()).expect("delivered replay");
     assert!(matches!(
         replay.effects(),
         [Effect::LiveContextAppendAlreadyCovered {

@@ -953,7 +953,7 @@ several phases does not establish which shared phase was exercised. The seven
 machines requiring all-transition coverage retain that separate successor
 gate.
 
-The CI profile currently leaves 69 unresolved MeerkatMachine pairs and 59
+The CI profile currently leaves 63 unresolved MeerkatMachine pairs and 59
 MobMachine pairs blocked by empty domains. Every other machine has a zero
 allowance. The Mob count includes pairs whose record domains alias empty
 operators, not just literal empty sets in the configuration. A per-machine
@@ -1032,40 +1032,62 @@ blocked by an empty domain in the CI profile, so the Meerkat empty-domain
 count falls from 99 to 87 and its ceiling with it.
 Finite-switch approval priority guards remove six more structural pairs,
 leaving 177. Requiring a channel session on delivered replay separates
-twelve more, leaving 165. All twelve had empty CI payload domains.
-Of the 75 remaining Meerkat pairs, 6 have eligible payload domains and 69
-are blocked by empty domains. After the CI profile's checked witnesses, 69
-pairs have both actions firing and 6 have neither. A count across all source
-phases does not establish that each phase fired.
+twelve more, leaving 165. Excluding a provider turn on a channel awaiting
+conversation start and excluding cancellation on the terminal worker arm
+each separate three more pairs. All eighteen had empty CI payload domains.
+Finite switch admission now checks that there is no active override.
+The existing recovery invariant already requires this when both a pending
+request and its turn count are present. A pending request without a turn
+count can still coexist with an override. The new guard separates admission
+from decrement and restoration in Idle, Attached and Running, removing six
+pairs. A control deletes the guard and checks that the original conditional
+proof still needs the invariant and each of its premises.
 
-The CI ceilings allow 69 empty-domain pairs and 6 pairs with neither action
-firing for MeerkatMachine. MobMachine retains its ceilings of 59 and 2.
-Every other machine has zero allowance. The CI ceilings therefore allow 128
-empty-domain pairs and 8 pairs with neither action firing, out of 165.
+The guard preserves behavior for states accepted by recovery. A state built
+outside recovery with both a pending finite request and an active override
+can still enable decrement or restoration. Recovery rejects that overlap
+before dispatch.
+
+All 63 remaining Meerkat pairs have an empty payload domain in the short CI
+profile. Including the separate CI witnesses, both actions in every one of
+these pairs fired. These counts aggregate across source phases and do not
+establish that every phase fired.
+
+The CI ceilings allow 63 empty-domain pairs for MeerkatMachine and require
+at least one checked action to fire in each pair. MobMachine retains its
+ceilings of 59 empty-domain pairs and two pairs with neither action firing.
+Every other machine has zero allowance. The CI ceilings therefore allow 122
+empty-domain pairs and two pairs with neither action firing, out of 153.
 Deep retains zero empty-domain allowance and the previous action ceilings of
 12 for MeerkatMachine, 2 for MobMachine, and zero elsewhere. Its canonical
 exploration remains incomplete. Larger Deep payload domains do not establish
 coverage of the checked witnesses that run only in CI, so the CI measurement
 does not tighten Deep's action ceiling. The nightly lane does not claim that
-all 165 pairs have been exercised, or that one representative owner covers
+all 153 pairs have been exercised, or that one representative owner covers
 every claim.
 
-The finite-switch supplement checks a narrower question under the original
-Deep configuration. A session with an active image override requests a
-finite model switch. In each of Idle, Attached and Running, an unavailable
-approval must take precedence over the override conflict. A denial with a
-reason must record that denial and its approval details. A request that
-needs no approval must record the override conflict. These are nine distinct
-checked actions. Each must produce a successor with the intended outcome.
+The finite-switch supplement uses two paths through the original Deep
+configuration. Both start with a registered session and a routing baseline.
 
-This probe selects tuples inside the generated quantifiers. It keeps the
-initializer, domains, guards, invariants, deadlock check and eight-step
-limit. The setup reaches the three phases in five, six and seven steps.
-The positive run generated 35 states, 26 distinct. Asking for three turns
-on just the Running denial, outside the original zero-to-two domain, lost
-that successor alone and generated 33 states, 25 distinct. These counts
-belong to the supplement only. It adds no coverage to the unrestricted
-Deep run and changes no Deep ceiling.
+- With an active image override, the request must report an unavailable
+  approval or a denial before it can report the override conflict. A denial
+  must preserve the approval details and reason. A request that needs no
+  approval must report the override conflict.
+- Without the override, the session requests a switch for one or two turns.
+  The next assistant turn admits it. A further turn can decrement a
+  two-turn switch or restore the original model for a one-turn switch.
+
+The supplement requires each of these six outcomes in Idle, Attached and
+Running. It selects tuples inside the generated quantifiers and retains
+the original parameterless turn actions, initializer, domains, guards,
+invariants, deadlock check and eight-step limit. All 18 checked actions
+must produce successors. The positive run generated 71 states, 50 distinct.
+Asking for three turns on just the Running denial, outside the original
+zero-to-two domain, lost that successor alone and generated 69 states,
+49 distinct. A separate control drops just the Running restoration counter
+and verifies the check names that one missing action. This evidence belongs
+to the supplement alone. It leaves the canonical CI and Deep action counts
+and the Deep ceiling unchanged.
 
 The declared-rows proof extracts only scalar conditions independent of the
 existential's bound row. Removing binder-dependent atoms weakens the positive
@@ -1250,9 +1272,12 @@ unrelated parser error or failed process does not count as detecting it.
 MeerkatMachine also checks `live_provider_turn_requires_started_conversation`:
 recording a provider turn records the same channel's conversation start, and
 later actions only remove provider turns or add conversation-start facts.
-This separates context append deferred by a turn from append waiting for a
-conversation in Idle, Attached and Running. Those three baseline pairs name
-the invariant.
+The arm waiting for a conversation now explicitly requires that no provider
+turn has started on the same channel. This separates it from turn deferral
+in Idle, Attached and Running. The proof removes that guard and derives it
+from the original conversation arm and the invariant. An independent
+two-channel test checks that recovery rejects an orphaned turn even when
+the other channel has started its conversation.
 
 Delivered replay now explicitly requires a session for its own channel.
 On a deferred append, the queued session must equal the channel session.
@@ -1270,19 +1295,26 @@ invariant or removing its scope, binding facts, queued edge or replay edge
 breaks the corresponding proof. A finite table checks the case where both
 sessions are absent. A recovery test accepts a bound replay without changing
 state and rejects a channel with only another channel's session. No proof
-assumes that native `u64` addition cannot wrap. All 165 remaining pairs have
+assumes that native `u64` addition cannot wrap. All 153 remaining pairs have
 invariant attributions.
 
-Three supersession pairs use the existing
-`live_delegation_terminal_is_worker_bound` invariant. Cancellation requires a
-worker in `StartAuthorized` or `Running`; the other arm requires its terminal
-record. The invariant excludes both live phases whenever that record exists.
-The proof first derives membership in the invariant's quantified domain from
-the actual guards. Removing the invariant, either phase exclusion, the terminal
-membership guard or the live-worker guard prevents the proof. An independent
-32-row finite interpretation includes the two overlapping cases possible
-without the invariant. The three pairs stay in the baseline with that named
-reason; no runtime guard changes.
+For supersession, the cancellation arm requires a worker in
+`StartAuthorized` or `Running` for the operation bound to the interaction.
+The later arm requires a terminal record. The existing
+`live_delegation_terminal_is_worker_bound` invariant excludes both live
+phases whenever that record exists. The terminal arm now excludes the
+forward binding and live phase together. This separates three pairs and
+preserves the earlier cancellation choice in Idle, Attached and Running.
+In Retired and Stopped there is only the terminal arm. The new guard can
+reject a contradictory state there that recovery already refuses.
+
+The proof derives the new guard from the old terminal arm and the
+invariant in all five phases. It also checks the original conditional
+separation in the three shared phases. Removing the invariant, a phase
+exclusion, terminal membership or the worker condition breaks the
+corresponding proof. A finite table distinguishes the two directions of
+the binding. Recovery tests check both effects in Idle and reject a
+terminal record for either live phase. These snapshots are synthetic.
 
 Eleven remote-turn replay pairs use the existing
 `remote_turn_custody_sets_are_pairwise_disjoint` invariant. The original guards
@@ -1563,7 +1595,7 @@ the 110-minute limit.
 
 The separate finite-switch Deep selector runs serially after the original
 approval controls. Both selectors fail if they match no tests. The two
-additional TLC runs and the structural check took 36.20 local seconds
+additional TLC runs and the structural check took 37.33 local seconds
 excluding compilation. Reserving 40 local seconds brings the projection to
 `(1,534.85 × 2.13 + 1,800) × 1.3`, or 6,590 seconds within 110 minutes.
 Hosted timing remains unmeasured.
@@ -1760,9 +1792,11 @@ named checked actions. Of the 87 pairs unresolved at the time, 69 had witnesses
 for both actions, two for one action and 16 for neither. The Deep limit
 for pairs with neither action witnessed remains 12. A witness using an
 argument outside the configured domain cannot count toward that limit.
-The later channel-session proof removes twelve pairs from the structural
-baseline. It contributes no new action witnesses. Deep still requires
-successors for every checked transition independently of that baseline.
+Subsequent proofs separate twelve replay pairs, three conversation pairs
+and three supersession pairs. These include all sixteen pairs with no
+witness in the earlier study. Removing pairs from the structural baseline
+adds no action witnesses. Deep still requires a successor for every
+checked transition independently of that baseline.
 Full Deep exploration remains incomplete.
 
 ### State option reads

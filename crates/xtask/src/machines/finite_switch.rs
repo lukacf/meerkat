@@ -1,4 +1,4 @@
-//! Controls for explicit finite-switch approval/scoped-conflict priority.
+//! Controls for finite-switch priority and assistant-turn dispatch.
 //! Render the current source authority privately; never mutate checked-in models.
 //! Every TLC profile starts at canonical Init and uses original actions through
 //! the existing Deep bound. Native controls separately cover all three scope
@@ -456,32 +456,42 @@ const DEEP_CASES: [Approval; 3] = [
     Approval::NotRequired,
 ];
 
+const TURN_FAMILIES: [&str; 3] = [
+    "AdmitPendingFiniteSwitchTurn",
+    "DecrementFiniteSwitchTurn",
+    "RestoreConsumedFiniteSwitchTurn",
+];
+
 // Select a tuple *inside* the generated quantifiers. Keep every original
 // binder, fixed argument, phase test and checked call. A sample removed from
 // any domain must lose its successor even if the guard ignores that field.
 fn deep_choice(next: &str, sample: &str) -> Result<String> {
-    let Some((name, values)) = sample.split_once('(') else {
-        let marker = format!(r"    \/ {sample}");
-        if next.lines().filter(|line| *line == marker).count() != 1 {
-            bail!("missing or duplicate Deep action {sample}");
-        }
-        return Ok(sample.to_owned());
-    };
-    let marker = format!(" : {name}(");
-    let mut lines = next
-        .lines()
-        .filter_map(|line| line.strip_prefix(r"    \/ ")?.split_once(&marker));
-    let (binders, args) = lines
+    let name = sample.split('(').next().context("Deep action")?;
+    let mut lines = next.lines().filter(|line| {
+        line.contains(name)
+            && line
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .any(|token| token == name)
+    });
+    let line = lines
         .next()
-        .context("missing finite-switch Deep disjunct")?;
+        .with_context(|| format!("missing finite-switch Deep disjunct for {name}"))?;
+    if lines.next().is_some() || line.matches("Checked_").count() != 1 {
+        bail!("ambiguous finite-switch Deep disjunct for {name}");
+    }
+    let branch = line.strip_prefix(r"    \/ ").context("Deep disjunct")?;
+    let Some((_, values)) = sample.split_once('(') else {
+        if branch != sample {
+            bail!("expected a bare Deep disjunct for {name}");
+        }
+        return Ok(branch.to_owned());
+    };
+    let (binders, args) = branch
+        .split_once(&format!(" : {name}("))
+        .context("finite-switch Deep binders")?;
     let args = args.strip_suffix(')').context("checked arguments")?;
     let values = values.strip_suffix(')').context("sample arguments")?;
-    if lines.next().is_some()
-        || !binders.contains(r"\E ")
-        || binders.contains("Checked_")
-        || args.contains("Checked_")
-        || args.split(", ").count() != values.split(", ").count()
-    {
+    if !binders.contains(r"\E ") || args.split(", ").count() != values.split(", ").count() {
         bail!("changed finite-switch Deep disjunct for {name}");
     }
     Ok(format!(
@@ -505,6 +515,7 @@ fn deep_profile(
             .contains("DeepStateConstraint == /\\ model_step_count <= 8 /\\ ")
         || !config.contains("CONSTRAINTS\n  DeepStateConstraint\n")
         || !config.contains("  NoAmbiguousTransition\n")
+        || !config.contains("  finite_pending_switch_excludes_active_turn\n")
     {
         bail!("finite-switch Deep anchors changed");
     }
@@ -517,11 +528,42 @@ fn deep_profile(
         r#"Checked_SetModelRoutingBaselineIdle("alpha", FALSE)"#,
         r#"Checked_BeginImageOperationAcceptedIdle("sessionid_1", "alpha", FALSE, FALSE, TRUE, FALSE, None, FALSE, TRUE)"#,
         r#"Checked_ActivateImageOperationOverrideIdle("sessionid_1", "alpha", FALSE)"#,
-        r#"Checked_PrepareBindingsIdle("agentruntimeid_1", 1, Some(1), None, "sessionid_1", "Session")"#,
-        r#"Checked_PrepareAttached("sessionid_1", "runid_1")"#,
     ].iter().enumerate() {
         let choice = deep_choice(next, sample)?;
         witness.push_str(&format!("    \\/ model_step_count = {step} /\\ {choice}\n"));
+    }
+    // From the same baseline, choose a finite switch in place of the image
+    // operation. One turn reaches restoration and two reach decrement, even
+    // in Running, by step eight. Keep the generated request quantifiers.
+    for turns in [1, 2] {
+        let request = format!(
+            r#"Checked_RequestFiniteSwitchTurnAcceptedIdle("alpha", "sessionid_1", {turns}, FALSE, FALSE, TRUE, FALSE, None, FALSE, TRUE, Some("NoHeldEffort"), None)"#
+        );
+        let choice = deep_choice(next, &request)?;
+        witness.push_str(&format!("    \\/ model_step_count = 3 /\\ {choice}\n"));
+    }
+    // The pending path can bind one step earlier than the scoped path.
+    for (step, sample) in [
+        (
+            4,
+            r#"Checked_PrepareBindingsIdle("agentruntimeid_1", 1, Some(1), None, "sessionid_1", "Session")"#,
+        ),
+        (5, r#"Checked_PrepareAttached("sessionid_1", "runid_1")"#),
+    ] {
+        let choice = deep_choice(next, sample)?;
+        let ready = format!(
+            r#"((model_step_count = {step} /\ model_routing_pending_switch_request_id = Some("alpha")) \/ (model_step_count = {} /\ model_routing_operation_override_id = Some("sessionid_1")))"#,
+            step + 1
+        );
+        witness.push_str(&format!("    \\/ {ready} /\\ {choice}\n"));
+    }
+    // Keep each nullary checked action as its original bare disjunct.
+    // The generated guards select the phase and the assistant-turn arm.
+    for phase in PHASES {
+        for family in TURN_FAMILIES {
+            let choice = deep_choice(next, &format!("Checked_{family}{phase}"))?;
+            witness.push_str(&format!("    \\/ {choice}\n"));
+        }
     }
     for (offset, phase) in PHASES.iter().enumerate() {
         let step = 5 + offset;
@@ -546,8 +588,8 @@ fn deep_profile(
                 "    \\/ model_step_count = {step} /\\ {scoped} /\\ {choice} /\\ Assert(ambiguous_transition' \\/ ({result}), \"FiniteSwitch_{denial}{phase}\")\n"
             ));
         }
-        // One probe per path. Continue through the original bound without
-        // disabling deadlock checking or reusing an earlier denial.
+        // After the probe or the first decrement/restoration, keep the
+        // original deadlock check enabled through the Deep bound.
         let continuation = deep_choice(next, &format!("Checked_ClearSessionLlmState{phase}"))?;
         witness.push_str(&format!(
             "    \\/ model_step_count > {step} /\\ {continuation}\n"
@@ -569,37 +611,59 @@ fn deep_finite_switch_keeps_generated_binders_and_rejects_drift() {
         .exclusivity_model
         .split_once("\nExclusivityNext ==\n")
         .expect("next");
-    let (_, footer) = rest.split_once("\n\n").expect("footer");
+    let (next, footer) = rest.split_once("\n\n").expect("footer");
     assert!(witness.starts_with(body) && witness.ends_with(footer));
+    let (_, selected) = witness
+        .split_once("\nExclusivityNext ==\n")
+        .expect("selected");
+    let (selected, _) = selected.split_once("\n\n").expect("selected end");
     let mut expected = std::collections::BTreeSet::new();
-    for family in ["ApprovalUnavailable", "ApprovalDenied", "ScopedConflict"] {
+    for family in [
+        "RequestFiniteSwitchTurnApprovalUnavailable",
+        "RequestFiniteSwitchTurnApprovalDenied",
+        "RequestFiniteSwitchTurnScopedConflict",
+        "AdmitPendingFiniteSwitchTurn",
+        "DecrementFiniteSwitchTurn",
+        "RestoreConsumedFiniteSwitchTurn",
+    ] {
         for phase in ["Idle", "Attached", "Running"] {
-            expected.insert(format!("Checked_RequestFiniteSwitchTurn{family}{phase}"));
+            expected.insert(format!("Checked_{family}{phase}"));
         }
     }
-    // TLC coverage is attributed by source line. A second checked action
-    // on a probe line could otherwise take credit for its neighbour.
-    for line in witness
-        .lines()
-        .filter(|line| line.contains("FiniteSwitch_"))
-    {
-        let mut actions = line
-            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-            .filter(|name| name.starts_with("Checked_"));
-        assert!(
-            expected.remove(actions.next().expect("probe action")),
-            "{line}"
-        );
-        assert_eq!(actions.next(), None, "{line}");
+    // A checked counter must identify just one action on its source line.
+    for line in selected.lines() {
+        assert_eq!(line.matches("Checked_").count(), 1, "{line}");
+        if let Some(action) = line.strip_prefix(r"    \/ Checked_") {
+            assert!(next.lines().any(|original| original == line), "{line}");
+            assert!(expected.remove(&format!("Checked_{action}")), "{line}");
+        } else if line.contains("FiniteSwitch_") {
+            let action = line
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .find(|name| name.starts_with("Checked_"))
+                .expect("probe");
+            assert!(expected.remove(action), "{line}");
+        }
     }
     assert!(expected.is_empty(), "missing probes {expected:?}");
     assert_eq!(
-        witness
+        selected
             .matches("<<request_id, target_model, turns,")
             .count(),
-        9
+        11
     );
-    assert_eq!(witness.matches(r"\E turns \in 0..2 :").count(), 9);
+    assert_eq!(selected.matches(r"\E turns \in 0..2 :").count(), 11);
+    for turns in [1, 2] {
+        let tuple = format!(
+            r#"<<"alpha", "sessionid_1", {turns}, FALSE, FALSE, TRUE, FALSE, None, FALSE, TRUE, Some("NoHeldEffort"), None>> /\ Checked_RequestFiniteSwitchTurnAcceptedIdle("#
+        );
+        assert_eq!(selected.matches(&tuple).count(), 1);
+    }
+    let bare = "Checked_RestoreConsumedFiniteSwitchTurnRunning";
+    let line = format!("    \\/ {bare}");
+    assert!(deep_choice("", bare).is_err());
+    assert!(deep_choice(&format!("{line}\n{line}"), bare).is_err());
+    assert!(deep_choice(&format!("{line} /\\ Checked_Initialize"), bare).is_err());
+    assert!(deep_choice(&format!("{line} /\\ FALSE"), bare).is_err());
     let sample = probe("Running", Approval::Denied);
     let line = rest
         .lines()
@@ -610,10 +674,44 @@ fn deep_finite_switch_keeps_generated_binders_and_rejects_drift() {
     assert!(deep_choice("", &sample).is_err());
     assert!(deep_choice(&format!("{line}\n{line}"), &sample).is_err());
     assert!(deep_choice(&line.replace("turns, ", ""), &sample).is_err());
-    source.exclusivity_deep_cfg = source
-        .exclusivity_deep_cfg
-        .replace("  NoAmbiguousTransition\n", "");
-    assert!(deep_profile(&source).is_err());
+    let old = source.exclusivity_deep_cfg.clone();
+    for invariant in [
+        "NoAmbiguousTransition",
+        "finite_pending_switch_excludes_active_turn",
+    ] {
+        source.exclusivity_deep_cfg = old.replace(&format!("  {invariant}\n"), "");
+        assert!(deep_profile(&source).is_err());
+    }
+}
+
+// Report every missing target. Each negative control must lose exactly its
+// designated checked action and still have all seventeen other successors.
+fn require_deep_successors(
+    wrappers: &BTreeMap<String, String>,
+    coverage: &TlcCoverageSummary,
+) -> std::result::Result<(), Vec<String>> {
+    let mut missing = Vec::new();
+    for phase in PHASES {
+        let approvals = DEEP_CASES
+            .map(|approval| format!("RequestFiniteSwitchTurn{}{phase}", approval.family()));
+        let turns = TURN_FAMILIES.map(|family| format!("{family}{phase}"));
+        for action in approvals.into_iter().chain(turns) {
+            let wrapper = wrappers.get(&action).expect("typed finite-switch action");
+            assert_eq!(wrapper, &format!("Checked_{action}"));
+            if coverage
+                .counts_by_operator
+                .get(wrapper)
+                .is_none_or(|counts| counts.evaluations == 0)
+            {
+                missing.push(action);
+            }
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(missing)
+    }
 }
 
 #[test]
@@ -647,11 +745,20 @@ fn deep_finite_switch_domain_tlc_controls() {
             .expect("Deep witness passed TLC")
             .expect("Deep checked counters")
     };
-    let positive = execute(&witness);
-    for approval in DEEP_CASES {
-        require_successors(&rendered.transition_names, &positive, approval, PHASES)
-            .expect("all scoped Deep outcomes must fire");
-    }
+    let wrappers = &rendered.transition_names;
+    let mut positive = execute(&witness);
+    require_deep_successors(wrappers, &positive).expect("all 18 Deep successors must fire");
+
+    // Exercise the same gate on real coverage without another TLC run.
+    let restore = "RestoreConsumedFiniteSwitchTurnRunning";
+    positive
+        .counts_by_operator
+        .remove(&wrappers[restore])
+        .expect("Running restore counter");
+    assert_eq!(
+        require_deep_successors(wrappers, &positive),
+        Err(vec![restore.to_owned()])
+    );
 
     // Only the requested tuple changes. The original turn-count domain must
     // prevent the out-of-range request from generating a checked successor.
@@ -668,20 +775,8 @@ fn deep_finite_switch_domain_tlc_controls() {
         1,
     );
     let negative = execute(&mutant);
-    for approval in DEEP_CASES {
-        for phase in PHASES {
-            let result =
-                require_successors(&rendered.transition_names, &negative, approval, &[*phase]);
-            if format!("RequestFiniteSwitchTurn{}{phase}", approval.family()) == action {
-                assert!(
-                    result
-                        .expect_err("out-of-domain request")
-                        .to_string()
-                        .contains(action)
-                );
-            } else {
-                result.expect("other eight successors retained");
-            }
-        }
-    }
+    assert_eq!(
+        require_deep_successors(wrappers, &negative),
+        Err(vec![action.to_owned()])
+    );
 }

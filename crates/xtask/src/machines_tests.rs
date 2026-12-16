@@ -2068,7 +2068,7 @@ fn exclusivity_empty_domain_ratchet_refuses_increases_on_every_machine() {
     for schema in canonical_machine_schemas() {
         for profile in [VerifyProfile::Ci, VerifyProfile::Deep] {
             let ceiling = match (profile, schema.machine.as_str()) {
-                (VerifyProfile::Ci, "MeerkatMachine") => 69,
+                (VerifyProfile::Ci, "MeerkatMachine") => 63,
                 (VerifyProfile::Ci, "MobMachine") => 59,
                 _ => 0,
             };
@@ -2847,7 +2847,6 @@ fn exclusivity_action_ratchet_checks_each_machine_boundary() {
     for schema in canonical_machine_schemas() {
         for profile in [VerifyProfile::Ci, VerifyProfile::Deep] {
             let ceiling = match (profile, schema.machine.as_str()) {
-                (VerifyProfile::Ci, "MeerkatMachine") => 6,
                 (VerifyProfile::Deep, "MeerkatMachine") => 12,
                 (_, "MobMachine") => 2,
                 _ => 0,
@@ -2878,38 +2877,35 @@ fn exclusivity_ci_ratchets_reject_lost_successors_and_new_empty_domains() {
         .iter()
         .filter(|pair| pair.machine == schema.machine.as_str())
         .collect::<Vec<_>>();
-    let uncovered_trigger = "input:AdmitModelRoutingAssistantTurn";
     // Synthetic census controls mirror the measured Ci pair pattern. They
     // exercise rejection of lost evidence, not TLC reachability themselves.
     let mut coverage = TlcCoverageSummary::default();
     for pair in &pairs {
-        if pair.trigger != uncovered_trigger {
-            for name in [&pair.first, &pair.second] {
-                coverage.counts_by_operator.insert(
-                    name.clone(),
-                    TlcCoverageCounts {
-                        truth_hits: 0,
-                        evaluations: 1,
-                    },
-                );
-            }
+        for name in [&pair.first, &pair.second] {
+            coverage.counts_by_operator.insert(
+                name.clone(),
+                TlcCoverageCounts {
+                    truth_hits: 0,
+                    evaluations: 1,
+                },
+            );
         }
     }
     let measured_pattern = exclusivity_action_census(&schema, &baseline, &coverage);
     assert_eq!(
         measured_pattern,
         ExclusivityActionCensus {
-            total: 75,
-            both: 69,
-            neither: 6,
+            total: 63,
+            both: 63,
+            neither: 0,
         }
     );
     assert!(
         check_exclusivity_action_ratchet(&schema, VerifyProfile::Ci, &measured_pattern).is_ok()
     );
     for name in [
-        "AuthorizeLiveContextAppendDeferredByConversationAttached",
-        "AuthorizeLiveContextAppendDeferredByTurnAttached",
+        "ObserveSupervisorRotationCompletedAttached",
+        "ObserveSupervisorRotationNotFoundAttached",
     ] {
         let counts = coverage
             .counts_by_operator
@@ -2919,7 +2915,7 @@ fn exclusivity_ci_ratchets_reject_lost_successors_and_new_empty_domains() {
         counts.truth_hits = 1_000;
     }
     let lost_successors = exclusivity_action_census(&schema, &baseline, &coverage);
-    assert_eq!(lost_successors.neither, 7);
+    assert_eq!(lost_successors.neither, 1);
     assert!(
         check_exclusivity_action_ratchet(&schema, VerifyProfile::Ci, &lost_successors).is_err()
     );
@@ -2929,7 +2925,6 @@ fn exclusivity_ci_ratchets_reject_lost_successors_and_new_empty_domains() {
 
     let empty_triggers = pairs
         .iter()
-        .filter(|pair| pair.trigger != uncovered_trigger)
         .map(|pair| pair.trigger.as_str())
         .collect::<BTreeSet<_>>();
     let output = schema
@@ -2953,22 +2948,42 @@ fn exclusivity_ci_ratchets_reject_lost_successors_and_new_empty_domains() {
     assert_eq!(
         domains,
         ExclusivityDomainCensus {
-            total: 75,
-            empty: 69
+            total: 63,
+            empty: 63
         }
     );
     assert!(check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains).is_ok());
+    // Every remaining Meerkat pair already has an empty Ci domain. Add
+    // one former, eligible pair to the fixture to test the 63 -> 64 boundary.
+    let mut extended = baseline.clone();
+    extended.push(ExclusivityPair {
+        machine: schema.machine.as_str().into(),
+        phase: "Idle".into(),
+        trigger: "input:AdmitModelRoutingAssistantTurn".into(),
+        first: "AdmitPendingFiniteSwitchTurnIdle".into(),
+        second: "DecrementFiniteSwitchTurnIdle".into(),
+    });
+    let eligible = exclusivity_domain_census(&schema, &extended, &output)
+        .expect("one eligible pair added to fixture");
+    assert_eq!(
+        eligible,
+        ExclusivityDomainCensus {
+            total: 64,
+            empty: 63
+        }
+    );
+    assert!(check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &eligible).is_ok());
     let lost_domain = output.replace(
         "input:AdmitModelRoutingAssistantTurn eligible",
         "input:AdmitModelRoutingAssistantTurn empty",
     );
-    let domains = exclusivity_domain_census(&schema, &baseline, &lost_domain)
+    let domains = exclusivity_domain_census(&schema, &extended, &lost_domain)
         .expect("empty domain still reports");
     assert_eq!(
         domains,
         ExclusivityDomainCensus {
-            total: 75,
-            empty: 75
+            total: 64,
+            empty: 64
         }
     );
     assert!(check_exclusivity_domain_ratchet(&schema, VerifyProfile::Ci, &domains).is_err());

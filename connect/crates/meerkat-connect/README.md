@@ -20,6 +20,15 @@ The default `cli` feature enables the standalone terminal and `setup`. The
 host adapter. The `console` feature adds the application gateway and also
 enables `setup`.
 
+### Find a missing integration
+
+Check the member's permitted Core catalog first, including deferred tools.
+To offer discovery beyond that catalog, compose `RecipeTools::new()` into
+the same dispatcher chain. It exposes `list_integration_recipes` and
+`read_integration_recipe` with default features off. Both read the bundled
+public inventory. They cannot inspect private accounts, install anything
+or promise a member access. Offer this inventory only to members who need it.
+
 ### Offer an already connected read operation
 
 Implement [PreparedRead](../meerkat-toolkit/src/embedded.rs) on a trusted
@@ -125,6 +134,45 @@ recorded revision and pass a fresh catalog poll and live authority checks.
 
 See the [SQLite recovery tests](../meerkat-toolkit/tests/embedded_recovery.rs)
 for approval races and recovery after closing all handles.
+
+### Run a portable team on Meta
+
+Use `default-features = false, features = ["meta-host"]` on the dependency
+above to add Meta's session hook without building Connect's setup adapter,
+terminal or gateway. A standard Rust host can read a reviewed `team.json`
+exported by Forge. No Python process participates in the running team.
+
+1. Verify the entire artifact against the destination's approved digest.
+   This includes instructions, provider and model choices. Load the same
+   artifact on restart. Project name matching alone cannot validate it.
+2. Call `PortableTeam::parse` with the expected project and original bytes.
+   Supply the resulting definition, roster and edges to the runtime. Use
+   the entrypoint as the initial recipient. Install a topology provider for
+   nonempty edges.
+3. Use the same roster to construct `ReadPlanHook`. The resolver supplies
+   local adapters. The observer gets a weak reference to each dispatcher so
+   a closed session can be dropped.
+4. Register the hook before building the runtime. On each build it checks
+   the runtime-assigned member, profile and realm and resolves that member's
+   operations. An unavailable required operation stops that member's build.
+
+```rust
+use meerkat_connect::{meta::ReadPlanHook, portable::PortableTeam};
+use std::sync::Arc;
+
+let team = PortableTeam::parse("launch-brief", approved_bytes)?;
+let hook = ReadPlanHook::new(
+    team.definition.id.clone(), &team.roster, team.plan, resolver, observe,
+)?;
+let builder = builder.definition(team.definition).session_hook(Arc::new(hook));
+```
+
+The [portable team test](tests/mobkit_setup_member/portable_team.rs) runs
+the single-member [example](tests/fixtures/portable/team.json) twice with
+Meta continuity and a scripted provider. Its strictly read-only profile
+uses session-local proposals. A restored member must request a fresh review.
+For hosts whose member policy allows persistent proposal writes, see the
+[durable hook test](tests/mobkit_setup_member/read_plan.rs).
 
 ## Native conversation
 

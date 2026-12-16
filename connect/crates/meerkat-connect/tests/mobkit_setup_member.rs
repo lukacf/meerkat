@@ -3,6 +3,10 @@
 
 #[path = "mobkit_setup_member/embedded.rs"]
 mod embedded;
+#[path = "mobkit_setup_member/portable_team.rs"]
+mod portable_team;
+#[path = "mobkit_setup_member/read_plan.rs"]
+mod read_plan;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1201,10 +1205,32 @@ async fn setup_builder(
         .agent_customizer(Arc::new(customizer))
 }
 
+fn fixture_roster() -> Vec<DurableAgentSpec> {
+    [SETUP, OTHER]
+        .into_iter()
+        .map(|identity| {
+            serde_json::from_value::<DurableAgentSpec>(
+                json!({"identity":identity,"profile":"setup","addressability":"addressable",
+            "display_name":null,"context":null,"initial_message":BOOTSTRAP}),
+            )
+            .unwrap()
+        })
+        .collect()
+}
+
 async fn roster_builder(
     mob_id: meerkat_mob::MobId,
     directory: &std::path::Path,
     model: &str,
+) -> UnifiedRuntimeBuilder {
+    roster_with_policy(mob_id, directory, model, true).await
+}
+
+async fn roster_with_policy(
+    mob_id: meerkat_mob::MobId,
+    directory: &std::path::Path,
+    model: &str,
+    read_only: bool,
 ) -> UnifiedRuntimeBuilder {
     let mut definition = meerkat_mob::MobDefinition::from_toml(&format!(
         r#"
@@ -1222,23 +1248,14 @@ workgraph=false
 mob=false
 schedule=false
 image_generation=false
-read_only=true
+read_only={read_only}
 deny=["send_message","reply_to_peer","send_request","send_response"]
 "#
     ))
     .unwrap();
     // Isolated state directories do not separate concurrent participant names.
     definition.id = mob_id;
-    let roster = [SETUP, OTHER]
-        .into_iter()
-        .map(|identity| {
-            serde_json::from_value::<DurableAgentSpec>(
-                json!({"identity":identity,"profile":"setup","addressability":"addressable",
-            "display_name":null,"context":null,"initial_message":BOOTSTRAP}),
-            )
-            .unwrap()
-        })
-        .collect();
+    let roster = fixture_roster();
     let access = AccessController::new(AccessControlConfig {
         enabled: true,
         admins: vec!["fixture-admin@example.test".into()],

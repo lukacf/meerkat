@@ -30,9 +30,15 @@ doc = false
 # approvals, installation and session management.
 default = ["cli"]
 cli = ["setup", "dep:clap"]
-console = ["setup", "dep:meerkat-mobkit", "dep:meerkat-mob", "dep:axum"]
+console = ["setup", "meta-host", "dep:axum"]
+meta-host = [
+    "dep:meerkat-mob",
+    "dep:meerkat-mobkit",
+    "dep:serde",
+    "dep:thiserror",
+    "dep:uuid",
+]
 setup = [
-    "dep:async-trait",
     "dep:cookie",
     "dep:dbus-secret-service",
     "dep:futures-util",
@@ -42,7 +48,6 @@ setup = [
     "dep:meerkat-auth-core",
     "dep:meerkat-authorization",
     "dep:meerkat-authorization-contracts",
-    "dep:meerkat-core",
     "dep:meerkat-gemini",
     "dep:meerkat-llm-core",
     "dep:meerkat-mcp",
@@ -55,13 +60,11 @@ setup = [
     "dep:reqwest",
     "dep:rustix",
     "dep:serde",
-    "dep:serde_json",
     "dep:sha2",
     "dep:tempfile",
     "dep:thiserror",
     "dep:tokio",
     "dep:toolkit-mobkit",
-    "dep:toolkit-package",
     "dep:uuid",
 ]
 
@@ -72,7 +75,7 @@ meerkat-authorization-contracts = { workspace = true, optional = true }
 meerkat-mob = { workspace = true, optional = true }
 meerkat-mobkit = { workspace = true, optional = true }
 meerkat = { workspace = true, default-features = true, features = ["local-authorization", "session-store", "mcp", "skills", "native-keyring"], optional = true }
-meerkat-core = { workspace = true, optional = true }
+meerkat-core = { workspace = true }
 meerkat-mcp = { workspace = true, optional = true }
 meerkat-runtime = { workspace = true, default-features = true, optional = true }
 meerkat-session = { workspace = true, default-features = true, optional = true }
@@ -86,16 +89,16 @@ meerkat-gemini = { workspace = true, features = ["oauth"], optional = true }
 clap = { version = "4.5", features = ["derive"], optional = true }
 futures-util = { version = "0.3", optional = true }
 serde = { workspace = true, optional = true }
-serde_json = { workspace = true, features = ["raw_value"], optional = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
-toolkit-package = { path = "../toolkit-package", default-features = false, optional = true }
+toolkit-package = { path = "../toolkit-package", default-features = false }
 meerkat-toolkit = { path = "../meerkat-toolkit" }
 nix = { version = "=0.31.3", features = ["signal", "process", "term", "poll", "fs", "dir", "user"], optional = true }
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["signal"], optional = true }
-async-trait = { workspace = true, optional = true }
+async-trait = { workspace = true }
 reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls", "cookies"], optional = true }
 cookie = { version = "=0.18.3", optional = true }
 

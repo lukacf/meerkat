@@ -2,7 +2,8 @@
 //!
 //! Use [`embedded`] with default features disabled to add tool acquisition to
 //! an existing host. The default `cli` feature also enables the native `setup`
-//! conversation. Enable `console` for the application gateway.
+//! conversation. Enable `meta-host` for direct Meta integration or `console`
+//! for the application gateway.
 //!
 //! The native machine owns setup admission, turns, cancellation and persistence.
 //! Presenters supply complete messages and consume native events/outcomes.
@@ -48,6 +49,8 @@ mod frontend_catalog;
 pub mod host_selection;
 #[cfg(feature = "setup")]
 pub mod installed_service_review;
+#[cfg(feature = "meta-host")]
+pub mod meta;
 #[cfg(feature = "setup")]
 mod owned_fd;
 #[cfg(feature = "setup")]
@@ -60,6 +63,8 @@ mod paired_host_stdio;
 pub mod paired_host_tool;
 #[cfg(feature = "setup")]
 pub mod pairing;
+#[cfg(feature = "meta-host")]
+pub mod portable;
 #[cfg(feature = "setup")]
 pub mod progress;
 #[cfg(all(feature = "setup", target_os = "linux"))]
@@ -70,7 +75,6 @@ pub mod provider_setup;
 mod public_document;
 #[cfg(feature = "setup")]
 pub mod realm;
-#[cfg(feature = "setup")]
 mod recipe_discovery;
 #[cfg(feature = "setup")]
 pub mod research;
@@ -105,7 +109,6 @@ pub use paired_host_tool::{
 };
 #[cfg(feature = "setup")]
 pub use realm::{RealmChoice, RealmOptions, discover_realms};
-#[cfg(feature = "setup")]
 pub use recipe_discovery::{RECIPE_TOOLS, RecipeTools};
 #[cfg(feature = "setup")]
 pub use session::{ConnectSession, SessionOptions, SessionStartup};

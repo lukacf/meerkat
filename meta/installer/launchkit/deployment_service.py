@@ -1149,11 +1149,11 @@ def require_candidate_update_protocol(service, update):
     maintained = update.get("maintained_host_update") or {}
     dependency = update.get("runtime_dependency_update")
     if dependency is not None:
-        from .deployment_updates import _runtime_supervisor_paths, _sha256
+        from .deployment_updates import _RUNTIME_FRAMEWORKS, _runtime_supervisor_paths, _sha256
         version = dependency.get("version") if type(dependency) is dict else None
-        if type(version) is not int or version not in {1, 2, 3, 4, 6}:
+        if type(version) is not int or version not in {1, *_RUNTIME_FRAMEWORKS}:
             raise DraftConflict("The staged runtime update has no supported frozen history contract.")
-        if version in {2, 3, 4, 6}:
+        if version in _RUNTIME_FRAMEWORKS:
             sources = dependency.get("required_supervisor_sources")
             files = service.get("host_files") or {}
             if (type(sources) is not dict or set(sources) != set(_runtime_supervisor_paths(version, sources=sources))

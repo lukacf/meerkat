@@ -16,19 +16,20 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
 from typing import Awaitable, Callable
 
+# Keep existing caller imports and exact-type checks valid for both hosts.
+from .meta_host_startup import (
+    CustodyError, ExactFile, MAX_BINARY_BYTES, MAX_EXECUTABLE_BYTES, MAX_INPUT_BYTES,
+    VERIFY_CHUNK_BYTES, _artifact_pin, _joined_filesystem, _json, _path, _private_directory,
+    _private_parent, _read, _same_json_value, _verify,
+)
 from .connect_policy_input import (
     _compiler_input, _text, application_tool_policy_input, application_tool_policy_selection,
 )
 
 
-MAX_INPUT_BYTES = 16 * 1024 * 1024
 MAX_RECEIPT_BYTES = 1024 * 1024
-MAX_BINARY_BYTES = 512 * 1024 * 1024
-MAX_EXECUTABLE_BYTES = 1024 * 1024 * 1024
-VERIFY_CHUNK_BYTES = 1024 * 1024
 MAX_MEMBER_SURFACE_BYTES = 256 * 1024
 MAX_INVENTORY_BYTES = 256 * 1024
 INVENTORY_COMMAND = "--lower-application-inventory"
@@ -47,62 +48,6 @@ CAPABILITY_PHASES = PHASES | {"native_parent_issuance"}
 HELPERLESS_UPDATE_UNAVAILABLE = (
     "In-place updates are not yet supported for this Connect application without a setup helper. "
     "Keep its installed build and use the original owner's Start to resume it.")
-
-
-class CustodyError(ValueError):
-    """An exact owned file or attempt no longer matches the trusted caller."""
-
-
-async def _joined_filesystem(function, *args, **kwargs):
-    """Join this exact worker before releasing its caller's custody."""
-    task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
-    cancelled = False
-    while True:
-        try:
-            return await asyncio.shield(task), cancelled
-        except asyncio.CancelledError:
-            if task.cancelled():
-                raise
-            cancelled = True
-        except BaseException:
-            if cancelled:
-                raise asyncio.CancelledError
-            raise
-
-
-def _object(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise CustodyError("A retained JSON object contains duplicate fields.")
-        result[key] = value
-    return result
-
-
-def _json(content):
-    try:
-        return json.loads(content, object_pairs_hook=_object,
-                          parse_constant=lambda _: _invalid_constant())
-    except (UnicodeError, json.JSONDecodeError) as error:
-        raise CustodyError("Retained JSON bytes are invalid.") from error
-
-
-def _invalid_constant():
-    raise CustodyError("Retained JSON contains a non-JSON constant.")
-
-
-def _same_json_value(left, right):
-    # JSON value custody must not coerce a Boolean into a number. Native
-    # serialization may reorder objects or change whitespace, not value types.
-    if type(left) is not type(right):
-        return False
-    if isinstance(left, dict):
-        return left.keys() == right.keys() and all(
-            _same_json_value(value, right[key]) for key, value in left.items())
-    if isinstance(left, list):
-        return len(left) == len(right) and all(
-            _same_json_value(a, b) for a, b in zip(left, right))
-    return left == right
 
 
 def _same_member_classes(left, right):
@@ -186,111 +131,6 @@ def _selected_standing_policy(value, *, helper_tools):
             or value["access"] not in {"human_review", "configured_parent", "provision_task_parent"}
             or helper_tools != "checked_installation"):
         raise CustodyError("Standing acquisition policy requires exact native choices and the selected checked setup surface.")
-
-
-def _path(path: Path, *, fresh=False):
-    path = Path(path)
-    if not path.is_absolute() or path.name in {"", ".", ".."}:
-        raise CustodyError("A caller path must be absolute.")
-    if any(parent.is_symlink() for parent in (path, *path.parents)):
-        raise CustodyError("A caller path contains a symlink.")
-    if path.parent.resolve(strict=True) / path.name != path:
-        raise CustodyError("A caller path must use its canonical parent.")
-    if fresh and os.path.lexists(path):
-        raise CustodyError("A caller output or attempt must be fresh.")
-    return path
-
-
-def _private_parent(path):
-    info = path.parent.stat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise CustodyError("The caller's existing parent directory is not private and owned.")
-
-
-def _read(path, limit, *, executable=False):
-    path = _path(path)
-    # Refuse a FIFO at fstat without waiting for a writer at open. A path can
-    # also change to a FIFO after canonical-path validation.
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(descriptor, "rb") as stream:
-        before = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
-                or before.st_nlink != 1 or before.st_mode & 0o077
-                or not 0 < before.st_size <= limit
-                or executable and not before.st_mode & stat.S_IXUSR):
-            raise CustodyError("The retained caller file is not private, owned and bounded.")
-        content = stream.read(limit + 1)
-        after = os.fstat(stream.fileno())
-        current = path.lstat()
-        if (len(content) > limit or (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
-                != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns)
-                or (current.st_dev, current.st_ino) != (after.st_dev, after.st_ino)):
-            raise CustodyError("The retained caller file changed during observation.")
-        return content
-
-
-def _verify(path, digest, limit, *, executable=False):
-    """Hash an owned executable without retaining its entire debug image."""
-    path = _path(path)
-    # The file-type check must run even if the selected path became a FIFO.
-    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(descriptor, "rb") as stream:
-        before = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
-                or before.st_nlink != 1 or before.st_mode & 0o077
-                or not 0 < before.st_size <= limit
-                or executable and not before.st_mode & stat.S_IXUSR):
-            raise CustodyError("The retained caller file is not private, owned and bounded.")
-        observed, size = hashlib.sha256(), 0
-        while chunk := stream.read(min(VERIFY_CHUNK_BYTES, limit - size + 1)):
-            size += len(chunk)
-            if size > limit:
-                raise CustodyError("The retained caller file exceeds its verification bound.")
-            observed.update(chunk)
-        after = os.fstat(stream.fileno())
-        current = path.lstat()
-
-        def identity(info):
-            return (info.st_dev, info.st_ino, info.st_mode, info.st_uid,
-                    info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-
-        if size != before.st_size or identity(before) != identity(after) or identity(current) != identity(after):
-            raise CustodyError("The retained caller file changed during verification.")
-        if observed.hexdigest() != digest:
-            raise CustodyError("The retained caller file no longer matches its selected bytes.")
-
-
-@dataclass(frozen=True)
-class ExactFile:
-    """Trusted existing-owner byte pin, never native semantic qualification."""
-
-    path: Path
-    sha256: str
-
-    def read(self, *, executable=False):
-        if not re.fullmatch(r"[0-9a-f]{64}", self.sha256):
-            raise CustodyError("An exact caller file needs its retained SHA-256.")
-        content = _read(self.path, MAX_BINARY_BYTES if executable else MAX_INPUT_BYTES,
-                        executable=executable)
-        if hashlib.sha256(content).hexdigest() != self.sha256:
-            raise CustodyError("The retained caller file no longer matches its selected bytes.")
-        return content
-
-    def verify(self, *, executable=False):
-        """Check the selected bytes without loading a gateway image into memory.
-
-        Debug product gateways can exceed the legacy materialized read limit.
-        Streaming verification retains a finite 1 GiB executable ceiling; input
-        artifacts keep their existing bound. This establishes byte custody only.
-        """
-        if not re.fullmatch(r"[0-9a-f]{64}", self.sha256):
-            raise CustodyError("An exact caller file needs its retained SHA-256.")
-        _verify(self.path, self.sha256,
-                MAX_EXECUTABLE_BYTES if executable else MAX_INPUT_BYTES,
-                executable=executable)
-
-    def pin(self):
-        return {"path": str(self.path), "sha256": self.sha256}
 
 
 @dataclass(frozen=True)
@@ -495,21 +335,6 @@ def _application_update_selection(content):
     artifacts = tuple(_artifact_pin(selected[name])
                       for name in ("compilation_input", "application_tool_policy"))
     return selected, (*predecessor, *artifacts)
-
-
-def _private_directory(path):
-    path = _path(Path(path))
-    info = path.stat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
-        raise CustodyError("A preparation directory must be private and owned.")
-    return path, (info.st_dev, info.st_ino)
-
-
-def _artifact_pin(value):
-    if (not isinstance(value, dict) or set(value) != {"path", "sha256"}
-            or not isinstance(value["path"], str) or not isinstance(value["sha256"], str)):
-        raise CustodyError("The setup receipt lacks an exact artifact pin.")
-    return ExactFile(Path(value["path"]), value["sha256"])
 
 
 @dataclass(frozen=True)

@@ -1,0 +1,38 @@
+# Declare what a member needs
+
+[This blueprint](blueprint.json) requires access to channel history before
+`researcher:main` starts. The member can also ask an operator to review a
+request to read project documents later. Neither declaration grants access.
+
+Each entry under `requirements` names one exact initial member. Use `needs`
+for startup prerequisites and `may_request` for later requests. Both lists
+use the `service_connector` role, one dotted operation, one logical resource
+and a short purpose identifier per row. Choose `read`, `write`, `destructive`
+or `device_actuation` as the expected effect. Read-only members can only
+declare `read`. Later requests require `"review": "operator"`. Declare an
+operation and resource once per member across both lists.
+
+From `meta/installer`, use Forge's Python environment to export the declaration
+without starting Forge, choosing a provider or calling a model.
+
+```sh
+python - <<'PY'
+import json
+from pathlib import Path
+from launchkit.capability_requirements import compile_requirements
+
+source = Path("examples/capability-requirements/blueprint.json")
+declaration = compile_requirements(json.loads(source.read_text()))
+print(declaration.model_dump_json(indent=2))
+PY
+```
+
+With Forge running, `meta-forge plan validate examples/capability-requirements/blueprint.json --json`
+returns the same declaration in `result.resolved.requirements`.
+
+The current package targets cannot resolve these declarations, so Forge
+keeps the plan reviewable and refuses to package it. A compatible destination
+would need to resolve each resource locally, verify the operation and effect
+against its adapter, apply current policy and obtain any necessary approvals.
+Keep adapter versions, account details, credentials and decisions on that
+host. Publishing an agent frontend requires separate host configuration.

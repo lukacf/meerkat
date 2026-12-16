@@ -23,12 +23,7 @@ from .connect_installer_caller import (
     CustodyError, ExactFile, ProductGatewayFile, _application_update_selection, _json, _path,
     _private_directory, _same_json_value,
 )
-
-
-def _file_identity(path):
-    info = _path(path).lstat()
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
-            info.st_ctime_ns, info.st_mode, info.st_uid, info.st_nlink)
+from .meta_host_startup import _file_identity
 
 
 def _observe(pin, *, executable=False):

@@ -39,8 +39,16 @@ MAX_PACKAGE_BYTES = 64 * 1024 * 1024
 OWNER_FILE = ".mobkit/launch-deployment-owner.json"
 PRIVATE_RUNTIME_UPDATE_ONLY = "This private runtime candidate is admitted only through the checked update of an existing stopped installation. Use that exact update or its forward recovery."
 
-PRODUCT_CONFIGURE_REQUIRED = "This selected Meta/Toolkit installation needs its original Configure startup inputs. Ordinary Start and background startup are unavailable."
+PRODUCT_CONFIGURE_REQUIRED = "This installation needs its original Configure startup inputs. Start it from Configure."
 LOG = logging.getLogger(__name__)
+
+
+def _product_selection(receipt):
+    selection = receipt.get("runtime_candidate")
+    if type(selection) is not dict:
+        return False
+    from .runtime_selection import PRODUCT_SELECTION_FORMATS
+    return type(selection.get("format")) is str and selection["format"] in PRODUCT_SELECTION_FORMATS
 
 
 def forge_interpreter():
@@ -128,7 +136,9 @@ def selected_update_refusal(target, interpreter=None):
     pinned assembly and resource build record alone; the install worker
     refuses again on the fully read product.
     """
-    from .runtime_candidates import declared_glibc_floor
+    from .runtime_candidates import MetaRuntimeTarget, declared_glibc_floor
+    if type(target) is MetaRuntimeTarget:
+        return selected_interpreter_refusal(target, interpreter)
     return (selected_host_refusal(declared_glibc_floor(target), interpreter)
         or selected_interpreter_refusal(target, interpreter))
 
@@ -142,9 +152,9 @@ def staged_runtime_refusal(update):
     selection = (update.get("runtime_dependency_update") or {}).get("runtime_candidate")
     if selection is None:
         return None
-    from .runtime_selection import MetaToolkitRuntimeTarget, parse_candidate_selection
+    from .runtime_selection import PRODUCT_TARGET_TYPES, parse_candidate_selection
     target = parse_candidate_selection(selection)
-    return selected_update_refusal(target) if type(target) is MetaToolkitRuntimeTarget else None
+    return selected_update_refusal(target) if type(target) in PRODUCT_TARGET_TYPES else None
 
 
 def product_runtime_source(files, selected, *, verified_artifacts=None, source_custody=None):
@@ -153,12 +163,16 @@ def product_runtime_source(files, selected, *, verified_artifacts=None, source_c
     The caller supplies the implementation or original installation authority.
     This byte reader cannot admit a target from an authored package marker.
     """
-    from .runtime_selection import (MetaToolkitRuntimeTarget, parse_candidate_selection,
+    from .runtime_selection import (MetaRuntimeTarget, PRODUCT_TARGET_TYPES, parse_candidate_selection,
         candidate_selection, selected_runtime_artifacts, selected_runtime_version, selected_runtime_marker)
     from .deployment_updates import _candidate_source_selection, _same_toml
     target = parse_candidate_selection(selected)
-    if type(target) is not MetaToolkitRuntimeTarget:
+    if type(target) not in PRODUCT_TARGET_TYPES:
         raise DraftConflict(PRIVATE_RUNTIME_UPDATE_ONLY)
+    if type(target) is MetaRuntimeTarget:
+        from .ordinary_application_source import selected_gateway_matches
+        if not selected_gateway_matches(target, files):
+            raise DraftConflict("The selected Meta runtime needs its original ordinary application and gateway.")
     definition = json.loads(files["deployment.json"][0])
     report = json.loads(files["implementation-report.json"][0])
     if (not _same_toml(_candidate_source_selection(files,
@@ -1256,8 +1270,7 @@ class DeploymentService:
             "brief_hash", "destination", "execution_mode", "service", "service_supervisor_pid",
             "service_instance_id", "service_cleanup_confirmed", "update",
             "interactive_lifecycle_id", "interactive_cleanup_attempt_id", "interactive_cleanup")}
-        if (type(receipt.get("runtime_candidate")) is dict
-                and receipt["runtime_candidate"].get("format") == "forge-meta-toolkit-runtime-selection-v1"):
+        if _product_selection(receipt):
             result["runtime_candidate"] = deepcopy(receipt["runtime_candidate"])
         return result
 
@@ -1622,12 +1635,16 @@ class DeploymentService:
         reader = getattr(self.implementation, "selected_runtime_target", None)
         if not callable(reader):
             return None
-        from .runtime_selection import MetaToolkitRuntimeTarget, candidate_selection, selected_runtime_artifacts
+        from .runtime_selection import MetaRuntimeTarget, PRODUCT_TARGET_TYPES, candidate_selection, selected_runtime_artifacts
         target = await await_validation(reader, guide_id, build_id=build_id, source_digest=source["source_digest"])
-        if type(target) is not MetaToolkitRuntimeTarget:
+        if type(target) not in PRODUCT_TARGET_TYPES:
             if expected is not None:
                 raise DraftConflict("The original implementation-selected product changed before installation.")
             return None
+        if type(target) is MetaRuntimeTarget:
+            from .ordinary_application_source import ordinary_package
+            if not await await_validation(ordinary_package, target, files):
+                raise DraftConflict("A Meta-only runtime requires an ordinary local application.")
         artifacts = (await self._selected_product_artifacts(target) if expected is None else
             await await_validation(selected_runtime_artifacts, target, verified_artifacts=expected.artifacts))
         selected = candidate_selection(target, verified_artifacts=artifacts)
@@ -2001,12 +2018,11 @@ class DeploymentService:
             bootstrap_owner_source=None):
         receipt = read_receipt(directory)
         if "runtime_candidate" in receipt:
-            from .runtime_selection import MetaToolkitRuntimeTarget, parse_candidate_selection
-            if (type(parse_candidate_selection(receipt["runtime_candidate"])) is MetaToolkitRuntimeTarget
-                    and bootstrap_selection is None and update_selection is None and mode != "install"):
+            from .runtime_selection import PRODUCT_TARGET_TYPES, parse_candidate_selection
+            product = type(parse_candidate_selection(receipt["runtime_candidate"])) in PRODUCT_TARGET_TYPES
+            if product and bootstrap_selection is None and update_selection is None and mode != "install":
                 raise DraftConflict(PRODUCT_CONFIGURE_REQUIRED)
-            if (type(parse_candidate_selection(receipt["runtime_candidate"])) is MetaToolkitRuntimeTarget
-                    and mode == "install"):
+            if product and mode == "install":
                 from .deployment_application_bootstrap import require_bootstrap_history_settled
                 from .deployment_updates import require_replacement_history_settled
                 if update_selection is not None or receipt.get("update") is not None:
@@ -2299,7 +2315,7 @@ class DeploymentService:
             if (mode == "install" and retention is not None
                     and receipt.get("execution_mode", "interactive") == "interactive"
                     and not receipt.get("service")
-                    and (receipt.get("runtime_candidate") or {}).get("format") == "forge-meta-toolkit-runtime-selection-v1"):
+                    and _product_selection(receipt)):
                 original_install = self._configuration_binding(receipt)
                 for key in ("interactive_cleanup", "interactive_cleanup_attempt_id"):
                     original_install.pop(key)
@@ -3115,13 +3131,13 @@ class DeploymentService:
         """Route the checked installed source; files do not select its runtime."""
         from .deployment_updates import checked_package
         from .ordinary_application_source import ordinary_application
-        from .runtime_selection import MetaToolkitRuntimeTarget, parse_candidate_selection
+        from .runtime_selection import PRODUCT_TARGET_TYPES, parse_candidate_selection
         directory = self._directory(guide_id, deployment_id)
         receipt = read_receipt(directory)
         if (receipt.get("source_kind", "application") != "application"
                 or receipt.get("execution_mode") != "interactive" or receipt.get("service")
                 or receipt.get("runtime_candidate") is None
-                or type(parse_candidate_selection(receipt.get("runtime_candidate"))) is not MetaToolkitRuntimeTarget):
+                or type(parse_candidate_selection(receipt.get("runtime_candidate"))) not in PRODUCT_TARGET_TYPES):
             return False
         _, package = checked_package(directory, "package.zip", receipt["package_sha256"])
         if "application/runtime-selection.json" not in package:
@@ -3901,8 +3917,8 @@ class DeploymentService:
             self._launch(directory, mode, update_selection=selection)
             return await self.status(guide_id, _joined_file_checks=True) if application_startup is not None else await self.status(guide_id)
         if action in {"restart", "retry"} and "runtime_candidate" in receipt:
-            from .runtime_selection import MetaToolkitRuntimeTarget, parse_candidate_selection
-            if type(parse_candidate_selection(receipt["runtime_candidate"])) is MetaToolkitRuntimeTarget:
+            from .runtime_selection import PRODUCT_TARGET_TYPES, parse_candidate_selection
+            if type(parse_candidate_selection(receipt["runtime_candidate"])) in PRODUCT_TARGET_TYPES:
                 from .deployment_application_bootstrap import restored_service
                 service_restart = action == "restart" and restored_service(receipt)
                 if not service_restart and (action != "retry" or receipt.get("execution_mode") != "interactive" or receipt.get("service")):
@@ -4019,7 +4035,7 @@ class DeploymentService:
             process = self.processes.get(deployment_id)
             task = self.tasks.get(deployment_id)
             if (receipt.get("status") == "stopped" and receipt.get("phase") == "configure"
-                    and (receipt.get("runtime_candidate") or {}).get("format") == "forge-meta-toolkit-runtime-selection-v1"
+                    and _product_selection(receipt)
                     and task is not None and process is not None and process.returncode is not None
                     and (self.worker_admissions.get(deployment_id) or {}).get("mode") == "install"):
                 # An exited product worker may still be waiting for this
@@ -4093,9 +4109,9 @@ class DeploymentService:
             selection = None
             mode = "install" if action == "retry" else "start"
             if "runtime_candidate" in receipt:
-                from .runtime_selection import MetaToolkitRuntimeTarget, parse_candidate_selection
+                from .runtime_selection import PRODUCT_TARGET_TYPES, parse_candidate_selection
                 selected_target = parse_candidate_selection(receipt["runtime_candidate"])
-                if type(selected_target) is MetaToolkitRuntimeTarget:
+                if type(selected_target) in PRODUCT_TARGET_TYPES:
                     await asyncio.to_thread(product_runtime_source, files, receipt["runtime_candidate"])
                     if mode != "install" or not interactive:
                         raise DraftConflict(PRODUCT_CONFIGURE_REQUIRED)
@@ -4163,7 +4179,7 @@ class DeploymentService:
                     continue
                 try:
                     completed = (receipt.get("status") == "stopped" and receipt.get("phase") == "configure"
-                        and candidate.get("format") == "forge-meta-toolkit-runtime-selection-v1"
+                        and _product_selection(receipt)
                         and admission.get("lifecycle_id") == receipt.get("interactive_lifecycle_id")
                         and interactive_cleanup_matches(receipt)
                         and cleanup.get("boundary") == "owned-process-groups-absent"

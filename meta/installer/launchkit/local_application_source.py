@@ -93,8 +93,8 @@ def _guide(store, guide_id, version, storage):
 def _compiler_sources():
     """Observe the maintained renderer and its source/model declarations."""
     result = []
-    for name in ("compiler.py", "blueprint.py", "native_models.py", "native_definition_continuity.py",
-            "application_inventory_source.py"):
+    for name in ("compiler.py", "blueprint.py", "capability_requirements.py", "native_models.py",
+            "native_definition_continuity.py", "application_inventory_source.py"):
         path = _path(Path(compiler.__file__).parent / name)
         descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(descriptor, "rb") as stream:

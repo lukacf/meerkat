@@ -506,9 +506,18 @@ class Supervisor:
                 raise failures[0]
             raise BaseExceptionGroup("Owned child operation was interrupted or cleanup failed.", failures)
 
-    async def install_selected_sdk_pair(self, meta_path, toolkit_path, *, meta, toolkit,
+    async def install_selected_sdk_pair(self, meta_path, toolkit_path, *, meta, toolkit, **options):
+        from .templates.install_candidate import install_meta_toolkit_wheels
+        return await self._install_selected_sdk(install_meta_toolkit_wheels,
+            meta_path, toolkit_path, meta=meta, toolkit=toolkit, **options)
+
+    async def install_selected_meta_sdk(self, meta_path, *, meta, **options):
+        from .templates.install_candidate import install_meta_wheel
+        return await self._install_selected_sdk(install_meta_wheel, meta_path, meta=meta, **options)
+
+    async def _install_selected_sdk(self, install, *paths,
             site_packages, sdk_python, require_current, dependency_requirements=None,
-            dependency_wheels=None, timeout=INSTALL_TIMEOUT, require_owner_current=None):
+            dependency_wheels=None, timeout=INSTALL_TIMEOUT, require_owner_current=None, **expectations):
         """Join the existing byte installer and every interpreter child owner.
 
         The trusted caller still owns its original project lease and artifact
@@ -516,7 +525,7 @@ class Supervisor:
         Its staging worker cannot settle until the original command has joined
         cleanup, including across repeated cancellation of this waiter.
         """
-        from .templates.install_candidate import install_meta_toolkit_wheels, CandidateArtifactError
+        from .templates.install_candidate import CandidateArtifactError
         if (type(timeout) not in {int, float} or not 0 < timeout < float("inf")
                 or not callable(require_current)
                 or require_owner_current is not None and not callable(require_owner_current)):
@@ -577,8 +586,7 @@ class Supervisor:
         if require_owner_current is not None:
             require_owner_current()
         current()
-        task = asyncio.create_task(asyncio.to_thread(install_meta_toolkit_wheels,
-            meta_path, toolkit_path, meta=meta, toolkit=toolkit,
+        task = asyncio.create_task(asyncio.to_thread(install, *paths, **expectations,
             deployment_root=self.destination, site_packages=site_packages,
             sdk_python=sdk_python, require_current=current,
             dependency_requirements=dependency_requirements, dependency_wheels=dependency_wheels,
@@ -957,6 +965,9 @@ class Supervisor:
         """Retain the existing installer's owned artifact receipt, not a version guess."""
         if self._candidate_runtime_target(files) is not None:
             proof = self._verify_candidate_runtime(files)
+            if proof["source"] == "meta-product":
+                return {"native_binary_sha256": proof["binaries"]["rpc_gateway"]["binary_sha256"],
+                    "native_binary_version": proof["version"], "native_binary_source": proof["source"]}
             if proof["source"] == "meta-toolkit-product":
                 return {"native_binary_sha256": proof["binaries"]["toolkit_gateway"]["binary_sha256"],
                     "native_binary_version": proof["version"], "native_binary_source": proof["source"],
@@ -996,7 +1007,7 @@ class Supervisor:
             files, artifacts, require_current = product_inputs
             from .deployment import product_runtime_source
             from .runtime_dependencies import verify_runtime
-            from .runtime_selection import selected_runtime_version
+            from .runtime_selection import MetaRuntimeTarget, selected_runtime_version
             from .templates.install_candidate import verify_selected_application_dependencies
             from .product_runtime_custody import await_product_validation
             source_custody = getattr(self, "_product_source_custody", None)
@@ -1011,7 +1022,9 @@ class Supervisor:
             await await_product_validation(source_custody, verify_selected_application_dependencies,
                 files.get("requirements.application.txt", (b"", 0o644))[0], artifacts)
             require_current()
-            journal(self.directory, "Installing the exact selected Meta/Toolkit SDK pair and native prefix.",
+            meta_only = type(target) is MetaRuntimeTarget
+            journal(self.directory, "Installing the selected Meta SDK." if meta_only else
+                "Installing the exact selected Meta/Toolkit SDK pair and native prefix.",
                 status="installing", phase="install")
             async def command(*args, **kwargs):
                 require_current()
@@ -1503,8 +1516,10 @@ class Supervisor:
                 _, files = checked_package(self.directory, "package.zip", current["package_sha256"])
                 if json.loads(files["deployment.json"][0]) != definition:
                     raise RuntimeError("The candidate startup definition differs from its checked package.")
-                from .runtime_selection import MetaToolkitRuntimeTarget
-                if type(self._candidate_runtime_target(files)) is MetaToolkitRuntimeTarget and application_startup is None:
+                from .runtime_selection import MetaRuntimeTarget, MetaToolkitRuntimeTarget
+                target = self._candidate_runtime_target(files)
+                if (type(target) is MetaRuntimeTarget
+                        or type(target) is MetaToolkitRuntimeTarget and application_startup is None):
                     from .deployment import PRODUCT_CONFIGURE_REQUIRED
                     raise DraftConflict(PRODUCT_CONFIGURE_REQUIRED)
                 candidate_proof = await asyncio.to_thread(self._verify_candidate_runtime, files)
@@ -1846,12 +1861,12 @@ async def _install_selected_product(supervisor, artifacts, require_current, comm
         *, source_custody=None, files=None, report_progress=lambda message: None):
     """Prepare selected bytes using the original child executor and fence.
 
-    Only stdlib venv/site inspection and the existing selected SDK-pair owner
+    Only stdlib venv/site inspection and the selected SDK installer
     run here. Neither an authored shell installer nor a native runtime starts.
     """
-    from .connect_application_startup import _joined
-    from .templates.install_candidate import (owned_directory, install_meta_toolkit_prefix,
-        _sdk_location)
+    from .meta_host_startup import _joined
+    from .runtime_selection import MetaRuntimeTarget
+    from .templates.install_candidate import owned_directory, _sdk_location
     from .product_runtime_custody import (await_product_validation, require_product_source,
         require_product_installation)
     from .deployment import _DestinationSourceObservation, selected_host_refusal, selected_interpreter_refusal
@@ -1935,10 +1950,17 @@ async def _install_selected_product(supervisor, artifacts, require_current, comm
     current()
     target = artifacts.selection
     report_progress("Installing the agent software and its dependencies.")
-    await supervisor.install_selected_sdk_pair(target.meta_wheel.path, target.toolkit_wheel.path,
-        meta=target.meta, toolkit=target.toolkit, site_packages=site, sdk_python=python,
+    options = dict(meta=target.meta, site_packages=site, sdk_python=python,
         dependency_requirements=target.dependency_requirements, dependency_wheels=target.dependency_wheels,
-        require_current=files_current,
+        require_current=files_current)
+    if type(target) is MetaRuntimeTarget:
+        # The standalone gateway stays at the launcher's pinned location.
+        await supervisor.install_selected_meta_sdk(target.meta_wheel.path, **options)
+        current()
+        return {"sdk_python": python, "site_packages": site}
+    from .templates.install_candidate import install_meta_toolkit_prefix
+    await supervisor.install_selected_sdk_pair(target.meta_wheel.path, target.toolkit_wheel.path,
+        toolkit=target.toolkit, **options,
         **({"require_owner_current": current} if source_custody is not None else {}))
     current()
     report_progress("Copying and checking the native runtime files.")
@@ -2605,8 +2627,7 @@ async def run(directory, mode, *, update_selection=None, bootstrap_selection=Non
             from .deployment import DeploymentService
             from .deployment_application_bootstrap import require_bootstrap_history_settled
             from .deployment_updates import require_replacement_history_settled
-            from .connect_application_update_startup import _file_identity
-            from .connect_installer_caller import _private_directory
+            from .meta_host_startup import _file_identity, _private_directory
             current = read_receipt(directory)
             if current.get("update") is not None:
                 raise DraftConflict("Use the original selected product update or recovery owner; initial installation cannot replace it.")
@@ -2636,9 +2657,9 @@ async def run(directory, mode, *, update_selection=None, bootstrap_selection=Non
         receipt = read_receipt(directory)
         _, checked = checked_package(directory, "package.zip", receipt["package_sha256"])
         if "runtimeCandidate" in json.loads(checked["deployment.json"][0]):
-            from .runtime_selection import MetaToolkitRuntimeTarget, parse_candidate_selection
+            from .runtime_selection import PRODUCT_TARGET_TYPES, parse_candidate_selection
             selected = receipt.get("runtime_candidate")
-            if selected is None or type(parse_candidate_selection(selected)) is not MetaToolkitRuntimeTarget:
+            if selected is None or type(parse_candidate_selection(selected)) not in PRODUCT_TARGET_TYPES:
                 raise RuntimeError("A private runtime candidate requires its checked stopped-installation update; a fresh installation is not admitted.")
             if update_selection is not None or receipt.get("update") is not None:
                 raise DraftConflict("Use the original selected product update or recovery owner; initial installation cannot replace it.")
@@ -2646,8 +2667,7 @@ async def run(directory, mode, *, update_selection=None, bootstrap_selection=Non
                 from .deployment import PRODUCT_CONFIGURE_REQUIRED
                 raise DraftConflict(PRODUCT_CONFIGURE_REQUIRED)
             from .deployment import DeploymentService, product_runtime_source, OWNER_FILE
-            from .connect_application_update_startup import _file_identity
-            from .connect_installer_caller import _private_directory
+            from .meta_host_startup import _file_identity, _private_directory
             from .templates.install_candidate import verify_selected_application_dependencies
             destination = Path(receipt["destination"])
             initial_binding = DeploymentService._configuration_binding(receipt)
@@ -2665,9 +2685,9 @@ async def run(directory, mode, *, update_selection=None, bootstrap_selection=Non
                 checked.get("requirements.application.txt", (b"", 0o644))[0], initial_product)
             require_original()
     if mode in {"start", "service"} and original_bootstrap is None and update_selection is None:
-        from .runtime_selection import MetaToolkitRuntimeTarget, parse_candidate_selection
+        from .runtime_selection import PRODUCT_TARGET_TYPES, parse_candidate_selection
         selected = read_receipt(directory).get("runtime_candidate")
-        if selected is not None and type(parse_candidate_selection(selected)) is MetaToolkitRuntimeTarget:
+        if selected is not None and type(parse_candidate_selection(selected)) in PRODUCT_TARGET_TYPES:
             from .deployment import PRODUCT_CONFIGURE_REQUIRED
             raise DraftConflict(PRODUCT_CONFIGURE_REQUIRED)
     if mode == "service":

@@ -230,14 +230,14 @@ def select_local_application_runtime(selected, *, remote_control_selection=None,
     Fresh Builds select it once; continuations retain their original source.
     """
     global application_host
-    from .runtime_selection import MetaToolkitRuntimeTarget
-    if type(selected) is not MetaToolkitRuntimeTarget:
-        raise TypeError("Select the original trusted Meta Toolkit runtime target.")
+    from .runtime_selection import MetaRuntimeTarget, PRODUCT_TARGET_TYPES
+    if type(selected) not in PRODUCT_TARGET_TYPES:
+        raise TypeError("Select the original trusted Meta or Meta Toolkit runtime target.")
     if remote_control_selection is not None:
         from .remote_product_control import ProductControlSelection
         if type(remote_control_selection) is not ProductControlSelection:
             raise TypeError("Select the original private Linux product control owner.")
-    from .connect_application_startup import _ModelConfiguration
+    from .meta_host_startup import _ModelConfiguration
     if model_configuration is not None and type(model_configuration) is not _ModelConfiguration:
         raise TypeError("Select the original application model configuration owner.")
     if model_configuration is not None:
@@ -257,7 +257,8 @@ def select_local_application_runtime(selected, *, remote_control_selection=None,
                 or application_host.replacement_selection is not replacement_selection
                 or application_host.application_configuration_selection is not application_configuration_selection
                 or application_host.retained_ordinary_applications is not retained_ordinary_applications
-                or application_host.ordinary_meta_gateway is not ordinary_meta_gateway):
+                or application_host.ordinary_meta_gateway is not ordinary_meta_gateway and not (
+                    type(selected) is MetaRuntimeTarget and ordinary_meta_gateway is None)):
             raise DraftConflict("Preserve the original selected application runtime owner.")
         application_host._require_registry()
         if application_host._selected_model_configuration() != selected_models:
@@ -1824,8 +1825,8 @@ async def build_implementation(identity: str, value: ImplementationRequest):
                 raise DraftConflict("Runtime refresh needs the exact current independently accepted application. Reload its status before continuing.")
             target = await asyncio.to_thread(implementation.selected_runtime_target, identity,
                 build_id=value.previous_build_id, source_digest=checked.get("source_digest"))
-            from .runtime_selection import MetaToolkitRuntimeTarget
-            if type(target) is MetaToolkitRuntimeTarget and application_host is not None:
+            from .runtime_selection import PRODUCT_TARGET_TYPES
+            if type(target) in PRODUCT_TARGET_TYPES and application_host is not None:
                 if type(application_host) is LocalApplicationRegistry:
                     selected = application_host.initial_build_options(identity, value.version)
                 elif type(application_host) is ForgeApplicationHost:
@@ -1833,8 +1834,7 @@ async def build_implementation(identity: str, value: ImplementationRequest):
                 else:
                     raise DraftConflict("Runtime refresh needs the original trusted application source owner.")
                 current_target = selected.get("runtime_target")
-                if (type(current_target) is not MetaToolkitRuntimeTarget
-                        or current_target.target != target.target):
+                if type(current_target) is not type(target) or current_target.target != target.target:
                     raise DraftConflict("Runtime refresh must retain the accepted SDK family and deployment platform.")
                 target = current_target
             options = {"preserve_design": True, "runtime_target": target}

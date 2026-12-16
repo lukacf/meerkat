@@ -11,7 +11,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 import re
 
-from .runtime_candidates import (ArtifactFile, CandidateBinding, MetaToolkitRuntimeTarget,
+from .runtime_candidates import (ArtifactFile, CandidateBinding, MetaRuntimeTarget, MetaToolkitRuntimeTarget,
+    read_meta_artifacts, recheck_meta_artifacts,
     PRODUCT_TARGETS, read_candidate_artifacts, recheck_candidate_artifacts,
     read_meta_toolkit_artifacts, recheck_meta_toolkit_artifacts)
 from .sdk_wheel_integrity import WheelByteExpectation
@@ -19,6 +20,9 @@ from .sdk_wheel_integrity import WheelByteExpectation
 
 SELECTION_FORMAT = "forge-runtime-candidate-selection-v1"
 PRODUCT_SELECTION_FORMAT = "forge-meta-toolkit-runtime-selection-v1"
+META_SELECTION_FORMAT = "forge-meta-runtime-selection-v1"
+PRODUCT_TARGET_TYPES = (MetaRuntimeTarget, MetaToolkitRuntimeTarget)
+PRODUCT_SELECTION_FORMATS = frozenset({META_SELECTION_FORMAT, PRODUCT_SELECTION_FORMAT})
 
 
 @dataclass(frozen=True)
@@ -36,7 +40,8 @@ def parse_candidate_selection(value):
     value, package claim or receipt alone does not establish that authority.
     Current admission additionally calls candidate_selection to recheck bytes.
     """
-    if type(value) is dict and value.get("format") == PRODUCT_SELECTION_FORMAT:
+    if (type(value) is dict and isinstance(value.get("format"), str)
+            and value["format"] in PRODUCT_SELECTION_FORMATS):
         return _parse_product_selection(value)
     if (type(value) is not dict or set(value) != {"format", "tuple_path", "artifact_root", "accepted"}
             or value.get("format") != SELECTION_FORMAT or type(value.get("accepted")) is not dict
@@ -93,11 +98,12 @@ def candidate_selection(target, *, deployment_target=None, verified_artifacts=No
     external bundle must remain available on this candidate deployment host.
     Returning this document is compilation, not update or runtime admission.
     """
-    if type(target) is MetaToolkitRuntimeTarget:
+    if type(target) in PRODUCT_TARGET_TYPES:
         fields = asdict(target)
-        if target.source_manifest is None:
-            fields.pop("source_manifest")
-        value = {"format": PRODUCT_SELECTION_FORMAT, **_json_paths(fields)}
+        if fields.get("source_manifest") is None:
+            fields.pop("source_manifest", None)
+        selection_format = META_SELECTION_FORMAT if type(target) is MetaRuntimeTarget else PRODUCT_SELECTION_FORMAT
+        value = {"format": selection_format, **_json_paths(fields)}
         _parse_product_selection(value)
         artifacts = selected_runtime_artifacts(target, verified_artifacts=verified_artifacts,
             source_custody=source_custody, destination=destination, files=files)
@@ -107,7 +113,7 @@ def candidate_selection(target, *, deployment_target=None, verified_artifacts=No
             physical_target = gcp_product_deployment_target(source_custody, target,
                 destination=destination, files=files)
         if physical_target is not None and physical_target != (
-                "mac" if artifacts.candidate["target"] == "macos-arm64" else "linux"):
+                "mac" if artifacts.selection.target == "macos-arm64" else "linux"):
             raise ValueError("The selected native product does not match this deployment platform.")
         return value
     if source_custody is not None:
@@ -184,23 +190,31 @@ def _product_wheel(value):
 
 
 def _parse_product_selection(value):
-    required = {"format", *MetaToolkitRuntimeTarget.__dataclass_fields__} - {"source_manifest"}
-    if set(value) not in (required, required | {"source_manifest"}):
+    ordinary = value["format"] == META_SELECTION_FORMAT
+    target_type = MetaRuntimeTarget if ordinary else MetaToolkitRuntimeTarget
+    required = {"format", *target_type.__dataclass_fields__} - {"source_manifest"}
+    if set(value) != required and (ordinary or set(value) != required | {"source_manifest"}):
         raise ValueError("The protected native product selection has an invalid shape.")
     if not isinstance(value["target"], str) or value["target"] not in PRODUCT_TARGETS:
         raise ValueError("The selected native product target is invalid.")
     fields = {"artifact_root": _product_path(value["artifact_root"]), "target": value["target"]}
-    for name in ("assembly", "meta_wheel", "toolkit_wheel", "dependency_requirements", "model_catalog"):
+    native = ("gateway",) if ordinary else ("assembly", "toolkit_wheel")
+    for name in (*native, "meta_wheel", "dependency_requirements", "model_catalog"):
         fields[name] = _product_artifact(value[name])
     if "source_manifest" in value:
         fields["source_manifest"] = _product_artifact(value["source_manifest"])
-    for name in ("meta", "toolkit"):
-        fields[name] = _product_wheel(value[name])
+    fields["meta"] = _product_wheel(value["meta"])
+    if ordinary:
+        meta, wheel = fields["meta"], fields["meta_wheel"]
+        if meta.distribution != "meerkat-meta" or (meta.sha256, meta.size) != (wheel.sha256, wheel.size):
+            raise ValueError("The ordinary Meta SDK identity differs from its selected wheel.")
+    else:
+        fields["toolkit"] = _product_wheel(value["toolkit"])
     dependencies = value["dependency_wheels"]
     if not isinstance(dependencies, (list, tuple)) or not 0 < len(dependencies) <= 256:
         raise ValueError("The selected native product dependency batch is invalid.")
     fields["dependency_wheels"] = tuple(_product_artifact(item) for item in dependencies)
-    return MetaToolkitRuntimeTarget(**fields)
+    return target_type(**fields)
 
 
 def selected_runtime_artifacts(target, *, verified_artifacts=None, source_custody=None,
@@ -219,6 +233,9 @@ def selected_runtime_artifacts(target, *, verified_artifacts=None, source_custod
             recheck_meta_toolkit_artifacts(verified_artifacts, target))
     if source_custody is not None:
         raise ValueError("Relocated byte custody is only available to its original native product owner.")
+    if type(target) is MetaRuntimeTarget:
+        return (read_meta_artifacts(target) if verified_artifacts is None else
+            recheck_meta_artifacts(verified_artifacts, target))
     if type(target) is not RuntimeCandidateTarget:
         raise ValueError("The runtime requires an explicit protected application selection.")
     return (runtime_candidates.read_candidate_artifacts(target.tuple_path, accepted=target.accepted,
@@ -228,10 +245,13 @@ def selected_runtime_artifacts(target, *, verified_artifacts=None, source_custod
 
 
 def selected_runtime_version(target):
-    return target.meta.version if type(target) is MetaToolkitRuntimeTarget else target.accepted.native_version
+    return target.meta.version if type(target) in PRODUCT_TARGET_TYPES else target.accepted.native_version
 
 
 def selected_runtime_marker(target):
+    if type(target) is MetaRuntimeTarget:
+        return {"source": "meta-product", "selection": "runtime-candidate.json",
+            "gateway_sha256": target.gateway.sha256}
     if type(target) is MetaToolkitRuntimeTarget:
         return {"source": "meta-toolkit-product", "selection": "runtime-candidate.json",
             "assembly_sha256": target.assembly.sha256}
@@ -240,6 +260,6 @@ def selected_runtime_marker(target):
 
 
 def selected_runtime_platform(target, *, verified_artifacts=None):
-    if type(target) is MetaToolkitRuntimeTarget:
+    if type(target) in PRODUCT_TARGET_TYPES:
         return PRODUCT_TARGETS[target.target]
     return target.accepted.platform

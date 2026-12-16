@@ -13,6 +13,41 @@ const TOOL_PAGE: usize = 20;
 const DEFAULT_ROWS: usize = 25;
 const MAX_ROWS: usize = 100;
 const ROSTER: &str = "meta/console/list_identities";
+const TOPOLOGY: &str = "meta/topology/query";
+
+/// Keep only diagnostic fields. In particular, even an idempotency key
+/// can be chosen by the author of the underlying message. Fail closed
+/// on an unexpected wire shape or new free-form fields.
+pub(super) fn delivery_metadata(result: &mut Value) -> Result<(), ErrorData> {
+    let unexpected = || ErrorData::internal_error("Unexpected delivery history response", None);
+    let rows = result
+        .get_mut("deliveries")
+        .and_then(Value::as_array_mut)
+        .ok_or_else(unexpected)?;
+    for row in rows.iter_mut() {
+        row.as_object_mut()
+            .ok_or_else(unexpected)?
+            .retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "delivery_id"
+                        | "route_id"
+                        | "mob_id"
+                        | "recipient"
+                        | "sink"
+                        | "target_module"
+                        | "status"
+                        | "attempts"
+                        | "first_attempt_ms"
+                        | "final_attempt_ms"
+                        | "sink_adapter"
+                )
+            });
+    }
+    let deliveries = std::mem::take(rows);
+    *result = json!({"deliveries":deliveries});
+    Ok(())
+}
 
 pub(super) fn tools(
     tools: &[&DoorTool],
@@ -46,6 +81,8 @@ pub(super) fn tools(
 fn list_field(method: &str) -> Option<&'static str> {
     match method {
         ROSTER => Some("identities"),
+        TOPOLOGY => Some("nodes"),
+        "meta/agent_memory/manifest" => Some("records"),
         "meta/mobs/list" => Some("mobs"),
         "meta/schedule/list" => Some("schedules"),
         "meta/workgraph/orders/pairs" => Some("pairs"),
@@ -119,6 +156,10 @@ fn result_schema(method: &str) -> Value {
         });
         if field == "schedules" {
             properties["other_schedules"] = list();
+        } else if field == "nodes" {
+            properties["edges"] = list();
+            properties["revision"] = json!({"type":"integer"});
+            properties["policy"] = object();
         }
         return json!({"type":"object","properties":properties,"required":[field]});
     }
@@ -154,6 +195,7 @@ fn result_schema(method: &str) -> Value {
         | "meta/schedule/delete" => {
             json!({"schedule_id":string(),"revision":number(),"phase":string()})
         }
+        "meta/delivery/history" => json!({"deliveries":list()}),
         "meta/gating/audit" => json!({"entries":list(),"next_cursor":cursor()}),
         "meta/gating/decide" => json!({"outcome":string(),"next_pending_id":cursor()}),
         "meta/console/audit" => {
@@ -172,6 +214,12 @@ fn result_schema(method: &str) -> Value {
         "meta/memory/panel/records" | "meta/memory/panel/quarantine" => {
             json!({"records":list(),"next_cursor":cursor()})
         }
+        "meta/agent_memory/recall" => json!({"records":list()}),
+        "meta/agent_memory/remember" => json!({"memory_id":string(),"record_id":cursor()}),
+        "meta/memory/panel/record" => {
+            json!({"realm":string(),"record":object(),"chain":list(),"injections":list()})
+        }
+        "meta/memory/panel/overview" => json!({"realms":{"type":"array"},"floors":object()}),
         "meta/memory/panel/dreams" | "meta/memory/panel/dream_runs" => json!({"runs":list()}),
         "meta/memory/panel/audit_verdicts" => json!({"verdicts":list()}),
         "meta/memory/panel/proposals" => json!({"proposals":list()}),
@@ -204,6 +252,40 @@ pub(super) struct Page {
     limit: usize,
     query: Option<String>,
     addressable: Option<bool>,
+    topology: Option<Topology>,
+}
+
+struct Topology {
+    revision: Option<u64>,
+    identity: Option<String>,
+}
+
+impl Topology {
+    /// The domain supplies both lists at one revision. Never silently
+    /// continue a graph read on a newer set of links.
+    fn select(&self, result: &mut Value) -> Result<u64, ErrorData> {
+        let unexpected = || ErrorData::internal_error("Unexpected topology response", None);
+        let revision = result["revision"].as_u64().ok_or_else(unexpected)?;
+        if self.revision.is_some_and(|expected| expected != revision) {
+            return Err(ErrorData::invalid_params(
+                "Topology changed. Read the first page again.",
+                None,
+            ));
+        }
+        let nodes = result["nodes"].as_array_mut().ok_or_else(unexpected)?;
+        if let Some(identity) = &self.identity {
+            nodes.retain(|node| node["endpoint"]["identity"].as_str() == Some(identity));
+        }
+        let edges = result["edges"].as_array_mut().ok_or_else(unexpected)?;
+        if let Some(identity) = &self.identity {
+            edges.retain(|edge| {
+                ["a", "b"]
+                    .iter()
+                    .any(|side| edge["edge"][*side]["identity"].as_str() == Some(identity))
+            });
+        }
+        Ok(revision)
+    }
 }
 
 impl Page {
@@ -239,10 +321,25 @@ impl Page {
             arguments.insert("limit".into(), json!(limit));
             return Ok(None);
         };
+        let mut topology = (method == TOPOLOGY).then(|| Topology {
+            identity: arguments
+                .remove("identity")
+                .and_then(|v| v.as_str().map(str::to_string)),
+            revision: None,
+        });
         let offset = match arguments.remove("cursor") {
             None => 0,
             Some(value) => value
                 .as_str()
+                .and_then(|cursor| {
+                    if let Some(graph) = &mut topology {
+                        let (revision, rest) = cursor.strip_prefix("revision:")?.split_once(':')?;
+                        graph.revision = Some(revision.parse().ok()?);
+                        Some(rest)
+                    } else {
+                        Some(cursor)
+                    }
+                })
                 .and_then(|s| s.strip_prefix("offset:"))
                 .and_then(|offset| offset.parse().ok())
                 .ok_or_else(|| {
@@ -276,6 +373,7 @@ impl Page {
             limit,
             query,
             addressable,
+            topology,
         }))
     }
 
@@ -309,6 +407,11 @@ impl Page {
     }
 
     pub(super) fn apply(&self, result: &mut Value) -> Result<(), ErrorData> {
+        let revision = self
+            .topology
+            .as_ref()
+            .map(|graph| graph.select(result))
+            .transpose()?;
         if self.field == "members" && result.is_array() {
             *result = json!({"members":result.take()});
         }
@@ -324,12 +427,15 @@ impl Page {
         let end = self.offset.saturating_add(self.limit);
         rows.truncate(end);
         rows.drain(..self.offset.min(total));
-        // The schedule panel partitions one list by who owns it. Preserve
-        // both buckets and use a single page budget across the boundary.
-        if self.field == "schedules"
-            && let Some(others) = result
-                .get_mut("other_schedules")
-                .and_then(Value::as_array_mut)
+        // Use a single budget across both schedule ownership buckets or
+        // across the nodes and edges of a topology snapshot.
+        let second = match self.field {
+            "schedules" => Some("other_schedules"),
+            "nodes" => Some("edges"),
+            _ => None,
+        };
+        if let Some(second) = second
+            && let Some(others) = result.get_mut(second).and_then(Value::as_array_mut)
         {
             let count = others.len();
             others.truncate(end.saturating_sub(total));
@@ -337,7 +443,10 @@ impl Page {
             total += count;
         }
         result["total"] = json!(total);
-        result["next_cursor"] = json!((end < total).then(|| format!("offset:{end}")));
+        result["next_cursor"] = json!((end < total).then(|| match revision {
+            Some(r) => format!("revision:{r}:offset:{end}"),
+            None => format!("offset:{end}"),
+        }));
         Ok(())
     }
 }

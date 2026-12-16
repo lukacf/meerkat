@@ -14,15 +14,15 @@ const MEMORY_SUPPORTED_STORES: [&str; 5] = [
     "todo",
     "top_of_mind",
 ];
-const DEFAULT_AGENT_MEMORY_MAX_ENTRIES: usize = 8;
-const MAX_AGENT_MEMORY_MAX_ENTRIES: usize = 64;
+pub(crate) const DEFAULT_AGENT_MEMORY_MAX_ENTRIES: usize = 8;
+pub(crate) const MAX_AGENT_MEMORY_MAX_ENTRIES: usize = 64;
 const MAX_AGENT_MEMORY_TITLE_BYTES: usize = 200;
 const MAX_AGENT_MEMORY_BODY_BYTES: usize = 64 * 1024;
 const MAX_AGENT_MEMORY_TAGS: usize = 32;
 const MAX_AGENT_MEMORY_TAG_BYTES: usize = 64;
 const MAX_AGENT_MEMORY_QUERY_TEXT_BYTES: usize = 16 * 1024;
-const DEFAULT_AGENT_MEMORY_MANIFEST_K: usize = 32;
-const MAX_AGENT_MEMORY_MANIFEST_K: usize = 512;
+pub(crate) const DEFAULT_AGENT_MEMORY_MANIFEST_K: usize = 32;
+pub(crate) const MAX_AGENT_MEMORY_MANIFEST_K: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum MemoryParamsError {

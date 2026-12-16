@@ -85,16 +85,16 @@ pub(super) fn tools() -> Vec<DoorTool> {
             "meta_deliveries",
             "meta/delivery/history",
             &[TopologyRead],
-            "Inspect the latest visible delivery outcomes.",
-            json!({"limit":limit()}),
+            "Inspect the latest visible delivery outcomes. Payloads can contain messages and approval requests. Set include_payload only with conversations_read and approvals_read.",
+            json!({"limit":limit(),"include_payload":{"type":"boolean","default":false}}),
             &[],
         ),
         entry(
             "meta_topology",
             "meta/topology/query",
             &[TopologyRead],
-            "Read the visible topology, current revision and allowed link changes.",
-            json!({}),
+            "Page through visible nodes then edges at the current revision, including allowed link changes. Set identity for just that agent and its incident edges.",
+            json!({"identity":identity_argument()}),
             &[],
         ),
         entry(
@@ -159,9 +159,13 @@ pub(super) fn tools() -> Vec<DoorTool> {
 }
 
 fn memory() -> Vec<DoorTool> {
+    use crate::rpc::memory_methods::{
+        DEFAULT_AGENT_MEMORY_MANIFEST_K, DEFAULT_AGENT_MEMORY_MAX_ENTRIES,
+        MAX_AGENT_MEMORY_MANIFEST_K, MAX_AGENT_MEMORY_MAX_ENTRIES,
+    };
     let mut write = json!({
         "identity":identity_argument(),"realm":string(),"title":string(),"body":string(),"tags":strings(),
-        "review_by_ms":integer(),
+        "review_by_ms":{"type":["integer","null"],"minimum":0,"description":"Epoch milliseconds. Omit to keep the current time, or send null to clear it."},
     });
     let shared = json!({"oneOf":[
         object(json!({"kind":choices(&["mob"]),"key":text("The team ID.")}),&["kind","key"]),
@@ -205,17 +209,19 @@ fn memory() -> Vec<DoorTool> {
             "meta_recall_memory",
             "meta/agent_memory/recall",
             &[MemoryRead],
-            "Recall an agent's memories by selection strategy or relevant text.",
+            "Recall an agent's memories by selection strategy or relevant text. Set record_id for a single record instead of a search.",
             json!({"identity":identity_argument(),"realm":string(),"selection":choices(&["always","contextual"]),
-                "query_text":string(),"query_terms":strings(),"max_entries":integer()}),
+                "record_id":string(),"query_text":string(),"query_terms":strings(),
+                "max_entries":{"type":"integer","minimum":1,"maximum":MAX_AGENT_MEMORY_MAX_ENTRIES,"default":DEFAULT_AGENT_MEMORY_MAX_ENTRIES}}),
             &["identity"],
         ),
         entry(
             "meta_memory_manifest",
             "meta/agent_memory/manifest",
             &[MemoryRead],
-            "Read an agent's memory manifest. Set k only for the working set.",
-            json!({"identity":identity_argument(),"realm":string(),"tier":choices(&["working_set","full"]),"k":integer()}),
+            "Page through an agent's memory manifest. Set k only for the working set. Pass next_cursor as cursor without changing the tier or k.",
+            json!({"identity":identity_argument(),"realm":string(),"tier":choices(&["working_set","full"]),
+                "k":{"type":"integer","minimum":1,"maximum":MAX_AGENT_MEMORY_MANIFEST_K,"description":format!("Working set size, defaults to {DEFAULT_AGENT_MEMORY_MANIFEST_K}. Omit for a full manifest.")}}),
             &["identity"],
         ),
         entry(

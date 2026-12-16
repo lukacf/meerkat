@@ -2625,6 +2625,72 @@ fn scoped_pages_preserve_native_members_and_schedule_buckets() {
 }
 
 #[test]
+fn scoped_topology_pages_keep_one_revision_and_a_shared_budget() {
+    let graph = json!({
+        "revision": 17,
+        "nodes": (0..550).map(|id|json!({"endpoint":{"identity":format!("n{id}")}})).collect::<Vec<_>>(),
+        "edges": (1..550).map(|id|json!({"edge":{"a":{"identity":"n0"},"b":{"identity":format!("n{id}")}}})).collect::<Vec<_>>()
+    });
+    let page = |graph: &Value, args: &Value| {
+        mcp_door::test_page(
+            "meta/topology/query",
+            graph.clone(),
+            args.as_object().unwrap().clone(),
+        )
+    };
+    let mut args = json!({"limit":100});
+    let mut seen = 0;
+    for _ in 0..11 {
+        let reply = page(&graph, &args).unwrap();
+        let count =
+            reply["nodes"].as_array().unwrap().len() + reply["edges"].as_array().unwrap().len();
+        assert_eq!(reply["total"], 1099);
+        assert_eq!(count, (1099 - seen).min(100));
+        seen += count;
+        args["cursor"] = reply["next_cursor"].clone();
+    }
+    assert_eq!(seen, 1099);
+    assert!(args["cursor"].is_null());
+    let one = page(&graph, &json!({"identity":"n501"})).unwrap();
+    assert_eq!(one["total"], 2);
+    assert_eq!(one["nodes"][0]["endpoint"]["identity"], "n501");
+    assert_eq!(one["edges"][0]["edge"]["b"]["identity"], "n501");
+    let first = page(&graph, &json!({"identity":"n0"})).unwrap();
+    assert_eq!(first["total"], 550);
+    assert_eq!(first["edges"].as_array().unwrap().len(), 24);
+    let mut changed = graph;
+    changed["revision"] = json!(18);
+    let stale = page(
+        &changed,
+        &json!({"identity":"n0","cursor":first["next_cursor"]}),
+    )
+    .unwrap_err();
+    assert!(stale.message.contains("Topology changed"));
+    assert!(page(&changed, &json!({"cursor":"offset:40"})).is_err());
+}
+
+#[test]
+fn scoped_delivery_metadata_omits_messages_approval_prompts_and_keys() {
+    let history = json!({"deliveries":[{
+        "delivery_id":"01","recipient":"operator","status":"sent","idempotency_key":"secret",
+        "payload":{"text":"sensitive"}, "future_field":"sensitive"
+    }],"other":"unknown"});
+    let safe = mcp_door::test_page("meta/delivery/history", history, Default::default()).unwrap();
+    assert_eq!(
+        safe,
+        json!({"deliveries":[{"delivery_id":"01","recipient":"operator","status":"sent"}]})
+    );
+    assert!(
+        mcp_door::test_page(
+            "meta/delivery/history",
+            json!({"deliveries":[2]}),
+            Default::default()
+        )
+        .is_err()
+    );
+}
+
+#[test]
 fn scoped_search_pages_a_peak_population_after_visibility() {
     let rows = json!({"identities":(0..550).rev().map(|n|json!({
         "identity":format!("worker-{n:03}"), "addressable":n%2 == 0,
@@ -2680,6 +2746,8 @@ async fn scoped_calls_do_not_reach_privileged_or_indirect_operations() {
             "schedules_write",
             "workgraph_write",
             "memory_read",
+            "topology_read",
+            "approvals_read",
         ],
         json!({"kind":"never"}),
     )
@@ -2704,6 +2772,7 @@ async fn scoped_calls_do_not_reach_privileged_or_indirect_operations() {
         ("meta_send_message", json!({})),
         ("meta_fork_conversation", json!({})),
         ("meta_purge_memory", json!({})),
+        ("meta_deliveries", json!({"include_payload":true})),
         ("meta_apply_topology", json!({})),
         ("meta_access_policy", json!({})),
     ] {
@@ -2992,5 +3061,76 @@ async fn scoped_mcp_images_require_a_matching_upload_and_visible_frame() -> Test
         assert!(!denied.to_string().contains(data));
     }
     running.stop().await;
+    Ok(())
+}
+
+/// A colliding name in the launch mob must not inherit a rule addressed
+/// to the second mob. Search and continuation count only readable rows.
+#[tokio::test]
+async fn scoped_mcp_keeps_team_and_resource_rules_on_identical_rosters() -> TestResult {
+    let dirs = [tempfile::tempdir()?, tempfile::tempdir()?];
+    let launch = composition(dirs[0].path(), "scoped-launch", None).await?;
+    let second = composition(dirs[1].path(), "scoped-second", None).await?;
+    let team = second.mob_runtime().mob_id().as_str().to_string();
+    let resolver = launch
+        .mob_resolver()
+        .serving_a_second_mob_in_tests(&second.mob_resolver());
+    let rules = |allowed: &str| AccessControlConfig {
+        enabled: true,
+        admins: vec!["root@example.test".to_owned()],
+        rules: vec![crate::access::AccessRule {
+            id: "selected-resource".to_owned(),
+            actions: vec![crate::access::ACTION_AGENT_VIEW.to_owned()],
+            subjects: vec![BOB.to_owned()],
+            agents: vec![allowed.to_owned()],
+            mobs: vec![team.clone()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let access = AccessController::new(rules("alpha")).expect("access rules");
+    let app = with_the_door(ConsoleJsonState {
+        runtime: Some(launch.mob_runtime().clone()),
+        module_runtime: Some(launch.module_runtime_handle()),
+        access: Some(access.clone()),
+        ..state()
+    })
+    .layer(axum::Extension(resolver));
+    let login = person_token();
+    let grant = create_personal(&app, &login, &["agents_read"], json!({"kind":"never"})).await;
+    let token = grant["token"].as_str();
+    let list = "meta_list_members";
+    let get = "meta_get_member";
+    let page = tool_answer(&app, token, list, json!({"mob_id":team,"limit":1}))
+        .await
+        .expect("one readable member");
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["members"][0]["agent_identity"], "alpha");
+    assert!(page["next_cursor"].is_null());
+    let hidden = tool_answer(&app, token, list, json!({"mob_id":team,"query":"beta"}))
+        .await
+        .expect("search respects resource boundaries");
+    assert_eq!(hidden["total"], 0);
+    for args in [
+        json!({"member_id":"alpha"}),
+        json!({"mob_id":team,"member_id":"beta"}),
+        json!({"mob_id":"not-served","member_id":"alpha"}),
+    ] {
+        let console =
+            console_door_answer(&app, Some(&login), "meta/get_member", args.clone()).await;
+        assert!(console.is_err(), "Console must refuse a hidden member");
+        assert_eq!(tool_answer(&app, token, get, args).await, console);
+    }
+    let named = json!({"mob_id":team,"member_id":"alpha"});
+    assert!(tool_answer(&app, token, get, named.clone()).await.is_ok());
+    access.replace_config(rules("beta")).expect("new rule");
+    assert!(tool_answer(&app, token, get, named).await.is_err());
+    let visible = tool_answer(&app, token, list, json!({"mob_id":team}))
+        .await
+        .expect("newly visible");
+    assert_eq!(visible["total"], 1);
+    assert_eq!(visible["members"][0]["agent_identity"], "beta");
+    let _ = launch.shutdown().await;
+    let _ = second.shutdown().await;
     Ok(())
 }

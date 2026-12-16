@@ -296,6 +296,16 @@ maximum is 100. Keep filters fixed while paging. A changing roster is a
 live view, so restart the query if it changes beneath you. Tools with native
 cursors keep the domain's continuation fields.
 
+For a large team, call `meta_topology` with `identity` to see one agent
+and its connections. The tool pages visible nodes first, then edges,
+sharing the page limit across both lists. A change to the revision
+invalidates the cursor. Restart on the new revision before planning edits.
+
+`meta_deliveries` shows routing metadata by default. To inspect message
+payloads, set `include_payload` to true. This also requires
+`conversations_read` and `approvals_read` because a delivery may include
+an approval prompt.
+
 To add a long-term agent, read `meta_agent_directory` and use
 `meta_plan_agent_change`. Send `meta_create_agents` with a stable
 `request_id` and an `agents` array of names and allowed profiles. Poll

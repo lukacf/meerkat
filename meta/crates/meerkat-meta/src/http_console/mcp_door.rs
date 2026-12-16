@@ -463,6 +463,26 @@ pub(super) fn mounted(state: &ConsoleJsonState) -> bool {
 }
 
 impl Access {
+    // A delivery can carry a message or approval prompt. Remove the
+    // MCP-only switch so it cannot change the underlying RPC.
+    fn delivery_metadata_only(
+        &self,
+        method: &str,
+        arguments: &mut JsonObject,
+    ) -> Result<bool, ErrorData> {
+        if method != "meta/delivery/history" {
+            return Ok(false);
+        }
+        if arguments.remove("include_payload") != Some(Value::Bool(true)) {
+            return Ok(true);
+        }
+        let required = [Permission::ConversationsRead, Permission::ApprovalsRead];
+        if !matches!(self, Self::Scoped(p) if required.iter().all(|scope| p.contains(scope))) {
+            return Err(scope_error(&required));
+        }
+        Ok(false)
+    }
+
     fn allows(&self, tool: &DoorTool) -> bool {
         match self {
             Self::Console => true,
@@ -836,6 +856,9 @@ impl ServerHandler for ConsoleTools {
                 return Err(scope_error(&[Permission::MessagesSend]));
             }
         }
+        let delivery_metadata_only = self
+            .access
+            .delivery_metadata_only(tool.method, &mut arguments)?;
         let page = page::Page::take(tool.method, &mut arguments, scoped)?;
         let caller = current_caller(&context)?;
         let upload = match tool.method {
@@ -858,6 +881,9 @@ impl ServerHandler for ConsoleTools {
             .dispatch(caller, tool.method, tool.params(arguments), id)
             .await;
         if let Some(result) = answer.get_mut("result").filter(|r| !r.is_null()) {
+            if delivery_metadata_only {
+                page::delivery_metadata(result)?;
+            }
             if let Some(upload) = upload {
                 upload.sign(result)?;
             }
@@ -945,6 +971,9 @@ pub(super) fn test_page(
     mut result: Value,
     mut args: JsonObject,
 ) -> Result<Value, ErrorData> {
+    if Access::Scoped(Default::default()).delivery_metadata_only(method, &mut args)? {
+        page::delivery_metadata(&mut result)?;
+    }
     if let Some(page) = page::Page::take(method, &mut args, true)? {
         page.apply(&mut result)?;
     }

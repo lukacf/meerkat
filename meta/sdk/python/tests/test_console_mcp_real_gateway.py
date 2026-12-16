@@ -436,18 +436,38 @@ async def test_discovery_matches_the_documented_grants_on_every_page(tmp_path):
             "caller_scope"
         ]
 
-        async def listed(permissions: frozenset[str]) -> set[str]:
+        permissions = frozenset.union(*requirements.values())
+
+        async def listed(granted: frozenset[str]) -> set[str]:
             grant = await _manage(
                 runtime,
                 login,
                 scope,
                 action="create",
                 name="Inventory check",
-                permissions=sorted(permissions),
+                permissions=sorted(granted),
                 expiration={"kind": "duration", "seconds": 300},
             )
             token = grant.pop("token")
             try:
+                # A client can ignore discovery. Check each required grant
+                # independently, including for services absent on this host.
+                # A missing grant must win even over argument validation.
+                if len(permissions - granted) == 1:
+                    for name, needed in requirements.items():
+                        if needed <= granted:
+                            continue
+                        status, reply = await _request(
+                            runtime.console_mcp_url,
+                            token,
+                            "tools/call",
+                            {"name": name, "arguments": {}},
+                        )
+                        assert status == 200 and reply, name
+                        data = reply["error"]["data"]
+                        assert data["kind"] == "token_scope", name
+                        assert set(data["required"]) == needed, name
+
                 names: set[str] = set()
                 params: dict[str, str] = {}
                 while True:
@@ -464,7 +484,6 @@ async def test_discovery_matches_the_documented_grants_on_every_page(tmp_path):
                     runtime, login, scope, action="revoke_named", id=grant["id"]
                 )
 
-        permissions = frozenset.union(*requirements.values())
         available = await listed(permissions)
         assert {
             "meta_list_agents",

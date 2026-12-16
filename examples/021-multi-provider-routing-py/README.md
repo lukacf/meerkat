@@ -30,7 +30,7 @@ model in its catalog.
 |----------|--------|---------|
 | Anthropic | `claude-opus-5-5`, `claude-sonnet-5-5` | `ANTHROPIC_API_KEY` |
 | OpenAI | `gpt-6.3-astra` | `OPENAI_API_KEY` |
-| Gemini | `gemini-4-hydrogen`, `gemini-4-argon` | `GEMINI_API_KEY` |
+| Gemini | `gemini-4-hydrogen` | `GEMINI_API_KEY` |
 
 ## Run
 

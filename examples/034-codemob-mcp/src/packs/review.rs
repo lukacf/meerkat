@@ -38,7 +38,7 @@ impl Pack for ReviewPack {
                 "reviewer",
                 "reviewer-skill",
                 "General code reviewer",
-                "gemini-4-argon",
+                "gemini-4-carbon",
             ),
             (
                 "security",

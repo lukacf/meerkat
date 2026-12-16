@@ -54,7 +54,7 @@ impl Pack for ArchitectPack {
         profiles.insert(
             ProfileName::from("synthesizer"),
             turn_driven_profile(
-                resolve_model(overrides, "synthesizer", "gemini-4-argon"),
+                resolve_model(overrides, "synthesizer", "gemini-4-carbon"),
                 "synthesizer-skill",
                 "Decision record writer",
                 pp,

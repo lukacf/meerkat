@@ -38,7 +38,7 @@ impl Pack for BrainstormPack {
                 "ideator_a",
                 "ideator-a-skill",
                 "Practical ideator",
-                "gemini-4-argon",
+                "gemini-4-carbon",
             ),
             (
                 "ideator_b",

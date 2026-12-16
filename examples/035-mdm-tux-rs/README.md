@@ -257,7 +257,7 @@ To run a mixed-provider fleet, set the model/provider environment when starting
 the topology. Opening TUX does not select or recreate the agents' models:
 
 ```bash
-MDM_HIVE_MODEL=gemini-4-argon MDM_HIVE_PROVIDER=gemini \
+MDM_HIVE_MODEL=gemini-4-carbon MDM_HIVE_PROVIDER=gemini \
 MDM_TARGET_A_MODEL=gpt-6.3-astra MDM_TARGET_A_PROVIDER=openai \
 MDM_TARGET_B_MODEL=claude-opus-5-5 MDM_TARGET_B_PROVIDER=anthropic \
 make docker-smoke
@@ -277,7 +277,7 @@ manually before those steps, or update the driver, before treating its four
 effects as verified. The intended effects are a Hive `send_message` to target-a,
 direct target-b shell control, target-b to target-a peer delivery, and a
 scheduled target-a wakeup. Unless overridden, the suite uses Hive on
-`gemini-4-argon`, target-a on `gpt-6.3-astra`, and target-b on
+`gemini-4-carbon`, target-a on `gpt-6.3-astra`, and target-b on
 `claude-opus-5-5`.
 
 `docker-architecture-suite` uses the same provider defaults and credentials but

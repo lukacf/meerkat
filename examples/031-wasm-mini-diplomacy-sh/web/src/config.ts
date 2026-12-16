@@ -9,7 +9,7 @@ export const MODEL_PROVIDER: Record<string, Provider> = {
   "claude-opus-5-5": "anthropic",
   "gpt-6.3-astra": "openai",
   "gemini-4-hydrogen": "gemini",
-  "gemini-4-argon": "gemini",
+  "gemini-4-carbon": "gemini",
 };
 
 export const ALL_MODELS = Object.keys(MODEL_PROVIDER);

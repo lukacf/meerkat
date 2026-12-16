@@ -67,7 +67,7 @@ impl Pack for RctPack {
                 "rct_guardian",
                 "rct-guardian-skill",
                 "RCT Guardian reviewer",
-                "gemini-4-argon",
+                "gemini-4-carbon",
                 tools_with_shell.clone(),
             ),
             (

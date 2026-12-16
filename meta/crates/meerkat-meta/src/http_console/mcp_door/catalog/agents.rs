@@ -1,6 +1,12 @@
 //! Agent lifecycle, conversations and pending operator work.
 use super::*;
 
+fn member() -> Value {
+    text(
+        "Use identity from meta_list_agents or agent_identity from meta_list_members. Encoded roster keys (mk--) are reserved.",
+    )
+}
+
 fn spec(edit: bool) -> Value {
     let mut fields = json!({
         "display_name":string(), "profile":string(), "instructions":strings(),
@@ -76,7 +82,7 @@ pub(super) fn tools() -> Vec<DoorTool> {
             "meta/get_member",
             &[AgentsRead],
             "Read a visible member of a team by ID.",
-            json!({"member_id":string()}),
+            json!({"member_id":member()}),
             &["member_id"],
         ),
         entry(
@@ -188,7 +194,7 @@ pub(super) fn tools() -> Vec<DoorTool> {
             "meta/reload_member",
             &[AgentsManage],
             "Reload the member's registration on the same session.",
-            json!({"member_id":string()}),
+            json!({"member_id":member()}),
             &["member_id"],
         ),
         entry(
@@ -196,7 +202,7 @@ pub(super) fn tools() -> Vec<DoorTool> {
             "meta/member_health",
             &[AgentsRead],
             "Check one member's materialization, delivery and actor health.",
-            json!({"member_id":string()}),
+            json!({"member_id":member()}),
             &["member_id"],
         ),
         entry(
@@ -219,8 +225,8 @@ pub(super) fn tools() -> Vec<DoorTool> {
             "meta_stop_run",
             "meta/stop_member_run",
             &[MessagesSend],
-            "Stop a specific active run. Supply the exact run ID, member ID and reason.",
-            json!({"member_id":string(),"run_id":string(),"reason":string()}),
+            "Stop one active run by its exact ID. A stale ID returns not_current and leaves any newer run alone.",
+            json!({"member_id":member(),"run_id":text("UUID from a run_started frame in meta_read_timeline."),"reason":string()}),
             &["member_id", "run_id", "reason"],
         ),
         entry(
@@ -228,7 +234,7 @@ pub(super) fn tools() -> Vec<DoorTool> {
             "meta/fork_member",
             &[AgentsManage, ConversationsRead],
             "Open a durable side chat from an idle member's committed conversation. The original conversation stays intact.",
-            json!({"source_member_id":string(),"agent_identity":text("New side chat name."),"display_name":string()}),
+            json!({"source_member_id":member(),"agent_identity":text("New side chat name."),"display_name":string()}),
             &["source_member_id", "agent_identity"],
         ),
         entry(

@@ -144,6 +144,55 @@ async function imageRoundTrip(call, page) {
   assert.ok(data.length > 16_384 && received === data, "exact PNG across multiple chunks");
 }
 
+// The Console uses the public agent identity as member_id, even for
+// names such as router:main with a separate encoded roster key.
+async function manageConversation(call, fixture) {
+  const agent = (await call("meta_agent_status", { identity })).identity;
+  const member = { member_id: agent.identity };
+  assert.equal((await call("meta_get_member", member)).agent_identity, identity);
+  assert.equal((await call("meta_agent_health", member)).identity, identity);
+  const recent = async () => (await call("meta_read_timeline", { identity, mode: "recent", limit: 100 })).frames;
+  const send = (content, handling_mode, key) => call("meta_send_message", {
+    identity, content, handling_mode, idempotency_key: "sdk-" + key,
+  });
+  const id = "mcp-test-queue";
+  const match_text = "Hold this turn for the operator";
+  await fixture.control("model-barrier", {
+    action: "arm", plan: { id, match_text, source: "Barrier completed" },
+  });
+  try {
+    const held = await send(match_text, "queue", "hold");
+    await eventually(async () => (await fixture.control("model-barrier", { action: "status", id })).entered,
+      "agent entered its running turn");
+    const running = await eventually(async () => (await recent()).find(frame =>
+      frame.kind === "run_started" && frame.interaction_id === held.interaction_id), "held run ID");
+    const queued = await send("Follow up with the summary", "queue", "follow");
+    assert.notEqual(queued.interaction_id, held.interaction_id);
+    await eventually(async () => {
+      const inbox = await call("meta_agent_inbox", { identity });
+      return inbox.running.value.length === 1 && inbox.waiting.value.length === 1;
+    }, "running turn and waiting message");
+    const steer = await send("Please include sources", "steer", "steer");
+    assert.equal(steer.status, "accepted");
+    const stop = { ...member, run_id: running.run_id, reason: "Stop this test" };
+    const { receipt } = await call("meta_stop_run", stop);
+    assert.equal(receipt.outcome, "stopped");
+    assert.equal(receipt.run_id, running.run_id);
+    assert.equal((await call("meta_stop_run", stop)).receipt.outcome, "not_current");
+  } finally {
+    await fixture.control("model-barrier", { action: "release", id });
+  }
+  await eventually(async () => {
+    const inbox = await call("meta_agent_inbox", { identity });
+    return ["running", "waiting", "queued"].every(field => inbox[field].value.length === 0);
+  }, "idle source for a side chat");
+  const fork = await call("meta_fork_conversation", {
+    source_member_id: agent.identity, agent_identity: "side-branch", display_name: "Side notes",
+  });
+  assert.equal(fork.source_member_id, identity);
+  assert.equal(fork.agent_identity, "side-branch");
+}
+
 async function operations(call, fixture, tools) {
   // Use the advertised capabilities. Optional modules are present only
   // on the corresponding host. The SDK checks each result's outputSchema.
@@ -424,6 +473,7 @@ async function exerciseGateway(stateDir, cleanup, report) {
   assert.equal(roster.identities[0].identity, identity);
   await converse(call);
   if (!live) {
+    await manageConversation(call, fixture);
     await operations(call, fixture, tools);
     await imageRoundTrip(call, page);
     if (require.main === module && process.env.META_MCP_SCALE === "1") await largeGraph(call, report);

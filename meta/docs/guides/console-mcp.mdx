@@ -359,6 +359,12 @@ maximum is 100. Keep filters fixed while paging. A changing roster is a
 live view, so restart the query if it changes beneath you. Tools with native
 cursors keep the domain's continuation fields.
 
+For member tools such as `meta_agent_health`, `meta_get_member`,
+`meta_reload_agent` and `meta_stop_run`, pass the agent's public
+`identity` from `meta_list_agents` (or `agent_identity` from
+`meta_list_members`) as `member_id`. Encoded roster keys beginning
+with `mk--` are reserved for the runtime.
+
 A roster row can include a `topology_peer_count`. Use `meta_agent_status`
 to page through that agent's visible `peers`. For `meta_agent_inbox`, one
 page limit covers running, waiting, queued, delivered and ended rows, then
@@ -409,7 +415,11 @@ records the origin as `mcp`. The receipt means the message was accepted.
 Use `meta_read_timeline` until the reply's `interaction_id` matches the
 receipt. Continue with `mode: "since"` and `after`, or read older frames
 using `before`. Use `meta_recover_send` to resolve a lost receipt and
-`meta_stop_run` to request cancellation.
+`meta_stop_run` to request cancellation. Pass the `run_id` from the
+matching `run_started` frame and a reason. A stale ID returns
+`not_current` and leaves any newer run alone. Once the source is idle,
+`meta_fork_conversation` can open a side chat. Pass the original public
+identity as `source_member_id` and a new name as `agent_identity`.
 
 ### Schedules
 

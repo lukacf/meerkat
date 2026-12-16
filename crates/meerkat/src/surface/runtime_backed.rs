@@ -1671,7 +1671,27 @@ pub struct WorkInstructionSelection {
     pub topic: crate::WorkDecisionTopic,
 }
 
-type InstructionSelector = dyn Fn(&SessionId, &meerkat_core::lifecycle::InputId) -> Option<WorkInstructionSelection>
+/// An action whose sole applicable ruling the model may see. The executor
+/// supplies the session. The register verifies the current instruction in
+/// that session and rejects ambiguity before delivering any reference.
+#[derive(Clone)]
+pub struct WorkInstructionAction {
+    /// Participant-bound register with an authorized current reader.
+    pub register: crate::WorkRegisterService,
+    /// Applied operator instruction in the destination session.
+    pub slot: meerkat_core::InstructionSlot,
+    /// Work item the action affects.
+    pub work: crate::WorkItemId,
+    /// Topic of this particular action.
+    pub topic: crate::WorkDecisionTopic,
+}
+
+enum InstructionLookup {
+    Exact(WorkInstructionSelection),
+    Action(WorkInstructionAction),
+}
+
+type InstructionSelector = dyn Fn(&SessionId, &meerkat_core::lifecycle::InputId) -> Option<InstructionLookup>
     + Send
     + Sync;
 
@@ -1698,24 +1718,38 @@ fn fresh_instruction_input(
     Some(input)
 }
 
-impl WorkInstructionSelection {
+impl InstructionLookup {
     async fn attach_current(&self, session: &SessionId, request: &mut StartTurnRequest) {
-        let selection = crate::WorkInstructionContextRequest {
-            session,
-            slot: &self.slot,
-            responsibility: &self.responsibility,
-            proposal: &self.proposal,
-            ruling: &self.ruling,
-            work: &self.work,
-            topic: &self.topic,
+        let reference = match self {
+            Self::Exact(selection) => {
+                selection
+                    .register
+                    .current_operator_instruction_context(&crate::WorkInstructionContextRequest {
+                        session,
+                        slot: &selection.slot,
+                        responsibility: &selection.responsibility,
+                        proposal: &selection.proposal,
+                        ruling: &selection.ruling,
+                        work: &selection.work,
+                        topic: &selection.topic,
+                    })
+                    .await
+            }
+            Self::Action(action) => {
+                action
+                    .register
+                    .current_operator_instruction_context_for_action(
+                        session,
+                        &action.slot,
+                        &action.work,
+                        &action.topic,
+                    )
+                    .await
+            }
         };
         // This optional reference is informational. An unavailable or
         // unrelated citation gives the model nothing and grants nothing.
-        let Ok(reference) = self
-            .register
-            .current_operator_instruction_context(&selection)
-            .await
-        else {
+        let Ok(reference) = reference else {
             return;
         };
         let contexts = &mut request
@@ -2366,7 +2400,30 @@ impl<B: SessionAgentBuilder + 'static> PersistentRuntimeExecutor<B> {
         + Sync
         + 'static,
     ) -> Self {
-        self.instruction_selector = Some(Box::new(select));
+        self.instruction_selector = Some(Box::new(move |session, input| {
+            select(session, input).map(InstructionLookup::Exact)
+        }));
+        self
+    }
+
+    /// Look up one applicable ruling without preselecting decision IDs.
+    ///
+    /// Use the same fresh-input and disclosure requirements as
+    /// [`Self::with_instruction_selector`]. Only supply an action if the
+    /// model may see a verified reference for the specified work, topic
+    /// and slot. If more than one ruling applies, the executor delivers
+    /// none. Installing either selector replaces the previous one.
+    #[must_use]
+    pub fn with_instruction_action_selector(
+        mut self,
+        select: impl Fn(&SessionId, &meerkat_core::lifecycle::InputId) -> Option<WorkInstructionAction>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.instruction_selector = Some(Box::new(move |session, input| {
+            select(session, input).map(InstructionLookup::Action)
+        }));
         self
     }
 

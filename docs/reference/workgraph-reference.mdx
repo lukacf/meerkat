@@ -3660,6 +3660,42 @@ successful check attaches the same request-only reference described
 above. It remains available after compaction within this turn. Supply
 it through just one path and check the decision again before acting.
 
+### Find the ruling for an action
+
+The reviewer may know the build, the topic of the review and the
+instruction slot without knowing any decision IDs. In that case a Rust
+host can let the register look up the ruling at dispatch. Only do this
+when the host permits the model to see the identifiers for that action.
+The host still supplies the exact destination and checks access to each
+source proposal.
+
+```rust
+use meerkat::surface::{PersistentRuntimeExecutor, WorkInstructionAction};
+
+let action = WorkInstructionAction { register, slot, work, topic };
+let review_input_id = input.id().clone();
+let executor = PersistentRuntimeExecutor::new(service, machine, session_id.clone())
+    .with_instruction_action_selector(move |session, input_id| {
+        (session == &session_id && input_id == &review_input_id)
+            .then(|| action.clone())
+    });
+```
+
+Install either this selector or the exact selection above. Only the last
+one installed applies. For a direct read, use
+`register.current_operator_instruction_context_for_action(&session_id, &slot, &work, &topic).await`.
+
+The register looks for exactly one operative ruling for the work and
+topic. It checks again when reading the proposal with the source open.
+The ruling must be a local approval without exceptions, for this work
+alone, and the original instruction must still verify in this session.
+
+For example, if the release chair approves the restore check and a
+second decision rejects the same action, the agent gets no automatic
+reference. Even two approvals with identical wording make the choice
+ambiguous. A host can still verify a particular ruling by ID. An absent
+reference gives the agent no permission to proceed.
+
 ### Mob host answers
 
 A mob runtime (`meerkat-mob`) can give the register's host answers for its

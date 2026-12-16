@@ -135,7 +135,7 @@ pub(crate) use runtime_backed::materialize_session_actor_unattached_with_reserve
 pub use runtime_backed::{
     AttachedActorPublicationRefreshFn, PersistentRuntimeExecutor, PreDequeueHostRuntimeCheck,
     RuntimeBackedCompositionError, RuntimeBackedInitialTurn, SurfaceRuntimeMaterializeError,
-    WorkInstructionSelection, build_runtime_backed_service,
+    WorkInstructionAction, WorkInstructionSelection, build_runtime_backed_service,
     build_runtime_backed_service_with_capacities,
     build_runtime_backed_service_with_capacities_and_default_reconfigure_host,
     build_runtime_backed_service_with_default_reconfigure_host, default_persistent_executor,

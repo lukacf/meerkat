@@ -789,15 +789,31 @@ mod tests {
 
         #[tokio::test]
         async fn operator_instruction_citation_requires_current_committed_session() {
-            check_restart(None).await;
+            check_restart(None, false).await;
         }
 
         #[tokio::test]
         async fn operator_instruction_citation_requires_current_committed_session_with_origin() {
-            check_restart(Some(WorkOwnerKey::principal("release-author").unwrap())).await;
+            check_restart(
+                Some(WorkOwnerKey::principal("release-author").unwrap()),
+                false,
+            )
+            .await;
         }
 
-        async fn check_restart(author: Option<WorkOwnerKey>) {
+        #[cfg(feature = "session-compaction")]
+        #[tokio::test]
+        async fn operator_instruction_citation_requires_current_committed_session_by_action() {
+            check_restart(
+                Some(WorkOwnerKey::principal("release-author").unwrap()),
+                true,
+            )
+            .await;
+        }
+
+        async fn check_restart(author: Option<WorkOwnerKey>, by_action: bool) {
+            #[cfg(not(feature = "session-compaction"))]
+            let _ = by_action;
             let temp = tempfile::tempdir().unwrap();
             let principal = |name: &str| {
                 WorkActor::host_principal(WorkOwnerKey::principal(name).unwrap()).unwrap()
@@ -845,14 +861,28 @@ mod tests {
                                 runtime,
                                 session_id.clone(),
                             );
-                            Box::new(executor.with_instruction_selector(
-                                move |destination, input| {
+                            let select =
+                                move |destination: &meerkat::SessionId, input: &InputId| {
                                     let (expected, selection) = next.lock().unwrap().take()?;
                                     assert_eq!(destination, &session_id);
                                     assert_eq!(input, &expected);
                                     Some(selection)
-                                },
-                            ))
+                                };
+                            if by_action {
+                                Box::new(executor.with_instruction_action_selector(
+                                    move |session, input| {
+                                        let action = select(session, input)?;
+                                        Some(meerkat::surface::WorkInstructionAction {
+                                            register: action.register,
+                                            slot: action.slot,
+                                            work: action.work,
+                                            topic: action.topic,
+                                        })
+                                    },
+                                ))
+                            } else {
+                                Box::new(executor.with_instruction_selector(select))
+                            }
                         },
                     ))
                     .await

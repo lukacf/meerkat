@@ -733,6 +733,54 @@ fn current_instruction(
     ))
 }
 
+fn unconditional_approval(ruling: &WorkRuling) -> bool {
+    ruling.verdict == WorkVerdict::Approved
+        && ruling.superseded_by.is_none()
+        && ruling.exceptions.is_empty()
+}
+
+fn host_proposal(proposal: &WorkProposal) -> bool {
+    proposal.proposer.source == WorkActorSource::HostPrincipal
+        && proposal
+            .proposer
+            .party
+            .owner_key()
+            .is_some_and(|key| key.kind == WorkOwnerKind::Principal)
+}
+
+// Count every ruling on the action before testing eligibility. A rejection,
+// exception or inherited ruling can never be discarded to break a tie.
+fn sole_instruction_approval<'a>(
+    read: &'a WorkRegisterReadback,
+    work: &WorkItemId,
+    topic: &crate::WorkDecisionTopic,
+) -> Result<&'a WorkRuling, WorkInstructionCitationError> {
+    use WorkInstructionCitationError::NotApproved;
+
+    let mut matches = read.operative_for_action(work, topic);
+    let row = matches.next().ok_or(NotApproved)?;
+    let ruling = &row.ruling;
+    if matches.next().is_some()
+        || row.inherited_from.is_some()
+        || &read.responsibility.work != work
+        || ruling.responsibility != read.responsibility.id
+        || ruling.affects.as_slice() != std::slice::from_ref(work)
+        || !unconditional_approval(ruling)
+        || read.ruling_by_id(&ruling.id).is_none()
+    {
+        return Err(NotApproved);
+    }
+    let mut proposals = read.proposals.iter().filter(|p| p.id == ruling.proposal);
+    let proposal = proposals.next().ok_or(NotApproved)?;
+    if proposals.next().is_some()
+        || !host_proposal(proposal)
+        || proposal.ruling.as_ref() != Some(&ruling.id)
+    {
+        return Err(NotApproved);
+    }
+    Ok(ruling)
+}
+
 /// The responsibility register of one WorkGraph realm and namespace.
 #[derive(Clone)]
 pub struct WorkRegisterService {
@@ -2616,6 +2664,56 @@ impl WorkRegisterService {
             .await
     }
 
+    /// Discover a request-only reference for an action with exactly one
+    /// operative ruling. It must be a local, unconditional approval of an
+    /// instruction for this work alone. A competing ruling prevents
+    /// discovery even if only one proposal matches the instruction.
+    ///
+    /// The host must authorize sharing the discovered identifiers with the
+    /// model for this session and action. The reference grants no permission.
+    /// To check a particular ruling, use [Self::current_operator_instruction_context].
+    pub async fn current_operator_instruction_context_for_action(
+        &self,
+        session: &SessionId,
+        slot: &InstructionSlot,
+        work: &WorkItemId,
+        topic: &crate::WorkDecisionTopic,
+    ) -> Result<TurnRequestContext, WorkInstructionCitationError> {
+        self.instruction_principal()?;
+        // Discover only the IDs needed to ask the host for one source.
+        let (responsibility, proposal, ruling) = {
+            let read = self.readback_for_work(work).await?;
+            let approval = sole_instruction_approval(&read, work, topic)?;
+            (
+                approval.responsibility.clone(),
+                approval.proposal.clone(),
+                approval.id.clone(),
+            )
+        };
+        let request = WorkInstructionContextRequest {
+            session,
+            slot,
+            responsibility: &responsibility,
+            proposal: &proposal,
+            ruling: &ruling,
+            work,
+            topic,
+        };
+        let source = self
+            .open_instruction_source(slot, &responsibility, &proposal)
+            .await?;
+        let (citation, _) = self
+            .verify_instruction(
+                source.as_ref(),
+                slot,
+                &responsibility,
+                &proposal,
+                Some(&request),
+            )
+            .await?;
+        Self::instruction_context(&citation, &request)
+    }
+
     async fn open_instruction_source(
         &self,
         slot: &InstructionSlot,
@@ -2663,6 +2761,7 @@ impl WorkRegisterService {
         &self,
         responsibility: &WorkResponsibilityId,
         proposal_id: &WorkProposalId,
+        discovered: Option<&WorkInstructionContextRequest<'_>>,
     ) -> Result<
         (WorkProposal, WorkProposalCommitment, Vec<WorkRulingRead>),
         WorkInstructionCitationError,
@@ -2673,6 +2772,14 @@ impl WorkRegisterService {
         let (read, recorded) = self
             .read_with_commitment(owner, role, Some(proposal_id))
             .await?;
+        // Opening the guard can race a new ruling. Check uniqueness against
+        // the same read that supplied the proposal's admission commitment.
+        if let Some(request) = discovered {
+            let approval = sole_instruction_approval(&read, request.work, request.topic)?;
+            if &approval.id != request.ruling || &approval.proposal != proposal_id {
+                return Err(Unrelated);
+            }
+        }
         let recorded = recorded.ok_or(Unrelated)?;
         let proposal = read
             .proposals
@@ -2720,7 +2827,7 @@ impl WorkRegisterService {
         use WorkInstructionCitationError::{Unavailable, Unrelated};
         let principal = self.instruction_principal()?;
         let (proposal, recorded, _) = self
-            .instruction_proposal(responsibility, proposal_id)
+            .instruction_proposal(responsibility, proposal_id, None)
             .await?;
         let (realm, namespace) = self.scope()?;
         let origin = history
@@ -2756,11 +2863,26 @@ impl WorkRegisterService {
         (WorkInstructionCitation, Option<WorkInstructionOrigin>),
         WorkInstructionCitationError,
     > {
+        self.verify_instruction(source, slot, responsibility, proposal_id, None)
+            .await
+    }
+
+    async fn verify_instruction(
+        &self,
+        source: &dyn WorkInstructionSource,
+        slot: &InstructionSlot,
+        responsibility: &WorkResponsibilityId,
+        proposal_id: &WorkProposalId,
+        discovered: Option<&WorkInstructionContextRequest<'_>>,
+    ) -> Result<
+        (WorkInstructionCitation, Option<WorkInstructionOrigin>),
+        WorkInstructionCitationError,
+    > {
         use WorkInstructionCitationError::{NotApproved, Unavailable, Unrelated};
 
         let principal = self.instruction_principal()?;
         let (proposal, recorded, operative) = self
-            .instruction_proposal(responsibility, proposal_id)
+            .instruction_proposal(responsibility, proposal_id, discovered)
             .await?;
         // The source owner answers for the current reader, never the
         // recorded proposer or decider. Only a time-limited source
@@ -2820,9 +2942,7 @@ impl WorkRegisterService {
         if approval.responsibility != proposal.responsibility
             || approval.scope != proposal.scope
             || approval.affects != proposal.affects
-            || approval.verdict != WorkVerdict::Approved
-            || approval.superseded_by.is_some()
-            || !approval.exceptions.is_empty()
+            || !unconditional_approval(&approval)
         {
             return Err(NotApproved);
         }
@@ -2871,8 +2991,6 @@ impl WorkRegisterService {
         source: &dyn WorkInstructionSource,
         request: &WorkInstructionContextRequest<'_>,
     ) -> Result<TurnRequestContext, WorkInstructionCitationError> {
-        use WorkInstructionCitationError::Unrelated;
-
         let citation = self
             .cite_operator_instruction(
                 source,
@@ -2881,6 +2999,15 @@ impl WorkRegisterService {
                 request.proposal,
             )
             .await?;
+        Self::instruction_context(&citation, request)
+    }
+
+    fn instruction_context(
+        citation: &WorkInstructionCitation,
+        request: &WorkInstructionContextRequest<'_>,
+    ) -> Result<TurnRequestContext, WorkInstructionCitationError> {
+        use WorkInstructionCitationError::Unrelated;
+
         let approval = citation.approval();
         if citation.session_id() != request.session
             || &approval.id != request.ruling
@@ -3025,12 +3152,7 @@ impl WorkRegisterService {
         let recorded = if let Some(id) = lookup
             && let Some(proposal) = proposals.iter().find(|p| &p.id == id)
             && proposal.responsibility == responsibility.id
-            && proposal.proposer.source == WorkActorSource::HostPrincipal
-            && proposal
-                .proposer
-                .party
-                .owner_key()
-                .is_some_and(|key| key.kind == WorkOwnerKind::Principal)
+            && host_proposal(proposal)
         {
             self.store
                 .proposal_commitment(

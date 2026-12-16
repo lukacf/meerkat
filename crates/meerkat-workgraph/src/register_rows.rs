@@ -1756,6 +1756,202 @@ async fn operator_instruction_citation_rechecks_host_validity_without_changing_t
     assert_eq!(row.session.to_persisted_bytes().unwrap(), session);
 }
 
+/// The host authorizes specific proposals. A second decision can commit
+/// while the host opens its source, after the register's initial selection.
+struct ActionReader {
+    row: Arc<OperatorRow>,
+    allowed: Mutex<Vec<WorkProposalId>>,
+    during_open: Mutex<Option<WorkRegisterRequest>>,
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait)]
+impl crate::WorkInstructionReader for ActionReader {
+    async fn open(
+        &self,
+        principal: &WorkOwnerKey,
+        realm: &str,
+        ns: &WorkNamespace,
+        responsibility: &WorkResponsibilityId,
+        proposal: &WorkProposalId,
+        slot: &InstructionSlot,
+    ) -> Option<Arc<dyn crate::WorkInstructionSource + Send>> {
+        if !self.allowed.lock().unwrap().contains(proposal) {
+            return None;
+        }
+        let guard = ActionSource {
+            row: self.row.clone(),
+            proposal: proposal.clone(),
+        };
+        crate::WorkInstructionSource::for_citation(
+            &guard,
+            principal,
+            realm,
+            ns,
+            responsibility,
+            proposal,
+            slot,
+        )?;
+        let competing = self.during_open.lock().unwrap().take();
+        if let Some(input) = competing {
+            committed(self.row.seated.rig.as_actor("chair", 5).input(input).await);
+        }
+        Some(Arc::new(guard))
+    }
+}
+
+struct ActionSource {
+    row: Arc<OperatorRow>,
+    proposal: WorkProposalId,
+}
+
+impl crate::WorkInstructionSource for ActionSource {
+    fn for_proposal(
+        &self,
+        _: &WorkOwnerKey,
+        _: &str,
+        _: &WorkNamespace,
+        _: &WorkResponsibilityId,
+        _: &WorkDecisionScope,
+        _: &InstructionSlot,
+    ) -> Option<&Session> {
+        None
+    }
+
+    fn for_citation(
+        &self,
+        principal: &WorkOwnerKey,
+        realm: &str,
+        ns: &WorkNamespace,
+        responsibility: &WorkResponsibilityId,
+        proposal: &WorkProposalId,
+        slot: &InstructionSlot,
+    ) -> Option<&Session> {
+        (Some(principal) == self.row.host.owner_key()
+            && realm == REALM
+            && ns == &namespace()
+            && responsibility == &self.row.seated.responsibility
+            && proposal == &self.proposal
+            && slot == &self.row.slot)
+            .then_some(&self.row.session)
+    }
+}
+
+async fn operator_instruction_context_for_action_requires_one_authorized_approval(kind: StoreKind) {
+    let mut row = OperatorRow::on(kind).await;
+    let proposal = row.propose().await;
+    let ruling = row.approve(&proposal).await.ruling_id.unwrap();
+    row.seated.rig.reopen();
+    let row = Arc::new(row);
+    let host = Arc::new(ActionReader {
+        row: row.clone(),
+        allowed: Mutex::new(vec![proposal.clone()]),
+        during_open: Mutex::new(None),
+    });
+    let reader = row.proposer().with_instruction_reader(host.clone());
+    let session = row.session.id();
+    let work = &row.seated.plan.id;
+    let topic = WorkDecisionTopic::new("release.cut").unwrap();
+    let before = row.seated.rig.steps().await;
+    let discover =
+        || reader.current_operator_instruction_context_for_action(session, &row.slot, work, &topic);
+    let explicit = reader
+        .current_operator_instruction_context(&crate::WorkInstructionContextRequest {
+            session,
+            slot: &row.slot,
+            responsibility: &row.seated.responsibility,
+            proposal: &proposal,
+            ruling: &ruling,
+            work,
+            topic: &topic,
+        })
+        .await
+        .unwrap();
+    assert_eq!(discover().await.unwrap(), explicit);
+    let prefix = WorkDecisionTopic::new("release").unwrap();
+    assert!(matches!(
+        reader
+            .current_operator_instruction_context_for_action(session, &row.slot, work, &prefix)
+            .await,
+        Err(CitationError::NotApproved)
+    ));
+    assert!(matches!(
+        reader
+            .current_operator_instruction_context_for_action(
+                Session::new().id(),
+                &row.slot,
+                work,
+                &topic
+            )
+            .await,
+        Err(CitationError::Unrelated)
+    ));
+    host.allowed.lock().unwrap().clear();
+    assert!(matches!(discover().await, Err(CitationError::Unavailable)));
+    assert_eq!(row.seated.rig.steps().await, before);
+}
+
+async fn operator_instruction_context_for_action_rechecks_uniqueness_after_open(kind: StoreKind) {
+    let mut row = OperatorRow::on(kind).await;
+    let first = row.propose().await;
+    row.approve(&first).await;
+    let second = row.propose().await;
+    let competing = row.seated.rig.request(WorkRegisterInput::rule(
+        row.seated.responsibility.clone(),
+        row.seated.version,
+        second.clone(),
+        WorkVerdict::Approved,
+        "Agreed.",
+    ));
+    let row = Arc::new(row);
+    let reader = row
+        .proposer()
+        .with_instruction_reader(Arc::new(ActionReader {
+            row: row.clone(),
+            allowed: Mutex::new(vec![first.clone(), second.clone()]),
+            during_open: Mutex::new(Some(competing)),
+        }));
+    let session = row.session.id();
+    let work = &row.seated.plan.id;
+    let topic = WorkDecisionTopic::new("release.cut").unwrap();
+    let discover =
+        || reader.current_operator_instruction_context_for_action(session, &row.slot, work, &topic);
+    let before = row.seated.rig.steps().await;
+    // The first call encounters a second approval while opening its source.
+    // On the next call both are already visible. The words are identical.
+    assert!(matches!(discover().await, Err(CitationError::NotApproved)));
+    assert_eq!(row.seated.rig.steps().await, before + 1);
+    assert!(matches!(discover().await, Err(CitationError::NotApproved)));
+
+    let read = reader.readback_for_work(work).await.unwrap();
+    assert_eq!(read.operative.len(), 2);
+    for proposal in [&first, &second] {
+        let ruling = &read
+            .operative
+            .iter()
+            .find(|item| &item.ruling.proposal == proposal)
+            .unwrap()
+            .ruling
+            .id;
+        let context = reader
+            .current_operator_instruction_context(&crate::WorkInstructionContextRequest {
+                session,
+                slot: &row.slot,
+                responsibility: &row.seated.responsibility,
+                proposal,
+                ruling,
+                work,
+                topic: &topic,
+            })
+            .await
+            .unwrap();
+        let value: serde_json::Value = serde_json::from_str(context.as_str()).unwrap();
+        assert_eq!(value["proposal_id"], serde_json::json!(proposal));
+        assert_eq!(value["ruling_id"], serde_json::json!(ruling));
+    }
+    assert_eq!(row.seated.rig.steps().await, before + 1);
+}
+
 async fn operator_instruction_context_binds_one_action_in_the_source_session(kind: StoreKind) {
     use crate::WorkInstructionContextRequest;
     use meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata;
@@ -6735,6 +6931,8 @@ register_rows!(
     operator_instruction_citation_requires_the_recorded_approval,
     operator_instruction_citation_rechecks_host_validity_without_changing_the_decision,
     operator_instruction_context_binds_one_action_in_the_source_session,
+    operator_instruction_context_for_action_requires_one_authorized_approval,
+    operator_instruction_context_for_action_rechecks_uniqueness_after_open,
     operator_instruction_citation_requires_the_same_current_source,
     operator_instruction_citation_requires_an_unconditional_operative_ruling,
     operator_instruction_citation_separates_proposal_kinds_and_retries,

@@ -85,6 +85,9 @@ them.
   turn starts. The persistent executor verifies it and shows the agent
   a reference that survives compaction for that turn. A failed check
   leaves the reference out. No register tools are required.
+- A Rust host that knows the instruction slot, work item and topic can
+  find the applicable approval without storing decision IDs. If several
+  rulings apply, the agent receives no automatic reference.
 - Rust hosts can cite an approval when launching a WorkGraph Flow.
   An authorized reader can trace that attempt to the original decision,
   its author and stated reason even after another decision replaces it.

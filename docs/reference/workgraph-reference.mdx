@@ -3384,13 +3384,18 @@ verbatim text. The entire message must equal the instruction. The register
 binds those facts to the proposal with a digest. The words remain visible
 in the proposal. The host keeps the separate source record.
 
-For an authorized reader, hold a fresh source guard and use the Rust API.
+With a `WorkInstructionReader` installed, ask for the citation and its
+origin together. The service reopens the committed session and holds the
+same guard for both checks. After compaction or restart, make a fresh call.
 
 ```rust
-let (citation, origin) = service.cite_operator_instruction_with_origin(
-    &source, &slot, &responsibility_id, &proposal_id,
+let (citation, origin) = service.cite_current_operator_instruction_with_origin(
+    &slot, &responsibility_id, &proposal_id,
 ).await?;
 ```
+
+A host already holding a current guard can call
+`service.cite_operator_instruction_with_origin(&source, &slot, &responsibility_id, &proposal_id)`.
 
 The host checks the current reader's access to the original on every read.
 If a committed source disappears or changes, citation fails. An older

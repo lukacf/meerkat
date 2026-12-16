@@ -2492,10 +2492,29 @@ impl WorkRegisterService {
         responsibility: &WorkResponsibilityId,
         proposal: &WorkProposalId,
     ) -> Result<WorkInstructionCitation, WorkInstructionCitationError> {
+        self.cite_current_operator_instruction_with_origin(slot, responsibility, proposal)
+            .await
+            .map(|(citation, _)| citation)
+    }
+
+    /// Reopen the committed session and check both the approved citation
+    /// and its optional original message under one host guard. The host
+    /// must authorize the current reader on every call, including after a
+    /// restart. A missing committed original fails the read. Only proposals
+    /// admitted without a message can return a citation with no origin.
+    pub async fn cite_current_operator_instruction_with_origin(
+        &self,
+        slot: &InstructionSlot,
+        responsibility: &WorkResponsibilityId,
+        proposal: &WorkProposalId,
+    ) -> Result<
+        (WorkInstructionCitation, Option<WorkInstructionOrigin>),
+        WorkInstructionCitationError,
+    > {
         let source = self
             .open_instruction_source(slot, responsibility, proposal)
             .await?;
-        self.cite_operator_instruction(source.as_ref(), slot, responsibility, proposal)
+        self.cite_operator_instruction_with_origin(source.as_ref(), slot, responsibility, proposal)
             .await
     }
 

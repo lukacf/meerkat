@@ -2,14 +2,12 @@ import React from "react";
 import { CONSOLE_REST_PATHS } from "../lib/contract";
 import { Button } from "../../../packages/console-components/src/panel-kit/button";
 
-export interface McpTokenOwner {
-  baseUrl: string;
-  callerScope: string;
-}
+import { mcpEndpoint, type McpTokenOwner } from "../lib/personal-mcp";
 type Action = "issue" | "revoke" | "status";
 type Grant = { expires_at: number | null; token?: string };
 
-/** Credentials stay out of the generic RPC history, error messages, browser
+/** Compatibility with gateways that only offer one login-bound token.
+ * Credentials stay out of the generic RPC history, error messages, browser
  * storage and the URL. Closing the identity popover forgets the only copy. */
 export function PersonalMcpToken({ baseUrl, callerScope }: McpTokenOwner): React.JSX.Element | null {
   const [grant, setGrant] = React.useState<Grant>();
@@ -22,10 +20,8 @@ export function PersonalMcpToken({ baseUrl, callerScope }: McpTokenOwner): React
     const timer = setTimeout(() => setGrant({ expires_at: null }), Math.max(0, grant.expires_at * 1000 - Date.now()));
     return () => clearTimeout(timer);
   }, [grant]);
-  const endpoint = new URL(baseUrl + CONSOLE_REST_PATHS.mcp, window.location.href);
-  if (endpoint.origin !== window.location.origin || endpoint.username || endpoint.password ||
-      endpoint.search || endpoint.hash || !callerScope ||
-      (endpoint.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(endpoint.hostname))) return null;
+  const endpoint = mcpEndpoint(baseUrl);
+  if (!endpoint || !callerScope) return null;
 
   async function manage(action: Action): Promise<void> {
     if (pending.current) return;

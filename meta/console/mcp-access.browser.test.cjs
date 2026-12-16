@@ -1,0 +1,165 @@
+// Exercise the shipping bundle under a gateway prefix with an isolated
+// two-team Console. Captures contain neither a credential nor a real colony.
+const assert = require("node:assert/strict");
+const fs = require("node:fs/promises");
+const path = require("node:path");
+const { test } = require("node:test");
+const { chromium } = require("playwright");
+const { build } = require("esbuild");
+
+const origin = "https://colony.example.test";
+const prefix = "/ops";
+const endpoint = origin + prefix + "/console/mcp";
+
+async function setup(page) {
+  const target = path.join(__dirname, ".tmp/mcp-test-gateway.cjs");
+  await build({
+    absWorkingDir: __dirname, entryPoints: ["src/lib/fixtures/two-root-gateway.ts"],
+    platform: "node", bundle: true, outfile: target,
+  });
+  const gateway = require(target).createTwoRootGateway({
+    features: ["console_mcp", "console_mcp_personal", "console_mcp_scoped"],
+  });
+  await page.addInitScript(() => {
+    const real = window.fetch.bind(window);
+    window.fetch = (input, init) => new URL(String(input), location.href).pathname.endsWith("/timeline/stream")
+      ? Promise.resolve(new Response(new ReadableStream(), { headers: { "content-type": "text/event-stream" } }))
+      : real(input, init);
+  });
+  const html = (await fs.readFile(path.join(__dirname, "dist/index.html"), "utf8"))
+    .replace('name="meta-base-url" content=""', 'name="meta-base-url" content="/ops"');
+  const tokens = [];
+  const secret = "mcp_pat_" + "x".repeat(43);
+  const now = Math.floor(Date.now() / 1000);
+  await page.route("**/*", async route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.origin !== origin) return route.abort();
+    assert.ok(!url.href.includes(secret));
+    if (url.pathname === "/ops/console") return route.fulfill({ contentType: "text/html", body: html });
+    if (/^\/console\/assets\/console-app\.(css|js)$/.test(url.pathname)) {
+      return route.fulfill({ path: path.join(__dirname, "dist", path.basename(url.pathname)) });
+    }
+    if (url.href !== endpoint + "/token") {
+      const result = await gateway.fetch(url.pathname.slice(prefix.length) + url.search, {
+        method: request.method(), body: request.postData(), headers: request.headers(),
+      });
+      return route.fulfill({ status: result.status, headers: Object.fromEntries(result.headers), body: await result.text() });
+    }
+    assert.equal(request.headers()["x-meerkat-console"], "personal-mcp");
+    const body = request.postDataJSON();
+    assert.equal(body.expected_caller_scope, "caller-operator");
+    if (body.action === "create") {
+      const row = {
+        id: "client-" + tokens.length, name: body.name, permissions: body.permissions, created_at: now,
+        expires_at: body.expiration.kind === "never" ? null : now + body.expiration.seconds,
+        last_used_at: null, revoked_at: null, status: "active",
+      };
+      tokens.unshift(row);
+      return route.fulfill({ json: { token: secret, id: row.id, created_at: now, expires_at: row.expires_at } });
+    }
+    if (body.action === "revoke_named") {
+      const token = tokens.find(item => item.id === body.id);
+      token.revoked_at = now;
+      token.status = "revoked";
+      return route.fulfill({ json: { id: token.id, revoked_at: now } });
+    }
+    assert.equal(body.action, "list");
+    return route.fulfill({ json: { tokens, durable: true, legacy_expires_at: null } });
+  });
+  await page.goto(origin + prefix + "/console");
+  return { tokens, secret };
+}
+
+async function capture(page, name) {
+  await page.evaluate(() => document.fonts.ready);
+  const dialog = page.locator("dialog.mcp-access");
+  const invalid = await dialog.evaluate(el => {
+    const box = el.getBoundingClientRect();
+    const outside = box.left < 0 || box.top < 0 || box.right > innerWidth || box.bottom > innerHeight;
+    return outside || el.scrollWidth > el.clientWidth + 1 ||
+      el.querySelector(".mcp-body").scrollWidth > el.querySelector(".mcp-body").clientWidth + 1;
+  });
+  const dir = process.env.META_BROWSER_EVIDENCE;
+  if (dir) {
+    await fs.mkdir(dir, { recursive: true });
+    await page.screenshot({ animations: "disabled", path: path.join(dir, name + ".png") });
+  }
+  assert.equal(invalid, false, name + " fits the viewport without horizontal scrolling");
+}
+
+test("personal MCP access on desktop and a phone, including real clipboard and keyboard", async () => {
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
+  try {
+    const context = await browser.newContext({ viewport: { width: 1280, height: 840 }, permissions: ["clipboard-read", "clipboard-write"] });
+    const page = await context.newPage();
+    page.setDefaultTimeout(7500);
+    const { tokens, secret } = await setup(page);
+    const button = name => page.getByRole("button", { name, exact: true });
+    const open = async () => {
+      await page.getByTestId("identity-chip").locator("button").first().click();
+      await button("MCP access").click();
+      await button("New token").waitFor();
+    };
+    await open();
+    await page.getByText("No personal tokens yet").waitFor();
+    await capture(page, "mcp-empty");
+    await button("Copy endpoint").click();
+    assert.equal(await page.evaluate(() => navigator.clipboard.readText()), endpoint);
+    await button("New token").click();
+    await page.keyboard.type("Operations desk");
+    await capture(page, "mcp-name");
+    await page.getByRole("combobox", { name: "Expiration" }).selectOption("never");
+    await button("Operator").click();
+    await button("Custom").click();
+    await page.getByRole("checkbox", { name: "Decide approvals" }).check();
+    await capture(page, "mcp-custom");
+    await button("Review access").click();
+    await capture(page, "mcp-review");
+    await button("Create token").click();
+    await button("Copy token").waitFor();
+    assert.ok(tokens[0].permissions.includes("approvals_decide"));
+    assert.equal(tokens[0].expires_at, null);
+    await capture(page, "mcp-created");
+    await button("Copy token").click();
+    assert.ok(await page.evaluate(async expected => (await navigator.clipboard.readText()) === expected, secret));
+    await page.getByLabel("Show tools").selectOption("workgraph");
+    await button("Copy configuration").click();
+    assert.match(await page.evaluate(() => navigator.clipboard.readText()), /"X-Meerkat-MCP-Areas" = "workgraph"/);
+    await button("VS Code").click();
+    await button("Copy configuration").click();
+    assert.equal(await button("Copy token").innerText(), "Copy token");
+    const config = await page.evaluate(() => navigator.clipboard.readText());
+    assert.ok(!config.includes(secret));
+    assert.equal(JSON.parse(config).servers.meerkat.url, endpoint);
+    assert.equal(JSON.parse(config).servers.meerkat.headers["X-Meerkat-MCP-Areas"], "workgraph");
+    await page.setViewportSize({ width: 375, height: 730 });
+    await capture(page, "mcp-phone-setup");
+    await page.setViewportSize({ width: 1280, height: 840 });
+    await button("Done").click();
+    await page.getByText("Operations desk").click();
+    await capture(page, "mcp-token");
+    await page.keyboard.press("Escape");
+    assert.equal(await page.locator("dialog.mcp-access").count(), 0);
+    assert.ok(await page.getByTestId("identity-chip").evaluate(el => el.contains(document.activeElement)));
+    assert.ok(!await page.evaluate(value => [document.body.innerText, JSON.stringify(localStorage), JSON.stringify(sessionStorage)]
+      .some(text => text.includes(value)), secret));
+    await page.getByTestId("theme-toggle").click();
+    await page.setViewportSize({ width: 375, height: 735 });
+    await open();
+    await page.getByText("Operations desk").click();
+    await capture(page, "mcp-phone");
+    await button("Rotate token").click();
+    await capture(page, "mcp-phone-rotate");
+    await page.setViewportSize({ width: 320, height: 568 });
+    await capture(page, "mcp-small");
+    await button("Cancel").click();
+    await page.getByText("Operations desk").click();
+    await button("Revoke").click();
+    await button("Revoke token").click();
+    await page.getByText("Token revoked.").waitFor();
+    assert.equal(tokens[0].status, "revoked");
+  } finally {
+    await browser.close();
+  }
+});

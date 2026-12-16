@@ -65,6 +65,44 @@ See the [Core session test](../meerkat-toolkit/tests/embedded_acquisition.rs)
 and the [Meta roster test](tests/mobkit_setup_member/embedded.rs) for
 working host composition and scripted model calls.
 
+### Resolve a team’s service requirements
+
+For a Rust host that already has a reviewed application, pass its portable
+service declaration to `ReadPlan::parse(expected_project, bytes)` once.
+Forge’s `compile_requirements` writes this JSON. The host owns the expected
+project, the roster, the member identities and the service accounts. A
+declaration cannot supply any of those bindings. A Python package target
+without this resolver still rejects plans with unresolved requirements.
+
+Implement `ReadResolver` over the host’s local adapter registry. Verify the
+purpose, effect, resource, member and actual account at resolution. Use
+`plan.for_member(session_id, member_id, &resolver)` for each member build.
+Leave the tool chain unchanged for `Ok(None)` and stop that build on errors.
+This resolver supports reads only.
+
+- For `needs`, return a live approved adapter from `required`. Its named
+  tool is available from the first catalog, subject to Core filters.
+- For `may_request`, supply an eligible adapter from `operator_reviewed`.
+  The member gets a `pending_review` ID on request. Keep the dispatcher in
+  an `Arc` so the host can read `pending_reviews()` without consuming them.
+- Route each pending request to the application’s review owner. Correlate
+  the ID with the original session, requester, operation, resource, purpose
+  and run. An absent requester means the host must establish eligibility
+  by its own policy. The request carries no approval.
+- After the owner records a decision, call `settle_review` with the original
+  item and `ReviewDecision::Deny` or `ReviewDecision::Approve { revision }`.
+  Use the actual adapter generation. A false result leaves the current
+  state unchanged. A successful approval stages visibility for the next
+  catalog poll. A denial remains terminal for this scope in this dispatcher.
+
+The request list is local to this dispatcher. No separate worker or
+automatic wake is installed. The application must arrange the next turn.
+A rebuild discards pending projections and the new dispatcher rejects an
+old acknowledgment. Durable reviews and recovery remain with the host.
+
+[Example declaration](../meerkat-toolkit/tests/data/launch-brief.json) ·
+[Host and decision tests](../meerkat-toolkit/tests/embedded_catalog.rs)
+
 ## Native conversation
 
 This page distinguishes current private source wiring from historical component checks. The standalone product still awaits native and installed-product qualification. Current native composition depends on the selected candidate sources, not merely the older released version numbers in the historical examples below. See the [development status](../../docs/releases/follow-up.md) and [availability](../../docs/site/availability.mdx) for qualification limits.

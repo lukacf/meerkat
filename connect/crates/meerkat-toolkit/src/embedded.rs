@@ -10,6 +10,9 @@
 //! filters in the final model catalog. The ordinary named call goes through
 //! Core review and the live owner again, even after publication.
 
+mod requirements;
+pub use requirements::{PlanError, ReadIntent, ReadPlan, ReadResolver};
+
 pub use crate::binding::ServiceAccess;
 use async_trait::async_trait;
 use meerkat_core::tool_catalog::{TOOL_CATALOG_LOAD_NAME, TOOL_CATALOG_SEARCH_NAME};
@@ -73,49 +76,137 @@ struct Projection {
     published: bool,
 }
 
+enum Exposure {
+    Direct,
+    Required(u64),
+    Review(Id),
+}
+
+/// A session-local proposal for the host's approval owner. Only the exact
+/// dispatcher that surfaced a proposal can settle it. Nothing in this value
+/// authorizes a read. The owner retains the account and its durable decision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingRead {
+    pub session: SessionId,
+    pub access: ServiceAccess,
+    pub purpose: Id,
+    pub request_id: Uuid,
+    pub requester: Option<meerkat_core::TurnRequester>,
+    pub run_id: Option<meerkat_core::RunId>,
+    pub round: Option<u64>,
+}
+
+/// An approval must reference the owner's actual live binding generation.
+pub enum ReviewDecision {
+    Approve { revision: u64 },
+    Deny,
+}
+
+#[derive(Clone)]
+enum Slot {
+    Pending(Arc<PendingRead>),
+    Denied(Arc<PendingRead>),
+    Bound(Projection, Option<Arc<PendingRead>>),
+}
+
+impl Slot {
+    fn receipt(&self) -> (Uuid, &'static str) {
+        match self {
+            Self::Pending(p) => (p.request_id, "pending_review"),
+            Self::Denied(p) => (p.request_id, "denied"),
+            Self::Bound(p, _) => (p.id, if p.published { "published" } else { "staged" }),
+        }
+    }
+
+    fn belongs_to(&self, context: &ToolDispatchContext) -> bool {
+        match self {
+            Self::Pending(p) | Self::Denied(p) | Self::Bound(_, Some(p)) => {
+                p.requester.as_ref() == context.requester()
+            }
+            Self::Bound(_, None) => true,
+        }
+    }
+}
+
 struct Entry {
+    exposure: Exposure,
     definition: Arc<ToolDef>,
     owner: Arc<dyn PreparedRead>,
     // One slot per registered scope. Retries coalesce without an ever-growing
     // ledger of model-generated call ids. No host code runs under this lock.
-    projection: Mutex<Option<Projection>>,
+    projection: Mutex<Option<Slot>>,
 }
 
 impl Entry {
-    fn current(&self) -> Option<Projection> {
-        let snapshot = (*self.projection.lock().ok()?)?;
-        (self.owner.current_revision() == Some(snapshot.revision)).then_some(snapshot)
+    fn requestable(&self) -> bool {
+        !matches!(self.exposure, Exposure::Required(_))
     }
 
-    fn stage(&self, context: &ToolDispatchContext) -> Option<Projection> {
-        let revision = self.owner.current_revision()?;
-        if !self.owner.permits(context) || self.owner.current_revision() != Some(revision) {
+    fn snapshot(&self) -> Option<Slot> {
+        let slot = self.projection.lock().ok()?.clone()?;
+        if let Slot::Bound(p, _) = slot
+            && self.owner.current_revision() != Some(p.revision)
+        {
             return None;
         }
-        let mut slot = self.projection.lock().ok()?;
-        if let Some(existing) = *slot {
-            if existing.revision == revision {
-                return Some(existing);
-            }
-            if existing.revision > revision {
-                return None;
-            }
-        }
-        let staged = Projection {
-            id: Uuid::new_v4(),
-            revision,
-            published: false,
-        };
-        *slot = Some(staged);
-        Some(staged)
+        Some(slot)
     }
 
-    fn report(&self, projection: Projection) -> Value {
-        json!({
-            "request_id": projection.id,
-            "status": if projection.published { "published" } else { "staged" },
-            "tool": self.definition.name,
-        })
+    fn current(&self) -> Option<Projection> {
+        match self.snapshot()? {
+            Slot::Bound(p, _) => Some(p),
+            _ => None,
+        }
+    }
+
+    fn stage(&self, access: ServiceAccess, context: &ToolDispatchContext) -> Option<Slot> {
+        if !self.owner.permits(context) {
+            return None;
+        }
+        let revision = self.owner.current_revision();
+        let mut slot = self.projection.lock().ok()?;
+        match slot.as_ref() {
+            Some(old) if !old.belongs_to(context) => return None,
+            Some(Slot::Bound(existing, _)) if revision == Some(existing.revision) => {
+                return slot.clone();
+            }
+            Some(Slot::Bound(existing, _)) if revision.is_some_and(|r| r < existing.revision) => {
+                return None;
+            }
+            Some(Slot::Pending(_) | Slot::Denied(_)) => return slot.clone(),
+            _ => {}
+        }
+        *slot = Some(match &self.exposure {
+            Exposure::Required(_) => return None,
+            Exposure::Review(purpose) => Slot::Pending(Arc::new(PendingRead {
+                session: context.origin_session_id()?.clone(),
+                access,
+                purpose: purpose.clone(),
+                request_id: Uuid::new_v4(),
+                requester: context.requester().cloned(),
+                run_id: context.run_id().cloned(),
+                round: context.round(),
+            })),
+            Exposure::Direct => Slot::Bound(
+                Projection {
+                    id: Uuid::new_v4(),
+                    revision: revision?,
+                    published: false,
+                },
+                None,
+            ),
+        });
+        slot.clone()
+    }
+
+    fn report(&self, slot: Slot) -> Value {
+        let (request_id, status) = slot.receipt();
+        match slot {
+            Slot::Bound(_, _) => {
+                json!({"request_id": request_id, "status": status, "tool": self.definition.name})
+            }
+            _ => json!({"request_id": request_id, "status": status}),
+        }
     }
 }
 
@@ -129,7 +220,7 @@ struct StatusQuery {
 /// restore the host builds it again from current authority and asks anew.
 pub struct EmbeddedConnect {
     session: SessionId,
-    controls: [Arc<ToolDef>; 2],
+    controls: Vec<Arc<ToolDef>>,
     entries: BTreeMap<ServiceAccess, Entry>,
     names: BTreeMap<String, ServiceAccess>,
 }
@@ -155,9 +246,21 @@ impl EmbeddedConnect {
         session: SessionId,
         operations: impl IntoIterator<Item = (ServiceAccess, Arc<dyn PreparedRead>)>,
     ) -> Result<Self, RegistrationError> {
+        Self::register(
+            session,
+            operations
+                .into_iter()
+                .map(|(scope, owner)| (scope, owner, Exposure::Direct)),
+        )
+    }
+
+    fn register(
+        session: SessionId,
+        operations: impl IntoIterator<Item = (ServiceAccess, Arc<dyn PreparedRead>, Exposure)>,
+    ) -> Result<Self, RegistrationError> {
         let mut entries = BTreeMap::new();
         let mut names = BTreeMap::new();
-        for (scope, owner) in operations {
+        for (scope, owner, exposure) in operations {
             let definition = Arc::new(owner.definition());
             let name = definition.name.as_str();
             if !definition.audience.allows_model()
@@ -180,7 +283,18 @@ impl EmbeddedConnect {
                 Entry {
                     definition,
                     owner,
-                    projection: Mutex::new(None),
+                    projection: Mutex::new(match exposure {
+                        Exposure::Required(revision) => Some(Slot::Bound(
+                            Projection {
+                                id: Uuid::new_v4(),
+                                revision,
+                                published: true,
+                            },
+                            None,
+                        )),
+                        _ => None,
+                    }),
+                    exposure,
                 },
             );
         }
@@ -188,32 +302,88 @@ impl EmbeddedConnect {
             return Err(RegistrationError::InvalidCatalog);
         }
         let scopes = entries
-            .keys()
-            .map(|s| format!("{} on {}", s.operation, s.resource))
+            .iter()
+            .filter(|(_, entry)| entry.requestable())
+            .map(|(s, _)| format!("{} on {}", s.operation, s.resource))
             .collect::<Vec<_>>()
             .join(", ");
-        let controls = [
-            Arc::new(ToolDef::new(
-                REQUEST,
-                format!(
-                    "Request an existing read tool. Use its name once it appears in your tools. Supported scopes are {scopes}."
-                ),
-                json!({"type":"object","properties":{"operation":{"type":"string"},"resource":{"type":"string"}},
+        let controls = if scopes.is_empty() {
+            Vec::new()
+        } else {
+            vec![
+                Arc::new(ToolDef::new(
+                    REQUEST,
+                    format!(
+                        "Request an existing read tool. Use its name once it appears in your tools. Supported scopes are {scopes}."
+                    ),
+                    json!({"type":"object","properties":{"operation":{"type":"string"},"resource":{"type":"string"}},
                     "required":["operation","resource"],"additionalProperties":false}),
-            )),
-            Arc::new(ToolDef::new(
-                STATUS,
-                "Check a read tool request. A published tool can still be filtered by the host.",
-                json!({"type":"object","properties":{"request_id":{"type":"string"}},
+                )),
+                Arc::new(ToolDef::new(
+                    STATUS,
+                    "Check a read tool request. A published tool can still be filtered by the host.",
+                    json!({"type":"object","properties":{"request_id":{"type":"string"}},
                     "required":["request_id"],"additionalProperties":false}),
-            )),
-        ];
+                )),
+            ]
+        };
         Ok(Self {
             session,
             controls,
             entries,
             names,
         })
+    }
+
+    /// Snapshot outstanding requests without consuming them. Relay these to
+    /// the host's existing operator surface outside the agent dispatch.
+    pub fn pending_reviews(&self) -> Vec<PendingRead> {
+        self.entries
+            .values()
+            .filter_map(|entry| {
+                if let Some(Slot::Pending(p)) = entry.projection.lock().ok()?.as_ref() {
+                    Some(p.as_ref().clone())
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    /// Called only by the host after checking its own approval record.
+    /// False means stale, mismatched or already settled. Granting elsewhere
+    /// cannot publish the tool without this acknowledgment and a catalog poll.
+    #[must_use]
+    pub fn settle_review(&self, pending: &PendingRead, decision: ReviewDecision) -> bool {
+        let Some(entry) = self.entries.get(&pending.access) else {
+            return false;
+        };
+        if let ReviewDecision::Approve { revision } = decision
+            && entry.owner.current_revision() != Some(revision)
+        {
+            return false;
+        }
+        let Ok(mut slot) = entry.projection.lock() else {
+            return false;
+        };
+        let Some(Slot::Pending(original)) = slot.as_ref() else {
+            return false;
+        };
+        if original.as_ref() != pending {
+            return false;
+        }
+        *slot = Some(match decision {
+            ReviewDecision::Deny => Slot::Denied(original.clone()),
+            ReviewDecision::Approve { revision } => Slot::Bound(
+                Projection {
+                    id: pending.request_id,
+                    revision,
+                    published: false,
+                },
+                Some(original.clone()),
+            ),
+        });
+        true
     }
 
     fn named(&self, name: &str) -> Option<&Entry> {
@@ -247,7 +417,9 @@ impl AgentToolDispatcher for EmbeddedConnect {
     }
 
     fn tool_mutation_class(&self, name: &str) -> ToolMutationClass {
-        if matches!(name, REQUEST | STATUS) || self.named(name).is_some() {
+        if (!self.controls.is_empty() && matches!(name, REQUEST | STATUS))
+            || self.named(name).is_some()
+        {
             ToolMutationClass::ReadOnly
         } else {
             ToolMutationClass::Unknown
@@ -272,7 +444,7 @@ impl AgentToolDispatcher for EmbeddedConnect {
     async fn poll_external_updates(&self) -> ExternalToolUpdate {
         for entry in self.entries.values() {
             if let Ok(mut slot) = entry.projection.lock()
-                && let Some(projection) = slot.as_mut()
+                && let Some(Slot::Bound(projection, _)) = slot.as_mut()
             {
                 projection.published = true;
             }
@@ -297,11 +469,15 @@ impl AgentToolDispatcher for EmbeddedConnect {
         let result = match call.name {
             REQUEST => {
                 let scope = call.parse_args::<ServiceAccess>().map_err(invalid)?;
-                let entry = self.entries.get(&scope).ok_or_else(denied)?;
+                let entry = self
+                    .entries
+                    .get(&scope)
+                    .filter(|e| e.requestable())
+                    .ok_or_else(denied)?;
                 let entered = context.enter_reviewed_effect(call, None)?;
                 entry.report(
                     entry
-                        .stage(entered.as_ref().unwrap_or(context))
+                        .stage(scope, entered.as_ref().unwrap_or(context))
                         .ok_or_else(denied)?,
                 )
             }
@@ -310,9 +486,11 @@ impl AgentToolDispatcher for EmbeddedConnect {
                 let entered = context.enter_reviewed_effect(call, None)?;
                 self.entries
                     .values()
+                    .filter(|e| e.requestable())
                     .find_map(|entry| {
-                        let p = entry.current()?;
-                        (p.id == query.request_id
+                        let p = entry.snapshot()?;
+                        (p.receipt().0 == query.request_id
+                            && p.belongs_to(context)
                             && entry.owner.permits(entered.as_ref().unwrap_or(context)))
                         .then(|| entry.report(p))
                     })
@@ -320,7 +498,16 @@ impl AgentToolDispatcher for EmbeddedConnect {
             }
             name => {
                 let entry = self.named(name).ok_or_else(denied)?;
-                let p = entry.current().filter(|p| p.published).ok_or_else(denied)?;
+                let snapshot = entry
+                    .snapshot()
+                    .filter(|p| p.belongs_to(context))
+                    .ok_or_else(denied)?;
+                let Slot::Bound(p, _) = snapshot else {
+                    return Err(denied());
+                };
+                if !p.published {
+                    return Err(denied());
+                }
                 let entered = context.enter_reviewed_effect(call, None)?;
                 let context = entered.as_ref().unwrap_or(context);
                 if !entry.owner.permits(context)

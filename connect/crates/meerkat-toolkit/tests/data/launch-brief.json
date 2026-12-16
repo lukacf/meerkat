@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "project": "launch-brief",
+  "needs": [
+    {
+      "role": "service_connector",
+      "operation": "messages.history",
+      "effect": "read",
+      "resource": "launch-channel",
+      "purpose": "weekly-summary",
+      "member": "researcher:main"
+    }
+  ],
+  "may_request": [
+    {
+      "role": "service_connector",
+      "operation": "documents.read",
+      "effect": "read",
+      "resource": "project-documents",
+      "purpose": "decision-context",
+      "review": "operator",
+      "member": "researcher:main"
+    }
+  ]
+}

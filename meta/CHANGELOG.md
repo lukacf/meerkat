@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.26] - 2026-12-16
+
 ### Added
 
 - The WorkGraph queue shows current work, waits, expiry and recent progress.

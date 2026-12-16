@@ -67,6 +67,10 @@
 //!
 //! A refused input writes nothing: no record, no key, no ledger entry.
 
+#[path = "execution_decision.rs"]
+mod execution_decision;
+pub use execution_decision::{WorkExecutionCitation, WorkExecutionDecision};
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 

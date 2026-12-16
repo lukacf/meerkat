@@ -52,6 +52,9 @@ them.
   own reason with a ruling. Python and TypeScript preserve both fields.
   Back up the store before a downgrade. Older writers may discard the
   added fields when updating a proposal or replacing a ruling.
+- Rust hosts can cite an approval when launching a WorkGraph Flow.
+  An authorized reader can trace that attempt to the original decision,
+  its author and stated reason even after another decision replaces it.
 - A Rust host that retains the authenticated original message can bind
   its author and exact revision to a new instruction proposal. Older
   proposals stay unattributed. Older servers can still read the proposal

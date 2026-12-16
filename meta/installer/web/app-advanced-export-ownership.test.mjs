@@ -83,12 +83,15 @@ function fixture() {
   const storage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value),
     removeItem: key => values.delete(key), key: index => [...values.keys()][index] ?? null, get length() { return values.size; } };
   const calls = [], unexpected = [], downloads = [], blobs = new Map();
-  let validationReply = () => validation(), packageReply = () => packageResponse();
+  let validationReply = () => validation(), packageReply = () => packageResponse(), importReply;
   const fetch = async (url, options = {}) => {
-    const method = options.method || 'GET', body = options.body ? JSON.parse(options.body) : undefined;
+    const method = options.method || 'GET';
+    const raw = options.body instanceof Blob ? await options.body.text() : options.body;
+    const body = raw ? JSON.parse(raw) : undefined;
     const call = { url: String(url), method, ...(body === undefined ? {} : { body }) };
     calls.push(call);
-    if (method === 'POST' && url === '/api/blueprint/import') return jsonResponse({ blueprint: body });
+    if (method === 'POST' && url === '/api/blueprint/import')
+      return importReply ? importReply(options, body) : jsonResponse({ blueprint: body });
     if (method === 'POST' && url === '/api/blueprint/validate') return await validationReply();
     if (method === 'POST' && url === '/api/blueprint/package') return await packageReply();
     if (method !== 'GET') { unexpected.push(call); throw Error(`Unexpected inert mutation: ${method} ${url}`); }
@@ -118,6 +121,7 @@ function fixture() {
     unexpected.push(call); throw Error(`Unexpected inert read: ${method} ${url}`);
   };
   return { values, storage, calls, unexpected, downloads, blobs, fetch, guideId,
+    importReply: value => { importReply = value; },
     validationReply: value => { validationReply = value; }, packageReply: value => { packageReply = value; } };
 }
 async function mountedApp(t, state, verify) {
@@ -319,5 +323,106 @@ test('Advanced rejects stale team previews after edits, retry or replacement by 
       assert.equal(showsExport(document), false);
     }
     assert.deepEqual(state.downloads, []);
+  });
+});
+
+async function upload(document, text) {
+  const input = document.querySelector('.app-shell input[type="file"][accept="application/json,.json"]');
+  const file = new File([text], 'source.json', { type: 'text/plain' });
+  Object.defineProperty(input, 'files', { configurable: true, value: [file] });
+  await act(async () => {
+    input.dispatchEvent(new document.defaultView.Event('change', { bubbles: true }));
+    await settle();
+  });
+}
+
+async function editSource(document, source) {
+  const editor = document.querySelector('textarea[aria-label="Blueprint JSON"]');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(document.defaultView.HTMLTextAreaElement.prototype, 'value').set.call(editor, source);
+    editor.dispatchEvent(new document.defaultView.Event('input', { bubbles: true }));
+    await settle();
+  });
+}
+
+test('Advanced sends the exact uploaded bytes and editor JSON so duplicate fields reach the validator', async t => {
+  const state = fixture();
+  await mountedApp(t, state, async ({ document }) => {
+    await enterAdvanced(document);
+    const raw = '{\r\n  "project": {"slug":"café 🚀", "slug":"last"}, "requirements": {}, "requirements": {}\r\n}\r\n';
+    const received = [];
+    state.importReply(options => {
+      received.push(options);
+      return jsonResponse({ detail: 'Duplicate fields rejected.' }, 422);
+    });
+    await upload(document, raw);
+    assert.equal(received.length, 1);
+    assert.equal(received[0].headers['Content-Type'], 'application/json');
+    assert.deepEqual(Buffer.from(await received[0].body.arrayBuffer()), Buffer.from(raw));
+    assert.match(alerts(document), /Duplicate fields rejected/);
+    await click(document, 'Source');
+    const editorText = raw.replaceAll('\r\n', '\n');
+    await editSource(document, editorText);
+    await click(document, 'Apply blueprint');
+    assert.equal(received.length, 2);
+    assert.equal(received[1].body, editorText);
+    assert.equal(received[1].headers['Content-Type'], 'application/json');
+    assert.match(document.querySelector('[aria-label="Blueprint source"]').textContent, /Duplicate fields rejected/);
+    assert.deepEqual(JSON.parse(state.values.get(DRAFT_KEY)), plan());
+  });
+});
+
+test('a superseded import cannot apply a blueprint or report an error to a new owner or draft', async t => {
+  const state = fixture();
+  await mountedApp(t, state, async ({ document, finish }) => {
+    const original = plan(), obsolete = plan(), latest = plan();
+    obsolete.project.name = 'Old import';
+    latest.project.name = 'Later import';
+    await enterAdvanced(document);
+    for (const scenario of ['editor', 'edit', 'import']) {
+      for (const failed of [false, true]) {
+        const waiting = deferred();
+        state.importReply((options, body) => body.project.name === obsolete.project.name
+          ? waiting.promise : jsonResponse({ blueprint: body }));
+        await upload(document, JSON.stringify(obsolete));
+        if (scenario === 'editor') await newIdenticalOwner(document);
+        if (scenario === 'edit') {
+          await act(async () => {
+            document.querySelector('button[aria-label="Linux machine"]').click();
+            await settle();
+          });
+          await act(async () => {
+            document.querySelector('button[aria-label="Undo last change"]').click();
+            await settle();
+          });
+        }
+        if (scenario === 'import') await upload(document, JSON.stringify(latest));
+        await finish(waiting, failed ? jsonResponse({ detail: 'Old import refusal.' }, 422)
+          : jsonResponse({ blueprint: obsolete }));
+        assert.equal(alerts(document), '');
+        assert.deepEqual(JSON.parse(state.values.get(DRAFT_KEY)), scenario === 'import' ? latest : original);
+      }
+    }
+  });
+});
+
+test('editing or dismissing the JSON source retires a pending import', async t => {
+  const state = fixture();
+  await mountedApp(t, state, async ({ document, finish }) => {
+    await enterAdvanced(document);
+    const obsolete = plan();
+    obsolete.project.name = 'Old JSON';
+    await click(document, 'Source');
+    for (const scenario of ['edit', 'close']) {
+      const waiting = deferred();
+      state.importReply(() => waiting.promise);
+      await editSource(document, JSON.stringify(obsolete));
+      await click(document, 'Apply blueprint');
+      if (scenario === 'edit') await editSource(document, JSON.stringify(plan()));
+      else await click(document, 'Cancel');
+      await finish(waiting, jsonResponse({ blueprint: obsolete }));
+      assert.deepEqual(JSON.parse(state.values.get(DRAFT_KEY)), plan());
+      assert.equal(!!document.querySelector('[aria-label="Blueprint source"]'), scenario === 'edit');
+    }
   });
 });

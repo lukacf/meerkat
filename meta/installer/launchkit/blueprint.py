@@ -1,6 +1,7 @@
 """Versioned deployment blueprints: desired product policy, not runtime state."""
 from __future__ import annotations
 
+import json
 import re
 from typing import Literal
 from urllib.parse import parse_qsl, urlsplit
@@ -55,6 +56,21 @@ def validate_query_credentials(query):
     for key, value in parse_qsl(query, keep_blank_values=True):
         if CREDENTIAL_NAME.search(key) or key.lower() == "key":
             validate_credential_value(value)
+
+
+def _unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate Blueprint fields are ambiguous.")
+    return fields
+
+
+def parse_blueprint_json(data: bytes) -> dict:
+    """Preserve the reviewed declaration by rejecting duplicate keys at every depth."""
+    value = json.loads(data, object_pairs_hook=_unique_fields)
+    if not isinstance(value, dict):
+        raise ValueError("Expected a Blueprint object.")
+    return value
 
 
 class MCPGrant(StrictModel):

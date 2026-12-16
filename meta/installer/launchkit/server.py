@@ -1970,8 +1970,13 @@ async def blueprint_package(value: dict):
 
 
 @app.post("/api/blueprint/import")
-async def import_blueprint(value: dict):
-    from .blueprint import from_v1
+async def import_blueprint(request: Request, value: dict):
+    from .blueprint import from_v1, parse_blueprint_json
+    # FastAPI validates the object shape but its JSON decoder collapses duplicate keys.
+    try:
+        value = parse_blueprint_json(await request.body())
+    except (ValueError, RecursionError):
+        raise HTTPException(422, "Blueprint must be a JSON object with unique fields.") from None
     warnings = []
     if value.get("schema_version") == 1:
         try:

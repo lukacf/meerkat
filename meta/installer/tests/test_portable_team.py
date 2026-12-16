@@ -148,6 +148,18 @@ def test_revalidate_in_memory_edits(plan):
         export_team(spec)
 
 
+@pytest.mark.parametrize("key", ["requirements", "needs", "resource"])
+def test_browser_import_rejects_ambiguous_blueprint(key):
+    from fastapi.testclient import TestClient
+    from launchkit.server import app
+
+    client = TestClient(app)
+    raw = EXAMPLE.read_text().replace(f'"{key}":', f'"{key}": null, "{key}":', 1)
+    response = client.post("/api/blueprint/import", content=raw, headers={"content-type": "application/json"})
+    assert response.status_code == 422
+    assert "unique fields" in response.json()["detail"]
+
+
 def test_duplicate_fields_cannot_discard_requirements(tmp_path):
     path = tmp_path / "duplicate.json"
     path.write_text(EXAMPLE.read_text().replace('"requirements":', '"requirements": {}, "requirements":'))

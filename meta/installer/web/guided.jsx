@@ -1771,10 +1771,9 @@ export function GuidedSetup({
       !latestLifecycle.current?.flags?.packageBusy && latestState.current?.operation?.status !== "running";
     setConfigError("");
     try {
-      const candidate = JSON.parse(editor.draft);
       const checked = await request("/api/blueprint/import", {
         method: "POST",
-        body: candidate,
+        jsonSource: editor.draft,
       });
       if (!current()) return;
       const feedback = manualFeedback(editor.base, checked.blueprint);

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import sys
 
-from .blueprint import Blueprint
+from .blueprint import Blueprint, parse_blueprint_json
 from .capability_requirements import compile_requirements
 from .compiler import _fixed_roster, _render_mob_toml
 
@@ -37,20 +37,13 @@ def export_team(value: Blueprint | dict) -> bytes:
     return (json.dumps(team, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode("utf-8")
 
 
-def _unique_fields(pairs):
-    fields = dict(pairs)
-    if len(fields) != len(pairs):
-        raise ValueError("Duplicate Blueprint fields are ambiguous.")
-    return fields
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("blueprint", type=Path)
     args = parser.parse_args()
     try:
-        data = export_team(json.loads(args.blueprint.read_bytes(), object_pairs_hook=_unique_fields))
-    except (OSError, ValueError) as error:
+        data = export_team(parse_blueprint_json(args.blueprint.read_bytes()))
+    except (OSError, ValueError, RecursionError) as error:
         parser.error(str(error))
     sys.stdout.buffer.write(data)
 

@@ -292,7 +292,9 @@ export function requestBlob(url, options = {}) {
 }
 async function requestBody(url, options, decode) {
   // Reads may opt into a deadline. Mutating requests retain their normal lifecycle.
-  const { timeoutMs, stillCurrent, ...fetchOptions } = options;
+  // Preserve uploaded files and editor text verbatim so the server can
+  // reject duplicate JSON keys before converting a document to an object.
+  const { timeoutMs, stillCurrent, jsonSource, ...fetchOptions } = options;
   const timed = Number.isFinite(timeoutMs) && timeoutMs > 0;
   const controller = timed ? new AbortController() : null;
   const signal = fetchOptions.signal;
@@ -313,12 +315,12 @@ async function requestBody(url, options, decode) {
   const read = async () => {
     const result = await fetch(
       url,
-      fetchOptions.body
+      jsonSource !== undefined || fetchOptions.body
         ? {
             ...fetchOptions,
             ...(controller ? { signal: controller.signal } : {}),
             headers: { "Content-Type": "application/json", ...fetchOptions.headers },
-            body: JSON.stringify(fetchOptions.body),
+            body: jsonSource ?? JSON.stringify(fetchOptions.body),
           }
         : controller ? { ...fetchOptions, signal: controller.signal } : fetchOptions,
     );

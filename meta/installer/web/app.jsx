@@ -297,7 +297,7 @@ export function App() {
   const latest = useRef(bp),
     fileInput = useRef(null);
   const advancedOwner = useRef(null), guidedBlueprint = useRef(null);
-  const activeReview = useRef(null);
+  const activeReview = useRef(null), activeImport = useRef(null);
   const startup = useRef({ mounted: false, sequence: 0, pending: null });
   const draftStorage = useRef(null);
   latest.current = bp;
@@ -336,7 +336,7 @@ export function App() {
         catch { throw new Error("The saved draft is not valid JSON. Download a copy to recover it, or explicitly replace this browser's draft."); }
         if (!saved || saved.schema_version !== 2)
           throw new Error("This saved draft uses an unsupported format. Download a copy to recover it, or explicitly replace this browser's draft.");
-        draft = (await request("/api/blueprint/import", { method: "POST", body: saved, timeoutMs: 30000 })).blueprint;
+        draft = (await request("/api/blueprint/import", { method: "POST", jsonSource: raw, timeoutMs: 30000 })).blueprint;
         if (!current()) return;
       }
       if (storage && storage.getItem(DRAFT_KEY) !== raw)
@@ -437,6 +437,7 @@ export function App() {
     const next =
       typeof nextOrFn === "function" ? nextOrFn(clone(current)) : nextOrFn;
     if (JSON.stringify(current) === JSON.stringify(next)) return;
+    activeImport.current = null;
     setHistory((h) => [...h.slice(-39), current]);
     setFuture([]);
     setBp(next);
@@ -487,12 +488,14 @@ export function App() {
   }
   function undo() {
     if (!history.length) return;
+    activeImport.current = null;
     setFuture((f) => [latest.current, ...f]);
     setBp(history.at(-1));
     setHistory((h) => h.slice(0, -1));
   }
   function redo() {
     if (!future.length) return;
+    activeImport.current = null;
     setHistory((h) => [...h, latest.current]);
     setBp(future[0]);
     setFuture((f) => f.slice(1));
@@ -590,22 +593,33 @@ export function App() {
       if (current()) setError(e.message);
     }
   }
-  async function importFile(event) {
+  async function importBlueprint(source, apply, reportError) {
+    const owner = advancedOwner.current, draft = latest.current;
+    if (!owner) return;
+    const ticket = {};
+    activeImport.current = ticket;
+    const current = () => startup.current.mounted && activeImport.current === ticket &&
+      advancedOwner.current === owner && latest.current === draft;
+    try {
+      if (source.size > 500000)
+        throw new Error("Choose a blueprint smaller than 500 KB.");
+      const result = await request("/api/blueprint/import", { method: "POST", jsonSource: source });
+      if (current()) apply(result.blueprint);
+    } catch (e) {
+      if (current()) reportError(e.message);
+    } finally {
+      if (activeImport.current === ticket) activeImport.current = null;
+    }
+  }
+  function importFile(event) {
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file) return;
-    try {
-      if (file.size > 500000)
-        throw new Error("Choose a blueprint smaller than 500 KB.");
-      const result = await request("/api/blueprint/import", {
-        method: "POST",
-        body: JSON.parse(await file.text()),
-      });
-      update(result.blueprint);
+    setError("");
+    return importBlueprint(file, (next) => {
+      update(next);
       notify("Blueprint imported.");
-    } catch (e) {
-      setError(e.message);
-    }
+    }, setError);
   }
   async function sendArchitect(message) {
     if (!message.trim() || architectBusy) return;
@@ -1051,6 +1065,7 @@ export function App() {
                 blueprint: clone(bp),
               });
               advancedOwner.current = null;
+              activeImport.current = null;
               activeReview.current = null;
               setValidating(false);
               setValidation(null);
@@ -1263,12 +1278,16 @@ export function App() {
         {modal?.type === "json" && (
           <JsonModal
             bp={bp}
-            onClose={() => setModal(null)}
-            onApply={(next) => {
+            onEdit={() => { activeImport.current = null; }}
+            onClose={() => {
+              activeImport.current = null;
+              setModal(null);
+            }}
+            onApply={(source, reportError) => importBlueprint(source, (next) => {
               update(next);
               setModal(null);
               notify("Blueprint updated.");
-            }}
+            }, reportError)}
           />
         )}
         {modal?.type === "edges" && (
@@ -3399,7 +3418,7 @@ function ProjectModal({ bp, onApply, onClose }) {
     </Modal>
   );
 }
-function JsonModal({ bp, onApply, onClose }) {
+function JsonModal({ bp, onApply, onEdit, onClose }) {
   const [raw, setRaw] = useState(JSON.stringify(bp, null, 2)),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
@@ -3407,16 +3426,7 @@ function JsonModal({ bp, onApply, onClose }) {
     setBusy(true);
     setError("");
     try {
-      onApply(
-        (
-          await request("/api/blueprint/import", {
-            method: "POST",
-            body: JSON.parse(raw),
-          })
-        ).blueprint,
-      );
-    } catch (e) {
-      setError(e.message);
+      await onApply(raw, setError);
     } finally {
       setBusy(false);
     }
@@ -3434,7 +3444,10 @@ function JsonModal({ bp, onApply, onClose }) {
           className="json-editor"
           rows={24}
           value={raw}
-          onChange={(e) => setRaw(e.target.value)}
+          onChange={(e) => {
+            onEdit();
+            setRaw(e.target.value);
+          }}
         />
         {error && <div className="notice amber">{error}</div>}
       </div>

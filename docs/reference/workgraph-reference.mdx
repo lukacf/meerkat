@@ -3305,6 +3305,24 @@ It includes inherited rulings that affect the work and preserves their
 A match can be a rejection. An empty result gives no permission to act.
 Read again through the service before relying on a previous result.
 
+### Look up a past decision
+
+If you have a ruling ID, use `snapshot.ruling_by_id(&ruling_id)` on a fresh
+readback. It returns the original row even when another ruling has replaced
+it. A missing or repeated ID returns `None`.
+
+For example, one agent declined a migration on Friday and its successor
+approved it on Monday. Look up Friday's ID to see who declined
+(`ruling.decider`), when (`ruled_at`), the grant recorded at that time
+(`grant`), the exact statement and any exceptions. Follow `superseded_by`
+separately to inspect Monday's approval. For an inherited ruling, the
+proposal belongs to the parent responsibility and may be absent from this
+readback.
+
+A statement may give a reason. If it doesn't, leave the reason unknown.
+The decision alone cannot establish who executed the migration or which
+ruling they relied on. Looking up history grants no permission to act.
+
 ### Cite the instruction behind a decision
 
 A Rust host can propose a current, applied session instruction using

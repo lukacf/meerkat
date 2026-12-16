@@ -34,6 +34,7 @@ import {
   parseWorkRegisterReadback,
   parseWorkRegisterRefusal,
   workRegisterRefusal,
+  workRulingById,
 } from "../dist/index.js";
 
 const INCARNATION = "0190a7c8-1111-4222-8333-444455556666";
@@ -314,6 +315,51 @@ describe("the register read", () => {
     assert.deepEqual(operativeWorkRulings(snapshot, { ...action, topic: "release" }), []);
     delete data.operative;
     assert.deepEqual(operativeWorkRulings(parseWorkRegisterReadback(data), action), []);
+  });
+
+  it("looks up the original ruling with its actor, grant and terms at commit", () => {
+    const data = readback();
+    const original = data.superseded[0].ruling;
+    original.decider = actor("chair", 4);
+    original.grant.reference = "grant-previous-chair";
+    const snapshot = parseWorkRegisterReadback(structuredClone(data));
+
+    assert.deepEqual(workRulingById(snapshot, FIRST_RULING_ID), data.superseded[0]);
+    assert.deepEqual(workRulingById(snapshot, SECOND_RULING_ID), data.operative[0]);
+    assert.equal(workRulingById(snapshot, FIRST_RULING_ID + " "), undefined);
+    delete snapshot.superseded;
+    assert.equal(workRulingById(snapshot, FIRST_RULING_ID), undefined);
+  });
+
+  for (const state of ["operative", "superseded"]) {
+    it(`keeps the origin and work-specific exception of an inherited ${state} rejection`, () => {
+      const data = readback();
+      data.responsibility.parent = PARENT_RESPONSIBILITY_ID;
+      data.responsibility.delegated_by = actor("director", 2);
+      delete data.proposals;
+      for (const row of [data.superseded[0], data.operative[0]]) {
+        row.inherited_from = PARENT_RESPONSIBILITY_ID;
+        row.ruling.responsibility = PARENT_RESPONSIBILITY_ID;
+        row.ruling.exceptions[0].work = WORK_ID;
+      }
+      const inherited = data[state][0];
+      inherited.ruling.verdict = "rejected";
+      inherited.ruling.statement = "Do not cut the release.";
+      inherited.ruling.exceptions[0].text = "The notes may still ship.";
+      const snapshot = parseWorkRegisterReadback(structuredClone(data));
+
+      assert.deepEqual(workRulingById(snapshot, inherited.ruling.id), inherited);
+    });
+  }
+
+  it("returns no ruling for duplicate IDs within or across lists", () => {
+    const data = fullerReadback();
+    assert.equal(workRulingById(parseWorkRegisterReadback(data), SECOND_RULING_ID), undefined);
+    data.operative[1].ruling.id = FIRST_RULING_ID;
+    assert.equal(workRulingById(parseWorkRegisterReadback(data), FIRST_RULING_ID), undefined);
+    delete data.operative;
+    data.superseded.push(structuredClone(data.superseded[0]));
+    assert.equal(workRulingById(parseWorkRegisterReadback(data), FIRST_RULING_ID), undefined);
   });
 
   it("every part the schema names is read", () => {

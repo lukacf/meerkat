@@ -43,6 +43,10 @@ them.
   save a wait reason and resume condition alongside an item's targets.
 - Hosts can set a default duration for new claims and an interval for
   reviewing claims without recent progress. Existing claims keep their terms.
+- Rust, Python and TypeScript can find rulings for a work item and topic
+  and look up the original decision by ID after a replacement. Rust hosts
+  can attach a verified ruling reference to an applied session instruction
+  in a model request.
 - WorkGraph supports atomic consolidation, supersession and cancellation of
   a reviewed group, with revision checks and an operator receipt. Memory
   and SQLite retain the receipt. SQLite uses a separate

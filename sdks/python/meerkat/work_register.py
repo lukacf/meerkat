@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+from itertools import chain
 from typing import Any, cast
 
 from .generated.types import (
@@ -383,6 +384,24 @@ def operative_work_rulings(
         for row in snapshot.operative or ()
         if work_id in row.ruling.affects and topic in row.ruling.scope
     ]
+
+
+def work_ruling_by_id(
+    snapshot: WorkRegisterReadback, ruling_id: str
+) -> WorkRulingRead | None:
+    """Find a decision by exact ID in a fresh, authorized register read.
+
+    Return the recorded row, including inherited and superseded rulings,
+    or ``None`` if the ID is missing or appears more than once. This history
+    lookup never follows a replacement and gives no permission to act.
+    """
+    found: WorkRulingRead | None = None
+    for row in chain(snapshot.operative or (), snapshot.superseded or ()):
+        if row.ruling.id == ruling_id:
+            if found is not None:
+                return None
+            found = row
+    return found
 
 
 def parse_work_register_readback(value: Any) -> WorkRegisterReadback:

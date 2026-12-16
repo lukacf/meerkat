@@ -77,6 +77,7 @@ from .work_register import (
     parse_work_register_readback,
     parse_work_register_refusal,
     work_register_refusal,
+    work_ruling_by_id,
 )
 from .streaming import EventStream, EventSubscription
 from .tools import RequesterPrincipal, ToolCallDedupeKey, ToolCallRequester
@@ -755,6 +756,7 @@ __all__ = [
     "parse_work_register_readback",
     "parse_work_register_refusal",
     "work_register_refusal",
+    "work_ruling_by_id",
     # Operator instructions
     "InstructionAdvisoryUnknown",
     "InstructionTarget",

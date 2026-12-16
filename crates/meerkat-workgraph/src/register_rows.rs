@@ -2337,6 +2337,8 @@ async fn a_consulted_voice_does_not_rule_a_replaced_ruling_stays_and_a_successor
     );
     assert_eq!(found.superseded.len(), 1);
     assert_eq!(found.superseded[0].ruling, expected);
+    assert_eq!(found.ruling_by_id(&first_ruling), found.superseded.first());
+    assert_eq!(found.ruling_by_id(&second_ruling), found.operative.first());
     assert_eq!(found.delegated.len(), 1);
     assert_eq!(found.delegated[0].work, migration);
     assert_eq!(
@@ -2400,6 +2402,81 @@ async fn a_consulted_voice_does_not_rule_a_replaced_ruling_stays_and_a_successor
             .collect::<Vec<_>>(),
         vec![(first_ruling, Some(id))]
     );
+}
+
+async fn ruling_by_id_keeps_the_original_decider_after_replacement(kind: StoreKind) {
+    let mut seated = Seated::on(kind).await;
+    let work = seated.migration.id.clone();
+    let cut = || scope(&["release.cut"]);
+    let propose = |id, version| {
+        WorkRegisterInput::propose(id, version, cut(), "Ship the migration?")
+            .affecting(vec![work.clone()])
+    };
+    let first = seated.liaison(propose).await.proposal_id.unwrap();
+    // A principal issued the grant after binding. The agent made the decision.
+    seated.rig.host.revoke_grants();
+    seated
+        .rig
+        .host
+        .grant_as(party("chair", 5), &seated.plan.id, cut(), renewed_grant());
+    let exception = WorkRulingException::about(work.clone(), "Hotfixes still ship.");
+    let statement = "Wait for the migration.\nCheck again on Friday.";
+    let original = seated
+        .by("chair", 5, |id, version| {
+            WorkRegisterInput::rule(id, version, first, WorkVerdict::Rejected, statement)
+                .with_exception(exception.clone())
+        })
+        .await
+        .ruling_id
+        .unwrap();
+
+    seated.rig.host.revoke_grants();
+    seated.rig.host.seat("chair", 6);
+    seated
+        .rig
+        .host
+        .grant(party("chair", 6), &seated.plan.id, cut());
+    seated
+        .liaison(|id, version| WorkRegisterInput::bind_decider(id, version, to("chair"), cut()))
+        .await;
+    let second = seated.liaison(propose).await.proposal_id.unwrap();
+    let replacement = seated
+        .by("chair", 6, |id, version| {
+            WorkRegisterInput::rule(id, version, second, WorkVerdict::Approved, "Ship now.")
+                .superseding(original.clone())
+        })
+        .await
+        .ruling_id
+        .unwrap();
+
+    seated.rig.host.revoke_grants();
+    seated.rig.reopen();
+    let mut child = seated
+        .rig
+        .as_actor("worker", 4)
+        .readback_for_work(&work)
+        .await
+        .unwrap();
+    let old = child.ruling_by_id(&original).unwrap();
+    assert_eq!(old.inherited_from, Some(seated.responsibility));
+    assert_eq!(old.ruling.state, WorkRulingState::Superseded);
+    assert_eq!(old.ruling.superseded_by.as_ref(), Some(&replacement));
+    assert_eq!(old.ruling.decider, actor("chair", 5).record());
+    assert_eq!(old.ruling.grant, renewed_grant());
+    assert_eq!(old.ruling.verdict, WorkVerdict::Rejected);
+    assert_eq!(old.ruling.statement, statement);
+    assert_eq!(old.ruling.exceptions, [exception]);
+    let current = child.ruling_by_id(&replacement).unwrap();
+    assert_eq!(current.ruling.decider, actor("chair", 6).record());
+    assert_eq!(current.ruling.supersedes.as_ref(), Some(&original));
+    assert_eq!(child.ruling_by_id(&WorkRulingId::generated()), None);
+
+    // A malformed snapshot cannot resolve a repeated id, even across lists.
+    child.operative.push(child.superseded[0].clone());
+    assert_eq!(child.ruling_by_id(&original), None);
+    assert_eq!(child.ruling_by_id(&replacement), child.operative.first());
+    child.superseded.push(child.operative.pop().unwrap());
+    assert_eq!(child.ruling_by_id(&original), None);
 }
 
 /// A ruling stands on the grant as the host holds it at the commit: a
@@ -6204,6 +6281,7 @@ register_rows!(
     operator_instruction_citation_never_substitutes_a_paraphrase,
     operator_instruction_citation_requires_principal_and_current_reader,
     a_consulted_voice_does_not_rule_a_replaced_ruling_stays_and_a_successor_reads_what_stands,
+    ruling_by_id_keeps_the_original_decider_after_replacement,
     a_ruling_is_written_only_while_the_host_still_gives_the_grant,
     a_repeated_key_is_the_first_receipt_and_a_stale_version_is_refused,
     a_stored_proposal_that_is_no_machine_state_faults_every_input_on_it,

@@ -37,6 +37,7 @@ from meerkat import (
     parse_work_register_refusal,
     work_register,
     work_register_refusal,
+    work_ruling_by_id,
 )
 
 INCARNATION = "0190a7c8-1111-4222-8333-444455556666"
@@ -357,6 +358,100 @@ def test_action_query_keeps_scope_and_inherited_rejections() -> None:
     del data["operative"]
     assert not operative_work_rulings(
         parse_work_register_readback(data), work_id=WORK_ID, topic="release.cut"
+    )
+
+
+def test_history_keeps_the_superseded_decision_and_its_original_grant() -> None:
+    data = readback()
+    original = data["superseded"][0]["ruling"]
+    original["decider"] = actor("chair", 4)
+    original["grant"]["reference"] = "grant-previous-chair"
+    snapshot = parse_work_register_readback(data)
+    assert snapshot.superseded and snapshot.operative
+
+    row = work_ruling_by_id(snapshot, FIRST_RULING_ID)
+    assert row is snapshot.superseded[0]
+    assert row.ruling.superseded_by == SECOND_RULING_ID
+    assert row.ruling.decider == WorkActorRecord(
+        party=member_party("chair", 4), source="mob_member"
+    )
+    assert row.ruling.grant == WorkDecisionGrant(
+        reference="grant-previous-chair", source=grant()["source"]
+    )
+    assert row.ruling.statement == "Cut on Friday."
+    assert row.ruling.exceptions == [
+        WorkRulingException(text="Not while the audit is open.")
+    ]
+    assert work_ruling_by_id(snapshot, SECOND_RULING_ID) is snapshot.operative[0]
+    assert (
+        operative_work_rulings(snapshot, work_id=WORK_ID, topic="release.cut")
+        == snapshot.operative
+    )
+
+
+@pytest.mark.parametrize(
+    ("state", "ruling_id", "proposal_id"),
+    [
+        ("operative", SECOND_RULING_ID, SECOND_PROPOSAL_ID),
+        ("superseded", FIRST_RULING_ID, FIRST_PROPOSAL_ID),
+    ],
+)
+def test_history_keeps_inherited_rejections(
+    state: str, ruling_id: str, proposal_id: str
+) -> None:
+    data = readback()
+    data["responsibility"]["parent"] = PARENT_RESPONSIBILITY_ID
+    data["responsibility"]["delegated_by"] = actor("director", 2)
+    del data["proposals"]
+    for inherited in (data["operative"][0], data["superseded"][0]):
+        inherited["inherited_from"] = PARENT_RESPONSIBILITY_ID
+        inherited["ruling"]["responsibility"] = PARENT_RESPONSIBILITY_ID
+        for exception in inherited["ruling"]["exceptions"]:
+            exception["work"] = WORK_ID
+    data[state][0]["ruling"].update(
+        verdict="rejected",
+        statement="Reject the release cut while the audit is open.",
+        exceptions=[{"work": WORK_ID, "text": "Security fixes may still ship."}],
+    )
+    snapshot = parse_work_register_readback(data)
+    row = work_ruling_by_id(snapshot, ruling_id)
+    assert row is not None
+    assert row.inherited_from == PARENT_RESPONSIBILITY_ID
+    assert row.ruling.responsibility == PARENT_RESPONSIBILITY_ID
+    assert row.ruling.proposal == proposal_id
+    assert row.ruling.state == state
+    assert row.ruling.verdict == "rejected"
+    assert row.ruling.statement == "Reject the release cut while the audit is open."
+    assert row.ruling.exceptions == [
+        WorkRulingException(work=WORK_ID, text="Security fixes may still ship.")
+    ]
+
+
+def test_history_requires_the_exact_row_even_when_another_ruling_names_it() -> None:
+    data = readback()
+    del data["superseded"]
+    snapshot = parse_work_register_readback(data)
+    assert work_ruling_by_id(snapshot, FIRST_RULING_ID) is None
+    assert work_ruling_by_id(snapshot, SECOND_RULING_ID[:-1]) is None
+    del data["operative"]
+    assert (
+        work_ruling_by_id(parse_work_register_readback(data), SECOND_RULING_ID) is None
+    )
+
+
+@pytest.mark.parametrize("state", ["operative", "superseded"])
+def test_history_refuses_duplicate_ids_within_a_list(state: str) -> None:
+    data = readback()
+    data[state].append(copy.deepcopy(data[state][0]))
+    snapshot = parse_work_register_readback(data)
+    assert work_ruling_by_id(snapshot, data[state][0]["ruling"]["id"]) is None
+
+
+def test_history_refuses_duplicate_ids_across_lists() -> None:
+    data = readback()
+    data["superseded"][0]["ruling"]["id"] = SECOND_RULING_ID
+    assert (
+        work_ruling_by_id(parse_work_register_readback(data), SECOND_RULING_ID) is None
     )
 
 

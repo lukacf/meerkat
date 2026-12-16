@@ -1675,6 +1675,22 @@ pub struct WorkRegisterReadback {
 }
 
 impl WorkRegisterReadback {
+    /// The exact ruling visible in this snapshot, including inherited,
+    /// rejected and superseded rulings. Returns `None` if the id is missing
+    /// or appears more than once across the two lists.
+    ///
+    /// This never follows a replacement. The recorded decider and grant
+    /// describe the commit and confer no permission to act.
+    pub fn ruling_by_id(&self, id: &WorkRulingId) -> Option<&WorkRulingRead> {
+        let mut matches = self
+            .operative
+            .iter()
+            .chain(&self.superseded)
+            .filter(|row| &row.ruling.id == id);
+        let ruling = matches.next()?;
+        matches.next().is_none().then_some(ruling)
+    }
+
     /// The operative rulings that explicitly affect `work` and name `topic`,
     /// in readback order. Each row keeps its exceptions and inheritance.
     /// A ruling can reject the action. An empty result grants no permission.

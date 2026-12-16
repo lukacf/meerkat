@@ -306,6 +306,26 @@ export function operativeWorkRulings(
 }
 
 /**
+ * Find the unique ruling with this exact ID in an authorized snapshot.
+ * Returns the recorded row without following replacements, or undefined
+ * for a missing or ambiguous ID. This history gives no permission to act.
+ */
+export function workRulingById(
+  snapshot: WorkRegisterReadback,
+  rulingId: string,
+): WorkRulingRead | undefined {
+  let match: WorkRulingRead | undefined;
+  for (const rows of [snapshot.operative, snapshot.superseded]) {
+    for (const row of rows ?? []) {
+      if (row.ruling.id !== rulingId) continue;
+      if (match) return undefined;
+      match = row;
+    }
+  }
+  return match;
+}
+
+/**
  * Read what a party reads of one responsibility, from its wire form.
  *
  * Throws `MeerkatError` (`INVALID_RESPONSE`) on a missing or mistyped field,

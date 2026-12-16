@@ -527,6 +527,7 @@ export {
   parseWorkRegisterReadback,
   parseWorkRegisterRefusal,
   workRegisterRefusal,
+  workRulingById,
 } from "./work-register.js";
 export type {
   WireWorkRegisterRefusal,

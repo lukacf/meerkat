@@ -26,7 +26,8 @@ fn name(s: &str, max: usize) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
 }
 
-fn member_identity(s: &str) -> bool {
+/// Whether the supplied name has the shape of a fixed Forge roster identity.
+pub fn valid_member_identity(s: &str) -> bool {
     s.len() <= 61
         && s.split_once(':').is_some_and(|(class, key)| {
             name(class, 40)
@@ -179,7 +180,7 @@ impl ReadPlan {
                 if row.review != requestable
                     || row.role != ExportRole::ServiceConnector
                     || row.effect == DeclaredEffect::Unknown
-                    || !member_identity(row.member.as_str())
+                    || !valid_member_identity(row.member.as_str())
                     || !op.contains('.')
                     || !op.split('.').all(|part| name(part, 192))
                     || !name(row.resource.as_str(), 80)
@@ -228,6 +229,24 @@ impl ReadPlan {
             project: plan.project,
             members,
         })
+    }
+
+    /// Exact identities with declarations, for matching against a trusted roster.
+    pub fn members(&self) -> impl Iterator<Item = &str> {
+        self.members.keys().map(Id::as_str)
+    }
+
+    /// Check the entire declaration before starting a read-only team.
+    pub fn validate_reads(&self) -> Result<(), PlanError> {
+        if self
+            .members
+            .values()
+            .flat_map(|m| m.scopes.values())
+            .any(|row| row.effect != DeclaredEffect::Read)
+        {
+            return Err(PlanError::UnsupportedOperation);
+        }
+        Ok(())
     }
 
     /// Resolve only this host-selected member for this session. A member

@@ -11,7 +11,7 @@
 //! Core review and the live owner again, even after publication.
 
 mod requirements;
-pub use requirements::{PlanError, ReadIntent, ReadPlan, ReadResolver};
+pub use requirements::{PlanError, ReadIntent, ReadPlan, ReadResolver, valid_member_identity};
 
 pub use crate::binding::ServiceAccess;
 use async_trait::async_trait;
@@ -163,6 +163,15 @@ impl Entry {
         if !self.owner.permits(context) {
             return None;
         }
+        // Coalesce before consulting the adapter. A pending review can
+        // become bound while a concurrent caller observes the old revision.
+        // Only replace a stale binding we actually saw before that lookup.
+        let observed = match self.projection.lock().ok()?.as_ref() {
+            Some(old) if !old.belongs_to(context) => return None,
+            Some(old @ (Slot::Pending(_) | Slot::Denied(_))) => return Some(old.clone()),
+            Some(Slot::Bound(p, _)) => Some(p.id),
+            None => None,
+        };
         let revision = self.owner.current_revision();
         let mut slot = self.projection.lock().ok()?;
         match slot.as_ref() {
@@ -170,7 +179,10 @@ impl Entry {
             Some(Slot::Bound(existing, _)) if revision == Some(existing.revision) => {
                 return slot.clone();
             }
-            Some(Slot::Bound(existing, _)) if revision.is_some_and(|r| r < existing.revision) => {
+            Some(Slot::Bound(existing, _))
+                if observed != Some(existing.id)
+                    || revision.is_some_and(|r| r < existing.revision) =>
+            {
                 return None;
             }
             Some(Slot::Pending(_) | Slot::Denied(_)) => return slot.clone(),

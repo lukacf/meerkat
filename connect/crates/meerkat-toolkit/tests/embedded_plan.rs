@@ -72,6 +72,12 @@ fn a_shared_plan_resolves_only_one_member_and_rebinds_each_session() {
     doc["may_request"][0]["member"] = json!("editor:1");
     doc["may_request"][0]["effect"] = json!("write");
     let plan = parse(&doc).unwrap();
+    assert!(matches!(
+        plan.validate_reads(),
+        Err(PlanError::UnsupportedOperation)
+    ));
+    parse(&example()).unwrap().validate_reads().unwrap();
+    assert_eq!(plan.members().collect::<Vec<_>>(), ["editor:1", MEMBER]);
     for revision in [Some(1), Some(7), None] {
         let host = Host {
             session: SessionId::new(),

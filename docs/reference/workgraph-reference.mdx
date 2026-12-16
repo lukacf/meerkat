@@ -2590,6 +2590,14 @@ of the other WorkGraph tools; a scope other than the graph's own is refused.
   `mob/<mob id>/agent/<member name>`), or
   `{"kind": "counterpart", "exchange": ..., "party_ref": ...}` for the
   declared other side of a host-declared exchange.
+  For a local offer, use the **member name**, not the profile. If the
+  `ops` mob has a member named `intake` with the `reviewer` profile, the
+  `acceptor` is `{"kind":"local","key":{"kind":"agent","id":"mob/ops/agent/intake"}}`.
+  A profile can describe many members and does not select one. Check the
+  name against a roster you may read. If `workgraph_order_offer` returns
+  `authority_not_live`, do not offer again this turn. The refusal does not
+  establish an outage or reveal whether the recipient exists. For
+  `authority_not_known`, retry the same request with the same `input_key`.
 - `subject` is `{"item": {"item_id": ..., "item_revision": ...}}` for a
   transfer (an item you hold, at the revision you read) or
   `{"proposed": {"title": ..., "description": ...}}` for an assign.

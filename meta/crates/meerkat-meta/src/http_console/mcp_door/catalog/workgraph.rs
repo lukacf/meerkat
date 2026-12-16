@@ -221,7 +221,7 @@ fn item_tools() -> Vec<DoorTool> {
             "workgraph_get" => fields = json!({"id":string(),"namespace":string()}),
             "workgraph_events" => {
                 fields =
-                    json!({"after_seq":integer(),"namespace":string(),"all_namespaces":boolean()})
+                    json!({"after_seq":integer(),"namespace":string(),"all_namespaces":boolean()});
             }
             "workgraph_create" | "workgraph_update" => fields["completion_policy"] = policy.clone(),
             "workgraph_attention_reassign" => fields["target"] = target.clone(),
@@ -372,7 +372,7 @@ fn order_tools() -> Vec<DoorTool> {
             "workgraph_order_get" => fields["exchange"] = string(),
             "workgraph_order_list" => {
                 fields["all"] =
-                    json!({"type":"boolean","description":"Operator only. Read across parties."})
+                    json!({"type":"boolean","description":"Operator only. Read across parties."});
             }
             "workgraph_order_pending" => fields["role"] = choices(&["acceptor", "offerer"]),
             "workgraph_order_offer" => {

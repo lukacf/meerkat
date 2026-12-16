@@ -8,7 +8,11 @@ use std::sync::LazyLock;
 use serde_json::{Value, json};
 
 use super::{DoorTool, identity_argument};
-use crate::auth::mcp::Permission::{self, *};
+use crate::auth::mcp::Permission::{
+    self, AccessRead, AgentsManage, AgentsRead, ApprovalsDecide, ApprovalsRead, ConversationsRead,
+    MemoryRead, MemoryWrite, MessagesSend, OperationsRead, SchedulesWrite, TopologyRead,
+    TopologyWrite, WorkgraphRead, WorkgraphWrite,
+};
 
 mod agents;
 mod operations;

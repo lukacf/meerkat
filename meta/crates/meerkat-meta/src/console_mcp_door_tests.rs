@@ -2596,7 +2596,10 @@ async fn streamable_http_rejects_foreign_origins_and_can_answer_with_sse() {
 /// and its exact grants, independent of which subset a fixture advertises.
 #[test]
 fn scoped_inventory_has_valid_schemas_and_no_ambient_writes() {
-    use crate::auth::mcp::Permission::*;
+    use crate::auth::mcp::Permission::{
+        AgentsManage, ApprovalsDecide, MemoryWrite, MessagesSend, SchedulesWrite, TopologyWrite,
+        WorkgraphWrite,
+    };
     let mut names = std::collections::BTreeSet::new();
     let mut methods = std::collections::BTreeSet::new();
     for (tool, method, scopes, changes) in mcp_door::test_catalog() {

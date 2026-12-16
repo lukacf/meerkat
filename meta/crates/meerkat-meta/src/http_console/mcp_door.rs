@@ -234,7 +234,9 @@ fn resume_schedule_arguments() -> (Value, &'static [&'static str]) {
 /// The tools previously available with an ordinary Console credential.
 /// A named token needs every listed permission even on this surface.
 static TOOLS: LazyLock<Vec<DoorTool>> = LazyLock::new(|| {
-    use Permission::*;
+    use Permission::{
+        AgentsRead, ApprovalsRead, ConversationsRead, MessagesSend, SchedulesRead, SchedulesWrite,
+    };
     let make = |name,
                 method,
                 permissions: &'static [Permission],
@@ -613,7 +615,7 @@ pub(super) async fn route(
     if caller_of(&state, &grants, request.headers(), request.uri()).is_none() {
         let (status, body) = super::console_rpc_unauthenticated_response(Value::Null);
         return (status, [(header::WWW_AUTHENTICATE, "Bearer")], body).into_response();
-    };
+    }
     let (mut parts, body) = request.into_parts();
     let Ok(body) = axum::body::to_bytes(body, BODY_LIMIT).await else {
         return (
@@ -658,9 +660,9 @@ pub(super) async fn route(
             "Invalid X-Meerkat-MCP-Areas. Use a comma-separated selection of agents, conversations, workgraph, approvals, schedules, memory, topology, operations or access.").into_response();
     };
     let tools = ConsoleTools {
+        areas,
         state,
         access,
-        areas,
     };
     let protocol = StreamableHttpService::new(
         move || Ok(tools.clone()),

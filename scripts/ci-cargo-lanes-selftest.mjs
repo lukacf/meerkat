@@ -5162,6 +5162,29 @@ if (section()) {
   }
 }
 
+// Connect's default test lane uses the native setup host. Check the embedded
+// library separately, excluding test-only host fixtures. Connect gates its
+// Forge module on the setup feature, so check the root feature set too.
+if (section()) {
+  const tree = spawnSync(
+    join(root, "scripts/repo-cargo"),
+    ["tree", "--locked", "-p", "meerkat-connect", "--no-default-features", "-e", "normal,build", "--prefix", "none", "-f", "{p}|{f}"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(tree.status, 0, `embedded Connect dependency tree: ${tree.stderr}`);
+  assert.match(tree.stdout, /^meerkat-connect .+\|$/m, "embedded Connect enables no setup features");
+  assert.doesNotMatch(tree.stdout, /^(?:meerkat-meta|toolkit-mobkit|meerkat-forge) /m, "embedded Connect builds without Meta or Forge");
+  const meta = spawnSync(
+    join(root, "scripts/repo-cargo"),
+    ["tree", "--locked", "-p", "meerkat-connect", "--no-default-features", "--features", "meta-host", "-e", "normal,build", "--prefix", "none", "-f", "{p}|{f}"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(meta.status, 0, `Meta host dependency tree: ${meta.stderr}`);
+  assert.match(meta.stdout, /^meerkat-connect .+\|meta-host$/m, "only the Meta host feature is enabled");
+  assert.match(meta.stdout, /^meerkat-meta /m, "Meta provides the session hook");
+  assert.doesNotMatch(meta.stdout, /^(?:toolkit-mobkit|meerkat-forge) /m, "Meta host needs no setup adapter");
+}
+
 // The job's runtime check: nextest must list exactly the planned binaries,
 // and no test of theirs may be filtered out by a profile.
 if (section()) {

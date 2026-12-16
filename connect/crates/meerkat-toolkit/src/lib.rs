@@ -6,6 +6,7 @@
 pub mod authority;
 pub mod binding;
 pub mod continuation;
+pub mod embedded;
 pub mod request;
 pub mod setup;
 pub mod work_admission;

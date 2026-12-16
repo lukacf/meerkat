@@ -46,6 +46,66 @@ const FIXTURE_PERSON_SECRET: &str = "console-acceptance-person-secret";
 const FIXTURE_PERSON_ISSUER: &str = "http://127.0.0.1/console-acceptance";
 const FIXTURE_PERSON_AUDIENCE: &str = "console-acceptance";
 
+/// File the same requests as the member tools. Only the test controls
+/// create them. Reading, presenting and deciding use the actual gateway.
+fn hold_review_prompts(runtime: &UnifiedRuntime) -> Value {
+    use meerkat_core::approval::decision::DecisionPrincipalKey;
+    use meerkat_core::{PrincipalKind, PrincipalRef, RunId, TrustDomainId};
+    use meerkat_runtime::alert_user::{AlertUserHold, hold_alert_user};
+    use meerkat_runtime::ask_user::{AskUserHold, hold_ask_user};
+
+    let asker = "router:main";
+    let domain = TrustDomainId::new(format!(
+        "{}console-acceptance",
+        meerkat_meta::identity_creation::REQUESTER_TRUST_DOMAIN_PREFIX
+    ))
+    .expect("fixture trust domain");
+    let principal =
+        PrincipalRef::in_domain(PrincipalKind::SharedAgent, asker, domain).expect("fixture agent");
+    let requester = DecisionPrincipalKey::of(&principal).expect("requester");
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock");
+    let now_ms = u64::try_from(now.as_millis()).expect("fixture time");
+    let timeout = std::time::Duration::from_secs(300);
+    let questions = serde_json::from_value(json!({
+        "title":"Release plan",
+        "questions":[
+            {"id":"day","prompt":"Which day?","choices":[{"id":"mon","label":"Monday"},{"id":"fri","label":"Friday"}]},
+            {"id":"note","prompt":"What should we announce?","allow_free_text":true,
+             "choices":[{"id":"summary","label":"Summary"},{"id":"full","label":"Full report"}]}
+        ]
+    })).expect("fixture questions");
+    let held = hold_ask_user(
+        runtime.decision_owner(),
+        now_ms,
+        AskUserHold {
+            asker: asker.into(),
+            requester: requester.clone(),
+            questions,
+            timeout,
+            run_id: RunId::new(),
+            call_id: "mcp-ask".into(),
+        },
+    )
+    .expect("hold fixture questions");
+    let alert = hold_alert_user(
+        runtime.decision_owner(),
+        now_ms,
+        AlertUserHold {
+            asker: asker.into(),
+            requester,
+            text: "The report is ready.".into(),
+            timeout,
+            run_id: RunId::new(),
+            call_id: "mcp-alert".into(),
+        },
+    )
+    .expect("hold fixture alert");
+    runtime.durable_decisions().notify_work();
+    json!({"question":held.decision_id.as_str(),"alert":alert.decision_id.as_str()})
+}
+
 /// A day-long signed login token of [`FIXTURE_PERSON`].
 fn fixture_person_token() -> Result<String, FixtureError> {
     let now = std::time::SystemTime::now()
@@ -484,6 +544,7 @@ image_generation = {live_images}
         MetaConsoleAggregator::new(store.clone()),
     );
     let approval_runtime = runtime.clone();
+    let review_runtime = runtime.clone();
     let history_runtime = runtime.clone();
     let settle_runtime = runtime.clone();
     let roster_runtime = runtime.clone();
@@ -667,6 +728,10 @@ image_generation = {live_images}
                 Ok(token) => (axum::http::StatusCode::OK, Json(json!({"token": token, "principal": FIXTURE_PERSON}))),
                 Err(error) => (axum::http::StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": error.to_string()}))),
             }
+        }))
+        .route("/review-prompts", post(move || {
+            let runtime = review_runtime.clone();
+            async move { Json(hold_review_prompts(&runtime)) }
         }))
         .route("/approval", post(move |Json(value): Json<Value>| {
             let runtime = approval_runtime.clone();

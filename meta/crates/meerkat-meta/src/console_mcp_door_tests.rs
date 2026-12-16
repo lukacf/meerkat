@@ -2501,6 +2501,51 @@ async fn expiry_is_explicit_and_never_is_not_a_sentinel() {
 }
 
 #[tokio::test]
+async fn scoped_mcp_rechecks_a_bearer_after_reading_the_body() {
+    use tower::ServiceExt as _;
+
+    let app = with_the_door(state());
+    let login = person_token();
+    let grant = create_personal(&app, &login, &["agents_read"], json!({"kind":"never"})).await;
+    let token = grant["token"].as_str().expect("token").to_owned();
+    assert_eq!(pat_status(&app, &token).await, StatusCode::OK);
+
+    // Polling the body happens after initial admission. Revoke at that
+    // precise point, with no delay or scheduling race.
+    let manager = app.clone();
+    let body = axum::body::Body::from_stream(futures::stream::once(async move {
+        let (status, _) = management(
+            &manager,
+            &login,
+            json!({"action":"revoke_named","id":grant["id"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        Ok::<_, std::convert::Infallible>(
+            json!({
+                "jsonrpc":"2.0","id":7,"method":"tools/call",
+                "params":{"name":"meta_list_agents","arguments":{}}
+            })
+            .to_string(),
+        )
+    }));
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(DOOR)
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("MCP-Protocol-Version", REVISION)
+        .body(body)
+        .expect("delayed request");
+    let response = app.clone().oneshot(request).await.expect("response");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
+    assert_eq!(pat_status(&app, &token).await, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn streamable_http_rejects_foreign_origins_and_can_answer_with_sse() {
     use tower::ServiceExt as _;
     let app = with_the_door(state());

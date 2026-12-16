@@ -4120,6 +4120,66 @@ async fn scoped_mcp_memory_reads_cannot_recover_quarantine_through_general_reads
 }
 
 #[tokio::test]
+async fn scoped_mcp_quarantine_review_and_general_memory_edits_are_separate_grants() {
+    use super::mcp_door::test_client::{create_personal, door_answer, tool_answer};
+
+    let memory = tempfile::tempdir().unwrap();
+    let (store, id, hash) = quarantined_record(memory.path()).await;
+    let console = ApprovalConsole::start_with_memory(
+        "mcp-memory-verdicts",
+        enforced(),
+        detached(),
+        None,
+        Some(store),
+    )
+    .await;
+    let app = &console.app;
+    let login = person_token();
+    let issue = |permissions| create_personal(app, &login, permissions, json!({"kind":"never"}));
+    let editor = issue(&["memory_read", "memory_write", "approvals_read"]).await;
+    let reviewer = issue(&["memory_read", "approvals_read", "approvals_decide"]).await;
+    let mut args = quarantine_release(&id, &hash);
+    args["verdict"] = json!("tombstone");
+    for (token, name, arguments) in [
+        (&editor, "meta_review_memory", args.clone()),
+        (
+            &reviewer,
+            "meta_forget_memory",
+            json!({"identity":"writer","memory_id":id}),
+        ),
+    ] {
+        let refusal = door_answer(
+            app,
+            token["token"].as_str(),
+            "tools/call",
+            json!({"name":name,"arguments":arguments}),
+        )
+        .await;
+        assert_eq!(refusal["error"]["data"]["kind"], "token_scope");
+    }
+    let bearer = reviewer["token"].as_str();
+    for outcome in ["tombstoned", "already_tombstoned"] {
+        let result = tool_answer(app, bearer, "meta_review_memory", args.clone())
+            .await
+            .unwrap();
+        assert_eq!(result["outcome"], outcome);
+        assert!(result["successor"].is_null());
+        assert!(result["decision"].to_string().contains(BOB));
+    }
+    assert!(
+        tool_answer(
+            app,
+            bearer,
+            "meta_review_memory",
+            quarantine_release(&id, &hash)
+        )
+        .await
+        .is_err()
+    );
+    console.stop().await;
+}
+
+#[tokio::test]
 async fn scoped_mcp_reviews_memory_and_confirms_goals_with_the_reviewed_evidence() {
     use super::mcp_door::test_client::{create_personal, tool_answer};
     let memory = tempfile::tempdir().unwrap();

@@ -56,9 +56,10 @@ Run the following from the monorepo root. The browser test exercises
 the built Console against controlled responses and can save screenshots.
 The gateway test uses the same UI to issue a personal credential, then
 runs the official TypeScript MCP client against an isolated Rust fixture.
-It checks discovery, approvals, live changes to access rules, agent and
-WorkGraph changes, goal confirmation, work orders, revocation and a full
-process restart without calling a provider. The default browser shards
+It checks discovery, image transfers, escalation, question sets, alert
+acknowledgments, live access changes, agent and WorkGraph changes, goal
+confirmation, work orders, revocation and a full process restart without
+calling a provider. The default browser shards
 include both scenarios in the `mcp` family. The Python SDK's production
 gateway tests cover schedules and optional memory storage, which this
 library-mode fixture does not mount.

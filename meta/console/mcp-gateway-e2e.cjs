@@ -237,6 +237,40 @@ async function operations(call, fixture, tools) {
   });
   assert.equal(decided.outcome, "allowed");
   assert.ok((await call("meta_approval_audit")).entries.length);
+  await reviewPrompts(call, fixture);
+}
+
+// The digest identifies the subject actually reviewed. Even two prompts
+// from the same agent in the same team cannot authorize one another.
+async function reviewPrompts(call, fixture) {
+  const ids = await fixture.control("review-prompts", {});
+  const questions = async () => (await call("meta_list_questions")).question_sets;
+  const alerts = async () => (await call("meta_list_alerts")).alerts;
+  const question = (await questions()).find(item => item.pending_id === ids.question);
+  const alert = (await alerts()).find(item => item.pending_id === ids.alert);
+  assert.ok(question?.subject_digest && alert?.subject_digest);
+  assert.notEqual(question.subject_digest, alert.subject_digest);
+  const decide = args => call("meta_decide_approval", args);
+  const answer = {
+    pending_id: ids.question, decision: "approve", presented_digest: question.subject_digest,
+    answers: [
+      { question_id: "day", answer: { kind: "choice", choice_id: "mon" } },
+      { question_id: "note", answer: { kind: "free_text", text: "After review" } },
+    ],
+  };
+  const ack = { pending_id: ids.alert, decision: "approve", presented_digest: alert.subject_digest };
+  await assert.rejects(() => decide({ ...answer, presented_digest: alert.subject_digest }), /Console error/);
+  const invalid = structuredClone(answer);
+  invalid.answers[0].answer.choice_id = "unlisted";
+  await assert.rejects(() => decide(invalid), /Console error/);
+  assert.equal((await decide(answer)).outcome, "answered");
+  await assert.rejects(() => decide(answer), /Console error/);
+  await assert.rejects(() => decide({ ...ack, decision: "reject" }), /Console error/);
+  await assert.rejects(() => decide({ ...ack, presented_digest: question.subject_digest }), /Console error/);
+  assert.equal((await decide(ack)).outcome, "acknowledged");
+  await assert.rejects(() => decide(ack), /Console error/);
+  assert.ok(!(await questions()).some(item => item.pending_id === ids.question));
+  assert.ok(!(await alerts()).some(item => item.pending_id === ids.alert));
 }
 
 // A host-held identity change is a durable decision, separate from a

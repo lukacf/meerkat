@@ -188,6 +188,14 @@ one permission.
 | Operations | `operations_read` for status, health, events and audit | None |
 | Access | `access_read` for authorized reads and previews | None |
 
+A reviewer can release or tombstone a quarantined record without general
+memory editing permission. Conversely, a memory editor cannot decide a
+quarantine review without **Decide approvals**. In either case the gateway
+also checks the person's review rights and their permission to write or
+delete memory for that agent. For goal confirmation you can grant a
+reviewer **Read WorkGraph** and **Decide approvals** without letting them
+edit arbitrary work items.
+
 Messages can trigger agent tools, assignments can start work, and schedules
 can continue sending after the token stops working. Consider these effects
 before delegating actions to an autonomous client.

@@ -3270,11 +3270,11 @@ const TOLD_APART_BY_ANOTHER_ROW: &[(&str, &str)] = &[
     ),
     (
         "meta/identity/resolved_tools",
-        "console_hosted_mobs_tests::session_observations_use_only_the_named_loaded_team",
+        "session_observations_use_only_the_named_loaded_team",
     ),
     (
         "meta/identity/routing_status",
-        "console_hosted_mobs_tests::session_observations_use_only_the_named_loaded_team",
+        "session_observations_use_only_the_named_loaded_team",
     ),
     (
         "meta/identity/tools",

@@ -38,7 +38,12 @@ pub(super) fn tools() -> Vec<DoorTool> {
         "expected_spec_digest":text("Copy spec_digest from meta_get_agent. Re-read if the spec changed."),
     });
     let agents = json!({"type":"array","minItems":1,"maxItems":256,"items":spec(false)});
+    let loaded = json!({
+        "type":"boolean",
+        "description":"Set true with mob_id to refuse the operation if the team is asleep instead of waking it."
+    });
     let mut update = reference.clone();
+    update["only_if_loaded"] = loaded.clone();
     update["set"] = spec(true);
     update["peers_add"] = strings();
     update["peers_remove"] = strings();
@@ -130,7 +135,7 @@ pub(super) fn tools() -> Vec<DoorTool> {
             "meta/identity/get",
             &[AgentsRead],
             "Read a long-term agent's current spec, readiness, provenance and spec digest by name.",
-            json!({"name":string()}),
+            json!({"name":string(),"only_if_loaded":loaded}),
             &["name"],
         ),
         entry(
@@ -138,7 +143,7 @@ pub(super) fn tools() -> Vec<DoorTool> {
             "meta/identity/tools",
             &[AgentsRead],
             "Read an agent's or profile's available and active tools, grants and switches. Give name or profile.",
-            json!({"name":string(),"profile":string()}),
+            json!({"name":string(),"profile":string(),"only_if_loaded":loaded}),
             &[],
         ),
         entry(
@@ -314,13 +319,13 @@ pub(super) fn tools() -> Vec<DoorTool> {
             "meta_resolved_tools",
             "meta/identity/resolved_tools",
             &[AgentsRead][..],
-            "Read tool resolution for this agent.",
+            "Read tool resolution for this agent without waking a sleeping team.",
         ),
         (
             "meta_routing_status",
             "meta/identity/routing_status",
             &[TopologyRead][..],
-            "Inspect an agent's current delivery routing.",
+            "Inspect an agent's current delivery routing without waking a sleeping team.",
         ),
     ] {
         tools.push(entry(

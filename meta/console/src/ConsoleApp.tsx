@@ -2359,12 +2359,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     params?: Record<string, unknown>,
     by?: ConsoleRequestBy,
   ): Promise<unknown> {
-    // These two session reads are launch-only. Never send a hosted
-    // member's name to the launch door, even when names coincide.
-    if ((command === CONSOLE_COMMAND_NAMES.getRoutingStatus || command === CONSOLE_COMMAND_NAMES.getResolvedTools)
-        && typeof params?.identity === "string" && memberDoorForRequest(params.identity).mobId !== null) {
-      throw new Error("Session details are unavailable for this team.");
-    }
     const automatic = by?.automatic === true;
     if (automatic) {
       const ofTarget = (target as { identity?: unknown }).identity;

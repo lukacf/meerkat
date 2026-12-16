@@ -354,6 +354,13 @@ whose schemas support it. Use `mobs: "*"` with `meta_list_pending_approvals`
 or `meta_read_timeline` for all addressable mobs without naming an agent or
 a particular mob.
 
+`meta_routing_status` and `meta_resolved_tools` inspect the selected live
+session without waking a sleeping team. If names repeat across teams, pass
+the team’s `mob_id` and the member’s `agent_identity` as `identity`.
+For `meta_get_agent`, `meta_agent_tools`, `meta_plan_agent_change` and
+`meta_update_agent`, set `only_if_loaded: true` to refuse the operation if
+the team went to sleep since the roster was read.
+
 Scoped roster and inbox-style lists with `cursor` and `limit` return
 `next_cursor` and a visible `total`. Search and paging follow visibility
 checks. Start with a small page. The default on these lists is 25 and the

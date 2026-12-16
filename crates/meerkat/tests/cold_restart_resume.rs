@@ -130,6 +130,22 @@ mod tests {
         Arc<PersistentSessionService<FactoryAgentBuilder>>,
         Arc<MeerkatMachine>,
     ) {
+        build_service_with_client(
+            root,
+            backend,
+            Arc::new(TestClient::for_provider(meerkat_core::Provider::OpenAI)),
+        )
+        .await
+    }
+
+    async fn build_service_with_client(
+        root: &std::path::Path,
+        backend: meerkat_store::RealmBackend,
+        client: Arc<dyn meerkat_client::LlmClient>,
+    ) -> (
+        Arc<PersistentSessionService<FactoryAgentBuilder>>,
+        Arc<MeerkatMachine>,
+    ) {
         let (_manifest, persistence) = meerkat::open_realm_persistence_in(
             root,
             "restart-realm",
@@ -140,9 +156,7 @@ mod tests {
         .expect("open realm persistence");
         let factory = AgentFactory::new(root.join("sessions"));
         let mut builder = FactoryAgentBuilder::new(factory, Config::default());
-        builder.default_llm_client = Some(Arc::new(TestClient::for_provider(
-            meerkat_core::Provider::OpenAI,
-        )));
+        builder.default_llm_client = Some(client);
         let (service, adapter) = build_runtime_backed_service(builder, 4, persistence)
             .expect("compose the runtime-backed service");
         (Arc::new(service), adapter)
@@ -201,8 +215,20 @@ mod tests {
         session_id: &meerkat::SessionId,
         prompt: &str,
     ) {
+        run_prompt_with_metadata(adapter, session_id, prompt, None).await;
+    }
+
+    async fn run_prompt_with_metadata(
+        adapter: &Arc<MeerkatMachine>,
+        session_id: &meerkat::SessionId,
+        prompt: &str,
+        metadata: Option<meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata>,
+    ) {
         let (_outcome, handle) = adapter
-            .accept_input_with_completion(session_id, Input::Prompt(PromptInput::new(prompt, None)))
+            .accept_input_with_completion(
+                session_id,
+                Input::Prompt(PromptInput::new(prompt, metadata)),
+            )
             .await
             .expect("accept prompt input");
         let handle = handle.expect("completion handle");
@@ -243,14 +269,58 @@ mod tests {
             WorkAdmissionKey, WorkDecisionGrant, WorkDecisionGrantAnswer, WorkDecisionScope,
             WorkDecisionTopic, WorkGrantRef, WorkGrantSource, WorkGraphService,
             WorkInstructionCitation, WorkInstructionCitationError as CitationError,
-            WorkInstructionSource, WorkInstructionSpeaker, WorkItemId, WorkNamespace,
-            WorkOrderHoldAnswer, WorkOrderParty, WorkOwner, WorkOwnerKey, WorkParticipantRole,
-            WorkProposalId, WorkRegisterHostAnswer, WorkRegisterHostFacts, WorkRegisterInput,
-            WorkRegisterOutcome, WorkRegisterReceipt, WorkRegisterRequest, WorkRegisterSeatAnswer,
-            WorkRegisterService, WorkResponsibilityId, WorkSuccessionAnswer,
-            WorkSuccessionUseAnswer, WorkVerdict,
+            WorkInstructionContextRequest, WorkInstructionSource, WorkInstructionSpeaker,
+            WorkItemId, WorkNamespace, WorkOrderHoldAnswer, WorkOrderParty, WorkOwner,
+            WorkOwnerKey, WorkParticipantRole, WorkProposalId, WorkRegisterHostAnswer,
+            WorkRegisterHostFacts, WorkRegisterInput, WorkRegisterOutcome, WorkRegisterReceipt,
+            WorkRegisterRequest, WorkRegisterSeatAnswer, WorkRegisterService, WorkResponsibilityId,
+            WorkRulingId, WorkSuccessionAnswer, WorkSuccessionUseAnswer, WorkVerdict,
         };
         use std::sync::Arc;
+
+        // Observe only the injected request tail. Compaction uses the same
+        // client, so a leaked reference on the summary call is visible too.
+        #[cfg(feature = "session-compaction")]
+        struct RequestTails {
+            client: super::TestClient,
+            tails: std::sync::Mutex<Vec<Option<String>>>,
+        }
+
+        #[cfg(feature = "session-compaction")]
+        #[async_trait::async_trait]
+        impl meerkat_client::LlmClient for RequestTails {
+            fn provider(&self) -> meerkat_core::Provider {
+                self.client.provider()
+            }
+
+            async fn health_check(&self) -> Result<(), meerkat_client::LlmError> {
+                self.client.health_check().await
+            }
+
+            fn project_replay_messages(
+                &self,
+                messages: &[meerkat_core::Message],
+            ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+                self.client.project_replay_messages(messages)
+            }
+
+            fn stream<'a>(
+                &'a self,
+                request: &'a meerkat_client::LlmRequest,
+            ) -> meerkat_client::types::LlmStream<'a> {
+                let tail = match request.messages.last() {
+                    Some(meerkat_core::Message::User(user))
+                        if user.transcript_role
+                            == meerkat_core::types::TranscriptUserRole::InjectedContext =>
+                    {
+                        Some(user.text_content())
+                    }
+                    _ => None,
+                };
+                self.tails.lock().unwrap().push(tail);
+                self.client.stream(request)
+            }
+        }
 
         type Service = PersistentSessionService<FactoryAgentBuilder>;
         const WORDS: &str = "  Preserve the release notes.\nCheck café labels.  ";
@@ -490,6 +560,41 @@ mod tests {
                     )
                     .await
             }
+
+            async fn check_context(
+                &self,
+                service: &Service,
+                reader: &WorkRegisterService,
+                proposal: &WorkProposalId,
+                ruling: &WorkRulingId,
+                work: &WorkItemId,
+            ) -> Result<meerkat_core::lifecycle::TurnRequestContext, CitationError> {
+                let scope = scope();
+                let context = reader
+                    .operator_instruction_context(
+                        &self.current(service).await,
+                        &WorkInstructionContextRequest {
+                            session: &self.session,
+                            slot: &slot(),
+                            responsibility: &self.responsibility,
+                            proposal,
+                            ruling,
+                            work,
+                            topic: scope.topics().next().unwrap(),
+                        },
+                    )
+                    .await?;
+                let metadata: serde_json::Value = serde_json::from_str(context.as_str()).unwrap();
+                assert_eq!(metadata["ruling_id"], serde_json::json!(ruling));
+                assert_eq!(metadata["original_speaker"], "unavailable");
+                assert_eq!(metadata["grants_permission"], false);
+                // The request carries a reference. Source words and the
+                // reviewer's interpretation stay behind the citation read.
+                for line in WORDS.lines().chain([PARAPHRASE]) {
+                    assert!(!context.as_str().contains(line.trim()));
+                }
+                Ok(context)
+            }
         }
 
         fn committed(outcome: WorkRegisterOutcome) -> WorkRegisterReceipt {
@@ -614,6 +719,19 @@ mod tests {
             let reader = principal("proofreader");
             let chair = principal("chair");
             let (mut owner, proposal, ruling) = {
+                #[cfg(feature = "session-compaction")]
+                let observer = Arc::new(RequestTails {
+                    client: super::TestClient::for_provider(meerkat_core::Provider::OpenAI),
+                    tails: std::sync::Mutex::default(),
+                });
+                #[cfg(feature = "session-compaction")]
+                let (service, machine) = super::build_service_with_client(
+                    temp.path(),
+                    meerkat_store::RealmBackend::Sqlite,
+                    observer.clone(),
+                )
+                .await;
+                #[cfg(not(feature = "session-compaction"))]
                 let (service, machine) = build_service(temp.path()).await;
                 let session = Session::new();
                 let id = session.id().clone();
@@ -686,16 +804,52 @@ mod tests {
                         })
                     };
                     let before = owner.cite(&service, &reviewer, &proposal).await.unwrap();
+                    let context = owner
+                        .check_context(
+                            &service,
+                            &reviewer,
+                            &proposal,
+                            ruled.ruling_id.as_ref().unwrap(),
+                            &before.approval().affects[0],
+                        )
+                        .await
+                        .unwrap();
                     assert!(!has_summary(&owner.current(&service).await.document));
                     assert_eq!(
                         machine.request_compaction(&owner.session).await.unwrap(),
                         CompactionRequestReceipt::Requested
                     );
-                    run_prompt(&machine, &owner.session, "Continue the review.").await;
+                    let mut metadata =
+                        meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata::default();
+                    metadata.request_only_context.push(context.clone());
+                    super::run_prompt_with_metadata(
+                        &machine,
+                        &owner.session,
+                        "Continue the review.",
+                        Some(metadata),
+                    )
+                    .await;
+                    {
+                        let tails = observer.tails.lock().unwrap();
+                        assert_eq!(tails.last().unwrap().as_deref(), Some(context.as_str()));
+                        assert_eq!(
+                            tails
+                                .iter()
+                                .flatten()
+                                .filter(|t| t.as_str() == context.as_str())
+                                .count(),
+                            1
+                        );
+                    }
 
                     // A request alone is not proof that the live session compacted.
                     let compacted = owner.current(&service).await.document;
                     assert!(has_summary(&compacted));
+                    assert!(
+                        !super::user_texts(&compacted)
+                            .iter()
+                            .any(|text| text.contains(context.as_str()))
+                    );
                     let history = compacted.transcript_history_state().unwrap().unwrap();
                     assert!(history.commits().any(|commit| {
                         commit.selection.semantic() == TranscriptRewriteSemantic::Compaction
@@ -705,6 +859,17 @@ mod tests {
                     assert_eq!(after.instruction().revision.get(), 1);
                     assert_eq!(after.words(), WORDS);
                     assert_eq!(Some(&after.approval().id), ruled.ruling_id.as_ref());
+                    let refreshed = owner
+                        .check_context(
+                            &service,
+                            &reviewer,
+                            &proposal,
+                            &after.approval().id,
+                            &after.approval().affects[0],
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(refreshed, context);
                     owner.read = None;
                     assert!(matches!(
                         owner.cite(&service, &reviewer, &proposal).await,
@@ -753,6 +918,11 @@ mod tests {
             assert_eq!(citation.approval().decider, chair.record());
             assert_eq!(citation.approval().statement, PARAPHRASE);
             assert_eq!(citation.approval().verdict, WorkVerdict::Approved);
+            let work = &before.responsibility.work;
+            let context = owner
+                .check_context(&service, &reviewer, &proposal, &ruling, work)
+                .await
+                .unwrap();
 
             // Neither permission implies the other, and a past read buys no future read.
             let version = before.responsibility.version;
@@ -779,6 +949,21 @@ mod tests {
                 citation
             );
 
+            let request = WorkInstructionContextRequest {
+                session: &owner.session,
+                slot: &slot(),
+                responsibility: &owner.responsibility,
+                proposal: &proposal,
+                ruling: &ruling,
+                work,
+                topic: &WorkDecisionTopic::new("release.cut").unwrap(),
+            };
+            assert!(matches!(
+                reviewer
+                    .current_operator_instruction_context(&request)
+                    .await,
+                Err(CitationError::Unavailable)
+            ));
             let bound_reader = reviewer
                 .clone()
                 .with_instruction_reader(Arc::new(SourceReader {
@@ -792,11 +977,39 @@ mod tests {
                     .unwrap(),
                 citation,
             );
+            assert_eq!(
+                bound_reader
+                    .current_operator_instruction_context(&request)
+                    .await
+                    .unwrap(),
+                context
+            );
+            assert!(matches!(
+                bound_reader
+                    .current_operator_instruction_context(&WorkInstructionContextRequest {
+                        session: &SessionId::new(),
+                        ..request
+                    })
+                    .await,
+                Err(CitationError::Unrelated)
+            ));
 
             // The dormant write invalidates the citation before the next run.
             // Applying the exact paraphrase in both answer and ruling cannot
             // transfer the original approval to the changed instruction.
             record(&service, &owner.session, 2, Some(PARAPHRASE)).await;
+            assert!(matches!(
+                bound_reader
+                    .current_operator_instruction_context(&request)
+                    .await,
+                Err(CitationError::Unavailable)
+            ));
+            assert!(matches!(
+                owner
+                    .check_context(&service, &reviewer, &proposal, &ruling, work)
+                    .await,
+                Err(CitationError::Unavailable)
+            ));
             assert!(matches!(
                 bound_reader
                     .cite_current_operator_instruction(&slot(), &owner.responsibility, &proposal)

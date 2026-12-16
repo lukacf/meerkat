@@ -3289,6 +3289,40 @@ are the server's names for the same reads). No RPC method, REST
 route or SDK wrapper makes a register input, lists responsibilities or
 reads a succession.
 
+### Find rulings for an action in Rust
+
+Read through the register service bound to the authorized party. Supply
+the work item and exact topic of the action.
+
+```rust
+let snapshot = service.readback_for_work(&work).await?;
+let rulings = snapshot.operative_for_action(&work, &topic);
+```
+
+The iterator borrows matching rows in readback order, oldest first.
+It includes inherited rulings that affect the work and preserves their
+`inherited_from` and all exceptions. Check each verdict and exception.
+A match can be a rejection. An empty result gives no permission to act.
+Read again through the service before relying on a previous result.
+
+### Look up a past decision
+
+If you have a ruling ID, use `snapshot.ruling_by_id(&ruling_id)` on a fresh
+readback. It returns the original row even when another ruling has replaced
+it. A missing or repeated ID returns `None`.
+
+For example, one agent declined a migration on Friday and its successor
+approved it on Monday. Look up Friday's ID to see who declined
+(`ruling.decider`), when (`ruled_at`), the grant recorded at that time
+(`grant`), the exact statement and any exceptions. Follow `superseded_by`
+separately to inspect Monday's approval. For an inherited ruling, the
+proposal belongs to the parent responsibility and may be absent from this
+readback.
+
+A statement may give a reason. If it doesn't, leave the reason unknown.
+The decision alone cannot establish who executed the migration or which
+ruling they relied on. Looking up history grants no permission to act.
+
 ### Cite the instruction behind a decision
 
 A Rust host can propose a current, applied session instruction using
@@ -3333,6 +3367,50 @@ answers without approval and instructions with pending replacements or
 revocations. The register and session have separate stores. A citation
 describes one point in time and confers no authority. It neither identifies
 the original speaker nor automatically delivers a decision to an agent.
+
+### Reference a ruling in a model request
+
+A Rust host can give an agent the ruling ID behind an instruction already
+in its session, even when the agent has no register tools. First check that
+the model may see the identifiers. Use the actual destination session and
+the work and topic of the proposed action. With a `WorkInstructionReader`
+installed on the participating principal's register service, open a fresh
+source for the exact decision on each turn.
+
+```rust
+use meerkat::{PromptInput, WorkInstructionContextRequest};
+use meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata;
+
+let request = WorkInstructionContextRequest {
+    session: &session_id,
+    slot: &slot,
+    responsibility: &responsibility_id,
+    proposal: &proposal_id,
+    ruling: &ruling_id,
+    work: &work_id,
+    topic: &topic,
+};
+let reference = service.current_operator_instruction_context(&request).await?;
+let mut metadata = RuntimeTurnMetadata::default();
+metadata.request_only_context.push(reference);
+let input = PromptInput::new(prompt, Some(metadata));
+```
+
+The service holds the reader's guard through validation. A host that
+already holds a current `WorkInstructionSource` guard can instead call
+`service.operator_instruction_context(&source, &request).await?`.
+Submit the input only to `session_id`.
+A different session, work item, topic outside the approval, or ruling ID
+fails the read. The host gets a complete JSON reference of at most 2048
+UTF-8 bytes. It identifies the session operator entry by slot, revision,
+digest and byte count. It marks the original speaker as unavailable and
+omits the source words, answers and ruling statement.
+
+The reference accompanies foreground requests for this turn, including
+after compaction. The runtime leaves it out of the stored input and
+transcript. Rebuild it from a fresh read for each new turn or after a
+restart. A change during the turn does not refresh a reference already
+sent. Recheck before acting and apply the host's usual permission checks.
 
 ### Mob host answers
 

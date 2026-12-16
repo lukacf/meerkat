@@ -104,6 +104,46 @@ async function converse(call) {
   assert.ok(live ? /apricot/i.test(text) : text.includes("Acceptance reply"), "assistant text arrived on the timeline");
 }
 
+// Transfer a real PNG larger than a single attachment response. Generate it
+// off-screen so no browser state or token dialog can appear in the image.
+async function imageRoundTrip(call, page) {
+  const data = await page.evaluate(() => {
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 96;
+    const context = canvas.getContext("2d");
+    const pixels = context.createImageData(96, 96);
+    crypto.getRandomValues(pixels.data);
+    for (let i = 3; i < pixels.data.length; i += 4) pixels.data[i] = 255;
+    context.putImageData(pixels, 0, 0);
+    return canvas.toDataURL("image/png").split(",")[1];
+  });
+  const image = await call("meta_upload_image", { media_type: "image/png", data });
+  const message = {
+    identity, idempotency_key: "sdk-image",
+    content: [{ type: "text", text: "Describe this test pattern." }, image.content_block],
+  };
+  const altered = structuredClone(message);
+  altered.content[1].media_type = "image/gif";
+  await assert.rejects(() => call("meta_send_message", altered), /meta_upload_image/);
+  const sent = await call("meta_send_message", message);
+  const { frames } = await call("meta_read_timeline", { identity, mode: "recent" });
+  const input = frames.find(frame => frame.id === sent.input_frame_id);
+  assert.ok(input && !JSON.stringify(input).includes("upload_receipt"));
+  const at = { identity, frame_cursor: input.cursor, blob_id: image.blob_id };
+  await assert.rejects(() => call("meta_get_attachment", { ...at, frame_cursor: "console:0" }), /timeline/i);
+  let offset = 0;
+  let received = "";
+  do {
+    const chunk = await call("meta_get_attachment", { ...at, offset });
+    assert.ok(chunk.data.length > 0 && chunk.data.length <= 16_384);
+    received += chunk.data;
+    assert.ok(received.length <= data.length);
+    offset = chunk.next_offset;
+    if (offset !== null) assert.equal(offset, received.length);
+  } while (offset !== null);
+  assert.ok(data.length > 16_384 && received === data, "exact PNG across multiple chunks");
+}
+
 async function operations(call, fixture, tools) {
   // Use the advertised capabilities. Optional modules are present only
   // on the corresponding host. The SDK checks each result's outputSchema.
@@ -351,6 +391,7 @@ async function exerciseGateway(stateDir, cleanup, report) {
   await converse(call);
   if (!live) {
     await operations(call, fixture, tools);
+    await imageRoundTrip(call, page);
     if (require.main === module && process.env.META_MCP_SCALE === "1") await largeGraph(call, report);
   }
 

@@ -97,6 +97,24 @@ async function runMcpAccess() {
     const page = await context.newPage();
     page.setDefaultTimeout(7500);
     const { tokens, secret } = await setup(page);
+    // Check before filtering by destination. Do not retain console output,
+    // request bodies or persisted values in a failure report.
+    let leaked = false;
+    page.on("console", message => { leaked ||= message.text().includes(secret); });
+    page.on("pageerror", error => { leaked ||= error.message.includes(secret); });
+    page.on("request", request => {
+      leaked ||= request.url().includes(secret) || JSON.stringify(request.headers()).includes(secret)
+        || Boolean(request.postData()?.includes(secret));
+    });
+    const checkPrivacy = async () => {
+      assert.equal(leaked, false, "no token in logs, requests or errors");
+      assert.ok(await page.evaluate(value =>
+        !document.documentElement.outerHTML.includes(value) &&
+        !JSON.stringify([history.state, localStorage, sessionStorage]).includes(value), secret),
+      "closed or masked credentials stay out of markup and browser storage");
+      assert.ok(!JSON.stringify(await context.storageState({ indexedDB: true })).includes(secret),
+        "no token in cookies, local storage or IndexedDB");
+    };
     const button = name => page.getByRole("button", { name, exact: true });
     const open = async () => {
       await page.getByTestId("identity-chip").locator("button").first().click();
@@ -122,6 +140,13 @@ async function runMcpAccess() {
     await button("Copy token").waitFor();
     assert.ok(tokens[0].permissions.includes("approvals_decide"));
     assert.equal(tokens[0].expires_at, null);
+    await checkPrivacy();
+    await button("Reveal").click();
+    const revealed = page.getByLabel("Personal MCP token", { exact: true });
+    assert.ok(await revealed.evaluate((input, value) => input.readOnly && input.value === value, secret));
+    await button("Hide").click();
+    await revealed.waitFor({ state: "detached" });
+    await checkPrivacy();
     await capture(page, "mcp-created");
     await button("Copy token").click();
     assert.ok(await page.evaluate(async expected => (await navigator.clipboard.readText()) === expected, secret));
@@ -139,6 +164,7 @@ async function runMcpAccess() {
     await capture(page, "mcp-phone-setup");
     await page.setViewportSize({ width: 1280, height: 840 });
     await button("Done").click();
+    await checkPrivacy();
     await page.getByText("Operations desk").click();
     await capture(page, "mcp-token");
     await page.keyboard.press("Escape");
@@ -181,6 +207,7 @@ async function runMcpAccess() {
     });
     assert.ok(await summary.evaluate(el => el === document.activeElement));
     await capture(page, "mcp-small-list");
+    await checkPrivacy();
     await page.keyboard.press("Escape");
     assert.ok(await page.getByTestId("identity-chip").evaluate(el => el.contains(document.activeElement)));
   } finally {

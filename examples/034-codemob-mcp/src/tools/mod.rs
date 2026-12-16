@@ -58,7 +58,7 @@ gpt-6.3-astra (OpenAI, reasoning model for complex coding, visual design and res
 gpt-6.2-sol (OpenAI, everyday coding and agent workloads), \
 gpt-6.1-terra (OpenAI, balanced), \
 gpt-6-luna (OpenAI, efficient), \
-gemini-4-argon (Google, strong general), \
+gemini-4-carbon (Google, strong general), \
 gemini-4-hydrogen (Google, current fast model), \
 gemini-3.5-flash-lite (Google, fastest). \
 Standalone consult default: gpt-6.3-astra. \
@@ -414,7 +414,7 @@ mod tests {
     fn advertised_model_defaults_are_current() {
         let schema = serde_json::to_string(&tools_list()).expect("tools schema serializes");
 
-        for current in ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "claude-opus-5-5", "gemini-4-argon"] {
+        for current in ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna", "claude-opus-5-5", "gemini-4-carbon"] {
             assert!(schema.contains(current), "{current} is advertised");
         }
         for older in ["gpt-5.", "claude-opus-4", "claude-sonnet-4", "gemini-3.1"] {

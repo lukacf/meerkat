@@ -48,7 +48,7 @@ impl Pack for PanelPack {
                 "purist",
                 "purist-skill",
                 "Architecture purist — demands clean design",
-                resolve_model(overrides, "purist", "gemini-4-argon"),
+                resolve_model(overrides, "purist", "gemini-4-carbon"),
             ),
             (
                 "pragmatist",

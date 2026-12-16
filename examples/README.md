@@ -374,6 +374,13 @@ The suffix indicates the primary language/surface:
 
 When choosing a model for an example, use the newest supported model in its
 line, such as `claude-sonnet-5-5`, `gpt-6.3-astra`, or `gemini-4-hydrogen`.
+
+A catalog entry does not guarantee access. For the Gemini API, use
+`gemini-4-carbon` instead of `gemini-4-argon` in older example configurations.
+[Google deprecated Argon on December 15, 2026](https://aistudio.google.com/docs/changelog#12-15-2026).
+New projects cannot call it. Existing projects route Argon requests to
+Carbon at Carbon rates.
+
 Some existing examples still name older models. After a catalog change,
 list those references:
 

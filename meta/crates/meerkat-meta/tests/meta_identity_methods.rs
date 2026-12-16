@@ -2418,12 +2418,17 @@ async fn model_choice_outcome(
             .await
             .unwrap()
             && outcome.token() != "pending_decision"
+            // Approval can commit the receipt just before the actor publishes
+            // its entries. Wait for every created agent to be visible before
+            // reading their model choices. A refusal has no entries to await.
+            && !matches!(&outcome, IdentityOutcome::Done { agents, .. }
+                if agents.iter().any(|agent| agent.seat.is_none()))
         {
             return outcome;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "the decision never settled"
+            "the decision never settled or its created agents never became visible"
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }

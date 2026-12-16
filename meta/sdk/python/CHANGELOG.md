@@ -4,6 +4,14 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+### Changed
+
+- With a Meta 0.9.26 gateway, the existing `Meta.builder().console_mcp()`
+  option serves the expanded Console MCP tools. In **MCP access**, choose
+  permissions and a lifetime for each named personal token. A client with
+  **Decide approvals** can act on your behalf within your Console access.
+  Existing credentials keep their original tools.
+
 ## 0.9.25
 
 ### Added

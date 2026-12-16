@@ -42,6 +42,8 @@ mod error;
 mod exchange_lifecycle;
 #[cfg(test)]
 mod exchange_lifecycle_rows;
+#[cfg(test)]
+mod execution_decision_tests;
 mod execution_machine;
 mod feed;
 mod generated;
@@ -210,9 +212,12 @@ pub use order_store::{
     WorkOrderStepOutcome,
 };
 pub use register::*;
+pub use register_service::WorkInstructionHistory;
 pub use register_service::{
-    WorkInstructionCitation, WorkInstructionCitationError, WorkInstructionReader,
-    WorkInstructionSource, WorkInstructionSpeaker, WorkRegisterHostAnswer, WorkRegisterHostFacts,
+    WorkExecutionCitation, WorkExecutionDecision, WorkExecutionReview, WorkInstructionCitation,
+    WorkInstructionCitationError, WorkInstructionContextRequest, WorkInstructionOrigin,
+    WorkInstructionOriginRequest, WorkInstructionReader, WorkInstructionSource,
+    WorkInstructionSpeaker, WorkInstructionValidity, WorkRegisterHostAnswer, WorkRegisterHostFacts,
     WorkRegisterService,
 };
 pub use register_store::{

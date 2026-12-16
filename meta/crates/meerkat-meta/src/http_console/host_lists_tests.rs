@@ -336,6 +336,7 @@ async fn audit_row_of(console: &TwoMobs, mob: Option<&str>) -> u64 {
                 issuer: None,
                 subject: None,
                 assurance: None,
+                mcp_token_id: None,
                 login_scope_digest: None,
             },
             method: "meta/retire_member".to_string(),

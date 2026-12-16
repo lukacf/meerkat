@@ -829,6 +829,116 @@ async fn reconciler_projects_a_bound_runs_end_by_a_wake_before_any_safety_tick()
     );
 }
 
+/// An unknown ruling cannot start a run or relabel an ordinary launch.
+/// Use the host directly so no background reconciler drives the binding.
+#[tokio::test]
+async fn an_unknown_ruling_cannot_launch_or_relabel_a_workgraph_flow() {
+    let store = Arc::new(meerkat::MemoryWorkGraphStore::new());
+    let graph = meerkat::WorkGraphService::new(store.clone());
+    let state = Arc::new(
+        MobMcpState::new(
+            Arc::new(MockSessionSvc::new()),
+            meerkat_mob::MobControlPrincipal::Owner,
+        )
+        .expect("runtime custody")
+        .with_workgraph_service(Some(graph.clone())),
+    );
+    let mut input = flow_enabled_definition("flow-unknown-ruling");
+    input["flows"]["demo"]["steps"]["start"]["output_format"] = json!("text");
+    let definition =
+        crate::agent_input::decode_agent_mob_definition(serde_json::from_value(input).unwrap())
+            .unwrap();
+    let mob = state.mob_create_definition(definition).await.unwrap();
+    seat(&state, &mob, "w1").await;
+
+    // The reader holds the item and can read the register. Only the
+    // claimed ruling is missing.
+    let owner = meerkat::WorkOwnerKey::principal("operator").unwrap();
+    let item = graph
+        .create(meerkat::CreateWorkItemRequest {
+            title: "Launch without an approval citation".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let item = graph
+        .claim(meerkat::ClaimWorkItemRequest {
+            id: item.id,
+            realm_id: None,
+            namespace: None,
+            expected_revision: item.revision,
+            owner: meerkat::WorkOwner::new(owner.clone()),
+            lease_seconds: None,
+            lease_expires_at: None,
+        })
+        .await
+        .unwrap();
+    let register = meerkat::WorkRegisterService::new(
+        graph.clone(),
+        Arc::new(meerkat::MemoryWorkRegisterStore::beside(store)),
+    )
+    .bound_to(meerkat::WorkActor::host_principal(owner).unwrap());
+    register
+        .input(meerkat::WorkRegisterRequest::new(
+            meerkat::WorkAdmissionKey::new("open").unwrap(),
+            meerkat::WorkRegisterInput::open(item.id.clone()),
+        ))
+        .await
+        .unwrap();
+    let unknown = meerkat::WorkRulingId::generated();
+    let topic = meerkat::WorkDecisionTopic::new("demo.run").unwrap();
+    let citation = meerkat::WorkExecutionCitation {
+        register: &register,
+        topic: &topic,
+        ruling: &unknown,
+    };
+    let request = LaunchWorkGraphFlowRequest {
+        work_item_id: item.id,
+        realm_id: Some(item.realm_id),
+        namespace: Some(item.namespace),
+        expected_item_revision: item.revision,
+        mob_id: mob.clone(),
+        flow_id: meerkat_mob::FlowId::from("demo"),
+        activation_params: json!({"ticket": "WG-1"}),
+        idempotency_key: "flow-unknown-ruling".into(),
+        supersedes: None,
+    };
+    let bridge = meerkat_mob::WorkGraphFlowBridge::new(state.as_ref());
+    let cite = || bridge.launch_workgraph_flow_citing(request.clone(), citation);
+    assert!(matches!(
+        cite().await,
+        Err(meerkat_mob::WorkGraphFlowBridgeError::WorkGraph(
+            WorkGraphError::Conflict(_)
+        ))
+    ));
+    assert!(
+        graph
+            .execution_bindings(Default::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(state.mob_list_runs(&mob, None).await.unwrap().is_empty());
+
+    let ordinary = bridge.launch_workgraph_flow(request.clone()).await.unwrap();
+    assert!(matches!(
+        cite().await,
+        Err(meerkat_mob::WorkGraphFlowBridgeError::WorkGraph(
+            WorkGraphError::Conflict(_)
+        ))
+    ));
+    assert!(
+        register
+            .execution_decision(&ordinary.binding.binding_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let replay = bridge.launch_workgraph_flow(request).await.unwrap();
+    assert_eq!(replay.binding.binding_id, ordinary.binding.binding_id);
+    assert_eq!(state.mob_list_runs(&mob, None).await.unwrap().len(), 1);
+}
+
 async fn launch_unreconciled(
     name: &str,
     delay_ms: u64,

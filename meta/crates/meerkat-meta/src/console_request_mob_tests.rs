@@ -114,6 +114,7 @@ async fn a_console_request_is_served_for_the_mob_the_hosts_resolver_resolves() {
         Some(&resolver),
         &unnamed,
         "meta/list_members",
+        ConsoleMobLoad::MayLoad,
     )
     .await
     .expect("a method that serves one mob resolves");
@@ -131,16 +132,30 @@ async fn a_console_request_is_served_for_the_mob_the_hosts_resolver_resolves() {
     // dispatch the state's values, as a door that asked the resolver to
     // resolve would not.
     for method in HOST_SCOPED_CONSOLE_METHODS {
-        let served = console_request_mob(&state, state_runtime, Some(&resolver), &unnamed, method)
-            .await
-            .expect("a method of the host is served");
+        let served = console_request_mob(
+            &state,
+            state_runtime,
+            Some(&resolver),
+            &unnamed,
+            method,
+            ConsoleMobLoad::MayLoad,
+        )
+        .await
+        .expect("a method of the host is served");
         assert_eq!(served.runtime.mob_id(), &captured_id, "{method}");
         assert!(served.mob_events.is_none(), "{method}");
     }
 
-    let served = console_request_mob(&state, state_runtime, None, &unnamed, "meta/list_members")
-        .await
-        .expect("a door without a resolver serves its state's mob");
+    let served = console_request_mob(
+        &state,
+        state_runtime,
+        None,
+        &unnamed,
+        "meta/list_members",
+        ConsoleMobLoad::MayLoad,
+    )
+    .await
+    .expect("a door without a resolver serves its state's mob");
     assert_eq!(served.runtime.mob_id(), &captured_id);
 
     let absent = NamedMob::from_query(Some("console-door-absent-mob".to_string()));
@@ -150,6 +165,7 @@ async fn a_console_request_is_served_for_the_mob_the_hosts_resolver_resolves() {
         Some(&resolver),
         &absent,
         "meta/list_members",
+        ConsoleMobLoad::MayLoad,
     )
     .await
     .err();
@@ -273,11 +289,18 @@ async fn console_events_handed(
     named: Option<&meerkat_mob::MobId>,
 ) -> ConsoleEventStore {
     let named = NamedMob::from_query(named.map(|mob| mob.as_str().to_string()));
-    console_request_mob(state, runtime, resolver, &named, "meta/list_members")
-        .await
-        .expect("the request's mob resolves")
-        .console_events
-        .expect("the console keeps console events")
+    console_request_mob(
+        state,
+        runtime,
+        resolver,
+        &named,
+        "meta/list_members",
+        ConsoleMobLoad::MayLoad,
+    )
+    .await
+    .expect("the request's mob resolves")
+    .console_events
+    .expect("the console keeps console events")
 }
 
 /// The console's dispatch is handed the console events of the mob its
@@ -2086,6 +2109,7 @@ async fn the_request_door_states_the_served_mob_and_its_hosts_default_mob() {
         Some(&resolver),
         &NamedMob::from_query(Some(second_id.to_string())),
         "meta/schedule/list",
+        ConsoleMobLoad::MayLoad,
     )
     .await
     .expect("the second mob resolves");
@@ -2107,6 +2131,7 @@ async fn the_request_door_states_the_served_mob_and_its_hosts_default_mob() {
             resolver,
             &NamedMob::default(),
             "meta/schedule/list",
+            ConsoleMobLoad::MayLoad,
         )
         .await
         .expect("a request that names no mob is served");
@@ -2325,6 +2350,7 @@ async fn audit_log_holding(changes: &[Value]) -> Arc<crate::console_audit::Conso
             issuer: None,
             subject: None,
             assurance: None,
+            mcp_token_id: None,
             login_scope_digest: None,
         };
         log.record(crate::console_audit::ConsoleAuditEntry::answered(
@@ -3244,6 +3270,14 @@ const TOLD_APART_BY_ANOTHER_ROW: &[(&str, &str)] = &[
         "the_consoles_methods_of_the_family_tell_two_mobs_apart",
     ),
     (
+        "meta/identity/resolved_tools",
+        "session_observations_use_only_the_named_loaded_team",
+    ),
+    (
+        "meta/identity/routing_status",
+        "session_observations_use_only_the_named_loaded_team",
+    ),
+    (
         "meta/identity/tools",
         "the_consoles_methods_of_the_family_tell_two_mobs_apart",
     ),
@@ -4136,6 +4170,7 @@ async fn a_requests_governance_reads_the_runtime_of_the_mob_it_is_served_for() {
         Some(&resolver),
         &NamedMob::from_query(Some(second_id.to_string())),
         "meta/list_members",
+        ConsoleMobLoad::MayLoad,
     )
     .await
     .expect("the second mob resolves");
@@ -4200,6 +4235,7 @@ async fn a_request_for_a_mob_whose_runtime_governs_sends_is_governed_on_any_cons
         Some(&resolver),
         &NamedMob::from_query(Some(second_id.to_string())),
         "meta/list_members",
+        ConsoleMobLoad::MayLoad,
     )
     .await
     .expect("the second mob resolves");
@@ -6009,6 +6045,97 @@ fn an_operator_connected_alice_and_bob(snapshot: &Value) -> bool {
     })
 }
 
+/// The MCP adapter must preserve the target on every step, including the
+/// operation receipt and audit read. Both rosters contain the same names.
+#[tokio::test]
+async fn scoped_mcp_topology_changes_only_the_named_team() {
+    use super::mcp_door::test_client::{create_personal, tool_answer};
+
+    let (_launch_dir, launch) = editable_runtime_with_alice_and_bob("mcp-launch").await;
+    let (_second_dir, second) = editable_runtime_with_alice_and_bob("mcp-second").await;
+    let other = second.mob_id();
+    let state = ConsoleJsonState {
+        mcp_door: super::ConsoleMcpDoor::On,
+        decisions: crate::console_auth_config::parse_console_auth_config(&json!({
+            "provider": "jwt", "accounts": "personal",
+            "shared_secret": DOOR_ROWS_SIGNING_SECRET,
+            "email_allowlist": [DOOR_ROWS_ADMIN, DOOR_ROWS_WITHOUT_RULES],
+        }))
+        .expect("personal sign-in"),
+        ..door_rows_state(&launch, other.as_str())
+    };
+    let (app, _resolver) = console_of_two_mobs_over(state, &launch, &second);
+    let permissions = &["topology_read", "topology_write"];
+    let create = |email| {
+        let login = door_rows_token(email);
+        let app = app.clone();
+        async move { create_personal(&app, &login, permissions, json!({"kind":"never"})).await }
+    };
+    let grant = create(DOOR_ROWS_ADMIN).await;
+    let token = grant["token"].as_str();
+    let restricted = create(DOOR_ROWS_WITHOUT_RULES).await;
+    let mut params = json!({
+        "mob_id":other,"operations":alice_bob_operations("connect"),"expected_revision":0,
+    });
+    let plan = tool_answer(&app, token, "meta_plan_topology", params.clone())
+        .await
+        .expect("preview");
+    assert_eq!(plan["authority"], json!(other));
+    assert_eq!(plan["base_revision"], 0);
+    params["idempotency_key"] = json!("connect-only-on-second");
+    assert!(
+        tool_answer(
+            &app,
+            restricted["token"].as_str(),
+            "meta_apply_topology",
+            params.clone()
+        )
+        .await
+        .is_err()
+    );
+    let receipt = tool_answer(&app, token, "meta_apply_topology", params.clone())
+        .await
+        .expect("apply on second");
+    assert_eq!(receipt["status"], "applied");
+    assert_eq!(receipt["revision"], 1);
+    let replay = tool_answer(&app, token, "meta_apply_topology", params)
+        .await
+        .expect("idempotent retry");
+    assert_eq!(replay["operation_id"], receipt["operation_id"]);
+    for (team, revision) in [(launch.mob_id(), 0), (other, 1)] {
+        let mob = json!({"mob_id":team});
+        let view = tool_answer(&app, token, "meta_topology", mob.clone())
+            .await
+            .expect("view");
+        assert_eq!(view["revision"], revision);
+        assert_eq!(an_operator_connected_alice_and_bob(&view), revision == 1);
+        let audit = tool_answer(&app, token, "meta_topology_audit", mob)
+            .await
+            .expect("audit");
+        let appears = audit["records"]
+            .as_array()
+            .expect("records")
+            .iter()
+            .any(|row| row["operation_id"] == receipt["operation_id"]);
+        assert_eq!(appears, revision == 1);
+        let operation = tool_answer(
+            &app,
+            token,
+            "meta_topology_operation",
+            json!({"mob_id":team, "operation_id":receipt["operation_id"]}),
+        )
+        .await;
+        if revision == 1 {
+            assert_eq!(
+                operation.expect("operation")["operation_id"],
+                receipt["operation_id"]
+            );
+        } else {
+            assert!(operation.is_err());
+        }
+    }
+}
+
 /// The console's topology methods tell two mobs apart. On a console of two
 /// mobs whose members have the same names, an administrator's apply that
 /// names the second mob connects that mob's two members and moves that
@@ -7419,6 +7546,7 @@ async fn a_console_audit_row_of_a_mob_the_host_created_is_of_the_mob_that_stands
             issuer: None,
             subject: None,
             assurance: None,
+            mcp_token_id: None,
             login_scope_digest: None,
         };
         log.record(crate::console_audit::ConsoleAuditEntry::answered(
@@ -7631,6 +7759,7 @@ async fn a_member_row_and_a_tool_call_row_of_a_mob_are_of_the_mob_that_stands_un
             issuer: None,
             subject: None,
             assurance: None,
+            mcp_token_id: None,
             login_scope_digest: None,
         };
         let params = match set {
@@ -7990,6 +8119,11 @@ const WORKGRAPH_REQUESTS: &[(&str, &str)] = &[
     (
         "meta/workgraph/close",
         r#"{"id":"ITEM","expected_revision":987654,"status":"completed"}"#,
+    ),
+    (
+        "meta/workgraph/dispose",
+        r#"{"key":"door-rows-stale-review","action":"cancel","reason":"door rows",
+            "items":[{"id":"ITEM","expected_revision":987654}]}"#,
     ),
     ("meta/workgraph/events", "{}"),
     (
@@ -9067,7 +9201,7 @@ async fn a_mob_of_undecided_creation_is_listed_for_the_launch_mob_alone() {
 /// the family beside the two that create, which the row gives each graph
 /// its items with, and the confirmation, which only a signed-in person
 /// makes.
-const WORKGRAPH_CHANGES: [&str; 14] = [
+const WORKGRAPH_CHANGES: [&str; 15] = [
     "meta/workgraph/update",
     "meta/workgraph/evidence/add",
     "meta/workgraph/claim",
@@ -9082,14 +9216,15 @@ const WORKGRAPH_CHANGES: [&str; 14] = [
     "meta/workgraph/policy/escalate",
     "meta/workgraph/attention/break_glass_reassign",
     "meta/workgraph/close",
+    "meta/workgraph/dispose",
     "meta/workgraph/attention/prune",
 ];
 
 /// The changes of [`WORKGRAPH_CHANGES`] that are answered a result in the
-/// row below, in the order it asks them: the same thirteen for each of its
+/// row below, in the order it asks them: the same fourteen for each of its
 /// two mobs. The one other change is refused there, for each mob alike
 /// ([`WORKGRAPH_CHANGE_REFUSED`]).
-const WORKGRAPH_CHANGES_THAT_LAND: [&str; 13] = [
+const WORKGRAPH_CHANGES_THAT_LAND: [&str; 14] = [
     "meta/workgraph/update",
     "meta/workgraph/evidence/add",
     "meta/workgraph/claim",
@@ -9102,6 +9237,7 @@ const WORKGRAPH_CHANGES_THAT_LAND: [&str; 13] = [
     "meta/workgraph/policy/escalate",
     "meta/workgraph/attention/break_glass_reassign",
     "meta/workgraph/close",
+    "meta/workgraph/dispose",
     "meta/workgraph/attention/prune",
 ];
 
@@ -9187,6 +9323,15 @@ async fn a_workgraph_change_lands_in_the_graph_of_the_mob_its_request_names_and_
             mob_id,
         )
         .await;
+        let reviewed = ask(
+            "meta/workgraph/create",
+            json!({"title": format!("an item reviewed for cancellation of {named}")}),
+            mob_id,
+        )
+        .await;
+        let reviewed_id = reviewed["result"]["item"]["id"]
+            .as_str()
+            .expect("an item was created for the group disposition");
         let held = goal("a goal that is paused", "door-rows-holds").await;
         let moved = goal("a goal that is reassigned", "door-rows-hands-over").await;
         let closing = goal("a goal that is closed", "door-rows-closes").await;
@@ -9282,6 +9427,15 @@ async fn a_workgraph_change_lands_in_the_graph_of_the_mob_its_request_names_and_
                     "id": item_id,
                     "expected_revision": item_now,
                     "status": "completed",
+                }),
+                "meta/workgraph/dispose" => json!({
+                    "key": "door-rows-reviewed-cancellation",
+                    "action": "cancel",
+                    "reason": "door rows",
+                    "items": [{
+                        "id": reviewed_id,
+                        "expected_revision": item_revision(reviewed_id).await,
+                    }],
                 }),
                 _ => json!({}),
             };

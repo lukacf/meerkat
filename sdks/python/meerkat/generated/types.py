@@ -6392,6 +6392,17 @@ carries it."""
 
 
 @dataclass
+class WorkDecisionInterpretation:
+    """A participant's reading of a proposal. The answer records who supplied
+this interpretation. It confers no authority and decides nothing."""
+    certainty: WorkDecisionCertainty
+    context: str
+    duration: WorkDecisionDuration
+    quote: str
+    strength: WorkDecisionStrength
+
+
+@dataclass
 class WorkDelegationRead:
     """A piece of work delegated under a responsibility."""
     responsibility: WorkResponsibilityId
@@ -6601,6 +6612,7 @@ class WorkProposalAnswer:
     by: WorkActorRecord
     role: WorkRegisterRole
     text: str
+    interpretation: Optional[WorkDecisionInterpretation] = None
 
 
 @dataclass
@@ -6645,6 +6657,7 @@ class WorkRuling:
     statement: str
     verdict: WorkVerdict
     exceptions: Optional[list[WorkRulingException]] = None
+    reason: Optional[str] = None
     superseded_by: Optional[WorkRulingId] = None
     supersedes: Optional[WorkRulingId] = None
 
@@ -10576,6 +10589,15 @@ WorkRulingState = Literal['operative', 'superseded']
 
 # What a ruling says to its proposal.
 WorkVerdict = Literal['approved', 'rejected']
+
+# How the participant understands the force of the quoted words.
+WorkDecisionStrength = Literal['preference', 'request', 'requirement', 'prohibition', 'permission', 'uncertain']
+
+# The participant's confidence in this interpretation.
+WorkDecisionCertainty = Literal['high', 'medium', 'low']
+
+# How long the participant understands the quoted words to apply.
+WorkDecisionDuration = Literal['once', 'standing', 'unspecified']
 
 # One topic a decision can be about, as the host names it. Core
 # compares topics for equality and never reads a meaning from one.

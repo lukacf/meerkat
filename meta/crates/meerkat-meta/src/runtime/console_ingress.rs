@@ -2420,6 +2420,11 @@ struct RetainedConsoleVerification {
 /// to one immutable router. Dropping its grant prevents later admissions.
 enum ConsoleCredential {
     Login(String),
+    ScopedMcp {
+        key: String,
+        id: String,
+        can_decide: bool,
+    },
     PersonalMcp {
         verified: Box<VerifiedConsoleToken>,
         active: std::sync::Weak<()>,
@@ -2427,6 +2432,97 @@ enum ConsoleCredential {
 }
 
 impl ResolvedConsoleCaller {
+    pub(crate) fn accepts_grant(
+        decisions: &RuntimeDecisionState,
+        grant: &crate::auth::mcp::PersonalGrant,
+    ) -> Option<()> {
+        let oidc = &decisions.trusted_oidc;
+        if decisions.console.read_only
+            || oidc.shared_account_tokens
+            || grant.provider == AuthProvider::ServiceIdentity
+            || grant.subject.trim().is_empty()
+            || oidc.audience != grant.audience
+            || oidc.require_verified_email != grant.require_verified_email
+            || parse_oidc_discovery_json(&oidc.discovery_json).ok()?.issuer != grant.issuer
+            || crate::gateway_composition::ConsoleAuthPosture::of(decisions)
+                != crate::gateway_composition::ConsoleAuthPosture::Enforced
+        {
+            return None;
+        }
+        crate::decisions::enforce_console_route_access(
+            &decisions.auth,
+            &decisions.console,
+            &ConsoleAccessRequest {
+                email: grant.principal.clone(),
+                provider: grant.provider.clone(),
+            },
+        )
+        .ok()?;
+        Some(())
+    }
+
+    /// Rebuild the caller of an independent personal credential from a
+    /// trusted session record. Only MCP admits these credentials. No signed
+    /// login association is claimed, and a deployment that changed its
+    /// trust boundary must not adopt a previous issuer's delegations.
+    pub(crate) fn scoped_mcp(
+        decisions: &RuntimeDecisionState,
+        fences: &ConsoleSessionFences,
+        grant: &crate::auth::mcp::PersonalGrant,
+        key: String,
+        digest: [u8; 32],
+    ) -> Option<Self> {
+        Self::accepts_grant(decisions, grant)?;
+        let refused_from = match grant.expires_at {
+            Some(expiry) => Some(UNIX_EPOCH.checked_add(std::time::Duration::from_secs(expiry))?),
+            None => None,
+        };
+        let verification = ConsoleCallerVerification {
+            retained: Arc::new(RetainedConsoleVerification {
+                decisions: decisions.clone(),
+                fences: fences.clone(),
+                fence_revision: fences.revision(),
+                credential: ConsoleCredential::ScopedMcp {
+                    key,
+                    id: grant.id.clone(),
+                    can_decide: grant
+                        .permissions
+                        .contains(&crate::auth::mcp::Permission::ApprovalsDecide),
+                },
+                caller: ConsoleTokenCaller {
+                    principal: grant.principal.clone(),
+                    provider: grant.provider.clone(),
+                    issuer: grant.issuer.clone(),
+                    human: Some(ConsoleTokenHuman {
+                        subject: grant.subject.clone(),
+                        login_scope: None,
+                    }),
+                },
+                accepted_from_epoch_seconds: grant.created_at,
+                refused_from_epoch_seconds: grant.expires_at,
+                refused_from,
+            }),
+        };
+        verification.current_at(SystemTime::now())?;
+        Some(Self {
+            auth: ConsoleAccessRequest {
+                email: grant.principal.clone(),
+                provider: grant.provider.clone(),
+            },
+            issuer: grant.issuer.clone(),
+            human: Some(AuthenticatedConsoleHuman {
+                provider: grant.provider.clone(),
+                issuer: grant.issuer.clone(),
+                subject: grant.subject.clone(),
+                expires_at_epoch_seconds: grant.expires_at,
+                token_digest: digest,
+                login_scope: None,
+                verification: Some(verification.clone()),
+            }),
+            verification,
+        })
+    }
+
     /// Narrow a freshly verified human login to an expiring MCP grant.
     /// No service, shared, open or delegated caller can issue one.
     pub(crate) fn personal_mcp(
@@ -2486,6 +2582,17 @@ pub(crate) struct CurrentConsoleCaller {
 }
 
 impl ConsoleCallerVerification {
+    pub(crate) fn mcp_token_id(&self) -> Option<&str> {
+        match &self.retained.credential {
+            ConsoleCredential::ScopedMcp { id, .. } => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn login_current(&self) -> bool {
+        self.admitted_again_at(SystemTime::now())
+    }
+
     /// The first instant the verifier refuses the token on its expiry, as
     /// the verification that accepted it computed it; `None` when the token
     /// has no `exp` and so never lapses.
@@ -2526,6 +2633,32 @@ impl ConsoleCallerVerification {
                     refused_from: verified.refused_from,
                 })
             }
+            ConsoleCredential::ScopedMcp { key, id, .. } => {
+                let second = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
+                let principal = &retained.caller.principal;
+                let fence = retained.fences.not_before(principal);
+                let current = retained.fences.read_mcp_grants(|grants| {
+                    grants
+                        .get(key)
+                        .is_some_and(|grant| grant.id == *id && grant.active(second, fence))
+                });
+                if !current {
+                    return None;
+                }
+                crate::decisions::enforce_console_route_access(
+                    &retained.decisions.auth,
+                    &retained.decisions.console,
+                    &ConsoleAccessRequest {
+                        provider: retained.caller.provider.clone(),
+                        email: principal.clone(),
+                    },
+                )
+                .ok()?;
+                Some(CurrentConsoleCaller {
+                    principal: principal.clone(),
+                    refused_from: retained.refused_from,
+                })
+            }
             ConsoleCredential::PersonalMcp { verified, active } => {
                 let second = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
                 // The grant table owns the only strong reference. Even a
@@ -2556,7 +2689,8 @@ impl ConsoleCallerVerification {
     /// same acceptance and the same caller, and nothing written.
     fn admitted_again_at(&self, now: SystemTime) -> bool {
         let retained = &*self.retained;
-        // A delegated MCP caller cannot stand as a human approver.
+        // Host consent evidence specifically attests an interactive login.
+        // Console approval delegation never extends to host consent.
         let ConsoleCredential::Login(token) = &retained.credential else {
             return false;
         };
@@ -2719,6 +2853,26 @@ impl PartialEq for AuthenticatedConsoleHuman {
 impl Eq for AuthenticatedConsoleHuman {}
 
 impl AuthenticatedConsoleHuman {
+    pub(crate) fn mcp_token_id(&self) -> Option<&str> {
+        self.verification.as_ref()?.mcp_token_id()
+    }
+
+    /// Only interactive logins and credentials explicitly delegated for
+    /// Console decisions can act as a decider. This does not bypass the
+    /// Console's own live checks or qualify for host consent evidence.
+    pub(crate) fn may_decide(&self) -> bool {
+        self.verification.as_ref().is_some_and(|verification| {
+            matches!(
+                verification.retained.credential,
+                ConsoleCredential::Login(_)
+                    | ConsoleCredential::ScopedMcp {
+                        can_decide: true,
+                        ..
+                    }
+            )
+        })
+    }
+
     /// The provider classification of the verified token.
     pub fn provider(&self) -> &AuthProvider {
         &self.provider

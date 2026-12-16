@@ -130,6 +130,22 @@ mod tests {
         Arc<PersistentSessionService<FactoryAgentBuilder>>,
         Arc<MeerkatMachine>,
     ) {
+        build_service_with_client(
+            root,
+            backend,
+            Arc::new(TestClient::for_provider(meerkat_core::Provider::OpenAI)),
+        )
+        .await
+    }
+
+    async fn build_service_with_client(
+        root: &std::path::Path,
+        backend: meerkat_store::RealmBackend,
+        client: Arc<dyn meerkat_client::LlmClient>,
+    ) -> (
+        Arc<PersistentSessionService<FactoryAgentBuilder>>,
+        Arc<MeerkatMachine>,
+    ) {
         let (_manifest, persistence) = meerkat::open_realm_persistence_in(
             root,
             "restart-realm",
@@ -140,9 +156,7 @@ mod tests {
         .expect("open realm persistence");
         let factory = AgentFactory::new(root.join("sessions"));
         let mut builder = FactoryAgentBuilder::new(factory, Config::default());
-        builder.default_llm_client = Some(Arc::new(TestClient::for_provider(
-            meerkat_core::Provider::OpenAI,
-        )));
+        builder.default_llm_client = Some(client);
         let (service, adapter) = build_runtime_backed_service(builder, 4, persistence)
             .expect("compose the runtime-backed service");
         (Arc::new(service), adapter)
@@ -201,8 +215,20 @@ mod tests {
         session_id: &meerkat::SessionId,
         prompt: &str,
     ) {
+        run_prompt_with_metadata(adapter, session_id, prompt, None).await;
+    }
+
+    async fn run_prompt_with_metadata(
+        adapter: &Arc<MeerkatMachine>,
+        session_id: &meerkat::SessionId,
+        prompt: &str,
+        metadata: Option<meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata>,
+    ) {
         let (_outcome, handle) = adapter
-            .accept_input_with_completion(session_id, Input::Prompt(PromptInput::new(prompt, None)))
+            .accept_input_with_completion(
+                session_id,
+                Input::Prompt(PromptInput::new(prompt, metadata)),
+            )
             .await
             .expect("accept prompt input");
         let handle = handle.expect("completion handle");
@@ -232,10 +258,12 @@ mod tests {
             FactoryAgentBuilder, PersistentSessionService, Session, build_service, materialize,
             run_prompt, stand_down,
         };
+        use meerkat::WorkInstructionValidity;
         use meerkat_core::service::SessionServiceInstructionExt;
         use meerkat_core::{
-            InstructionEffect, InstructionKey, InstructionNamespace, InstructionRevision,
-            InstructionSlot, InstructionWriteDisposition, SessionId, SessionInstructionChange,
+            InstructionActiveRef, InstructionContentDigest, InstructionEffect, InstructionKey,
+            InstructionNamespace, InstructionRevision, InstructionSlot,
+            InstructionWriteDisposition, SessionId, SessionInstructionChange,
             SessionInstructionWrite,
         };
         use meerkat_workgraph::{
@@ -243,14 +271,59 @@ mod tests {
             WorkAdmissionKey, WorkDecisionGrant, WorkDecisionGrantAnswer, WorkDecisionScope,
             WorkDecisionTopic, WorkGrantRef, WorkGrantSource, WorkGraphService,
             WorkInstructionCitation, WorkInstructionCitationError as CitationError,
+            WorkInstructionContextRequest, WorkInstructionOrigin, WorkInstructionOriginRequest,
             WorkInstructionSource, WorkInstructionSpeaker, WorkItemId, WorkNamespace,
             WorkOrderHoldAnswer, WorkOrderParty, WorkOwner, WorkOwnerKey, WorkParticipantRole,
             WorkProposalId, WorkRegisterHostAnswer, WorkRegisterHostFacts, WorkRegisterInput,
             WorkRegisterOutcome, WorkRegisterReceipt, WorkRegisterRequest, WorkRegisterSeatAnswer,
-            WorkRegisterService, WorkResponsibilityId, WorkSuccessionAnswer,
+            WorkRegisterService, WorkResponsibilityId, WorkRulingId, WorkSuccessionAnswer,
             WorkSuccessionUseAnswer, WorkVerdict,
         };
-        use std::sync::Arc;
+        use std::sync::{Arc, Mutex};
+
+        // Observe only the injected request tail. Compaction uses the same
+        // client, so a leaked reference on the summary call is visible too.
+        #[cfg(feature = "session-compaction")]
+        struct RequestTails {
+            client: super::TestClient,
+            tails: std::sync::Mutex<Vec<Option<String>>>,
+        }
+
+        #[cfg(feature = "session-compaction")]
+        #[async_trait::async_trait]
+        impl meerkat_client::LlmClient for RequestTails {
+            fn provider(&self) -> meerkat_core::Provider {
+                self.client.provider()
+            }
+
+            async fn health_check(&self) -> Result<(), meerkat_client::LlmError> {
+                self.client.health_check().await
+            }
+
+            fn project_replay_messages(
+                &self,
+                messages: &[meerkat_core::Message],
+            ) -> Result<Vec<meerkat_core::Message>, meerkat_client::LlmError> {
+                self.client.project_replay_messages(messages)
+            }
+
+            fn stream<'a>(
+                &'a self,
+                request: &'a meerkat_client::LlmRequest,
+            ) -> meerkat_client::types::LlmStream<'a> {
+                let tail = match request.messages.last() {
+                    Some(meerkat_core::Message::User(user))
+                        if user.transcript_role
+                            == meerkat_core::types::TranscriptUserRole::InjectedContext =>
+                    {
+                        Some(user.text_content())
+                    }
+                    _ => None,
+                };
+                self.tails.lock().unwrap().push(tail);
+                self.client.stream(request)
+            }
+        }
 
         type Service = PersistentSessionService<FactoryAgentBuilder>;
         const WORDS: &str = "  Preserve the release notes.\nCheck café labels.  ";
@@ -355,14 +428,46 @@ mod tests {
             }
         }
 
-        // Host permissions, independent of the register. No transcript, words or
-        // decision are kept here. This host serializes its writes and reads.
+        // The host keeps its permissions and optional original message outside
+        // the session and register. It serializes its writes and reads.
         #[derive(Clone)]
         struct Owner {
             session: SessionId,
             responsibility: WorkResponsibilityId,
             share: Option<WorkOwnerKey>,
             read: Option<(WorkOwnerKey, WorkProposalId)>,
+            message: Option<WorkInstructionOrigin>,
+            validity: WorkInstructionValidity,
+        }
+
+        // The archive authorizes one reader and proposal independently of
+        // the current session. It cannot supply a live citation.
+        struct Archive<'a> {
+            reader: &'a WorkOwnerKey,
+            responsibility: &'a WorkResponsibilityId,
+            proposal: &'a WorkProposalId,
+            message: Option<&'a WorkInstructionOrigin>,
+        }
+
+        impl meerkat::WorkInstructionHistory for Archive<'_> {
+            fn original_for_history(
+                &self,
+                principal: &WorkOwnerKey,
+                realm: &str,
+                namespace: &WorkNamespace,
+                responsibility: &WorkResponsibilityId,
+                proposal: &WorkProposalId,
+            ) -> Option<WorkInstructionOrigin> {
+                if principal != self.reader
+                    || realm != REALM
+                    || namespace != &WorkNamespace::default()
+                    || responsibility != self.responsibility
+                    || proposal != self.proposal
+                {
+                    return None;
+                }
+                self.message.cloned()
+            }
         }
 
         struct Current {
@@ -407,12 +512,46 @@ mod tests {
                     && source == &slot())
                     .then_some(&self.document)
             }
+
+            fn original_message(
+                &self,
+                request: &WorkInstructionOriginRequest<'_>,
+            ) -> Option<WorkInstructionOrigin> {
+                let message = self.owner.message.as_ref()?;
+                let allowed =
+                    match request.proposal {
+                        Some(proposal) => self.owner.read.as_ref().is_some_and(|(reader, id)| {
+                            reader == request.principal && id == proposal
+                        }),
+                        None => self.owner.share.as_ref() == Some(request.principal),
+                    };
+                (allowed
+                    && request.realm_id == REALM
+                    && request.namespace == &WorkNamespace::default()
+                    && request.responsibility == &self.owner.responsibility
+                    && request.session_id == &message.session_id
+                    && request.instruction == &message.instruction)
+                    .then(|| message.clone())
+            }
+
+            fn citation_validity(
+                &self,
+                request: &WorkInstructionOriginRequest<'_>,
+            ) -> WorkInstructionValidity {
+                // This host sets an external deadline or withdrawal only
+                // for the exact revision whose original it still holds.
+                if self.owner.validity != WorkInstructionValidity::Current {
+                    assert!(request.proposal.is_some());
+                    assert!(self.original_message(request).is_some());
+                }
+                self.owner.validity
+            }
         }
 
         // A service that remains bound across calls must reopen the
         // committed session every time, even if its read policy is fixed.
         struct SourceReader {
-            owner: Owner,
+            owner: Mutex<Owner>,
             service: Arc<Service>,
         }
 
@@ -427,7 +566,8 @@ mod tests {
                 proposal: &WorkProposalId,
                 source: &InstructionSlot,
             ) -> Option<Arc<dyn WorkInstructionSource + Send>> {
-                let current = self.owner.current(&self.service).await;
+                let owner = self.owner.lock().unwrap().clone();
+                let current = owner.current(&self.service).await;
                 current.for_citation(
                     principal,
                     realm,
@@ -489,6 +629,51 @@ mod tests {
                         proposal,
                     )
                     .await
+            }
+
+            async fn check_context(
+                &self,
+                service: &Service,
+                reader: &WorkRegisterService,
+                proposal: &WorkProposalId,
+                ruling: &WorkRulingId,
+                work: &WorkItemId,
+            ) -> Result<meerkat_core::lifecycle::TurnRequestContext, CitationError> {
+                let scope = scope();
+                let context = reader
+                    .operator_instruction_context(
+                        &self.current(service).await,
+                        &WorkInstructionContextRequest {
+                            session: &self.session,
+                            slot: &slot(),
+                            responsibility: &self.responsibility,
+                            proposal,
+                            ruling,
+                            work,
+                            topic: scope.topics().next().unwrap(),
+                        },
+                    )
+                    .await?;
+                let metadata: serde_json::Value = serde_json::from_str(context.as_str()).unwrap();
+                assert_eq!(metadata["ruling_id"], serde_json::json!(ruling));
+                assert_eq!(metadata["original_speaker"], "unavailable");
+                assert_eq!(metadata["grants_permission"], false);
+                // The request carries a reference. Source words and the
+                // reviewer's interpretation stay behind the citation read.
+                for line in WORDS.lines().chain([PARAPHRASE]) {
+                    assert!(!context.as_str().contains(line.trim()));
+                }
+                if let Some(message) = &self.message {
+                    for private in [
+                        &message.speaker.id,
+                        &message.channel,
+                        &message.message_id,
+                        &message.message_revision,
+                    ] {
+                        assert!(!context.as_str().contains(private));
+                    }
+                }
+                Ok(context)
             }
         }
 
@@ -606,6 +791,15 @@ mod tests {
 
         #[tokio::test]
         async fn operator_instruction_citation_requires_current_committed_session() {
+            check_restart(None).await;
+        }
+
+        #[tokio::test]
+        async fn operator_instruction_citation_requires_current_committed_session_with_origin() {
+            check_restart(Some(WorkOwnerKey::principal("release-author").unwrap())).await;
+        }
+
+        async fn check_restart(author: Option<WorkOwnerKey>) {
             let temp = tempfile::tempdir().unwrap();
             let principal = |name: &str| {
                 WorkActor::host_principal(WorkOwnerKey::principal(name).unwrap()).unwrap()
@@ -614,10 +808,41 @@ mod tests {
             let reader = principal("proofreader");
             let chair = principal("chair");
             let (mut owner, proposal, ruling) = {
+                #[cfg(feature = "session-compaction")]
+                let observer = Arc::new(RequestTails {
+                    client: super::TestClient::for_provider(meerkat_core::Provider::OpenAI),
+                    tails: std::sync::Mutex::default(),
+                });
+                #[cfg(feature = "session-compaction")]
+                let (service, machine) = super::build_service_with_client(
+                    temp.path(),
+                    meerkat_store::RealmBackend::Sqlite,
+                    observer.clone(),
+                )
+                .await;
+                #[cfg(not(feature = "session-compaction"))]
                 let (service, machine) = build_service(temp.path()).await;
                 let session = Session::new();
                 let id = session.id().clone();
                 materialize(&service, &machine, session).await;
+                // The host binds its authenticated message at the original
+                // write, before the session has a transcript to compact.
+                let message = author.map(|speaker| WorkInstructionOrigin {
+                    session_id: id.clone(),
+                    instruction: InstructionActiveRef {
+                        namespace: slot().namespace,
+                        key: slot().key,
+                        revision: InstructionRevision::new(1).unwrap(),
+                        content_sha256: InstructionContentDigest::for_body(WORDS),
+                        body_bytes: WORDS.len() as u64,
+                    },
+                    speaker,
+                    channel: "private-release-inbox".into(),
+                    message_id: "release-notes-417".into(),
+                    message_revision: "edit-2".into(),
+                    authored_at: "2026-09-11T13:28:05.127Z".parse().unwrap(),
+                    words: WORDS.into(),
+                });
                 record(&service, &id, 1, Some(WORDS)).await;
                 let pending = service.read_session_instructions(&id).await.unwrap();
                 assert!(pending.effective.is_empty());
@@ -633,6 +858,8 @@ mod tests {
                     responsibility: bound.responsibility_id,
                     share: None,
                     read: None,
+                    message,
+                    validity: WorkInstructionValidity::Current,
                 };
                 let version = bound.responsibility_version;
                 // Register participation alone does not authorize sharing. The same
@@ -686,16 +913,52 @@ mod tests {
                         })
                     };
                     let before = owner.cite(&service, &reviewer, &proposal).await.unwrap();
+                    let context = owner
+                        .check_context(
+                            &service,
+                            &reviewer,
+                            &proposal,
+                            ruled.ruling_id.as_ref().unwrap(),
+                            &before.approval().affects[0],
+                        )
+                        .await
+                        .unwrap();
                     assert!(!has_summary(&owner.current(&service).await.document));
                     assert_eq!(
                         machine.request_compaction(&owner.session).await.unwrap(),
                         CompactionRequestReceipt::Requested
                     );
-                    run_prompt(&machine, &owner.session, "Continue the review.").await;
+                    let mut metadata =
+                        meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata::default();
+                    metadata.request_only_context.push(context.clone());
+                    super::run_prompt_with_metadata(
+                        &machine,
+                        &owner.session,
+                        "Continue the review.",
+                        Some(metadata),
+                    )
+                    .await;
+                    {
+                        let tails = observer.tails.lock().unwrap();
+                        assert_eq!(tails.last().unwrap().as_deref(), Some(context.as_str()));
+                        assert_eq!(
+                            tails
+                                .iter()
+                                .flatten()
+                                .filter(|t| t.as_str() == context.as_str())
+                                .count(),
+                            1
+                        );
+                    }
 
                     // A request alone is not proof that the live session compacted.
                     let compacted = owner.current(&service).await.document;
                     assert!(has_summary(&compacted));
+                    assert!(
+                        !super::user_texts(&compacted)
+                            .iter()
+                            .any(|text| text.contains(context.as_str()))
+                    );
                     let history = compacted.transcript_history_state().unwrap().unwrap();
                     assert!(history.commits().any(|commit| {
                         commit.selection.semantic() == TranscriptRewriteSemantic::Compaction
@@ -705,6 +968,17 @@ mod tests {
                     assert_eq!(after.instruction().revision.get(), 1);
                     assert_eq!(after.words(), WORDS);
                     assert_eq!(Some(&after.approval().id), ruled.ruling_id.as_ref());
+                    let refreshed = owner
+                        .check_context(
+                            &service,
+                            &reviewer,
+                            &proposal,
+                            &after.approval().id,
+                            &after.approval().affects[0],
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(refreshed, context);
                     owner.read = None;
                     assert!(matches!(
                         owner.cite(&service, &reviewer, &proposal).await,
@@ -753,6 +1027,11 @@ mod tests {
             assert_eq!(citation.approval().decider, chair.record());
             assert_eq!(citation.approval().statement, PARAPHRASE);
             assert_eq!(citation.approval().verdict, WorkVerdict::Approved);
+            let work = &before.responsibility.work;
+            let context = owner
+                .check_context(&service, &reviewer, &proposal, &ruling, work)
+                .await
+                .unwrap();
 
             // Neither permission implies the other, and a past read buys no future read.
             let version = before.responsibility.version;
@@ -779,12 +1058,46 @@ mod tests {
                 citation
             );
 
-            let bound_reader = reviewer
-                .clone()
-                .with_instruction_reader(Arc::new(SourceReader {
-                    owner: owner.clone(),
-                    service: service.clone(),
-                }));
+            let request = WorkInstructionContextRequest {
+                session: &owner.session,
+                slot: &slot(),
+                responsibility: &owner.responsibility,
+                proposal: &proposal,
+                ruling: &ruling,
+                work,
+                topic: &WorkDecisionTopic::new("release.cut").unwrap(),
+            };
+            assert!(matches!(
+                reviewer
+                    .current_operator_instruction_context(&request)
+                    .await,
+                Err(CitationError::Unavailable)
+            ));
+            assert!(matches!(
+                reviewer
+                    .cite_current_operator_instruction_with_origin(
+                        &slot(),
+                        &owner.responsibility,
+                        &proposal
+                    )
+                    .await,
+                Err(CitationError::Unavailable)
+            ));
+            let host = Arc::new(SourceReader {
+                owner: Mutex::new(owner.clone()),
+                service: service.clone(),
+            });
+            let bound_reader = reviewer.clone().with_instruction_reader(host.clone());
+            let (fresh, original) = bound_reader
+                .cite_current_operator_instruction_with_origin(
+                    &slot(),
+                    &owner.responsibility,
+                    &proposal,
+                )
+                .await
+                .unwrap();
+            assert_eq!(fresh, citation);
+            assert_eq!(original, owner.message);
             assert_eq!(
                 bound_reader
                     .cite_current_operator_instruction(&slot(), &owner.responsibility, &proposal)
@@ -792,11 +1105,99 @@ mod tests {
                     .unwrap(),
                 citation,
             );
+            assert_eq!(
+                bound_reader
+                    .current_operator_instruction_context(&request)
+                    .await
+                    .unwrap(),
+                context
+            );
+            assert!(matches!(
+                bound_reader
+                    .current_operator_instruction_context(&WorkInstructionContextRequest {
+                        session: &SessionId::new(),
+                        ..request
+                    })
+                    .await,
+                Err(CitationError::Unrelated)
+            ));
 
+            // Neither the session nor the approval changed. An earlier
+            // successful citation must not outlive the host's evidence.
+            if let Some(mut changed) = original {
+                // The same reader must recheck the host on each request,
+                // even with unchanged words, applied revision and approval.
+                host.owner.lock().unwrap().validity =
+                    WorkInstructionValidity::Until("2000-01-01T00:00:00Z".parse().unwrap());
+                assert!(matches!(
+                    bound_reader
+                        .current_operator_instruction_context(&request)
+                        .await,
+                    Err(CitationError::Expired)
+                ));
+                host.owner.lock().unwrap().validity = WorkInstructionValidity::Withdrawn;
+                assert!(matches!(
+                    bound_reader
+                        .current_operator_instruction_context(&request)
+                        .await,
+                    Err(CitationError::Withdrawn)
+                ));
+                let retained = host.owner.lock().unwrap().message.clone();
+                let archive = Archive {
+                    reader: reader.owner_key().unwrap(),
+                    responsibility: &owner.responsibility,
+                    proposal: &proposal,
+                    message: retained.as_ref(),
+                };
+                assert_eq!(
+                    reviewer
+                        .historical_instruction_origin(&archive, &owner.responsibility, &proposal)
+                        .await
+                        .unwrap(),
+                    changed
+                );
+                host.owner.lock().unwrap().validity = WorkInstructionValidity::Current;
+                assert_eq!(
+                    bound_reader
+                        .current_operator_instruction_context(&request)
+                        .await
+                        .unwrap(),
+                    context
+                );
+
+                changed.message_revision = "edit-3".into();
+                for evidence in [Some(changed), None] {
+                    host.owner.lock().unwrap().message = evidence;
+                    assert!(matches!(
+                        bound_reader
+                            .cite_current_operator_instruction_with_origin(
+                                &slot(),
+                                &owner.responsibility,
+                                &proposal
+                            )
+                            .await,
+                        Err(CitationError::Unrelated)
+                    ));
+                }
+                host.owner.lock().unwrap().message = owner.message.clone();
+            }
+            drop(host);
             // The dormant write invalidates the citation before the next run.
             // Applying the exact paraphrase in both answer and ruling cannot
             // transfer the original approval to the changed instruction.
             record(&service, &owner.session, 2, Some(PARAPHRASE)).await;
+            assert!(matches!(
+                bound_reader
+                    .current_operator_instruction_context(&request)
+                    .await,
+                Err(CitationError::Unavailable)
+            ));
+            assert!(matches!(
+                owner
+                    .check_context(&service, &reviewer, &proposal, &ruling, work)
+                    .await,
+                Err(CitationError::Unavailable)
+            ));
             assert!(matches!(
                 bound_reader
                     .cite_current_operator_instruction(&slot(), &owner.responsibility, &proposal)
@@ -854,6 +1255,19 @@ mod tests {
             assert_eq!(Some(&cited.approval().id), second.ruling_id.as_ref());
             assert_eq!(&cited.approval().proposal, replacement);
 
+            // Approving an agent's paraphrase cannot transfer the old
+            // message's author to a new instruction in the same slot.
+            let (_, origin) = reviewer
+                .cite_operator_instruction_with_origin(
+                    &owner.current(&service).await,
+                    &slot(),
+                    &owner.responsibility,
+                    replacement,
+                )
+                .await
+                .unwrap();
+            assert!(origin.is_none());
+
             // The target revokes the source before the next run applies the change.
             record(&service, &owner.session, 3, None).await;
             let withdrawal = service
@@ -883,6 +1297,69 @@ mod tests {
                 owner.cite(&service, &reviewer, replacement).await,
                 Err(CitationError::Unavailable)
             ));
+            if let Some(message) = &owner.message {
+                let responsibility = &owner.responsibility;
+                let mut archive = Archive {
+                    reader: reader.owner_key().unwrap(),
+                    responsibility,
+                    proposal: &proposal,
+                    message: Some(message),
+                };
+                let history = reviewer
+                    .historical_instruction_origin(&archive, responsibility, &proposal)
+                    .await
+                    .unwrap();
+                assert_eq!(&history, message);
+                assert_eq!(history.words, WORDS);
+                assert_eq!(history.instruction.revision.get(), 1);
+                // Even the proposer needs the archive's permission.
+                assert!(matches!(
+                    writer
+                        .historical_instruction_origin(&archive, responsibility, &proposal)
+                        .await,
+                    Err(CitationError::Unavailable)
+                ));
+
+                let mut edited = message.clone();
+                edited.message_revision = "edit-3".into();
+                archive.message = Some(&edited);
+                assert!(matches!(
+                    reviewer
+                        .historical_instruction_origin(&archive, responsibility, &proposal)
+                        .await,
+                    Err(CitationError::Unrelated)
+                ));
+                archive.message = None;
+                assert!(matches!(
+                    reviewer
+                        .historical_instruction_origin(&archive, responsibility, &proposal)
+                        .await,
+                    Err(CitationError::Unavailable)
+                ));
+
+                // The replacement was admitted without an origin. Matching
+                // its words and revision later cannot add an author.
+                let later = WorkInstructionOrigin {
+                    instruction: cited.instruction().clone(),
+                    words: cited.words().into(),
+                    ..message.clone()
+                };
+                archive.proposal = replacement;
+                archive.message = Some(&later);
+                assert!(matches!(
+                    reviewer
+                        .historical_instruction_origin(&archive, responsibility, replacement)
+                        .await,
+                    Err(CitationError::Unrelated)
+                ));
+
+                // Allow the live source read too. Withdrawal still defeats it.
+                owner.read = Some((reader.owner_key().unwrap().clone(), proposal.clone()));
+                assert!(matches!(
+                    owner.cite(&service, &reviewer, &proposal).await,
+                    Err(CitationError::Unavailable)
+                ));
+            }
             stand_down(&service, &machine).await;
         }
     }

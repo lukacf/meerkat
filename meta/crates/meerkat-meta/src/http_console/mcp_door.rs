@@ -534,7 +534,16 @@ fn caller_of(
     headers: &axum::http::HeaderMap,
     uri: &axum::http::Uri,
 ) -> Option<(ConsoleHttpAuthContext, Access)> {
-    if headers.get_all(header::AUTHORIZATION).iter().count() > 1 {
+    // An auth proxy may append its own bearer. Never let that turn a URL
+    // credential into a successful request as a different principal.
+    if headers.get_all(header::AUTHORIZATION).iter().count() > 1
+        || uri.query().is_some_and(|query| {
+            form_urlencoded::parse(query.as_bytes()).any(|(key, value)| {
+                matches!(key.as_ref(), "auth_token" | "access_token" | "token")
+                    || value.starts_with(super::mcp_tokens::PREFIX)
+            })
+        })
+    {
         return None;
     }
     if let Some(token) = super::header_bearer_token(headers)
@@ -629,6 +638,8 @@ pub(super) async fn route(
             .into_response();
     };
     parts.headers.remove(header::AUTHORIZATION);
+    parts.headers.remove(header::PROXY_AUTHORIZATION);
+    parts.headers.remove("x-forwarded-authorization");
     parts.headers.remove(header::COOKIE);
     let stream = parts
         .headers
@@ -659,10 +670,21 @@ pub(super) async fn route(
             .with_json_response(!stream)
             .disable_allowed_hosts(),
     );
-    protocol
+    let mut response = protocol
         .handle(Request::from_parts(parts, axum::body::Body::from(body)))
         .await
-        .map(axum::body::Body::new)
+        .map(axum::body::Body::new);
+    // Tool lists, calls and event streams are all caller-specific.
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store, no-transform"),
+    );
+    if stream {
+        response
+            .headers_mut()
+            .insert("x-accel-buffering", header::HeaderValue::from_static("no"));
+    }
+    response
 }
 
 /// Name the door in a `meta/capabilities` answer's feature capabilities.

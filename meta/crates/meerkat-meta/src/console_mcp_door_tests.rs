@@ -675,6 +675,20 @@ async fn the_door_takes_its_caller_as_a_console_write_does() {
     let in_the_url = format!("{DOOR}?auth_token={token}");
     let (status, _, body) = door_request(&app, None, &in_the_url, None, &list).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    for query in [
+        "auth_token=other",
+        "access%5ftoken=other",
+        "k=mcp_pat_example",
+        "token=other",
+    ] {
+        let target = format!("{DOOR}?{query}");
+        let (status, _, body) = door_request(&app, Some(&token), &target, None, &list).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(!body.to_string().contains(query));
+    }
+    let (status, headers, _) = door_request(&app, Some(&token), DOOR, None, &list).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store, no-transform");
 
     let (status, _, body) = door_request(&app, Some("not-a-token"), DOOR, None, &list).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
@@ -2512,6 +2526,11 @@ async fn streamable_http_rejects_foreign_origins_and_can_answer_with_sse() {
         let answer = app.clone().oneshot(request).await.expect("response");
         if origin == "http://localhost" {
             assert_eq!(answer.status(), StatusCode::OK);
+            assert_eq!(
+                answer.headers()[header::CACHE_CONTROL],
+                "no-store, no-transform"
+            );
+            assert_eq!(answer.headers()["x-accel-buffering"], "no");
             assert!(
                 answer.headers()[header::CONTENT_TYPE]
                     .to_str()

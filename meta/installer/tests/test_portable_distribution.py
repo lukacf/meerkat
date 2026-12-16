@@ -73,3 +73,16 @@ def test_verification_requires_exact_approval_and_regular_file(tmp_path):
     link.symlink_to(team)
     with pytest.raises(OSError):
         portable_distribution.verify(link, approved)
+
+
+def test_two_member_handoff_matches_the_meta_host_fixture(tmp_path):
+    sample = EXAMPLE.parent / "team-of-two/blueprint.json"
+    fixture = INSTALLER.parents[1] / "connect/crates/meerkat-connect/tests/fixtures/portable/paired.json"
+    if not (INSTALLER.parents[1] / "connect/crates/meerkat-connect").is_dir():
+        pytest.skip("Standalone Meta does not ship the Rust host fixtures.")
+    destination = tmp_path / "paired.json"
+    result = run_cli("export", sample, destination)
+    assert result.returncode == 0, result.stderr
+    assert destination.read_bytes() == fixture.read_bytes()
+    expected = hashlib.sha256(fixture.read_bytes()).hexdigest()
+    assert result.stdout.decode() == expected + "\n"

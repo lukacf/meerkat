@@ -19,6 +19,9 @@ For this example the command prints the following SHA-256 digest.
 705e7373d5bc8b44ca96e5112e65637e036187ec03d062d28ddc3bad10a477d9
 ```
 
+[Launch desk](team-of-two/README.md) shows the same handoff for two peers
+with different read permissions.
+
 ## Review and transfer
 
 1. Review the complete `team.json`, including instructions, roster, provider,

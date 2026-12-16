@@ -70,6 +70,8 @@ const RECORD_VERSION: u32 = 1;
 /// ([`FenceRecordFile::fold_excess_sign_outs`]).
 const MAX_KEPT_SIGN_OUTS: usize = 64;
 
+type PersonalGrants = BTreeMap<String, super::mcp::PersonalGrant>;
+
 /// The record as stored.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct FenceRecordFile {
@@ -92,6 +94,10 @@ struct FenceRecordFile {
     /// while empty, as the sign-outs.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     folded_sign_outs: BTreeMap<String, PrincipalFence>,
+    /// Explicit, independent personal credentials. Like sign-outs, these
+    /// survive rewrites by older versions through the flattened fields.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    mcp_grants: PersonalGrants,
     /// Fields this binary does not know, kept as read so a rewrite never
     /// drops them.
     #[serde(flatten)]
@@ -107,6 +113,7 @@ impl Default for FenceRecordFile {
             non_expiring_principals: BTreeSet::new(),
             signed_out_logins: BTreeMap::new(),
             folded_sign_outs: BTreeMap::new(),
+            mcp_grants: BTreeMap::new(),
             other: BTreeMap::new(),
         }
     }
@@ -442,6 +449,44 @@ impl ConsoleSessionFences {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub(crate) fn read_mcp_grants<T>(&self, read: impl FnOnce(&PersonalGrants) -> T) -> T {
+        read(&self.read().mcp_grants)
+    }
+
+    /// Serialize creation and revocation with principal fences. Re-check
+    /// the issuing login inside the edit, after waiting for the writer.
+    /// Detached embeddings have the same semantics in memory only.
+    pub(crate) fn edit_mcp_grants<T, E>(
+        &self,
+        edit: impl FnOnce(&mut PersonalGrants) -> Result<T, E>,
+    ) -> Result<Result<T, E>, ConsoleSessionFencesError> {
+        let _writer = self
+            .inner
+            .writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut next = self.read().clone();
+        let value = match edit(&mut next.mcp_grants) {
+            Ok(value) => value,
+            Err(error) => return Ok(Err(error)),
+        };
+        if let Some(path) = self.path() {
+            if let Some(error) = self.commit_fence_change(path, next)? {
+                return Err(ConsoleSessionFencesError::DurabilityUnconfirmed {
+                    path: path.to_path_buf(),
+                    error,
+                });
+            }
+        } else {
+            self.inner
+                .record
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .mcp_grants = next.mcp_grants;
+        }
+        Ok(Ok(value))
+    }
+
     /// The fence of `principal`, read now: seconds since the epoch, or
     /// `None` when its sessions were never revoked.
     pub fn not_before(&self, principal: &str) -> Option<u64> {
@@ -542,6 +587,13 @@ impl ConsoleSessionFences {
         }
         let not_before_epoch_seconds = fence.not_before_epoch_seconds;
         let revoked_by = fence.revoker();
+        for grant in next.mcp_grants.values_mut() {
+            if grant.principal == principal
+                && grant.principal_fence != Some(not_before_epoch_seconds)
+            {
+                grant.revoked_at.get_or_insert(at);
+            }
+        }
         next.drop_spent_login_fences(now_epoch_seconds());
         let unconfirmed = self.commit_fence_change(path, next)?;
         tracing::info!(

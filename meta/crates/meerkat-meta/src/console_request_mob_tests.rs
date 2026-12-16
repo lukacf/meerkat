@@ -2325,6 +2325,7 @@ async fn audit_log_holding(changes: &[Value]) -> Arc<crate::console_audit::Conso
             issuer: None,
             subject: None,
             assurance: None,
+            mcp_token_id: None,
             login_scope_digest: None,
         };
         log.record(crate::console_audit::ConsoleAuditEntry::answered(
@@ -7419,6 +7420,7 @@ async fn a_console_audit_row_of_a_mob_the_host_created_is_of_the_mob_that_stands
             issuer: None,
             subject: None,
             assurance: None,
+            mcp_token_id: None,
             login_scope_digest: None,
         };
         log.record(crate::console_audit::ConsoleAuditEntry::answered(
@@ -7631,6 +7633,7 @@ async fn a_member_row_and_a_tool_call_row_of_a_mob_are_of_the_mob_that_stands_un
             issuer: None,
             subject: None,
             assurance: None,
+            mcp_token_id: None,
             login_scope_digest: None,
         };
         let params = match set {

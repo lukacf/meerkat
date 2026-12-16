@@ -2145,7 +2145,18 @@ async fn manage_personal(
     action: &str,
     site: &str,
 ) -> (StatusCode, Value) {
+    manage_request(app, login, scope, json!({"action":action}), site).await
+}
+
+async fn manage_request(
+    app: &Router,
+    login: &str,
+    scope: &str,
+    mut body: Value,
+    site: &str,
+) -> (StatusCode, Value) {
     use tower::ServiceExt as _;
+    body["expected_caller_scope"] = json!(scope);
     let req = axum::http::Request::builder()
         .method("POST")
         .uri("/console/mcp/token")
@@ -2153,16 +2164,14 @@ async fn manage_personal(
         .header(header::CONTENT_TYPE, "application/json")
         .header("x-meerkat-console", "personal-mcp")
         .header("sec-fetch-site", site)
-        .body(axum::body::Body::from(
-            json!({ "action": action, "expected_caller_scope": scope }).to_string(),
-        ))
+        .body(axum::body::Body::from(body.to_string()))
         .expect("personal token request");
     let response = app.clone().oneshot(req).await.expect("response");
     let status = response.status();
     if status == StatusCode::OK {
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     }
-    let bytes = axum::body::to_bytes(response.into_body(), 4096)
+    let bytes = axum::body::to_bytes(response.into_body(), 64 * 1024)
         .await
         .expect("body");
     (
@@ -2384,4 +2393,267 @@ fn delegated_verification_expires_and_is_invalidated_by_lease_drop() {
         .personal_mcp(std::sync::Arc::downgrade(&grant), [1; 32], now)
         .expect("grant");
     assert_eq!(capped, issued + 3600);
+}
+
+async fn management(app: &Router, login: &str, body: Value) -> (StatusCode, Value) {
+    let (_, who) = console_answer(app, Some(login), "meta/console/whoami", json!({})).await;
+    let scope = who["result"]["caller_scope"]
+        .as_str()
+        .expect("signed-in caller");
+    manage_request(app, login, scope, body, "same-origin").await
+}
+
+async fn create_personal(
+    app: &Router,
+    login: &str,
+    permissions: &[&str],
+    expiration: Value,
+) -> Value {
+    let (status, token) = management(app, login, json!({
+        "action":"create", "name":"Test client", "permissions":permissions, "expiration":expiration,
+    })).await;
+    assert_eq!(status, StatusCode::OK);
+    token
+}
+
+async fn pat_status(app: &Router, pat: &str) -> StatusCode {
+    door_request(
+        app,
+        Some(pat),
+        DOOR,
+        None,
+        &json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/list", "params":{},
+        }),
+    )
+    .await
+    .0
+}
+
+#[tokio::test]
+async fn named_tokens_are_independent_durable_and_fenced() -> TestResult {
+    use crate::auth::session_fence::ConsoleSessionFences;
+    let (dir, fences) = durable_fences();
+    let mut console = state();
+    console.session_fences = fences.clone();
+    let app = with_the_door(console);
+    let login = person_token();
+    let first = create_personal(&app, &login, &["agents_read"], json!({"kind":"never"})).await;
+    let second = create_personal(
+        &app,
+        &login,
+        &["messages_send"],
+        json!({"kind":"duration","seconds":86400}),
+    )
+    .await;
+    let pat = first["token"].as_str().expect("first credential");
+    let other = second["token"].as_str().expect("second credential");
+    assert!(first["expires_at"].is_null());
+    assert_eq!(
+        second["expires_at"].as_u64(),
+        second["created_at"].as_u64().map(|n| n + 86400)
+    );
+    let record = std::fs::read_to_string(fences.path().expect("durable"))?;
+    for secret in [pat, other, &login, "mcp-rows"] {
+        assert!(!record.contains(secret));
+    }
+    assert!(
+        listed_names(&app, Some(pat))
+            .await
+            .iter()
+            .any(|name| name == "meta_list_agents")
+    );
+    assert!(
+        !listed_names(&app, Some(pat))
+            .await
+            .iter()
+            .any(|name| name == "meta_send_message")
+    );
+    assert!(
+        !listed_names(&app, Some(other))
+            .await
+            .iter()
+            .any(|name| name == "meta_list_agents")
+    );
+    let denied = door_answer(
+        &app,
+        Some(pat),
+        "tools/call",
+        json!({"name":"meta_send_message","arguments":{"identity":"alpha","content":"denied"}}),
+    )
+    .await;
+    assert_eq!(denied["error"]["data"]["kind"], "token_scope");
+    let (status, list) = management(&app, &login, json!({"action":"list"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["durable"], true);
+    let tokens = list["tokens"].as_array().expect("inventory");
+    assert_eq!(tokens.len(), 2);
+    assert!(
+        tokens
+            .iter()
+            .all(|row| row["last_used_at"].is_number() && row["status"] == "active")
+    );
+    assert!(!list.to_string().contains("mcp_pat_"));
+    assert!(!super::console_sign_out_tests::accepted(&app, pat).await);
+    assert_eq!(
+        manage_request(&app, pat, "test", json!({"action":"list"}), "same-origin")
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let mut claims = super::console_token_lapse_tests::human_claims();
+    claims["sub"] = json!("different-person");
+    let stranger = token(claims, Some(now_seconds() + 120));
+    assert_eq!(
+        management(&app, &stranger, json!({"action":"list"}))
+            .await
+            .1["tokens"],
+        json!([])
+    );
+    let revoke = json!({"action":"revoke_named","id":first["id"]});
+    assert_eq!(
+        management(&app, &stranger, revoke.clone()).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, out) = console_answer(&app, Some(&login), "meta/console/sign_out", json!({})).await;
+    assert!(out["error"].is_null());
+    drop(app);
+    let reopen = || -> Result<ConsoleJsonState, BoxError> {
+        let mut console = state();
+        console.session_fences = ConsoleSessionFences::open_in_state_dir(dir.path())?;
+        Ok(console)
+    };
+    let mut untrusted = reopen()?;
+    untrusted.decisions.trusted_oidc.audience = "different".to_string();
+    assert_eq!(
+        pat_status(&with_the_door(untrusted), pat).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let mut removed = reopen()?;
+    removed.decisions.auth.email_allowlist = vec!["another@example.com".into()];
+    assert_eq!(
+        pat_status(&with_the_door(removed), pat).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let app = with_the_door(reopen()?);
+    assert_eq!(pat_status(&app, pat).await, StatusCode::OK);
+    let fresh = login_token(Some("new-login"), now_seconds());
+    assert_eq!(management(&app, &fresh, revoke).await.0, StatusCode::OK);
+    let console = reopen()?;
+    let fences = console.session_fences.clone();
+    let app = with_the_door(console);
+    assert_eq!(pat_status(&app, pat).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(pat_status(&app, other).await, StatusCode::OK);
+    fences.revoke_sessions(BOB, std::time::SystemTime::now())?;
+    assert_eq!(pat_status(&app, other).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        pat_status(&with_the_door(reopen()?), other).await,
+        StatusCode::UNAUTHORIZED
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn expiry_is_explicit_and_never_is_not_a_sentinel() {
+    let console = state();
+    let grants = super::mcp_tokens::Grants::default();
+    let app = with_the_door(console.clone());
+    let login = person_token();
+    for invalid in [
+        Value::Null,
+        json!({}),
+        json!({"kind":"never","seconds":1}),
+        json!({"kind":"duration","seconds":0}),
+        json!({"kind":"duration","seconds":u64::MAX}),
+        json!({"kind":"at","epoch_seconds":now_seconds()-1}),
+    ] {
+        let response = management(&app,&login,json!({"action":"create","name":"bad","permissions":["agents_read"],"expiration":invalid})).await;
+        assert!(response.0.is_client_error() && response.1.get("token").is_none());
+    }
+    for permissions in [
+        json!([]),
+        json!(["admin"]),
+        json!(["agents_read", "not_a_scope"]),
+    ] {
+        assert!(management(&app,&login,json!({"action":"create","name":"invalid","permissions":permissions,"expiration":{"kind":"never"}})).await.0.is_client_error());
+    }
+    let at = now_seconds() + 600;
+    let custom = create_personal(
+        &app,
+        &login,
+        &["agents_read"],
+        json!({"kind":"at","epoch_seconds":at}),
+    )
+    .await;
+    let never = create_personal(&app, &login, &["agents_read"], json!({"kind":"never"})).await;
+    assert_eq!(custom["expires_at"], at);
+    let check = |value: &Value| {
+        grants
+            .resolve(&console, value["token"].as_str().expect("issued"))
+            .expect("valid")
+            .0
+            .verification
+            .expect("verification")
+    };
+    let finite = check(&custom);
+    let indefinite = check(&never);
+    let time = |seconds| std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+    assert!(finite.current_at(time(at - 1)).is_some());
+    assert!(finite.current_at(time(at)).is_none());
+    assert!(
+        indefinite
+            .current_at(time(at + 86400 * 365 * 100))
+            .is_some()
+    );
+    assert!(indefinite.refused_from().is_none());
+    let _ = management(
+        &app,
+        &login,
+        json!({"action":"revoke_named","id":never["id"]}),
+    )
+    .await;
+    assert!(indefinite.current_at(time(at)).is_none());
+}
+
+#[tokio::test]
+async fn streamable_http_rejects_foreign_origins_and_can_answer_with_sse() {
+    use tower::ServiceExt as _;
+    let app = with_the_door(state());
+    for origin in [
+        "https://other.invalid",
+        "null",
+        "https://localhost/path",
+        "http://localhost",
+    ] {
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(DOOR)
+            .header(header::HOST, "localhost")
+            .header(header::ORIGIN, origin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "text/event-stream, application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {}", person_token()))
+            .body(axum::body::Body::from(
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":initialize(REVISION)})
+                    .to_string(),
+            ))
+            .expect("request");
+        let answer = app.clone().oneshot(request).await.expect("response");
+        if origin == "http://localhost" {
+            assert_eq!(answer.status(), StatusCode::OK);
+            assert!(
+                answer.headers()[header::CONTENT_TYPE]
+                    .to_str()
+                    .expect("MIME")
+                    .starts_with("text/event-stream")
+            );
+            let body = axum::body::to_bytes(answer.into_body(), 32768)
+                .await
+                .expect("body");
+            assert!(String::from_utf8_lossy(&body).contains("meerkat-meta-console"));
+        } else {
+            assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+        }
+    }
 }

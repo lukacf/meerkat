@@ -2455,7 +2455,7 @@ fn console_json_router_with_state(state: ConsoleJsonState) -> Router {
     // Credential management is local to the issuing Console. Never give
     // listed remote gateways CORS access to newly issued bearer tokens.
     let router = if mcp_door::mounted(&state) {
-        let router = if mcp_tokens::available(&state.decisions) {
+        let router = if mcp_tokens::available(&state) {
             router.route("/console/mcp/token", post(mcp_tokens::manage))
         } else {
             router
@@ -3597,7 +3597,7 @@ async fn console_rpc_route(
     Json(request): Json<Value>,
 ) -> impl IntoResponse {
     let resolver = resolver.map(|axum::Extension(resolver)| resolver);
-    let personal = mcp_tokens::available(&state.decisions);
+    let personal = mcp_tokens::available(&state);
     let names_the_door = mcp_door::mounted(&state)
         && request.get("method").and_then(Value::as_str) == Some("meta/capabilities");
     let (status, Json(mut response)) =
@@ -19872,7 +19872,10 @@ impl ConsoleApprovalDecider {
         access: Option<&AccessView>,
         absent: &ConsoleAbsentNames,
     ) -> Option<Self> {
-        let human = governance.human.clone()?;
+        let human = governance
+            .human
+            .clone()
+            .filter(crate::runtime::AuthenticatedConsoleHuman::may_decide)?;
         let principal = authenticated_principal
             .map(str::trim)
             .filter(|principal| !principal.is_empty())?;

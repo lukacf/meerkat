@@ -40,7 +40,9 @@ use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, Stream
 use rmcp::{ErrorData, RoleServer, ServerHandler};
 use serde_json::{Value, json};
 
+use super::mcp_tokens::Access;
 use super::{ConsoleHttpAuthContext, ConsoleJsonState, ConsoleMcpDoor};
+use crate::auth::mcp::Permission;
 use crate::rpc::{JSONRPC_VERSION, JsonRpcRequest};
 
 /// The feature capability a `meta/capabilities` answer names where the
@@ -414,6 +416,35 @@ pub(super) fn mounted(state: &ConsoleJsonState) -> bool {
     state.mcp_door == ConsoleMcpDoor::On
 }
 
+impl Access {
+    fn allows(&self, tool: &DoorTool) -> bool {
+        match self {
+            Self::Console => true,
+            Self::Legacy => personal_tool(tool.name),
+            Self::Scoped(permissions) => match tool.method {
+                "meta/console/whoami" => true,
+                "meta/console/list_identities" | "meta/console/inspect_identity" => {
+                    permissions.contains(&Permission::AgentsRead)
+                }
+                "meta/console/query_timeline" => {
+                    permissions.contains(&Permission::ConversationsRead)
+                }
+                SEND_METHOD => permissions.contains(&Permission::MessagesSend),
+                "meta/gating/pending" => permissions.contains(&Permission::ApprovalsRead),
+                "meta/schedule/list" => permissions.contains(&Permission::SchedulesRead),
+                "meta/schedule/create" | "meta/schedule/resume" => {
+                    permissions.contains(&Permission::SchedulesWrite)
+                        && permissions.contains(&Permission::MessagesSend)
+                }
+                "meta/schedule/pause" | "meta/schedule/delete" => {
+                    permissions.contains(&Permission::SchedulesWrite)
+                }
+                _ => false,
+            },
+        }
+    }
+}
+
 /// A personal token is recognized only at this route. Never fall back
 /// to anonymous access for a missing, expired or revoked personal token.
 fn caller_of(
@@ -421,18 +452,18 @@ fn caller_of(
     grants: &super::mcp_tokens::Grants,
     headers: &axum::http::HeaderMap,
     uri: &axum::http::Uri,
-) -> Option<(ConsoleHttpAuthContext, bool)> {
+) -> Option<(ConsoleHttpAuthContext, Access)> {
     if headers.get_all(header::AUTHORIZATION).iter().count() > 1 {
         return None;
     }
     if let Some(token) = super::header_bearer_token(headers)
         && token.starts_with(super::mcp_tokens::PREFIX)
     {
-        return Some((grants.resolve(state.access.as_ref(), &token)?, true));
+        return grants.resolve(state, &token);
     }
     Some((
         super::console_write_auth_context(state, headers, uri)?,
-        false,
+        Access::Console,
     ))
 }
 
@@ -479,9 +510,16 @@ pub(super) async fn route(
     axum::Extension(grants): axum::Extension<super::mcp_tokens::Grants>,
     request: Request,
 ) -> Response {
-    let Some((auth_context, personal)) =
-        caller_of(&state, &grants, request.headers(), request.uri())
-    else {
+    if !crate::console_listed_gateways::mcp_origin_allowed(
+        request.headers(),
+        request
+            .extensions()
+            .get::<crate::gateway_composition::ServedHosts>(),
+        Some(&state.allowed_origins),
+    ) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let Some((_, _)) = caller_of(&state, &grants, request.headers(), request.uri()) else {
         let (status, body) = super::console_rpc_unauthenticated_response(Value::Null);
         return (status, [(header::WWW_AUTHENTICATE, "Bearer")], body).into_response();
     };
@@ -493,24 +531,37 @@ pub(super) async fn route(
         )
             .into_response();
     };
-    if personal {
-        parts.headers.remove(header::AUTHORIZATION);
-        if super::refuse_unless_current(auth_context.verification.as_ref()).is_err() {
-            return StatusCode::UNAUTHORIZED.into_response();
-        }
-    }
+    // A slow body may outlive either a token or an access-policy
+    // revision. Rebuild the caller before dispatch, then remove the bearer
+    // before rmcp can trace request parts.
+    let Some((auth_context, access)) = caller_of(&state, &grants, &parts.headers, &parts.uri)
+    else {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+        )
+            .into_response();
+    };
+    parts.headers.remove(header::AUTHORIZATION);
+    parts.headers.remove(header::COOKIE);
+    let stream = parts
+        .headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|accept| accept.split([',', ';']).next())
+        .is_some_and(|first| first.trim().eq_ignore_ascii_case("text/event-stream"));
     parts.extensions.insert(DoorCaller {
         auth_context,
         resolver: resolver.map(|axum::Extension(resolver)| resolver),
         voice: voice.map(|axum::Extension(voice)| voice),
     });
-    let tools = ConsoleTools { state, personal };
+    let tools = ConsoleTools { state, access };
     let protocol = StreamableHttpService::new(
         move || Ok(tools.clone()),
         Arc::new(NeverSessionManager::default()),
         StreamableHttpServerConfig::default()
             .with_stateful_mode(false)
-            .with_json_response(true)
+            .with_json_response(!stream)
             .disable_allowed_hosts(),
     );
     protocol
@@ -528,6 +579,7 @@ pub(super) fn advertise(response: &mut Value, personal: bool) {
         for capability in [
             Some(CONSOLE_MCP_FEATURE),
             personal.then_some("console_mcp_personal"),
+            personal.then_some("console_mcp_scoped"),
         ]
         .into_iter()
         .flatten()
@@ -546,7 +598,7 @@ pub(super) fn advertise(response: &mut Value, personal: bool) {
 #[derive(Clone)]
 struct ConsoleTools {
     state: ConsoleJsonState,
-    personal: bool,
+    access: Access,
 }
 
 impl ConsoleTools {
@@ -556,10 +608,10 @@ impl ConsoleTools {
     /// the Console, whose own gate refuses it and records the refusal.
     fn listed(&self) -> impl Iterator<Item = &'static DoorTool> {
         let read_only = self.state.decisions.console.read_only;
-        let personal = self.personal;
+        let access = &self.access;
         TOOLS
             .iter()
-            .filter(move |tool| !personal || personal_tool(tool.name))
+            .filter(move |tool| access.allows(tool))
             .filter(move |tool| tool.reach == Reach::Reads || !read_only)
     }
 }
@@ -587,7 +639,7 @@ impl ServerHandler for ConsoleTools {
     fn get_info(&self) -> ServerInfo {
         ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new(SERVER_NAME, env!("CARGO_PKG_VERSION")))
-            .with_instructions(if self.personal {
+            .with_instructions(if matches!(self.access, Access::Legacy) {
                 "Use this personal Console token to identify yourself, list agents, read timelines and send messages with your current permissions."
             } else {
                 "Find agents, read their activity, send and schedule messages with the caller's current Console permissions. You can list pending approvals here. Decide them in the Console."
@@ -631,18 +683,15 @@ impl ServerHandler for ConsoleTools {
         // whether a change is allowed on this Console is the Console's one
         // decision, and its refusal is recorded as on its own door. A name
         // that is no tool is refused here and never reaches the Console.
-        if self.personal && !personal_tool(&request.name) {
+        let Some(tool) = TOOLS.iter().find(|tool| tool.name == request.name) else {
+            return Err(ErrorData::invalid_params("unknown tool", None));
+        };
+        if !self.access.allows(tool) {
             return Err(ErrorData::invalid_params(
-                "tool outside personal token scope",
-                None,
+                "Outside token permissions. List tools or create a token with the required permissions in Console.",
+                Some(json!({"kind":"token_scope"})),
             ));
         }
-        let Some(tool) = TOOLS.iter().find(|tool| tool.name == request.name) else {
-            return Err(ErrorData::invalid_params(
-                format!("unknown tool: {}", request.name),
-                None,
-            ));
-        };
         let Some(caller) = context
             .extensions
             .get::<Parts>()

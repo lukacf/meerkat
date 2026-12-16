@@ -7,6 +7,8 @@ mod embedded;
 mod portable_team;
 #[path = "mobkit_setup_member/read_plan.rs"]
 mod read_plan;
+#[path = "mobkit_setup_member/selection.rs"]
+mod selection;
 
 use std::{
     collections::{BTreeMap, BTreeSet},

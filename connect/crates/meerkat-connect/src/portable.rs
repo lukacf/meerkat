@@ -8,6 +8,8 @@
 //! This importer checks the resulting definition and rejects reported unknown
 //! profile keys. It never starts a runtime, resolves a credential or grants access.
 
+pub mod selection;
+
 use crate::embedded::{PlanError, ReadPlan, valid_member_identity};
 use meerkat_mob::{
     DiagnosticSeverity, MobDefinition, MobRuntimeMode, ProfileName, ResumeOverrideField,

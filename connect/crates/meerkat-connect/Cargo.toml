@@ -32,6 +32,7 @@ default = ["cli"]
 cli = ["setup", "dep:clap"]
 console = ["setup", "meta-host", "dep:axum"]
 meta-host = [
+    "dep:toolkit-store",
     "dep:meerkat-mob",
     "dep:meerkat-mobkit",
     "dep:serde",
@@ -69,6 +70,7 @@ setup = [
 ]
 
 [dependencies]
+toolkit-store = { path = "../toolkit-store", optional = true }
 meerkat-authorization = { workspace = true, optional = true }
 axum = { version = "0.8", optional = true }
 meerkat-authorization-contracts = { workspace = true, optional = true }

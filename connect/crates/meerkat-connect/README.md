@@ -226,6 +226,36 @@ uses session-local proposals. A restored member must request a fresh review.
 For hosts whose member policy allows persistent proposal writes, see the
 [durable hook test](tests/mobkit_setup_member/read_plan.rs).
 
+### Select a version and recover it after restart
+
+Use [TeamSelector](src/portable/selection.rs) when the destination needs to
+pin a team across restarts. Keep immutable team files and approvals at the
+destination. The store holds the active and preceding digests, a revision
+and an activation ID. It stores no files, approvals or credentials.
+
+```rust
+use meerkat_connect::portable::selection::{ContentDigest, TeamSelector};
+
+let selector = TeamSelector::new(&store, realm, "launch-brief")?;
+let digest = ContentDigest::parse(approved_sha256)?;
+let selected = selector.activate(None, &digest, bytes, &ready).await?;
+let (_, team) = selector.recover(selected.revision, &digest, bytes, &ready).await?;
+```
+
+Supply a read-only async readiness check over the parsed team. Check every
+member, model, connection and review path against destination policy. On
+restart load the current revision, independently approved digest and file,
+and call `recover` again. The [host test](tests/mobkit_setup_member/portable_team.rs)
+uses the returned team for a real Meta build.
+
+For an update pass `Some(reviewed_revision)` to `activate`. For rollback
+call `rollback` with the reviewed current revision and the separately approved
+previous file and digest. Both operations rerun readiness and advance the
+revision. If a write outcome is uncertain, re-read the selection before
+taking further action. The host must still stop or fence the old runtime,
+apply current permissions and handle a failed startup. Selecting a file
+does not switch a running member or restore earlier access.
+
 ## Native conversation
 
 This page distinguishes current private source wiring from historical component checks. The standalone product still awaits native and installed-product qualification. Current native composition depends on the selected candidate sources, not merely the older released version numbers in the historical examples below. See the [development status](../../docs/releases/follow-up.md) and [availability](../../docs/site/availability.mdx) for qualification limits.

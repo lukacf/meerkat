@@ -21,6 +21,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   pending model switch and visible tools. The Console matches the team and
   session even when two teams use the same member name.
 
+- In **MCP access**, issue named personal tokens with individual permissions,
+  a chosen expiration or **Never expires**. Copy the gateway endpoint and
+  client setup, check last use, rotate a token or revoke it. Named tokens
+  survive sign-out and persist across restarts on a durable gateway.
+- Use a scoped token at `/console/mcp` to operate agents, conversations,
+  WorkGraphs, schedules, memory and teams under your current access rules.
+  An explicit permission lets a client decide approvals as you. Existing
+  tokens keep their original tools and expiration.
+
 ## [0.9.25] - 2026-12-16
 
 ### Breaking

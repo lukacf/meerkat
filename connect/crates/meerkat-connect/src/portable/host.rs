@@ -146,7 +146,10 @@ mod tests {
         let bc = ManagedPeerEdge::new(b.clone(), c.clone()).unwrap();
         let peers = Peers(vec![ab.clone(), bc.clone()]);
         assert!(peers.for_targets(&[a.clone(), c.clone()]).is_empty());
-        assert_eq!(peers.for_targets(&[c.clone(), b.clone()]), [bc.clone()]);
+        assert_eq!(
+            peers.for_targets(&[c.clone(), b.clone()]),
+            std::slice::from_ref(&bc)
+        );
         assert_eq!(peers.for_targets(&[a, b, c]), [ab, bc]);
     }
 }

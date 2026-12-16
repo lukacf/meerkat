@@ -110419,7 +110419,11 @@ function ClientSetup({ endpoint, permissions }) {
   const [client, setClient] = import_react130.default.useState("codex");
   const [area, setArea] = import_react130.default.useState("");
   const config2 = clientConfig(endpoint, client, area);
-  const groups = permissionGroups.filter((group) => !permissions || permissions.includes(group.read) || "write" in group && permissions.includes(group.write));
+  const groups = permissionGroups.filter((group) => !permissions || permissions.includes(group.read) || "write" in group && permissions.includes(group.write)).map((group) => ({ title: group.title, area: group.read.replace(/_read$/, "") }));
+  const pairs = [
+    { title: "Agents + conversations", areas: ["agents", "conversations"] },
+    { title: "WorkGraph + approvals", areas: ["workgraph", "approvals"] }
+  ].filter((pair) => pair.areas.every((key) => groups.some((group) => group.area === key)));
   return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "mcp-stack mcp-setup", children: [
     /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "mcp-line", children: [
       /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "mcp-segment", role: "group", "aria-label": "Client configuration", children: [
@@ -110430,12 +110434,13 @@ function ClientSetup({ endpoint, permissions }) {
         "Show",
         /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("select", { "aria-label": "Show tools", value: area, onChange: (event) => setArea(event.target.value), children: [
           /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("option", { value: "", children: "All allowed tools" }),
-          groups.map((group) => /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("option", { value: group.title.toLowerCase(), children: group.title }, group.title))
+          pairs.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("optgroup", { label: "Common combinations", children: pairs.map((pair) => /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("option", { value: pair.areas.join(","), children: pair.title }, pair.title)) }),
+          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("optgroup", { label: "One area", children: groups.map((group) => /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("option", { value: group.area, children: group.title }, group.area)) })
         ] })
       ] }),
       /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(Copy, { value: config2, label: "Copy configuration" }, client + area)
     ] }),
-    area && /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("p", { children: "Limits tool discovery for this client. The token keeps its original permissions." }),
+    area && /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("p", { children: "Filters tool discovery and calls for this client. The token keeps its original permissions." }),
     /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("pre", { tabIndex: 0, "aria-label": "Client configuration example", children: config2 }),
     client === "codex" ? /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("p", { children: [
       "Add to ",
@@ -121044,7 +121049,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "b5226ab9368b".trim() : "";
+  const named = true ? "769951465dc6".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

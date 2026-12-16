@@ -109,9 +109,10 @@ password prompt.
 
 For other clients use `Authorization: Bearer <token>` on every request.
 If a client loads all tools into its context, choose a smaller set under
-**Show** or add the optional `X-Meerkat-MCP-Areas` header. For example, use
-`agents,conversations` for a chat client or `workgraph,approvals` for a
-reviewer. Valid areas are `agents`, `conversations`, `workgraph`, `approvals`,
+**Show**. Choose **Agents + conversations** for chat or **WorkGraph +
+approvals** for reviews. The configuration sets `X-Meerkat-MCP-Areas` to
+`agents,conversations` or `workgraph,approvals`. You can also build a custom
+list with this header. Valid areas are `agents`, `conversations`, `workgraph`, `approvals`,
 `schedules`, `memory`, `topology`, `operations` and `access`. A tool matching
 any selected area is eligible. The header only filters discovery and calls
 on requests that send it. Use token permissions to restrict credentials.

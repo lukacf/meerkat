@@ -78,7 +78,12 @@ function ClientSetup({ endpoint, permissions }: ConnectionProps) {
   const [area, setArea] = React.useState("");
   const config = clientConfig(endpoint, client, area);
   const groups = permissionGroups.filter(group => !permissions || permissions.includes(group.read) ||
-    ("write" in group && permissions.includes(group.write)));
+    ("write" in group && permissions.includes(group.write)))
+    .map(group => ({ title: group.title, area: group.read.replace(/_read$/, "") }));
+  const pairs = [
+    { title: "Agents + conversations", areas: ["agents", "conversations"] },
+    { title: "WorkGraph + approvals", areas: ["workgraph", "approvals"] },
+  ].filter(pair => pair.areas.every(key => groups.some(group => group.area === key)));
   return (
     <div className="mcp-stack mcp-setup">
       <div className="mcp-line">
@@ -90,12 +95,17 @@ function ClientSetup({ endpoint, permissions }: ConnectionProps) {
           Show
           <select aria-label="Show tools" value={area} onChange={event => setArea(event.target.value)}>
             <option value="">All allowed tools</option>
-            {groups.map(group => <option key={group.title} value={group.title.toLowerCase()}>{group.title}</option>)}
+            {pairs.length > 0 && <optgroup label="Common combinations">
+              {pairs.map(pair => <option key={pair.title} value={pair.areas.join(",")}>{pair.title}</option>)}
+            </optgroup>}
+            <optgroup label="One area">
+              {groups.map(group => <option key={group.area} value={group.area}>{group.title}</option>)}
+            </optgroup>
           </select>
         </label>}
         <Copy key={client + area} value={config} label="Copy configuration" />
       </div>
-      {area && <p>Limits tool discovery for this client. The token keeps its original permissions.</p>}
+      {area && <p>Filters tool discovery and calls for this client. The token keeps its original permissions.</p>}
       <pre tabIndex={0} aria-label="Client configuration example">{config}</pre>
       {client === "codex" ?
         <p>Add to <code>~/.codex/config.toml</code>. Set <code>MEERKAT_MCP_TOKEN</code> in Codex’s environment and restart Codex.</p> :

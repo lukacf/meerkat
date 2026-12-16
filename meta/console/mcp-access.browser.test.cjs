@@ -161,6 +161,10 @@ async function runMcpAccess() {
     assert.equal(JSON.parse(config).servers.meerkat.url, endpoint);
     assert.equal(JSON.parse(config).servers.meerkat.headers["X-Meerkat-MCP-Areas"], "workgraph");
     await page.setViewportSize({ width: 375, height: 730 });
+    await page.getByLabel("Show tools").selectOption("workgraph,approvals");
+    await button("Copy configuration").click();
+    const filtered = await page.evaluate(() => navigator.clipboard.readText());
+    assert.equal(JSON.parse(filtered).servers.meerkat.headers["X-Meerkat-MCP-Areas"], "workgraph,approvals");
     await capture(page, "mcp-phone-setup");
     await page.setViewportSize({ width: 1280, height: 840 });
     await button("Done").click();

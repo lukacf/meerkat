@@ -5,6 +5,7 @@ import {
 } from "../../lib/personal-mcp";
 import { Topbar } from "../Topbar";
 import { McpAccessDialog } from "./McpAccessDialog";
+import { Connection } from "./Connection";
 
 const secret = "mcp_pat_" + "Z".repeat(43);
 const now = Math.floor(Date.now() / 1000);
@@ -65,6 +66,20 @@ describe("MCP access", () => {
     expect(screen.getByText(message)).toBeVisible();
     expect(screen.queryByText("New token")).toBeNull();
     expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("offers combinations within the token's permissions and keeps both clients in sync", () => {
+    render(<Connection endpoint={url.href} permissions={["messages_send", "agents_read", "approvals_read"]} expanded />);
+    expect(screen.getByText("Agents + conversations")).toBeInTheDocument();
+    expect(screen.queryByText("WorkGraph + approvals")).toBeNull();
+    const example = () => screen.getByLabelText("Client configuration example").textContent ?? "";
+    expect(example()).not.toContain("X-Meerkat-MCP-Areas");
+    change("Show tools", "agents,conversations");
+    expect(example()).toContain('"X-Meerkat-MCP-Areas" = "agents,conversations"');
+    click("VS Code");
+    expect(JSON.parse(example()).servers.meerkat.headers["X-Meerkat-MCP-Areas"]).toBe("agents,conversations");
+    change("Show tools", "");
+    expect(example()).not.toContain("X-Meerkat-MCP-Areas");
   });
 
   it("loads, redacts failed replies and retries without changing credentials", async () => {

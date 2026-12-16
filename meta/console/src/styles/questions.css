@@ -191,11 +191,11 @@
   border-radius: var(--_cc-radius-xs);
 }
 
-/* A set of questions that was answered or dismissed, where its conversation
-   keeps it: one line that opens to the questions and the answers given. */
+/* Confirmed replies in the transcript. The entire row opens the alert
+   or the questions and answers. */
 .cc-question-set__receipt {
   margin: 8px 0 0;
-  padding: 6px 10px;
+  padding: 0 10px;
   border: 1px solid var(--_cc-border-soft);
   border-radius: var(--_cc-radius-xs);
   background: var(--_cc-surface-canvas);
@@ -203,18 +203,39 @@
 .cc-question-set__receipt-line {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   gap: 4px 8px;
+  min-height: 34px;
+  margin: 0 -10px;
+  padding: 6px 10px;
   font-size: var(--_cc-text-xs);
   color: var(--_cc-foreground-muted);
   cursor: pointer;
 }
+.cc-question-set__receipt-line::-webkit-details-marker { display: none; }
+.cc-question-set__receipt-state::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  margin: 0 4px 0 2px;
+  border-right: 1.5px solid currentColor;
+  border-bottom: 1.5px solid currentColor;
+  transform: rotate(-45deg);
+}
+.cc-question-set__receipt[open] .cc-question-set__receipt-state::before { transform: rotate(45deg); }
+.cc-question-set__receipt[open] { padding-bottom: 10px; }
+.cc-question-set__receipt[data-outcome="acknowledged"] .cc-question-set__receipt-state { color: var(--_cc-positive-ink); }
+.cc-question-set__receipt-line time { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
+.cc-question-set__receipt .cc-alert__text { margin-top: 0; }
+@media (pointer: coarse) {
+  .cc-question-set__receipt-line { min-height: 44px; }
+}
 .cc-question-set__receipt-line:focus-visible {
   outline: 2px solid var(--_cc-focus-ring);
-  outline-offset: 2px;
+  outline-offset: -2px;
   border-radius: var(--_cc-radius-xs);
 }
-.cc-question-set__receipt-state { font-weight: 600; }
+.cc-question-set__receipt-state { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; }
 .cc-question-set__receipt-title { color: var(--_cc-foreground-meta); overflow-wrap: anywhere; }
 .cc-question-set__receipt-count { color: var(--_cc-foreground-meta); }
 .cc-question-set__receipt .cc-question-set__summary { margin-top: 8px; }

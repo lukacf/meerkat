@@ -36,6 +36,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   An explicit permission lets a client decide approvals as you. Existing
   tokens keep their original tools and expiration.
 
+### Fixed
+
+- In chat, acknowledged alerts stay where you acknowledged them.
+  Later messages and tool calls appear below the alert, even within
+  the same turn. Answered and dismissed questions follow the same rule.
+
 ## [0.9.25] - 2026-12-16
 
 ### Breaking

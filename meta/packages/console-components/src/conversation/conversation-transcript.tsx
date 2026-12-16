@@ -1,5 +1,4 @@
-import { pendingApprovalTurns, ConversationApprovals, type ConversationApprovalProps } from "./conversation-approvals";
-import { useQuestionReceiptPlacement } from "./question-set-card";
+import { pendingApprovalTurns, ConversationApprovals, useConversationReceipts, type ConversationApprovalProps } from "./conversation-approvals";
 import type { MarkdownUrlPolicy } from "./conversation-markdown";
 import clsx from "clsx";
 import { Fragment } from "react";
@@ -35,6 +34,8 @@ export type ConversationTranscriptProps = ConversationApprovalProps & {
   workGraphActions?: WorkGraphCardActions | null;
 };
 
+const groupEntries = (group: ConversationTimelineGroup) => group.entries;
+
 function groupDayKey(group: ConversationTimelineGroup): string | null {
   for (const entry of group.entries) {
     const key = transcriptDayKey(entry.createdAt);
@@ -45,7 +46,7 @@ function groupDayKey(group: ConversationTimelineGroup): string | null {
 
 /** A conversation's turns. A transcript with nothing to draw (no group, no
  * turn diff, no pending request) renders nothing and reads nothing from the
- * page around it: what it reads there (the question sets' receipts) is read
+ * page around it: what it reads there (the chat's receipts) is read
  * only by the transcript that draws something. */
 export function ConversationTranscript(props: ConversationTranscriptProps) {
   const { viewState, approvalSnapshot, showTurnDiff = true, onToggleDiffFile = null } = props;
@@ -82,22 +83,8 @@ function ConversationTranscriptTurns({
     turns, turn => turn.groups.flatMap(group => group.entries.map(entry => entry.interactionId)),
     approvalSnapshot?.requests, approvalIdentity, viewState.conversationId,
   );
-  // A question set this console answered or dismissed is kept as a receipt
-  // after the turn that was the newest when it was closed. The placement is
-  // over all the conversation's turns: where only the newest groups are
-  // shown, the turns shown are the last of them, and a set that was closed
-  // after a turn that is not shown has no line here.
-  const allTurns = groups === viewState.groups ? turns : groupConversationTranscriptTurns(viewState.groups);
-  const hiddenTurns = Math.max(0, allTurns.length - turns.length);
-  const questionReceipts = useQuestionReceiptPlacement(approvalIdentity, allTurns.map((turn) => {
-    for (const group of turn.groups) {
-      for (const entry of group.entries) {
-        const at = Date.parse(entry.createdAt ?? "");
-        if (Number.isFinite(at)) return at;
-      }
-    }
-    return null;
-  }));
+  // A receipt in a group hidden by maxGroups stays with that group.
+  const receipts = useConversationReceipts(approvalIdentity, viewState.groups, groupEntries);
 
   // Day separators before the first dated group and at each local
   // calendar-day change, so row times are never ambiguous.
@@ -135,15 +122,16 @@ function ConversationTranscriptTurns({
                 <ConversationMessageGroup
                   compact={compact}
                   group={group}
+                  receipts={receipts.bySection.get(group)}
                   Icon={Icon}
                   onFlowRunMessageMember={onFlowRunMessageMember}
                   onFlowRunRestore={onFlowRunRestore}
                   workGraphActions={workGraphActions}
-            markdownUrlPolicy={markdownUrlPolicy}
+                  markdownUrlPolicy={markdownUrlPolicy}
                 />
               </Fragment>
             ))}
-            <ConversationApprovals approvalSnapshot={approvalSnapshot} approvalIdentity={approvalIdentity} onApprovalDecision={onApprovalDecision} conversationId={viewState.conversationId} interactionIds={approvalInteractions.get(turnIndex) ?? []} questionReceiptIds={questionReceipts.byTurn[hiddenTurns + turnIndex]} />
+            <ConversationApprovals approvalSnapshot={approvalSnapshot} approvalIdentity={approvalIdentity} onApprovalDecision={onApprovalDecision} conversationId={viewState.conversationId} interactionIds={approvalInteractions.get(turnIndex) ?? []} />
             {isLastTurn && renderableTurnDiff && onToggleDiffFile ? (
               <TurnDiffCard
                 expandedFile={expandedDiffFile}
@@ -154,7 +142,8 @@ function ConversationTranscriptTurns({
           </section>
         );
       })}
-      <ConversationApprovals approvalSnapshot={approvalSnapshot} approvalIdentity={approvalIdentity} onApprovalDecision={onApprovalDecision} conversationId={viewState.conversationId} questionReceiptIds={questionReceipts.unplaced} />
+      {receipts.unplaced}
+      <ConversationApprovals approvalSnapshot={approvalSnapshot} approvalIdentity={approvalIdentity} onApprovalDecision={onApprovalDecision} conversationId={viewState.conversationId} />
       {!turns.length && renderableTurnDiff && onToggleDiffFile ? (
         <section
           aria-label={`Turn ${turnIndexOffset + 1}`}

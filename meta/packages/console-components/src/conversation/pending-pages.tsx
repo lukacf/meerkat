@@ -9,6 +9,19 @@ interface PendingCard {
 
 interface Place { slot?: number }
 
+/** A confirmed reply replaces the focused card. Only take lost focus on
+ * arrival, never on a later update or from another control. */
+export function useReceiptFocus(closedAtMs: number) {
+  const line = React.useRef<HTMLElement | null>(null);
+  React.useEffect(() => {
+    const active = typeof document === "undefined" ? null : document.activeElement;
+    if (Date.now() - closedAtMs < 5_000 && (active === null || active === document.body)) {
+      line.current?.focus({ preventScroll: true });
+    }
+  }, []);
+  return line;
+}
+
 /** Remember focus without rerendering a queue for each tab stop. A
  * click on the pager or search field is an explicit choice to move on. */
 export function usePendingFocus() {

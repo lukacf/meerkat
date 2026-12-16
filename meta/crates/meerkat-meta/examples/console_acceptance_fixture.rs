@@ -67,7 +67,7 @@ fn hold_review_prompts(runtime: &UnifiedRuntime) -> Value {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock");
     let now_ms = u64::try_from(now.as_millis()).expect("fixture time");
-    let timeout = std::time::Duration::from_secs(300);
+    let timeout = std::time::Duration::from_mins(5);
     let questions = serde_json::from_value(json!({
         "title":"Release plan",
         "questions":[

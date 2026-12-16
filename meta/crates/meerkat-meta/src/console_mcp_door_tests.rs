@@ -2607,9 +2607,8 @@ fn scoped_inventory_has_valid_schemas_and_no_ambient_writes() {
         assert!(name.starts_with("meta_") && names.insert(name), "{name}");
         assert!(methods.insert(method), "{method}");
         assert!(!method.contains("sign_out") && !method.contains("revoke_sessions"));
-        assert!(
-            !method.contains("tool_grants") && !(method.starts_with("meta/access/") && changes)
-        );
+        assert!(!method.contains("tool_grants"), "{method}");
+        assert!(!(method.starts_with("meta/access/") && changes), "{method}");
         assert_eq!(scopes.is_empty(), name == "meta_whoami");
         if changes {
             assert!(

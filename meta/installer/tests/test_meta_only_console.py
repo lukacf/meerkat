@@ -4,6 +4,10 @@ Set META_GATEWAY_BIN as in test_meta_only_turn and META_CONSOLE_WHEELS to a
 directory containing only the offline dependency wheels for httpx, starlette,
 uvicorn and PyJWT (including their transitive dependencies). The Build
 acceptance, SDK packaging, catalog and loopback provider are test fixtures.
+
+For an end-to-end ordinary bundle, also set META_BUNDLE_SDK_WHEEL to the
+wheel installed in Forge and supply the complete offline host wheel set
+(including MCP). Only this variant uses real SDK packaging.
 """
 import asyncio
 from dataclasses import replace
@@ -34,7 +38,37 @@ def meta_product(real_meta_product):
         lines.append(f"{name}=={version} --hash=sha256:{wheel.sha256}\n")
     requirements = put(product.target.dependency_requirements.path, "".join(lines).encode())
     product.target = replace(product.target, dependency_requirements=requirements, dependency_wheels=wheels)
+    if wheel_path := os.environ.get("META_BUNDLE_SDK_WHEEL"):
+        _relocate_bundle(product, Path(wheel_path))
     return product
+
+
+def _relocate_bundle(product, wheel_path):
+    from launchkit import ordinary_bundle
+    from launchkit.meta_host_startup import ExactFile
+
+    target = product.target
+    root = product.root
+    wheel = put(root / wheel_path.name, wheel_path.read_bytes())
+
+    def pin(item):
+        return [item.path.relative_to(root).as_posix(), item.sha256]
+
+    # This fixture generates its own pins. In production the host approves
+    # the manifest and its source identity independently.
+    lines = [f"artifact_root = {json.dumps(root.name)}", 'source_commit = "' + "a" * 40 + '"',
+        "[application]", f"target = {json.dumps(target.target)}", f"version = {json.dumps(target.meta.version)}",
+        f"meta_wheel = {json.dumps(pin(wheel))}",
+        f"dependency_wheels = {json.dumps([pin(item) for item in target.dependency_wheels])}"]
+    for field in ("gateway", "model_catalog", "dependency_requirements"):
+        lines.append(f"{field} = {json.dumps(pin(getattr(target, field)))}")
+    manifest = put(root.parent / "approved.toml", ("\n".join(lines) + "\n").encode())
+    packed = root.parent / "packed"
+    ordinary_bundle.pack(manifest.path, manifest.sha256, packed)
+    moved = packed.rename(root.parent / "moved bundle")
+    root.rename(root.parent / "original removed from service")
+    product.target = ordinary_bundle.verify(moved / "approved.toml", manifest.sha256).target
+    product.gateway = ExactFile(product.target.gateway.path, product.target.gateway.sha256)
 
 
 @pytest.mark.skipif(not os.environ.get("META_CONSOLE_WHEELS"),

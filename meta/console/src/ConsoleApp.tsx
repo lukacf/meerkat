@@ -46,6 +46,7 @@ import React from "react";
 import { SHARED_CONSOLE_RUNTIME_ID, selectedPanelRuntime, scopedPanelParams, framesForPanelRuntime, loadPanelRuntimeSelection, savePanelRuntimeSelection } from "./lib/panel-runtime";
 import "@console-components/styles";
 import "./console-host.css";
+import { mcpAvailability, type McpAvailability } from "./lib/personal-mcp";
 
 import {
   ConsoleActivityRail,
@@ -1845,7 +1846,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // console change them (`meta/schedule/*` in `meta/capabilities`).
   const [scheduleOffer, setScheduleOffer] = React.useState<ConsoleScheduleOffer>(NO_CONSOLE_SCHEDULES);
   // Token management is offered only by the signed-in, writable Console.
-  const [personalMcpOffered, setPersonalMcpOffered] = React.useState(false);
+  const [personalMcp, setPersonalMcp] = React.useState<McpAvailability>("unknown");
   // Whether the gateway serves the read of an agent's inbox
   // (`meta/member_inbox` in `meta/capabilities`).
   const [inboxOffered, setInboxOffered] = React.useState(false);
@@ -4132,7 +4133,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.forkMember)),
         );
         setScheduleOffer(consoleScheduleOffer(capabilities.methods));
-        setPersonalMcpOffered(capabilities.featureCapabilities?.includes("console_mcp_personal") === true);
+        setPersonalMcp(mcpAvailability(capabilities.featureCapabilities));
         setInboxOffered(memberInboxOffered(capabilities.methods));
         setWorkOrdersOffer(consoleWorkOrdersOffer(capabilities));
         setStandingOffered(capabilities.featureCapabilities?.includes("mob_standing") === true &&
@@ -4157,7 +4158,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         capabilitiesFailedRef.current = true;
         setSideChatsOffered(false);
         setScheduleOffer(NO_CONSOLE_SCHEDULES);
-        setPersonalMcpOffered(false);
+        setPersonalMcp("unknown");
         setInboxOffered(false);
         setWorkOrdersOffer(NO_CONSOLE_WORK_ORDERS);
         setStandingOffered(false);
@@ -4504,10 +4505,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const signOutMethod = experience?.console_config?.sign_out?.method === "post" ? "post" : "get";
   const identityChip = React.useMemo<TopbarIdentity | undefined>(() => (caller ? {
     ...consoleCallerWords(caller),
-    ...(personalMcpOffered && !listedGateway && !consoleReadOnly && !transport && caller.actorKind === "person" && caller.callerScope
-      ? { personalMcp: { baseUrl, callerScope: caller.callerScope } } : {}),
+    ...(!listedGateway && !transport && caller.actorKind === "person" && caller.callerScope
+      ? { personalMcp: { baseUrl, callerScope: caller.callerScope, availability: consoleReadOnly ? "restricted" as const : personalMcp } } : {}),
     ...(signOutHref ? { signOut: { href: signOutHref, method: signOutMethod }, onSignOut: signOutOfConsole } : {}),
-  } : undefined), [caller, signOutHref, signOutMethod, signOutOfConsole, personalMcpOffered, listedGateway, consoleReadOnly, transport, baseUrl]);
+  } : undefined), [caller, signOutHref, signOutMethod, signOutOfConsole, personalMcp, listedGateway, consoleReadOnly, transport, baseUrl]);
   React.useEffect(() => {
     setApprovalSnapshot(undefined);
     setSelectedApprovalId(undefined);

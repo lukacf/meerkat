@@ -36,7 +36,7 @@ async function stop(child) {
   if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
 }
 
-async function startFixture({ mode = "member", stateDir, liveImages = false, liveModel = false, routineTools = false, diagnoseStreams = false, sharedAssets = path.join(__dirname, ".tmp/acceptance"), allowExtraMembers = false, person = false, identityPolicy = false, identityToolChoices = false, identityPreparation = false } = {}) {
+async function startFixture({ mode = "member", consoleMcp = false, stateDir, liveImages = false, liveModel = false, routineTools = false, diagnoseStreams = false, sharedAssets = path.join(__dirname, ".tmp/acceptance"), allowExtraMembers = false, person = false, identityPolicy = false, identityToolChoices = false, identityPreparation = false } = {}) {
   // Freeze the built production UI for this fixture lifetime. UI-only iterations
   // reuse the real Rust backend without recompiling its embedded asset bytes.
   const consoleAssets = new Map(await Promise.all([
@@ -44,11 +44,21 @@ async function startFixture({ mode = "member", stateDir, liveImages = false, liv
     ["/console/assets/console-app.js", "console-app.js", "application/javascript"],
     ["/console/assets/console-app.css", "console-app.css", "text/css"],
   ].map(async ([url, file, contentType]) => [url, { bytes: await fs.readFile(path.join(__dirname, "dist", file)), contentType }])));
+  // Serve the MCP scenario behind a real path-stripping reverse proxy.
+  // The host configures the Console base URL and its public asset paths.
+  const prefix = consoleMcp ? "/ops" : "";
+  if (prefix) {
+    const index = consoleAssets.get("/console");
+    index.bytes = Buffer.from(index.bytes.toString("utf8")
+      .replace('name="meta-base-url" content=""', `name="meta-base-url" content="${prefix}"`)
+      .replaceAll('"/console/assets/', `"${prefix}/console/assets/`));
+  }
   const spec = exampleBackendSpec(repoRoot, "console_acceptance_fixture");
   const child = spawn(spec.command, spec.args, {
     cwd: repoRoot,
     env: { ...process.env, META_FIXTURE_ADDR: LOOPBACK_ANY_PORT, META_FIXTURE_MODE: mode,
       META_FIXTURE_LIVE_IMAGES: liveImages ? "1" : "0", META_FIXTURE_LIVE_MODEL: liveModel ? "1" : "0",
+      META_FIXTURE_CONSOLE_MCP: consoleMcp ? "1" : "0",
       META_FIXTURE_ROUTINE_TOOLS: routineTools ? "1" : "0",
       // The fixture's identity policy (identity mode only): the runtime
       // serves the changes of its long-term agents to the console. With
@@ -107,6 +117,10 @@ async function startFixture({ mode = "member", stateDir, liveImages = false, liv
   let dropSend = false;
   const proxy = http.createServer(async (req, res) => {
     const url = new URL(req.url, backendUrl);
+    if (url.origin !== new URL(backendUrl).origin || !url.pathname.startsWith(prefix + "/")) {
+      res.writeHead(404); res.end(); return;
+    }
+    if (prefix) url.pathname = url.pathname.slice(prefix.length);
     const asset = consoleAssets.get(url.pathname === "/console/" ? "/console" : url.pathname);
     if (asset && req.method === "GET") {
       res.writeHead(200, { "content-type": asset.contentType }); res.end(asset.bytes); return;
@@ -132,8 +146,11 @@ async function startFixture({ mode = "member", stateDir, liveImages = false, liv
       res.writeHead(503, { "content-type": "application/json" });
       res.end('{"error":"fixture_unavailable"}'); return;
     }
-    const upstreamHeaders = { ...req.headers, host: url.host };
-    if (personToken && !upstreamHeaders.authorization) upstreamHeaders.authorization = `Bearer ${personToken}`;
+    // Keep Origin and Host paired. Authenticate the Console as a reverse
+    // proxy would, but leave the MCP endpoint to the client and never
+    // collect one-time secrets in the acceptance recorder.
+    const upstreamHeaders = { ...req.headers, host: consoleMcp ? req.headers.host : url.host };
+    if (personToken && url.pathname !== "/console/mcp" && !upstreamHeaders.authorization) upstreamHeaders.authorization = `Bearer ${personToken}`;
     const upstream = http.request(url, { method: req.method, headers: upstreamHeaders }, incoming => {
       observation.status = incoming.statusCode;
       const drop = dropSend && req.method === "POST" && (url.pathname.endsWith("/send") || observation.request.includes('"method":"meta/console/send"'));
@@ -151,7 +168,7 @@ async function startFixture({ mode = "member", stateDir, liveImages = false, liv
       const decoder = diagnostic ? new TextDecoder() : null;
       let diagnosticBuffer = "";
       incoming.on("data", chunk => {
-        if (!isStream && observation.response.length < 1_048_576) observation.response += chunk;
+        if (!isStream && url.pathname !== "/console/mcp/token" && observation.response.length < 1_048_576) observation.response += chunk;
         if (!diagnostic) return;
         diagnostic.chunks += 1; diagnostic.bytes += chunk.length;
         diagnosticBuffer += decoder.decode(chunk, { stream: true });
@@ -185,12 +202,14 @@ async function startFixture({ mode = "member", stateDir, liveImages = false, liv
       res.on("close", () => { streams.delete(stream); incoming.destroy(); });
       if (drop) incoming.resume(); else incoming.pipe(res);
     });
-    req.on("data", chunk => { if (observation.request.length < 1_048_576) observation.request += chunk; });
+    req.on("data", chunk => {
+      if (url.pathname !== "/console/mcp/token" && observation.request.length < 1_048_576) observation.request += chunk;
+    });
     upstream.on("error", error => { if (!res.headersSent) res.writeHead(502); if (!res.destroyed) res.end(error.message); });
     req.pipe(upstream);
   });
   const port = await listen(proxy);
-  const baseUrl = `http://127.0.0.1:${port}`;
+  const baseUrl = `http://127.0.0.1:${port}${prefix}`;
   return {
     baseUrl, backendUrl, observations, streamDiagnostics, personPrincipal,
     async control(name, body) {

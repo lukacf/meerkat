@@ -2455,7 +2455,7 @@ fn console_json_router_with_state(state: ConsoleJsonState) -> Router {
     // Credential management is local to the issuing Console. Never give
     // listed remote gateways CORS access to newly issued bearer tokens.
     let router = if mcp_door::mounted(&state) {
-        let router = if mcp_tokens::available(&state.decisions) {
+        let router = if mcp_tokens::available(&state) {
             router.route("/console/mcp/token", post(mcp_tokens::manage))
         } else {
             router
@@ -3597,7 +3597,7 @@ async fn console_rpc_route(
     Json(request): Json<Value>,
 ) -> impl IntoResponse {
     let resolver = resolver.map(|axum::Extension(resolver)| resolver);
-    let personal = mcp_tokens::available(&state.decisions);
+    let personal = mcp_tokens::available(&state);
     let names_the_door = mcp_door::mounted(&state)
         && request.get("method").and_then(Value::as_str) == Some("meta/capabilities");
     let (status, Json(mut response)) =
@@ -13590,8 +13590,10 @@ fn memory_panel_record_visible(
 /// evidence (a quarantined record, or a tombstoned one that was ever
 /// quarantined) is reviewer-only.
 fn memory_panel_quarantine_evidence_visible(view: Option<&AccessView>) -> bool {
-    view.filter(|view| view.enforced())
-        .is_none_or(|view| view.allows(ACTION_MEMORY_QUARANTINE_REVIEW))
+    view.is_none_or(|view| {
+        !view.withholds_quarantine_evidence()
+            && (!view.enforced() || view.allows(ACTION_MEMORY_QUARANTINE_REVIEW))
+    })
 }
 
 /// The scope half of [`memory_panel_record_visible`]: whether the caller may
@@ -13988,12 +13990,12 @@ fn memory_panel_listing_may_be_readable(
     scope_key: Option<&str>,
     status: Option<&str>,
 ) -> bool {
-    let Some(view) = caller.enforced() else {
-        return true;
-    };
     if status == Some("quarantined") && !memory_panel_quarantine_evidence_visible(caller.view) {
         return false;
     }
+    let Some(view) = caller.enforced() else {
+        return true;
+    };
     // Identity rows need the read action and `agent.view` on the identity
     // the listing names, or on some identity when it names none.
     let identity_rows = match scope_key {
@@ -14704,9 +14706,8 @@ async fn handle_memory_panel_record(
     // than in the requirements table.
     if !memory_panel_record_visible(caller, &record) {
         let action = if memory_panel_record_is_quarantine_evidence(&record)
-            && caller.view.is_some_and(|view| {
-                view.enforced() && !view.allows(ACTION_MEMORY_QUARANTINE_REVIEW)
-            }) {
+            && !memory_panel_quarantine_evidence_visible(caller.view)
+        {
             ACTION_MEMORY_QUARANTINE_REVIEW
         } else if matches!(
             record.scope,
@@ -14941,6 +14942,11 @@ async fn handle_memory_quarantine_decide(
         Ok(scope) => scope,
         Err(err) => return memory_panel_store_error(response_id, err),
     };
+    // Looking up the private owner may have suspended the request. A
+    // revoked credential or a change to the review grant ends it here.
+    if let Err(error) = decider.recheck("meta/memory/quarantine/decide", params) {
+        return response_value(response_id, None, Some(error));
+    }
     let reviewer = crate::memory::review::QuarantineReviewer::Operator {
         principal: Some(decider.principal.clone()),
     };
@@ -19930,7 +19936,10 @@ impl ConsoleApprovalDecider {
         access: Option<&AccessView>,
         absent: &ConsoleAbsentNames,
     ) -> Option<Self> {
-        let human = governance.human.clone()?;
+        let human = governance
+            .human
+            .clone()
+            .filter(crate::runtime::AuthenticatedConsoleHuman::may_decide)?;
         let principal = authenticated_principal
             .map(str::trim)
             .filter(|principal| !principal.is_empty())?;
@@ -19976,6 +19985,7 @@ impl ConsoleApprovalDecider {
         crate::runtime::GatingDecisionEvidence {
             assurance: meerkat_core::ApprovalAssurance::PersonAuthenticated,
             login_scope_digest: self.human.login_scope_digest(),
+            mcp_token_id: self.human.mcp_token_id().map(str::to_owned),
         }
     }
 }
@@ -21859,6 +21869,9 @@ async fn handle_console_runtime_rpc_with_visibility(
             )
         })
         .await,
+        "meta/blob/upload" if governance.verification.as_ref()
+            .and_then(crate::runtime::ConsoleCallerVerification::mcp_token_id).is_some() =>
+            Box::pin(mcp_door::upload_image(runtime,&request.params,response_id)).await,
         "meta/blob/get" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             let Some(blob_id) = request
                 .params

@@ -428,9 +428,8 @@ async fn a_listed_origins_read_and_rpc_call_are_answered_as_their_caller() {
         "the door lists its tools: {answered:#}"
     );
 
-    // No credential: each route's own refusal, with the headers that let
-    // the listed page read it. An origin that is not listed is answered the
-    // same refusal with none of them.
+    // The experience and RPC routes answer the same refusal without a
+    // credential. Only the listed page may read it.
     assert_a_refusal_of_no_caller_is_readable_by_the_listed_page_alone(
         &listing,
         |origin| bare(request("GET", "/console/experience", Some(origin), None)),
@@ -448,12 +447,21 @@ async fn a_listed_origins_read_and_rpc_call_are_answered_as_their_caller() {
         "POST /console/rpc",
     )
     .await;
-    assert_a_refusal_of_no_caller_is_readable_by_the_listed_page_alone(
-        &listing,
-        |origin| door_call(request("POST", "/console/mcp", Some(origin), None)),
-        "POST /console/mcp",
-    )
-    .await;
+    // Streamable HTTP must reject an invalid Origin with 403 before
+    // authentication, even on a call with a valid bearer.
+    let mcp = |origin, bearer| door_call(request("POST", "/console/mcp", Some(origin), bearer));
+    let (status, headers, body) = answer(&listing, mcp(LISTED, None)).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    assert!(headers.contains(&line("www-authenticate", "Bearer")));
+    assert_readable_by_the_listed_page(&headers, "the MCP door's refusal");
+    for bearer in [None, Some(bob.as_str())] {
+        let (status, headers, body) = answer(&listing, mcp(UNLISTED, bearer)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert!(body.is_empty());
+        assert!(headers.iter().all(|(name, _)| {
+            !name.starts_with("access-control-") && name != "www-authenticate"
+        }));
+    }
 }
 
 /// A route's own refusal of a request that names no caller, asked from the

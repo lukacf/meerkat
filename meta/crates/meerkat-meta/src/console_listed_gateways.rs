@@ -752,6 +752,28 @@ fn listed_origin(allowed: &ConsoleAllowedOrigins, request: &Request) -> Option<H
     allowed.lists(text).then(|| origin.clone())
 }
 
+/// Streamable HTTP requires active Origin validation even for requests
+/// without a CORS preflight. Token management never admits a listed site.
+pub(crate) fn mcp_origin_allowed(
+    headers: &axum::http::HeaderMap,
+    served: Option<&crate::gateway_composition::ServedHosts>,
+    listed: Option<&ConsoleAllowedOrigins>,
+) -> bool {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    let Some(value) = origins.next() else {
+        return true;
+    };
+    let Ok(origin) = value.to_str() else {
+        return false;
+    };
+    origins.next().is_none()
+        && serialized_origin(origin).is_ok()
+        && (is_own_origin(origin, headers.get(header::HOST))
+            || served.and_then(crate::gateway_composition::ServedHosts::public_origin)
+                == Some(origin)
+            || listed.is_some_and(|allowed| allowed.lists(origin)))
+}
+
 /// Whether `origin` is the origin of the public base URL the launch
 /// declares for this gateway's listener: the origin of the gateway's own
 /// page as a browser names it when a front serves the page under that URL

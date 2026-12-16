@@ -2983,6 +2983,7 @@ Identity-first status and inspect payloads use lowercase wire enums for addressa
 | `/console/rpc` | POST | JSON-RPC 2.0 endpoint |
 | `/console/rpc/multipart` | POST | Multipart JSON-RPC for images/blobs |
 | `/console/mcp` | POST | From 0.9.24, and only on a gateway whose launch asked for it: the Console's operations as MCP tools for the caller the Console takes the request for. See [The Console over MCP](/guides/console-mcp) |
+| `/console/mcp/token` | POST | [Manage personal credentials](/api/rpc#personal-token-management) from the local Console when enabled |
 | `/blobs/{blob_id}` | GET | Blob/image retrieval |
 
 Primary RPC methods on `/console/rpc`:
@@ -3192,6 +3193,15 @@ protection before exposing mutation routes such as `/console/rpc`,
 [several gateways](#several-gateways-in-one-console) relies on such a proxy
 in front of each listed gateway; the origins that proxy must admit are in
 [A console page of another gateway](/guides/authentication#a-console-page-of-another-gateway).
+
+### Connect an MCP client
+
+Open your identity menu and choose **MCP access** to copy the gateway
+endpoint and create a token for each client. Review the lifetime and
+permissions before creation. Named tokens stay active after sign-out.
+Return here to inspect, rotate or revoke them. See
+[The Console over MCP](/guides/console-mcp) for setup, approval workflows
+and the tool inventory.
 
 ### Who the console acts as
 

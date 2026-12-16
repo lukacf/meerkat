@@ -158,6 +158,10 @@ struct Hosts {
 
 impl Hosts {
     async fn start() -> Self {
+        Self::start_with_door(ConsoleMcpDoor::Off).await
+    }
+
+    async fn start_with_door(mcp_door: ConsoleMcpDoor) -> Self {
         let state_dirs = [
             tempfile::tempdir().expect("state directory"),
             tempfile::tempdir().expect("state directory"),
@@ -201,15 +205,21 @@ impl Hosts {
             ..crate::access::AccessControlConfig::default()
         })
         .expect("access configuration");
-        let decisions = crate::console_auth_config::parse_console_auth_config(&json!({
+        let mut sign_in = json!({
             "shared_secret": SIGNING_SECRET,
             "email_allowlist": [ADMIN, OF_BOTH_MOBS, OF_THE_LAUNCH_MOB, WITHOUT_RULES],
-        }))
-        .expect("console sign-in configuration");
+        });
+        if matches!(mcp_door, ConsoleMcpDoor::On) {
+            sign_in["provider"] = json!("jwt");
+            sign_in["accounts"] = json!("personal");
+        }
+        let decisions = crate::console_auth_config::parse_console_auth_config(&sign_in)
+            .expect("console sign-in configuration");
         // The host's values of the launch runtime; a mob's own values are
         // the ones its resolver answers at each request.
         let state = ConsoleJsonState {
             decisions,
+            mcp_door,
             runtime: Some(launch.mob_runtime().clone()),
             module_runtime: Some(launch.module_runtime_handle()),
             access: Some(controller),
@@ -437,6 +447,75 @@ async fn session_observations_use_only_the_named_loaded_team() {
         hosts.mobs_loaded().is_empty(),
         "session observation attempted a load"
     );
+    hosts.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scoped_mcp_session_reads_follow_the_selected_team_without_waking_it() {
+    use super::mcp_door::test_client::{create_personal, tool_answer};
+    let hosts = Hosts::start_with_door(ConsoleMcpDoor::On).await;
+    let permissions = &["agents_read", "topology_read", "agents_manage"];
+    let grant = |email| {
+        let login = token(email);
+        let app = hosts.with_second.clone();
+        async move { create_personal(&app, &login, permissions, json!({"kind":"never"})).await }
+    };
+    let reader = grant(OF_BOTH_MOBS).await;
+    let limited = grant(OF_THE_LAUNCH_MOB).await;
+    let bearer = reader["token"].as_str();
+    let member = crate::member_comms_id::mob_member_id(SHARED_NAME);
+    let session = hosts
+        .second
+        .mob_handle()
+        .resolve_bridge_session_id(&member)
+        .await
+        .expect("hosted session");
+    for name in ["meta_routing_status", "meta_resolved_tools"] {
+        let args = json!({"mob_id":hosts.second_mob,"identity":SHARED_NAME});
+        let result = tool_answer(&hosts.with_second, bearer, name, args.clone())
+            .await
+            .expect("selected team");
+        assert_eq!(result["session_id"], json!(session));
+        assert!(
+            tool_answer(
+                &hosts.with_second,
+                limited["token"].as_str(),
+                name,
+                args.clone()
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            tool_answer(&hosts.sleeping, bearer, name, args)
+                .await
+                .is_err()
+        );
+    }
+    let admin = grant(ADMIN).await;
+    let named = json!({"mob_id":hosts.second_mob,"name":SHARED_NAME,"only_if_loaded":true});
+    for name in [
+        "meta_get_agent",
+        "meta_agent_tools",
+        "meta_plan_agent_change",
+        "meta_update_agent",
+    ] {
+        let mut args = named.clone();
+        if matches!(name, "meta_plan_agent_change" | "meta_update_agent") {
+            args["request_id"] = json!("sleeping");
+            args["expected_spec_digest"] = json!("observed-spec");
+            args["set"] = json!({"display_name":"Renamed"});
+        }
+        if name == "meta_plan_agent_change" {
+            args["change"] = json!("update");
+        }
+        assert!(
+            tool_answer(&hosts.sleeping, admin["token"].as_str(), name, args)
+                .await
+                .is_err()
+        );
+    }
+    assert!(hosts.mobs_loaded().is_empty());
     hosts.stop().await;
 }
 

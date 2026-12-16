@@ -7,7 +7,7 @@
 //! the Console's own request door, so the rows below compare what a tool
 //! answers with what `POST /console/rpc` answers the same caller for the
 //! method the tool stands for: the Console is asked first, the door after
-//! it. No tool decides an approval.
+//! it. Only a scoped credential with explicit delegation may decide an approval.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -26,11 +26,9 @@ use crate::unified_runtime::{UnifiedRuntime, UnifiedRuntimeBuilder};
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), BoxError>;
 
-const DOOR: &str = "/console/mcp";
+use super::mcp_door::test_client::*;
 /// The Console's own request door.
 const CONSOLE: &str = "/console/rpc";
-/// The protocol revision the rows speak.
-const REVISION: &str = "2025-06-18";
 
 /// The tools that read.
 const READS: [&str; 6] = [
@@ -67,7 +65,7 @@ const SERVED_PER_MOB: [&str; 8] = [
 /// the `mobs` selector (every mob the caller may address): the approvals
 /// that wait, and a timeline read that names no agent.
 const READS_OVER_EVERY_MOB: [&str; 2] = ["meta_list_pending_approvals", "meta_read_timeline"];
-/// The Console methods that decide an approval: no tool stands for one.
+/// Approval methods absent from the ordinary and legacy tool sets.
 const APPROVALS: [&str; 3] = [
     "meta/gating/decide",
     "meta/memory/quarantine/decide",
@@ -114,66 +112,6 @@ fn robot_token() -> String {
 /// A login token of the signed-in person.
 fn person_token() -> String {
     login_token(Some("mcp-rows"), now_seconds() - 60)
-}
-
-/// One `POST` of `message` to `uri` as an MCP client sends it: the status,
-/// the headers and the body (null for a body that is no JSON). The request
-/// names `host`, or `localhost` when none is given: every client names the
-/// host it addresses, and the protocol layer refuses a request that names
-/// none.
-async fn door_request(
-    app: &Router,
-    token: Option<&str>,
-    uri: &str,
-    host: Option<&str>,
-    message: &Value,
-) -> (StatusCode, HeaderMap, Value) {
-    use tower::ServiceExt;
-    let mut request = axum::http::Request::builder()
-        .method("POST")
-        .uri(uri)
-        .header(header::HOST, host.unwrap_or("localhost"))
-        .header(header::CONTENT_TYPE, "application/json")
-        .header(header::ACCEPT, "application/json, text/event-stream");
-    if message["method"] != "initialize" {
-        request = request.header("MCP-Protocol-Version", REVISION);
-    }
-    if let Some(token) = token {
-        request = request.header(header::AUTHORIZATION, format!("Bearer {token}"));
-    }
-    let response = app
-        .clone()
-        .oneshot(
-            request
-                .body(axum::body::Body::from(message.to_string()))
-                .expect("door request"),
-        )
-        .await
-        .expect("door response");
-    let status = response.status();
-    let headers = response.headers().clone();
-    let body = axum::body::to_bytes(response.into_body(), 8 << 20)
-        .await
-        .expect("door body");
-    (
-        status,
-        headers,
-        serde_json::from_slice(&body).unwrap_or(Value::Null),
-    )
-}
-
-/// One MCP request through the door as `token`: its answer.
-async fn door_answer(app: &Router, token: Option<&str>, method: &str, params: Value) -> Value {
-    let (status, _, answer) = door_request(
-        app,
-        token,
-        DOOR,
-        None,
-        &json!({ "jsonrpc": "2.0", "id": 7, "method": method, "params": params }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{method}: {answer}");
-    answer
 }
 
 /// The status of one request to the door that is not the protocol's own:
@@ -228,42 +166,6 @@ fn initialize(revision: &str) -> Value {
         "capabilities": {},
         "clientInfo": { "name": "rows", "version": "0" },
     })
-}
-
-/// What the tool `name` answers `token` for `arguments`: the Console's
-/// result, or the Console's error. Either way the answer carries the same
-/// JSON twice: as structured content and as its one block of text.
-async fn tool_answer(
-    app: &Router,
-    token: Option<&str>,
-    name: &str,
-    arguments: Value,
-) -> Result<Value, Value> {
-    let answer = door_answer(
-        app,
-        token,
-        "tools/call",
-        json!({ "name": name, "arguments": arguments }),
-    )
-    .await;
-    assert!(answer["error"].is_null(), "{name}: {answer}");
-    let result = &answer["result"];
-    let structured = &result["structuredContent"];
-    let blocks = result["content"]
-        .as_array()
-        .unwrap_or_else(|| panic!("{name} answers content: {answer}"));
-    assert_eq!(blocks.len(), 1, "{name}: {answer}");
-    assert_eq!(blocks[0]["type"], "text", "{name}: {answer}");
-    let text: Value = serde_json::from_str(blocks[0]["text"].as_str().unwrap_or_default())
-        .unwrap_or_else(|error| panic!("{name} answers JSON as text ({error}): {answer}"));
-    assert_eq!(&text, structured, "{name}: {answer}");
-    if result["isError"] == json!(true) {
-        assert!(structured["result"].is_null(), "{name}: {answer}");
-        Err(structured["error"].clone())
-    } else {
-        assert!(structured["error"].is_null(), "{name}: {answer}");
-        Ok(structured["result"].clone())
-    }
 }
 
 /// What `POST /console/rpc` answers `token` for `method`: the result, or
@@ -522,6 +424,9 @@ async fn the_door_lists_its_tools_and_none_that_decides_an_approval() {
         );
         let schema = &tool["inputSchema"];
         assert_eq!(schema["type"], "object", "{tool}");
+        if name == "meta_send_message" {
+            assert_eq!(schema["properties"]["content"]["type"], "string");
+        }
         assert_eq!(
             schema["required"],
             json!(required_arguments(name)),
@@ -770,6 +675,20 @@ async fn the_door_takes_its_caller_as_a_console_write_does() {
     let in_the_url = format!("{DOOR}?auth_token={token}");
     let (status, _, body) = door_request(&app, None, &in_the_url, None, &list).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
+    for query in [
+        "auth_token=other",
+        "access%5ftoken=other",
+        "k=mcp_pat_example",
+        "token=other",
+    ] {
+        let target = format!("{DOOR}?{query}");
+        let (status, _, body) = door_request(&app, Some(&token), &target, None, &list).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        assert!(!body.to_string().contains(query));
+    }
+    let (status, headers, _) = door_request(&app, Some(&token), DOOR, None, &list).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store, no-transform");
 
     let (status, _, body) = door_request(&app, Some("not-a-token"), DOOR, None, &list).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
@@ -2145,30 +2064,7 @@ async fn manage_personal(
     action: &str,
     site: &str,
 ) -> (StatusCode, Value) {
-    use tower::ServiceExt as _;
-    let req = axum::http::Request::builder()
-        .method("POST")
-        .uri("/console/mcp/token")
-        .header(header::AUTHORIZATION, format!("Bearer {login}"))
-        .header(header::CONTENT_TYPE, "application/json")
-        .header("x-meerkat-console", "personal-mcp")
-        .header("sec-fetch-site", site)
-        .body(axum::body::Body::from(
-            json!({ "action": action, "expected_caller_scope": scope }).to_string(),
-        ))
-        .expect("personal token request");
-    let response = app.clone().oneshot(req).await.expect("response");
-    let status = response.status();
-    if status == StatusCode::OK {
-        assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
-    }
-    let bytes = axum::body::to_bytes(response.into_body(), 4096)
-        .await
-        .expect("body");
-    (
-        status,
-        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
-    )
+    manage_request(app, login, scope, json!({"action":action}), site).await
 }
 
 #[tokio::test]
@@ -2384,4 +2280,1097 @@ fn delegated_verification_expires_and_is_invalidated_by_lease_drop() {
         .personal_mcp(std::sync::Arc::downgrade(&grant), [1; 32], now)
         .expect("grant");
     assert_eq!(capped, issued + 3600);
+}
+
+async fn pat_status(app: &Router, pat: &str) -> StatusCode {
+    door_request(
+        app,
+        Some(pat),
+        DOOR,
+        None,
+        &json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/list", "params":{},
+        }),
+    )
+    .await
+    .0
+}
+
+#[tokio::test]
+async fn named_tokens_are_independent_durable_and_fenced() -> TestResult {
+    use crate::auth::session_fence::ConsoleSessionFences;
+    let (dir, fences) = durable_fences();
+    let mut console = state();
+    console.session_fences = fences.clone();
+    let app = with_the_door(console);
+    let revision = fences.revision();
+    let login = person_token();
+    let first = create_personal(&app, &login, &["agents_read"], json!({"kind":"never"})).await;
+    let second = create_personal(
+        &app,
+        &login,
+        &["messages_send"],
+        json!({"kind":"duration","seconds":86400}),
+    )
+    .await;
+    assert_eq!(
+        fences.revision(),
+        revision,
+        "issuance must not invalidate unrelated logins"
+    );
+    let pat = first["token"].as_str().expect("first credential");
+    let other = second["token"].as_str().expect("second credential");
+    assert!(first["expires_at"].is_null());
+    assert_eq!(
+        second["expires_at"].as_u64(),
+        second["created_at"].as_u64().map(|n| n + 86400)
+    );
+    let record = std::fs::read_to_string(fences.path().expect("durable"))?;
+    for (token, created, permission) in [
+        (pat, &first, "agents_read"),
+        (other, &second, "messages_send"),
+    ] {
+        let me = tool_answer(&app, Some(token), "meta_whoami", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(me["token_id"], created["id"]);
+        assert_eq!(me.get("token_expires_at"), created.get("expires_at"));
+        assert_eq!(me["token_permissions"], json!([permission]));
+        assert!(!me.to_string().contains(token));
+    }
+    for secret in [pat, other, &login, "mcp-rows"] {
+        assert!(!record.contains(secret));
+    }
+    assert!(
+        listed_names(&app, Some(pat))
+            .await
+            .iter()
+            .any(|name| name == "meta_list_agents")
+    );
+    assert!(
+        !listed_names(&app, Some(pat))
+            .await
+            .iter()
+            .any(|name| name == "meta_send_message")
+    );
+    assert!(
+        !listed_names(&app, Some(other))
+            .await
+            .iter()
+            .any(|name| name == "meta_list_agents")
+    );
+    let denied = door_answer(
+        &app,
+        Some(pat),
+        "tools/call",
+        json!({"name":"meta_send_message","arguments":{"identity":"alpha","content":"denied"}}),
+    )
+    .await;
+    assert_eq!(denied["error"]["data"]["kind"], "token_scope");
+    let (status, list) = management(&app, &login, json!({"action":"list"})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list["durable"], true);
+    let tokens = list["tokens"].as_array().expect("inventory");
+    assert_eq!(tokens.len(), 2);
+    assert!(
+        tokens
+            .iter()
+            .all(|row| row["last_used_at"].is_number() && row["status"] == "active")
+    );
+    assert!(!list.to_string().contains("mcp_pat_"));
+    assert!(!super::console_sign_out_tests::accepted(&app, pat).await);
+    assert_eq!(
+        manage_request(&app, pat, "test", json!({"action":"list"}), "same-origin")
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let mut claims = super::console_token_lapse_tests::human_claims();
+    claims["sub"] = json!("different-person");
+    let stranger = token(claims, Some(now_seconds() + 120));
+    assert_eq!(
+        management(&app, &stranger, json!({"action":"list"}))
+            .await
+            .1["tokens"],
+        json!([])
+    );
+    let revoke = json!({"action":"revoke_named","id":first["id"]});
+    assert_eq!(
+        management(&app, &stranger, revoke.clone()).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let (_, out) = console_answer(&app, Some(&login), "meta/console/sign_out", json!({})).await;
+    assert!(out["error"].is_null());
+    drop(app);
+    let reopen = || -> Result<ConsoleJsonState, BoxError> {
+        let mut console = state();
+        console.session_fences = ConsoleSessionFences::open_in_state_dir(dir.path())?;
+        Ok(console)
+    };
+    let mut untrusted = reopen()?;
+    untrusted.decisions.trusted_oidc.audience = "different".to_string();
+    assert_eq!(
+        pat_status(&with_the_door(untrusted), pat).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let mut removed = reopen()?;
+    removed.decisions.auth.email_allowlist = vec!["another@example.com".into()];
+    assert_eq!(
+        pat_status(&with_the_door(removed), pat).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let app = with_the_door(reopen()?);
+    assert_eq!(pat_status(&app, pat).await, StatusCode::OK);
+    let fresh = login_token(Some("new-login"), now_seconds());
+    assert_eq!(management(&app, &fresh, revoke).await.0, StatusCode::OK);
+    let console = reopen()?;
+    let fences = console.session_fences.clone();
+    let app = with_the_door(console);
+    assert_eq!(pat_status(&app, pat).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(pat_status(&app, other).await, StatusCode::OK);
+    fences.revoke_sessions(BOB, std::time::SystemTime::now())?;
+    assert_eq!(pat_status(&app, other).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        pat_status(&with_the_door(reopen()?), other).await,
+        StatusCode::UNAUTHORIZED
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn expiry_is_explicit_and_never_is_not_a_sentinel() {
+    let console = state();
+    let grants = super::mcp_tokens::Grants::default();
+    let app = with_the_door(console.clone());
+    let login = person_token();
+    for invalid in [
+        Value::Null,
+        json!({}),
+        json!({"kind":"never","seconds":1}),
+        json!({"kind":"duration","seconds":0}),
+        json!({"kind":"duration","seconds":u64::MAX}),
+        json!({"kind":"at","epoch_seconds":now_seconds()-1}),
+    ] {
+        let response = management(&app,&login,json!({"action":"create","name":"bad","permissions":["agents_read"],"expiration":invalid})).await;
+        assert!(response.0.is_client_error() && response.1.get("token").is_none());
+    }
+    for permissions in [
+        json!([]),
+        json!(["admin"]),
+        json!(["agents_read", "not_a_scope"]),
+    ] {
+        assert!(management(&app,&login,json!({"action":"create","name":"invalid","permissions":permissions,"expiration":{"kind":"never"}})).await.0.is_client_error());
+    }
+    let at = now_seconds() + 600;
+    let custom = create_personal(
+        &app,
+        &login,
+        &["agents_read"],
+        json!({"kind":"at","epoch_seconds":at}),
+    )
+    .await;
+    let never = create_personal(&app, &login, &["agents_read"], json!({"kind":"never"})).await;
+    assert_eq!(custom["expires_at"], at);
+    let check = |value: &Value| {
+        grants
+            .resolve(&console, value["token"].as_str().expect("issued"))
+            .expect("valid")
+            .0
+            .verification
+            .expect("verification")
+    };
+    let finite = check(&custom);
+    let indefinite = check(&never);
+    let time = |seconds| std::time::UNIX_EPOCH + Duration::from_secs(seconds);
+    assert!(finite.current_at(time(at - 1)).is_some());
+    assert!(finite.current_at(time(at)).is_none());
+    assert!(
+        indefinite
+            .current_at(time(at + 86400 * 365 * 100))
+            .is_some()
+    );
+    assert!(indefinite.refused_from().is_none());
+    let _ = management(
+        &app,
+        &login,
+        json!({"action":"revoke_named","id":never["id"]}),
+    )
+    .await;
+    assert!(indefinite.current_at(time(at)).is_none());
+}
+
+#[tokio::test]
+async fn scoped_mcp_rechecks_a_bearer_after_reading_the_body() {
+    use tower::ServiceExt as _;
+
+    let app = with_the_door(state());
+    let login = person_token();
+    let grant = create_personal(&app, &login, &["agents_read"], json!({"kind":"never"})).await;
+    let token = grant["token"].as_str().expect("token").to_owned();
+    assert_eq!(pat_status(&app, &token).await, StatusCode::OK);
+
+    // Polling the body happens after initial admission. Revoke at that
+    // precise point, with no delay or scheduling race.
+    let manager = app.clone();
+    let body = axum::body::Body::from_stream(futures::stream::once(async move {
+        let (status, _) = management(
+            &manager,
+            &login,
+            json!({"action":"revoke_named","id":grant["id"]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        Ok::<_, std::convert::Infallible>(
+            json!({
+                "jsonrpc":"2.0","id":7,"method":"tools/call",
+                "params":{"name":"meta_list_agents","arguments":{}}
+            })
+            .to_string(),
+        )
+    }));
+    let request = axum::http::Request::builder()
+        .method("POST")
+        .uri(DOOR)
+        .header(header::HOST, "localhost")
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .header("MCP-Protocol-Version", REVISION)
+        .body(body)
+        .expect("delayed request");
+    let response = app.clone().oneshot(request).await.expect("response");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
+    assert_eq!(pat_status(&app, &token).await, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn streamable_http_rejects_foreign_origins_and_can_answer_with_sse() {
+    use tower::ServiceExt as _;
+    let app = with_the_door(state());
+    for origin in [
+        "https://other.invalid",
+        "null",
+        "https://localhost/path",
+        "http://localhost",
+    ] {
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(DOOR)
+            .header(header::HOST, "localhost")
+            .header(header::ORIGIN, origin)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "text/event-stream, application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {}", person_token()))
+            .body(axum::body::Body::from(
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":initialize(REVISION)})
+                    .to_string(),
+            ))
+            .expect("request");
+        let answer = app.clone().oneshot(request).await.expect("response");
+        if origin == "http://localhost" {
+            assert_eq!(answer.status(), StatusCode::OK);
+            assert_eq!(
+                answer.headers()[header::CACHE_CONTROL],
+                "no-store, no-transform"
+            );
+            assert_eq!(answer.headers()["x-accel-buffering"], "no");
+            assert!(
+                answer.headers()[header::CONTENT_TYPE]
+                    .to_str()
+                    .expect("MIME")
+                    .starts_with("text/event-stream")
+            );
+            let body = axum::body::to_bytes(answer.into_body(), 32768)
+                .await
+                .expect("body");
+            assert!(String::from_utf8_lossy(&body).contains("meerkat-meta-console"));
+        } else {
+            assert_eq!(answer.status(), StatusCode::FORBIDDEN);
+        }
+    }
+}
+
+/// Every tool in the complete inventory is closed over a specific method
+/// and its exact grants, independent of which subset a fixture advertises.
+#[test]
+fn scoped_inventory_has_valid_schemas_and_no_ambient_writes() {
+    use crate::auth::mcp::Permission::{
+        AgentsManage, ApprovalsDecide, MemoryWrite, MessagesSend, SchedulesWrite, TopologyWrite,
+        WorkgraphWrite,
+    };
+    let mut names = std::collections::BTreeSet::new();
+    let mut methods = std::collections::BTreeSet::new();
+    for (tool, method, scopes, changes) in mcp_door::test_catalog() {
+        let name = tool.name.as_ref();
+        assert!(name.starts_with("meta_") && names.insert(name), "{name}");
+        assert!(methods.insert(method), "{method}");
+        assert!(!method.contains("sign_out") && !method.contains("revoke_sessions"));
+        assert!(
+            !method.contains("tool_grants") && !(method.starts_with("meta/access/") && changes)
+        );
+        assert_eq!(scopes.is_empty(), name == "meta_whoami");
+        if changes {
+            assert!(
+                scopes.iter().any(|scope| matches!(
+                    scope,
+                    AgentsManage
+                        | MessagesSend
+                        | ApprovalsDecide
+                        | WorkgraphWrite
+                        | MemoryWrite
+                        | SchedulesWrite
+                        | TopologyWrite
+                )),
+                "{name}"
+            );
+        }
+        if APPROVALS.contains(&method) {
+            assert!(scopes.contains(&ApprovalsDecide), "{name}");
+        }
+        let schema = &tool.input_schema;
+        let fields = schema["properties"].as_object().expect("schema fields");
+        assert_eq!(schema["additionalProperties"], false, "{name}");
+        if matches!(method, "meta/schedule/create" | "meta/schedule/update") {
+            let trigger = jsonschema::Validator::new(&fields["trigger"]).expect("trigger schema");
+            let mut every = hourly();
+            every["every_seconds"] = json!(60);
+            assert!(trigger.is_valid(&every), "{name}");
+            every["every_seconds"] = json!(59);
+            assert!(!trigger.is_valid(&every), "{name}");
+            assert!(trigger.is_valid(&json!({"type":"once","due_at_utc":"2027-01-01T10:00:00Z"})));
+            assert!(trigger.is_valid(&json!({"type":"calendar","timezone":"UTC",
+                "minute":{"kind":"values","values":[5,30]},"hour":{"kind":"any"}})));
+            assert!(!trigger.is_valid(&json!({"type":"once","target":"somebody-else"})));
+        }
+        if matches!(method, "meta/identity/create" | "meta/identity/plan") {
+            let mut change = json!({
+                "request_id":"new-agent",
+                "agents":[{"name":"scout","profile":"worker","model":"profile-approved-model"}]
+            });
+            if method == "meta/identity/plan" {
+                change["change"] = json!("create");
+            }
+            let validator = jsonschema::Validator::new(&Value::Object(schema.as_ref().clone()))
+                .expect("valid agent schema");
+            assert!(validator.is_valid(&change), "{name}");
+            change["agents"][0]["proposer"] = json!("another person");
+            assert!(!validator.is_valid(&change), "{name}");
+        }
+        for key in [
+            "actor",
+            "principal",
+            "trusted_principal",
+            "approver",
+            "owner",
+            "authority_projection",
+            "realm_id",
+            "input_key",
+            "answer",
+            "origin",
+            "origin_kind",
+        ] {
+            assert!(!fields.contains_key(key), "{name}: {key}");
+        }
+        for required in schema["required"].as_array().expect("required fields") {
+            assert!(
+                fields
+                    .get(required.as_str().expect("field"))
+                    .is_some_and(Value::is_object),
+                "{name}: {required}"
+            );
+        }
+        let output = tool.output_schema.as_deref().expect("output schema");
+        assert!(
+            output["properties"]["result"]["properties"]
+                .as_object()
+                .is_some_and(|fields| !fields.is_empty()),
+            "{name} needs a structured result projection"
+        );
+        for schema in [tool.input_schema.as_ref(), output] {
+            assert!(
+                jsonschema::Validator::new(&Value::Object(schema.clone())).is_ok(),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            fields.contains_key("mob_id"),
+            console_method_is_served_per_mob(method) || method == "meta/mobs/standing",
+            "{name}"
+        );
+    }
+    assert!(names.len() >= 95);
+    for method in APPROVALS {
+        assert!(methods.contains(method));
+    }
+}
+
+#[test]
+fn scoped_pages_preserve_native_members_and_schedule_buckets() {
+    let rows = json!({"schedules": [{"id":"a"}, {"id":"b"}, {"id":"c"}],
+                      "other_schedules":[{"id":"d"},{"id":"e"}]});
+    let mut args = json!({"limit":2});
+    for (mine, others) in [(2, 0), (1, 1), (0, 1)] {
+        let page = mcp_door::test_page(
+            "meta/schedule/list",
+            rows.clone(),
+            args.as_object().unwrap().clone(),
+        )
+        .unwrap();
+        assert_eq!(page["total"], 5);
+        assert_eq!(page["schedules"].as_array().unwrap().len(), mine);
+        assert_eq!(page["other_schedules"].as_array().unwrap().len(), others);
+        args["cursor"] = page["next_cursor"].clone();
+    }
+    assert!(args["cursor"].is_null());
+    let members = json!([{"agent_identity":"B"},{"agent_identity":"A"}]);
+    let page = mcp_door::test_page(
+        "meta/list_members",
+        members,
+        json!({"limit":1}).as_object().unwrap().clone(),
+    )
+    .unwrap();
+    assert_eq!(page["members"][0]["agent_identity"], "A");
+    assert_eq!(page["total"], 2);
+    assert_eq!(page["next_cursor"], "offset:1");
+}
+
+#[test]
+fn scoped_topology_pages_keep_one_revision_and_a_shared_budget() {
+    let graph = json!({
+        "revision": 17,
+        "nodes": (0..550).map(|id|json!({"endpoint":{"identity":format!("n{id}")}})).collect::<Vec<_>>(),
+        "edges": (1..550).map(|id|json!({"edge":{"a":{"identity":"n0"},"b":{"identity":format!("n{id}")}}})).collect::<Vec<_>>()
+    });
+    let page = |graph: &Value, args: &Value| {
+        mcp_door::test_page(
+            "meta/topology/query",
+            graph.clone(),
+            args.as_object().unwrap().clone(),
+        )
+    };
+    let mut args = json!({"limit":100});
+    let mut seen = 0;
+    for _ in 0..11 {
+        let reply = page(&graph, &args).unwrap();
+        let count =
+            reply["nodes"].as_array().unwrap().len() + reply["edges"].as_array().unwrap().len();
+        assert_eq!(reply["total"], 1099);
+        assert_eq!(count, (1099 - seen).min(100));
+        seen += count;
+        args["cursor"] = reply["next_cursor"].clone();
+    }
+    assert_eq!(seen, 1099);
+    assert!(args["cursor"].is_null());
+    let one = page(&graph, &json!({"identity":"n501"})).unwrap();
+    assert_eq!(one["total"], 2);
+    assert_eq!(one["nodes"][0]["endpoint"]["identity"], "n501");
+    assert_eq!(one["edges"][0]["edge"]["b"]["identity"], "n501");
+    let first = page(&graph, &json!({"identity":"n0"})).unwrap();
+    assert_eq!(first["total"], 550);
+    assert_eq!(first["edges"].as_array().unwrap().len(), 24);
+    let mut changed = graph;
+    changed["revision"] = json!(18);
+    let stale = page(
+        &changed,
+        &json!({"identity":"n0","cursor":first["next_cursor"]}),
+    )
+    .unwrap_err();
+    assert!(stale.message.contains("Topology changed"));
+    assert!(page(&changed, &json!({"cursor":"offset:40"})).is_err());
+}
+
+#[test]
+fn scoped_delivery_metadata_omits_messages_approval_prompts_and_keys() {
+    let history = json!({"deliveries":[{
+        "delivery_id":"01","recipient":"operator","status":"sent","idempotency_key":"secret",
+        "payload":{"text":"sensitive"}, "future_field":"sensitive"
+    }],"other":"unknown"});
+    let safe = mcp_door::test_page("meta/delivery/history", history, Default::default()).unwrap();
+    assert_eq!(
+        safe,
+        json!({"deliveries":[{"delivery_id":"01","recipient":"operator","status":"sent"}]})
+    );
+    assert!(
+        mcp_door::test_page(
+            "meta/delivery/history",
+            json!({"deliveries":[2]}),
+            Default::default()
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn scoped_pages_bound_both_an_agents_links_and_the_inbox_of_a_busy_receiver() {
+    let peers: Vec<_> = (0..550).map(|n| format!("worker-{n:03}")).collect();
+    let identity = json!({"identity":"lead","topology_peers":peers});
+    let roster = mcp_door::test_page(
+        "meta/console/list_identities",
+        json!({"identities":[identity]}),
+        Default::default(),
+    )
+    .unwrap();
+    let row = &roster["identities"][0];
+    assert_eq!(row["topology_peer_count"], 550);
+    assert!(row.get("topology_peers").is_none());
+    let first = mcp_door::test_page(
+        "meta/console/inspect_identity",
+        json!({"identity":identity,"peers":peers}),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(first["total"], 550);
+    assert_eq!(first["next_cursor"], "offset:25");
+    assert_eq!(first["peers"], json!(&peers[..25]));
+    assert_eq!(&first["identity"], row);
+
+    let observed = |ids: std::ops::Range<u32>| json!({"state":"observed","value":ids.map(|id|json!({"id":id})).collect::<Vec<_>>()});
+    let inbox = json!({
+        "running":observed(0..3), "waiting": {"state":"hidden"},
+        "queued":observed(3..553), "delivered":{"state":"not_observed","cause":"offline"},
+        "ended":observed(553..569), "senders":observed(569..808)["value"]
+    });
+    let mut args = json!({"limit":100});
+    let mut seen = Vec::new();
+    for size in [100, 100, 100, 100, 100, 100, 100, 100, 8] {
+        let page = mcp_door::test_page(
+            "meta/member_inbox",
+            inbox.clone(),
+            args.as_object().unwrap().clone(),
+        )
+        .unwrap();
+        assert_eq!(page["waiting"], inbox["waiting"]);
+        assert_eq!(page["delivered"], inbox["delivered"]);
+        assert_eq!(page["total"], 808);
+        let before = seen.len();
+        for path in [
+            "/running/value",
+            "/queued/value",
+            "/ended/value",
+            "/senders",
+        ] {
+            for row in page.pointer(path).unwrap().as_array().unwrap() {
+                seen.push(row["id"].as_u64().unwrap());
+            }
+        }
+        assert_eq!(seen.len() - before, size);
+        args["cursor"] = page["next_cursor"].clone();
+    }
+    assert!(args["cursor"].is_null());
+    assert!(seen.into_iter().eq(0..808));
+}
+
+#[test]
+fn scoped_storage_findings_and_inventory_share_the_limit() {
+    let report = json!({
+        "storage":{"slots":[]},
+        "diagnosis":{"findings":[{"code":"one"}],"inventory":[{"realm":"two"},{"realm":"three"}]}
+    });
+    let args = json!({"limit":2});
+    let first = mcp_door::test_page(
+        "meta/storage/doctor",
+        report.clone(),
+        args.as_object().unwrap().clone(),
+    )
+    .unwrap();
+    assert_eq!(first["total"], 3);
+    assert_eq!(
+        first["diagnosis"]["findings"],
+        report["diagnosis"]["findings"]
+    );
+    assert_eq!(first["diagnosis"]["inventory"], json!([{"realm":"two"}]));
+    let next = json!({"cursor":first["next_cursor"],"limit":2});
+    let last = mcp_door::test_page(
+        "meta/storage/doctor",
+        report,
+        next.as_object().unwrap().clone(),
+    )
+    .unwrap();
+    assert_eq!(last["diagnosis"]["findings"], json!([]));
+    assert_eq!(last["diagnosis"]["inventory"], json!([{"realm":"three"}]));
+    assert_eq!(last["storage"]["slots"], json!([]));
+    assert!(last["next_cursor"].is_null());
+}
+
+#[test]
+fn scoped_search_pages_a_peak_population_after_visibility() {
+    let rows = json!({"identities":(0..550).rev().map(|n|json!({
+        "identity":format!("worker-{n:03}"), "addressable":n%2 == 0,
+        "labels":{"skill":if n%5==0 {"graphics"} else {"editing"}},
+    })).collect::<Vec<_>>()});
+    let mut args = json!({"query":"EDITING","addressable":true,"limit":100});
+    let mut seen = std::collections::BTreeSet::new();
+    for size in [100, 100, 20] {
+        let page = mcp_door::test_page(
+            "meta/console/list_identities",
+            rows.clone(),
+            args.as_object().unwrap().clone(),
+        )
+        .unwrap();
+        assert_eq!(page["total"], 220);
+        let agents = page["identities"].as_array().unwrap();
+        assert_eq!(agents.len(), size);
+        for agent in agents {
+            assert_eq!(agent["addressable"], true);
+            assert_eq!(agent["labels"]["skill"], "editing");
+            assert!(seen.insert(agent["identity"].to_string()));
+        }
+        args["cursor"] = page["next_cursor"].clone();
+    }
+    assert!(args["cursor"].is_null());
+    for bad in [
+        json!({"cursor":"foreign"}),
+        json!({"limit":101}),
+        json!({"limit":0}),
+        json!({"query":42}),
+    ] {
+        assert!(
+            mcp_door::test_page(
+                "meta/console/list_identities",
+                rows.clone(),
+                bad.as_object().unwrap().clone()
+            )
+            .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn scoped_calls_do_not_reach_privileged_or_indirect_operations() {
+    let app = with_the_door(console_with_rules());
+    let login = person_token();
+    let issue = create_personal(
+        &app,
+        &login,
+        &[
+            "agents_manage",
+            "agents_read",
+            "schedules_write",
+            "workgraph_write",
+            "memory_read",
+            "topology_read",
+            "approvals_read",
+        ],
+        json!({"kind":"never"}),
+    )
+    .await;
+    let pat = issue["token"].as_str().unwrap();
+    let names = listed_names(&app, Some(pat)).await;
+    assert!(
+        !names.iter().any(|name| name == "meta_create_agents"),
+        "an unattached family is not advertised"
+    );
+    for (name, arguments) in [
+        (
+            "meta_create_agents",
+            json!({"request_id":"r","agents":[{"name":"new","profile":"worker","first_message":"run"}]}),
+        ),
+        (
+            "meta_create_agents",
+            json!({"request_id":"r","agents":[{"name":"one","profile":"worker"},
+                {"name":"two","profile":"worker","peers":["one"]}]}),
+        ),
+        (
+            "meta_update_agent",
+            json!({"request_id":"u","name":"two","expected_spec_digest":"read","peers_add":["one"]}),
+        ),
+        (
+            "meta_update_agent",
+            json!({"request_id":"u","name":"two","expected_spec_digest":"read","peers_remove":["one"]}),
+        ),
+        ("meta_create_schedule", json!({})),
+        ("meta_resume_schedule", json!({})),
+        ("meta_update_schedule", json!({})),
+        ("meta_decide_approval", json!({})),
+        ("meta_confirm_goal", json!({})),
+        ("meta_review_memory", json!({})),
+        ("meta_send_message", json!({})),
+        ("meta_fork_conversation", json!({})),
+        ("meta_purge_memory", json!({})),
+        ("meta_deliveries", json!({"include_payload":true})),
+        ("meta_apply_topology", json!({})),
+        ("meta_access_policy", json!({})),
+    ] {
+        let answer = door_answer(
+            &app,
+            Some(pat),
+            "tools/call",
+            json!({"name":name,"arguments":arguments}),
+        )
+        .await;
+        assert_eq!(
+            answer["error"]["data"]["kind"], "token_scope",
+            "{name}: {answer}"
+        );
+    }
+    for (name, arguments) in [
+        ("meta/access/set", json!({})),
+        ("meta_create_token", json!({})),
+        ("meta_rpc", json!({"method":"meta/access/set"})),
+        (
+            "meta_claim_work",
+            json!({"id":"work","owner":{},"expected_revision":0}),
+        ),
+        (
+            "meta_create_work",
+            json!({"title":"untrusted","realm_id":"another-team"}),
+        ),
+        (
+            "meta_close_work",
+            json!({"id":"work","expected_revision":1,"authority_projection":{"admin":true}}),
+        ),
+        (
+            "meta_accept_order",
+            json!({"order_id":"order","expected_version":1,"operation_key":"mine","input_key":"theirs"}),
+        ),
+        (
+            "meta_update_work",
+            json!({"id":"work","expected_revision":1,"answer":"full"}),
+        ),
+        ("meta_update_agent", json!({"requester":"operator"})),
+        ("meta_list_agents", json!({"url":"https://other.invalid"})),
+    ] {
+        let answer = door_answer(
+            &app,
+            Some(pat),
+            "tools/call",
+            json!({"name":name,"arguments":arguments}),
+        )
+        .await;
+        assert_eq!(answer["error"]["code"], -32602, "{name}: {answer}");
+    }
+    let result = tool_answer(&app, Some(pat), "meta_list_agents", json!({})).await;
+    assert!(!format!("{result:?}").contains(HELD));
+}
+
+/// An actual Streamable HTTP client follows discovery cursors through an
+/// installation prefix and reuses the connection after a live revocation.
+#[tokio::test]
+async fn scoped_client_paginates_and_cannot_reuse_a_revoked_credential() -> TestResult {
+    let running = Running::start("console-scoped-client", Some(true)).await?;
+    let login = person_token();
+    let grant = create_personal(
+        &running.app,
+        &login,
+        &[
+            "agents_read",
+            "agents_manage",
+            "messages_send",
+            "conversations_read",
+            "schedules_read",
+            "schedules_write",
+            "workgraph_read",
+            "workgraph_write",
+            "operations_read",
+            "topology_read",
+            "approvals_read",
+            "memory_read",
+        ],
+        json!({"kind":"duration","seconds":3600}),
+    )
+    .await;
+    let pat = grant["token"].as_str().ok_or("no scoped credential")?;
+    let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+    let url = format!("http://{}/colony{DOOR}", listener.local_addr()?);
+    let app = Router::new().nest("/colony", running.app.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await });
+    let config = meerkat_core::McpServerConfig::streamable_http(
+        "console",
+        url,
+        [("Authorization".to_owned(), format!("Bearer {pat}"))].into(),
+    );
+    let (client, tools) = meerkat_mcp::McpConnection::connect_and_enumerate(&config).await?;
+    assert!(tools.len() > 20, "the client follows tools/list pagination");
+    assert!(
+        !tools
+            .iter()
+            .any(|tool| tool.name.as_ref() == "meta_decide_approval")
+    );
+    let first: Value = standard_call(&client, "meta_list_agents", json!({"limit":1})).await?;
+    assert_eq!(first["total"], 2);
+    assert_eq!(first["identities"][0]["identity"], "alpha");
+    let other: Value = standard_call(
+        &client,
+        "meta_list_agents",
+        json!({"limit":1,"cursor":first["next_cursor"]}),
+    )
+    .await?;
+    assert_eq!(other["identities"][0]["identity"], "beta");
+    assert!(other["next_cursor"].is_null());
+    let status: Value =
+        standard_call(&client, "meta_team_health", json!({"members":["alpha"]})).await?;
+    assert_eq!(status["members"].as_array().map(Vec::len), Some(1));
+    let created: Value = standard_call(
+        &client,
+        "meta_create_schedule",
+        json!({"identity":"alpha","content":"report","trigger":hourly()}),
+    )
+    .await?;
+    assert!(created.is_object());
+    let revoked = management(
+        &running.app,
+        &login,
+        json!({"action":"revoke_named","id":grant["id"]}),
+    )
+    .await;
+    assert_eq!(revoked.0, StatusCode::OK);
+    assert!(
+        client
+            .call_tool("meta_list_agents", &json!({}))
+            .await
+            .is_err()
+    );
+    server.abort();
+    running.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_mcp_areas_narrow_both_discovery_and_dispatch() -> TestResult {
+    use tower::ServiceExt as _;
+    let running = Running::start("mcp-areas", Some(true)).await?;
+    let grant = create_personal(
+        &running.app,
+        &person_token(),
+        &[
+            "agents_read",
+            "conversations_read",
+            "messages_send",
+            "schedules_read",
+        ],
+        json!({"kind":"never"}),
+    )
+    .await;
+    let pat = grant["token"].as_str().expect("bearer");
+    for (area, method, params, status) in [
+        ("conversations", "tools/list", json!({}), StatusCode::OK),
+        (
+            "agents, conversations",
+            "tools/list",
+            json!({}),
+            StatusCode::OK,
+        ),
+        ("access", "tools/list", json!({}), StatusCode::OK),
+        (
+            "agents",
+            "tools/call",
+            json!({"name":"meta_send_message","arguments":{"identity":"alpha","content":"unexpected"}}),
+            StatusCode::OK,
+        ),
+        (
+            "agents,unrecognized",
+            "tools/list",
+            json!({}),
+            StatusCode::BAD_REQUEST,
+        ),
+        ("", "tools/list", json!({}), StatusCode::BAD_REQUEST),
+    ] {
+        let request = axum::http::Request::builder()
+            .method("POST")
+            .uri(DOOR)
+            .header(header::HOST, "localhost")
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, format!("Bearer {pat}"))
+            .header("X-Meerkat-MCP-Areas", area)
+            .body(axum::body::Body::from(
+                json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string(),
+            ))?;
+        let response = running.app.clone().oneshot(request).await?;
+        assert_eq!(response.status(), status);
+        if response.status() != StatusCode::OK {
+            continue;
+        }
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024).await?;
+        let answer: Value = serde_json::from_slice(&bytes)?;
+        if method == "tools/call" {
+            assert_eq!(answer["error"]["code"], -32602);
+            continue;
+        }
+        let names = answer["result"]["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("name"))
+            .collect::<Vec<_>>();
+        assert!(names.contains(&"meta_whoami"));
+        assert_eq!(names.contains(&"meta_list_agents"), area.contains("agents"));
+        assert_eq!(
+            names.contains(&"meta_send_message"),
+            area.contains("conversations")
+        );
+        assert!(!names.contains(&"meta_list_schedules"));
+        assert!(!names.contains(&"meta_access_policy"));
+    }
+    running.stop().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_mcp_images_require_a_matching_upload_and_visible_frame() -> TestResult {
+    let running = Running::start("mcp-images", Some(true)).await?;
+    let app = &running.app;
+    let scopes = ["messages_send", "conversations_read"];
+    let issuer = person_token();
+    let grant = create_personal(app, &issuer, &scopes, json!({"kind":"never"})).await;
+    let sibling = create_personal(app, &issuer, &scopes, json!({"kind":"never"})).await;
+    let token = grant["token"].as_str();
+    let tools = listed(app, token).await;
+    assert!(tools.iter().any(|tool| tool["name"] == "meta_upload_image"));
+    let send = tools
+        .iter()
+        .find(|tool| tool["name"] == "meta_send_message")
+        .unwrap();
+    assert!(send["inputSchema"]["properties"]["content"]["oneOf"].is_array());
+    let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let image = tool_answer(
+        app,
+        token,
+        "meta_upload_image",
+        json!({"media_type":"image/png","data":data}),
+    )
+    .await
+    .unwrap();
+    let block = &image["content_block"];
+    let send =
+        json!({"identity":"alpha","content":[{"type":"text","text":"Describe the image."},block]});
+    let mut tampered = send.clone();
+    tampered["content"][1]["media_type"] = json!("image/gif");
+    let mut crossed = send.clone();
+    crossed["mob_id"] = json!("another");
+    for (bearer, params) in [
+        (token, tampered),
+        (token, crossed),
+        (sibling["token"].as_str(), send.clone()),
+    ] {
+        let refused = door_answer(
+            app,
+            bearer,
+            "tools/call",
+            json!({"name":"meta_send_message","arguments":params}),
+        )
+        .await;
+        assert_eq!(refused["error"]["code"], -32602);
+        assert!(
+            !refused
+                .to_string()
+                .contains(block["upload_receipt"].as_str().unwrap())
+        );
+    }
+    let sent = tool_answer(app, token, "meta_send_message", send)
+        .await
+        .unwrap();
+    let timeline = tool_answer(
+        app,
+        token,
+        "meta_read_timeline",
+        json!({"identity":"alpha"}),
+    )
+    .await
+    .unwrap();
+    let frame = timeline["frames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|frame| frame["id"] == sent["input_frame_id"])
+        .expect("send frame");
+    assert!(!frame.to_string().contains("upload_receipt"));
+    let get = json!({"identity":"alpha","frame_cursor":frame["cursor"],"blob_id":image["blob_id"]});
+    let result = tool_answer(app, token, "meta_get_attachment", get.clone())
+        .await
+        .unwrap();
+    assert_eq!(result["data"], data);
+    assert!(result["next_offset"].is_null());
+    for (key, value) in [
+        ("identity", json!("beta")),
+        ("frame_cursor", json!("console:0")),
+        ("blob_id", json!(format!("sha256:{}", "0".repeat(64)))),
+    ] {
+        let mut bad = get.clone();
+        bad[key] = value;
+        let denied = door_answer(
+            app,
+            token,
+            "tools/call",
+            json!({"name":"meta_get_attachment","arguments":bad}),
+        )
+        .await;
+        assert_eq!(denied["error"]["code"], -32602);
+        assert!(!denied.to_string().contains(data));
+    }
+    running.stop().await;
+    Ok(())
+}
+
+/// A colliding name in the launch mob must not inherit a rule addressed
+/// to the second mob. Search and continuation count only readable rows.
+#[tokio::test]
+async fn scoped_mcp_keeps_team_and_resource_rules_on_identical_rosters() -> TestResult {
+    let dirs = [tempfile::tempdir()?, tempfile::tempdir()?];
+    let launch = composition(dirs[0].path(), "scoped-launch", None).await?;
+    let second = composition(dirs[1].path(), "scoped-second", None).await?;
+    let team = second.mob_runtime().mob_id().as_str().to_string();
+    let resolver = launch
+        .mob_resolver()
+        .serving_a_second_mob_in_tests(&second.mob_resolver());
+    let rules = |allowed: &str| AccessControlConfig {
+        enabled: true,
+        admins: vec!["root@example.test".to_owned()],
+        rules: vec![crate::access::AccessRule {
+            id: "selected-resource".to_owned(),
+            actions: vec![crate::access::ACTION_AGENT_VIEW.to_owned()],
+            subjects: vec![BOB.to_owned()],
+            agents: vec![allowed.to_owned()],
+            mobs: vec![team.clone()],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let access = AccessController::new(rules("alpha")).expect("access rules");
+    let app = with_the_door(ConsoleJsonState {
+        runtime: Some(launch.mob_runtime().clone()),
+        module_runtime: Some(launch.module_runtime_handle()),
+        access: Some(access.clone()),
+        ..state()
+    })
+    .layer(axum::Extension(resolver));
+    let login = person_token();
+    let grant = create_personal(&app, &login, &["agents_read"], json!({"kind":"never"})).await;
+    let token = grant["token"].as_str();
+    let list = "meta_list_members";
+    let get = "meta_get_member";
+    let page = tool_answer(&app, token, list, json!({"mob_id":team,"limit":1}))
+        .await
+        .expect("one readable member");
+    assert_eq!(page["total"], 1);
+    assert_eq!(page["members"][0]["agent_identity"], "alpha");
+    assert!(page["next_cursor"].is_null());
+    let hidden = tool_answer(&app, token, list, json!({"mob_id":team,"query":"beta"}))
+        .await
+        .expect("search respects resource boundaries");
+    assert_eq!(hidden["total"], 0);
+    for args in [
+        json!({"member_id":"alpha"}),
+        json!({"mob_id":team,"member_id":"beta"}),
+        json!({"mob_id":"not-served","member_id":"alpha"}),
+    ] {
+        let console =
+            console_door_answer(&app, Some(&login), "meta/get_member", args.clone()).await;
+        assert!(console.is_err(), "Console must refuse a hidden member");
+        assert_eq!(tool_answer(&app, token, get, args).await, console);
+    }
+    let named = json!({"mob_id":team,"member_id":"alpha"});
+    assert!(tool_answer(&app, token, get, named.clone()).await.is_ok());
+    access.replace_config(rules("beta")).expect("new rule");
+    assert!(tool_answer(&app, token, get, named).await.is_err());
+    let visible = tool_answer(&app, token, list, json!({"mob_id":team}))
+        .await
+        .expect("newly visible");
+    assert_eq!(visible["total"], 1);
+    assert_eq!(visible["members"][0]["agent_identity"], "beta");
+    let _ = launch.shutdown().await;
+    let _ = second.shutdown().await;
+    Ok(())
 }

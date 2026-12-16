@@ -1510,6 +1510,9 @@ impl MetaRuntimeHandle {
             Some(evidence) => {
                 detail["deciding_assurance"] = serde_json::json!(evidence.assurance);
                 detail["login_scope_digest"] = serde_json::json!(evidence.login_scope_digest);
+                if let Some(id) = &evidence.mcp_token_id {
+                    detail["mcp_token_id"] = serde_json::json!(id);
+                }
             }
             // A decision no console attested is the host's own (its stdio
             // RPC gateway, an embedding host): device trust, never a person.
@@ -3029,6 +3032,7 @@ mod withdraw_tests {
     fn a_request_not_shown_to_its_caller_is_decided_as_an_id_that_is_not_pending() {
         const NOT_PENDING: &str = "gate-pending-never-minted";
         let evidence = GatingDecisionEvidence {
+            mcp_token_id: None,
             assurance: meerkat_core::ApprovalAssurance::PersonAuthenticated,
             login_scope_digest: "digest".to_string(),
         };

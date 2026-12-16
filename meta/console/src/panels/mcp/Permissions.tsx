@@ -52,7 +52,7 @@ export function Permissions({ preset, permissions, onChange }: {
     const checked = permissions.includes(scope);
     return (
       <label className="mcp-check">
-        <input type="checkbox" checked={checked} aria-label={name}
+        <input type="checkbox" checked={checked} aria-label={label === name ? label : label + ", " + name}
           onChange={() => onChange("custom", checked ? permissions.filter(p => p !== scope) : [...permissions, scope])} />
         {label}
       </label>

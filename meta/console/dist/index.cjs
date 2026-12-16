@@ -110314,7 +110314,7 @@ function Permissions({ preset, permissions, onChange }) {
         {
           type: "checkbox",
           checked,
-          "aria-label": name2,
+          "aria-label": label2 === name2 ? label2 : label2 + ", " + name2,
           onChange: () => onChange("custom", checked ? permissions.filter((p2) => p2 !== scope) : [...permissions, scope])
         }
       ),
@@ -110533,7 +110533,7 @@ function expires(seconds, now3) {
   return (seconds <= now3 ? "Expired " : "Expires ") + when(seconds);
 }
 var statuses = { active: "Active", expired: "Expired", revoked: "Revoked", restricted: "Restricted" };
-function TokenRow({ token, sameName, now: now3, onRevoke, onReplace }) {
+function TokenRow({ token, sameName, now: now3, busy, onRevoke, onReplace }) {
   const ended = token.expires_at !== null && token.expires_at <= now3;
   const status = token.status !== "revoked" && ended ? "expired" : token.status;
   const revocable = status === "active" || status === "restricted";
@@ -110572,8 +110572,8 @@ function TokenRow({ token, sameName, now: now3, onRevoke, onReplace }) {
       /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(AccessSummary, { permissions: token.permissions }),
       status === "restricted" ? /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("p", { className: "mcp-caution", children: "The gateway\u2019s current identity policy blocks this token. Revoke it to prevent reuse." }) : null,
       /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("div", { className: "mcp-actions", children: [
-        revocable ? /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(Button, { variant: "danger", onClick: () => onRevoke(token), children: "Revoke" }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(Button, { icon: /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(Icon, { name: "i-swap" }), onClick: () => onReplace(token), children: revocable ? "Rotate token" : "Create similar" })
+        revocable ? /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(Button, { disabled: busy, variant: "danger", onClick: () => onRevoke(token), children: "Revoke" }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(Button, { disabled: busy, icon: /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(Icon, { name: "i-swap" }), onClick: () => onReplace(token), children: revocable ? "Rotate token" : "Create similar" })
       ] })
     ] })
   ] }) });
@@ -110696,7 +110696,10 @@ function McpAccessDialog({ owner, endpoint, user, onClose }) {
         apply(result);
       }
     } catch (reason) {
-      if (request.current === controller) setError(tokenError(reason, changing));
+      if (request.current === controller) {
+        if (!changing) setInventory(void 0);
+        setError(tokenError(reason, changing));
+      }
     } finally {
       if (request.current === controller) {
         request.current = null;
@@ -110840,6 +110843,7 @@ function McpAccessDialog({ owner, endpoint, user, onClose }) {
                   token,
                   sameName: duplicates.has(token.name),
                   now: now3,
+                  busy,
                   onReplace: (old) => edit(draftFor(old)),
                   onRevoke: askRevoke
                 },
@@ -121040,7 +121044,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "7135332ed1f5".trim() : "";
+  const named = true ? "b5226ab9368b".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

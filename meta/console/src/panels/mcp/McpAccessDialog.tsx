@@ -62,10 +62,11 @@ function expires(seconds: number | null, now: number): string {
 
 const statuses = { active: "Active", expired: "Expired", revoked: "Revoked", restricted: "Restricted" };
 
-function TokenRow({ token, sameName, now, onRevoke, onReplace }: {
+function TokenRow({ token, sameName, now, busy, onRevoke, onReplace }: {
   token: McpToken;
   sameName: boolean;
   now: number;
+  busy: boolean;
   onRevoke: (token: Revoke) => void;
   onReplace: (token: McpToken) => void;
 }) {
@@ -98,8 +99,8 @@ function TokenRow({ token, sameName, now, onRevoke, onReplace }: {
           <AccessSummary permissions={token.permissions} />
           {status === "restricted" ? <p className="mcp-caution">The gateway’s current identity policy blocks this token. Revoke it to prevent reuse.</p> : null}
           <div className="mcp-actions">
-            {revocable ? <Button variant="danger" onClick={() => onRevoke(token)}>Revoke</Button> : null}
-            <Button icon={<Icon name="i-swap" />} onClick={() => onReplace(token)}>
+            {revocable ? <Button disabled={busy} variant="danger" onClick={() => onRevoke(token)}>Revoke</Button> : null}
+            <Button disabled={busy} icon={<Icon name="i-swap" />} onClick={() => onReplace(token)}>
               {revocable ? "Rotate token" : "Create similar"}
             </Button>
           </div>
@@ -210,7 +211,12 @@ export function McpAccessDialog({ owner, endpoint, user, onClose }: Props) {
         apply(result);
       }
     } catch (reason) {
-      if (request.current === controller) setError(tokenError(reason, changing));
+      if (request.current === controller) {
+        // A refresh can fail because the browser now belongs to a
+        // different account. Drop the old owner's inventory immediately.
+        if (!changing) setInventory(undefined);
+        setError(tokenError(reason, changing));
+      }
     } finally {
       if (request.current === controller) {
         request.current = null;
@@ -340,7 +346,7 @@ export function McpAccessDialog({ owner, endpoint, user, onClose }: Props) {
                 ) : null}
                 {inventory.tokens.length ? (
                   <ul className="mcp-tokens">{inventory.tokens.map(token => (
-                    <TokenRow key={token.id} token={token} sameName={duplicates.has(token.name)} now={now}
+                    <TokenRow key={token.id} token={token} sameName={duplicates.has(token.name)} now={now} busy={busy}
                       onReplace={old => edit(draftFor(old))} onRevoke={askRevoke} />
                   ))}</ul>
                 ) : !legacy || legacy <= now ? (

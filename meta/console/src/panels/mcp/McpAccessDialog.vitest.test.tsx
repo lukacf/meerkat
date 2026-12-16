@@ -80,6 +80,21 @@ describe("MCP access", () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  it("pauses token actions during refresh and removes the previous account's inventory on refusal", async () => {
+    server(list([token({})]), new Response(null, { status: 409 }), list([]));
+    open();
+    fireEvent.click(await screen.findByText("Desktop"));
+    expect(button("Rotate token")).toBeEnabled();
+    click("Refresh tokens");
+    expect(button("Rotate token")).toBeDisabled();
+    expect(button("Revoke")).toBeDisabled();
+    expect(await screen.findByRole("alert")).toHaveTextContent("Your account changed");
+    expect(screen.queryByText("Desktop")).not.toBeInTheDocument();
+    expect(button("New token")).toBeDisabled();
+    click("Retry");
+    expect(await screen.findByText("No personal tokens yet")).toBeVisible();
+  });
+
   it("defaults to read-only for an hour, checks a custom date, reviews dangerous access and hides the secret", async () => {
     const date = new Date(Date.now() + 86400_000);
     const localDate = new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
@@ -98,9 +113,10 @@ describe("MCP access", () => {
     fireEvent.change(dateField, { target: { value: localDate } });
     click("Full access");
     click("Custom");
-    fireEvent.click(screen.getByLabelText("Read approvals"));
+    const approvalRead = screen.getByRole("checkbox", { name: "Requests and decisions, Read approvals" });
+    fireEvent.click(approvalRead);
     expect(screen.getByText(/Add Read approvals to see quarantined memories/)).toBeVisible();
-    fireEvent.click(screen.getByLabelText("Read approvals"));
+    fireEvent.click(approvalRead);
     expect(screen.queryByText(/Add Read approvals/)).not.toBeInTheDocument();
     fireEvent.click(screen.getByLabelText("Change links"));
     expect(screen.getByText(/Connecting agents/)).toBeVisible();

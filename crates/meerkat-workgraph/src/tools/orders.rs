@@ -16,7 +16,8 @@
 //!   [`WorkOrderRefusal::ActorRequired`].
 //! - **A refusal stays the service's value.** [`WorkOrderToolError::Refused`]
 //!   carries the typed [`WorkOrderRefusal`] unchanged; its text and its
-//!   code are the refusal's own and nothing is added to either.
+//!   code are the refusal's own. On a refused offer the agent also sees
+//!   the same recovery instructions for every authority failure.
 //! - **A read is the reader's.** `get` answers a [`WorkOrderRead`], never
 //!   the stored record; `list` and `pending` answer one short row for each
 //!   order ([`WorkOrderRow`]), made from that read and nothing else, or
@@ -88,7 +89,7 @@ impl WorkOrderToolContract {
     pub const fn description(self) -> &'static str {
         match self {
             Self::Offer => {
-                "Offer work to another party as a work order. `kind` `transfer` offers the whole of an item you hold (`subject.item`, at the revision you read); `assign` proposes a new item (`subject.proposed`) that is created, claimed by the acceptor, only when the offer is accepted. You are the offerer: no argument names it. `input_key` is a key you choose for this offer. Retrying a recorded key writes nothing. While you can still read its receipt, the same arguments return it (`replayed`); other arguments return `conflict`. A refusal writes nothing. `authority_not_live` is the one answer for everything about the other party (it cannot be offered work now); it says nothing more on purpose. Answers the outcome with its receipt (the new order's id and version are in it); `answer: \"full\"` adds `order`, the order as you read it after the write."
+                "Offer work to another party. Within your mob use `acceptor` {\"kind\":\"member\",\"member\":\"<exact member id>\"}. Copy the identity from an authorized roster. A profile, role or comms peer_id does not identify a work order recipient. `kind` `transfer` offers the whole of an item you hold (`subject.item`, at the revision you read); `assign` proposes a new item (`subject.proposed`) that is created, claimed by the acceptor, only when the offer is accepted. You are the offerer: no argument names it. `input_key` is a key you choose for this offer. Retrying a recorded key writes nothing. While you can still read its receipt, the same arguments return it (`replayed`); other arguments return `conflict`. A refusal writes nothing. `authority_not_live` is the one answer for everything about the other party (it cannot be offered work now); it says nothing more on purpose. Answers the outcome with its receipt (the new order's id and version are in it); `answer: \"full\"` adds `order`, the order as you read it after the write."
             }
             Self::Accept => {
                 "Accept a work order offered to you. Accepting a transfer moves the item's claim to you at the offered revision; accepting an assign creates the item, claimed by you. Pass the order's `version` as you read it as `expected_version`, and an `input_key` you choose for this one input. Answers the outcome with its receipt; `answer: \"full\"` adds `order`, the order as you read it after the write."
@@ -208,6 +209,28 @@ impl WorkOrderToolError {
     /// reported exactly as the item tools report theirs.
     pub fn into_tool_error(self) -> ToolError {
         let message = self.to_string();
+        self.with_message(message)
+    }
+
+    /// Advice depends only on the operation and the public refusal code.
+    /// Never look up a profile, disclose candidates or distinguish a missing
+    /// recipient from one the caller may not see.
+    pub(crate) fn for_tool(self, tool: WorkOrderToolContract) -> ToolError {
+        if tool == WorkOrderToolContract::Offer
+            && matches!(self, Self::Refused(WorkOrderRefusal::AuthorityNotLive))
+        {
+            let message = format!(
+                "{self}. No offer was recorded. This does not establish a host outage. \
+                 For a teammate, check the exact member identity against your permitted roster \
+                 (list_members agent_identity or Meta identity_list name, when available). A profile or peer_id \
+                 cannot substitute. Do not offer again this turn."
+            );
+            return self.with_message(message);
+        }
+        self.into_tool_error()
+    }
+
+    fn with_message(self, message: String) -> ToolError {
         match self {
             Self::Refused(refusal) => {
                 // A refusal is a plain tagged value; were it ever not
@@ -323,7 +346,73 @@ impl WorkOrderListAnswer {
     }
 }
 
-/// Arguments of `workgraph_order_offer`.
+/// A teammate named in an offer by a member of the same mob.
+/// This is input syntax only. The bound actor supplies the mob, the host
+/// confirms the seat, and the order records the resulting local party.
+/// It is never a filter, a stored designation or an authorization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkOrderMemberAcceptor {
+    /// The intended member, without a caller-supplied mob, profile or seat.
+    Member {
+        /// The roster identity, or a name the host can lower to one.
+        member: String,
+    },
+}
+
+impl WorkOrderMemberAcceptor {
+    /// Read only the object form of an offer recipient. An internally
+    /// tagged enum can otherwise accept positional arrays as well.
+    /// Other forms still have to pass the strict designation parser.
+    pub fn from_acceptor(value: &Value) -> Option<Self> {
+        value.as_object()?;
+        Self::deserialize(value).ok()
+    }
+
+    /// Validate the member component before a host applies its name rule.
+    pub fn member(&self) -> Result<&str, &'static str> {
+        let Self::Member { member } = self;
+        if member.chars().any(char::is_control) {
+            return Err("acceptor.member must not contain control characters");
+        }
+        let member = member.trim();
+        if member.is_empty() {
+            return Err("acceptor.member must be a non-empty string");
+        }
+        if member.contains('/') {
+            return Err("acceptor.member must not contain '/'");
+        }
+        Ok(member)
+    }
+}
+
+/// Resolve only the shorthand. All other forms go through the original
+/// strict offer parser. No read of the roster or the graph happens here.
+fn parse_offer(
+    service: &WorkGraphService,
+    arguments: &Value,
+) -> Result<WorkOrderOfferArgs, WorkOrderToolError> {
+    let Some(acceptor) = arguments
+        .get("acceptor")
+        .and_then(WorkOrderMemberAcceptor::from_acceptor)
+    else {
+        return Ok(parse(arguments)?);
+    };
+    let invalid =
+        |message| WorkGraphToolError::new(WorkGraphToolErrorCode::InvalidArguments, message);
+    let member = acceptor.member().map_err(invalid)?;
+    let caller = service
+        .order_actor()?
+        .owner_key()
+        .and_then(crate::WorkOwnerKey::as_mob_agent)
+        .ok_or_else(|| invalid("a member acceptor requires an offer from a mob member"))?;
+    let key = crate::WorkOwnerKey::mob_agent(caller.mob_id, member)?;
+    let mut resolved = arguments.clone();
+    resolved["acceptor"] = encode(&WorkOrderDesignation::local(key))?;
+    Ok(parse(&resolved)?)
+}
+
+/// Arguments of `workgraph_order_offer` after any member shorthand is resolved.
 ///
 /// The content of an offer and the caller's key for it. It has no offerer
 /// (the bound actor), no order protocol and no other side's order: the
@@ -696,7 +785,7 @@ pub async fn handle_work_order_tools_call(
 ) -> Result<Value, WorkOrderToolError> {
     match WorkOrderToolContract::parse(name)? {
         WorkOrderToolContract::Offer => {
-            let args: WorkOrderOfferArgs = parse(arguments)?;
+            let args = parse_offer(service, arguments)?;
             let answer = args.answer;
             let (request, key) = args.into_request();
             let outcome = service.offer_order(request, key).await?;
@@ -898,7 +987,7 @@ fn designation_schema(role: &str) -> Value {
     json!({
         "type": "object",
         "description": format!(
-            "{role}. `kind` `local` with `key`: an owner of this graph by its owner key (a mob member's key is kind `agent`, id `mob/<mob id>/agent/<member name>`). `kind` `counterpart` with `exchange` and `party_ref`: the declared other side of a host-declared exchange. It selects a party and grants nothing."
+            "{role}. `kind` `local` with `key`: an owner of this graph by its owner key (a mob member's key is kind `agent`, id `mob/<mob id>/agent/<member id>`). `kind` `counterpart` with `exchange` and `party_ref`: the declared other side of a host-declared exchange. It selects a party and grants nothing."
         ),
         "properties": {
             "kind": { "type": "string", "enum": ["local", "counterpart"] },
@@ -957,6 +1046,20 @@ fn list_answer_schema() -> Value {
     })
 }
 
+/// Only offers can address a teammate relative to the bound actor.
+/// Lists filter on the recorded designation, never on this input form.
+fn offer_acceptor_schema() -> Value {
+    let mut schema = designation_schema(
+        "For a teammate use `kind` `member` with only `member`. Otherwise use an explicit party",
+    );
+    schema["properties"]["kind"]["enum"] = json!(["member", "local", "counterpart"]);
+    schema["properties"]["member"] = json!({
+        "type": "string",
+        "description": "Exact member ID in your own mob, from list_members agent_identity when available. Meta also accepts the durable name from identity_list (mk-- values are literal member IDs). Never guess from a profile, role, display name or peer_id. Omit key, exchange and party_ref."
+    });
+    schema
+}
+
 fn offer_schema() -> Value {
     let mut properties = base_properties();
     properties.extend([
@@ -966,7 +1069,7 @@ fn offer_schema() -> Value {
         ),
         (
             "acceptor".to_string(),
-            designation_schema("The party the work is offered to"),
+            offer_acceptor_schema(),
         ),
         (
             "subject".to_string(),

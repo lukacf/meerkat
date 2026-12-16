@@ -140,6 +140,11 @@ WILDCARD = re.compile(r"[*?\[{]")
 # the reading file runs in them. A pair missing here is a new cross-area
 # read: decide its lanes in ci-changes.py and add it.
 CROSS_AREA_READS = {
+    # Both tests read the MCP tool inventory. The classifier itself names
+    # this file in AREA_FILES and its tests run in meta-checks.
+    ("console/", "docs/guides/console-mcp.mdx"): {"console"},
+    ("sdk/python/", "docs/guides/console-mcp.mdx"): {"python"},
+    ("scripts/", "docs/guides/console-mcp.mdx"): set(),
     # The console app imports sdk/typescript/src/live; console-perf bundles
     # the console sources and the flow editor's browser tests load them.
     ("console/", "sdk/typescript/"): CONSOLE_LANES,
@@ -971,6 +976,8 @@ class CiChangesTests(unittest.TestCase):
             with self.subTest(area=area):
                 self.assertLessEqual(required, set(ci_changes.path_lanes(area)))
         # The scan sees the reads that motivated the lanes.
+        self.assertIn(("console/", "docs/guides/console-mcp.mdx"), reads)
+        self.assertIn(("sdk/python/", "docs/guides/console-mcp.mdx"), reads)
         self.assertIn(("console/", "sdk/typescript/"), reads)
         self.assertIn(("crates/*/tests/", "sdk/python/"), reads)
         self.assertIn(("crates/*/tests/", "scripts/memory-evals"), reads)
@@ -1226,7 +1233,11 @@ class MonorepoTests(unittest.TestCase):
         meta, lanes, deferred = self.classify("pull_request", "meta/crates/meerkat-meta/src/ask_user/decide_field.rs")
         self.assertEqual((meta, set(lanes)), (True, RUST_PR_LANES | {"console", "python"}))
         self.assertFalse({"console", "python"} & set(deferred))
-        # A docs-only change of Meta's reaches Meta (its checks run) and no lane.
+        # Only the Console MCP guide in this directory feeds both test suites.
+        self.assertEqual(self.classify("pull_request", "meta/docs/guides/console-mcp.mdx"),
+                         (True, frozenset({"console", "python"}), frozenset()))
+        self.assertEqual(self.classify("pull_request", "meta/docs/guides/console.mdx"),
+                         (True, frozenset(), frozenset()))
         self.assertEqual(self.classify("pull_request", "meta/docs/guide.mdx"), (True, frozenset(), frozenset()))
         # The root's build configuration is Meta's: the lanes that compile.
         for path in ("Cargo.lock", "Cargo.toml", "rust-toolchain.toml", ".cargo/config.toml"):

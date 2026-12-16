@@ -111,8 +111,9 @@
 use meerkat::{
     OfferWorkOrderRequest, WorkActor, WorkAdmissionKey, WorkCounterpartPartyRef, WorkExchangeId,
     WorkGraphService, WorkOrderDesignation, WorkOrderDisclosure, WorkOrderError, WorkOrderFilter,
-    WorkOrderHostFacts, WorkOrderId, WorkOrderInput, WorkOrderInputRequest, WorkOrderObservation,
-    WorkOrderRefusal, WorkOrderRole, WorkOrderState, WorkOwnerKey,
+    WorkOrderHostFacts, WorkOrderId, WorkOrderInput, WorkOrderInputRequest,
+    WorkOrderMemberAcceptor, WorkOrderObservation, WorkOrderRefusal, WorkOrderRole, WorkOrderState,
+    WorkOwnerKey,
 };
 use serde_json::{Map, Value, json};
 
@@ -496,58 +497,31 @@ pub(crate) fn acceptor_by_member_id(
     serde_json::to_value(WorkOrderDesignation::local(key)).ok()
 }
 
-/// Name the acceptor of the offer `object` by member id, in place
-/// ([`acceptor_by_member_id`]): the member form lowered by
-/// [`lower_member_acceptor`] and Core's own designation alike, the latter
-/// with an agent key that holds a name alone read in this door's mob
-/// `mob_id`.
-fn name_the_acceptor_by_member_id(mob_id: &meerkat_mob::MobId, object: &mut Map<String, Value>) {
-    let named = object
-        .get("acceptor")
-        .and_then(|acceptor| acceptor_by_member_id(Some(mob_id), acceptor));
-    if let Some(acceptor) = named {
-        object.insert("acceptor".to_string(), acceptor);
-    }
-}
-
-/// Lower `acceptor: {kind: "member", member}` to an owner key of this mob
-/// that holds `member` as it was written, in place: a member's name or a
-/// member id, which [`name_the_acceptor_by_member_id`] reads next. Any
-/// other form is Core's own and is left as it is. A `member` that holds a
-/// slash forms no owner key and is refused as invalid params: no member's
-/// name holds one (an identity's name may not, and no member id does).
-fn lower_member_acceptor(
-    mob_id: &meerkat_mob::MobId,
+/// Normalize an offer before either the RPC or member tool passes it to Core.
+/// A member designation always names a member of the caller's mob. A local
+/// owner key keeps its own mob where it names one. Neither form looks up a
+/// seat here. Return whether the caller needs to re-encode the offer.
+pub(crate) fn name_the_acceptor_by_member_id(
+    mob: Option<&meerkat_mob::MobId>,
     object: &mut Map<String, Value>,
-) -> Result<(), JsonRpcError> {
-    let Some(acceptor) = object.get("acceptor").and_then(Value::as_object) else {
-        return Ok(());
+) -> Result<bool, String> {
+    let Some(acceptor) = object.get_mut("acceptor") else {
+        return Ok(false);
     };
-    if acceptor.get("kind").and_then(Value::as_str) != Some("member") {
-        return Ok(());
+    if let Some(mob) = mob
+        && let Some(named) = WorkOrderMemberAcceptor::from_acceptor(acceptor)
+    {
+        let member = crate::member_comms_id::work_order_acceptor_member_id(named.member()?);
+        let key = WorkOwnerKey::mob_agent(mob.as_str(), member.as_ref())
+            .map_err(|error| error.to_string())?;
+        *acceptor = to_result_value(&WorkOrderDesignation::local(key));
+    } else if let Some(named) = acceptor_by_member_id(mob, acceptor) {
+        *acceptor = named;
+    } else {
+        // Leave malformed and unrelated designations for the request parser.
+        return Ok(false);
     }
-    let member = acceptor
-        .get("member")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| invalid_params("acceptor.member must be a non-empty string"))?
-        .to_string();
-    if acceptor.len() != 2 {
-        return Err(invalid_params(
-            "acceptor of kind member takes member and nothing else",
-        ));
-    }
-    let key = meerkat_mob::lower_agent_identity_owner_key(
-        mob_id,
-        &meerkat_mob::AgentIdentity::from(member.as_str()),
-    )
-    .map_err(invalid_params)?;
-    object.insert(
-        "acceptor".to_string(),
-        to_result_value(&WorkOrderDesignation::local(key)),
-    );
-    Ok(())
+    Ok(true)
 }
 
 /// Offer to a member the caller may not see as an offer to a name no member
@@ -738,10 +712,9 @@ pub(crate) async fn handle_work_order_method(
             if object.contains_key("counterpart_order") {
                 return Err(invalid_params("counterpart_order is not accepted"));
             }
-            lower_member_acceptor(&mob_id, &mut object)?;
             // Before the door's own checks of the acceptor: they read the
             // member the key names, as Core does.
-            name_the_acceptor_by_member_id(&mob_id, &mut object);
+            name_the_acceptor_by_member_id(Some(&mob_id), &mut object).map_err(invalid_params)?;
             offer_an_unseen_member_as_nobody(&mob_id, &surface, &mut object);
             refuse_a_private_acceptor(admission, &surface, &object).await?;
             let request: OfferWorkOrderRequest = serde_json::from_value(Value::Object(object))

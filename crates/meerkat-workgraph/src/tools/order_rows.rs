@@ -880,6 +880,35 @@ fn no_order_tool_has_an_argument_for_the_acting_party() {
     assert!(!offer.contains("offerer"));
 }
 
+/// Agents can copy a roster identity for an offer. A list still filters by
+/// the party on a stored order, without a new shorthand or a roster read.
+#[test]
+fn only_offers_advertise_the_same_mob_member_form() {
+    let tools = work_order_tools_list();
+    let offer = listed(&tools, "workgraph_order_offer");
+    let acceptor = &offer["inputSchema"]["properties"]["acceptor"];
+    assert_eq!(
+        acceptor["properties"]["kind"]["enum"],
+        json!(["member", "local", "counterpart"])
+    );
+    assert_eq!(acceptor["properties"]["member"]["type"], "string");
+    assert!(
+        acceptor["properties"]["member"]["description"]
+            .as_str()
+            .expect("instructions")
+            .contains("agent_identity")
+    );
+    let list = listed(&tools, "workgraph_order_list");
+    for property in ["acceptor", "offerer"] {
+        let filter = &list["inputSchema"]["properties"][property];
+        assert_eq!(
+            filter["properties"]["kind"]["enum"],
+            json!(["local", "counterpart"])
+        );
+        assert!(filter["properties"].get("member").is_none());
+    }
+}
+
 /// The provider rules the item tools' schemas keep, kept by these: an
 /// object root with no combinator, no array without items, no object
 /// without properties; and no choice of shapes anywhere, so no provider
@@ -1784,6 +1813,53 @@ async fn a_list_ends_early_with_a_cursor_that_continues_it() {
 // Refusals and keys
 // ---------------------------------------------------------------------------
 
+/// A shorthand is scoped to a bound mob member. Neither a profile, a mob
+/// override nor a mixture of a designation and a member is a valid address.
+#[tokio::test]
+async fn member_offers_are_scoped_strict_and_replay_as_the_canonical_party() {
+    let (ada, ben) = (member_key("ada"), member_key("mk--ops_ctester"));
+    let rig = Rig::with_answers(
+        HostAnswers::default()
+            .seated(&ada, seat(1))
+            .seated(&ben, seat(2))
+            .apply(&ben, WorkOfferApplyFact::NotDeclared),
+    );
+    let tools = rig.tools_of(member_actor("ada", 1));
+    let offer = "workgraph_order_offer";
+    let item = rig.item_held_by(&ada, "review the report").await;
+    let explicit = transfer_args(&ben, &item, "review");
+    let mut args = explicit.clone();
+    for invalid in [
+        json!({"kind":"member","member":""}),
+        json!(["member", "mk--ops_ctester"]),
+        json!({"kind":"member","member":"ops:\nreviewer"}),
+        json!({"kind":"member","member":"  "}),
+        json!({"kind":"member","member":"mob/other/agent/ben"}),
+        json!({"kind":"member","member":"ben","mob_id":"other"}),
+        json!({"kind":"member","member":"ben","key":ben}),
+        json!({"kind":"member","profile":"tester"}),
+        json!({"kind":"member","peer_id":"peer"}),
+        json!({"kind":"local","member":"ben","key":ben}),
+    ] {
+        args["acceptor"] = invalid;
+        let err = error(&tools, offer, args.clone()).await;
+        assert!(err.to_string().contains("invalid_arguments"), "{err:?}");
+    }
+    args["acceptor"] = json!({"kind":"member","member":"mk--ops_ctester"});
+    let refused = error(&rig.principal("principal"), offer, args.clone()).await;
+    assert!(refused.to_string().contains("invalid_arguments"));
+    let unbound = WorkGraphToolSurface::new(rig.unbound()).with_order_tools();
+    let refused = error(&unbound, offer, args.clone()).await;
+    assert_eq!(refusal_code(&refused), "actor_required");
+    assert_eq!(rig.stored_orders().await, 0);
+    let recorded = answer(&tools, offer, args).await;
+    assert_eq!(recorded["outcome"], "committed");
+    let replay = answer(&tools, offer, explicit).await;
+    assert_eq!(replay["outcome"], "replayed");
+    assert_eq!(replay["receipt"], recorded["receipt"]);
+    assert_eq!(rig.stored_orders().await, 1);
+}
+
 /// Whatever is wrong on the other party's side is one answer. Through the
 /// tools it is one text and one typed value, byte for byte: for a member
 /// the host's declaration names and no apply reached, for a name nobody
@@ -1830,16 +1906,16 @@ async fn whatever_is_wrong_with_the_other_party_is_one_answer_byte_for_byte() {
     assert_eq!(
         one,
         WorkOrderToolError::Refused(WorkOrderRefusal::AuthorityNotLive)
-            .into_tool_error()
+            .for_tool(WorkOrderToolContract::Offer)
             .to_transcript_content()
     );
-    // The whole of it, pinned: the refusal's own text, its code, its typed
+    // The whole of it, pinned: the refusal, fixed offer guidance, its typed
     // form, and not a word of who was asked about.
     assert_eq!(
         serde_json::from_str::<Value>(&one).expect("payload"),
         json!({
             "error": "execution_failed",
-            "message": "Tool execution failed: the authority for this order input is not current (code authority_not_live)",
+            "message": "Tool execution failed: the authority for this order input is not current (code authority_not_live). No offer was recorded. This does not establish a host outage. For a teammate, check the exact member identity against your permitted roster (list_members agent_identity or Meta identity_list name, when available). A profile or peer_id cannot substitute. Do not offer again this turn.",
             "data": { "refusal": { "code": "authority_not_live" } }
         })
     );

@@ -80,6 +80,12 @@ pub const WORK_ORDER_GUIDANCE_VERSIONS: &[WorkOrderGuidanceVersion] = &[
         version: 6,
         content_sha256: "sha256:bb146da66d1656dc76a839f6dea44b69884e3b346d66978ee115f918969395ee",
     },
+    // Version 7 names a member of the caller's own mob by exact roster ID
+    // and explains how to handle an offer refused for lack of live authority.
+    WorkOrderGuidanceVersion {
+        version: 7,
+        content_sha256: "sha256:bda94983cc1476ccf49d24d32be4cc1f7b1de28c8351f999ab3a5136264c63a3",
+    },
 ];
 
 /// The version of the guidance this build holds: the last row of
@@ -262,9 +268,7 @@ mod tests {
     fn the_text_says_when_it_applies_and_names_the_tools_of_an_ordinary_order() {
         let text = text();
         assert!(
-            text.contains(
-                "It applies when your tools include all the native WorkGraph tools named here"
-            ),
+            text.contains("Requires all native WorkGraph tools below."),
             "the text says to whom it applies"
         );
         let named: std::collections::BTreeSet<_> = text
@@ -348,12 +352,12 @@ mod tests {
         .expect("the offer to another team the text describes parses");
         assert!(!across.acceptor.is_local());
         assert!(
-            text.contains("`kind` `counterpart` with the `exchange` and `party_ref`"),
+            text.contains("`kind` `counterpart` with the host's `exchange` and `party_ref`"),
             "the text names the designation of another team's party"
         );
         assert!(
             text.contains(
-                "a mob member's key is kind `agent`, id `mob/<mob id>/agent/<member name>`"
+                "`kind` `local` with `key` (member key kind `agent`, id `mob/<mob id>/agent/<member id>`)"
             ),
             "the text says how a member of the own team is named"
         );
@@ -365,19 +369,39 @@ mod tests {
     }
 
     #[test]
+    fn the_member_example_uses_the_exact_roster_id_in_the_callers_mob() {
+        let text = text();
+        let (example, instruction) = text
+            .split_once("In your own mob set `acceptor` to `")
+            .and_then(|(_, tail)| tail.split_once('`'))
+            .expect("a same-mob acceptor example");
+        assert_eq!(example, r#"{"kind":"member","member":"<member id>"}"#);
+        let roster_id = "reviewer-7";
+        let acceptor: crate::WorkOrderMemberAcceptor =
+            serde_json::from_str(&example.replace("<member id>", roster_id))
+                .expect("the native tool accepts the example with a roster ID");
+        assert_eq!(acceptor.member(), Ok(roster_id));
+        assert!(instruction.starts_with(
+            ". Use the roster ID (`agent_identity` in `list_members` if available). \
+             Never guess from a profile, role, `peer_id` or display slug."
+        ));
+    }
+
+    #[test]
     fn the_text_states_the_replay_rule_and_that_nothing_wakes_the_other_party() {
         let text = text();
         assert!(
-            text.contains("retry with the same key and arguments")
-                && text.contains("A committed input is never repeated. You see `replayed` only if you can still read the receipt."),
+            text.contains(
+                "One `input_key` per input. If interrupted, retry with the same key and arguments. \
+                 Commits never repeat. Only current receipt readers see `replayed`."
+            ),
             "the text says what to do after an interrupted call"
         );
         assert!(
             text.contains(
-                "Offers and closures wake nobody. Group ready notices to the same party \
-                 in one message naming each order's `id`."
-            ) && text
-                .contains("Skip duplicate status updates. Keep required reports and approvals."),
+                "Offers and closures wake nobody. Group ready notices by party in one \
+                 message naming each order's `id`."
+            ) && text.contains("Skip duplicate updates. Keep required reports and approvals."),
             "the text says that each party tells the other"
         );
     }
@@ -396,8 +420,11 @@ mod tests {
             "the text says what an offerer does while its order stands open"
         );
         assert!(
-            text.contains("On `authority_not_live` do not offer again this turn."),
-            "the text says that a refused offer is not made again in the same turn"
+            text.contains(
+                "On `authority_not_live` do not offer again this turn. No assignment. \
+                 Check the address. Don't assume a host outage."
+            ),
+            "a refused offer assigns nothing and calls for an address check, never a same-turn retry"
         );
     }
 
@@ -411,7 +438,7 @@ mod tests {
         let pending = WorkOrderToolContract::Pending.name();
         assert!(
             text.contains(&format!(
-                "Call `{pending}` once at turn start for all notices then present and once on new notices later. Never poll."
+                "Call `{pending}` once at turn start for all notices, then once per new notice batch. Never poll."
             )),
             "the text says when to read the pending offers, and that the read is no loop"
         );
@@ -426,19 +453,19 @@ mod tests {
         let cancelled = WorkOrderCloseOutcome::Cancelled.as_str();
         assert!(
             text.contains(&format!(
-                "For `{completed}` attach evidence with `workgraph_add_evidence` and pass `evidence_ids`."
+                "For `{completed}` use `workgraph_add_evidence` and pass `evidence_ids` to `workgraph_order_close`."
             )),
             "the text says how a completed closure is bound to evidence"
         );
         assert!(
             text.contains(&format!(
-                "Use `{failed}` for an unsuccessful attempt and `{cancelled}` for work called off."
+                "Use `{failed}` for failed attempts, `{cancelled}` for work called off."
             )),
             "the text tells failed from cancelled"
         );
-        assert!(text.contains("put the answer in `result`. Evidence stays local"));
+        assert!(text.contains("For other teams put the answer in `result`. Evidence stays local."));
         assert!(text.contains("`carried: not_yet` means admitted here, not delivered there"));
-        assert!(text.contains("`not_known` means the host cannot tell"));
+        assert!(text.contains("`not_known` means the host cannot tell. Don't reoffer for either."));
         let close: WorkOrderCloseArgs = serde_json::from_value(json!({
             "order_id": "order-1",
             "expected_version": 2,
@@ -454,7 +481,7 @@ mod tests {
     fn the_batch_example_uses_a_bounded_full_page_and_requires_fresh_orders() {
         let text = text();
         let example = text
-            .split_once("To review a batch of whole offers use `")
+            .split_once("For whole offers use `")
             .and_then(|(_, tail)| tail.split_once('`'))
             .expect("one example");
         let page: WorkOrderPendingArgs =
@@ -463,8 +490,8 @@ mod tests {
         assert_eq!(page.limit, Some(8));
         assert!(page.cursor.is_none());
         assert!(example.1.starts_with(
-            ". Reuse returned `orders`. Get only missing or stale orders individually. \
-             Continue truncated pages with `next_cursor` as `cursor` if needed."
+            ". Reuse `orders`. Get only missing or stale orders individually. \
+             Page with `next_cursor` as `cursor` if needed."
         ));
         assert!(text.contains("Reread on `stale_order_version`."));
         assert!(text.contains("An order grants no access."));
@@ -478,9 +505,9 @@ mod tests {
         let offerer = WorkOrderRole::Offerer.as_str();
         assert!(
             text.contains(&format!(
-                "`workgraph_order_list` with `mine` `{holder}` is the work you owe, with \
-                 `mine` `{offerer}` the work you asked for. The order's `state` and its \
-                 closure are the verdict."
+                "After restart or compaction use `workgraph_order_list`. Set `mine` to \
+                 `{holder}` for work you owe or `{offerer}` for work you requested. \
+                 `state` and closure give the verdict."
             )),
             "the text says how a party finds its orders again and where the verdict is"
         );

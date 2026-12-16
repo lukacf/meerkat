@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use crate::register_service::WorkRegisterService;
 use crate::tools::{
-    LinkScope, MutationAnswer, WorkGraphToolRefusal, WorkOrderToolContract, WorkOrderToolError,
+    LinkScope, MutationAnswer, WorkGraphToolRefusal, WorkOrderToolContract,
     WorkRegisterToolContract, WorkRegisterToolError, all_workgraph_tool_definitions,
     answer_workgraph_tools_call, handle_work_order_tools_call, handle_work_register_tools_call,
     refusal_text_for_caller, say_of_the_caller, work_order_tools_list, work_register_tools_list,
@@ -662,7 +662,9 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
             say_of_the_caller(service, &mut result);
             return Ok(ToolResult::new(call.id.to_string(), result.to_string(), false).into());
         }
-        if self.order_tools && WorkOrderToolContract::from_name(call.name).is_some() {
+        if self.order_tools
+            && let Some(tool) = WorkOrderToolContract::from_name(call.name)
+        {
             // The order service decides, as the actor the host bound on
             // this surface's service. A refusal goes out as the service
             // gave it. A step is written through the view of the caller
@@ -670,7 +672,7 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
             // ledger it appends name that caller, as a plain write's do.
             let result = handle_work_order_tools_call(service, call.name, &args)
                 .await
-                .map_err(WorkOrderToolError::into_tool_error)?;
+                .map_err(|error| error.for_tool(tool))?;
             return Ok(ToolResult::new(call.id.to_string(), result.to_string(), false).into());
         }
         if let Some(register) = &self.register

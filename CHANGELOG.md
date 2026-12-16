@@ -64,6 +64,12 @@ them.
 
 ### Added
 
+- A mob member can address a work order to a teammate with
+  `{"kind":"member","member":"reviewer-7"}`. The caller’s own mob
+  supplies the scope. Copy the roster’s `agent_identity` if available.
+  A profile can describe several members and never selects one.
+  A refused offer now tells the agent how to check the address without
+  revealing whether the intended recipient exists.
 - WorkGraph operational snapshots show claim expiry, visible dependencies,
   recent evidence and the next eligible work. A live flow task can supply
   a queued or running observation for the current attempt. An operator can

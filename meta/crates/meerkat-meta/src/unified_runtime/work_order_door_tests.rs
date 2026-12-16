@@ -13910,6 +13910,95 @@ fn proposed_work_for(acceptor: Value, key: &str) -> Value {
     })
 }
 
+#[test]
+fn member_address_is_one_object_and_never_a_profile_or_caller_supplied_mob() {
+    use crate::rpc::work_order_methods::name_the_acceptor_by_member_id;
+    let mob = MobId::from("orders");
+    for bad in [
+        json!(["member", NAMED]),
+        json!({"kind":"member", "member":NAMED, "mob_id":"other"}),
+        json!({"kind":"member", "member":NAMED, "profile":"tester"}),
+        json!({"kind":"member", "member":"ops:\ntester"}),
+        json!({"kind":"member", "member":"mob/other/agent/user"}),
+    ] {
+        let mut args = proposed_work_for(bad.clone(), "invalid");
+        let lowered =
+            name_the_acceptor_by_member_id(Some(&mob), args.as_object_mut().expect("offer"));
+        assert!(!matches!(lowered, Ok(true)), "{bad}");
+        assert_eq!(args["acceptor"], bad);
+        assert!(serde_json::from_value::<meerkat::WorkOrderOfferArgs>(args).is_err());
+    }
+}
+
+/// A member can address a colleague by the same name as the RPC door.
+/// In the hosted mob the launch mob already has a member by that name.
+/// A refusal leaves the same input key available once the colleague is seated.
+#[tokio::test]
+async fn a_member_offers_work_by_member_name_in_its_own_mob_after_a_refusal() {
+    let name = "team:alice";
+    let member_id = meerkat_mob::ids::member_id_for_name(name);
+    assert_eq!(member_id, "mk--team_calice");
+    let temp = tempfile::tempdir().expect("a state directory");
+    let model = Arc::new(StepCaller::default());
+    let (host, launch) = host_whose_members_call(&temp, &model).await;
+    let vault = second_mob(&host, definition("orders-vault")).await;
+    for (mob, step) in [(&launch, "launch"), (&vault, "hosted")] {
+        seated(&host, mob, "liaison", BTreeMap::new()).await;
+        let offer = proposed_work_for(
+            json!({ "kind": "member", "member": name }),
+            "offer-by-member-name",
+        );
+        let refused = the_member_of_calls(
+            &host,
+            mob,
+            &model,
+            "liaison",
+            &format!("{step}-absent"),
+            "workgraph_order_offer",
+            offer.clone(),
+        )
+        .await;
+        assert!(
+            refused.contains("authority_not_live") && refused.contains("is_error: true"),
+            "{refused}"
+        );
+        assert!(orders_of(&host, mob, "liaison").await.is_empty());
+
+        seated(&host, mob, member_id.as_ref(), BTreeMap::new()).await;
+        let mut malformed = offer.clone();
+        malformed["acceptor"]["mob_id"] = json!(launch.as_str());
+        let rejected = the_member_of_calls(
+            &host,
+            mob,
+            &model,
+            "liaison",
+            &format!("{step}-override"),
+            "workgraph_order_offer",
+            malformed,
+        )
+        .await;
+        assert!(
+            rejected.contains("is_error: true") && !rejected.contains("authority_not_live"),
+            "{rejected}"
+        );
+        assert!(orders_of(&host, mob, "liaison").await.is_empty());
+
+        let offered = the_member_of_calls(
+            &host,
+            mob,
+            &model,
+            "liaison",
+            &format!("{step}-seated"),
+            "workgraph_order_offer",
+            offer,
+        )
+        .await;
+        assert!(offered.contains("committed"), "{offered}");
+        the_member_takes_its_one_offer(&host, mob, &model, member_id.as_ref(), step).await;
+    }
+    shut_down(&host, &[&vault]).await;
+}
+
 /// The host door reads an agent key that holds a name alone as the member
 /// of its mob that the name names: the offer is admitted, the order is
 /// stored with the member's own key as its acceptor, and the member finds

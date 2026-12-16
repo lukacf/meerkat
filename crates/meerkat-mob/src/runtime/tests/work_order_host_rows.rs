@@ -2410,7 +2410,7 @@ async fn work_order_members_offer_and_accept_through_their_own_order_tools() {
         .await
     };
     let liaison = AgentIdentity::from("liaison");
-    let reviewer = AgentIdentity::from("reviewer");
+    let reviewer = AgentIdentity::from("mk--ops_ctester");
     for member in [&liaison, &reviewer] {
         mob.handle
             .spawn_spec(turn_driven_worker(member))
@@ -2445,19 +2445,54 @@ async fn work_order_members_offer_and_accept_through_their_own_order_tools() {
         );
     }
 
-    // The liaison offers through its own tool. No argument names the offerer:
-    // it is the member the surface's service is bound to.
-    let offered = member_tool_answer(
-        &liaison_tools,
-        "workgraph_order_offer",
+    // Both members use the worker profile. No member has that identity.
+    let offer_key = "liaison-offer-1";
+    let offer = |acceptor: &WorkOwnerKey| {
         serde_json::json!({
             "kind": "assign",
-            "acceptor": { "kind": "local", "key": reviewer_key },
+            "acceptor": { "kind": "local", "key": acceptor },
             "subject": { "proposed": { "title": "review the report" } },
-            "input_key": "liaison-offer-1",
-        }),
-    )
-    .await;
+            "input_key": offer_key,
+        })
+    };
+    let profile_key = member_key(&mob.handle, &AgentIdentity::from("worker"));
+    let error = member_tool_call(&liaison_tools, "workgraph_order_offer", offer(&profile_key))
+        .await
+        .expect_err("a profile alone cannot receive an offer");
+    let ToolError::ExecutionFailedWithData { data, message } = error else {
+        panic!("expected a typed refusal, got {error:?}");
+    };
+    assert_eq!(
+        data,
+        serde_json::json!({"refusal": {"code": "authority_not_live"}})
+    );
+    assert!(!message.contains(reviewer.as_str()));
+    assert!(message.contains("list_members agent_identity"));
+    let after_refusal = asked_now(&asked);
+    assert!(!after_refusal.contains(&"commit_while_current"));
+    let caller = liaison_tools
+        .service()
+        .bound_actor()
+        .expect("the liaison's actor");
+    assert!(
+        mob.workgraph
+            .store()
+            .get_order_input(
+                mob.workgraph.default_realm_id(),
+                mob.workgraph.default_namespace(),
+                caller.party(),
+                &input_key(offer_key),
+            )
+            .await
+            .expect("read the liaison's input")
+            .is_none(),
+        "the refused offer must leave the input key unused"
+    );
+
+    // Retrying with only the recipient corrected commits under the same key.
+    let mut by_member = offer(&reviewer_key);
+    by_member["acceptor"] = serde_json::json!({"kind":"member","member":reviewer.as_str()});
+    let offered = member_tool_answer(&liaison_tools, "workgraph_order_offer", by_member).await;
     assert_eq!(offered["outcome"], "committed", "{offered}");
     let order_id = offered["receipt"]["order_id"]
         .as_str()
@@ -2466,7 +2501,7 @@ async fn work_order_members_offer_and_accept_through_their_own_order_tools() {
     let version = offered["receipt"]["order_version"]
         .as_u64()
         .expect("order version");
-    let after_offer = asked_now(&asked);
+    let after_offer = &asked_now(&asked)[after_refusal.len()..];
     assert!(
         after_offer.contains(&"member_seat") && after_offer.contains(&"offer_apply"),
         "the tool call was admitted on the host's answers: {after_offer:?}"

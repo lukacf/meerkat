@@ -16,9 +16,9 @@ Pushes, dispatches and an empty or unreadable diff run every lane, so main's
 run always covers every job. A pull request runs only the lanes its changed
 files reach and do not leave to the push:
 
-- docs, top-level markdown, the non-CI workflows (release.yml aside, see
-  AREA_FILES) and the files only fmt-lint and audit read (see `skippable`)
-  reach no lane;
+- docs except the contracts under docs/rct/ and the Console MCP guide,
+  top-level markdown, the non-CI workflows (release.yml aside, see AREA_FILES)
+  and the files only fmt-lint and audit read (see `skippable`) reach no lane;
 - the classifier and its test reach every lane;
 - the other top-level scripts reach the console lane, whose fixture test greps
   every script for port reservations;
@@ -173,6 +173,9 @@ AREAS = (
 # Single files -> the lanes a change to them can reach. They take precedence
 # over the rules for their directory.
 AREA_FILES = {
+    # The Console contract test and the Python SDK's real-gateway test
+    # both compare MCP tools and permissions with the guide's inventory.
+    "docs/guides/console-mcp.mdx": frozenset({"console", "python"}),
     # test-python runs `make test-python`, and the flow editor's source
     # contract test (test:controller) reads its targets.
     "Makefile": frozenset({"python", "flow_editor"}),

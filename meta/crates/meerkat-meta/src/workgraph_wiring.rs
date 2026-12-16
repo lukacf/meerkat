@@ -830,8 +830,8 @@ impl ScopePinnedWorkGraphTools {
     /// witnessed `workgraph_policy_escalate` whose supervisor key names one
     /// ([`Self::admit_escalation`]).
     ///
-    /// A `workgraph_order_offer` is neither guarded nor refused here: its
-    /// acceptor is named by member id before it forwards
+    /// An offer's member designation is validated and its acceptor named
+    /// by member id before the offer forwards
     /// ([`offer_with_the_acceptor_by_member_id`]), witnessed or not, bound
     /// slot or not, and no permit is taken.
     async fn admit(
@@ -1019,22 +1019,9 @@ const NO_BINDABLE_MEMBER_DENIAL: &str = "workgraph_member_not_bindable";
 /// The stock tool a member offers a work order with.
 const ORDER_OFFER_TOOL: &str = "workgraph_order_offer";
 
-/// The arguments of a member's `workgraph_order_offer` with the acceptor
-/// named by member id: where the acceptor is Core's local designation of
-/// an owner by an agent key that names a member, its key is written with
-/// the member id
-/// ([`crate::rpc::work_order_methods::acceptor_by_member_id`]), so Core
-/// pins the order under the key the member acts by. An agent knows a
-/// colleague by its name, and a name that is no member id (`team:alice`)
-/// names the member seated under the id the name rule gives it. Two
-/// spellings of the key are read: a key of the mob's agent form, whose
-/// member part is the name, and an agent key that holds the name alone,
-/// which names a member of `mob`, the mob of the member that offers.
-///
-/// Every other offer forwards with the bytes it was made with, and so do
-/// arguments this function cannot read: the inner surface answers them. It
-/// reads the acceptor's own words and the offering member's mob, and
-/// refuses nothing.
+/// Resolve a member designation or a local agent key with the same name
+/// rule as the RPC door. The build supplies the offering member's mob.
+/// Forward unchanged arguments byte for byte.
 fn offer_with_the_acceptor_by_member_id(
     mob: Option<&meerkat_mob::MobId>,
     name: &str,
@@ -1043,13 +1030,14 @@ fn offer_with_the_acceptor_by_member_id(
     let Ok(mut args) = serde_json::from_str::<serde_json::Value>(pinned.get()) else {
         return Ok(pinned);
     };
-    let Some(acceptor) = args
-        .get("acceptor")
-        .and_then(|acceptor| crate::rpc::work_order_methods::acceptor_by_member_id(mob, acceptor))
-    else {
+    let Some(object) = args.as_object_mut() else {
         return Ok(pinned);
     };
-    args["acceptor"] = acceptor;
+    if !crate::rpc::work_order_methods::name_the_acceptor_by_member_id(mob, object)
+        .map_err(|error| meerkat_core::ToolError::invalid_arguments(name, error))?
+    {
+        return Ok(pinned);
+    }
     serde_json::value::RawValue::from_string(args.to_string()).map_err(|error| {
         meerkat_core::ToolError::invalid_arguments(
             name,

@@ -49,6 +49,7 @@ use meerkat_core::ops_lifecycle::{
 };
 
 use crate::identifiers::LogicalRuntimeId;
+use crate::live_execution::LiveBridgeOutcomeBindingError;
 use crate::ops_lifecycle::{ReloadOperationRefusal, RuntimeOpsLifecycleRegistry};
 use crate::store::RuntimeStore;
 use crate::store::spi::test_host::TestHost;
@@ -630,22 +631,25 @@ async fn assert_refused_naming_the_operation(
     before: &serde_json::Value,
     why: ReloadOperationRefusal,
 ) {
-    match reloaded {
-        Err(RuntimeDriverError::ReloadOperationNotKept {
-            session_id,
-            operation_id,
-            refusal,
-        }) => {
+    // A live bridge must not keep retrying a binding that this owner
+    // permanently refused. Check the real error, including its identity.
+    match reloaded.map_err(LiveBridgeOutcomeBindingError::from) {
+        Err(LiveBridgeOutcomeBindingError::Unavailable(
+            RuntimeDriverError::ReloadOperationNotKept {
+                session_id,
+                operation_id,
+                refusal,
+            },
+        )) => {
             assert_eq!(
                 (&session_id, &operation_id, refusal),
                 (&rig.session_id, kept, why),
                 "the refusal does not name the session, the operation and why it is not kept"
             );
         }
-        other => panic!(
-            "a reload that cannot keep its operation ({why}) answered {other:?}, not the typed \
-             refusal"
-        ),
+        other => {
+            panic!("a permanent refusal ({why}) should make the binding unavailable: {other:?}")
+        }
     }
     assert_eq!(
         &stored_row(&rig.hosted.store, &rig.runtime_id).await,
@@ -973,10 +977,12 @@ async fn a_reload_asked_while_the_writer_is_stopped_fails_and_the_next_keeps_its
     .await
     .expect("the writer stops once its renew is refused");
 
-    let first = reload(&rig, Some(request.clone())).await;
+    let first = reload(&rig, Some(request.clone()))
+        .await
+        .map_err(LiveBridgeOutcomeBindingError::from);
     assert!(
-        first.is_err(),
-        "a reload asked while no generation can be opened replaced the registration: {first:?}"
+        matches!(&first, Err(LiveBridgeOutcomeBindingError::Transient(_))),
+        "the writer cannot open a generation yet, so the binding should be retried: {first:?}"
     );
     assert_the_registration_stands(&rig).await;
     assert_eq!(

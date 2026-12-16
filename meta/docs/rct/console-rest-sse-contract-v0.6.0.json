@@ -21,6 +21,12 @@
   },
   "breaking_changes": [],
   "mob_addressing": {
+    "identity_if_loaded": {
+      "listed_in": "meta/capabilities result.feature_capabilities",
+      "name": "identity_if_loaded",
+      "methods": ["meta/identity/get", "meta/identity/tools", "meta/identity/plan", "meta/identity/update"],
+      "note": "Set only_if_loaded to true to refuse a named team that is no longer loaded. The gateway checks caller access and selects the loaded team without triggering a load. An absent or false flag keeps the normal addressing behaviour. Other values are invalid. The routing_status and resolved_tools reads always require a loaded team. A client requiring this guarantee must see the capability before addressing a hosted team."
+    },
     "note": "A Console of a gateway that hosts more than one mob. A request names the mob it is for; a request that names none is for the launch mob (the mob the gateway's launch names) and is served the bytes of contract v0.5.0. Nothing here adds a method or a route. Two refusal kinds are added, both of the naming of a member (#/mob_addressing/member_mob_id/refusals).",
     "capability": {
       "name": "mob_addressing",
@@ -946,37 +952,60 @@
       "mcp": {
         "method": "POST",
         "path": "/console/mcp",
-        "admission": "Mounted only with console_mcp enabled. The Console access policy applies to each request. An open Console admits anonymous calls. Personal bearer tokens permit only the personal tool subset.",
+        "admission": "Mounted only with console_mcp enabled. The Console access policy applies to each request. An open Console admits anonymous calls. Legacy personal bearer tokens retain four tools. Named grants require their own permissions and the issuer's current Console rights.",
         "request": {
-          "protocol": "MCP Streamable HTTP, stateless JSON-RPC"
+          "protocol": "MCP Streamable HTTP, stateless JSON-RPC",
+          "headers": "Send the credential as an Authorization bearer. Optional X-Meerkat-MCP-Areas selects comma-separated areas for discovery and calls."
         },
         "response": {
-          "protocol": "MCP over HTTP with JSON responses"
+          "protocol": "MCP Streamable HTTP. JSON by default, SSE for a streaming preference. No session ID. Follow nextCursor while listing tools.",
+          "tool_result": "structuredContent contains result on success, error on Console refusal. The text block holds the same JSON."
         },
         "errors": [
-          { "status": 401, "reason": "Unauthorized caller" },
+          { "status": 400, "reason": "Invalid tool area or protocol request" },
+          { "status": 401, "reason": "Unauthorized, expired or revoked caller" },
+          { "status": 403, "reason": "Origin refused" },
           { "status": 413, "reason": "Request body too large" }
         ]
       },
       "mcp_token": {
         "method": "POST",
         "path": "/console/mcp/token",
-        "admission": "Requires console_mcp and a writable Console with app authentication and personal accounts. A signed-in person manages their own token on the issuing gateway. Excluded from listed-origin CORS.",
+        "admission": "Requires console_mcp and a writable Console with app authentication and personal accounts. A signed-in person manages their own credentials on the issuing gateway. Excluded from listed-origin CORS.",
         "request": {
           "required_fields": ["action", "expected_caller_scope"],
-          "action_values": ["issue", "status", "revoke"],
-          "validation": "Same-origin JSON with x-meerkat-console: personal-mcp and the current login. Unknown fields and query strings are refused."
+          "action_values": ["issue", "status", "revoke", "list", "create", "revoke_named"],
+          "validation": "Same-origin JSON with x-meerkat-console: personal-mcp and the current login. Unknown fields and query strings are refused. Named actions require console_mcp_scoped.",
+          "create": {
+            "required_fields": ["name", "permissions", "expiration"],
+            "name": "1 to 80 characters after trimming, without control characters or a bearer prefix.",
+            "permissions": "A nonempty array. All grants are subject to the issuing principal's current authority.",
+            "permission_values": [
+              "agents_read", "agents_manage", "conversations_read", "messages_send",
+              "workgraph_read", "workgraph_write", "approvals_read", "approvals_decide",
+              "schedules_read", "schedules_write", "memory_read", "memory_write",
+              "topology_read", "topology_write", "operations_read", "access_read"
+            ],
+            "expiration": "Object with kind duration and seconds, kind at and epoch_seconds, or kind never. A finite expiry must be in the next 366 days."
+          },
+          "revoke_named": { "required_fields": ["id"] }
         },
         "response": {
-          "required_top_level_fields": ["expires_at"],
-          "expires_at": "Unix seconds or null when inactive. Validity is bounded by the login and one hour.",
-          "token": "Returned only by issue. Issuing a new token replaces the previous one."
+          "legacy": "issue, status and revoke return expires_at in Unix seconds or null when inactive. Bounded by the login and one hour. Reissuing replaces the previous legacy token.",
+          "create": "id, token, created_at and expires_at. Times are Unix seconds. A null expires_at means never.",
+          "list": "tokens, durable and legacy_expires_at. Named rows include id, name, permissions, created_at, expires_at, revoked_at, last_used_at and status (active, restricted, expired or revoked). No bearer material.",
+          "revoke_named": "id and revoked_at of the caller's named token.",
+          "token": "Returned only once by issue or create. Personal credentials are accepted only at the MCP endpoint."
         },
         "cache_control": "Management responses use no-store.",
         "errors": [
+          { "status": 400, "reason": "Malformed request" },
           { "status": 401, "reason": "Unauthorized caller" },
           { "status": 403, "reason": "Management refused" },
+          { "status": 404, "reason": "No such token of this caller" },
           { "status": 409, "reason": "Caller scope changed" },
+          { "status": 422, "reason": "Invalid name, permissions or lifetime" },
+          { "status": 429, "reason": "No space for another token" },
           { "status": 503, "reason": "Token service unavailable" }
         ]
       },
@@ -3319,6 +3348,96 @@
           ],
           "mob_scope": "one_mob"
         },
+        "meta/workgraph/dispose": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/read_only",
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "required_fields": [
+              "key",
+              "action",
+              "items",
+              "reason"
+            ],
+            "optional_fields": [
+              "namespace",
+              "retained"
+            ]
+          },
+          "success": {
+            "required_fields": [
+              "realm_id",
+              "namespace",
+              "key",
+              "action",
+              "items",
+              "reason",
+              "actor",
+              "at"
+            ],
+            "optional_fields": [
+              "retained"
+            ]
+          },
+          "errors": [
+            {
+              "codes": [
+                -32030,
+                -32041,
+                -32042,
+                -32602,
+                -32000,
+                -32601
+              ]
+            }
+          ],
+          "mob_scope": "one_mob"
+        },
+        "meta/workgraph/update": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/read_only",
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "required_fields": [
+              "id",
+              "expected_revision"
+            ],
+            "optional_fields": [
+              "namespace",
+              "title",
+              "description",
+              "priority",
+              "completion_policy",
+              "labels",
+              "due_at",
+              "not_before",
+              "snoozed_until",
+              "external_refs",
+              "finish_by",
+              "wait_note"
+            ]
+          },
+          "success": {
+            "required_fields": [
+              "item"
+            ]
+          },
+          "errors": [
+            {
+              "codes": [
+                -32030,
+                -32041,
+                -32042,
+                -32602,
+                -32000,
+                -32601
+              ]
+            }
+          ],
+          "mob_scope": "one_mob"
+        },
         "meta/workgraph/goal/confirm": {
           "policy_error_refs": [
             "#/surfaces/rpc/policy_errors/read_only",
@@ -4373,7 +4492,7 @@
             "required_fields": [
               "identity"
             ],
-            "note": "Requires agent.view for this member of the launch mob."
+            "note": "Requires agent.view for the member in the selected team. An omitted mob_id selects the launch team. This read never loads a hosted team."
           },
           "success": {
             "required_fields": [
@@ -4384,7 +4503,7 @@
             ],
             "note": "Read the session model and any active turn or operation overrides and pending switch. An absent session_provider is unknown."
           },
-          "mob_scope": "launch_mob_only",
+          "mob_scope": "one_mob",
           "member_params": [
             "identity"
           ]
@@ -4397,7 +4516,7 @@
             "required_fields": [
               "identity"
             ],
-            "note": "Requires agent.view for this member of the launch mob."
+            "note": "Requires agent.view for the member in the selected team. An omitted mob_id selects the launch team. This read never loads a hosted team."
           },
           "success": {
             "required_fields": [
@@ -4408,7 +4527,7 @@
             ],
             "note": "The source is live, recorded or no_build_recorded. A recorded build may include record_revision and published_at_ms. Tool names alone do not establish usability."
           },
-          "mob_scope": "launch_mob_only",
+          "mob_scope": "one_mob",
           "member_params": [
             "identity"
           ]

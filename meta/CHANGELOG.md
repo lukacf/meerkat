@@ -7,7 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [0.9.25] - 2026-12-15
+### Added
+
+- The WorkGraph queue shows current work, waits, expiry and recent progress.
+  Operators can record what they need and when to resume, defer an open
+  item until a chosen time and review related changes together.
+- Work orders distinguish acceptance from an observed queue or run.
+  An idle team with only a message or parent item can check whether
+  anyone actually accepted the assignment. Missing observations leave
+  the start unconfirmed.
+
+- In **Agent Details**, check a loaded hosted team member’s model, overrides,
+  pending model switch and visible tools. The Console matches the team and
+  session even when two teams use the same member name.
+- **Today → Coordination** shows per-agent token cost estimates, the
+  reference rates and the number of turns priced in each interval.
+- In **Roster → Team settings**, preview and verify display groups,
+  context and instructions for several agents. The Console defers a
+  member’s whole change if a profile or runtime change would replace
+  its setup.
+
+- In **MCP access**, issue named personal tokens with individual permissions,
+  a chosen expiration or **Never expires**. Copy the gateway endpoint and
+  client setup, check last use, rotate a token or revoke it. Named tokens
+  survive sign-out and persist across restarts on a durable gateway.
+- Use a scoped token at `/console/mcp` to operate agents, conversations,
+  WorkGraphs, schedules, memory and teams under your current access rules.
+  An explicit permission lets a client decide approvals as you. Existing
+  tokens keep their original tools and expiration.
+
+### Fixed
+
+- In chat, acknowledged alerts stay where you acknowledged them.
+  Later messages and tool calls appear below the alert, even within
+  the same turn. Answered and dismissed questions follow the same rule.
+
+## [0.9.25] - 2026-12-16
 
 ### Breaking
 
@@ -43,6 +78,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   still edit the `group` label, which a host may use in access rules.
 
 ### Fixed
+
+- Updating the tools of an adopted identity through the native host could
+  overflow a worker stack in debug builds. The RPC dispatcher now builds
+  large send futures in a separate frame.
 
 - On Windows, a Meta runtime can now start with a valid persistent state
   directory, save its topology and reopen the same mob after a clean shutdown.

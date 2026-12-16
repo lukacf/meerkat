@@ -2667,9 +2667,10 @@ impl MemberCustodyDeferralCause {
                     SessionStoreFailureClass::Malformed | SessionStoreFailureClass::Refused => {
                         Some(Self::StoreUnreadable)
                     }
-                    // A refusal until the realm reopens defers nothing: it
-                    // fails the operation that met it, as it did before the
-                    // store typed it.
+                    // A refusal of the store (a poisoned or quarantined
+                    // scope, a lost realm) defers nothing: it fails the
+                    // operation that met it, as it did before the store
+                    // typed it.
                     SessionStoreFailureClass::RefusedUntilReopen => None,
                 }
             }

@@ -4056,9 +4056,9 @@ pub enum WireMemberPreviewUnavailable {
     /// The member is retiring; a status read of a retiring member is answered
     /// without reading its session.
     NotObservedWhileRetiring,
-    /// The store refuses to read the member's session until its realm is
-    /// reopened (a host store whose scope of the session, or whose realm, is
-    /// poisoned). Later reads of the member answer the same until then.
+    /// The store refuses to read the member's session now (a host store
+    /// whose scope of the session is poisoned or quarantined, or whose realm
+    /// is lost). A later read of the member asks the store again.
     StoreRefused,
 }
 

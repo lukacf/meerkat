@@ -4,7 +4,7 @@ description: "Move an agent your configuration declares to run-time changes, the
 icon: "users-gear"
 ---
 
-*Mirrored from Meerkat Meta main at [627d548b0e54](https://github.com/lukacf/meerkat/commit/627d548b0e54ed6588e050afdd61596471afdf78) on 2026-12-15; Meta version 0.9.24 at that commit.*
+*Mirrored from Meerkat Meta main at [2c6b17a0bcc6](https://github.com/lukacf/meerkat/commit/2c6b17a0bcc6982473a2af3d28cd85641d6e5ee1) on 2026-12-16; Meta version 0.9.25 at that commit.*
 
 Available from Meerkat Meta 0.9.15.
 
@@ -84,7 +84,7 @@ const runtime = await Meta.builder()
 A rule names the changes it governs in `change`, selects by the requester and
 the target, and gives an outcome. The rule above lets your SDK calls, which
 are the host on the `rpc` surface, adopt agents. A rule must name at least one
-change: `create`, `descriptive` (display name, instructions, context, labels),
+change: `create`, `descriptive` (display name, presentation group, instructions, context, labels),
 `capability`, `peers`, `profile`, `archive` (an archive and an unarchive),
 `remove`, `adopt` or `authority`. A change no rule matches gets the default
 outcome, which is `deny`, so the sections below need their changes added to
@@ -492,14 +492,13 @@ is already in the agent's record.
   how it runs, `runtime_mode_override` (`autonomous_host` or `turn_driven`;
   left out, as its profile says): the members and values of a
   [roster row](/meta/concepts/roster), with the same meaning. `get` and `list`
-  read both back, each only when it is not the default. An agent may also
-  name its display group, the section the Console lists it in:
-  `display_group` in Python, `displayGroup` in TypeScript, read back by
-  `get`. It writes the label `group`: a host whose access rules select
-  agents by that label reads a display group as an access attribute too.
-  Apart from that it is display only, and a `console_group` that the host's
-  declaration gives an agent wins in the Console
-  (see [Well-known labels](/meta/guides/console#well-known-labels)).
+  read both back, each only when it is not the default. To choose a section for display without
+  changing labels or access, set `presentation_group` in Python or
+  `presentationGroup` in TypeScript. Both `list` and `get` return the saved
+  choice. Host selectors and a host's `console_group` label take precedence
+  in the [Console](/meta/guides/console#well-known-labels). The older
+  `display_group` and `displayGroup` options still write the `group` label,
+  which a host can use in access rules.
 - **Update.** `set` names what changes; a member left out is unchanged.
   `instructions` and `context` are replaced whole. `labels` sets the keys it
   names, and `labels_remove` removes keys. A reserved label the agent
@@ -515,11 +514,13 @@ is already in the agent's record.
   since it was last seated is seated again by its next update
   (see
   [Changing labels](/meta/guides/agents-create-agents#changing-labels)). The
-  SDKs' `display_group` sets the agent's display group and
-  `clear_display_group` takes it off (`displayGroup` and
-  `clearDisplayGroup` in TypeScript): the label `group`, set and removed
-  as any label is. The raw label still takes an empty value; the Console
-  reads a `group` that is empty after trimming as no display group. A
+  presentation choice follows the same descriptive change rules as a
+  display name. Before saving a presentation group in 0.9.25, follow the
+  [backup instructions for rollback to 0.9.24](/meta/guides/console#which-section-an-agent-is-listed-in). Set `presentation_group` to change it or
+  `clear_presentation_group=True` to clear it (`presentationGroup` or
+  `clearPresentationGroup: true` in TypeScript). Clearing it can reveal an
+  existing `group` label. The legacy `clear_display_group` and
+  `clearDisplayGroup` options remove that label under its usual rules. A
   `profile` change moves the agent
   to that profile's model and tools on the same conversation. The move
   seats the agent again, and so does a change of `runtime_mode_override`:

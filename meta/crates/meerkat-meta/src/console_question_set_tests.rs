@@ -283,6 +283,7 @@ impl QuestionConsole {
             module_runtime: Some(owner.clone()),
             access: setup.access,
             durable_decisions: decisions.clone(),
+            mcp_door: ConsoleMcpDoor::On,
             ..state()
         });
         Self {
@@ -5493,4 +5494,195 @@ async fn the_stdio_host_reads_an_open_sets_rendering_as_it_is_held() {
         );
         assert!(!answer.to_string().contains("earlier Console"), "{answer}");
     }
+}
+
+/// Delegation uses the same durable owner, displayed subject and audience
+/// as the Console. It cannot turn a guessed id into an oracle for a hidden
+/// question, or replay reviewed evidence against a different decision.
+#[tokio::test]
+async fn scoped_mcp_answers_and_acknowledges_only_visible_reviewed_subjects() {
+    use super::mcp_door::test_client::{create_personal, tool_answer};
+    let dir = tempfile::tempdir().expect("state directory");
+    let console = QuestionConsole::start(
+        "mcp-questions",
+        Setup::enforced().access(carol_sees_other_only()),
+        decisions_in(dir.path(), "mcp-questions", true),
+    )
+    .await;
+    let ask = console.asked(ASKER, "mcp-ask").await;
+    let other = console.asked(OTHER, "mcp-other").await;
+    let alert = raise_alert(&console, ASKER, "mcp-alert");
+    let scopes = ["approvals_read", "approvals_decide"];
+    let bob = create_personal(&console.app, &bob(), &scopes, json!({"kind":"never"})).await;
+    let carol = create_personal(
+        &console.app,
+        &carol(),
+        &scopes,
+        json!({"kind":"duration","seconds":300}),
+    )
+    .await;
+    let bearer = bob["token"].as_str();
+    let limited = carol["token"].as_str();
+
+    let listed = tool_answer(&console.app, limited, "meta_list_questions", json!({}))
+        .await
+        .expect("filtered questions");
+    assert_eq!(listed["total"], 1);
+    assert_eq!(listed["question_sets"][0]["pending_id"], other);
+    let alerts = tool_answer(&console.app, limited, "meta_list_alerts", json!({}))
+        .await
+        .expect("filtered alerts");
+    assert_eq!(alerts["total"], 0);
+    let decided = "meta_decide_approval";
+    let answers = json!([text("q1", "Wednesday"), choice("q2", "x")]);
+    let mut answer = json!({
+        "pending_id":ask, "decision":"approve", "answers":answers,
+        "presented_digest":alert.descriptor.subject_digest.to_string()
+    });
+    let hidden = tool_answer(&console.app, limited, decided, answer.clone())
+        .await
+        .expect_err("hidden asker");
+    let mut unknown = answer.clone();
+    unknown["pending_id"] = json!(format!("decision:{}", "0".repeat(64)));
+    let absent = tool_answer(&console.app, limited, decided, unknown)
+        .await
+        .expect_err("absent asker");
+    assert_eq!(hidden, absent);
+
+    let listed = tool_answer(&console.app, bearer, "meta_list_questions", json!({}))
+        .await
+        .expect("questions");
+    let viewed = listed["question_sets"]
+        .as_array()
+        .expect("questions")
+        .iter()
+        .find(|set| set["pending_id"] == ask)
+        .expect("specific set");
+    assert!(
+        tool_answer(&console.app, bearer, decided, answer.clone())
+            .await
+            .is_err()
+    );
+    answer["presented_digest"] = viewed["subject_digest"].clone();
+    let result = tool_answer(&console.app, bearer, decided, answer.clone())
+        .await
+        .expect("reviewed questions");
+    assert_eq!(result["outcome"], "answered");
+    assert!(
+        tool_answer(&console.app, bearer, decided, answer)
+            .await
+            .is_err()
+    );
+    // The MCP call records the answer. This Console starts its executor
+    // explicitly to deliver the reviewed answers to the asking member.
+    assert_eq!(console.row(&ask).state.phase, DecisionPhase::Approved);
+    let told = Arc::new(Told::default());
+    let driver = console.drive(&told);
+    until("the reviewed answer has a delivery receipt", || {
+        console.row(&ask).notice_receipt.is_some()
+    })
+    .await;
+    driver.shutdown().await;
+    assert_eq!(console.row(&ask).state.phase, DecisionPhase::Executed);
+    let notices = told.all();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].decision_id.as_str(), ask);
+    assert_eq!(notices[0].asker, ASKER);
+    assert_eq!(notices[0].result.outcome, AskUserOutcome::Answered);
+    assert_eq!(
+        serde_json::to_value(&notices[0].result.answers).unwrap(),
+        answers
+    );
+
+    let dismissed = tool_answer(
+        &console.app,
+        limited,
+        decided,
+        json!({
+            "pending_id":other,"decision":"reject","presented_digest":console.digest(&other)
+        }),
+    )
+    .await
+    .expect("dismiss question");
+    assert_eq!(dismissed["outcome"], "dismissed");
+
+    let alerts = tool_answer(&console.app, bearer, "meta_list_alerts", json!({}))
+        .await
+        .expect("visible alert");
+    let mut ack = acknowledgement(&alert);
+    assert_eq!(
+        alerts["alerts"][0]["subject_digest"],
+        ack["presented_digest"]
+    );
+    ack["decision"] = json!("reject");
+    assert!(
+        tool_answer(&console.app, bearer, decided, ack.clone())
+            .await
+            .is_err()
+    );
+    ack["decision"] = json!("approve");
+    ack["presented_digest"] = viewed["subject_digest"].clone();
+    assert!(
+        tool_answer(&console.app, bearer, decided, ack)
+            .await
+            .is_err()
+    );
+    let ack = acknowledgement(&alert);
+    let done = tool_answer(&console.app, bearer, decided, ack.clone())
+        .await
+        .expect("acknowledge alert");
+    assert_eq!(done["outcome"], "acknowledged");
+    assert!(
+        tool_answer(&console.app, bearer, decided, ack)
+            .await
+            .is_err()
+    );
+
+    let withdrawal = console.asked(ASKER, "mcp-withdraw").await;
+    let params = json!({"decision_id":withdrawal});
+    let listed = tool_answer(
+        &console.app,
+        bearer,
+        "meta_list_decisions",
+        json!({"limit":1}),
+    )
+    .await
+    .expect("decision list");
+    assert_eq!(
+        listed["decisions"].as_array().expect("decision rows").len(),
+        1
+    );
+    assert!(listed["next_after"].is_string());
+    let card = tool_answer(&console.app, bearer, "meta_get_decision", params.clone())
+        .await
+        .expect("read request");
+    assert!(card.to_string().contains(&withdrawal));
+    let rendered = tool_answer(
+        &console.app,
+        bearer,
+        "meta_decision_rendering",
+        params.clone(),
+    )
+    .await
+    .expect("read rendering");
+    assert!(rendered["rendering"].is_string());
+    for name in [
+        "meta_get_decision",
+        "meta_decision_rendering",
+        "meta_withdraw_decision",
+    ] {
+        let refusal = tool_answer(&console.app, limited, name, params.clone())
+            .await
+            .expect_err("hidden request");
+        assert!(!refusal.to_string().contains(&withdrawal));
+    }
+    assert_eq!(console.row(&withdrawal).state.phase, DecisionPhase::Open);
+    tool_answer(&console.app, bearer, "meta_withdraw_decision", params)
+        .await
+        .expect("admin withdrawal");
+    assert_eq!(
+        console.row(&withdrawal).state.phase,
+        DecisionPhase::Withdrawn
+    );
+    console.stop().await;
 }

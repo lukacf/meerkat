@@ -11,7 +11,9 @@ Run:
 from __future__ import annotations
 
 import os
-import tempfile
+import sqlite3
+from contextlib import closing
+from pathlib import Path
 
 import pytest
 
@@ -67,7 +69,7 @@ _DOWNSTREAM_MOB_TOML = """\
 id = "example-e2e"
 
 [profiles.personal]
-model = "claude-sonnet-4-5"
+model = "claude-sonnet-4-6"
 skills = ["personal_role"]
 external_addressable = true
 
@@ -75,7 +77,7 @@ external_addressable = true
 comms = true
 
 [profiles.triage]
-model = "claude-sonnet-4-5"
+model = "claude-sonnet-4-6"
 skills = ["triage_role"]
 external_addressable = false
 
@@ -83,7 +85,7 @@ external_addressable = false
 comms = true
 
 [profiles.calendar]
-model = "claude-sonnet-4-5"
+model = "claude-sonnet-4-6"
 skills = ["calendar_role"]
 external_addressable = false
 
@@ -91,7 +93,7 @@ external_addressable = false
 comms = true
 
 [profiles.gatekeeper]
-model = "claude-sonnet-4-5"
+model = "claude-sonnet-4-6"
 skills = ["gatekeeper_role"]
 external_addressable = false
 
@@ -502,7 +504,7 @@ class TestDS07ResetVsDelete:
             )
             old_session = r1.session_id
 
-            # Retire, then re-ensure (simulates delete + reappearance)
+            # Retire the plain mob member, then ensure it again.
             await handle.retire_member("luka")
             new_snap = await handle.ensure_member("luka", role="personal")
             assert new_snap.agent_identity == "luka"
@@ -533,8 +535,20 @@ class TestDS07ResetVsDelete:
 
 
 # ---------------------------------------------------------------------------
-# DS-08: External-Authoritative Restart Smoke (Persistent State)
+# DS-08: Persistent gateway state
 # ---------------------------------------------------------------------------
+
+
+def _assert_persisted_session(state_dir: str, session_id: str) -> None:
+    """The runtime and session stores share runtime.sqlite on a persistent gateway."""
+    assert session_id
+    database = Path(state_dir) / "runtime.sqlite"
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        row = db.execute(
+            "SELECT session_id FROM session_heads WHERE session_id = ?", (session_id,)
+        ).fetchone()
+    assert row == (session_id,)
+
 
 @_skip_no_key
 @_skip_no_binary
@@ -543,14 +557,8 @@ class TestDS08PersistentStateRestart:
 
     @pytest.mark.asyncio
     @pytest.mark.timeout(120)
-    async def test_gateway_restarts_with_persistent_state(self, tmp_path):
-        mob_toml_path = tmp_path / "mob.toml"
-        mob_toml_path.write_text(_DOWNSTREAM_MOB_TOML)
-        sd = str(tmp_path / "state")
-        os.makedirs(sd, exist_ok=True)
-
-        # --- First boot ---
-        rt1 = await _boot_runtime(sd, str(mob_toml_path))
+    async def test_gateway_restarts_with_persistent_state(self, mob_toml, state_dir):
+        rt1 = await _boot_runtime(state_dir, mob_toml)
         try:
             handle1 = rt1.mob_handle()
             await handle1.ensure_member("luka", role="personal")
@@ -559,46 +567,33 @@ class TestDS08PersistentStateRestart:
         finally:
             await rt1.shutdown()
 
-        # Verify state files were written during first boot
-        state_files = os.listdir(sd)
-        assert any("sessions" in f for f in state_files), (
-            f"Expected session state in {sd}, found: {state_files}"
-        )
+        _assert_persisted_session(state_dir, r1.session_id)
 
-        # --- Second boot (same persistent_state directory) ---
-        rt2 = await _boot_runtime(sd, str(mob_toml_path))
+        rt2 = await _boot_runtime(state_dir, mob_toml)
         try:
             handle2 = rt2.mob_handle()
 
-            # Re-ensure the same member — gateway boots successfully from persistent state
+            # Ensuring the restored member must keep its original session.
             snap = await handle2.ensure_member("luka", role="personal")
             assert snap.agent_identity == "luka"
 
-            # Can send a follow-up message (new session at mob level, but gateway boots OK)
             r2 = await handle2.send("luka", message="What was the magic number?")
             assert r2.accepted
             assert r2.member_id == "luka"
+            assert r2.session_id == r1.session_id
         finally:
             await rt2.shutdown()
 
     @pytest.mark.asyncio
     @pytest.mark.timeout(60)
-    async def test_persistent_state_creates_sqlite(self, tmp_path):
-        mob_toml_path = tmp_path / "mob.toml"
-        mob_toml_path.write_text(_DOWNSTREAM_MOB_TOML)
-        sd = str(tmp_path / "state")
-        os.makedirs(sd, exist_ok=True)
-
-        rt = await _boot_runtime(sd, str(mob_toml_path))
+    async def test_persistent_state_creates_sqlite(self, mob_toml, state_dir):
+        rt = await _boot_runtime(state_dir, mob_toml)
         try:
             handle = rt.mob_handle()
             await handle.ensure_member("luka", role="personal")
-            await handle.send("luka", message="Hello")
+            sent = await handle.send("luka", message="Hello")
+            assert sent.accepted
         finally:
             await rt.shutdown()
 
-        # Verify persistent state was written
-        state_files = os.listdir(sd)
-        assert any("sessions" in f for f in state_files), (
-            f"Expected SQLite session file in {sd}, found: {state_files}"
-        )
+        _assert_persisted_session(state_dir, sent.session_id)

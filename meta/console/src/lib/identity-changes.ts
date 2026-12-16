@@ -264,7 +264,7 @@ function provenanceOf(value: unknown): AgentProvenance | undefined {
 }
 
 /** Match the gateway and SDKs at the edges of a nonblank name. */
-function presentationGroupOf(value: string | undefined): string {
+export function presentationGroupOf(value: string | undefined): string {
   return value?.trim() ? value.replace(/^[ \t\n\r\v\f]+|[ \t\n\r\v\f]+$/g, "") : "";
 }
 

@@ -734,10 +734,12 @@ export class MetaBuilder {
    * Serve the Console's MCP door, `POST /console/mcp`.
    *
    * Emitted as `runtime_options.console_mcp`. The gateway default serves no
-   * such path. With the option on, an MCP client that sends the Console's
-   * own credentials lists and calls the door's tools as that caller: reads
-   * of what the caller may see, a message to an agent, and messages
-   * scheduled to an agent, sent as the caller. No tool decides an approval.
+   * such path. With the option on, the gateway checks the caller's
+   * Console access and the credential's permissions. Since Meta 0.9.26,
+   * a named personal token with the Decide approvals permission can let
+   * a client decide approvals as the signed-in user. Existing credentials
+   * keep their original tools.
+   *
    * The gateway then names
    * `"console_mcp"` among its feature capabilities (`supportsConsoleMcp`),
    * and `MetaRuntime.consoleMcpUrl` is the door's address. A gateway older

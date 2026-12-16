@@ -17,8 +17,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1] / "specs/machines/meerkat_machine"
 PINS = {
-    "model.tla": "f8e65357b1d39ad0cc0e023b21a96180d3691bc6c99874b704de302a61bf6d56",
-    "exclusivity.tla": "c544255825bc81613c99e136a8c0cfe7c63fa2b0f8f75007935359767dc5af28",
+    "model.tla": "f01f5876d3afd79f84c025823bec5b9c1ad951373b346b7f03d02eb3b2461747",
+    "exclusivity.tla": "569dd987c967266befd6337ee648c8c4c69b29bc27bf92eda6973441dcfbb846",
     "exclusivity-deep.cfg": "61a744f16928a345bcbd890dfa9e8b4cfb021195cca8d07dfd0be257a74887ce",
 }
 JAR = "c2fe4e56e43bde19f213b4a7e441d037297fda733e503579623e859b79348239"

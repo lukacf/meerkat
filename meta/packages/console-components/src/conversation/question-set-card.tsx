@@ -1,5 +1,5 @@
 import * as React from "react";
-import { usePendingPages } from "./pending-pages";
+import { usePendingPages, useReceiptFocus } from "./pending-pages";
 import {
   FREE_TEXT_MAX_BYTES,
   QUESTION_SET_REFUSAL_WORDS,
@@ -764,7 +764,7 @@ export function useQuestionReceiptPlacement(
 /** One set this console answered or dismissed, as its conversation keeps
  * it: one line, which opens to the questions with the answers given.
  * Nothing in it can be answered again, and it shows no id. */
-function QuestionSetReceipt({ set, outcome, answers, closedAtMs }: {
+export function QuestionSetReceipt({ set, outcome, answers, closedAtMs }: {
   set: QuestionSet;
   outcome: ClosedQuestionSetOutcome;
   answers?: QuestionSetAnswers;
@@ -773,14 +773,7 @@ function QuestionSetReceipt({ set, outcome, answers, closedAtMs }: {
   const directory = useAgentDirectory();
   const title = set.title || `Questions from ${agentDisplayName(set.origin.identity, directory) || "an agent"}`;
   const count = set.questions.length === 1 ? "1 question" : `${set.questions.length} questions`;
-  // The card that held the focus left with the reply: the focus goes to
-  // the line that stands for it, never to the page.
-  const lineRef = React.useRef<HTMLElement | null>(null);
-  React.useEffect(() => {
-    const active = typeof document === "undefined" ? null : document.activeElement;
-    if (Date.now() - closedAtMs < ACTED_FOCUS_MS && (active === null || active === document.body)) lineRef.current?.focus();
-    // On arrival only: a receipt that is drawn again takes no focus.
-  }, []);
+  const lineRef = useReceiptFocus(closedAtMs);
   return (
     <details className="cc-question-set__receipt" data-outcome={outcome} data-testid={`question-set-receipt:${set.pendingId}`}>
       <summary ref={lineRef} className="cc-question-set__receipt-line" title={formatAbsoluteTime(closedAtMs)}>

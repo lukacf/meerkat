@@ -26,6 +26,26 @@ function view(over: Record<string, unknown> = {}, data: Partial<WorkGraphPanelDa
 }
 
 describe("team and handoff evidence", () => {
+  it("requires an accepted local order and the exact observed attempt to show queued or running work", () => {
+    const running = { mob_id: "desk", flow_id: "review", run_id: "one", observed_at: "2030-12-31T12:00:01Z" };
+    const current = { ...item, claim: { ...claim, claimed_at: "2030-12-31T11:30:00Z" } };
+    const work = (over: WorkGraphWireItem["operational"], order = {}) => view(order, { items: [{ ...current, operational: {
+      work_ref: { ...scope, item_id: "item" }, revision: 4, claim: "indefinite", waiting_on: [], ready: false, ...over,
+    } }] });
+    expect(work({ state: "executing", running }).activity).toBe("Running");
+    expect(work({ state: "queued", queued: running }).activity).toBe("Queued");
+    expect(work({ state: "waiting", waiting_on: [{ kind: "child_join" }] }).waiting).toMatch(/child outcomes/);
+    for (const over of [{ state: "offered" }, { state: "closed" }, { standing: "holder_lapsed_unobserved" },
+      { acceptor: { kind: "local", key: { ...scout, kind: "principal" } } }]) {
+      expect(work({ state: "executing", running }, over).activity).toBeUndefined();
+    }
+    for (const over of [{ revision: 2 }, { work_ref: { ...scope, item_id: "elsewhere" } },
+      { queued: running }, { running: { ...running, observed_at: "2030-12-31T11:15:00Z" } }]) {
+      expect(work({ state: "executing", running, ...over }).activity).toBeUndefined();
+    }
+    expect(work({ state: "queued" }, { carried: "carried", parent: { item_id: "item" } }).activity).toBeUndefined();
+  });
+
   it("requires an explicit, scoped verdict and never promotes a subset or count to team idle", () => {
     const read = (raw: object) => teamStanding({ mobId: "desk", standing: { mob_id: "desk", ...raw } });
     expect(read({ standing: "idle", counts: { runs: 0, parked_admission: 0 } })).toEqual({ standing: "idle", runs: 0, parked: 0 });

@@ -110,6 +110,32 @@ and what is refused, and why, is the same as on this page. Core's
 [work order tools](https://docs.rkat.ai/reference/workgraph-reference#work-order-tools)
 reference has their arguments.
 
+**Address a local offer to the member, not its profile.** For example,
+if `intake` in the `ops` mob uses the `reviewer` profile, pass this
+`acceptor` to `workgraph_order_offer`:
+
+```json
+{
+  "kind": "local",
+  "key": {
+    "kind": "agent",
+    "id": "mob/ops/agent/intake"
+  }
+}
+```
+
+Use the member name you can see in the roster. A profile can be shared,
+and naming it does not select one of its members. In Meta 0.9.25, a name
+such as `team:alice` works as written. Meta treats a value starting with
+`mk--` as a member ID. If the name itself starts that way, use the actual
+member ID from the roster instead of constructing one.
+
+If the tool refuses the offer with `authority_not_live`, **do not offer
+again this turn**. The refusal does not establish an outage or tell you
+whether the recipient exists. Check the address against information you
+are allowed to see. For `authority_not_known`, retry the same request with
+the same `input_key`.
+
 The tools are offered where a unified runtime hosts the mob, as a gateway
 does. A mob runtime that an embedding runs on its own, with no unified
 runtime over it, offers its members none of the nine, with or without a
@@ -138,9 +164,6 @@ A member that the exchange declaration names also sends new work to a
 member of another mob, with the same offer tool: see
 [Orders between two mobs](#orders-between-two-mobs).
 
-The rest of this page is for the two callers that are not members: the host
-and a person signed in to the Console.
-
 ## Delegate a check without losing the handoff
 
 A coordinator holds a release item and needs a tester to check one corrected
@@ -156,16 +179,26 @@ assignment undecided.
    example, “Start now with the corrected package. Record the commands and
    results or the discrepancy on the item.” Use `transfer` only to hand
    over the entire item you hold.
-3. The tester reads the offer and accepts or declines it. Acceptance of the
-   assignment creates the claimed child item. The coordinator can check
+3. Send the tester the order ID. An offer does not wake the tester. If
+   several offers are ready for the same tester, list their IDs in one
+   message. The tester can read the pending offers together with
+   `workgraph_order_pending` (`{"answer":"full","limit":8}`) and accept or
+   decline each separately. If the list is truncated, pass `next_cursor` as
+   `cursor` for the next page. Accepting an assignment creates the claimed
+   child item. The coordinator can check
    the order by ID. Acceptance alone leaves execution unconfirmed.
 4. Report checks as running only with evidence of this check starting.
    The tester records the results on the child item and cites that evidence
-   when closing the order as completed.
+   when closing the order as completed. Each check keeps its own order and
+   result. Closing an order does not wake the coordinator, so send the
+   coordinator the IDs of the completed orders.
 
 If the team lacks order tools, name the owner, start condition and expected
 result explicitly in the message. An exchange of messages alone creates no
 order for the Console to show.
+
+The rest of this page is for the two callers that are not members: the host
+and a person signed in to the Console.
 
 ## Offer an item to a member
 
@@ -1064,7 +1097,7 @@ that commit and its key in place.
 |---------|---------------|------------|
 | `authority_not_known` | The gateway could not say, at that moment, whether your request stands: a member of the mob was being placed or retired just then, the gateway could not read the seat of the member you named, an apply of the declaration was writing or had not confirmed the seats yet or, on a sever, the mob was being loaded or unloaded. Nothing was written | Send the same request again with the same key. Between two mobs there are more causes: see [When the gateway cannot answer yet](#when-the-gateway-cannot-answer-yet) |
 | `authority_not_live` on a sever | The mob's record does not say that the holder's seat ended. Nothing is ended | A holder that is seated and holds the item is not this case (that sever answers `order_state_mismatch`). Ask whoever runs the host |
-| `authority_not_live` on an offer | The member or person you named cannot be offered work right now. The answer is the same in every case, on purpose: it does not say whether the name is a member's, whether that member is seated, or whether the host has confirmed it | Check the name, and send the same request again once: the member's own seat may have changed at the very moment of your offer. If it is still refused, ask whoever runs the host; they read `exchanges/get` |
+| `authority_not_live` on an offer | The member or person you named cannot be offered work right now. The answer is the same in every case, on purpose: it does not say whether the name is a member's, whether that member is seated, or whether the host has confirmed it | For the member tool, do not offer again this turn. For the host or Console, check the name and retry the same request once: the member's own seat may have changed at the very moment of your offer. If it is still refused, ask whoever runs the host; they read `exchanges/get` |
 | `private_member_workgraph_target` (code `-32602`) | The member you named is private to a person. Such a member takes no work order | Offer to another member |
 | `old_owner_mismatch` | The offerer does not hold the claim of the item: you, when you offer; the offerer, when you accept | Offering: claim the item first, as the party you offer as. Accepting: the offerer has to hold the item again and offer again |
 | `old_owner_lease_expired` | The offerer's claim on the item had a lease, and it ran out | The offerer claims the item again |

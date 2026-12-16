@@ -281,6 +281,11 @@ fn audit_actor(auth: &ConsoleHttpAuthContext) -> ConsoleAuditActor {
         subject: human.map(|human| bounded(human.subject())),
         assurance: kind.assurance(),
         login_scope_digest: human.map(login_scope_digest),
+        mcp_token_id: auth
+            .verification
+            .as_ref()
+            .and_then(|v| v.mcp_token_id())
+            .map(bounded),
     }
 }
 
@@ -302,7 +307,13 @@ fn login_scope_digest(human: &AuthenticatedConsoleHuman) -> String {
 /// The actor fields that name a person: what the audit read leaves out of a
 /// side chat's `meta/fork_member` row for a reader who may not see its
 /// creator.
-const PERSON_FIELDS: [&str; 4] = ["principal", "issuer", "subject", "login_scope_digest"];
+const PERSON_FIELDS: [&str; 5] = [
+    "principal",
+    "issuer",
+    "subject",
+    "login_scope_digest",
+    "mcp_token_id",
+];
 
 /// The mob of the change `row` records: the mob its target names, none
 /// for a change that named no mob. A value that is no id of a mob (a blank

@@ -875,6 +875,113 @@ fn millis(at: DateTime<Utc>) -> DateTime<Utc> {
     DateTime::from_timestamp_millis(at.timestamp_millis()).expect("a millisecond instant")
 }
 
+/// A full pending page can stand in for per-notice reads only for the
+/// offers it actually contains. It carries the same caller-specific
+/// projection and version. A later input still has to win that version.
+#[tokio::test]
+async fn full_pending_pages_replace_only_matching_gets_and_never_grant_a_decision() {
+    let rig = Rig::new(RowFacts::default());
+    let alice = rig.as_principal("alice");
+    let bob = rig.as_principal("bob");
+    let mut offered = std::collections::BTreeSet::new();
+    for n in 0..3 {
+        let item = rig
+            .item_held_by(&principal("alice"), &format!("part {n}"))
+            .await;
+        let receipt = committed(
+            alice
+                .offer_order(
+                    offer_to(&principal("bob"), &item),
+                    key(&format!("offer-{n}")),
+                )
+                .await
+                .expect("offer"),
+        );
+        assert!(offered.insert(receipt.order_id));
+    }
+    let pending = |service: WorkGraphService, args: serde_json::Value| async move {
+        let answer =
+            crate::handle_work_order_tools_call(&service, "workgraph_order_pending", &args)
+                .await
+                .expect("pending");
+        serde_json::from_value::<crate::WorkOrderPageResult>(answer).expect("whole orders")
+    };
+    let args = serde_json::json!({"answer": "full", "limit": 2});
+    assert!(
+        pending(rig.as_principal("eve"), args.clone())
+            .await
+            .orders
+            .is_empty()
+    );
+    let summary = crate::handle_work_order_tools_call(
+        &bob,
+        "workgraph_order_pending",
+        &serde_json::json!({"limit": 2}),
+    )
+    .await
+    .expect("short page");
+    let first = pending(rig.as_principal("bob"), args).await;
+    let rows = summary["rows"].as_array().expect("short rows");
+    assert_eq!(rows.len(), first.orders.len());
+    for (row, order) in rows.iter().zip(&first.orders) {
+        assert_eq!(row["id"], wire(&order.id));
+        assert_eq!(row["version"], order.version);
+    }
+    assert!(first.truncated);
+    assert_eq!(first.orders.len(), 2);
+    let next = pending(
+        rig.as_principal("bob"),
+        serde_json::json!({"answer": "full", "limit": 2, "cursor": first.next_cursor.expect("next")}),
+    )
+    .await;
+    assert!(!next.truncated && next.next_cursor.is_none());
+    assert_eq!(next.orders.len(), 1);
+    let before = rig.ledger().await;
+    for order in first.orders.iter().chain(&next.orders) {
+        assert!(offered.remove(&order.id));
+        let answer = crate::handle_work_order_tools_call(
+            &bob,
+            "workgraph_order_get",
+            &serde_json::json!({"order_id": order.id}),
+        )
+        .await
+        .expect("one offer");
+        assert_eq!(answer["order"], wire(order));
+    }
+    assert!(offered.is_empty());
+    assert_eq!(rig.ledger().await, before);
+
+    let stale = &first.orders[0];
+    committed(
+        alice
+            .order_input(withdrawal_of(stale), key("withdraw"))
+            .await
+            .expect("withdraw"),
+    );
+    let rejected = refusal(bob.order_input(acceptance_of(stale), key("late")).await);
+    assert!(matches!(
+        rejected,
+        WorkOrderRefusal::StaleOrderVersion { .. }
+    ));
+    let current = &first.orders[1];
+    let receipt = committed(
+        bob.order_input(acceptance_of(current), key("take"))
+            .await
+            .expect("accept"),
+    );
+    assert_eq!(receipt.order_id, current.id);
+    assert_eq!(
+        read(&bob, &current.id).await.state,
+        WorkOrderState::Accepted
+    );
+    assert_eq!(
+        pending(bob, serde_json::json!({"answer":"full","limit":8}))
+            .await
+            .orders,
+        next.orders
+    );
+}
+
 #[tokio::test]
 async fn a_read_is_made_for_its_reader_and_holds_no_other_party_s_key_or_digest() {
     let rig = Rig::new(RowFacts::default());

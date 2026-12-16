@@ -149,7 +149,7 @@ describe("coordinationTrend", () => {
     ]);
     expect(previous).toMatchObject({ turns: 2, tokenTurns: 0, tokens: null, durationMs: 0, durationCalls: 1 });
     expect(current).toMatchObject({
-      turns: 3, tokenTurns: 2, tokens: 200, durationMs: null, durationCalls: 0, costUsd: null, costTurns: 0,
+      turns: 3, tokenTurns: 2, tokens: 200, durationMs: null, durationCalls: 0, estimate: null,
     });
   });
 
@@ -239,5 +239,118 @@ describe("coordinationTrend", () => {
     expect(trend([start, frame("later", "text_delta", until - 5 * MIN + 1)]).current.possibleStall).toBe(false);
     expect(trend([start], { currentCoverage: "unavailable" }).current.possibleStall).toBe(false);
     expect(trend([]).current.possibleStall).toBe(false);
+  });
+});
+
+const accounting = {
+  provider: "openai", model: "gpt-6.3-astra", convention: "open_ai_input_includes_cached_subset",
+  aggregation: "provider_inclusive_input_total", presented_tokens: 12_000,
+};
+const metered = {
+  input_tokens: 12_000, cache_read_tokens: 4_000, cache_creation_tokens: 7_000,
+  output_tokens: 1_000, reasoning_tokens: 900, accounting,
+};
+
+describe("standard token cost estimates", () => {
+  it.each([
+    // 1,000 regular inputs, 4,000 cache hits, 7,000 writes of unknown lifetime, 1,000 outputs.
+    ["gpt-6.3-astra", 0.1196, 0.1896],
+    ["gpt-6.2-sol", 0.0299, 0.0474],
+    ["gpt-6.1-terra", 0.01495, 0.0237],
+    ["gpt-6-luna", 0.001515, 0.00239],
+  ])("prices disjoint counters at the pinned rates for %s", (model, low, high) => {
+    const usage = { ...metered, accounting: { ...accounting, model } };
+    expect(trend([frame("a", "turn_completed", split, { usage })]).current.estimate)
+      .toEqual({ lowUsd: low, highUsd: high, turns: 1 });
+  });
+
+  it("counts a measured turn once per session, including zero and excluding cumulative and hidden rows", () => {
+    const turn = { assistant_message_id: "same", usage: { ...metered, cache_creation_tokens: 0, cost_usd: 10 } };
+    const zero = { input_tokens: 0, cache_creation_tokens: 0, cache_read_tokens: 0, output_tokens: 0,
+      accounting: { ...accounting, presented_tokens: 0 } };
+    const { previous, current } = trend([
+      frame("z", "turn_completed", from, { usage: zero }),
+      frame("a", "turn_completed", split, turn),
+      frame("b", "turn_completed", split + 1, turn),
+      frame("c", "turn_completed", split + 2, turn, { sessionId: "other" }),
+      frame("d", "turn_completed", split + 3, turn, { identity: "hidden" }),
+      frame("e", "run_completed", split + 4, turn),
+      frame("f", "turn_completed", split + 5),
+      frame("g", "tool_call", split + 6, { id: "x", name: "send_status", cost_usd: 999 }),
+    ]);
+    expect(previous.estimate).toEqual({ lowUsd: 0, highUsd: 0, turns: 1 });
+    expect(current).toMatchObject({
+      turns: 3, total: 1, coordination: 1, estimate: { lowUsd: 0.2112, highUsd: 0.2112, turns: 2 },
+    });
+    expect(JSON.stringify(current)).not.toContain("astra");
+  });
+
+  const claude = {
+    provider: "anthropic", model: "claude-opus-5-5", convention: "anthropic_disjoint_input_components",
+    aggregation: "sum_disjoint_provider_components", presented_tokens: 12_000,
+  };
+
+  it.each([
+    // 1,000 ordinary inputs in addition to the 4,000 reads and 7,000 writes.
+    ["claude-fable-5-2", 0.1188, 0.1608],
+    ["claude-opus-5-5", 0.0598, 0.0808],
+    ["claude-sonnet-5-5", 0.0299, 0.0404],
+    ["claude-haiku-5-5", 0.001515, 0.00204],
+    ["claude-opus-4-8", 0.07575, 0.102],
+    ["claude-sonnet-4-6", 0.04545, 0.0612],
+  ])("prices disjoint Anthropic input and cache counters for %s", (model, low, high) => {
+    const usage = { ...metered, input_tokens: 1_000, accounting: { ...claude, model } };
+    expect(trend([frame("a", "turn_completed", split, { usage })]).current)
+      .toMatchObject({ tokens: 13_000, estimate: { lowUsd: low, highUsd: high, turns: 1 } });
+  });
+
+  it("uses the complete prompt for each Haiku threshold, even if it is almost all cache hits", () => {
+    const turn = (id: string, extra: number) => frame(id, "turn_completed", split + extra, { usage: {
+      input_tokens: extra, output_tokens: 1_000, cache_read_tokens: 100_000, cache_creation_tokens: 0,
+      accounting: { ...claude, model: "claude-haiku-5-5", presented_tokens: 100_000 + extra },
+    } });
+    expect(trend([turn("a", 0)]).current.estimate).toEqual({ lowUsd: 0.0015, highUsd: 0.0015, turns: 1 });
+    expect(trend([turn("b", 1)]).current.estimate).toEqual({ lowUsd: 0.0075005, highUsd: 0.0075005, turns: 1 });
+    expect(trend([turn("a", 0), turn("b", 1)]).current.estimate)
+      .toEqual({ lowUsd: 0.0090005, highUsd: 0.0090005, turns: 2 });
+  });
+
+  it("keeps provider conventions separate when a member changes model", () => {
+    const usage = { ...metered, input_tokens: 1_000, accounting: claude };
+    const { current } = trend([
+      frame("a", "turn_completed", split, { usage }),
+      frame("b", "turn_completed", split + 1, { usage: metered }),
+      ...[{ ...claude, model: accounting.model }, { ...accounting, model: claude.model },
+        { ...claude, presented_tokens: 1_000 }, { ...claude, convention: accounting.convention },
+        { ...claude, aggregation: accounting.aggregation }, { ...claude, model: "claude-opus-5-5-private" }]
+        .map((wrong, i) => frame("wrong-" + i, "turn_completed", split + i + 2, {
+          usage: { ...usage, accounting: wrong },
+        })),
+    ]);
+    expect(current).toMatchObject({ turns: 8, estimate: { lowUsd: 0.1794, highUsd: 0.2704, turns: 2 } });
+  });
+
+  it("does not price incomplete, ambiguous or inconsistent usage", () => {
+    for (const patch of [
+      { cache_read_tokens: undefined }, { cache_creation_tokens: null }, { cache_read_tokens: 5_001 },
+      { cache_creation_tokens: -1 }, { input_tokens: 11_999 }, { output_tokens: 1.5 },
+      { reasoning_tokens: 1_001 }, { output_tokens: Number.MAX_SAFE_INTEGER },
+      { input_tokens: 272_001, accounting: { ...accounting, presented_tokens: 272_001 } },
+      ...[{ provider: "other" }, { model: "gpt-6.3-astra-custom" }, { model: "constructor" },
+        { aggregation: "unknown" }, { convention: "host_declared_inclusive_input_total" }]
+        .map(fields => ({ accounting: { ...accounting, ...fields } })),
+    ]) {
+      const row = frame("a", "turn_completed", split, { usage: { ...metered, ...patch, cost_usd: 1 } });
+      expect(trend([row]).current.estimate, JSON.stringify(patch)).toBeNull();
+    }
+  });
+
+  it("keeps the coverage denominator when a priced turn and an unmatched model share a window", () => {
+    const usage = { ...metered, accounting: { ...accounting, model: "private-name" } };
+    const { current } = trend([
+      frame("x", "turn_completed", split, { usage }),
+      frame("y", "turn_completed", split + 1, { usage: metered }),
+    ]);
+    expect(current).toMatchObject({ turns: 2, tokenTurns: 2, estimate: { lowUsd: 0.1196, highUsd: 0.1896, turns: 1 } });
   });
 });

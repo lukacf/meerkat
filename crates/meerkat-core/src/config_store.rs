@@ -270,16 +270,16 @@ impl EffectiveConfigReader {
     }
 
     /// What `head`'s configuration documents state about the WorkGraph
-    /// attention weighing ledger ([`crate::WorkGraphAttentionHostKeys`]).
+    /// ledger and claim policies ([`crate::WorkGraphAttentionHostKeys`]).
     ///
-    /// The two keys are not members of [`Config`], so
+    /// The host keys are not members of [`Config`], so
     /// [`Self::effective_config`] does not answer them. They are layered
     /// here over the raw documents of the same chain, discovered and
     /// resolved exactly as [`Self::effective_config`] does: the root first
     /// and the head last, each key by presence, so a document that states a
     /// key wins over its ancestors whatever the value. A document the
     /// source gives no raw form of ([`RealmConfigSource::raw_config_for_realm`])
-    /// states neither key here.
+    /// states no host keys here.
     pub async fn workgraph_attention_host_keys(
         &self,
         head: &crate::connection::RealmId,
@@ -684,7 +684,7 @@ impl ConfigStore for MemoryConfigStore {
     }
 }
 
-/// The two keys of the WorkGraph attention ledger live only in a
+/// The WorkGraph host keys live only in a
 /// configuration document. A store that holds none refuses a patch that
 /// names one, and the preview of that patch: taking it would answer a
 /// success for a key that is kept nowhere.
@@ -1154,10 +1154,8 @@ impl ConfigStore for FileConfigStore {
         let _composition = self.composition_lock().await?;
         let content = self.read_content_held(guard).await?;
         let patched = PersistedConfigDocument::patch_content(&content, delta.0)?;
-        // The two keys of the WorkGraph attention ledger are not members of
-        // the typed model the patched document was loaded into, so nothing
-        // above judged their values. A patch writes only what a host can
-        // read: a boolean for the opt-in and a path for the directory.
+        // Validate the document-only WorkGraph host settings separately.
+        // Loading the typed model does not check those values.
         crate::WorkGraphAttentionHostKeys::from_toml_str(&patched.content)?;
         // The patch already parsed this content strictly, so this parse
         // succeeds; the comparisons are against the same bytes the patch
@@ -1272,16 +1270,13 @@ impl Drop for CompositionLock {
 }
 
 /// What a full replace writes over the persisted document `persisted`:
-/// `written`, the typed model's text, with the document's two statements
-/// about the WorkGraph attention weighing ledger
+/// `written`, the typed model's text, with the document's WorkGraph host settings
 /// ([`crate::WorkGraphAttentionHostKeys`]) carried over as the document
 /// states them.
 ///
-/// The two keys are not members of [`Config`], so the model's text never
-/// holds them, and a full replace would otherwise drop a host's opt-in and
-/// its witness directory. A full replace can therefore neither set, change
-/// nor remove them: a patch edits the document itself and can. A document
-/// that states neither key is written exactly as before.
+/// These keys are not members of [`Config`], so the model's text never
+/// holds them. Only a patch can set, change or remove them. A document that
+/// states none of these keys is written exactly as before.
 fn keep_workgraph_attention_host_keys(
     persisted: &str,
     written: String,
@@ -1289,20 +1284,19 @@ fn keep_workgraph_attention_host_keys(
     use crate::WorkGraphAttentionHostKeys as Keys;
 
     let persisted = crate::config_document::parse(persisted)?;
-    let stated: Vec<(&str, toml_edit::Value)> =
-        [Keys::LEDGER_ENABLED, Keys::CONTINUITY_WITNESS_DIR]
-            .into_iter()
-            .filter_map(|key| {
-                let value = persisted
-                    .get(Keys::TABLE)
-                    .and_then(toml_edit::Item::as_table_like)
-                    .and_then(|tools| tools.get(key))
-                    .and_then(toml_edit::Item::as_value)?;
-                let mut value = value.clone();
-                value.decor_mut().clear();
-                Some((key, value))
-            })
-            .collect();
+    let stated: Vec<(&str, toml_edit::Value)> = Keys::NAMES
+        .into_iter()
+        .filter_map(|key| {
+            let value = persisted
+                .get(Keys::TABLE)
+                .and_then(toml_edit::Item::as_table_like)
+                .and_then(|tools| tools.get(key))
+                .and_then(toml_edit::Item::as_value)?;
+            let mut value = value.clone();
+            value.decor_mut().clear();
+            Some((key, value))
+        })
+        .collect();
     if stated.is_empty() {
         return Ok(written);
     }
@@ -5099,6 +5093,42 @@ tier = \"r2\"\n";
 
     fn opted_in_keys() -> crate::WorkGraphAttentionHostKeys {
         attention_keys_of(&opted_in_document())
+    }
+
+    #[tokio::test]
+    async fn host_workgraph_intervals_survive_replace_and_patch_atomically()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::WorkGraphAttentionHostKeys as Keys;
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("config.toml");
+        let lease = Keys::DEFAULT_CLAIM_LEASE_SECONDS;
+        let stale = Keys::STALE_AFTER_SECONDS;
+        tokio::fs::write(&path, format!("[tools]\n{lease} = 120\n{stale} = 30\n")).await?;
+        let store = FileConfigStore::new(
+            path.clone(),
+            *crate::model_profile::test_catalog::TEST_CATALOG,
+        );
+        let typed = store.get().await?;
+        assert!(Keys::named_in_json(&serde_json::to_value(&typed)?).is_none());
+        store.set(typed).await?;
+        let after = tokio::fs::read_to_string(&path).await?;
+        let keys = attention_keys_of(&after);
+        assert_eq!(keys.default_claim_lease_seconds(), Some(120));
+        assert_eq!(keys.stale_after_seconds(), Some(30));
+        let patch = |value| ConfigDelta(serde_json::json!({"tools":{lease:value}}));
+        assert!(store.patch(patch(0)).await.is_err());
+        assert_eq!(tokio::fs::read_to_string(&path).await?, after);
+        store.patch(patch(90)).await?;
+        let keys = attention_keys_of(&tokio::fs::read_to_string(&path).await?);
+        assert_eq!(keys.default_claim_lease_seconds(), Some(90));
+        assert_eq!(keys.stale_after_seconds(), Some(30));
+        store
+            .patch(ConfigDelta(serde_json::json!({"tools":{stale:null}})))
+            .await?;
+        let keys = attention_keys_of(&tokio::fs::read_to_string(&path).await?);
+        assert_eq!(keys.default_claim_lease_seconds(), Some(90));
+        assert_eq!(keys.stale_after_seconds(), None);
+        Ok(())
     }
 
     /// The typed model does not carry the two keys, so a full replace

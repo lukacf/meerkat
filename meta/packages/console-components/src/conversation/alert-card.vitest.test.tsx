@@ -14,6 +14,8 @@ import { normalizeQuestionSet, type QuestionSetSnapshot } from "../../../console
 import { ApprovalAttention } from "./approval-card";
 import { AlertCard, AlertList, AlertsProvider, type AlertCardProps } from "./alert-card";
 import { ConversationApprovals } from "./conversation-approvals";
+import { ConversationPane } from "./conversation-pane";
+import { groupConversationTimelineEntries, type ConversationTimelineEntry } from "@console-core";
 import { QuestionSetsProvider } from "./question-set-card";
 
 afterEach(cleanup);
@@ -322,13 +324,12 @@ describe("an alert in its raising agent's conversation", () => {
     expect(view.queryByTestId(`alert:${PENDING_ID}`)).toBeNull();
   });
 
-  it("keeps an alert acknowledged here as its own card, with no button", () => {
+  it("keeps acknowledged alerts out of the conversation's pending list", () => {
     const { view } = conversation(snapshotOf({
       alerts: [], closed: [{ alert: alertOf(), closedAtMs: Date.now() }], decisions: { [PENDING_ID]: { phase: "acknowledged", decidedAtMs: Date.now() } },
     }), IDENTITY);
-    const card = view.getByTestId(`alert:${PENDING_ID}`);
-    expect(card.dataset.state).toBe("acknowledged");
-    expect(card.querySelector("button")).toBeNull();
+    expect(view.queryByTestId(`alert:${PENDING_ID}`)).toBeNull();
+    expect(view.queryByRole("region", { name: "Alerts" })).toBeNull();
   });
 
   it("shows nothing without the provider's alerts, without an agent, and for an agent that raised none", () => {
@@ -360,6 +361,110 @@ describe("an alert in its raising agent's conversation", () => {
     const card = view.getByTestId(`alert:${PENDING_ID}`);
     const questions = view.getByTestId(`question-set:${set.pendingId}`);
     expect(card.compareDocumentPosition(questions) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+});
+
+describe("confirmed alerts in the shared conversation pane", () => {
+  const closed = snapshotOf({
+    alerts: [], closed: [{ alert: alertOf(), closedAtMs: 900 }],
+    decisions: { [PENDING_ID]: { phase: "acknowledged", decidedAtMs: 200 } },
+  });
+  const message = (id: string, time?: number, user = false): ConversationTimelineEntry => ({
+    id, kind: "message", variant: "plain", text: id,
+    identity: user ? { id: "operator", label: "You", role: "user" } : { id: IDENTITY, label: "Release Planner", role: "assistant" },
+    createdAt: time === undefined ? undefined : new Date(time).toISOString(),
+  });
+  const pane = (entries: ConversationTimelineEntry[], snapshot = closed, maxGroups?: number, identity = IDENTITY) => (
+    <AgentDirectoryProvider directory={directory}>
+      <AlertsProvider value={{ snapshot, onAcknowledge: vi.fn() }}>
+        <ConversationPane approvalIdentity={identity} maxGroups={maxGroups} showTurnRail={false} viewState={{
+          conversationId: "release", entries, groups: groupConversationTimelineEntries(entries),
+          emptyState: { title: "New conversation", subtitle: "Start a chat." }, turnDiff: null,
+        }} />
+      </AlertsProvider>
+    </AgentDirectoryProvider>
+  );
+  const receipt = `alert-receipt:${PENDING_ID}`;
+  const before = (a: Element, b: Element) => expect(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+  it("keeps a confirmation from an empty chat above the first reply and drops it on authority or agent changes", () => {
+    const view = render(pane([]));
+    const details = view.getByTestId(receipt) as HTMLDetailsElement;
+    expect(details.open).toBe(false);
+    const summary = details.querySelector("summary")!;
+    expect(summary.textContent).toContain("Alert from Release Planner");
+    expect(summary.querySelector("time")?.dateTime).toBe(new Date(200).toISOString());
+    fireEvent.click(summary);
+    expect(details.open).toBe(true);
+    expect(details.querySelector("p")?.textContent).toBe(TEXT);
+    const rows = [message("Already on it.", 200)];
+    view.rerender(pane(rows));
+    before(view.getByTestId(receipt), view.getByText("Already on it."));
+    view.rerender(pane(rows, closed, undefined, "another-agent"));
+    expect(view.queryByTestId(receipt)).toBeNull();
+    view.rerender(pane(rows, snapshotOf({ scopeKey: "another viewer", alerts: [] })));
+    expect(view.queryByTestId(receipt)).toBeNull();
+  });
+
+  it("places by gateway time, respects maxGroups, and restores a single receipt with earlier history", () => {
+    const rows = [message("Checking now.", 100), message("Continue.", 300, true), message("Done.", 400)];
+    const view = render(pane(rows, closed, 2));
+    expect(view.queryByTestId(receipt)).toBeNull();
+    view.rerender(pane(rows));
+    before(view.getByText("Checking now."), view.getByTestId(receipt));
+    before(view.getByTestId(receipt), view.getByText("Continue."));
+    view.rerender(pane([message("Earlier.", 50, true), ...rows]));
+    before(view.getByTestId(receipt), view.getByText("Continue."));
+  });
+
+  it("never folds an acknowledgement inside a run of completed tools", () => {
+    const tool = (id: string, at: number): ConversationTimelineEntry => ({
+      ...message(id, at), kind: "message", variant: "rich", text: id,
+      blocks: [{ type: "tool-call", name: "read_file", toolCallId: id, arguments: "{}", result: id,
+        status: "success", completionEvidence: { toolCallId: id, outcome: "success", source: "session-history" } }],
+    });
+    const view = render(pane([tool("a", 100), tool("b", 150), tool("c", 200), tool("d", 300)]));
+    const tools = view.container.querySelectorAll(".cc-completed-tools");
+    expect(tools).toHaveLength(2);
+    before(tools[0], view.getByTestId(receipt));
+    before(view.getByTestId(receipt), tools[1]);
+    expect(view.getByTestId(receipt).closest(".cc-completed-tools")).toBeNull();
+  });
+
+  it("keeps the original position when a host appends rows without timestamps", () => {
+    const local = { ...closed, decisions: {} };
+    const view = render(pane([message("Before.")], local));
+    before(view.getByText("Before."), view.getByTestId(receipt));
+    view.rerender(pane([message("Before."), message("After.")], local));
+    before(view.getByText("Before."), view.getByTestId(receipt));
+    before(view.getByTestId(receipt), view.getByText("After."));
+  });
+
+  it("orders acknowledgements and dismissals between the same two rows by decision time, even when replies arrive out of order", () => {
+    const set = normalizeQuestionSet({
+      pending_id: "decision:" + "d".repeat(64), origin: { identity: IDENTITY }, subject_digest: DIGEST,
+      questions: [{ id: "q", prompt: "Continue?", choices: [{ id: "y", label: "Yes" }, { id: "n", label: "No" }] }],
+    })!;
+    const snapshot: QuestionSetSnapshot = {
+      scopeKey: "scope", status: "ready", readOnly: false, notices: [], slots: {}, sets: [],
+      closed: [{ set, outcome: "dismissed", closedAtMs: 850 }],
+      decisions: { [set.pendingId]: { phase: "dismissed", action: "dismiss", decidedAtMs: 250 } },
+    };
+    const alerts = snapshotOf({
+      alerts: [], closed: [...closed.closed, { alert: alertOf({ pending_id: OTHER_ID, text: "Still waiting." }), closedAtMs: 800 }],
+      decisions: { ...closed.decisions, [OTHER_ID]: { phase: "acknowledged", decidedAtMs: 300 } },
+    });
+    const view = render(
+      <QuestionSetsProvider value={{ snapshot, onAnswer: vi.fn(), onDismiss: vi.fn() }}>
+        {pane([message("Before.", 100), message("After.", 350)], alerts)}
+      </QuestionSetsProvider>,
+    );
+    const question = view.getByTestId(`question-set-receipt:${set.pendingId}`);
+    const other = view.getByTestId(`alert-receipt:${OTHER_ID}`);
+    before(view.getByText("Before."), view.getByTestId(receipt));
+    before(view.getByTestId(receipt), question);
+    before(question, other);
+    before(other, view.getByText("After."));
   });
 });
 

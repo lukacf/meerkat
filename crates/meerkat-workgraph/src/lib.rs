@@ -42,6 +42,8 @@ mod error;
 mod exchange_lifecycle;
 #[cfg(test)]
 mod exchange_lifecycle_rows;
+#[cfg(test)]
+mod execution_decision_tests;
 mod execution_machine;
 mod feed;
 mod generated;
@@ -210,9 +212,12 @@ pub use order_store::{
     WorkOrderStepOutcome,
 };
 pub use register::*;
+pub use register_service::WorkInstructionHistory;
 pub use register_service::{
-    WorkInstructionCitation, WorkInstructionCitationError, WorkInstructionReader,
-    WorkInstructionSource, WorkInstructionSpeaker, WorkRegisterHostAnswer, WorkRegisterHostFacts,
+    WorkExecutionCitation, WorkExecutionDecision, WorkExecutionReview, WorkInstructionCitation,
+    WorkInstructionCitationError, WorkInstructionContextRequest, WorkInstructionOrigin,
+    WorkInstructionOriginRequest, WorkInstructionReader, WorkInstructionSource,
+    WorkInstructionSpeaker, WorkInstructionValidity, WorkRegisterHostAnswer, WorkRegisterHostFacts,
     WorkRegisterService,
 };
 pub use register_store::{
@@ -227,10 +232,20 @@ pub use rest_contract::{
     WorkGraphRestRoute, workgraph_rest_path_catalog, workgraph_rest_request_response_schema,
     workgraph_rest_response_schema,
 };
+pub use service::disposition::{
+    WorkDispositionAction, WorkDispositionPin, WorkDispositionReceipt, WorkDispositionRequest,
+    WorkDispositionResult,
+};
+pub use service::operational::{
+    WorkClaimState, WorkOperationalPage, WorkOperationalRow, WorkOperationalState,
+    WorkRunObservation, WorkRuntimeObservation, WorkRuntimeReader, WorkWaitReason,
+};
 pub use service::{
     AttentionTargetRealmResolver, AttentionTurnResolvedNotice, WorkExecutionBridge,
     WorkGraphCommitNotice, WorkGraphCommitObserver, WorkGraphCommitOrigin, WorkGraphService,
 };
+#[doc(hidden)]
+pub use store::disposition::WorkDispositionOperation;
 pub use store::{
     AttentionBindingCreator, AttentionItemWriteMark, AttentionLedgerHostStart,
     AttentionLedgerHostStartOutcome, AttentionMarkedWriteError, AttentionTurnsClosed,
@@ -255,7 +270,8 @@ pub use surface::wire_workgraph_tools;
 pub use targets::{
     CreateWorkItemWithTargets, GoalCreateWithTargets, PublicGoalCreateWithTargets,
     UpdateWorkItemWithTargets, WorkFinishByUpdate, WorkGoalView, WorkGraphItemViewsResponse,
-    WorkGraphSnapshotView, WorkItemTargets, WorkItemTargetsUpdate, WorkItemView,
+    WorkGraphSnapshotView, WorkItemTargets, WorkItemTargetsUpdate, WorkItemView, WorkWaitNote,
+    WorkWaitNoteUpdate,
 };
 pub use tool_surface::{
     AttentionProjectionCurrency, WORKGRAPH_ATTENTION_DISPATCH_CONTEXT_KEY, WorkGraphToolSurface,

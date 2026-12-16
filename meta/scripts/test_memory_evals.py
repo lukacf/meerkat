@@ -6,6 +6,7 @@ import importlib.machinery
 import importlib.util
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -14,6 +15,23 @@ LOADER = importlib.machinery.SourceFileLoader("memory_evals", str(SCRIPT))
 SPEC = importlib.util.spec_from_loader(LOADER.name, LOADER)
 MEMORY_EVALS = importlib.util.module_from_spec(SPEC)
 LOADER.exec_module(MEMORY_EVALS)
+
+
+class CalibrationCommandTests(unittest.TestCase):
+    def test_mock_lanes_select_the_package_that_owns_the_binary(self):
+        for stage in ("distiller", "steward", "hygienist"):
+            with self.subTest(stage=stage), patch.dict("os.environ", clear=True):
+                command = getattr(MEMORY_EVALS, f"{stage}_eval_cmd")()
+                self.assertEqual(command[0], str(REPO_ROOT / "scripts" / "repo-cargo"))
+                self.assertEqual(command[command.index("-p") + 1], "meerkat-meta")
+                self.assertEqual(command[command.index("--bin") + 1], f"{stage}-eval")
+
+    def test_prebuilt_calibration_overrides_still_bypass_cargo(self):
+        for stage in ("distiller", "steward", "hygienist"):
+            key = f"MEMORY_EVALS_{stage.upper()}_EVAL"
+            binary = f"/prebuilt/{stage}-eval"
+            with self.subTest(stage=stage), patch.dict("os.environ", {key: binary}):
+                self.assertEqual(getattr(MEMORY_EVALS, f"{stage}_eval_cmd")(), (binary,))
 
 
 class ProfileTomlCompatibilityTests(unittest.TestCase):

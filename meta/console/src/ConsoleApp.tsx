@@ -46,6 +46,7 @@ import React from "react";
 import { SHARED_CONSOLE_RUNTIME_ID, selectedPanelRuntime, scopedPanelParams, framesForPanelRuntime, loadPanelRuntimeSelection, savePanelRuntimeSelection } from "./lib/panel-runtime";
 import "@console-components/styles";
 import "./console-host.css";
+import { mcpAvailability, type McpAvailability } from "./lib/personal-mcp";
 
 import {
   ConsoleActivityRail,
@@ -1845,7 +1846,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // console change them (`meta/schedule/*` in `meta/capabilities`).
   const [scheduleOffer, setScheduleOffer] = React.useState<ConsoleScheduleOffer>(NO_CONSOLE_SCHEDULES);
   // Token management is offered only by the signed-in, writable Console.
-  const [personalMcpOffered, setPersonalMcpOffered] = React.useState(false);
+  const [personalMcp, setPersonalMcp] = React.useState<McpAvailability>("unknown");
   // Whether the gateway serves the read of an agent's inbox
   // (`meta/member_inbox` in `meta/capabilities`).
   const [inboxOffered, setInboxOffered] = React.useState(false);
@@ -1854,6 +1855,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // methods it lists.
   const [standingOffered, setStandingOffered] = React.useState(false);
   const [workSnapshotOffered, setWorkSnapshotOffered] = React.useState(false);
+  const [dispositionOffered, setDispositionOffered] = React.useState(false);
+  const [workUpdateOffered, setWorkUpdateOffered] = React.useState(false);
   const [workOrdersOffer, setWorkOrdersOffer] = React.useState<ConsoleWorkOrdersOffer>(NO_CONSOLE_WORK_ORDERS);
   // Whether the gateway serves the reads of the agents' records: the
   // details pane then shows who asked for an agent and when, and the roster
@@ -2356,12 +2359,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     params?: Record<string, unknown>,
     by?: ConsoleRequestBy,
   ): Promise<unknown> {
-    // These two session reads are launch-only. Never send a hosted
-    // member's name to the launch door, even when names coincide.
-    if ((command === CONSOLE_COMMAND_NAMES.getRoutingStatus || command === CONSOLE_COMMAND_NAMES.getResolvedTools)
-        && typeof params?.identity === "string" && memberDoorForRequest(params.identity).mobId !== null) {
-      throw new Error("Session details are unavailable for this team.");
-    }
     const automatic = by?.automatic === true;
     if (automatic) {
       const ofTarget = (target as { identity?: unknown }).identity;
@@ -4136,12 +4133,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.forkMember)),
         );
         setScheduleOffer(consoleScheduleOffer(capabilities.methods));
-        setPersonalMcpOffered(capabilities.featureCapabilities?.includes("console_mcp_personal") === true);
+        setPersonalMcp(mcpAvailability(capabilities.featureCapabilities));
         setInboxOffered(memberInboxOffered(capabilities.methods));
         setWorkOrdersOffer(consoleWorkOrdersOffer(capabilities));
         setStandingOffered(capabilities.featureCapabilities?.includes("mob_standing") === true &&
           capabilities.methods.includes("meta/mobs/standing"));
         setWorkSnapshotOffered(capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.workgraphSnapshot)));
+        setDispositionOffered(capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.workgraphDispose)));
+        setWorkUpdateOffered(capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.workgraphUpdate)));
         setAgentRecordOffered(
           capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.getAgentRecord)),
         );
@@ -4159,11 +4158,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         capabilitiesFailedRef.current = true;
         setSideChatsOffered(false);
         setScheduleOffer(NO_CONSOLE_SCHEDULES);
-        setPersonalMcpOffered(false);
+        setPersonalMcp("unknown");
         setInboxOffered(false);
         setWorkOrdersOffer(NO_CONSOLE_WORK_ORDERS);
         setStandingOffered(false);
         setWorkSnapshotOffered(false);
+        setDispositionOffered(false);
+        setWorkUpdateOffered(false);
         setAgentRecordOffered(false);
         setAgentListOffered(false);
         setRoutingOffered(false);
@@ -4504,10 +4505,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   const signOutMethod = experience?.console_config?.sign_out?.method === "post" ? "post" : "get";
   const identityChip = React.useMemo<TopbarIdentity | undefined>(() => (caller ? {
     ...consoleCallerWords(caller),
-    ...(personalMcpOffered && !listedGateway && !consoleReadOnly && !transport && caller.actorKind === "person" && caller.callerScope
-      ? { personalMcp: { baseUrl, callerScope: caller.callerScope } } : {}),
+    ...(!listedGateway && !transport && caller.actorKind === "person" && caller.callerScope
+      ? { personalMcp: { baseUrl, callerScope: caller.callerScope, availability: consoleReadOnly ? "restricted" as const : personalMcp } } : {}),
     ...(signOutHref ? { signOut: { href: signOutHref, method: signOutMethod }, onSignOut: signOutOfConsole } : {}),
-  } : undefined), [caller, signOutHref, signOutMethod, signOutOfConsole, personalMcpOffered, listedGateway, consoleReadOnly, transport, baseUrl]);
+  } : undefined), [caller, signOutHref, signOutMethod, signOutOfConsole, personalMcp, listedGateway, consoleReadOnly, transport, baseUrl]);
   React.useEffect(() => {
     setApprovalSnapshot(undefined);
     setSelectedApprovalId(undefined);
@@ -5318,6 +5319,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         refreshing: current.refreshing,
         readingMore: current.readingMore,
         items: ledger?.items ?? [],
+        operational: ledger?.operational,
+        supportsDisposition: ledger?.supportsDisposition,
+        supportsWaitNote: ledger?.supportsWaitNote,
         edges: ledger?.edges ?? [],
         attention: ledger?.attention ?? [],
         // The events stay as a person's request read them.
@@ -8818,7 +8822,25 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         <WorkGraphPanel
           runtimeControl={runtimeControl}
           data={workGraphData}
+          observer={experience?.workgraph?.can_manage === true ? workGraphClaimant?.trim() : undefined}
+          updateWait={canManageWorkGraph && workUpdateOffered && workGraphData.supportsWaitNote === true && workGraphClaimant
+            ? async request => {
+              if (consoleReadOnlyRef.current || teamVisitRef.current !== teamVisit) throw new Error("WorkGraph access changed.");
+              return executeHeadlessCommand(CONSOLE_COMMAND_NAMES.workgraphUpdate,
+                controlWorkbenchTarget("workgraph"), request, { launchDoor: true });
+            } : undefined}
           canManage={canManageWorkGraph}
+          disposition={canManageWorkGraph && dispositionOffered && workGraphData.supportsDisposition === true && workGraphClaimant
+            ? {
+              principal: workGraphClaimant.trim(),
+              send: async request => {
+                if (consoleReadOnlyRef.current || teamVisitRef.current !== teamVisit) {
+                  throw new Error("WorkGraph access changed.");
+                }
+                return executeHeadlessCommand(CONSOLE_COMMAND_NAMES.workgraphDispose,
+                  controlWorkbenchTarget("workgraph"), request, { launchDoor: true });
+              },
+            } : undefined}
           onRefresh={() => requestWorkGraphRead("person")}
           onWantFinished={setWorkGraphWantsFinished}
           onReadMore={() => requestWorkGraphRead("more")}

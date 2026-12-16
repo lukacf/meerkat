@@ -297,6 +297,9 @@ pub(crate) struct ConsoleAuditActor {
     /// or the token.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) login_scope_digest: Option<String>,
+    /// Public credential identifier, never its secret, digest or name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) mcp_token_id: Option<String>,
 }
 
 /// How a console change ended.
@@ -1159,6 +1162,7 @@ mod tests {
                 issuer: Some("https://issuer.example.test".to_string()),
                 subject: Some("sub-1".to_string()),
                 assurance: Some(meerkat_core::ApprovalAssurance::PersonAuthenticated),
+                mcp_token_id: None,
                 login_scope_digest: Some("sha256:00".to_string()),
             },
             method.to_string(),
@@ -1587,6 +1591,7 @@ mod tests {
             ),
             subject: Some("AAAAAAAAAAAAAAAAAAAAAI0123456789abcdefghijk".to_string()),
             assurance: Some(meerkat_core::ApprovalAssurance::PersonAuthenticated),
+            mcp_token_id: None,
             login_scope_digest: Some(format!("sha256:{}", "0".repeat(64))),
         };
         let decided = ConsoleAuditEntry::answered(

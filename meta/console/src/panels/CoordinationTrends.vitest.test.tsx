@@ -128,6 +128,30 @@ describe("Coordination in Today", () => {
     expect(page.container.textContent).toContain("Comparison unavailable");
   });
 
+  it("separates token estimates from measured totals and explains the rates and partial coverage", () => {
+    const usage = {
+      input_tokens: 12_000, cache_read_tokens: 4_000, cache_creation_tokens: 7_000, output_tokens: 1_000,
+      accounting: {
+        provider: "openai", model: "gpt-6.3-astra", convention: "open_ai_input_includes_cached_subset",
+        aggregation: "provider_inclusive_input_total", presented_tokens: 12_000,
+      },
+    };
+    const page = render(drawer(input([
+      frame("earlier", "turn_completed", 45, { usage: { ...usage, cache_creation_tokens: 0 } }),
+      frame("priced", "turn_completed", 2, { usage }),
+      frame("unknown", "turn_completed", 1, {}),
+    ])));
+    expect(columns(page.container, "Est. token cost (USD)")).toEqual(["0.1056 1 of 1 turn", "0.1196–0.1896 1 of 2 turns"]);
+    expect(page.getByRole("link", { name: /OpenAI Standard/ }).getAttribute("href"))
+      .toBe("https://developers.openai.com/api/docs/pricing");
+    expect(page.getByRole("link", { name: /Anthropic/ }).getAttribute("href"))
+      .toBe("https://platform.claude.com/docs/en/about-claude/pricing");
+    expect(page.container.textContent).toContain("15 Dec 2026");
+    expect(page.container.textContent).toContain("cache writes");
+    expect(page.container.textContent).not.toContain("gpt-6.3-astra");
+    expect(page.container.textContent).not.toContain("Charge data is unavailable in this view.");
+  });
+
   it("shows only roster members, rejects duplicate keys and drops a previous selection immediately", () => {
     const read = vi.fn(input([call("s", "send_message", 1), call("d", "shell", 1, "desk/scout")]));
     const agents = [member("scout"), member("desk/scout"), member("ambiguous"), member("ambiguous")];

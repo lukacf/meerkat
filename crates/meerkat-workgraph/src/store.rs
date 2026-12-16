@@ -52,6 +52,7 @@ use tokio::sync::RwLock;
 // code until then.
 #[allow(dead_code)]
 mod attention_weighing;
+pub(crate) mod disposition;
 pub use attention_weighing::{AttentionItemWriteMark, AttentionMarkedWriteError};
 // The host operator's reconciliation of a weighing record: the entry a host
 // calls. It hands the act to the ledger above and decides nothing.
@@ -305,6 +306,18 @@ pub enum AttentionLedgerHostStartOutcome {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait WorkGraphStore: Send + Sync {
     fn kind(&self) -> WorkGraphStoreKind;
+
+    /// Either recover an operator's receipt or check and commit the entire
+    /// group in one write boundary, or read the operator’s bounded history.
+    /// Only newly changed items are returned beside the receipts. A wrapping store must forward this operation.
+    /// A store lacking an atomic implementation refuses it.
+    #[doc(hidden)]
+    async fn work_disposition(
+        &self,
+        _operation: crate::WorkDispositionOperation,
+    ) -> Result<(Vec<crate::WorkDispositionReceipt>, Vec<WorkItem>), WorkGraphError> {
+        Err(unsupported(self.kind()))
+    }
 
     async fn get_store_time_utc(&self) -> Result<DateTime<Utc>, WorkGraphError>;
 
@@ -869,6 +882,17 @@ pub trait WorkGraphStore: Send + Sync {
         _namespace: &WorkNamespace,
         _binding_id: &WorkExecutionBindingId,
     ) -> Result<Option<WorkExecutionBinding>, WorkGraphError> {
+        Err(unsupported(self.kind()))
+    }
+
+    /// Read the original private bind event for this item and binding.
+    /// A missing event returns none. Multiple matches are a store error.
+    /// The service owns disclosure and checks the binding against the event.
+    #[doc(hidden)]
+    async fn execution_bind_event(
+        &self,
+        _binding: &WorkExecutionBinding,
+    ) -> Result<Option<WorkGraphEvent>, WorkGraphError> {
         Err(unsupported(self.kind()))
     }
 
@@ -2678,6 +2702,7 @@ pub(crate) struct MemoryWorkGraphState {
     // Keyed by (realm, namespace, the caller's canonical party key, key).
     pub(crate) order_keys:
         BTreeMap<(String, WorkNamespace, String, WorkAdmissionKey), WorkOrderReceipt>,
+    dispositions: disposition::Receipts,
     pub(crate) order_events: Vec<WorkOrderEvent>,
 }
 
@@ -2991,6 +3016,13 @@ impl MemoryWorkGraphStore {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl WorkGraphStore for MemoryWorkGraphStore {
+    async fn work_disposition(
+        &self,
+        operation: crate::WorkDispositionOperation,
+    ) -> Result<(Vec<crate::WorkDispositionReceipt>, Vec<WorkItem>), WorkGraphError> {
+        self.dispose_in_memory(operation).await
+    }
+
     fn kind(&self) -> WorkGraphStoreKind {
         WorkGraphStoreKind::Memory
     }
@@ -3705,6 +3737,25 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             .execution_bindings
             .get(&execution_binding_key(realm_id, namespace, binding_id))
             .cloned())
+    }
+
+    async fn execution_bind_event(
+        &self,
+        binding: &WorkExecutionBinding,
+    ) -> Result<Option<WorkGraphEvent>, WorkGraphError> {
+        let guard = self.inner.read().await;
+        let mut matches = guard
+            .events
+            .iter()
+            .map(|record| &record.event)
+            .filter(|event| is_bind_event_for(event, binding));
+        let first = matches.next();
+        if matches.next().is_some() {
+            return Err(WorkGraphError::Store(
+                "multiple bind events for one execution".into(),
+            ));
+        }
+        Ok(first.cloned())
     }
 
     async fn get_execution_binding_by_target_run(
@@ -6834,6 +6885,19 @@ fn event_matches_filter(event: &WorkGraphEvent, filter: &WorkGraphEventFilter) -
     true
 }
 
+fn is_bind_event_for(event: &WorkGraphEvent, binding: &WorkExecutionBinding) -> bool {
+    event.kind == WorkGraphEventKind::ExecutionBound
+        && event.realm_id == binding.work_ref.realm_id
+        && event.namespace == binding.work_ref.namespace
+        && event.item_id.as_ref() == Some(&binding.work_ref.item_id)
+        && event
+            .payload
+            .get("execution_binding")
+            .and_then(|record| record.get("binding_id"))
+            .and_then(serde_json::Value::as_str)
+            == Some(binding.binding_id.as_str())
+}
+
 fn is_internal_execution_event(kind: WorkGraphEventKind) -> bool {
     matches!(
         kind,
@@ -7424,6 +7488,13 @@ impl SqliteWorkGraphStore {
 #[cfg(not(target_arch = "wasm32"))]
 #[async_trait]
 impl WorkGraphStore for OnThisThread<'_> {
+    async fn work_disposition(
+        &self,
+        operation: crate::WorkDispositionOperation,
+    ) -> Result<(Vec<crate::WorkDispositionReceipt>, Vec<WorkItem>), WorkGraphError> {
+        self.dispose_in_sqlite(operation)
+    }
+
     fn kind(&self) -> WorkGraphStoreKind {
         WorkGraphStoreKind::Sqlite
     }
@@ -8345,6 +8416,47 @@ impl WorkGraphStore for OnThisThread<'_> {
     ) -> Result<Option<WorkExecutionBinding>, WorkGraphError> {
         self.with_observation(|conn| {
             select_execution_binding(conn, realm_id, namespace, binding_id)
+        })
+    }
+
+    async fn execution_bind_event(
+        &self,
+        binding: &WorkExecutionBinding,
+    ) -> Result<Option<WorkGraphEvent>, WorkGraphError> {
+        self.with_observation(|conn| {
+            let work = &binding.work_ref;
+            // query_one rejects a second match. Restore the sequence the
+            // store assigned and verify the decoded event against the lookup.
+            let found = conn
+                .query_one(
+                    "SELECT seq, event_json FROM workgraph_events
+                 WHERE realm_id = ?1 AND namespace = ?2 AND item_id = ?3
+                   AND event_kind = 'ExecutionBound'
+                   AND json_extract(event_json, '$.payload.execution_binding.binding_id') = ?4
+                 LIMIT 2",
+                    params![
+                        work.realm_id,
+                        work.namespace.as_str(),
+                        work.item_id.as_str(),
+                        binding.binding_id.as_str(),
+                    ],
+                    |row| {
+                        let mut event = row_json::<WorkGraphEvent>(row, 1)?;
+                        event.seq = Some(row.get(0)?);
+                        Ok(event)
+                    },
+                )
+                .optional()
+                .map_err(|err| WorkGraphError::Store(err.to_string()))?;
+            if found
+                .as_ref()
+                .is_some_and(|event| !is_bind_event_for(event, binding))
+            {
+                return Err(WorkGraphError::Store(
+                    "execution bind event disagrees with its stored identity".into(),
+                ));
+            }
+            Ok(found)
         })
     }
 

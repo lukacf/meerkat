@@ -6022,6 +6022,7 @@ item members and, beside them, each target that is set."""
     owner: Optional[WorkItemOwner] = None
     snoozed_until: Optional[str] = None
     terminal_at: Optional[str] = None
+    wait_note: Optional[WorkWaitNote] = None
 
     @classmethod
     def from_wire(cls, value: Any) -> "WorkItemView":
@@ -6054,6 +6055,26 @@ item members and, beside them, each target that is set."""
             terminal_at=(_expect_wire_str(data['terminal_at'], 'WorkItemView.terminal_at') if data.get('terminal_at') is not None else None),
             title=_expect_wire_str(_require_wire_field(data, 'title', 'WorkItemView'), 'WorkItemView.title'),
             updated_at=_expect_wire_str(_require_wire_field(data, 'updated_at', 'WorkItemView'), 'WorkItemView.updated_at'),
+            wait_note=(WorkWaitNote.from_wire(data['wait_note']) if data.get('wait_note') is not None else None),
+        )
+
+
+@dataclass
+class WorkWaitNote:
+    """Operator instructions retained with an item. Neither field changes
+eligibility, proves progress or schedules an automatic wake."""
+    reason: str
+    resume_when: str
+
+    @classmethod
+    def from_wire(cls, value: Any) -> "WorkWaitNote":
+        """Fail-closed wire parser (K21): raises MeerkatError
+        (INVALID_RESPONSE) on missing or mistyped fields.
+        """
+        data = _expect_wire_object(value, 'WorkWaitNote')
+        return cls(
+            reason=_expect_wire_str(_require_wire_field(data, 'reason', 'WorkWaitNote'), 'WorkWaitNote.reason'),
+            resume_when=_expect_wire_str(_require_wire_field(data, 'resume_when', 'WorkWaitNote'), 'WorkWaitNote.resume_when'),
         )
 
 
@@ -6371,6 +6392,17 @@ carries it."""
 
 
 @dataclass
+class WorkDecisionInterpretation:
+    """A participant's reading of a proposal. The answer records who supplied
+this interpretation. It confers no authority and decides nothing."""
+    certainty: WorkDecisionCertainty
+    context: str
+    duration: WorkDecisionDuration
+    quote: str
+    strength: WorkDecisionStrength
+
+
+@dataclass
 class WorkDelegationRead:
     """A piece of work delegated under a responsibility."""
     responsibility: WorkResponsibilityId
@@ -6580,6 +6612,7 @@ class WorkProposalAnswer:
     by: WorkActorRecord
     role: WorkRegisterRole
     text: str
+    interpretation: Optional[WorkDecisionInterpretation] = None
 
 
 @dataclass
@@ -6624,6 +6657,7 @@ class WorkRuling:
     statement: str
     verdict: WorkVerdict
     exceptions: Optional[list[WorkRulingException]] = None
+    reason: Optional[str] = None
     superseded_by: Optional[WorkRulingId] = None
     supersedes: Optional[WorkRulingId] = None
 
@@ -10555,6 +10589,15 @@ WorkRulingState = Literal['operative', 'superseded']
 
 # What a ruling says to its proposal.
 WorkVerdict = Literal['approved', 'rejected']
+
+# How the participant understands the force of the quoted words.
+WorkDecisionStrength = Literal['preference', 'request', 'requirement', 'prohibition', 'permission', 'uncertain']
+
+# The participant's confidence in this interpretation.
+WorkDecisionCertainty = Literal['high', 'medium', 'low']
+
+# How long the participant understands the quoted words to apply.
+WorkDecisionDuration = Literal['once', 'standing', 'unspecified']
 
 # One topic a decision can be about, as the host names it. Core
 # compares topics for equality and never reads a meaning from one.

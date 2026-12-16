@@ -176,7 +176,17 @@ async function graphEvidence(fixture, runId) {
   for (const prerequisite of [review, render]) {
     assert(snapshot.edges.some(edge => edge.kind === "blocks" && edge.from_id === prerequisite.id && edge.to_id === publish.id));
   }
-  assert.deepEqual(snapshot.items, results.get("snapshot").snapshot.items, "host RPC and actual tool result read the same owner state");
+  // The host adds a live operational view to each stored item. The agent's
+  // snapshot contains the stored items alone. Check both against the exact
+  // revisions the agent saw after completing all three items.
+  assert.equal(snapshot.operational, true);
+  assert.deepEqual(snapshot.items, results.get("snapshot").snapshot.items.map(item => ({
+    ...item,
+    operational: {
+      work_ref: { realm_id: item.realm_id, namespace: item.namespace, item_id: item.id },
+      revision: item.revision, state: "terminal", claim: "unclaimed", ready: false, waiting_on: [],
+    },
+  })), "host RPC and actual tool result read the same completed work");
   return { runId, owner, itemIds: { review: review.id, render: render.id, publish: publish.id }, snapshot, calls, results: Object.fromEntries(results), frames };
 }
 

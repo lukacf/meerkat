@@ -1753,3 +1753,64 @@ async fn a_wake_whose_durable_provision_needs_a_new_sign_in_still_breaks_the_mem
     )
     .await;
 }
+
+/// The store's refusal of a member's session scope (a poisoned scope here),
+/// as the session layer hands it on.
+fn store_refuses_the_scope() -> SessionError {
+    SessionError::Store(Box::new(
+        meerkat_runtime::store::RuntimeStoreError::ScopeRefused {
+            scopes: vec![meerkat_runtime::store::RefusedScope::new(
+                "rt:refused",
+                "the store refused a batch",
+            )],
+        },
+    ))
+}
+
+/// A wake whose provision meets a store that refuses the member's session
+/// (its scope is poisoned or quarantined, or the realm is lost) breaks the
+/// member, and the member stays broken once the store answers again: its
+/// later wakes answer the recorded failure and build nothing. A store can
+/// serve a poisoned scope again while the process runs; that does not revive
+/// a member broken meanwhile. Its host does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_whose_durable_provision_meets_a_store_refusal_breaks_the_member_until_its_host_revives_it()
+ {
+    let (resumed, service, member, session) = restarted_with_a_dormant_worker().await;
+    ProvisionFailure::Error(store_refuses_the_scope)
+        .set(&service, &session)
+        .await;
+
+    let first = wake_and_read(&resumed, &service, &member).await;
+    assert!(
+        matches!(&first.answer, Err(MobError::MemberRestoreFailed { .. })),
+        "a store refusal fails the member's restore: {:?}",
+        first.answer
+    );
+    assert_eq!(
+        first.status,
+        crate::runtime::handle::MobMemberStatus::Broken,
+        "the member is broken: {:?}",
+        first.error
+    );
+
+    // The store answers again: the build of the member's session would
+    // succeed now.
+    service.clear_create_session_failure(&session).await;
+    let again = wake_and_read(&resumed, &service, &member).await;
+    assert!(
+        matches!(&again.answer, Err(MobError::MemberRestoreFailed { .. })),
+        "a later wake answers the recorded failure although the store answers again: {:?}",
+        again.answer
+    );
+    assert_eq!(
+        again.status,
+        crate::runtime::handle::MobMemberStatus::Broken,
+        "the member stays broken: {:?}",
+        again.error
+    );
+    assert_eq!(
+        again.creates, first.creates,
+        "the later wake builds nothing: the store is not asked again"
+    );
+}

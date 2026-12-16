@@ -2,30 +2,30 @@
   "schema_version": 1,
   "kind": "forge-release-inputs",
   "guide": {
-    "version": "0.9.24",
-    "core_version": "0.9.24",
-    "meta_source": "55458f7d3dc93eeb3750336ffee2d8166fcd6f44",
-    "core_source": "55458f7d3dc93eeb3750336ffee2d8166fcd6f44"
+    "version": "0.9.25",
+    "core_version": "0.9.25",
+    "meta_source": "5f59ebccb234ac83f938866111be496748944a96",
+    "core_source": "5f59ebccb234ac83f938866111be496748944a96"
   },
   "targets": {
     "linux-x86_64": {
       "files": {
         "guide/rpc_gateway": {
-          "url": "https://github.com/lukacf/meerkat/releases/download/meta-v0.9.24/meta-rpc-gateway-0.9.24-x86_64-unknown-linux-gnu.tar.gz",
-          "archive_size": 145804674,
-          "archive_sha256": "5da3b608789d5555498f612c55d7b447ec2900beedf19614a7d5d00830c07357",
+          "url": "https://github.com/lukacf/meerkat/releases/download/meta-v0.9.25/meta-rpc-gateway-0.9.25-x86_64-unknown-linux-gnu.tar.gz",
+          "archive_size": 145991002,
+          "archive_sha256": "4afac7c8a604e9bf33a3d0ef8a2afc1d8accf90e02ace3e940851c9f0ccd0d8c",
           "member": "rpc_gateway",
-          "size": 639359800,
-          "sha256": "de7eac31e5808e5d0ad73cd01921d1ccbf8b7eb9cf75a2c555a264c44f439e9a"
+          "size": 639794016,
+          "sha256": "bbdb70f73748d35258714b5b48aca24bac7450ee22654d61dcaff5a5ca511c53"
         },
-        "guide/meerkat_meta-0.9.24-py3-none-any.whl": {
-          "url": "https://files.pythonhosted.org/packages/39/e8/92b8292a48b52de5bccd2380f6331f69a3186800f964577391d21bf32fe9/meerkat_meta-0.9.24-py3-none-any.whl",
-          "size": 346586,
-          "sha256": "e6f4ed870b0b24078739e3c5bf6348e93e65cf57be3a295d981cd7e9628c039a"
+        "guide/meerkat_meta-0.9.25-py3-none-any.whl": {
+          "url": "https://files.pythonhosted.org/packages/83/c9/c612a771817d96df77976c3066bab515f56360e8946ae80ce0ba41f32094/meerkat_meta-0.9.25-py3-none-any.whl",
+          "size": 347025,
+          "sha256": "34b88b7d4d8b6266ec3d70c8b82fa4d9642d3850aafbed48fcd6fb4d7d19a8ab"
         }
       },
       "gateway": "guide/rpc_gateway",
-      "guide_sdk": "guide/meerkat_meta-0.9.24-py3-none-any.whl",
+      "guide_sdk": "guide/meerkat_meta-0.9.25-py3-none-any.whl",
       "selection": null,
       "paths": null
     }

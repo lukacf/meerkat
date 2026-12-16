@@ -4390,6 +4390,12 @@ export interface WorkItemView {
   terminal_at?: string | null;
   title: string;
   updated_at: string;
+  wait_note?: WorkWaitNote | null;
+}
+
+export interface WorkWaitNote {
+  reason: string;
+  resume_when: string;
 }
 
 export interface WorkOrderErrorData {
@@ -4550,6 +4556,14 @@ export interface WorkDecisionGrant {
   source: WorkGrantSource;
 }
 
+export interface WorkDecisionInterpretation {
+  certainty: WorkDecisionCertainty;
+  context: string;
+  duration: WorkDecisionDuration;
+  quote: string;
+  strength: WorkDecisionStrength;
+}
+
 export interface WorkDelegationRead {
   responsibility: WorkResponsibilityId;
   responsible: WorkOrderParty;
@@ -4634,6 +4648,7 @@ export interface WorkProposal {
 export interface WorkProposalAnswer {
   at: string;
   by: WorkActorRecord;
+  interpretation?: WorkDecisionInterpretation | null;
   role: WorkRegisterRole;
   text: string;
 }
@@ -4668,6 +4683,7 @@ export interface WorkRuling {
   grant: WorkDecisionGrant;
   id: WorkRulingId;
   proposal: WorkProposalId;
+  reason?: string | null;
   responsibility: WorkResponsibilityId;
   ruled_at: string;
   scope: WorkDecisionScope;
@@ -6689,6 +6705,12 @@ export type WorkRulingState = "operative" | "superseded";
 
 export type WorkVerdict = "approved" | "rejected";
 
+export type WorkDecisionStrength = "preference" | "request" | "requirement" | "prohibition" | "permission" | "uncertain";
+
+export type WorkDecisionCertainty = "high" | "medium" | "low";
+
+export type WorkDecisionDuration = "once" | "standing" | "unspecified";
+
 export type WorkDecisionTopic = string;
 
 export type WorkDecisionScope = WorkDecisionTopic[];
@@ -6744,6 +6766,12 @@ export const WORK_PROPOSAL_STATES = ["open", "ruled"] as const;
 export const WORK_RULING_STATES = ["operative", "superseded"] as const;
 
 export const WORK_VERDICTS = ["approved", "rejected"] as const;
+
+export const WORK_DECISION_STRENGTHS = ["preference", "request", "requirement", "prohibition", "permission", "uncertain"] as const;
+
+export const WORK_DECISION_CERTAINTIES = ["high", "medium", "low"] as const;
+
+export const WORK_DECISION_DURATIONS = ["once", "standing", "unspecified"] as const;
 
 export const WORK_REGISTER_REFUSAL_CODES = ["actor_required", "responsibility_not_found", "responsibility_exists", "work_not_held", "not_a_child", "not_responsible", "participant_not_seated", "participant_exists", "proposal_not_found", "proposal_not_open", "not_the_decider", "outside_decider_scope", "work_not_under_responsibility", "ruling_not_operative", "stale_register_version", "not_the_successor", "authority_not_live", "authority_not_known", "replacement_too_narrow"] as const;
 export type WorkRegisterRefusalCode = typeof WORK_REGISTER_REFUSAL_CODES[number];
@@ -9949,6 +9977,16 @@ export function parseWorkItemView(value: unknown): WorkItemView {
     ...(data["terminal_at"] === undefined || data["terminal_at"] === null ? {} : { terminal_at: expectWireString(data["terminal_at"], "WorkItemView.terminal_at") }),
     title: expectWireString(requireWireField(data, "title", "WorkItemView"), "WorkItemView.title"),
     updated_at: expectWireString(requireWireField(data, "updated_at", "WorkItemView"), "WorkItemView.updated_at"),
+    ...(data["wait_note"] === undefined || data["wait_note"] === null ? {} : { wait_note: parseWorkWaitNote(data["wait_note"]) }),
+  };
+}
+
+/** Fail-closed wire parser for WorkWaitNote (K21): throws MeerkatError(INVALID_RESPONSE). */
+export function parseWorkWaitNote(value: unknown): WorkWaitNote {
+  const data = expectWireObject(value, "WorkWaitNote");
+  return {
+    reason: expectWireString(requireWireField(data, "reason", "WorkWaitNote"), "WorkWaitNote.reason"),
+    resume_when: expectWireString(requireWireField(data, "resume_when", "WorkWaitNote"), "WorkWaitNote.resume_when"),
   };
 }
 

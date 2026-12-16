@@ -4,8 +4,8 @@ import type { ConsoleAgent } from "../types";
 import { agentDisplayTitle } from "../lib/agents";
 import { instructionOutcomeWords, refusalSentence } from "../lib/identity-changes";
 import {
-  applyInstructions, CHANGED, editableTeam, previewInstructions, targetChanged,
-  type TeamResult, type TeamReview, type TeamTarget,
+  applyTeamChange, CHANGED, editableTeam, previewTeamChange, targetChanged,
+  teamProposal, type TeamResult, type TeamReview, type TeamSettings, type TeamTarget,
 } from "../lib/team-instructions";
 import type { IdentityChangesApi } from "../lib/use-identity-changes";
 import { InstructionVerification } from "./InstructionVerification";
@@ -44,6 +44,90 @@ function Result({ result, api }: { result: TeamResult; api: IdentityChangesApi }
   }
 }
 
+function Settings({ settings, onChange, draft }: {
+  settings: TeamSettings; onChange: (value: TeamSettings) => void; draft: boolean;
+}) {
+  return (
+    <>
+      <label className="identity-form__field">
+        <span className="identity-form__label">Display group</span>
+        <input className="cc-input" aria-label="Display group" readOnly={!draft} disabled={settings.clearGroup}
+          value={settings.group ?? ""} onChange={(event) => onChange({ ...settings, group: event.currentTarget.value })} />
+      </label>
+      <label className="identity-form__option">
+        <input type="checkbox" checked={!!settings.clearGroup} disabled={!draft}
+          onChange={(event) => onChange({ ...settings, clearGroup: event.currentTarget.checked, group: "" })} />
+        Clear the display group
+      </label>
+      <label className="identity-form__field">
+        <span className="identity-form__label">Replacement context (JSON)</span>
+        <textarea className="cc-input identity-form__code" aria-label="Replacement context (JSON)" rows={3}
+          readOnly={!draft} value={settings.context ?? ""}
+          onChange={(event) => onChange({ ...settings, context: event.currentTarget.value })} />
+        <span className="identity-form__hint">
+          A JSON object replaces the whole saved context. Existing sessions keep their current context.
+        </span>
+      </label>
+      <details open={!draft && !!(settings.profile || settings.runtimeMode) || undefined}>
+        <summary>Preview profile and runtime changes</summary>
+        <p className="identity-form__hint">
+          If either change would replace a member’s setup, that member’s entire update is deferred.
+        </p>
+        <label className="identity-form__field">
+          <span className="identity-form__label">Profile</span>
+          <input className="cc-input" aria-label="Profile" readOnly={!draft} value={settings.profile ?? ""}
+            onChange={(event) => onChange({ ...settings, profile: event.currentTarget.value })} />
+        </label>
+        <label className="identity-form__field">
+          <span className="identity-form__label">Runtime mode</span>
+          <select className="cc-input" aria-label="Runtime mode" disabled={!draft} value={settings.runtimeMode ?? ""}
+            onChange={(event) => onChange({ ...settings, runtimeMode: event.currentTarget.value as TeamSettings["runtimeMode"] })}>
+            <option value="">Keep current mode</option>
+            <option value="turn_driven">Turn driven</option>
+            <option value="autonomous_host">Autonomous host</option>
+          </select>
+        </label>
+      </details>
+    </>
+  );
+}
+
+function ReviewFields({ row }: { row: Extract<TeamReview, { kind: "ready" | "deferred" }> }) {
+  const { record, request: { set } } = row;
+  return (
+    <div className="identity-form__field">
+      <span className="identity-form__label">
+        {set.instructions ? "Current instructions" : "Current record"}
+        {record.specRevision !== undefined ? ` · revision ${record.specRevision}` : ""}
+      </span>
+      {set.instructions && (record.instructions.length ? record.instructions.map((section, index) => (
+        <textarea className="cc-input" readOnly key={index} rows={3} value={section}
+          aria-label={`${row.name} current instructions, section ${index + 1}`} />
+      )) : <span className="identity-form__hint">No instructions recorded.</span>)}
+      {(set.presentation_group || set.clear_presentation_group) && (
+        <span>Display group · {record.presentationGroup ?? "None"} → <strong>{set.presentation_group ?? "None"}</strong></span>
+      )}
+      {set.context && (
+        <>
+          <span>Current context</span>
+          <textarea className="cc-input identity-form__code" readOnly rows={3} aria-label={`${row.name} current context`}
+            value={record.context === undefined ? "None" : JSON.stringify(record.context, null, 2)} />
+          <span>Proposed context</span>
+          <textarea className="cc-input identity-form__code" readOnly rows={3} aria-label={`${row.name} proposed context`}
+            value={JSON.stringify(set.context, null, 2)} />
+        </>
+      )}
+      {set.profile && <span>Profile · {record.profile || "Unknown"} → {set.profile}</span>}
+      {set.runtime_mode_override && (
+        <span>Runtime mode · {record.runtimeMode ?? "From profile"} → {set.runtime_mode_override}</span>
+      )}
+      <StatusPill tone={row.plan === "require_approval" ? "warn" : "ok"}>
+        {row.plan === "require_approval" ? "Needs approval" : row.plan === "notify" ? "Allowed with notification" : "Allowed"}
+      </StatusPill>
+    </div>
+  );
+}
+
 type Step = "draft" | "previewing" | "review" | "applying" | "results";
 
 function toggle(names: string[], name: string): string[] {
@@ -61,6 +145,9 @@ export function TeamInstructions({ api, agents, onClose }: {
   const [step, setStep] = React.useState<Step>("draft");
   const [selected, setSelected] = React.useState<string[]>([]);
   const [text, setText] = React.useState("");
+  const [settings, setSettings] = React.useState<TeamSettings>({});
+  const proposal = React.useMemo(() => teamProposal(text, settings), [text, settings]);
+  const canPreview = "set" in proposal && Object.keys(proposal.set).length > 0;
   const [reviews, setReviews] = React.useState<TeamReview[]>([]);
   const [checked, setChecked] = React.useState<string[]>([]);
   const [results, setResults] = React.useState(new Map<string, TeamResult>());
@@ -91,7 +178,7 @@ export function TeamInstructions({ api, agents, onClose }: {
   );
 
   const preview = async () => {
-    if (busy.current || step !== "draft" || !api.team || !selectedNow.length || !text.trim()) return;
+    if (busy.current || step !== "draft" || !api.team || !selectedNow.length || !canPreview) return;
     busy.current = true;
     const team = api.team;
     setStep("previewing");
@@ -102,7 +189,7 @@ export function TeamInstructions({ api, agents, onClose }: {
     }));
     for (const target of targets.current) {
       if (!mounted.current) return;
-      const review = await previewInstructions(target, text, team, () => current(target));
+      const review = await previewTeamChange(target, text, team, () => current(target), settings);
       if (!mounted.current) return;
       setReviews((rows) => [...rows, review]);
     }
@@ -122,7 +209,7 @@ export function TeamInstructions({ api, agents, onClose }: {
       if (!mounted.current) return;
       if (row.kind !== "ready") continue;
       const result: TeamResult = ready.includes(row)
-        ? await applyInstructions(row, live.current.api, () => current(row))
+        ? await applyTeamChange(row, live.current.api, () => current(row))
         : stale.has(row.name) ? { kind: "blocked", reason: CHANGED } : { kind: "skipped" };
       if (!mounted.current) return;
       setResults((previous) => new Map(previous).set(row.name, result));
@@ -172,16 +259,19 @@ export function TeamInstructions({ api, agents, onClose }: {
           </div>
         </div>
       ) : null}
+      <p className="identity-form__hint">Leave fields blank to keep each member’s settings. The gateway judges each change separately.</p>
       <label className="identity-form__field">
         <span className="identity-form__label">Replacement instructions</span>
         <textarea className="cc-input" aria-label="Replacement instructions" rows={5} readOnly={!draft}
           value={text} onChange={(event) => setText(event.currentTarget.value)} />
         <span className="identity-form__hint">
-          This replaces all instruction sections with one. Each change is independent and may require approval.
+          New text replaces all instruction sections with one. A run in progress keeps its instructions.
         </span>
       </label>
+      <Settings settings={settings} onChange={setSettings} draft={draft} />
+      {"error" in proposal && <Notice tone="crit">{proposal.error}</Notice>}
       {draft ? (
-        <Button size="sm" variant="primary" disabled={!selectedNow.length || !text.trim()} onClick={preview}>
+        <Button size="sm" variant="primary" disabled={!selectedNow.length || !canPreview} onClick={preview}>
           Preview changes
         </Button>
       ) : null}
@@ -209,25 +299,17 @@ export function TeamInstructions({ api, agents, onClose }: {
                 : row.kind === "blocked" ? <Notice tone="crit">{row.reason}</Notice>
                 : (
                   <>
-                    {row.kind === "ready" && !result && !changed ? (
+                    {row.kind === "deferred" ? (
+                      <Notice tone="warn">Deferred. A profile or runtime change would replace this member’s setup. Nothing will be sent for this member.</Notice>
+                    ) : null}
+                    {(row.kind === "ready" || row.kind === "deferred") && !result && !changed ? (
                       <>
-                        <div className="identity-form__field">
-                          <span className="identity-form__label">
-                            Current instructions{row.record.specRevision !== undefined ? ` · revision ${row.record.specRevision}` : ""}
-                          </span>
-                          {row.record.instructions.length ? row.record.instructions.map((section, index) => (
-                            <textarea className="cc-input" readOnly key={index} rows={3} value={section}
-                              aria-label={`${row.name} current instructions, section ${index + 1}`} />
-                          )) : <span className="identity-form__hint">No instructions recorded.</span>}
-                        </div>
-                        <StatusPill tone={row.plan === "require_approval" ? "warn" : "ok"}>
-                          {row.plan === "require_approval" ? "Needs approval" : row.plan === "notify" ? "Allowed with notification" : "Allowed"}
-                        </StatusPill>
-                        {step === "review" ? (
+                        <ReviewFields row={row} />
+                        {step === "review" && row.kind === "ready" ? (
                           <label className="identity-form__option">
                             <input type="checkbox" checked={checked.includes(row.name)} onChange={() => setChecked(toggle(checked, row.name))}
                               data-testid={`team-reviewed:${row.name}`} />
-                            I reviewed this replacement for {row.name}
+                            I reviewed this change for {row.name}
                           </label>
                         ) : null}
                       </>
@@ -237,7 +319,7 @@ export function TeamInstructions({ api, agents, onClose }: {
                     {verify && (
                       <InstructionVerification api={api} agent={agent} record={row.record}
                         saved={saved} original={row.original} originalWork={row.originalWork}
-                        expectedInstructions={saved || row.kind === "same" ? [text] : undefined} refresh={refresh} />
+                        expectedSet={(saved || row.kind === "same") && "set" in proposal ? proposal.set : undefined} refresh={refresh} />
                     )}
                   </>
                 )}

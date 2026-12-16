@@ -598,7 +598,72 @@ section() { printf '==================== Test output for //:e2e_smoke_turbo_s_s%
 
 : > "$work/green.log"
 [[ "$(run_verdict "$work/green.log" 0)" == 0 ]] || fail "a clean run was not GREEN"
-[[ "$(run_verdict "$work/green.log" 1)" == 1 ]] || fail "a Bazel failure without test output was not RED"
+[[ "$(run_verdict "$work/green.log" 1)" == 1 ]] || fail "a Bazel failure without test output did not fail the gate"
+unfinished="$(python3 "$verdict" "$work/green.log" 1 || true)"
+[[ "$unfinished" == *'BUILD/INFRASTRUCTURE NOT FINISHED'* && "$unfinished" != *RED* ]] \
+  || fail "an unfinished build was assigned a scenario verdict"
+
+# Execute the workflow's actual shell blocks with a stand-in launcher. The
+# build's exit (including timeout 124) must survive logging, and its separate
+# report must never manufacture a failed scenario. No provider or Bazel runs.
+workflow_run() {
+  awk -v id="$1" '
+    $0 == "        id: " id { step = 1; next }
+    step && /^      - / { exit }
+    step && /^        run: \|/ { run = 1; next }
+    run && /^          / { print substr($0, 11); next }
+    run { exit }
+  ' "$workflow"
+}
+fixture="$work/workflow"
+mkdir -p "$fixture/scripts" "$fixture/out/live-gate"
+cp "$verdict" "$fixture/scripts/live-gate-verdict"
+cat > "$fixture/scripts/buildbuddy-dev" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$RUNNER_TEMP/argv"
+printf 'ordinary build output\nAPI_KEY=fixture-only\nBearer fixture-only\n'
+exit "${FIXTURE_EXIT:-0}"
+SH
+chmod +x "$fixture/scripts/buildbuddy-dev"
+for step in build build_report scenarios; do
+  workflow_run "$step" > "$fixture/$step.sh"
+  [[ -s "$fixture/$step.sh" ]] || fail "missing workflow run block: $step"
+done
+run_workflow_block() {
+  (cd "$fixture" && env -i PATH="$PATH" RUNNER_TEMP="$fixture/out" \
+    GITHUB_STEP_SUMMARY="$fixture/summary" "$@" \
+    bash --noprofile --norc -eo pipefail "$fixture/$workflow_step.sh")
+}
+workflow_step=build
+for expected in 0 1 124; do
+  actual=0
+  run_workflow_block FIXTURE_EXIT="$expected" > "$fixture/output" 2>&1 || actual=$?
+  [[ "$actual" == "$expected" ]] || fail "build exit $expected became $actual"
+  [[ "$(head -n 1 "$fixture/out/argv")" == e2e-smoke-turbo-s-build ]] \
+    || fail "build step did not use the build-only cohort"
+  [[ "$(wc -l < "$fixture/out/argv" | tr -d ' ')" == 12 ]] || fail "build cohort changed"
+  ! grep -Eq 'API_KEY|Bearer' "$fixture/out/live-gate/build.log" || fail "build log leaked fixture credentials"
+done
+cp "$fixture/out/argv" "$fixture/build-argv"
+workflow_step=build_report
+for outcome in failure cancelled skipped; do
+  run_workflow_block BUILD_OUTCOME="$outcome" > "$fixture/output" 2>&1 \
+    || fail "build outcome $outcome could not be reported"
+  grep -q "BUILD NOT FINISHED ($outcome); scenarios NOT RUN; no scenario verdict" "$fixture/output" \
+    || fail "build outcome $outcome was not distinguished from a scenario failure"
+  ! grep -q RED "$fixture/output" || fail "build outcome $outcome was reported as RED"
+done
+workflow_step=scenarios
+run_workflow_block OPENAI_API_KEY=fixture-only > "$fixture/output" 2>&1 \
+  || fail "successful scenario workflow block failed"
+[[ "$(head -n 1 "$fixture/out/argv")" == e2e-smoke-turbo-s ]] || fail "scenario launcher changed"
+[[ "$(tail -n 1 "$fixture/out/argv")" == --check_up_to_date ]] || fail "scenario phase can rebuild artifacts"
+sed '1d' "$fixture/build-argv" > "$fixture/build-targets"
+sed '1d;$d' "$fixture/out/argv" > "$fixture/test-targets"
+cmp -s "$fixture/build-targets" "$fixture/test-targets" || fail "build and scenario cohorts differ"
+for scenario in 97 98 99 100 101 102 103 104 105 106 107; do
+  grep -qxF "//:e2e_smoke_turbo_s_s${scenario}" "$fixture/test-targets" || fail "missing scenario S${scenario}"
+done
 section 104 "GPT_LIVE_VERDICT scenario=S104 verdict=provider_degraded exchange=e2" > "$work/void.log"
 [[ "$(run_verdict "$work/void.log" 3)" == 3 ]] || fail "a provider-degraded-only run was not VOID"
 { section 104 "GPT_LIVE_VERDICT scenario=S104 verdict=provider_degraded exchange=e2"; section 101 "S101 deterministic checks failed"; } > "$work/red.log"

@@ -523,7 +523,9 @@ Use the revision from a fresh read as `expected_revision` for changes.
 The default mode, `pursue`, keeps the original target.
 
 For execution and waits, inspect `items[].operational` on the snapshot.
-An active claim alone does not mean work is running. If `supports_wait_note`
+An active claim alone does not mean work is running. The gateway reports
+a blocker's ID only when both items are visible on the same page. An
+empty `waiting_on` list alone does not establish readiness. If `supports_wait_note`
 is true, `meta_block_work` accepts a `wait_note` with `reason` and
 `resume_when`. Use `meta_update_work` to replace it with
 `{"op":"set","value":{"reason":"Awaiting review","resume_when":"Review lands"}}`

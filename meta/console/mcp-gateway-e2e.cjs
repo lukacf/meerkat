@@ -307,7 +307,13 @@ async function operations(call, fixture, tools) {
   assert.equal(snapshot.supports_wait_note, true);
   const next = await call("meta_work_snapshot", { labels: ["sdk"], limit: 1, cursor: snapshot.next_cursor });
   assert.notEqual(next.items[0].id, snapshot.items[0].id);
-  const waiting = [snapshot.items[0], next.items[0]].find(item => item.id === second.id);
+  // The graph keeps a blocker's identity out of a page that doesn't
+  // include it. Read both endpoints together before diagnosing the wait.
+  const alone = [snapshot.items[0], next.items[0]].find(item => item.id === second.id);
+  assert.equal(alone.operational.ready, false);
+  assert.ok(!alone.operational.waiting_on.some(reason => reason.item_id === first.id));
+  const together = await call("meta_work_snapshot", { labels: ["sdk"], limit: 2 });
+  const waiting = together.items.find(item => item.id === second.id);
   assert.ok(waiting.operational.waiting_on.some(reason =>
     reason.kind === "unresolved_blocker" && reason.item_id === first.id));
   const atRevision = item => ({ id: item.id, expected_revision: item.revision });

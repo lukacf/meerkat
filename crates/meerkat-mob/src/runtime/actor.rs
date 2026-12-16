@@ -721,14 +721,23 @@ pub(crate) enum SessionStoreFailureClass {
     /// degraded, an internal store fault, or a source that is not a session
     /// store error.
     Unavailable,
-    /// The store refuses the session now: a host store whose scope of the
-    /// session is poisoned or quarantined, or whose realm is lost (a runtime
-    /// store's `ScopeRefused` or `RealmRefused`). Asking again in place does
-    /// not lift it (the store recovers a poisoned scope at a later call, once
-    /// its writer holds the fence again; a quarantined scope and a lost realm
-    /// stay refused until the realm is reopened), so it is never retried as
-    /// an outage. It answers the read it was given for and no later one: a
-    /// later status read asks the store again.
+    /// The store refuses the session now for a poisoned scope and for no
+    /// other cause: a host store's `ScopeRefused` whose every scope is
+    /// poisoned, by the store's own answer
+    /// (`RuntimeStoreError::is_poisoned_scope_refusal`). The store serves a
+    /// poisoned scope again at a later call, once its writer holds the fence
+    /// again, so a restore that meets this refusal is retried
+    /// (`session_error_is_retryable`): its member stays Dormant, not Broken.
+    /// A status read reads it as it reads every refusal of the store, and
+    /// asks the store again at the next read.
+    PoisonedScope,
+    /// The store refuses the session until its realm is reopened: a host
+    /// store whose scope of the session is quarantined, a stale handle's
+    /// scope, a lost realm, or a refusal that names such a scope beside a
+    /// poisoned one (a runtime store's `ScopeRefused` or `RealmRefused` that
+    /// is not [`Self::PoisonedScope`]). Asking again does not lift it, so it
+    /// is never retried. It answers the read it was given for and no later
+    /// one: a later status read asks the store again.
     RefusedUntilReopen,
 }
 
@@ -740,14 +749,18 @@ pub(crate) fn session_store_failure_class(
     use meerkat_core::SessionStoreError;
 
     // A runtime store read a host store realm answers through: stored data
-    // that does not decode is malformed; a refusal of the store (a poisoned
-    // or quarantined scope, a lost realm) is its own class; any other (a
-    // store that could not serve now included) is unavailable, as an unknown
-    // source is.
+    // that does not decode is malformed; a refusal of the store has a class
+    // of its own, by what lifts it (a poisoned scope alone, which the store
+    // serves again later; any other refusal, which lasts until the realm is
+    // reopened); any other (a store that could not serve now included) is
+    // unavailable, as an unknown source is.
     if let Some(runtime) = source.downcast_ref::<meerkat_runtime::store::RuntimeStoreError>() {
         return match runtime {
             meerkat_runtime::store::RuntimeStoreError::Corrupt(_) => {
                 SessionStoreFailureClass::Malformed
+            }
+            refusal if refusal.is_poisoned_scope_refusal() => {
+                SessionStoreFailureClass::PoisonedScope
             }
             refusal if refusal.is_refused_until_reopen() => {
                 SessionStoreFailureClass::RefusedUntilReopen
@@ -775,8 +788,9 @@ pub(crate) fn session_store_failure_class(
     }
 }
 
-/// The store's refusal of a session read that asking again in place does not
-/// lift ([`SessionStoreFailureClass::RefusedUntilReopen`]), carried as the
+/// The store's refusal of a session read (either class of refusal,
+/// [`SessionStoreFailureClass::PoisonedScope`] or
+/// [`SessionStoreFailureClass::RefusedUntilReopen`]), carried as the
 /// boxed source of a [`meerkat_core::service::SessionError::Store`].
 pub(crate) fn store_refusal_of(
     error: &meerkat_core::service::SessionError,
@@ -799,7 +813,8 @@ pub(crate) fn store_refusal_of(
 /// failure is read through [`session_store_failure_class`]: only a malformed
 /// persisted state is permanent here, and the identity machine reads a
 /// missing or refusing one again on its retry. A refusal of the store
-/// ([`SessionStoreFailureClass::RefusedUntilReopen`]) is unavailable to the
+/// ([`SessionStoreFailureClass::PoisonedScope`] or
+/// [`SessionStoreFailureClass::RefusedUntilReopen`]) is unavailable to the
 /// identity machine, the observation it got before the refusal was typed:
 /// what the identity machine decides of it is its own, and this
 /// classification leaves its inputs unchanged.
@@ -819,6 +834,7 @@ fn identity_session_load_error_class(
             SessionStoreFailureClass::Malformed => IdentitySessionLoadErrorClass::Malformed,
             SessionStoreFailureClass::Refused
             | SessionStoreFailureClass::Unavailable
+            | SessionStoreFailureClass::PoisonedScope
             | SessionStoreFailureClass::RefusedUntilReopen => {
                 IdentitySessionLoadErrorClass::Unavailable
             }
@@ -16657,6 +16673,20 @@ impl MobActor {
             .transpose()
     }
 
+    /// The store served a restore of `identity`'s session: drop the mark a
+    /// refusal of that session left, with the one line that says the store
+    /// serves it again ([`member_status_lane::note_store_serves_session`]).
+    #[cfg(feature = "runtime-adapter")]
+    pub(in crate::runtime) fn note_store_served_member(&self, identity: &AgentIdentity) {
+        if let Ok(Some(session_id)) = self.machine_bridge_session_id_for_identity(identity) {
+            member_status_lane::note_store_serves_session(
+                &self.member_status_view_reads,
+                identity,
+                &session_id,
+            );
+        }
+    }
+
     fn project_member_ref_session_binding(
         member_ref: &MemberRef,
         current_bridge_session_id: Option<SessionId>,
@@ -16859,14 +16889,23 @@ impl MobActor {
                 output_preview,
                 tokens_used,
             } => {
-                // The store answered: a refusal that follows is logged again.
-                view_reads.clear_refusal_mark(session_id);
+                // The store answered: a refusal that was logged has ended,
+                // which one line says, and one that follows is logged again.
+                member_status_lane::note_store_serves_session(
+                    view_reads,
+                    &agent_identity,
+                    session_id,
+                );
                 observation.output_preview = output_preview;
                 observation.tokens_used = tokens_used;
             }
             MemberStatusSessionViewRead::Absent { genuinely_absent } => {
                 // The store answered (the session has no view): as above.
-                view_reads.clear_refusal_mark(session_id);
+                member_status_lane::note_store_serves_session(
+                    view_reads,
+                    &agent_identity,
+                    session_id,
+                );
                 observation.genuinely_absent = genuinely_absent;
                 observation.preview_unavailable =
                     Some(super::handle::MemberPreviewUnavailable::SessionAbsent);
@@ -16878,8 +16917,11 @@ impl MobActor {
             }
             MemberStatusSessionViewRead::StoreRefused(refusal) => {
                 // The refusal answers this read alone. It is logged once for
-                // the session and target, not once per read.
-                if view_reads.mark_refusal_logged(session_id, target) {
+                // the session and the member's binding, not once per read.
+                if view_reads.mark_refusal_logged(
+                    session_id,
+                    member_status_lane::RefusalLoggedFor::of_target(target),
+                ) {
                     tracing::warn!(
                         %agent_identity,
                         bridge_session_id = %session_id,

@@ -4103,6 +4103,31 @@ fn persistent_session_resume_verdict(
     }
 }
 
+/// The error a failed read of a session's resume observation answers. A
+/// refusal of the store
+/// ([`meerkat_runtime::store::RuntimeStoreError::is_refused_until_reopen`]:
+/// a poisoned scope, a quarantined scope, a lost realm, and a call through
+/// a handle of an earlier writer generation) keeps its typed store error
+/// (`SessionError::Store`), as the session service's committed reads keep
+/// it: the mob asks the store's own predicates which refusal it is, retries
+/// a restore for a poisoned scope and fails the member for the others. The
+/// read goes through the store the session service was built with, not
+/// through a registration's handle of a writer generation. Every other
+/// failure is the internal agent error it was.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn resume_observation_read_error(
+    session_id: &SessionId,
+    error: meerkat_runtime::store::RuntimeStoreError,
+) -> SessionError {
+    if error.is_refused_until_reopen() {
+        SessionError::Store(Box::new(error))
+    } else {
+        SessionError::Agent(meerkat_core::error::AgentError::InternalError(format!(
+            "failed to atomically observe resume authority for session '{session_id}': {error}"
+        )))
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[async_trait::async_trait]
 impl<B> MobSessionService for meerkat_session::PersistentSessionService<B>
@@ -4629,11 +4654,7 @@ where
             .runtime_store()
             .load_session_resume_observation(&runtime_id)
             .await
-            .map_err(|error| {
-                SessionError::Agent(meerkat_core::error::AgentError::InternalError(format!(
-                    "failed to atomically observe resume authority for session '{session_id}': {error}"
-                )))
-            })?;
+            .map_err(|error| resume_observation_read_error(session_id, error))?;
         Ok(SessionResumeAuthority {
             observation: Some(observation),
         })

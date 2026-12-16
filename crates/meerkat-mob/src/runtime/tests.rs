@@ -69,6 +69,8 @@ mod parallel_resume_restore;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod peer_input_ended_unrun;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod poisoned_scope_real_realm_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod poisoned_scope_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod profile_web_search_rows;
@@ -2582,6 +2584,9 @@ struct MockSessionService {
     /// Sessions whose metadata-only read finds the persisted state malformed
     /// (a typed `SessionStoreError::Serialization`).
     malformed_metadata_reads_for: std::sync::Mutex<HashSet<SessionId>>,
+    /// Sessions whose metadata-only read the store refuses, with the error
+    /// each refusal answers (built per read: a session error is not `Clone`).
+    metadata_read_refusals_for: std::sync::Mutex<HashMap<SessionId, StatusViewRefusal>>,
     load_persisted_session_in_flight: AtomicU64,
     load_persisted_session_max_in_flight: AtomicU64,
     create_session_in_flight: AtomicU64,
@@ -2976,6 +2981,7 @@ impl MockSessionService {
             durable_head_status_views: AtomicBool::new(false),
             metadata_read_failures_for: Default::default(),
             malformed_metadata_reads_for: Default::default(),
+            metadata_read_refusals_for: Default::default(),
             load_persisted_session_in_flight: AtomicU64::new(0),
             load_persisted_session_max_in_flight: AtomicU64::new(0),
             create_session_in_flight: AtomicU64::new(0),
@@ -4335,6 +4341,38 @@ impl MockSessionService {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(session_id);
+    }
+
+    /// Make every metadata-only read of `session_id` refuse with the error
+    /// `refusal` builds, as a store refuses a read of a session whose scope
+    /// it refuses, until
+    /// [`Self::answer_persisted_session_metadata_reads_for`].
+    #[cfg_attr(
+        any(not(feature = "runtime-adapter"), target_arch = "wasm32"),
+        allow(dead_code)
+    )]
+    fn refuse_persisted_session_metadata_reads_for(
+        &self,
+        session_id: &SessionId,
+        refusal: impl Fn() -> SessionError + Send + Sync + 'static,
+    ) {
+        self.metadata_read_refusals_for
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(session_id.clone(), Arc::new(refusal));
+    }
+
+    /// Let metadata-only reads of `session_id` answer again after
+    /// [`Self::refuse_persisted_session_metadata_reads_for`].
+    #[cfg_attr(
+        any(not(feature = "runtime-adapter"), target_arch = "wasm32"),
+        allow(dead_code)
+    )]
+    fn answer_persisted_session_metadata_reads_for(&self, session_id: &SessionId) {
+        self.metadata_read_refusals_for
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(session_id);
     }
 
     fn persisted_session_metadata_reads_for(&self, session_id: &SessionId) -> u64 {
@@ -6271,6 +6309,15 @@ impl MockSessionService {
                     "mock malformed session metadata".to_string(),
                 ),
             )));
+        }
+        let refusal = self
+            .metadata_read_refusals_for
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(session_id)
+            .cloned();
+        if let Some(refusal) = refusal {
+            return Err(refusal());
         }
         let _authority_guard = self.resume_authority_gate.lock().await;
         let persisted =

@@ -1029,11 +1029,15 @@ impl MobActor {
                         .await;
                     return;
                 }
+                // The store served the build of the member's session: a
+                // refusal of that session that was logged has ended.
+                MemberRestoreProvisionOutcome::Durable { .. }
+                | MemberRestoreProvisionOutcome::Fresh { .. } => {
+                    self.note_store_served_member(&run.identity);
+                }
                 // A session another materialization made live is kept: the
                 // plan's application binds to it, as a warm revival does.
-                MemberRestoreProvisionOutcome::Durable { .. }
-                | MemberRestoreProvisionOutcome::Fresh { .. }
-                | MemberRestoreProvisionOutcome::AlreadyLive { .. } => {}
+                MemberRestoreProvisionOutcome::AlreadyLive { .. } => {}
             },
             MemberRestorePlan::Seated {
                 outcome: SeatedMemberRestoreOutcome::SuccessorNeeded { .. },
@@ -1216,6 +1220,7 @@ impl MobActor {
             restored_overlays: &mut restored_overlays,
             tool_handle: &tool_handle,
             composition_binding: &self.composition_binding,
+            refusal_marks: &self.member_status_view_reads,
         };
         let mut successors = MemberSuccessorSearch {
             listed_sessions: &no_listed_sessions,
@@ -1977,18 +1982,31 @@ impl MobActor {
     ///
     /// The member is not recorded broken for such an error, so the line
     /// written here is where its host reads it: a warning each time, with
-    /// the member, the cause and the error's text.
+    /// the member, the cause and the error's text. A host store that refuses
+    /// the member's session for a poisoned scope is written once, however
+    /// many wakes meet it
+    /// ([`super::member_status_lane::warn_poisoned_scope_retry_once`]).
     async fn end_member_wake_retryable(&mut self, run: &WakeRun, error: MobError) {
-        tracing::warn!(
-            mob_id = %self.definition.id,
-            agent_identity = %run.identity,
-            attempt = run.attempt,
-            cause = retryable_restore_cause_name(&error),
-            %error,
-            "the member's restore could not finish now (work in flight on its session, or a \
-             session service that cannot serve it): its wake is refused for a retry and the \
-             member stays dormant, not broken"
-        );
+        if super::super::builder::restore_error_is_poisoned_scope(&error) {
+            super::member_status_lane::warn_poisoned_scope_retry_once(
+                &self.member_status_view_reads,
+                self.dsl_authority.state(),
+                &self.definition.id,
+                &run.identity,
+                &error,
+            );
+        } else {
+            tracing::warn!(
+                mob_id = %self.definition.id,
+                agent_identity = %run.identity,
+                attempt = run.attempt,
+                cause = retryable_restore_cause_name(&error),
+                %error,
+                "the member's restore could not finish now (work in flight on its session, or a \
+                 session service that cannot serve it): its wake is refused for a retry and the \
+                 member stays dormant, not broken"
+            );
+        }
         let cause = RetryableRestoreCause::RestoreUnavailable;
         self.member_wakes.running.remove(&run.attempt);
         if self
@@ -2015,7 +2033,10 @@ impl MobActor {
     /// its callers get names no cause, so the line written here is where the
     /// member's host reads it: a warning each time, with the member, the
     /// cause and the error's text. The host's own request to prepare the
-    /// build later is its decision, not a fault, and stays at INFO.
+    /// build later is its decision, not a fault, and stays at INFO. A host
+    /// store that refuses the member's session for a poisoned scope is
+    /// written once, however many wakes meet it
+    /// ([`super::member_status_lane::warn_poisoned_scope_retry_once`]).
     async fn end_member_wake_for_restore_retry(
         &mut self,
         run: &WakeRun,
@@ -2029,6 +2050,14 @@ impl MobActor {
                 ?cause,
                 %reason,
                 "the member's wake is to be retried"
+            );
+        } else if cause == RetryableRestoreCause::StoreScopePoisoned {
+            super::member_status_lane::warn_poisoned_scope_retry_once(
+                &self.member_status_view_reads,
+                self.dsl_authority.state(),
+                &self.definition.id,
+                &run.identity,
+                &reason,
             );
         } else {
             tracing::warn!(

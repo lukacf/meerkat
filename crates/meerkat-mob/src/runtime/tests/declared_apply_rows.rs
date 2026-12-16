@@ -1931,6 +1931,134 @@ async fn an_autonomous_identity_whose_archived_session_is_gone_is_embodied_fresh
     );
 }
 
+/// An unlisted identity listed again while a host store refuses its archived
+/// session for a poisoned scope is deferred, typed and retryable, as it is
+/// when the store cannot read the session now: the store serves a poisoned
+/// scope again at a later call. It is never seated on a fresh session, its
+/// record is kept, and the next apply, with the scope served again, seats
+/// it on its archived session with its history. A scope the store has
+/// quarantined stays refused until the realm is reopened: that identity's
+/// entry fails, as every store refusal failed it before, and it is not
+/// seated on a fresh session either. The pass goes on for the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_archived_session_behind_a_poisoned_scope_defers_its_identity_and_a_quarantined_one_fails_it()
+ {
+    use meerkat_core::service::SessionError;
+    use meerkat_runtime::store::spi::SpiError;
+
+    fn store_scope_poisoned() -> SessionError {
+        SessionError::Store(Box::new(
+            SpiError::ScopePoisoned {
+                scope: "rt:refused".to_string(),
+                cause: "the host refused a batch of this scope".to_string(),
+            }
+            .into_read(),
+        ))
+    }
+    fn store_scope_quarantined() -> SessionError {
+        SessionError::Store(Box::new(
+            SpiError::ScopeQuarantined {
+                scope: "rt:refused".to_string(),
+                cause: "conflicted in the store at version 2".to_string(),
+            }
+            .into_read(),
+        ))
+    }
+    /// The entry's answer, by its kind and the kind of its error.
+    fn kind(outcome: &DeclaredEntryOutcome) -> &'static str {
+        match outcome {
+            DeclaredEntryOutcome::Deferred {
+                reason: MobError::SessionError(SessionError::Store(_)),
+            } => "deferred for the store's refusal",
+            DeclaredEntryOutcome::Failed {
+                error: MobError::SessionError(SessionError::Store(_)),
+            } => "failed for the store's refusal",
+            DeclaredEntryOutcome::Kept => "kept",
+            _ => "another answer",
+        }
+    }
+
+    let mob = ApplyMob::new("apply-history-refused").await;
+    let roster = || {
+        DeclaredRoster::complete([
+            declared("poisoned"),
+            declared("quarantined"),
+            declared("bystander"),
+        ])
+    };
+    let seated = mob.apply(roster()).await;
+    let (poisoned, _) = seated_on(&seated, "poisoned").expect("the identity is seated");
+    let (quarantined, _) = seated_on(&seated, "quarantined").expect("the identity is seated");
+    mob.wake("poisoned").await;
+    mob.wake("quarantined").await;
+    let unlisted = mob
+        .apply(DeclaredRoster::complete([declared("bystander")]))
+        .await;
+    assert!(
+        matches!(
+            unlisted.unlisted.get(&id("poisoned")),
+            Some(UnlistedEntryOutcome::Retired)
+        ) && matches!(
+            unlisted.unlisted.get(&id("quarantined")),
+            Some(UnlistedEntryOutcome::Retired)
+        ),
+        "{unlisted:?}"
+    );
+
+    mob.service
+        .refuse_resume_authority_observes(&poisoned, store_scope_poisoned);
+    mob.service
+        .refuse_resume_authority_observes(&quarantined, store_scope_quarantined);
+    let refused = mob.apply(roster()).await;
+    // Gathered before any is judged, so that one print shows all three.
+    let seen = [
+        (
+            "poisoned",
+            kind(answer(&refused, "poisoned")),
+            mob.is_member("poisoned").await,
+        ),
+        (
+            "quarantined",
+            kind(answer(&refused, "quarantined")),
+            mob.is_member("quarantined").await,
+        ),
+        (
+            "bystander",
+            kind(answer(&refused, "bystander")),
+            mob.is_member("bystander").await,
+        ),
+    ];
+    assert_eq!(
+        seen,
+        [
+            ("poisoned", "deferred for the store's refusal", false),
+            ("quarantined", "failed for the store's refusal", false),
+            ("bystander", "kept", true),
+        ],
+        "(the identity, its entry's answer, whether it is seated): {refused:?}"
+    );
+    assert_eq!(
+        mob.standing("poisoned"),
+        Some(EntryStanding::Unseated(UnseatedEntryCause::SeatOwed)),
+        "the deferred identity's seat stays owed"
+    );
+    assert_eq!(
+        mob.archived_record("poisoned"),
+        Some(dsl::SessionId::from_domain(&poisoned)),
+        "the deferred identity's record is kept"
+    );
+
+    // The store serves the poisoned scope again: the next apply seats the
+    // identity on its archived session.
+    mob.service.answer_resume_authority_observes(&poisoned);
+    let revived = mob.apply(roster()).await;
+    assert_eq!(
+        seated_on(&revived, "poisoned"),
+        Some((poisoned.clone(), None)),
+        "{revived:?}"
+    );
+}
+
 /// An unlisted identity listed again while the store cannot read its
 /// archived session now is deferred, typed and retryable, for that identity
 /// alone: it is never seated on a fresh session (an unreadable session is

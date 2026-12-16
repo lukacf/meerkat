@@ -3543,6 +3543,36 @@ read establishes authorship only. It can apply to an unanswered proposal
 and cannot supply a current instruction or approval to a model. The host
 chooses whether to retain messages and who can read them.
 
+### Check an instruction’s deadline after restart
+
+A team lead asks an agent to send the daily report to a temporary
+reviewer until Friday at noon UTC. The host records the cutoff against
+the exact applied revision. On Monday the session still contains the
+instruction and the approval still stands. A fresh citation can tell
+the host that the instruction has expired.
+
+For a host with such records, implement
+`WorkInstructionSource::citation_validity`. Check the authorized reader,
+proposal, session and revision in the supplied request each time.
+Use the host’s retained record, including after a restart. An answer
+that interprets a deadline cannot establish it.
+
+| Host result | Result of a fresh Rust citation |
+| --- | --- |
+| `Current` | The verified entry has no additional deadline. This is the default for hosts that rely on the session alone. |
+| `Until(deadline)` | Before the cutoff, `citation.expires_at()` returns the deadline. At or after it, the register returns `Expired` using its UTC clock. |
+| `Withdrawn` | The host expressly withdrew this revision. The register returns `Withdrawn`. |
+| `Unavailable` | The host cannot verify or disclose validity. The register returns `Unavailable`. |
+
+The host supplies this answer only after the current entry and its
+approval pass verification. A missing or removed entry still fails the
+session check. Absence alone cannot establish withdrawal. RPC keeps its
+existing generic refusal for an unavailable citation.
+
+These checks affect live citations and model references. They leave the
+session text, ruling and separately authorized archive intact. To remove
+the instruction itself, use the normal session update controls.
+
 ### Reference a ruling in a model request
 
 A Rust host can give an agent the ruling ID behind an instruction already
@@ -3580,6 +3610,9 @@ fails the read. The host gets a complete JSON reference of at most 2048
 UTF-8 bytes. It identifies the session operator entry by slot, revision,
 digest and byte count. It marks the original speaker as unavailable and
 omits the source words, answers and ruling statement.
+
+When the host supplies a deadline, the reference includes `expires_at` in
+UTC. An expired or withdrawn source yields no fresh reference.
 
 The reference accompanies foreground requests for this turn, including
 after compaction. The runtime leaves it out of the stored input and

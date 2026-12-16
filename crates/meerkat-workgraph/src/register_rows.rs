@@ -793,7 +793,7 @@ impl Seated {
 
 use crate::{
     WorkInstructionCitationError as CitationError, WorkInstructionOrigin,
-    WorkInstructionOriginRequest,
+    WorkInstructionOriginRequest, WorkInstructionValidity,
 };
 use meerkat_core::{
     InstructionActiveRef, InstructionContentDigest, InstructionKey, InstructionLowering,
@@ -976,6 +976,19 @@ struct MessageSource<'a> {
     principal: &'a WorkOwnerKey,
     proposal: Option<&'a WorkProposalId>,
     message: Option<&'a WorkInstructionOrigin>,
+    validity: Option<WorkInstructionValidity>,
+}
+
+impl MessageSource<'_> {
+    fn check_request(&self, request: &WorkInstructionOriginRequest<'_>) {
+        assert_eq!(request.principal, self.principal);
+        assert_eq!(request.realm_id, REALM);
+        assert_eq!(request.namespace, &namespace());
+        assert_eq!(request.responsibility, &self.row.seated.responsibility);
+        assert_eq!(request.proposal, self.proposal);
+        assert_eq!(request.session_id, self.row.session.id());
+        assert_eq!(request.instruction, &self.row.message().instruction);
+    }
 }
 
 impl crate::WorkInstructionSource for MessageSource<'_> {
@@ -1019,18 +1032,21 @@ impl crate::WorkInstructionSource for MessageSource<'_> {
         &self,
         request: &WorkInstructionOriginRequest<'_>,
     ) -> Option<WorkInstructionOrigin> {
-        assert_eq!(request.principal, self.principal);
-        assert_eq!(request.realm_id, REALM);
-        assert_eq!(request.namespace, &namespace());
-        assert_eq!(request.responsibility, &self.row.seated.responsibility);
-        assert_eq!(request.proposal, self.proposal);
-        assert_eq!(request.session_id, self.row.session.id());
-        assert_eq!(request.instruction, &self.row.message().instruction);
+        self.check_request(request);
         Some(
             self.message
                 .expect("a legacy proposal must not consult the archive")
                 .clone(),
         )
+    }
+
+    fn citation_validity(
+        &self,
+        request: &WorkInstructionOriginRequest<'_>,
+    ) -> WorkInstructionValidity {
+        self.check_request(request);
+        self.validity
+            .expect("only a verified source may be checked for citation")
     }
 }
 
@@ -1070,6 +1086,7 @@ impl OperatorRow {
                     principal: self.host.owner_key().unwrap(),
                     proposal: None,
                     message: Some(message),
+                    validity: None,
                 },
                 &self.slot,
             )
@@ -1410,6 +1427,7 @@ async fn operator_instruction_origin_requires_the_exact_message_on_write_and_rea
             principal: row.host.owner_key().unwrap(),
             proposal: Some(&proposal),
             message: Some(&message),
+            validity: None,
         };
         assert!(matches!(
             row.proposer()
@@ -1470,6 +1488,7 @@ async fn operator_instruction_origin_binds_one_message_to_the_proposal(kind: Sto
         principal: row.host.owner_key().unwrap(),
         proposal: Some(&proposal),
         message: Some(&message),
+        validity: Some(WorkInstructionValidity::Current),
     };
     assert!(matches!(
         row.proposer()
@@ -1498,6 +1517,7 @@ async fn operator_instruction_origin_binds_one_message_to_the_proposal(kind: Sto
         principal: &reader,
         proposal: Some(&proposal),
         message: Some(&message),
+        validity: Some(WorkInstructionValidity::Current),
     };
     let steps = row.seated.rig.steps().await;
     let (citation, origin) = service
@@ -1566,6 +1586,7 @@ async fn operator_instruction_origin_binds_one_message_to_the_proposal(kind: Sto
     ] {
         let other = MessageSource {
             message: Some(&changed),
+            validity: None,
             ..source
         };
         assert!(matches!(
@@ -1627,6 +1648,112 @@ async fn operator_instruction_citation_requires_the_recorded_approval(kind: Stor
     assert_eq!(cited.approval().grant, chair_grant());
     assert_eq!(cited.approval().statement, "Agreed.");
     assert_eq!(before, row.seated.rig.steps().await);
+}
+
+async fn operator_instruction_citation_rechecks_host_validity_without_changing_the_decision(
+    kind: StoreKind,
+) {
+    use WorkInstructionValidity::{Current, Unavailable, Until, Withdrawn};
+
+    let mut row = OperatorRow::on(kind).await;
+    let proposal = row.propose().await;
+    row.seated
+        .by("reviewer", 1, |id, version| {
+            WorkRegisterInput::answer(
+                id,
+                version,
+                proposal.clone(),
+                "I thought this expired on 2000-01-01.",
+            )
+            .with_interpretation(crate::WorkDecisionInterpretation {
+                quote: WORDS.to_owned(),
+                strength: crate::WorkDecisionStrength::Request,
+                certainty: crate::WorkDecisionCertainty::Low,
+                duration: crate::WorkDecisionDuration::Once,
+                context: "I read this as applying to one release.".into(),
+            })
+        })
+        .await;
+    let ruling = row.approve(&proposal).await.ruling_id.unwrap();
+    row.seated.rig.reopen();
+    let reader = row.proposer();
+    let owner = &row.seated.responsibility;
+    let request = crate::WorkInstructionContextRequest {
+        session: row.session.id(),
+        slot: &row.slot,
+        responsibility: owner,
+        proposal: &proposal,
+        ruling: &ruling,
+        work: &row.seated.plan.id,
+        topic: &WorkDecisionTopic::new("release.cut").unwrap(),
+    };
+    let before = reader.readback(owner).await.unwrap();
+    let steps = row.seated.rig.steps().await;
+    let session = row.session.to_persisted_bytes().unwrap();
+    let now = row.seated.rig.register.register_time_utc().await.unwrap();
+    let deadline = now + chrono::Duration::days(1);
+    let mut source = MessageSource {
+        row: &row,
+        principal: row.host.owner_key().unwrap(),
+        proposal: Some(&proposal),
+        message: None,
+        validity: Some(Until(deadline)),
+    };
+
+    // Only the host supplies a deadline. Neither an answer nor a prior
+    // citation supplies one for a later read.
+    let default = row.cite(&proposal).await.unwrap();
+    assert_eq!(default.expires_at(), None);
+    let citation = reader
+        .cite_operator_instruction(&source, &row.slot, owner, &proposal)
+        .await
+        .unwrap();
+    assert_eq!(citation.expires_at(), Some(deadline));
+    assert_eq!(citation.approval(), default.approval());
+    let context = reader
+        .operator_instruction_context(&source, &request)
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_str(context.as_str()).unwrap();
+    assert_eq!(value["expires_at"], serde_json::json!(deadline));
+    assert_eq!(value["grants_permission"], false);
+
+    for validity in [
+        Until(now - chrono::Duration::days(1)),
+        Withdrawn,
+        Unavailable,
+    ] {
+        source.validity = Some(validity);
+        let citation = reader
+            .cite_operator_instruction(&source, &row.slot, owner, &proposal)
+            .await;
+        let context = reader.operator_instruction_context(&source, &request).await;
+        for result in [citation.map(|_| ()), context.map(|_| ())] {
+            assert!(matches!(
+                (validity, result),
+                (Until(_), Err(CitationError::Expired))
+                    | (Withdrawn, Err(CitationError::Withdrawn))
+                    | (Unavailable, Err(CitationError::Unavailable))
+            ));
+        }
+    }
+    source.validity = Some(Current);
+    assert_eq!(
+        reader
+            .cite_operator_instruction(&source, &row.slot, owner, &proposal)
+            .await
+            .unwrap(),
+        default
+    );
+    let context = reader
+        .operator_instruction_context(&source, &request)
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_str(context.as_str()).unwrap();
+    assert!(value.get("expires_at").is_none());
+    assert_eq!(reader.readback(owner).await.unwrap(), before);
+    assert_eq!(row.seated.rig.steps().await, steps);
+    assert_eq!(row.session.to_persisted_bytes().unwrap(), session);
 }
 
 async fn operator_instruction_context_binds_one_action_in_the_source_session(kind: StoreKind) {
@@ -6606,6 +6733,7 @@ register_rows!(
     operator_instruction_citation_without_lookup_refuses_only_the_citation,
     operator_instruction_citation_requires_the_source_owners_current_read,
     operator_instruction_citation_requires_the_recorded_approval,
+    operator_instruction_citation_rechecks_host_validity_without_changing_the_decision,
     operator_instruction_context_binds_one_action_in_the_source_session,
     operator_instruction_citation_requires_the_same_current_source,
     operator_instruction_citation_requires_an_unconditional_operative_ruling,

@@ -217,7 +217,8 @@ pub use register_service::{
     WorkExecutionCitation, WorkExecutionDecision, WorkExecutionReview, WorkInstructionCitation,
     WorkInstructionCitationError, WorkInstructionContextRequest, WorkInstructionOrigin,
     WorkInstructionOriginRequest, WorkInstructionReader, WorkInstructionSource,
-    WorkInstructionSpeaker, WorkRegisterHostAnswer, WorkRegisterHostFacts, WorkRegisterService,
+    WorkInstructionSpeaker, WorkInstructionValidity, WorkRegisterHostAnswer, WorkRegisterHostFacts,
+    WorkRegisterService,
 };
 pub use register_store::{
     MemoryWorkRegisterStore, WorkProposalCommitment, WorkRegisterCommitHold,

@@ -89,7 +89,7 @@ impl WorkOrderToolContract {
     pub const fn description(self) -> &'static str {
         match self {
             Self::Offer => {
-                "Offer work to another party. Within your mob use `acceptor` {\"kind\":\"member\",\"member\":\"<exact member id>\"}. Copy the identity from an authorized roster. A profile, role or comms peer_id does not identify a work order recipient. `kind` `transfer` offers the whole of an item you hold (`subject.item`, at the revision you read); `assign` proposes a new item (`subject.proposed`) that is created, claimed by the acceptor, only when the offer is accepted. You are the offerer: no argument names it. `input_key` is a key you choose for this offer. Retrying a recorded key writes nothing. While you can still read its receipt, the same arguments return it (`replayed`); other arguments return `conflict`. A refusal writes nothing. `authority_not_live` is the one answer for everything about the other party (it cannot be offered work now); it says nothing more on purpose. Answers the outcome with its receipt (the new order's id and version are in it); `answer: \"full\"` adds `order`, the order as you read it after the write."
+                "Offer work to another party. Within your mob copy an agent's list_members agent_identity into `acceptor` {\"kind\":\"member_id\",\"member_id\":\"<exact member ID>\"} or a durable name from Meta identity_list into {\"kind\":\"identity\",\"identity\":\"<name>\"}. Choose by source, even when the texts look alike. A profile, role or comms peer_id does not identify a work order recipient. `kind` `transfer` offers the whole of an item you hold (`subject.item`, at the revision you read); `assign` proposes a new item (`subject.proposed`) that is created, claimed by the acceptor, only when the offer is accepted. You are the offerer: no argument names it. `input_key` is a key you choose for this offer. Retrying a recorded key writes nothing. While you can still read its receipt, the same arguments return it (`replayed`); other arguments return `conflict`. A refusal writes nothing. `authority_not_live` is the one answer for everything about the other party (it cannot be offered work now); it says nothing more on purpose. Answers the outcome with its receipt (the new order's id and version are in it); `answer: \"full\"` adds `order`, the order as you read it after the write."
             }
             Self::Accept => {
                 "Accept a work order offered to you. Accepting a transfer moves the item's claim to you at the offered revision; accepting an assign creates the item, claimed by you. Pass the order's `version` as you read it as `expected_version`, and an `input_key` you choose for this one input. Answers the outcome with its receipt; `answer: \"full\"` adds `order`, the order as you read it after the write."
@@ -222,7 +222,7 @@ impl WorkOrderToolError {
             let message = format!(
                 "{self}. No offer was recorded. This does not establish a host outage. \
                  For a teammate, check the exact member identity against your permitted roster \
-                 (list_members agent_identity or Meta identity_list name, when available). A profile or peer_id \
+                 (list_members agent_identity for member_id or Meta identity_list name for identity, when available). A profile or peer_id \
                  cannot substitute. Do not offer again this turn."
             );
             return self.with_message(message);
@@ -353,10 +353,15 @@ impl WorkOrderListAnswer {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkOrderMemberAcceptor {
-    /// The intended member, without a caller-supplied mob, profile or seat.
-    Member {
-        /// The roster identity, or a name the host can lower to one.
-        member: String,
+    /// Exact roster address, copied without conversion.
+    MemberId {
+        /// The agent_identity field in the member's native list_members tool.
+        member_id: String,
+    },
+    /// Durable name in this mob, encoded once by the roster's own codec.
+    Identity {
+        /// The name of the identity, such as one returned by Meta identity_list.
+        identity: String,
     },
 }
 
@@ -369,20 +374,32 @@ impl WorkOrderMemberAcceptor {
         Self::deserialize(value).ok()
     }
 
-    /// Validate the member component before a host applies its name rule.
-    pub fn member(&self) -> Result<&str, &'static str> {
-        let Self::Member { member } = self;
-        if member.chars().any(char::is_control) {
-            return Err("acceptor.member must not contain control characters");
-        }
-        let member = member.trim();
-        if member.is_empty() {
-            return Err("acceptor.member must be a non-empty string");
-        }
-        if member.contains('/') {
-            return Err("acceptor.member must not contain '/'");
-        }
-        Ok(member)
+    /// Lower the caller's explicit address type within the bound mob.
+    /// Even when the strings coincide the two variants can name different
+    /// seats. Neither variant looks up or authorizes a seat.
+    pub fn designation(&self, mob_id: &str) -> Result<WorkOrderDesignation, String> {
+        use meerkat_core::connection::member_id::{is_member_comms_component, member_id_for_name};
+        let id = match self {
+            Self::MemberId { member_id } => {
+                if !is_member_comms_component(member_id) {
+                    return Err("acceptor.member_id must be an exact roster member ID".into());
+                }
+                std::borrow::Cow::Borrowed(member_id.as_str())
+            }
+            Self::Identity { identity } => {
+                if identity.is_empty()
+                    || identity.trim() != identity
+                    || identity.contains('/')
+                    || identity.chars().any(char::is_control)
+                {
+                    return Err("acceptor.identity must be an exact nonempty name without slashes or control characters".into());
+                }
+                member_id_for_name(identity)
+            }
+        };
+        crate::WorkOwnerKey::mob_agent(mob_id, id.as_ref())
+            .map(WorkOrderDesignation::local)
+            .map_err(|error| error.to_string())
     }
 }
 
@@ -400,15 +417,16 @@ fn parse_offer(
     };
     let invalid =
         |message| WorkGraphToolError::new(WorkGraphToolErrorCode::InvalidArguments, message);
-    let member = acceptor.member().map_err(invalid)?;
     let caller = service
         .order_actor()?
         .owner_key()
         .and_then(crate::WorkOwnerKey::as_mob_agent)
         .ok_or_else(|| invalid("a member acceptor requires an offer from a mob member"))?;
-    let key = crate::WorkOwnerKey::mob_agent(caller.mob_id, member)?;
+    let designation = acceptor.designation(caller.mob_id).map_err(|message| {
+        WorkGraphToolError::new(WorkGraphToolErrorCode::InvalidArguments, message)
+    })?;
     let mut resolved = arguments.clone();
-    resolved["acceptor"] = encode(&WorkOrderDesignation::local(key))?;
+    resolved["acceptor"] = encode(&designation)?;
     Ok(parse(&resolved)?)
 }
 
@@ -1050,12 +1068,16 @@ fn list_answer_schema() -> Value {
 /// Lists filter on the recorded designation, never on this input form.
 fn offer_acceptor_schema() -> Value {
     let mut schema = designation_schema(
-        "For a teammate use `kind` `member` with only `member`. Otherwise use an explicit party",
+        "For a teammate give only member_id or identity and its matching kind. Otherwise use an explicit party",
     );
-    schema["properties"]["kind"]["enum"] = json!(["member", "local", "counterpart"]);
-    schema["properties"]["member"] = json!({
+    schema["properties"]["kind"]["enum"] = json!(["member_id", "identity", "local", "counterpart"]);
+    schema["properties"]["member_id"] = json!({
         "type": "string",
-        "description": "Exact member ID in your own mob, from list_members agent_identity when available. Meta also accepts the durable name from identity_list (mk-- values are literal member IDs). Never guess from a profile, role, display name or peer_id. Omit key, exchange and party_ref."
+        "description": "For kind member_id only. Copy agent_identity from the agent list_members tool exactly. Never guess from a profile, role, display name or peer_id."
+    });
+    schema["properties"]["identity"] = json!({
+        "type": "string",
+        "description": "For kind identity only. Copy the durable name from Meta identity_list exactly. The roster encodes the name once, regardless of its spelling."
     });
     schema
 }

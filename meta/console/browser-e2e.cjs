@@ -6586,6 +6586,8 @@ const allScenarios = [
     ...require("./scenarios/large-inbox.cjs").scenarios.map(bindWorkbench),
     ...require("./scenarios/large-colony.cjs").scenarios.map(bindWorkbench),
     ...require("./scenarios/large-workgraph.cjs").scenarios.map(bindWorkbench),
+    { id: "personal-mcp-access", family: "mcp", backend: "mock", run: require("./mcp-access.browser.test.cjs").runMcpAccess },
+    { id: "real-personal-mcp-client", family: "mcp", backend: "real", run: require("./mcp-gateway-e2e.cjs").runGateway },
   ];
 
 module.exports = { scenarios: allScenarios };

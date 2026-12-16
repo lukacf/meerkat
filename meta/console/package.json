@@ -8,6 +8,7 @@
     "dev": "vite",
     "mcp-apps:sandbox": "node mcp-apps-sandbox.cjs",
     "test:mcp-access": "npm run build --silent && node --test mcp-access.browser.test.cjs",
+    "e2e:mcp": "npm run build --silent && node --test mcp-gateway-e2e.cjs",
     "test:mcp-apps:sandbox": "node --test mcp-apps-sandbox.test.cjs mcp-apps-sandbox.browser.test.cjs",
     "e2e:mcp-apps": "node mcp-apps-native-e2e.cjs",
     "build": "node build.cjs",

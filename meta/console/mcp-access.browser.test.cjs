@@ -90,7 +90,7 @@ async function capture(page, name) {
   assert.equal(invalid, false, name + " fits the viewport without horizontal scrolling");
 }
 
-test("personal MCP access on desktop and a phone, including real clipboard and keyboard", async () => {
+async function runMcpAccess() {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
   try {
     const context = await browser.newContext({ viewport: { width: 1280, height: 840 }, permissions: ["clipboard-read", "clipboard-write"] });
@@ -186,4 +186,9 @@ test("personal MCP access on desktop and a phone, including real clipboard and k
   } finally {
     await browser.close();
   }
-});
+}
+
+module.exports = { runMcpAccess };
+if (require.main === module) {
+  test("personal MCP access on desktop and a phone, including real clipboard and keyboard", runMcpAccess);
+}

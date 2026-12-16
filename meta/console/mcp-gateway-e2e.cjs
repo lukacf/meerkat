@@ -1,0 +1,388 @@
+"use strict";
+
+// The real Console, Rust reference gateway and official TypeScript MCP
+// client. No recorded HTTP responses for token management, traces or HARs.
+// Set META_EXAMPLE_BIN_DIR to use a prebuilt console_acceptance_fixture.
+// Live calls are explicitly opt-in. The default uses RecordingClient.
+const assert = require("node:assert/strict");
+const fs = require("node:fs/promises");
+const os = require("node:os");
+const path = require("node:path");
+const { test } = require("node:test");
+const { chromium } = require("playwright");
+const { Client, StreamableHTTPClientTransport } = require("@modelcontextprotocol/client");
+const { startFixture, eventually } = require("./acceptance-runtime.cjs");
+
+const identity = "router:main";
+// CI's normal browser shards must be wholly local, even on a developer's
+// machine with a provider and environment variables for a standalone run.
+const live = require.main === module && process.env.META_MCP_LIVE === "1";
+
+async function issueFromConsole(page, baseUrl, observer = false) {
+  const name = observer ? "Restart observer" : "SDK test";
+  const button = name => page.getByRole("button", { name, exact: true });
+  await page.goto(baseUrl + "/console");
+  await page.getByTestId("identity-chip").locator("button").first().click();
+  await button("MCP access").click();
+  await page.getByText(observer ? "SDK test" : "No personal tokens yet", { exact: true }).waitFor();
+  await button("Copy endpoint").click();
+  const endpoint = await page.evaluate(() => navigator.clipboard.readText());
+  assert.equal(endpoint, baseUrl + "/console/mcp");
+  await button("New token").click();
+  await page.getByLabel("Token name").fill(name);
+  await page.getByRole("combobox", { name: "Expiration", exact: true }).selectOption("never");
+  await button(observer ? "Read only" : live ? "Operator" : "Full access").click();
+  await button("Review access").click();
+  await button("Create token").click();
+  await button("Copy token").click();
+  await page.getByText("Copied to clipboard").first().waitFor({ state: "attached" });
+  const credential = await page.evaluate(async () => {
+    const value = await navigator.clipboard.readText();
+    await navigator.clipboard.writeText("");
+    return value;
+  });
+  assert.ok(/^mcp_pat_[a-zA-Z0-9_-]{43}$/.test(credential), "copied an opaque personal credential");
+  await button("Done").click();
+  await page.getByText(name, { exact: true }).waitFor();
+  return { endpoint, credential };
+}
+
+async function discover(client, fixture) {
+  // SDK v2 follows nextCursor automatically and caches the aggregate for
+  // output validation. Inspect the wire to verify real page boundaries.
+  const listed = await client.listTools();
+  const tools = new Map();
+  for (const tool of listed.tools) {
+    assert.ok(!tools.has(tool.name), "unique " + tool.name);
+    assert.equal(tool.inputSchema.type, "object");
+    assert.equal(tool.outputSchema.type, "object");
+    tools.set(tool.name, tool);
+  }
+  const pages = fixture.observations
+    .filter(row => row.path === "/ops/console/mcp" && row.request && JSON.parse(row.request).method === "tools/list")
+    .map(row => ({ request: JSON.parse(row.request), response: JSON.parse(row.response).result }));
+  assert.ok(pages.length > 1);
+  assert.deepEqual(pages.flatMap(page => page.response.tools.map(tool => tool.name)), [...tools.keys()]);
+  for (const [i, { request, response }] of pages.entries()) {
+    assert.ok(response.tools.length > 0 && response.tools.length <= 20);
+    assert.equal(request.params?.cursor, pages[i - 1]?.response.nextCursor);
+  }
+  assert.ok(!pages.at(-1).response.nextCursor);
+  assert.ok(tools.has("meta_read_timeline"));
+  assert.ok(tools.has("meta_send_message"));
+  assert.ok(!tools.has("meta_create_token"));
+  assert.equal(tools.has("meta_decide_approval"), !live);
+  return tools;
+}
+
+async function converse(call) {
+  const message = {
+    identity, handling_mode: "queue", idempotency_key: "sdk-queue",
+    content: "Reply with just the word Apricot. Do not call tools or contact other agents.",
+  };
+  const sent = await call("meta_send_message", message);
+  assert.ok(sent.interaction_id);
+  const retry = await call("meta_send_message", message);
+  assert.equal(retry.interaction_id, sent.interaction_id);
+  const recovered = await call("meta_recover_send", { identity, idempotency_key: message.idempotency_key });
+  assert.equal(recovered.interaction_id, sent.interaction_id);
+  assert.equal(recovered.input_frame_id, sent.input_frame_id);
+  await assert.rejects(() => call("meta_recover_send", {
+    identity, idempotency_key: "never-sent",
+  }), /Console error/);
+  const frames = await eventually(async () => {
+    const timeline = await call("meta_read_timeline", { identity, mode: "recent", limit: 100 });
+    const turn = timeline.frames.filter(frame => frame.interaction_id === sent.interaction_id);
+    return turn.some(frame => frame.kind === "interaction_complete") && turn;
+  }, "MCP conversation completion", 90_000);
+  const since = await call("meta_read_timeline", { identity, mode: "since", after: frames[0].cursor, limit: 100 });
+  assert.ok(!since.frames.some(frame => frame.cursor === frames[0].cursor));
+  assert.ok(since.frames.some(frame => frame.interaction_id === sent.interaction_id && frame.kind === "interaction_complete"));
+  // Acknowledge the model's actual text, not the echoed prompt.
+  const text = frames.filter(frame => ["text_delta", "text_complete"].includes(frame.kind))
+    .map(frame => frame.payload?.delta ?? frame.payload?.text ?? frame.payload?.content ?? "").join("");
+  assert.ok(live ? /apricot/i.test(text) : text.includes("Acceptance reply"), "assistant text arrived on the timeline");
+}
+
+async function operations(call, fixture, tools) {
+  // Use the advertised capabilities. Optional modules are present only
+  // on the corresponding host. The SDK checks each result's outputSchema.
+  for (const [tool, args] of Object.entries({
+    meta_status: {}, meta_list_members: { limit: 1 }, meta_agent_status: { identity },
+    meta_team_health: {}, meta_agent_inbox: { identity }, meta_list_teams: {},
+    meta_list_alerts: {}, meta_list_questions: {}, meta_list_decisions: {},
+    meta_list_attention: {}, meta_list_managed_agents: {}, meta_list_goals: {},
+    meta_list_work: {}, meta_ready_work: {}, meta_events: {}, meta_access_status: {},
+    meta_routes: {}, meta_deliveries: {}, meta_topology: { limit: 1 },
+  })) {
+    if (tools.has(tool)) await call(tool, args);
+  }
+  for (const name of ["meta_agent_directory", "meta_create_agents", "meta_get_agent", "meta_update_agent",
+    "meta_archive_agent", "meta_unarchive_agent", "meta_create_work", "meta_update_work", "meta_work_snapshot"]) {
+    assert.ok(tools.has(name), name + " is discoverable");
+  }
+  const name = "scout";
+  const directory = await call("meta_agent_directory");
+  const lead = directory.profiles.find(row => row.profile === "lead");
+  assert.deepEqual(lead.model_choices, ["gpt-5.4-mini"]);
+  const [model] = lead.model_choices;
+  const agents = [
+    { name, model, profile: "lead", display_name: "Scout", peers: [identity], instructions: ["Report progress."] },
+  ];
+  await call("meta_plan_agent_change", { change: "create", request_id: "preview-scout", agents });
+  await assert.rejects(() => call("meta_create_agents", {
+    request_id: "bad-model", agents: [{ ...agents[0], model: "gpt-5.4" }],
+  }), /Console error/);
+  await call("meta_create_agents", { request_id: "create-scout", agents });
+  const read = () => call("meta_get_agent", { name });
+  const created = await read();
+  assert.equal(created.display_name, "Scout");
+  assert.equal(created.model_override, model);
+  assert.equal(created.provenance.requester_kind, "human");
+  assert.deepEqual(created.peers, [identity]);
+  await call("meta_update_agent", { request_id: "edit-scout", name,
+    expected_spec_digest: created.spec_digest, set: { display_name: "Archive scout" } });
+  const updated = await read();
+  assert.equal(updated.display_name, "Archive scout");
+  assert.notEqual(created.spec_digest, updated.spec_digest);
+  await call("meta_archive_agent", { request_id: "archive-scout", name, expected_spec_digest: updated.spec_digest });
+  await call("meta_unarchive_agent", { request_id: "restore-scout", name, expected_spec_digest: (await read()).spec_digest });
+  await heldIdentityChange(call, tools);
+
+  const first = (await call("meta_create_work", { title: "Check sources", labels: ["sdk"] })).item;
+  const second = (await call("meta_create_work", { title: "Publish", labels: ["sdk"] })).item;
+  await call("meta_update_work", { id: first.id, expected_revision: first.revision, priority: "high" });
+  await call("meta_link_work", { from_id: first.id, to_id: second.id, kind: "blocks" });
+  const snapshot = await call("meta_work_snapshot", { labels: ["sdk"], limit: 1 });
+  assert.equal(snapshot.total_items, 2);
+  const next = await call("meta_work_snapshot", { labels: ["sdk"], limit: 1, cursor: snapshot.next_cursor });
+  assert.notEqual(next.items[0].id, snapshot.items[0].id);
+  const atRevision = item => ({ id: item.id, expected_revision: item.revision });
+  const current = async item => (await call("meta_get_work", { id: item.id })).item;
+  const claimed = (await call("meta_claim_work", atRevision(await current(first)))).item;
+  assert.equal(claimed.status, "in_progress");
+  await assert.rejects(() => call("meta_close_work", atRevision(first)), /Console error/);
+  const completed = await call("meta_close_work", { ...atRevision(claimed), status: "completed" });
+  assert.equal(completed.item.status, "completed");
+  const blocked = await call("meta_block_work", atRevision(await current(second)));
+  assert.equal(blocked.item.status, "blocked");
+  await goalsAndOrders(call, name);
+
+  // Library mode has no Console schedule editor. The production gateway
+  // tests exercise its CRUD and audit path. Discovery must respect that split.
+  assert.ok(!tools.has("meta_create_schedule"));
+  assert.ok(!tools.has("meta_list_schedules"));
+
+  const pending = await fixture.control("approval", { identity, action: "Approve isolated SDK acceptance" });
+  const { pending_id } = pending;
+  assert.ok(pending_id);
+  const visible = await call("meta_list_pending_approvals");
+  assert.ok(visible.pending.some(item => item.pending_id === pending_id));
+  // The token and connection stay the same as the issuing user's policy
+  // changes. Neither an earlier tool listing nor earlier reads are grants.
+  await fixture.control("access", { mode: "read-only" });
+  await assert.rejects(() => call("meta_decide_approval", { pending_id, decision: "approve" }), /Console error/);
+  assert.ok((await call("meta_list_pending_approvals")).pending.some(item => item.pending_id === pending_id));
+  await fixture.control("access", { mode: "hide-origin" });
+  const hidden = await call("meta_list_agents", { query: "domain:delivery" });
+  assert.equal(hidden.total, 0);
+  assert.deepEqual(hidden.identities, []);
+  await fixture.control("access", { mode: "open" });
+  assert.equal((await call("meta_list_agents", { query: "domain:delivery" })).total, 1);
+
+  const escalated = await call("meta_decide_approval", { pending_id, decision: "escalate", reason: "Second review" });
+  assert.ok(escalated.next_pending_id);
+  const decided = await call("meta_decide_approval", {
+    pending_id: escalated.next_pending_id, decision: "approve", reason: "Reviewed the fixture request",
+  });
+  assert.equal(decided.outcome, "allowed");
+  assert.ok((await call("meta_approval_audit")).entries.length);
+}
+
+// A host-held identity change is a durable decision, separate from a
+// runtime gate. A full-access credential still speaks for the requester.
+async function heldIdentityChange(call, tools) {
+  const request_id = "sdk-held";
+  const name = "held-one";
+  const held = await call("meta_create_agents", { request_id, agents: [{ name, profile: "lead" }] });
+  assert.equal(held.outcome, "pending_decision");
+  const { operation_id, decision_id } = held;
+  assert.equal((await call("meta_agent_operation", { request_id })).decision_id, decision_id);
+  const cards = async () => (await call("meta_list_decisions", { phase: "open", limit: 20 })).decisions;
+  const card = (await cards()).find(row => row.decision_id === decision_id);
+  assert.equal(card.kind, "identity.create");
+  assert.equal(card.operation_id, operation_id);
+  const { decision } = await call("meta_get_decision", { decision_id });
+  const rendering = await call("meta_decision_rendering", { decision_id });
+  assert.equal(rendering.subject_digest, decision.subject_digest);
+  assert.ok(rendering.rendering);
+  assert.ok(!tools.has("meta_decide_decision"));
+  await assert.rejects(() => call("meta_decide_approval", {
+    pending_id: decision_id, decision: "approve",
+  }), /Console error/);
+  assert.ok((await cards()).some(row => row.decision_id === decision_id));
+  const gone = await call("meta_withdraw_agent_change", { operation_id });
+  assert.equal(gone.decision_id, decision_id);
+  assert.ok(!(await cards()).some(row => row.decision_id === decision_id));
+  assert.ok(!(await call("meta_list_managed_agents")).agents.some(row => row.name === name));
+}
+
+async function goalsAndOrders(call, member) {
+  const goal = await call("meta_create_goal", {
+    title: "Verify the report", target: { kind: "identity", identity: member },
+    completion_policy: { kind: "principal_confirmed" },
+  });
+  const { binding_id } = goal.attention;
+  const binding = ({ attention }) => ({ binding_id, expected_revision: attention.machine_state.revision });
+  const paused = await call("meta_pause_goal", binding(goal));
+  assert.equal(paused.attention.status.state, "paused");
+  const resumed = await call("meta_resume_goal", binding(paused));
+  assert.equal(resumed.attention.status.state, "active");
+  const { item } = await call("meta_goal_status", { binding_id });
+  const edit = { id: item.id, expected_revision: item.revision };
+  await assert.rejects(() => call("meta_add_work_evidence", {
+    ...edit, evidence: { kind: "principal_confirmation", id: "forged" },
+  }), /Console error/);
+  await assert.rejects(() => call("meta_update_work", {
+    ...edit, completion_policy: { kind: "self_attest" },
+  }), /Console error/);
+  const close = { binding_id, status: "completed", expected_revision: item.revision };
+  await assert.rejects(() => call("meta_request_goal_close", close), /Console error/);
+  const confirmed = await call("meta_confirm_goal", { binding_id, expected_revision: item.revision });
+  assert.ok(confirmed.item.revision > item.revision);
+  const closed = await call("meta_request_goal_close", { ...close, expected_revision: confirmed.item.revision });
+  assert.equal(closed.item.status, "completed");
+  assert.equal(closed.attention.status.state, "stopped");
+
+  const offer = {
+    kind: "assign", acceptor: { kind: "member", member },
+    subject: { proposed: { title: "Verify citations" } }, operation_key: "sdk-offer",
+  };
+  const { receipt } = await call("meta_offer_order", offer);
+  assert.equal(receipt.state, "offered");
+  const replay = await call("meta_offer_order", offer);
+  assert.equal(replay.outcome, "replayed");
+  assert.equal(replay.receipt.order_id, receipt.order_id);
+  const order = await call("meta_get_order", { order_id: receipt.order_id });
+  const pending = await call("meta_pending_orders", { role: "offerer" });
+  assert.ok(pending.orders.some(row => row.id === order.id));
+  const withdrawn = await call("meta_withdraw_order", {
+    order_id: order.id, expected_version: order.version, operation_key: "sdk-withdraw",
+  });
+  assert.equal(withdrawn.receipt.state, "withdrawn");
+}
+
+// Opt in to a full gateway load test, including persistence, tool schema
+// validation and visibility on each page. Never run this with live models.
+async function largeGraph(call, report) {
+  const labels = ["load-test"];
+  const size = 2001;
+  for (let i = 0; i < size; i++) {
+    await call("meta_create_work", { title: "Work " + i, labels });
+  }
+  const ids = new Set();
+  let cursor;
+  let pages = 0;
+  do {
+    const page = await call("meta_work_snapshot", { labels, limit: 100, ...(cursor ? { cursor } : {}) });
+    assert.equal(page.total_items, size);
+    assert.ok(++pages <= size && page.items.length && page.items.length <= 100);
+    for (const item of page.items) {
+      assert.ok(item.id && !ids.has(item.id));
+      ids.add(item.id);
+    }
+    cursor = page.next_cursor;
+  } while (cursor);
+  assert.equal(ids.size, size);
+  report("Read " + size + " unique work items across " + pages + " pages");
+}
+
+async function connect(cleanup, endpoint, credential) {
+  const client = new Client({ name: "MeerkatAcceptance", version: "1.0.0" });
+  const transport = new StreamableHTTPClientTransport(new URL(endpoint), {
+    requestInit: { headers: { Authorization: "Bearer " + credential }, redirect: "error" },
+  });
+  cleanup.push(() => client.close());
+  await client.connect(transport);
+  return client;
+}
+
+async function runGateway(report = console.log) {
+  const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "meerkat-console-mcp-"));
+  const cleanup = [() => fs.rm(stateDir, { recursive: true, force: true })];
+  try {
+    await exerciseGateway(stateDir, cleanup, report);
+  } finally {
+    const failures = [];
+    for (const close of cleanup.reverse()) {
+      try { await close(); } catch (error) { failures.push(error); }
+    }
+    if (failures.length) throw new AggregateError(failures, "MCP fixture cleanup");
+  }
+}
+
+async function exerciseGateway(stateDir, cleanup, report) {
+  const options = { mode: "identity", identityPolicy: true, identityToolChoices: live ? false : "team", person: true,
+    consoleMcp: true, liveModel: live, stateDir };
+  let fixture = await startFixture(options);
+  cleanup.push(() => fixture?.close());
+  const browser = await chromium.launch({ headless: true, executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH });
+  cleanup.push(() => browser.close());
+  const page = await browser.newPage({ permissions: ["clipboard-read", "clipboard-write"] });
+  page.setDefaultTimeout(15000);
+  const { endpoint, credential } = await issueFromConsole(page, fixture.baseUrl);
+  assert.equal(new URL(endpoint).pathname, "/ops/console/mcp");
+  const noToken = await fetch(endpoint, { method: "POST" });
+  assert.equal(noToken.status, 401, "the proxy must never add a login to MCP");
+  assert.equal(noToken.headers.get("www-authenticate"), "Bearer");
+  await noToken.body?.cancel();
+  const client = await connect(cleanup, endpoint, credential);
+  const tools = await discover(client, fixture);
+  report("SDK discovered " + tools.size + " tools");
+  const call = async (name, args = {}) => {
+    const reply = await client.callTool({ name, arguments: args });
+    assert.ok(!reply.isError, name + " returned Console error " + reply.structuredContent?.error?.code);
+    return reply.structuredContent.result;
+  };
+  const who = await call("meta_whoami");
+  assert.ok(who.token_permissions.includes("messages_send"));
+  const roster = await call("meta_list_agents", { query: "router", limit: 1 });
+  assert.equal(roster.identities[0].identity, identity);
+  await converse(call);
+  if (!live) {
+    await operations(call, fixture, tools);
+    if (require.main === module && process.env.META_MCP_SCALE === "1") await largeGraph(call, report);
+  }
+
+  await page.getByRole("button", { name: "Refresh tokens" }).click();
+  await page.getByText("SDK test", { exact: true }).click();
+  await page.getByRole("button", { name: "Revoke", exact: true }).click();
+  await page.getByRole("button", { name: "Revoke token", exact: true }).click();
+  await page.getByText("Token revoked.").waitFor();
+  await assert.rejects(() => call("meta_whoami"), /401|unauthorized/i);
+  assert.ok(!fixture.logs().includes(credential));
+  assert.ok(!JSON.stringify(fixture.observations).includes(credential));
+  if (live) return;
+
+  const observer = await issueFromConsole(page, fixture.baseUrl, true);
+  await page.close();
+  await fixture.close();
+  fixture = undefined;
+  fixture = await startFixture({ ...options, allowExtraMembers: true });
+  const restarted = fixture.baseUrl + "/console/mcp";
+  await assert.rejects(() => connect(cleanup, restarted, credential), /401|unauthorized/i);
+  const reader = await connect(cleanup, restarted, observer.credential);
+  const me = await reader.callTool({ name: "meta_whoami", arguments: {} });
+  assert.ok(me.structuredContent.result.token_permissions.includes("agents_read"));
+  for (const name of ["meta_send_message", "meta_decide_approval"]) {
+    await assert.rejects(() => reader.callTool({ name, arguments: {} }), /Outside token permissions/);
+  }
+  assert.ok(!fixture.logs().includes(observer.credential));
+  assert.ok(!JSON.stringify(fixture.observations).includes(observer.credential));
+}
+
+module.exports = { runGateway };
+if (require.main === module) {
+  test("issue in Console, operate the colony over Streamable HTTP and revoke mid-connection",
+    t => runGateway(message => t.diagnostic(message)));
+}

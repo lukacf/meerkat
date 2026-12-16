@@ -83,6 +83,13 @@ async fn run() -> Result<(), FixtureError> {
         .ok();
     let live_images = std::env::var("META_FIXTURE_LIVE_IMAGES").ok().as_deref() == Some("1");
     let live_model = std::env::var("META_FIXTURE_LIVE_MODEL").ok().as_deref() == Some("1");
+    let console_mcp = std::env::var("META_FIXTURE_CONSOLE_MCP").ok().as_deref() == Some("1");
+    let model = if live_model {
+        std::env::var("META_FIXTURE_MODEL").unwrap_or_else(|_| "gpt-5.5".to_string())
+    } else {
+        "gpt-5.5".to_string()
+    };
+    let model = serde_json::to_string(&model)?;
     let bootstrap_skills = if live_model {
         r#"skills = ["acceptance-bootstrap"]"#
     } else {
@@ -138,7 +145,7 @@ image_generation = true
 [mob]
 id = "console-acceptance"
 [profiles.lead]
-model = "gpt-5.5"
+model = {model}
 external_addressable = true
 image_generation_provider = "openai"
 {bootstrap_skills}
@@ -173,7 +180,7 @@ image_generation = {live_images}
     let store = Arc::new(FaultStore::new(inner));
     let access = meerkat_meta::AccessController::disabled();
     let identity_tool_choices = choice_mode.as_deref() == Some("1");
-    if team_choices {
+    if team_choices || console_mcp {
         access.replace_config(meerkat_meta::AccessControlConfig {
             enabled: true,
             admins: vec![FIXTURE_PERSON.into()],
@@ -228,6 +235,7 @@ image_generation = {live_images}
         .definition(definition)
         .access_controller(access.clone())
         .with_console_log_store(store.clone())
+        .console_mcp(console_mcp)
         .mcp_apps(mcp_apps);
     if !live_model {
         builder = builder.default_llm_client(Arc::new(RecordingClient::new(
@@ -304,7 +312,13 @@ image_generation = {live_images}
             .continuity_store(Arc::new(continuity))
             .lease_provider(Arc::new(LocalLeaseProvider::new()));
     }
-    let runtime = Arc::new(Box::pin(builder.build()).await?);
+    let mut runtime = Box::pin(builder.build()).await?;
+    if console_mcp && let Some(dir) = &storage {
+        runtime.set_console_session_fences(meerkat_meta::ConsoleSessionFences::open_in_state_dir(
+            std::path::Path::new(dir),
+        )?);
+    }
+    let runtime = Arc::new(runtime);
     // The launch's schedules, as the family of changes of its long-term
     // agents is given them: the schedules that target an agent follow its
     // archive, its unarchive and its removal. Nothing drives them here: a
@@ -446,20 +460,24 @@ image_generation = {live_images}
     }
     let mut open = RuntimeDecisionState::local_console(
         ConsolePolicy {
-            require_app_auth: false,
+            require_app_auth: console_mcp,
             ..Default::default()
         },
         None,
     );
     open.console.ui.mcp_apps_sandbox_url = std::env::var("META_FIXTURE_APP_SANDBOX").ok();
-    open.trusted_oidc = meerkat_meta::console_auth_config::parse_console_auth_config(&json!({
+    let person = meerkat_meta::console_auth_config::parse_console_auth_config(&json!({
         "provider": "jwt",
         "shared_secret": FIXTURE_PERSON_SECRET,
         "issuer": FIXTURE_PERSON_ISSUER,
         "audience": FIXTURE_PERSON_AUDIENCE,
         "accounts": "personal",
-    }))?
-    .trusted_oidc;
+        "email_allowlist": [FIXTURE_PERSON],
+    }))?;
+    if console_mcp {
+        open.auth = person.auth;
+    }
+    open.trusted_oidc = person.trusted_oidc;
     let authenticated = RuntimeDecisionState::local_console(ConsolePolicy::default(), None);
     let aggregate = console_json_router_with_aggregator(
         open.clone(),

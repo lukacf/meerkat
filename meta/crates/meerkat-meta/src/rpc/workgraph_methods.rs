@@ -49,6 +49,10 @@
 //!   authoritative state through `get`/`list`/`ready`/`snapshot`. Nothing on
 //!   this surface may treat a fact as authority.
 
+mod history;
+mod holders;
+mod operational;
+
 use meerkat::{
     AddEvidenceRequest, AttentionListRequest, AttentionPauseRequest, AttentionProjectionRequest,
     AttentionPruneRequest, AttentionReassignRequest, AttentionResumeRequest,
@@ -108,6 +112,7 @@ pub(crate) const WORKGRAPH_MUTATE_METHODS: &[&str] = &[
 /// it is an access admin's alone (see its arm in
 /// [`handle_workgraph_method`]).
 pub(crate) const WORKGRAPH_CONSOLE_MUTATE_METHODS: &[&str] = &[
+    "meta/workgraph/dispose",
     "meta/workgraph/attention/break_glass_reassign",
     "meta/workgraph/attention/reconcile",
 ];
@@ -1156,6 +1161,9 @@ pub(crate) async fn read_answer_for_audience(
         }
         _ => {
             leave_out_withheld(mob_id, &mut answer, &withheld);
+            if method == "meta/workgraph/snapshot" {
+                operational::restrict_to_visible_items(&mut answer);
+            }
             if answer_names_withheld(mob_id, &answer, &withheld) {
                 return Err(read_not_judged());
             }
@@ -1405,7 +1413,7 @@ pub(crate) async fn handle_workgraph_method(
         }),
         _ => None,
     };
-    answer_as_read_by(service, admission, surface, audience, method, params).await
+    answer_as_read_by(service, admission, surface, audience, method, params, true).await
 }
 
 /// Answer a `meta/workgraph/*` read of a Console shared by several
@@ -1428,11 +1436,11 @@ pub(crate) async fn handle_workgraph_read_of_a_shared_console(
         person: None,
         access: None,
     };
-    answer_as_read_by(service, admission, surface, audience, method, params).await
+    answer_as_read_by(service, admission, surface, audience, method, params, false).await
 }
 
 /// One answer of the door, whole: the answer of the call
-/// ([`workgraph_method_answer`]), then what `audience` reads of it where the
+/// ([`answer_through`]), then what `audience` reads of it where the
 /// entry names one ([`read_answer_for_audience`]), then what the answer
 /// says of its caller ([`SaidOfTheCaller`]).
 ///
@@ -1446,14 +1454,38 @@ async fn answer_as_read_by(
     audience: Option<WorkgraphReadAudience<'_>>,
     method: &str,
     params: &Value,
+    primary: bool,
 ) -> Result<Value, JsonRpcError> {
-    let (answer, said) = workgraph_method_answer(service, admission, surface, method, params).await;
-    let answer = match (answer, audience, service) {
+    let scoped = service_for_the_call(service, surface, method).await?;
+    let said = SaidOfTheCaller::of(&scoped);
+    let answer = answer_through(&scoped, admission, surface, method, params).await;
+    let mut answer = match (answer, audience, service) {
         (Ok(answer), Some(audience), Some(service)) => {
             read_answer_for_audience(service, admission, audience, method, params, answer).await
         }
         (answer, _, _) => answer,
     };
+    if method == "meta/workgraph/snapshot"
+        && let Ok(ref mut visible) = answer
+    {
+        holders::observe(admission, visible).await;
+        if !primary {
+            visible["supports_disposition"] = Value::Bool(false);
+            visible["supports_wait_note"] = Value::Bool(false);
+        }
+    }
+    // Use exactly the snapshot's caller and grant. Never append personal
+    // history to the shared Console route or an incomplete audience view.
+    if primary
+        && method == "meta/workgraph/snapshot"
+        && said.audience_membership.is_none()
+        && let Ok(ref mut visible) = answer
+    {
+        meerkat_runtime::stack_relief::box_in_own_frame(|| {
+            history::add_history(&scoped, admission, surface, visible)
+        })
+        .await;
+    }
     said.put_on(answer)
 }
 
@@ -1515,24 +1547,6 @@ impl SaidOfTheCaller {
             }
         }
     }
-}
-
-/// The answer of one call, and what it says of its caller: the call is
-/// answered through the value [`service_for_the_call`] gives it.
-async fn workgraph_method_answer(
-    service: Option<&WorkGraphService>,
-    admission: &WorkGraphAdmission,
-    surface: WorkgraphSurface<'_>,
-    method: &str,
-    params: &Value,
-) -> (Result<Value, JsonRpcError>, SaidOfTheCaller) {
-    let service = match service_for_the_call(service, surface, method).await {
-        Ok(service) => service,
-        Err(refusal) => return (Err(refusal), SaidOfTheCaller::default()),
-    };
-    let said = SaidOfTheCaller::of(&service);
-    let answer = answer_through(&service, admission, surface, method, params).await;
-    (answer, said)
 }
 
 /// The WorkGraph value one call of `surface` is answered through: the
@@ -1627,11 +1641,10 @@ async fn answer_through(
     match method {
         "meta/workgraph/snapshot" => {
             let filter: WorkGraphSnapshotFilter = parse_request(object)?;
-            let snapshot = service
-                .snapshot_views(filter)
-                .await
-                .map_err(workgraph_error_to_rpc)?;
-            Ok(to_result_value(&snapshot))
+            meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                operational::snapshot(service, admission, surface, filter)
+            })
+            .await
         }
         "meta/workgraph/list" => {
             let filter: WorkItemFilter = parse_request(object)?;
@@ -1865,6 +1878,13 @@ async fn workgraph_write_answer(
             .map_err(workgraph_error_to_rpc)?;
             Ok(item_answer(service, item).await)
         }
+        "meta/workgraph/dispose" => {
+            let request = parse_request(object)?;
+            meerkat_runtime::stack_relief::box_in_own_frame(|| {
+                operational::dispose(service, admission, surface, request, params)
+            })
+            .await
+        }
         "meta/workgraph/close" => {
             let request: CloseWorkItemRequest = parse_request(object)?;
             if !matches!(
@@ -1892,6 +1912,8 @@ async fn workgraph_write_answer(
         "meta/workgraph/block" => {
             #[derive(serde::Deserialize)]
             struct BlockParams {
+                #[serde(default)]
+                wait_note: Option<meerkat::WorkWaitNote>,
                 id: WorkItemId,
                 expected_revision: u64,
                 #[serde(default)]
@@ -1906,6 +1928,19 @@ async fn workgraph_write_answer(
                 &request.id,
             )
             .await?;
+            if let Some(note) = request.wait_note {
+                let item = service
+                    .block_with_note(
+                        None,
+                        request.namespace,
+                        request.id,
+                        request.expected_revision,
+                        note,
+                    )
+                    .await
+                    .map_err(workgraph_error_to_rpc)?;
+                return Ok(serde_json::json!({ "item": item }));
+            }
             let item = service
                 .block(
                     None,

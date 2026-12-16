@@ -49,6 +49,9 @@ use crate::{
     validate_workgraph_attention_projection_current,
 };
 
+pub(crate) mod disposition;
+pub(crate) mod operational;
+
 // The verbs for a work item's targets, beside the released ones below.
 mod targets;
 
@@ -194,6 +197,8 @@ pub struct WorkGraphService {
     default_realm_id: Arc<str>,
     default_namespace: WorkNamespace,
     namespace_grant: WorkGraphNamespaceGrant,
+    default_claim_lease_seconds: Option<u64>,
+    work_staleness_seconds: Option<u64>,
     audience: AudienceWord,
     attention_realm_resolver: Option<Arc<dyn AttentionTargetRealmResolver>>,
     commit_observer: Option<Arc<dyn WorkGraphCommitObserver>>,
@@ -507,6 +512,8 @@ impl WorkGraphService {
                 realm_id,
                 namespace: default_namespace.as_str().to_string(),
             },
+            default_claim_lease_seconds: None,
+            work_staleness_seconds: None,
             audience: AudienceWord::Nothing,
             attention_realm_resolver: None,
             commit_observer: None,
@@ -864,6 +871,8 @@ impl WorkGraphService {
             default_realm_id: Arc::<str>::from(namespace_grant.realm_id.clone()),
             default_namespace,
             namespace_grant,
+            default_claim_lease_seconds: None,
+            work_staleness_seconds: None,
             audience: AudienceWord::Nothing,
             attention_realm_resolver: None,
             commit_observer: None,
@@ -2924,8 +2933,11 @@ impl WorkGraphService {
     /// the closed item is the call's answer.
     pub(crate) async fn claim_write(
         &self,
-        request: ClaimWorkItemRequest,
+        mut request: ClaimWorkItemRequest,
     ) -> Result<(WorkItem, ClaimWrite), WorkGraphError> {
+        if request.lease_seconds.is_none() && request.lease_expires_at.is_none() {
+            request.lease_seconds = self.default_claim_lease_seconds;
+        }
         let now = self.store.get_store_time_utc().await?;
         let (realm_id, namespace) =
             self.scope(request.realm_id.clone(), request.namespace.clone())?;

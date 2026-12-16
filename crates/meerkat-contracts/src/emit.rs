@@ -477,6 +477,8 @@ pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std:
         "WorkItemTargets": schema_for!(meerkat_workgraph::WorkItemTargets),
         "WorkItemTargetsUpdate": schema_for!(meerkat_workgraph::WorkItemTargetsUpdate),
         "WorkFinishByUpdate": schema_for!(meerkat_workgraph::WorkFinishByUpdate),
+        "WorkWaitNote": schema_for!(meerkat_workgraph::WorkWaitNote),
+        "WorkWaitNoteUpdate": schema_for!(meerkat_workgraph::WorkWaitNoteUpdate),
         "WorkItemView": schema_for!(meerkat_workgraph::WorkItemView),
         "WorkGoalView": schema_for!(meerkat_workgraph::WorkGoalView),
         "WorkGraphItemViewsResponse": schema_for!(meerkat_workgraph::WorkGraphItemViewsResponse),

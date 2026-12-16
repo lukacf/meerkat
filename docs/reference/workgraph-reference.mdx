@@ -3798,6 +3798,19 @@ and a closure wake nobody, and the text tells each party to tell the other
 in a message. A host whose own instructions name these tools should keep to
 the same occasions.
 
+Version 6 groups notices that are ready for the same recipient. A message
+can name several order ids. Required reports, approvals and each order's
+decision and receipt still apply.
+
+One pending read at turn start covers the notices already present. A new
+notice later calls for a fresh read. When reviewing a batch of whole
+offers, use `{"answer":"full","limit":8}` to read up to eight in one
+call. Use the returned `orders` for the ids you need. For a single missing
+or stale order use `workgraph_order_get`. If you need the rest of a
+truncated page, pass its `next_cursor` as `cursor`. Absence from the first
+page tells you nothing about an order's state. Each decision still names
+the version you read. On `stale_order_version`, read the order again.
+
 - **A new session** reads the text in its first prompt, as a preloaded skill,
   and its build records `work-orders` among the session's active skills. A
   mob member whose first prompt is built from its portable spec alone (a

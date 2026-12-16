@@ -3,6 +3,7 @@ import type { WorkGraphWireItem } from "../types";
 import { isWorkGraphTerminal, workGraphBlockerResolved, workGraphStatusWord } from "./workgraph-layout";
 import { workOrderMark, type WorkOrderRead } from "./work-orders";
 import { workOrderPartyName, workOrderTaken, type ListedWorkOrder } from "./work-orders-list";
+import { scopedWorkState } from "./workgraph-queue";
 
 export interface HandoffContext {
   /** Only the selected team's authorized snapshot. A hosted team's orders
@@ -69,12 +70,16 @@ export interface Handoff {
   holder?: string;
   dependencies?: Dependency[];
   note?: string;
+  activity?: "Running" | "Queued";
+  observation?: string;
+  waiting?: string;
 }
 
 export interface HandoffReport {
   rows: Map<string, Handoff>;
   coverage: string;
   capturedAt?: number;
+  unconfirmedParents: number;
 }
 
 function ledger({ graph, checkWork, workRead }: HandoffContext) {
@@ -109,6 +114,8 @@ function ledger({ graph, checkWork, workRead }: HandoffContext) {
     const to = edge?.to_id;
     if (!from || !to || from === to || !items.has(from) || !items.has(to)) continue;
     if (edge.kind !== "blocks" && edge.kind !== "parent") continue;
+    if ((edge.realm_id !== undefined && edge.realm_id !== items.get(to)?.realm_id)
+        || (edge.namespace !== undefined && edge.namespace !== items.get(to)?.namespace)) continue;
     const links = edges.get(to) ?? new Map();
     if (edge.kind === "blocks" || !links.has(from)) {
       links.set(from, edge.kind === "blocks" ? "Prerequisite" : "Child");
@@ -201,6 +208,14 @@ function describe(
     const expected = mark === "accepted" ? order.acceptor : mark === "offered" ? order.offerer : null;
     if (expected?.kind === "local" && (expected.ownerKind !== key.kind || expected.ownerId !== key.id)) {
       row.note = "The snapshot shows a different holder. Refresh before acting.";
+    } else if (mark === "accepted" && expected?.kind === "local") {
+      const observed = scopedWorkState(item, graph.items, graph.capturedAt);
+      const flow = observed.run ?? observed.queued;
+      if (flow && Date.parse(flow.observed_at!) >= Math.max(Date.parse(claim.claimed_at ?? ""), order.updatedAtMs ?? 0)) {
+        row.activity = observed.run ? "Running" : "Queued";
+        row.observation = `${flow.mob_id} / ${flow.flow_id} / ${flow.run_id} · ${flow.observed_at}`;
+      }
+      if (observed.state === "Waiting" || observed.state === "Deferred") row.waiting = observed.reason;
     }
   }
   if (mark === "offered" && revision !== subject.itemRevision) {
@@ -216,5 +231,20 @@ export function handoffReport(
 ): HandoffReport {
   const graph = ledger(context);
   const rows = new Map(orders.map((listed) => [listed.order.id, describe(listed, graph, memberTitle)]));
-  return { rows, coverage: graph.coverage, capturedAt: graph.capturedAt };
+  const linked = new Set(orders.flatMap(({ order }) => {
+    if (order.subject.kind !== "item" || order.acceptor.kind === "counterpart") return [];
+    const item = graph.items.get(order.subject.itemId);
+    return item && sameScope(item, order) ? [order.subject.itemId] : [];
+  }));
+  const parents = new Set<string>();
+  for (const [id, edges] of graph.edges) {
+    const parent = graph.items.get(id);
+    if (!parent?.namespace || !parent.realm_id || !["open", "in_progress", "blocked"].includes(parent.status ?? "")) continue;
+    for (const [childId, relation] of edges) {
+      const child = graph.items.get(childId);
+      if (relation === "Child" && child?.namespace === parent.namespace && child.realm_id === parent.realm_id &&
+          ["open", "in_progress", "blocked"].includes(child.status ?? "") && !linked.has(childId)) parents.add(id);
+    }
+  }
+  return { rows, coverage: graph.coverage, capturedAt: graph.capturedAt, unconfirmedParents: parents.size };
 }

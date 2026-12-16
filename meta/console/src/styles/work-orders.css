@@ -65,7 +65,9 @@
     row-gap: 5px;
   }
   .work-orders__rows .cc-row__title { white-space: normal; }
-  .work-orders__rows .cc-row__meta { justify-content: space-between; }
+  .work-orders__rows .cc-row__meta { justify-content: space-between; flex-wrap: wrap; }
+  /* Acceptance and the separate activity observation both matter. */
+  .work-orders__rows .cc-row__meta > .cc-chip:not(:first-child) { display: inline-flex; }
 }
 .work-orders__text {
   margin: 0;

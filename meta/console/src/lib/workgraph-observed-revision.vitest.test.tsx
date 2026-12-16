@@ -21,7 +21,7 @@ const CAPTURED_AT = "2026-11-06T09:00:00Z";
 /** The work graph as the gateway holds it: `item-seen` at revision 4 as
  * listed (another person moved it to 9 since), `item-unseen` listed without
  * its revision. */
-function gateway() {
+function gateway(group = false) {
   const commands: Array<{ command: string; params: Record<string, unknown> }> = [];
   const items = [
     { id: "item-seen", title: "Review the plan", status: "open", revision: 4 },
@@ -32,7 +32,16 @@ function gateway() {
     commands.push({ command: input.command, params });
     switch (input.command) {
       case CONSOLE_COMMAND_NAMES.workgraphSnapshot:
+        if (group) return { command: input.command, accepted: true, result: {
+          operational: true, supports_disposition: true, captured_at: CAPTURED_AT,
+          items: items.map(item => ({ ...item, namespace: "work", realm_id: "main" })),
+        } };
         return { command: input.command, accepted: true, result: { captured_at: CAPTURED_AT, items, edges: [], attention: [] } };
+      case CONSOLE_COMMAND_NAMES.workgraphDispose:
+        return { command: input.command, accepted: true, result: {
+          ...params, at: CAPTURED_AT, realm_id: "main", actor: { kind: "principal", id: "ops@example.test" },
+          items: [{ id: "item-seen", expected_revision: 4, revision: 5 }],
+        } };
       case CONSOLE_COMMAND_NAMES.workgraphEvents:
         return { command: input.command, accepted: true, result: { events: [] } };
       case CONSOLE_COMMAND_NAMES.workgraphGet:
@@ -63,6 +72,7 @@ function gateway() {
         CONSOLE_RPC_METHODS.workgraphClaim,
         CONSOLE_RPC_METHODS.workgraphRelease,
         CONSOLE_RPC_METHODS.workgraphClose,
+        ...(group ? [CONSOLE_RPC_METHODS.workgraphDispose] : []),
       ],
     }) as never,
     queryTimeline: async () => ({ frames: [], available: true }),
@@ -93,6 +103,22 @@ afterEach(async () => {
 });
 
 describe("a WorkGraph action", () => {
+  it("only sends a reviewed snapshot selection on the authenticated panel route", async () => {
+    const { transport, commands } = gateway(true);
+    render(<ConsoleApp baseUrl="" storageNamespace={NAMESPACE} transport={transport} />);
+    fireEvent.click(await screen.findByText("Group actions"));
+    fireEvent.change(screen.getByLabelText("Action"), { target: { value: "cancel" } });
+    fireEvent.click(screen.getByLabelText("Select Review the plan"));
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "Duplicate review" } });
+    fireEvent.click(screen.getByText("Review group"));
+    const writes = () => commands.filter(c => c.command === CONSOLE_COMMAND_NAMES.workgraphDispose);
+    expect(writes()).toHaveLength(0);
+    fireEvent.click(screen.getByText("Apply reviewed group"));
+    await screen.findByText(/Group confirmed/);
+    expect(writes().map(c => c.params)).toEqual([{ namespace: "work", key: expect.any(String),
+      action: "cancel", reason: "Duplicate review", items: [{ id: "item-seen", expected_revision: 4 }] }]);
+  });
+
   it("sends the revision its row showed, and none for a row that showed none", async () => {
     const { transport, commands } = gateway();
     render(<ConsoleApp baseUrl="" storageNamespace={NAMESPACE} transport={transport} />);

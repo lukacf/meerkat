@@ -138,9 +138,6 @@ A member that the exchange declaration names also sends new work to a
 member of another mob, with the same offer tool: see
 [Orders between two mobs](#orders-between-two-mobs).
 
-The rest of this page is for the two callers that are not members: the host
-and a person signed in to the Console.
-
 ## Delegate a check without losing the handoff
 
 A coordinator holds a release item and needs a tester to check one corrected
@@ -156,16 +153,26 @@ assignment undecided.
    example, “Start now with the corrected package. Record the commands and
    results or the discrepancy on the item.” Use `transfer` only to hand
    over the entire item you hold.
-3. The tester reads the offer and accepts or declines it. Acceptance of the
-   assignment creates the claimed child item. The coordinator can check
+3. Send the tester the order ID. An offer does not wake the tester. If
+   several offers are ready for the same tester, list their IDs in one
+   message. The tester can read the pending offers together with
+   `workgraph_order_pending` (`{"answer":"full","limit":8}`) and accept or
+   decline each separately. If the list is truncated, pass `next_cursor` as
+   `cursor` for the next page. Accepting an assignment creates the claimed
+   child item. The coordinator can check
    the order by ID. Acceptance alone leaves execution unconfirmed.
 4. Report checks as running only with evidence of this check starting.
    The tester records the results on the child item and cites that evidence
-   when closing the order as completed.
+   when closing the order as completed. Each check keeps its own order and
+   result. Closing an order does not wake the coordinator, so send the
+   coordinator the IDs of the completed orders.
 
 If the team lacks order tools, name the owner, start condition and expected
 result explicitly in the message. An exchange of messages alone creates no
 order for the Console to show.
+
+The rest of this page is for the two callers that are not members: the host
+and a person signed in to the Console.
 
 ## Offer an item to a member
 

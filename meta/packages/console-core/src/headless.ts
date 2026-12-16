@@ -199,6 +199,8 @@ export const CONSOLE_COMMAND_NAMES = {
   workgraphClaim: "workgraphClaim",
   workgraphRelease: "workgraphRelease",
   workgraphClose: "workgraphClose",
+  workgraphDispose: "workgraphDispose",
+  workgraphUpdate: "workgraphUpdate",
   workgraphGoalConfirm: "workgraphGoalConfirm",
   workgraphGoalRequestClose: "workgraphGoalRequestClose",
   workgraphAttentionPause: "workgraphAttentionPause",
@@ -515,6 +517,14 @@ const CONSOLE_COMMAND_SPECS: Record<ConsoleCommandName, ConsoleCommandSpec> = {
   },
   [CONSOLE_COMMAND_NAMES.workgraphRelease]: {
     method: CONSOLE_RPC_METHODS.workgraphRelease,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.workgraphUpdate]: {
+    method: CONSOLE_RPC_METHODS.workgraphUpdate,
+    targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
+  },
+  [CONSOLE_COMMAND_NAMES.workgraphDispose]: {
+    method: CONSOLE_RPC_METHODS.workgraphDispose,
     targetKinds: new Set<MetaWorkbenchTarget["kind"]>(["meta/workgraph"]),
   },
   [CONSOLE_COMMAND_NAMES.workgraphClose]: {

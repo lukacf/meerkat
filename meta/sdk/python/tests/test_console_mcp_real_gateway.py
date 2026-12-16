@@ -125,6 +125,7 @@ async def started(
     memory: bool = False,
     manage_agents: bool = False,
     roster: Roster | None = None,
+    extra_people: tuple[str, ...] = (),
 ):
     """The runtime of a gateway on the row's own state whose Console signs
     callers in with the rows' key; ``door`` asks for the Console's MCP
@@ -143,7 +144,7 @@ async def started(
             {
                 "provider": "jwt",
                 "shared_secret": _SIGNING_KEY,
-                "email_allowlist": [_PERSON],
+                "email_allowlist": [_PERSON, *extra_people],
                 **({"accounts": "personal"} if personal else {}),
             }
         )
@@ -680,6 +681,107 @@ async def test_agent_management_does_not_imply_sending_or_changing_links(tmp_pat
         assert made["outcome"] == "done"
         worker = await _tool(runtime, token, "meta_get_agent", {"name": "worker"})
         assert not worker.get("peers")
+
+
+async def test_order_actions_and_token_ownership_stay_with_the_signed_in_party(
+    tmp_path,
+):
+    """Offerer and acceptor have identical scopes. Only the parties differ."""
+    colleague = "reviewer@example.test"
+    async with started(
+        tmp_path, door=True, personal=True, extra_people=(colleague,)
+    ) as runtime:
+
+        async def issue(email):
+            login = _sign_in_token(email)
+            scope = (await _console(runtime, login, "meta/console/whoami", {}))[
+                "caller_scope"
+            ]
+            grant = await _manage(
+                runtime,
+                login,
+                scope,
+                action="create",
+                name="Work orders",
+                permissions=["workgraph_read", "workgraph_write"],
+                expiration={"kind": "duration", "seconds": 600},
+            )
+            return login, scope, grant["token"], grant["id"]
+
+        _, _, offerer, first_id = await issue(_PERSON)
+        login, scope, acceptor, second_id = await issue(colleague)
+        inventory = await _manage(runtime, login, scope, action="list")
+        assert [row["id"] for row in inventory["tokens"]] == [second_id]
+        status, _ = await asyncio.to_thread(
+            _post,
+            runtime.console_mcp_url + "/token",
+            {"action": "revoke_named", "expected_caller_scope": scope, "id": first_id},
+            login,
+        )
+        assert status == 404
+
+        async def offer(key):
+            result = await _tool(
+                runtime,
+                offerer,
+                "meta_offer_order",
+                {
+                    "operation_key": key,
+                    "kind": "assign",
+                    "acceptor": {
+                        "kind": "local",
+                        "key": {"kind": "principal", "id": colleague},
+                    },
+                    "subject": {"proposed": {"title": "Review contracts"}},
+                },
+            )
+            receipt = result["receipt"]
+            return {
+                "order_id": receipt["order_id"],
+                "expected_version": receipt["order_version"],
+            }
+
+        async def act(name, args):
+            refused = await _through_the_door(
+                runtime, offerer, "tools/call", {"name": name, "arguments": args}
+            )
+            assert refused["isError"]
+            assert (
+                refused["structuredContent"]["error"]["data"]["kind"]
+                == "not_intended_acceptor"
+            )
+            done = await _tool(runtime, acceptor, name, args)
+            return done["receipt"]["state"]
+
+        first = await offer("first")
+        pending = await _tool(
+            runtime, acceptor, "meta_pending_orders", {"role": "acceptor"}
+        )
+        assert [row["id"] for row in pending["orders"]] == [first["order_id"]]
+        assert (
+            await act("meta_accept_order", {**first, "operation_key": "accept"})
+            == "accepted"
+        )
+        order = await _tool(
+            runtime, offerer, "meta_get_order", {"order_id": first["order_id"]}
+        )
+        why = {"code": "unspecified", "note": "No further action"}
+        closed = await act(
+            "meta_close_order",
+            {
+                **first,
+                "expected_version": order["version"],
+                "outcome": "cancelled",
+                "operation_key": "close",
+                "reason": why,
+            },
+        )
+        assert closed == "closed"
+        second = await offer("next")
+        declined = await act(
+            "meta_decline_order", {**second, "operation_key": "decline", "reason": why}
+        )
+        assert declined == "declined"
 
 
 async def test_named_memory_tokens_project_the_real_optional_store(tmp_path):

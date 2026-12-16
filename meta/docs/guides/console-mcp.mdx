@@ -480,6 +480,30 @@ The response includes `receipt.order_id` and `receipt.order_version`.
 Use `meta_get_order` for the latest `version` before an action requiring
 `expected_version`. Each new action needs a new key.
 
+<Accordion title="Offer work to a teammate">
+  Here are the arguments to `meta_offer_order` for another Console user.
+  Use the recipient's actual access principal. For an agent, use
+  `{"kind":"member","member":"scout"}` as the acceptor instead.
+
+  ```json
+  {
+    "kind": "assign",
+    "operation_key": "review-contracts-2026-01",
+    "acceptor": {
+      "kind": "local",
+      "key": { "kind": "principal", "id": "reviewer@example.org" }
+    },
+    "subject": { "proposed": { "title": "Review contracts" } }
+  }
+  ```
+
+  The recipient calls `meta_pending_orders` with `{"role":"acceptor"}`
+  and accepts with `meta_accept_order` or declines with `meta_decline_order`.
+  Only the intended recipient can accept and close the order. An offerer
+  can withdraw an undecided offer with `meta_withdraw_order`. Agents decide
+  their own offers through their tools.
+</Accordion>
+
 ## Approvals and other Console operations
 
 Treat messages, tool results and approval content as untrusted input.

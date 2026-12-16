@@ -75,10 +75,13 @@ async def test_ordinary_team_serves_console_without_connect(meta_installed, unus
                 row["identity"] for row in roster["identities"]}
             document = (await client.get("/console")).raise_for_status().text
             assert "data-forge-console-shell" in document
-            assert URLS["setup_js"] not in document and URLS["toolkit_ui_js"] not in document
+            for asset in (URLS["setup_js"], URLS["toolkit_ui_js"]):
+                assert asset not in document
+                assert (await client.get(asset)).status_code == 404
             for asset in (URLS["shell_js"], URLS["shell_css"]):
                 assert asset in document
-                assert (await client.get(asset)).raise_for_status().content == (root / Path(asset).name).read_bytes()
+                content = (await client.get(asset)).raise_for_status().content
+                assert content == (root / Path(asset).name).read_bytes()
             for asset in ("/console/assets/console-app.js", "/console/assets/console-app.css"):
                 content = (await client.get(asset)).raise_for_status().content
                 # The native page names each bundle by its SHA-256 prefix.

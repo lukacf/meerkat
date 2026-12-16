@@ -62,6 +62,10 @@ async def test_registry_evidence_allows_config_but_not_invented_launch_arguments
 
 
 def test_changes_describe_only_changed_domains():
+    declared = {"requirements": {"author:main": {"needs": [{"operation": "messages.history"}]}}}
+    assert summarize_changes({}, {"requirements": {}}) == []
+    assert summarize_changes({}, declared) == ["Capability requirements updated"]
+    assert summarize_changes(declared, {}) == ["Capability requirements updated"]
     assert summarize_changes({'flows':[]}, {'flows':[], 'target':'gcp'})==['Deployment target updated']
 
 

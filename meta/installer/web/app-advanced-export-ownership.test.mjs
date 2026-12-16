@@ -244,3 +244,23 @@ test('Advanced export belongs to its exact editor and blueprint through preview,
     });
   }
 });
+
+test('Advanced preview shows unresolved member requirements without offering an installation', async t => {
+  const state = fixture(), draft = plan();
+  draft.requirements = { 'planner:main': { needs: [{ operation: 'messages.history', role: 'service_connector',
+    resource: 'launch-channel', effect: 'read', purpose: 'weekly-summary' }], may_request: [] } };
+  state.values.set(DRAFT_KEY, JSON.stringify(draft));
+  state.validationReply(() => jsonResponse({ files: [], valid: true, package_availability: {
+    available: false, reason: 'This host cannot resolve the declared operations.' } }));
+  await mountedApp(t, state, async ({ document }) => {
+    await enterAdvanced(document);
+    await click(document, 'Download deployment');
+    const preview = document.querySelector('.package-preview');
+    assert.match(preview.textContent, /cannot resolve the declared operations/);
+    assert.match(preview.textContent, /planner:main.*messages\.history.*launch-channel/);
+    assert.doesNotMatch(preview.textContent, /Validated|install\.sh/);
+    assert.equal(button(document, 'Download deployment').disabled, true);
+    assert.equal(state.calls.some(call => call.url === '/api/blueprint/package'), false);
+    assert.deepEqual(state.downloads, []);
+  });
+});

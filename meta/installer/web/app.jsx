@@ -12,6 +12,7 @@ import "../../packages/console-components/src/styles/index.css";
 import "./fonts/fonts.css";
 import "./styles.css";
 import { GuidedSetup } from "./guided.jsx";
+import { CapabilityRequirements } from "./capability-requirements.jsx";
 import { NativeBundleSelection } from "./native-bundle-selection.jsx";
 import {
   DEFAULT_MODELS,
@@ -24,6 +25,7 @@ import {
   newClass,
   resizeClass,
   canResizeClass,
+  classHasRequirements,
   classInstanceLimit,
   removeClass,
   removeConnection,
@@ -558,7 +560,7 @@ export function App() {
     const current = () => advancedOwner.current === owner && JSON.stringify(latest.current) === snapshot;
     if (!owner || !current()) return;
     const result = await validate(current);
-    if (!result || !current()) return;
+    if (!result || !current() || result.package_availability?.available === false) return;
     try {
       const response = await fetch("/api/blueprint/package", {
         method: "POST",
@@ -1683,6 +1685,7 @@ function ClassInspector({
   onDuplicate,
 }) {
   const [subtab, setSubtab] = useState("profile");
+  const hasRequirements = classHasRequirements(bp, c.id);
   const toolChange = (patch) => onChange({ tools: { ...c.tools, ...patch } });
   return (
     <aside className="class-inspector">
@@ -1749,7 +1752,7 @@ function ClassInspector({
                 />
                 <button
                   aria-label="More instances"
-                  disabled={c.instances >= classInstanceLimit(bp, c.id)}
+                  disabled={c.instances >= classInstanceLimit(bp, c.id) || !canResizeClass(bp, c.id, c.instances + 1)}
                   onClick={() => onResize(c.instances + 1)}
                 >
                   +
@@ -1757,12 +1760,17 @@ function ClassInspector({
                 <small>
                   {c.instances === 0
                     ? "Reusable class - no initial identities"
+                    : c.members?.length
+                    ? c.members.length === 1 ? `${c.id}:${c.members[0].key}` : `${c.members.length} named members`
                     : c.instances === 1
                     ? `${c.id}:main`
                     : `${c.id}:1 ... ${c.id}:${c.instances}`}
                 </small>
               </div>
             </Field>
+            {hasRequirements && <p className="notice">
+              This class has capability requirements. Update them in the blueprint JSON before removing or renaming a member identity.
+            </p>}
             <div className="field-divider" />
             <Field label="Model provider">
               <select
@@ -1951,7 +1959,7 @@ function ClassInspector({
         <Button
           icon="trash"
           tone="danger"
-          disabled={bp.agent_classes.length === 1}
+          disabled={bp.agent_classes.length === 1 || hasRequirements}
           onClick={onDelete}
         >
           Delete class
@@ -1992,6 +2000,7 @@ function Connections({ bp, update, setModal }) {
           </Button>
         }
       />
+      <CapabilityRequirements plan={bp} />
       <div className="registry-search">
         <div>
           <span className="registry-mark">
@@ -3000,6 +3009,7 @@ function Deployment({
   download,
 }) {
   const [selected, setSelected] = useState("");
+  const unavailable = validation?.package_availability?.available === false;
   const files = validation?.files || [],
     chosen = files.find((f) => f.path === selected) || files[0];
   return (
@@ -3214,14 +3224,19 @@ function Deployment({
           <Button
             icon="download"
             tone="primary"
-            disabled={validating}
+            disabled={validating || unavailable}
             onClick={download}
           >
             Download deployment
           </Button>
         </div>
       </div>
-      {validation && (
+      {unavailable ? (
+        <section className="package-preview">
+          <p className="notice amber" role="status">{validation.package_availability.reason}</p>
+          <CapabilityRequirements plan={bp} />
+        </section>
+      ) : validation && (
         <section className="package-preview">
           <div className="subheading">
             <h2>Deployment package</h2>

@@ -252,6 +252,8 @@ def summarize_changes(before: dict, after: dict) -> list[str]:
            new.get("tools", {}).get("read_only", False) for old, new in pairs):
         changes.append("Read-only tool policy updated")
 
+    if before.get("requirements", {}) != after.get("requirements", {}):
+        changes.append("Capability requirements updated")
     labels = {"connections": "MCP connections", "topology": "Agent communication", "flows": "Workflows", "knowledge": "Knowledge base", "target": "Deployment target", "gcp": "Google Cloud configuration", "advanced": "Runtime settings"}
     for key, label in labels.items():
         if before.get(key) != after.get(key):

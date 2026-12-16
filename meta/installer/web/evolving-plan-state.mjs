@@ -175,7 +175,7 @@ export function setupFacts(state, plan = guidePlan(state)) {
           tools.some((tool) => tool.rust_bundles?.length) && "Native bundles selected (setup required)",
         ]
           .filter(Boolean)
-          .join(", ") || "Conversation and read access",
+          .join(", ") || (plan.requirements ? "No service access established by this plan" : "Conversation and read access"),
     },
   ];
   if (

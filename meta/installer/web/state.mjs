@@ -19,10 +19,13 @@ export function slugify(value) {
     .slice(0, 36);
   return /^[a-z]/.test(safe) ? safe || "my-mob" : `mob-${safe || "project"}`;
 }
+function memberIdentity(agent, index, instances = agent.instances) {
+  return `${agent.id}:${agent.members?.[index]?.key || (instances === 1 ? "main" : index + 1)}`;
+}
 export function identities(blueprint) {
   return blueprint.agent_classes.flatMap((c) =>
     Array.from({ length: c.instances }, (_, i) => ({
-      id: `${c.id}:${c.members?.[i]?.key || (c.instances === 1 ? "main" : i + 1)}`,
+      id: memberIdentity(c, i),
       classId: c.id,
       name: c.members?.[i]?.name || (c.instances === 1 ? c.name : `${c.name} ${i + 1}`),
       role: c.description,
@@ -89,7 +92,11 @@ export function canResizeClass(blueprint, classId, count) {
   const agent = blueprint.agent_classes.find((item) => item.id === classId);
   if (!agent || !Number.isInteger(count) || count < 0) return false;
   const target = Math.min(classInstanceLimit(blueprint, classId), count);
-  const currentIds = identities(blueprint).filter((item) => item.classId === classId).map((item) => item.id);
+  const currentIds = Array.from({ length: agent.instances }, (_, i) => memberIdentity(agent, i));
+  // A single unnamed member becomes :1 when the class grows. Never
+  // transfer a declaration to another identity during a topology rewrite.
+  if (blueprint.requirements && currentIds.some((id, i) =>
+    Object.hasOwn(blueprint.requirements, id) && (i >= target || memberIdentity(agent, i, target) !== id))) return false;
   if (target === 0 || (agent.members?.length && target < agent.instances)) {
     const removed = new Set(currentIds.slice(target));
     if (removed.has(blueprint.topology.entrypoint)
@@ -147,8 +154,11 @@ export function dedupeEdges(edges) {
     return true;
   });
 }
+export function classHasRequirements(blueprint, classId) {
+  return Object.keys(blueprint.requirements || {}).some((id) => id.startsWith(`${classId}:`));
+}
 export function removeClass(blueprint, classId) {
-  if (blueprint.agent_classes.length === 1
+  if (blueprint.agent_classes.length === 1 || classHasRequirements(blueprint, classId)
       || !blueprint.agent_classes.some((item) => item.id !== classId && item.instances > 0)) return clone(blueprint);
   const next = clone(blueprint);
   next.agent_classes = next.agent_classes.filter((c) => c.id !== classId);
@@ -230,6 +240,7 @@ export function blueprintDiff(before, after) {
   }
   for (const c of original.values()) rows.push(`Remove ${c.name}`);
   compare("Tool connections", before.connections, after.connections);
+  compare("Capability requirements", before.requirements, after.requirements);
   compare("Communication topology", before.topology, after.topology);
   compare("Workflows", before.flows, after.flows);
   compare("Knowledge base", before.knowledge, after.knowledge);

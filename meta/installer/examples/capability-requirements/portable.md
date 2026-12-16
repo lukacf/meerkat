@@ -1,0 +1,49 @@
+# Export the launch team for a Rust host
+
+From `meta/installer`, use Forge’s Python environment to compile the [example
+Blueprint](blueprint.json) into a single UTF-8 file.
+
+```sh
+python -m launchkit.portable_team examples/capability-requirements/blueprint.json > team.json
+```
+
+The command runs offline without a Guide session or model credentials. Check
+that it exited successfully and review the entire file, including the prompts,
+before giving it to the destination. The Rust host needs only the reviewed
+`team.json` from Forge. It supplies its own runtime, model credentials, service
+adapters, storage and access policy. No Python process runs on its behalf.
+
+## What the file contains
+
+Version 1 has six fields.
+
+| Field | Meaning |
+| --- | --- |
+| `schema_version` | Integer `1` |
+| `definition_toml` | Native Meta definition with project ID, inline instructions, provider, model and a read-only profile for each initial member |
+| `roster` | Fixed `DurableAgentSpec` rows with exact identities, profiles, display names and labels |
+| `edges` | Resolved peer pairs with endpoints `a` and `b` |
+| `entrypoint` | Initial member identity, here `researcher:main` |
+| `requirements` | The [service declaration](README.md) for that project, including `needs` and `may_request` |
+
+The host validates the definition, roster, edges and requirements together.
+For this example it must resolve `messages.history` on `launch-channel` for
+`researcher:main` before that member starts. A later request for
+`documents.read` on `project-documents` requires operator review. Transferring
+the file grants neither read. The host checks the current account and access
+on each use and resolves them again on restore. Peer edges describe the
+desired topology. The read-only policy still governs tool calls.
+
+## Supported plans
+
+Every class must have fixed members with `tools.read_only` set to `true`.
+Native memory may be enabled or disabled. The host must support each selected
+provider and model. Version 1 supports local Mac and Linux plans with the
+default model authentication mode and read-only service operations.
+
+The exporter refuses cloud targets, setup helpers, profile-only classes,
+managed model bindings, flows, MCP connections, knowledge services, workspace
+tools, notes, built-ins, shell access, WorkGraph, schedules and native tool
+bundles. It handles Blueprint data only. Application callbacks, credentials,
+operator decisions and live runtime state stay outside the file. Existing
+Forge deployment packages continue to reject unresolved service requirements.

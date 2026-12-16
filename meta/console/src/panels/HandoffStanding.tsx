@@ -41,6 +41,8 @@ export function HandoffStanding({ context, report, orders, partial, scope, refre
   }
   const review = team.standing === "idle" && scope !== "unavailable" && !refreshing ? [...priority, ...other] : [];
   const index = selected === null ? -1 : review.indexOf(selected);
+  const unconfirmed = team.standing === "idle" && scope !== "unavailable" && !refreshing &&
+    (report.unconfirmedParents > 0 || orders.length === 0);
   const next = review.length ? review[(index + 1) % review.length] : undefined;
   const facts = [
     `${waiting} awaiting acceptance`, `${accepted} accepted`,
@@ -52,6 +54,11 @@ export function HandoffStanding({ context, report, orders, partial, scope, refre
     <div className="work-orders__more" data-testid="handoff-standing" role="status">
       <StatusPill tone={review.length ? "warn" : team.standing === "busy" ? "live" : "neutral"}>Team {team.standing}</StatusPill>
       <span className="work-orders__note">
+        {unconfirmed ? <strong className="work-orders__text" data-testid="handoff-unconfirmed">
+          {report.unconfirmedParents ? `${plural(report.unconfirmedParents, "parent")} with open child work and no linked order shown for that child. ` : null}
+          If you intended a handoff, no confirmation is visible here. A message or parent link alone cannot confirm acceptance or a start.
+          Check for an accepted order and a current run.{" "}
+        </strong> : null}
         {review.length ? (
           <strong className="work-orders__text" data-testid="handoff-idle-warning">
             Unresolved handoffs. {waiting ? "Review unanswered offers. " : ""}
@@ -86,7 +93,8 @@ export function HandoffStanding({ context, report, orders, partial, scope, refre
 
 export function HandoffFlag({ row }: { row: Handoff }) {
   if (row.stale) return null; // The existing order badge already names this state.
-  const flag = row.blocked ? "Work blocked" : row.outcome || (row.item && row.note ? "Check item" : null);
+  const flag = row.outcome || row.activity || (row.blocked ? "Work blocked" : row.waiting ? "Waiting"
+    : row.item && row.note ? "Check item" : row.acceptance === "Recorded" ? "Activity unknown" : null);
   return flag ? <StatusPill variant="quiet" tone={row.blocked || row.note ? "warn" : "neutral"}>{flag}</StatusPill> : null;
 }
 
@@ -109,7 +117,8 @@ export function HandoffDetail({ row, capturedAt }: { row: Handoff; capturedAt?: 
           </ul>
         ) : "None shown" },
         row.item && capturedAt !== undefined ? { label: "Snapshot", value: formatAbsoluteTime(capturedAt) } : null,
-        { label: "Runs or queue for this order", value: "Unknown" },
+        row.waiting ? { label: "Waiting", value: row.waiting } : null,
+        { label: "Runs or queue for this order", value: row.activity ? `${row.activity} · ${row.observation}` : "Unknown" },
       ]} />
       {row.note ? <p className="work-orders__text">{row.note}</p> : null}
       <p className="work-orders__note">

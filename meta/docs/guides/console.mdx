@@ -430,6 +430,18 @@ The sidebar, the roster panel and the topology use one rule, so an agent is list
 
 A helper is listed in the section of the agent that started it. Its own display group is ignored.
 
+<Warning>
+**Before saving a presentation group in 0.9.25**, stop all writers and back
+up the store and configuration together. A 0.9.24 gateway cannot read an
+identity record containing `presentation_group`. To roll back, restore both
+from that same backup. Leaving the field unset keeps the earlier record format.
+</Warning>
+
+In 0.9.23 and 0.9.24 the **Group** field wrote the `group` label. From
+0.9.25 it sets a presentation group instead, as do `presentation_group` in
+Python and `presentationGroup` in TypeScript. The older SDK helpers
+`display_group` and `displayGroup` still change the label.
+
 When you have permission to create or edit an agent, use **Group** in **New agent** or **Edit** to choose a section or type a name. Clear **Group** to return to the other grouping rules. The field changes only `presentation_group`. It leaves labels, permissions and caller memberships unchanged.
 
 The `group` label remains editable under **Labels**. Changing that label can affect which host [access rule](/concepts/access-control) matches through `match_labels`. Configured selectors still read their original inputs. For example, `labels.group` reads the label and `group` reads the gateway’s group value, which defaults to the role.
@@ -2117,12 +2129,62 @@ a reader meets has no frame.
 
 ### WorkGraph panel
 
-Open **WorkGraph** in the sidebar to see the shared ledger. This entry
-appears when the runtime offers WorkGraph. **Graph**, **Cards** and **Outline**
-share filters. With more than 32 items, the panel opens in Cards if
-most work is independent. Otherwise it opens in Graph for panes at
-least 720 pixels wide with three or more items, or Outline for smaller
-sets and narrower panes. Resizing keeps your view and page.
+Open **WorkGraph** in the sidebar to see the shared ledger. On gateways
+that provide operational snapshots, **Queue** opens on **Current**. It
+shows unfinished work, with ready items first. Check the scope and any
+partial-results notice before treating a row as the next item to take.
+**Graph**, **Cards** and **Outline** remain available. On older gateways
+the initial view depends on the item count, links and pane width.
+
+#### Read the queue
+
+- **Queued** means a live flow task for the current attempt is pending.
+  A queued message alone says nothing about that task.
+- **Add wait note** records the missing input under **Wait reason** and
+  the condition for continuing under **Resume when**. For example,
+  record “Waiting for the corrected package” and “Start reconciliation
+  when the reviewer attaches the package and its recipe.” Anyone who
+  can read the item can see the note. Keep private material out of it.
+  The text itself never schedules a wake or changes eligibility.
+  On open work, **Defer until** also sets a time in your local time zone.
+  The other readiness checks still apply when that time arrives.
+  Clearing the note keeps the deadline and any existing blockers.
+
+- **Executing** requires a recent observation of the specific live flow
+  task for the current attempt. The observation names the run and when
+  the gateway saw it. A claim, an accepted order or a delivery receipt
+  alone leaves execution unknown. A running flow does not tell you
+  which individual is working. Missing access can also leave activity unknown.
+- **Held claims** shows who holds the work. **No expiry** isolates claims
+  with no deadline. When the host verifies that a visible session and
+  member are the same holder, the holder filter groups them for display.
+  This leaves the original claim and permissions intact.
+- **Waiting** includes visible prerequisites and time limits. Inspect
+  the item for the reason and when it can resume. **Stale** includes
+  expired leases and items due for review under the host's progress
+  policy. A long-running check can still be due for a progress review.
+  **Read recent activity** requests the visible event history.
+- **Ready** covers work available to claim or reclaim. **Backlog** covers
+  open, unclaimed work. **Release** selects unfinished work labelled
+  `release` or `release:<name>`. **History** shows terminal items.
+
+#### Review several items together
+
+Where the signed-in operator can manage work, open **Group actions**.
+Choose items from one namespace, enter a reason and choose the action.
+
+- **Consolidate** adds related links to the retained item and leaves
+  the sources open in their existing states.
+- **Supersede** links the replacement to the sources and cancels them.
+- **Cancel items** cancels the selected sources without a replacement.
+
+Choose **Review group** to check each source revision and any retained
+item. **Apply reviewed group** submits one atomic request. A conflict
+leaves the group unchanged. If the answer is lost, retry the same review
+to retrieve its receipt. Do not start a new group to repeat that write.
+Original item IDs, evidence, references and history remain available.
+The gateway refuses unsafe closures, including a live dependency or
+another operator's claim.
 
 #### Reading the totals
 

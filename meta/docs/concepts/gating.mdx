@@ -220,7 +220,7 @@ default). Read open sets with
 **Timeouts on an idle gateway.** In Meta 0.9.24, an unanswered question set
 or an unacknowledged alert can remain open past its deadline until unrelated
 activity wakes the member decision driver. The agent's `timed_out` input can
-therefore arrive late. On main after 0.9.24, a running gateway processes
+therefore arrive late. From 0.9.25, a running gateway processes
 these deadlines and sends the timeout result to the requesting agent without
 waiting for another request. The deadline is not a guarantee of when the
 agent will run. This change does not affect approval requests: their expiry

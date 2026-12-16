@@ -52,6 +52,7 @@ use tokio::sync::RwLock;
 // code until then.
 #[allow(dead_code)]
 mod attention_weighing;
+pub(crate) mod disposition;
 pub use attention_weighing::{AttentionItemWriteMark, AttentionMarkedWriteError};
 // The host operator's reconciliation of a weighing record: the entry a host
 // calls. It hands the act to the ledger above and decides nothing.
@@ -305,6 +306,18 @@ pub enum AttentionLedgerHostStartOutcome {
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait WorkGraphStore: Send + Sync {
     fn kind(&self) -> WorkGraphStoreKind;
+
+    /// Either recover an operator's receipt or check and commit the entire
+    /// group in one write boundary, or read the operator’s bounded history.
+    /// Only newly changed items are returned beside the receipts. A wrapping store must forward this operation.
+    /// A store lacking an atomic implementation refuses it.
+    #[doc(hidden)]
+    async fn work_disposition(
+        &self,
+        _operation: crate::WorkDispositionOperation,
+    ) -> Result<(Vec<crate::WorkDispositionReceipt>, Vec<WorkItem>), WorkGraphError> {
+        Err(unsupported(self.kind()))
+    }
 
     async fn get_store_time_utc(&self) -> Result<DateTime<Utc>, WorkGraphError>;
 
@@ -2678,6 +2691,7 @@ pub(crate) struct MemoryWorkGraphState {
     // Keyed by (realm, namespace, the caller's canonical party key, key).
     pub(crate) order_keys:
         BTreeMap<(String, WorkNamespace, String, WorkAdmissionKey), WorkOrderReceipt>,
+    dispositions: disposition::Receipts,
     pub(crate) order_events: Vec<WorkOrderEvent>,
 }
 
@@ -2991,6 +3005,13 @@ impl MemoryWorkGraphStore {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl WorkGraphStore for MemoryWorkGraphStore {
+    async fn work_disposition(
+        &self,
+        operation: crate::WorkDispositionOperation,
+    ) -> Result<(Vec<crate::WorkDispositionReceipt>, Vec<WorkItem>), WorkGraphError> {
+        self.dispose_in_memory(operation).await
+    }
+
     fn kind(&self) -> WorkGraphStoreKind {
         WorkGraphStoreKind::Memory
     }
@@ -7424,6 +7445,13 @@ impl SqliteWorkGraphStore {
 #[cfg(not(target_arch = "wasm32"))]
 #[async_trait]
 impl WorkGraphStore for OnThisThread<'_> {
+    async fn work_disposition(
+        &self,
+        operation: crate::WorkDispositionOperation,
+    ) -> Result<(Vec<crate::WorkDispositionReceipt>, Vec<WorkItem>), WorkGraphError> {
+        self.dispose_in_sqlite(operation)
+    }
+
     fn kind(&self) -> WorkGraphStoreKind {
         WorkGraphStoreKind::Sqlite
     }

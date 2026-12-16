@@ -1,14 +1,16 @@
 //! What a host's configuration documents state about the WorkGraph
-//! attention weighing ledger.
+//! attention weighing ledger and claim policies.
 //!
-//! A host states two things in the `[tools]` table of a configuration
-//! document: whether it opted in to the ledger
+//! A host uses the `[tools]` table of a configuration document to state
+//! whether it opted in to the ledger
 //! (`workgraph_attention_ledger_enabled`) and where it keeps the ledger's
-//! continuity witness (`workgraph_attention_continuity_witness_dir`). They
-//! are read from the document itself ([`WorkGraphAttentionHostKeys`]) and
-//! are not members of [`crate::Config`]: the typed model does not carry
-//! them, a load of the document into it ignores them, and its serialized
-//! form never holds them.
+//! continuity witness (`workgraph_attention_continuity_witness_dir`). It
+//! can also specify the default duration of a new claim and how long a
+//! claim can go without progress before an operational read flags it
+//! (`workgraph_default_claim_lease_seconds`, `workgraph_stale_after_seconds`).
+//! [`WorkGraphAttentionHostKeys`] reads these settings from the document
+//! itself. The typed [`crate::Config`] ignores them on load and omits
+//! them when serialized.
 //!
 //! Where they are kept and read:
 //!
@@ -22,17 +24,14 @@
 //!   nowhere to keep them, and a realm source that gives no raw documents
 //!   answers none.
 //!
-//! This crate only carries the two statements. The WorkGraph crate reads
-//! them into its own typed values and neither this crate nor a host decides
-//! anything from them.
+//! The WorkGraph service applies the validated settings at host start.
 
 use std::path::PathBuf;
 
 use crate::config::ConfigError;
 
-/// The two statements of a host about the WorkGraph attention weighing
-/// ledger, as its configuration documents make them. The default is a
-/// document that states neither: not opted in, no witness directory.
+/// A host's document-only WorkGraph settings. The default leaves the
+/// attention ledger off and both claim policy intervals unset.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WorkGraphAttentionHostKeys {
@@ -44,20 +43,45 @@ pub struct WorkGraphAttentionHostKeys {
     /// host's state root. There is no default, and this crate does not
     /// resolve or check it.
     pub continuity_witness_dir: Option<PathBuf>,
+    default_claim_lease_seconds: Option<u64>,
+    stale_after_seconds: Option<u64>,
 }
 
 impl WorkGraphAttentionHostKeys {
-    /// The table of a configuration document that holds the two keys.
+    /// The table of a configuration document that holds the host keys.
     pub const TABLE: &'static str = "tools";
     /// The key of the opt-in: a boolean.
     pub const LEDGER_ENABLED: &'static str = "workgraph_attention_ledger_enabled";
     /// The key of the continuity witness directory: a path.
     pub const CONTINUITY_WITNESS_DIR: &'static str = "workgraph_attention_continuity_witness_dir";
 
-    /// Read the two keys from one parsed document. A key the document does
-    /// not state is the default. Only a boolean is the opt-in's value and
-    /// only a string the directory's: anything else is an error that names
-    /// the key.
+    /// A default lease for new ordinary claims that specify no duration or expiry.
+    pub const DEFAULT_CLAIM_LEASE_SECONDS: &'static str = "workgraph_default_claim_lease_seconds";
+    /// The evidence inactivity interval for a stale reading.
+    pub const STALE_AFTER_SECONDS: &'static str = "workgraph_stale_after_seconds";
+    /// The maximum relative WorkGraph claim lease and inactivity interval.
+    pub const MAX_INTERVAL_SECONDS: u64 = 365 * 24 * 60 * 60;
+    pub(crate) const NAMES: [&'static str; 4] = [
+        Self::LEDGER_ENABLED,
+        Self::CONTINUITY_WITNESS_DIR,
+        Self::DEFAULT_CLAIM_LEASE_SECONDS,
+        Self::STALE_AFTER_SECONDS,
+    ];
+
+    /// A validated duration, if explicitly configured.
+    pub fn default_claim_lease_seconds(&self) -> Option<u64> {
+        self.default_claim_lease_seconds
+    }
+
+    /// A validated evidence inactivity interval, if explicitly configured.
+    pub fn stale_after_seconds(&self) -> Option<u64> {
+        self.stale_after_seconds
+    }
+
+    /// Read the host keys from one parsed document. A key the document does
+    /// not state keeps its default. Require a boolean for the opt-in, a
+    /// string for the directory and bounded positive integers for intervals.
+    /// Invalid values produce an error naming the key.
     pub fn from_document(document: &toml::Value) -> Result<Self, ConfigError> {
         let mut keys = Self::default();
         keys.layer_document(document)?;
@@ -81,20 +105,44 @@ impl WorkGraphAttentionHostKeys {
             self.ledger_enabled = value
                 .clone()
                 .try_into::<bool>()
-                .map_err(|error| key_error(Self::LEDGER_ENABLED, &error))?;
+                .map_err(|error| key_error(Self::LEDGER_ENABLED, error.message()))?;
         }
         if let Some(value) = tools.get(Self::CONTINUITY_WITNESS_DIR) {
             self.continuity_witness_dir = Some(
                 value
                     .clone()
                     .try_into::<PathBuf>()
-                    .map_err(|error| key_error(Self::CONTINUITY_WITNESS_DIR, &error))?,
+                    .map_err(|error| key_error(Self::CONTINUITY_WITNESS_DIR, error.message()))?,
             );
+        }
+        for (name, interval) in [
+            (
+                Self::DEFAULT_CLAIM_LEASE_SECONDS,
+                &mut self.default_claim_lease_seconds,
+            ),
+            (Self::STALE_AFTER_SECONDS, &mut self.stale_after_seconds),
+        ] {
+            if let Some(value) = tools.get(name) {
+                let seconds = value
+                    .as_integer()
+                    .and_then(|seconds| u64::try_from(seconds).ok())
+                    .filter(|seconds| (1..=Self::MAX_INTERVAL_SECONDS).contains(seconds))
+                    .ok_or_else(|| {
+                        key_error(
+                            name,
+                            &format!(
+                                "expected an integer between 1 and {}",
+                                Self::MAX_INTERVAL_SECONDS
+                            ),
+                        )
+                    })?;
+                *interval = Some(seconds);
+            }
         }
         Ok(())
     }
 
-    /// The first of the two keys that a configuration sent as JSON names in
+    /// The first of the host keys that a configuration sent as JSON names in
     /// its `tools` object, whatever value it gives the key (`false` and
     /// `null` included): naming it is stating it.
     ///
@@ -104,17 +152,13 @@ impl WorkGraphAttentionHostKeys {
     /// ([`Self::full_replace_refusal`], [`Self::no_document_refusal`]).
     pub fn named_in_json(config: &serde_json::Value) -> Option<&'static str> {
         let tools = config.get(Self::TABLE)?.as_object()?;
-        [Self::LEDGER_ENABLED, Self::CONTINUITY_WITNESS_DIR]
-            .into_iter()
-            .find(|key| tools.contains_key(*key))
+        Self::NAMES.into_iter().find(|key| tools.contains_key(*key))
     }
 
     /// [`Self::named_in_json`] for a configuration sent as a document.
     pub fn named_in_document(document: &toml::Value) -> Option<&'static str> {
         let tools = document.get(Self::TABLE)?.as_table()?;
-        [Self::LEDGER_ENABLED, Self::CONTINUITY_WITNESS_DIR]
-            .into_iter()
-            .find(|key| tools.contains_key(*key))
+        Self::NAMES.into_iter().find(|key| tools.contains_key(*key))
     }
 
     /// What a full replace of the configuration answers for a payload that
@@ -141,7 +185,7 @@ impl WorkGraphAttentionHostKeys {
     }
 
     /// What a writer says where a patch changed `key`, set or removed: a
-    /// host reads the two keys when it starts, so one that is running goes
+    /// host reads these keys when it starts, so one that is running goes
     /// on as it started. The answer of a configuration write does not show
     /// the keys; this is the one line that says when the write is obeyed.
     pub fn next_start_note(key: &str) -> String {
@@ -153,11 +197,10 @@ impl WorkGraphAttentionHostKeys {
     }
 }
 
-fn key_error(key: &str, error: &toml::de::Error) -> ConfigError {
+fn key_error(key: &str, message: &str) -> ConfigError {
     ConfigError::from(<toml::de::Error as serde::de::Error>::custom(format!(
-        "{}.{key}: {}",
-        WorkGraphAttentionHostKeys::TABLE,
-        error.message()
+        "{}.{key}: {message}",
+        WorkGraphAttentionHostKeys::TABLE
     )))
 }
 
@@ -172,6 +215,39 @@ mod tests {
 
     fn keys_of(content: &str) -> WorkGraphAttentionHostKeys {
         WorkGraphAttentionHostKeys::from_toml_str(content).unwrap()
+    }
+
+    #[test]
+    fn host_workgraph_intervals_are_optional_layered_and_bounded() {
+        type Keys = WorkGraphAttentionHostKeys;
+        let lease = Keys::DEFAULT_CLAIM_LEASE_SECONDS;
+        let stale = Keys::STALE_AFTER_SECONDS;
+        let mut keys = keys_of("");
+        assert_eq!(keys.default_claim_lease_seconds(), None);
+        assert_eq!(keys.stale_after_seconds(), None);
+        for name in [lease, stale] {
+            for bad in ["0", "-1", "31536001", "1.0", "true", "'120'"] {
+                let error = Keys::from_toml_str(&format!("[tools]\n{name} = {bad}"))
+                    .expect_err("invalid interval");
+                assert!(error.to_string().contains(name));
+            }
+            assert_eq!(
+                Keys::named_in_json(&serde_json::json!({"tools":{name:null}})),
+                Some(name)
+            );
+            let layer: toml::Value = toml::from_str(&format!("[tools]\n{name} = 1")).unwrap();
+            assert_eq!(Keys::named_in_document(&layer), Some(name));
+            keys.layer_document(&layer).unwrap();
+        }
+        let override_lease: toml::Value =
+            toml::from_str(&format!("[tools]\n{lease} = 31536000")).unwrap();
+        keys.layer_document(&override_lease).unwrap();
+        assert_eq!(
+            keys.default_claim_lease_seconds(),
+            Some(Keys::MAX_INTERVAL_SECONDS)
+        );
+        assert_eq!(keys.stale_after_seconds(), Some(1));
+        assert!(!keys.ledger_enabled);
     }
 
     /// The opt-in is off unless a `[tools]` table sets it to `true`, an

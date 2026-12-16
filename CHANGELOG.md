@@ -88,6 +88,21 @@ them.
   member. Repeated refusals for the same binding log one warning until
   a successful read. Quarantined scopes and lost realms still refuse
   reads. The wire shape is unchanged.
+- A poisoned session scope now leaves a restoring member dormant.
+  Wake returns `MemberWakeRefusal::ResumeGateUnavailable`, and owed boot
+  work retries on `MobBuilder::with_member_wake_retry_backoff`. Starting
+  or resuming a mob can proceed with that member dormant. A declared
+  apply reports `Deferred` and a subsequent apply can realize the
+  identity once the store recovers. The apply result carries the reason.
+  Check `MobHandle::identity_entry` for `wake_retrying` set to
+  `resume_gate_unavailable` after a refused wake. Status and restore
+  share the warning for the refusal.
+- A refused dormant seat now carries the store's typed
+  `SessionError::Store` through `DormantSeatOutcome::Refused`. A pure
+  poisoned-scope refusal can retry until recovery or a restart.
+  Quarantine, lost authority and stale handles do not qualify. A member
+  that encounters quarantine or realm loss on wake still becomes Broken
+  and needs its host to revive it.
 
 ## [0.9.25] - 2026-12-15
 

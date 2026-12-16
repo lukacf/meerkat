@@ -246,6 +246,22 @@ async fn built_stopped_mob(
     Arc<MockSessionService>,
     Vec<(AgentIdentity, SessionId)>,
 ) {
+    built_stopped_mob_retrying_every(label, count, preparer, RETRY_STEP).await
+}
+
+/// [`built_stopped_mob`] with an owed retry whose backoff starts at
+/// `retry_step`: a row that asks what the lift itself left gives a step
+/// longer than the row, so that no owed retry runs in it.
+async fn built_stopped_mob_retrying_every(
+    label: &str,
+    count: usize,
+    preparer: Option<Arc<dyn crate::runtime::MemberBuildPreparer>>,
+    retry_step: Duration,
+) -> (
+    MobHandle,
+    Arc<MockSessionService>,
+    Vec<(AgentIdentity, SessionId)>,
+) {
     let service = Arc::new(MockSessionService::new());
     let _ = service.enable_runtime_adapter();
     let storage = MobStorage::in_memory();
@@ -284,7 +300,7 @@ async fn built_stopped_mob(
                 .with_session_service(restarted.clone())
                 .notify_orchestrator_on_resume(false)
                 .with_member_restore_policy(MemberRestorePolicy::Eager)
-                .with_member_wake_retry_backoff(RETRY_STEP, RETRY_STEP * 2);
+                .with_member_wake_retry_backoff(retry_step, retry_step * 2);
                 match preparer {
                     Some(preparer) => builder.with_member_build_preparer(preparer),
                     None => builder,
@@ -1754,37 +1770,183 @@ async fn a_wake_whose_durable_provision_needs_a_new_sign_in_still_breaks_the_mem
     .await;
 }
 
-/// The store's refusal of a member's session scope (a poisoned scope here),
-/// as the session layer hands it on.
-fn store_refuses_the_scope() -> SessionError {
-    SessionError::Store(Box::new(
-        meerkat_runtime::store::RuntimeStoreError::ScopeRefused {
-            scopes: vec![meerkat_runtime::store::RefusedScope::new(
-                "rt:refused",
-                "the store refused a batch",
-            )],
-        },
-    ))
+// ---------------------------------------------------------------------------
+// A host store that refuses the member's session. The store serves a
+// poisoned scope again at a later call, once its writer holds the fence
+// again: a restore that meets one ends for a retry. A quarantined scope and a
+// lost realm stay refused until the realm is reopened: a restore that meets
+// one breaks the member, as every store refusal did before.
+// ---------------------------------------------------------------------------
+
+/// A host store's refusal of a session whose scope is poisoned.
+fn poisoned_scope() -> meerkat_runtime::store::RuntimeStoreError {
+    meerkat_runtime::store::spi::SpiError::ScopePoisoned {
+        scope: "rt:refused".to_string(),
+        cause: "the host refused a batch of this scope".to_string(),
+    }
+    .into_read()
+}
+
+/// A host store's refusal of a session whose scope is quarantined (the
+/// store reports a conflict for it).
+fn quarantined_scope() -> meerkat_runtime::store::RuntimeStoreError {
+    meerkat_runtime::store::spi::SpiError::ScopeQuarantined {
+        scope: "rt:refused".to_string(),
+        cause: "conflicted in the store at version 2: repair the scope in the store, then \
+                reopen the realm"
+            .to_string(),
+    }
+    .into_read()
+}
+
+/// A host store's refusal of a session whose realm is lost.
+fn lost_realm() -> meerkat_runtime::store::RuntimeStoreError {
+    meerkat_runtime::store::spi::SpiError::RealmPoisoned("fenced out".to_string()).into_read()
+}
+
+/// [`poisoned_scope`], as the session layer hands it on.
+fn store_scope_poisoned() -> SessionError {
+    SessionError::Store(Box::new(poisoned_scope()))
+}
+
+/// [`quarantined_scope`], as the session layer hands it on.
+fn store_scope_quarantined() -> SessionError {
+    SessionError::Store(Box::new(quarantined_scope()))
+}
+
+/// [`lost_realm`], as the session layer hands it on.
+fn store_realm_lost() -> SessionError {
+    SessionError::Store(Box::new(lost_realm()))
+}
+
+/// Of the refusals a host store answers a session with, a restore retries
+/// one: a poisoned scope with no scope of another kind beside it, which the
+/// store serves again at a later call. A quarantined scope, a quarantined
+/// scope beside a poisoned one, a lost realm and a stale handle's refusal
+/// fail the member's restore, as every store refusal did before. A refusal
+/// that names no scope gets the store's own answer for it (the store never
+/// makes one; the mob adds no rule of its own). Each case is read plainly
+/// and as the cause of a shared lifecycle failure, and all are gathered
+/// before any is judged.
+#[test]
+fn of_a_host_stores_refusals_a_restore_retries_a_poisoned_scope_alone() {
+    use crate::runtime::builder::restore_error_is_retryable;
+    use meerkat_runtime::store::spi::SpiError;
+    use meerkat_runtime::store::{RefusedScope, RuntimeStoreError};
+
+    fn two_poisoned_scopes() -> RuntimeStoreError {
+        RuntimeStoreError::ScopeRefused {
+            scopes: vec![
+                RefusedScope::new("rt:refused", "the host refused a batch of this scope"),
+                RefusedScope::new("rt:other", "the host refused a batch of this scope"),
+            ],
+        }
+    }
+    fn quarantined_beside_poisoned() -> RuntimeStoreError {
+        let RuntimeStoreError::ScopeRefused { mut scopes } = quarantined_scope() else {
+            panic!("a quarantined scope is a scope refusal");
+        };
+        scopes.push(RefusedScope::new(
+            "rt:other",
+            "the host refused a batch of this scope",
+        ));
+        RuntimeStoreError::ScopeRefused { scopes }
+    }
+    fn stale_handle() -> RuntimeStoreError {
+        SpiError::StaleGeneration {
+            scope: "rt:refused".to_string(),
+            held: 1,
+            current: 2,
+        }
+        .into_read()
+    }
+    fn no_scope_named() -> RuntimeStoreError {
+        RuntimeStoreError::ScopeRefused { scopes: Vec::new() }
+    }
+
+    let cases: [(&str, fn() -> RuntimeStoreError); 7] = [
+        ("a poisoned scope", poisoned_scope),
+        ("two poisoned scopes", two_poisoned_scopes),
+        ("a quarantined scope", quarantined_scope),
+        (
+            "a quarantined scope beside a poisoned one",
+            quarantined_beside_poisoned,
+        ),
+        ("a lost realm", lost_realm),
+        ("a stale handle", stale_handle),
+        ("no scope named", no_scope_named),
+    ];
+    let seen = cases
+        .iter()
+        .map(|(name, refusal)| {
+            let plain = MobError::SessionError(SessionError::Store(Box::new(refusal())));
+            let shared = MobError::SharedLifecycleFailure(Arc::new(MobError::SessionError(
+                SessionError::Store(Box::new(refusal())),
+            )));
+            (
+                *name,
+                restore_error_is_retryable(&plain),
+                restore_error_is_retryable(&shared),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        seen,
+        vec![
+            ("a poisoned scope", true, true),
+            ("two poisoned scopes", true, true),
+            ("a quarantined scope", false, false),
+            ("a quarantined scope beside a poisoned one", false, false),
+            ("a lost realm", false, false),
+            ("a stale handle", false, false),
+            ("no scope named", true, true),
+        ],
+        "(the refusal, whether a restore retries it, whether it does as a shared failure's cause)"
+    );
+}
+
+/// A wake whose provision meets a host store that refuses the member's
+/// session for a poisoned scope ends for a retry: the member is dormant
+/// again, never broken, and once the store serves the scope again its next
+/// wake in the same process builds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_whose_durable_provision_meets_a_poisoned_scope_ends_retryable_and_its_retry_resumes()
+ {
+    a_wake_whose_durable_provision_fails_for_now_ends_retryable_and_its_retry_resumes(
+        ProvisionFailure::Error(store_scope_poisoned),
+    )
+    .await;
+}
+
+/// An eager start whose member's provision meets a host store that refuses
+/// the member's session for a poisoned scope leaves the member dormant, not
+/// broken, and the member's next wake builds it once the store serves the
+/// scope again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_eager_start_whose_members_durable_provision_meets_a_poisoned_scope_does_not_break_it() {
+    an_eager_start_whose_members_durable_provision_fails_for_now_does_not_break_it(
+        ProvisionFailure::Error(store_scope_poisoned),
+    )
+    .await;
 }
 
 /// A wake whose provision meets a store that refuses the member's session
-/// (its scope is poisoned or quarantined, or the realm is lost) breaks the
-/// member, and the member stays broken once the store answers again: its
-/// later wakes answer the recorded failure and build nothing. A store can
-/// serve a poisoned scope again while the process runs; that does not revive
-/// a member broken meanwhile. Its host does.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_wake_whose_durable_provision_meets_a_store_refusal_breaks_the_member_until_its_host_revives_it()
- {
+/// for `refusal`, a refusal that lasts until the realm is reopened, breaks
+/// the member, and the member stays broken once the store answers again: its
+/// later wakes answer the recorded failure and build nothing. Its host
+/// revives it.
+async fn a_wake_whose_durable_provision_meets_a_lasting_store_refusal_breaks_the_member(
+    refusal: fn() -> SessionError,
+) {
     let (resumed, service, member, session) = restarted_with_a_dormant_worker().await;
-    ProvisionFailure::Error(store_refuses_the_scope)
+    ProvisionFailure::Error(refusal)
         .set(&service, &session)
         .await;
 
     let first = wake_and_read(&resumed, &service, &member).await;
     assert!(
         matches!(&first.answer, Err(MobError::MemberRestoreFailed { .. })),
-        "a store refusal fails the member's restore: {:?}",
+        "a store refusal that lasts until the realm is reopened fails the member's restore: {:?}",
         first.answer
     );
     assert_eq!(
@@ -1812,5 +1974,656 @@ async fn a_wake_whose_durable_provision_meets_a_store_refusal_breaks_the_member_
     assert_eq!(
         again.creates, first.creates,
         "the later wake builds nothing: the store is not asked again"
+    );
+}
+
+/// A wake whose provision meets a quarantined scope breaks the member until
+/// its host revives it: the scope stays refused until it is repaired in the
+/// store and the realm is reopened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_whose_durable_provision_meets_a_quarantined_scope_breaks_the_member_until_its_host_revives_it()
+ {
+    a_wake_whose_durable_provision_meets_a_lasting_store_refusal_breaks_the_member(
+        store_scope_quarantined,
+    )
+    .await;
+}
+
+/// A wake whose provision meets a lost realm breaks the member until its
+/// host revives it: the realm stays refused until it is reopened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wake_whose_durable_provision_meets_a_lost_realm_breaks_the_member_until_its_host_revives_it()
+ {
+    a_wake_whose_durable_provision_meets_a_lasting_store_refusal_breaks_the_member(
+        store_realm_lost,
+    )
+    .await;
+}
+
+/// The lines a host reads of a member whose session the store refuses for a
+/// poisoned scope, among `warnings`: how many say the store refuses the
+/// session (the line a restore writes once for a poisoned scope, and a
+/// refused status read's line), and how many say the store serves the
+/// session again.
+///
+/// No line of the member may be the one a restore writes each time for every
+/// other cause ("could not finish now"): a restore that meets a poisoned
+/// scope writes through the mark, at every end. The helper fails the row on
+/// such a line, so one that stands in for the once-line is never counted as
+/// it.
+#[track_caller]
+fn poisoned_scope_lines(
+    warnings: &CapturedWarnings,
+    member: &AgentIdentity,
+    session: &SessionId,
+) -> (usize, usize) {
+    let session = session.to_string();
+    let warnings = warnings.lock().expect("captured warnings lock");
+    let of_the_member = |fields: &&CapturedFields| {
+        field(fields, "tracing.level") == Some("WARN")
+            && (field(fields, "agent_identity") == Some(member.as_str())
+                || field(fields, "member") == Some(member.as_str())
+                || field(fields, "bridge_session_id") == Some(session.as_str()))
+    };
+    let said = |text: &[&str]| {
+        warnings
+            .iter()
+            .filter(of_the_member)
+            .filter(|fields| {
+                field(fields, "message")
+                    .is_some_and(|message| text.iter().any(|t| message.contains(t)))
+            })
+            .count()
+    };
+    let each_time = said(&["could not finish now"]);
+    assert_eq!(
+        each_time, 0,
+        "a restore that meets a poisoned scope writes its line once, through the mark, and \
+         never the line a restore writes each time for every other cause; the warnings and \
+         errors of the row: {:?}",
+        *warnings
+    );
+    let refused = said(&[
+        "refuses the member's session for a poisoned scope",
+        "refused by the host store",
+    ]);
+    let served = said(&["serves the member's session again"]);
+    (refused, served)
+}
+
+/// Wait until MobMachine holds `member` Live.
+async fn live(handle: &MobHandle, member: &AgentIdentity) -> bool {
+    let mut published = handle.machine_state_watch_rx.clone();
+    let member_id = dsl::AgentIdentity::from_domain(member);
+    tokio::time::timeout(
+        ROW_STEP,
+        published.wait_for(|state| {
+            state.member_materialization.get(&member_id)
+                == Some(&dsl::MemberMaterializationPhase::Live)
+        }),
+    )
+    .await
+    .is_ok_and(|seen| seen.is_ok())
+}
+
+/// A member that owes boot work, whose session the host store refuses for a
+/// poisoned scope from the start on, is retried on the owed retry's backoff
+/// for as long as the store refuses: never broken, never faster than the
+/// backoff, its status reading `store_refused`. Its host reads ONE line for
+/// it, however many retries and status reads meet the refusal: the start's
+/// own. Once the store serves the scope again the next retry builds the
+/// member and one more line says so; a refusal that comes after that is
+/// logged again.
+///
+/// A current-thread runtime, so the start's and the actor's warnings reach
+/// this thread's capture.
+#[tokio::test]
+async fn a_member_retried_against_a_poisoned_scope_is_logged_once_and_once_more_when_the_store_answers()
+ {
+    use crate::runtime::handle::{MemberPreviewUnavailable, MobMemberStatus};
+
+    // A second registered dispatch keeps callsite interest per thread.
+    let _anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
+    let (service, storage, member, session) =
+        seat_member_with_provider_params_then_crash(false).await;
+    // The store refuses the member's session: the build of its durable
+    // session and every read of its status view.
+    service
+        .set_create_session_failure_error(&session, store_scope_poisoned)
+        .await;
+    service.refuse_status_view_reads(&session, store_scope_poisoned);
+
+    let (warnings, _capture) = capture_warnings();
+    let resumed = tokio::time::timeout(
+        ROW_STEP,
+        Box::pin(
+            MobBuilder::for_resume(storage)
+                .with_session_service(service.clone())
+                .with_member_restore_policy(MemberRestorePolicy::Eager)
+                .with_member_wake_retry_backoff(RETRY_STEP, RETRY_STEP * 2)
+                .resume(),
+        ),
+    )
+    .await
+    .expect("the start answers")
+    .expect("the start succeeds");
+    let after_start = resumed
+        .member_status(&member)
+        .await
+        .expect("the member's status");
+    assert_ne!(
+        after_start.status,
+        MobMemberStatus::Broken,
+        "a poisoned scope never breaks the member at a start: {after_start:?}"
+    );
+
+    // The owed retry runs against the refusal: the start's own attempt and
+    // five more.
+    const ATTEMPTS: usize = 6;
+    let attempts = tokio::time::timeout(ROW_STEP, async {
+        loop {
+            let attempts = service.create_fail_attempt_instants(&session).await;
+            if attempts.len() >= ATTEMPTS {
+                break attempts;
+            }
+            tokio::time::sleep(RETRY_STEP).await;
+        }
+    })
+    .await
+    .expect("the member's owed retry keeps running against the refusal");
+    let fastest = attempts
+        .windows(2)
+        .map(|pair| pair[1].duration_since(pair[0]))
+        .min()
+        .expect("more than one attempt");
+    let mut refused_reads = Vec::new();
+    for _ in 0..3 {
+        let status = resumed
+            .member_status(&member)
+            .await
+            .expect("the member's status");
+        refused_reads.push((
+            status.status != MobMemberStatus::Broken,
+            status.error.is_none(),
+            status.preview_unavailable,
+        ));
+    }
+    let during = poisoned_scope_lines(&warnings, &member, &session);
+
+    // The store serves the scope again: the next owed retry builds the
+    // member, with no delivery and no caller.
+    service.clear_create_session_failure(&session).await;
+    service.answer_status_view_reads(&session);
+    let built = live(&resumed, &member).await;
+    let after = poisoned_scope_lines(&warnings, &member, &session);
+    let served = resumed
+        .member_status(&member)
+        .await
+        .expect("the member's status");
+    let after_served_read = poisoned_scope_lines(&warnings, &member, &session);
+
+    // A refusal that comes after the store answered is logged again.
+    service.refuse_status_view_reads(&session, store_scope_poisoned);
+    let refused_again = resumed
+        .member_status(&member)
+        .await
+        .expect("the member's status");
+    let after_new_refusal = poisoned_scope_lines(&warnings, &member, &session);
+
+    assert!(
+        fastest >= RETRY_STEP,
+        "no retry runs faster than the owed retry's backoff: the shortest gap of {} attempts was \
+         {fastest:?}",
+        attempts.len()
+    );
+    assert_eq!(
+        refused_reads,
+        vec![(true, true, Some(MemberPreviewUnavailable::StoreRefused)); 3],
+        "while the store refuses, the member is not broken, carries no restore failure and its \
+         status reads store_refused"
+    );
+    assert!(
+        built,
+        "the member's owed retry builds it once the store answers"
+    );
+    assert_eq!(
+        served.preview_unavailable, None,
+        "the status read after the store's recovery is served"
+    );
+    assert_eq!(
+        refused_again.preview_unavailable,
+        Some(MemberPreviewUnavailable::StoreRefused),
+        "the store refuses the read again"
+    );
+    assert_eq!(
+        (during, after, after_served_read, after_new_refusal),
+        ((1, 0), (1, 1), (1, 1), (2, 1)),
+        "(lines that say the store refuses the session, lines that say it serves it again) \
+         while the store refuses, once the retry built the member, after a served status read, \
+         after a new refusal; the warnings and errors of the row: {:?}",
+        warnings.lock().expect("captured warnings lock")
+    );
+}
+
+/// A wake whose restore cannot read the member's resume view, because the
+/// host store refuses the session for a poisoned scope, ends for a retry:
+/// the member is dormant again, never broken. Every wake that meets the
+/// refusal ends so, and the member's host reads ONE line for them all. Once
+/// the store serves the scope again the next wake builds the member, and one
+/// more line says so.
+///
+/// A current-thread runtime, so the actor's warnings reach this thread's
+/// capture.
+#[tokio::test]
+async fn wakes_that_meet_a_poisoned_scope_at_the_view_read_end_retryable_and_are_logged_once() {
+    // A second registered dispatch keeps callsite interest per thread.
+    let _anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
+    let (service, storage, member, session) =
+        seat_member_with_provider_params_then_crash(false).await;
+    let resumed =
+        restarted_with_customized_restore(storage, &service, MemberRestorePolicy::OnDemand).await;
+    assert_eq!(
+        resumed.status().await.expect("the restarted mob answers"),
+        MobState::Running
+    );
+    assert_eq!(
+        phase_of(&resumed, &member),
+        Some(dsl::MemberMaterializationPhase::Dormant),
+        "the lazy start materialized nothing"
+    );
+    // The store refuses the member's session: the read of its resume view
+    // and every read of its status view.
+    service.refuse_persisted_session_metadata_reads_for(&session, store_scope_poisoned);
+    service.refuse_status_view_reads(&session, store_scope_poisoned);
+
+    let (warnings, _capture) = capture_warnings();
+    let mut wakes = Vec::new();
+    for _ in 0..3 {
+        let answer = tokio::time::timeout(ROW_STEP, resumed.ensure_member_live(&member))
+            .await
+            .expect("the wake answers");
+        let status = resumed
+            .member_status(&member)
+            .await
+            .expect("the member's status");
+        wakes.push((
+            matches!(
+                &answer,
+                Err(MobError::MemberWakeRefused {
+                    refusal: crate::MemberWakeRefusal::ResumeGateUnavailable,
+                    ..
+                })
+            ),
+            phase_of(&resumed, &member) == Some(dsl::MemberMaterializationPhase::Dormant),
+            status.status != crate::runtime::handle::MobMemberStatus::Broken,
+            status.error.is_none(),
+        ));
+    }
+    let during = poisoned_scope_lines(&warnings, &member, &session);
+
+    service.answer_persisted_session_metadata_reads_for(&session);
+    service.answer_status_view_reads(&session);
+    let built = tokio::time::timeout(ROW_STEP, resumed.ensure_member_live(&member))
+        .await
+        .expect("the wake answers");
+    let after = poisoned_scope_lines(&warnings, &member, &session);
+
+    assert_eq!(
+        wakes,
+        vec![(true, true, true, true); 3],
+        "(the wake ends with the retryable refusal, the member is dormant again, it is not \
+         broken, it carries no restore failure) for each wake that met the refusal"
+    );
+    assert!(
+        built.is_ok(),
+        "the wake after the store's recovery builds the member: {built:?}"
+    );
+    assert_eq!(
+        (during, after),
+        ((1, 0), (1, 1)),
+        "(lines that say the store refuses the session, lines that say it serves it again) \
+         after three refused wakes, and after the wake that built the member; the warnings and \
+         errors of the row: {:?}",
+        warnings.lock().expect("captured warnings lock")
+    );
+}
+
+/// The lift of a stopped mob rebuilds the members its Eager plan
+/// materializes. One member's durable observation meets a host store that
+/// refuses its session for a poisoned scope: that member ends Dormant with
+/// its owed retry, never Broken, the lift answers Ok with the mob Running
+/// and every other member Live. Its host reads ONE line for it, however many
+/// owed retries and status reads meet the refusal after the lift. Once the
+/// store serves the scope again the member's owed retry builds it, and one
+/// more line says so. (That the one line is the lift's own, written before
+/// any retry runs, is the next row's.)
+///
+/// A current-thread runtime, so the actor's warnings reach this thread's
+/// capture.
+#[tokio::test]
+async fn a_lifted_member_refused_for_a_poisoned_scope_is_retried_and_logged_once() {
+    // A second registered dispatch keeps callsite interest per thread.
+    let _anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
+    let (resumed, service, members) = built_stopped_mob("lift-poisoned-scope", 3, None).await;
+    let (failing, failing_session) = members[1].clone();
+    // The store refuses the member's session: the observation of its resume
+    // authority and every read of its status view.
+    service.refuse_resume_authority_observes(&failing_session, store_scope_poisoned);
+    service.refuse_status_view_reads(&failing_session, store_scope_poisoned);
+    // The explicit-resume work path's observations pass its probe (none is
+    // held); the actor's wake path never does.
+    let observations =
+        crate::runtime::actor::probe_explicit_resume_observations_for_test(resumed.mob_id());
+    observations.release(members.len());
+
+    let (warnings, _capture) = capture_warnings();
+    let lifted = tokio::time::timeout(ROW_STEP, resumed.resume())
+        .await
+        .expect("the explicit resume answers");
+    lifted.expect("a member that ends retryable is its own outcome: the lift answers Ok");
+    assert_eq!(
+        resumed.status().await.expect("the mob answers"),
+        MobState::Running
+    );
+    for (identity, _) in members.iter().filter(|(identity, _)| identity != &failing) {
+        assert_eq!(
+            phase_of(&resumed, identity),
+            Some(dsl::MemberMaterializationPhase::Live),
+            "{identity} is Live"
+        );
+    }
+    let after_lift = resumed
+        .member_status(&failing)
+        .await
+        .expect("the member's status");
+    assert_ne!(
+        after_lift.status,
+        crate::runtime::handle::MobMemberStatus::Broken,
+        "a poisoned scope never breaks a lifted member: {after_lift:?}"
+    );
+    assert!(
+        after_lift.error.is_none(),
+        "the member carries no restore failure: {after_lift:?}"
+    );
+
+    // The owed retry runs against the refusal: five more observations.
+    let observed = || {
+        service
+            .durable_reads_of(&failing_session)
+            .observe_session_resume_authority
+    };
+    let at_lift = observed();
+    tokio::time::timeout(ROW_STEP, async {
+        while observed() < at_lift + 5 {
+            tokio::time::sleep(RETRY_STEP).await;
+        }
+    })
+    .await
+    .expect("the member's owed retry keeps running against the refusal");
+    let during = poisoned_scope_lines(&warnings, &failing, &failing_session);
+
+    service.answer_resume_authority_observes(&failing_session);
+    service.answer_status_view_reads(&failing_session);
+    let built = live(&resumed, &failing).await;
+    let after = poisoned_scope_lines(&warnings, &failing, &failing_session);
+
+    assert!(
+        built,
+        "the member's owed retry builds it once the store answers"
+    );
+    assert_eq!(
+        (during, after),
+        ((1, 0), (1, 1)),
+        "(lines that say the store refuses the session, lines that say it serves it again) \
+         while the store refuses, and once the retry built the member; the warnings and errors \
+         of the row: {:?}",
+        warnings.lock().expect("captured warnings lock")
+    );
+}
+
+/// The one line a host reads of a lifted member whose session the store
+/// refuses for a poisoned scope is the lift's own: the explicit resume's
+/// work path writes it where it ends the member for a retry, before any owed
+/// retry runs. The lift answers Ok for such a member, so without that line a
+/// member that owes no boot work, which gets no owed retry, would leave its
+/// host nothing to read until its next status read or wake.
+///
+/// The owed retry's backoff is longer than the row, so no retry runs in it.
+/// A current-thread runtime, so the actor's warnings reach this thread's
+/// capture.
+#[tokio::test]
+async fn a_lift_writes_its_own_line_for_a_member_refused_for_a_poisoned_scope() {
+    // A second registered dispatch keeps callsite interest per thread.
+    let _anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
+    let (resumed, service, members) =
+        built_stopped_mob_retrying_every("lift-poisoned-scope-own-line", 2, None, ROW_STEP).await;
+    let (failing, failing_session) = members[1].clone();
+    service.refuse_resume_authority_observes(&failing_session, store_scope_poisoned);
+    // The explicit-resume work path's observations pass its probe (none is
+    // held); the actor's wake path never does.
+    let observations =
+        crate::runtime::actor::probe_explicit_resume_observations_for_test(resumed.mob_id());
+    observations.release(members.len());
+
+    let (warnings, _capture) = capture_warnings();
+    let lifted = tokio::time::timeout(ROW_STEP, resumed.resume())
+        .await
+        .expect("the explicit resume answers");
+    let at_lift = poisoned_scope_lines(&warnings, &failing, &failing_session);
+    let observed_at_lift = service
+        .durable_reads_of(&failing_session)
+        .observe_session_resume_authority;
+    let phase = phase_of(&resumed, &failing);
+
+    assert!(
+        lifted.is_ok(),
+        "a member that ends for a retry is its own outcome: the lift answers Ok: {lifted:?}"
+    );
+    assert_eq!(
+        phase,
+        Some(dsl::MemberMaterializationPhase::Dormant),
+        "the member is dormant again"
+    );
+    assert_eq!(
+        at_lift,
+        (1, 0),
+        "(lines that say the store refuses the session, lines that say it serves it again) \
+         when the lift answered, after {observed_at_lift} observation(s) of the member's resume \
+         authority and before any owed retry; the warnings and errors of the row: {:?}",
+        warnings.lock().expect("captured warnings lock")
+    );
+}
+
+/// The lift of a stopped mob whose planned member's resume view cannot be
+/// read, because a host store refuses the member's session for a poisoned
+/// scope, does not break that member: it ends Dormant with its owed retry,
+/// and the explicit resume answers Ok, where a store refusal used to break
+/// the member and was the resume's answer. Its host reads ONE line for the
+/// member, written at the lift, however many owed retries meet the refusal
+/// after it. Once the store serves the scope again the member's owed retry
+/// builds it, and one more line says so.
+///
+/// A current-thread runtime, so the actor's warnings reach this thread's
+/// capture.
+#[tokio::test]
+async fn a_lift_whose_view_read_meets_a_poisoned_scope_leaves_the_member_dormant_and_is_logged_once()
+ {
+    // A second registered dispatch keeps callsite interest per thread.
+    let _anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
+    let (service, storage, member, session) =
+        seat_member_with_provider_params_then_crash(true).await;
+    let resumed =
+        restarted_with_customized_restore(storage, &service, MemberRestorePolicy::Eager).await;
+    assert_eq!(
+        resumed
+            .status()
+            .await
+            .expect("the reconstructed mob answers"),
+        MobState::Stopped
+    );
+    // The store refuses the member's session: the read of its resume view
+    // and every read of its status view.
+    service.refuse_persisted_session_metadata_reads_for(&session, store_scope_poisoned);
+    service.refuse_status_view_reads(&session, store_scope_poisoned);
+
+    let (warnings, _capture) = capture_warnings();
+    let lifted = tokio::time::timeout(ROW_STEP, resumed.resume())
+        .await
+        .expect("the explicit resume answers");
+    let after_lift = resumed
+        .member_status(&member)
+        .await
+        .expect("the member's status");
+
+    // The owed retry runs against the refusal: three more reads of the
+    // member's resume view.
+    let at_lift = service.persisted_session_metadata_reads_for(&session);
+    let retried = tokio::time::timeout(ROW_STEP, async {
+        while service.persisted_session_metadata_reads_for(&session) < at_lift + 3 {
+            tokio::time::sleep(RETRY_STEP).await;
+        }
+    })
+    .await
+    .is_ok();
+    let during = poisoned_scope_lines(&warnings, &member, &session);
+
+    service.answer_persisted_session_metadata_reads_for(&session);
+    service.answer_status_view_reads(&session);
+    let built = live(&resumed, &member).await;
+    let after = poisoned_scope_lines(&warnings, &member, &session);
+
+    assert!(
+        lifted.is_ok(),
+        "a member that ends for a retry is its own outcome: the lift answers Ok: {lifted:?}"
+    );
+    assert_ne!(
+        after_lift.status,
+        crate::runtime::handle::MobMemberStatus::Broken,
+        "a poisoned scope never breaks a lifted member: {after_lift:?}"
+    );
+    assert!(
+        after_lift.error.is_none(),
+        "the member carries no restore failure: {after_lift:?}"
+    );
+    assert!(
+        retried,
+        "the member's owed retry keeps running against the refusal"
+    );
+    assert!(
+        built,
+        "the member's owed retry builds it once the store answers"
+    );
+    assert_eq!(
+        (during, after),
+        ((1, 0), (1, 1)),
+        "(lines that say the store refuses the session, lines that say it serves it again) \
+         while the store refuses, and once the retry built the member; the warnings and errors \
+         of the row: {:?}",
+        warnings.lock().expect("captured warnings lock")
+    );
+}
+
+/// A seat's first wake whose create meets a host store that refuses the
+/// seat's session for a poisoned scope leaves the seat Dormant with its
+/// session unborn: the wake ends with the retryable refusal and the member
+/// is never broken. Every wake that meets the refusal ends so, and the
+/// member's host reads ONE line for them all: the cause is named as the
+/// poisoned scope at a seat's first create too, so its line is written
+/// through the mark and not each time. Once the store serves the scope again
+/// the next wake creates the session, and one more line says so.
+///
+/// A current-thread runtime, so the actor's warnings reach this thread's
+/// capture.
+#[tokio::test]
+async fn a_seats_first_wakes_that_meet_a_poisoned_scope_leave_it_dormant_and_are_logged_once() {
+    // A second registered dispatch keeps callsite interest per thread.
+    let _anchor = tracing::Dispatch::new(tracing_subscriber::Registry::default());
+    let keys = tempfile::tempdir().expect("a comms identity root");
+    let service = Arc::new(MockSessionService::new());
+    let _adapter = service.enable_runtime_adapter();
+    let handle = MobBuilder::new(
+        with_unique_mob_id(sample_definition(), "seat-poisoned-scope"),
+        MobStorage::in_memory(),
+    )
+    .with_session_service(service.clone())
+    .with_member_comms_identity_root(keys.path())
+    .create()
+    .await
+    .expect("create the mob");
+    // A fresh turn-driven member seated Dormant: its seat built nothing.
+    let member = AgentIdentity::from("seat-poisoned-scope-worker");
+    let mut spec = SpawnMemberSpec::new("worker", member.clone());
+    spec.runtime_mode = Some(crate::MobRuntimeMode::TurnDriven);
+    let outcomes = handle
+        .seat_dormant_members(vec![spec])
+        .await
+        .expect("the seat batch answers");
+    let session = match &outcomes[0] {
+        crate::runtime::DormantSeatOutcome::Seated { session_id, .. } => session_id.clone(),
+        other => panic!("the fresh spec is seated: {other:?}"),
+    };
+    let unborn = || {
+        crate::runtime::boot_plan::domain_member_seat_session_unborn(
+            &handle.machine_state_watch_rx.borrow(),
+            &member,
+        )
+    };
+    assert!(unborn(), "the seat built nothing");
+    // The store refuses the seat's session: its first create.
+    service
+        .set_create_session_failure_error(&session, store_scope_poisoned)
+        .await;
+
+    let (warnings, _capture) = capture_warnings();
+    let mut wakes = Vec::new();
+    for _ in 0..3 {
+        let answer = tokio::time::timeout(ROW_STEP, handle.ensure_member_live(&member))
+            .await
+            .expect("the wake answers");
+        let status = handle
+            .member_status(&member)
+            .await
+            .expect("the member's status");
+        wakes.push((
+            matches!(
+                &answer,
+                Err(MobError::MemberWakeRefused {
+                    refusal: crate::MemberWakeRefusal::ResumeGateUnavailable,
+                    ..
+                })
+            ),
+            phase_of(&handle, &member) == Some(dsl::MemberMaterializationPhase::Dormant),
+            status.status != crate::runtime::handle::MobMemberStatus::Broken,
+            status.error.is_none(),
+            unborn(),
+        ));
+    }
+    let during = poisoned_scope_lines(&warnings, &member, &session);
+
+    service.clear_create_session_failure(&session).await;
+    let built = tokio::time::timeout(ROW_STEP, handle.ensure_member_live(&member))
+        .await
+        .expect("the wake answers");
+    let after = poisoned_scope_lines(&warnings, &member, &session);
+
+    assert_eq!(
+        wakes,
+        vec![(true, true, true, true, true); 3],
+        "(the wake ends with the retryable refusal, the member is dormant again, it is not \
+         broken, it carries no restore failure, its session is still unborn) for each wake that \
+         met the refusal"
+    );
+    assert!(
+        built.is_ok(),
+        "the wake after the store's recovery creates the seat's session: {built:?}"
+    );
+    assert!(!unborn(), "the created session is born");
+    assert_eq!(
+        (during, after),
+        ((1, 0), (1, 1)),
+        "(lines that say the store refuses the session, lines that say it serves it again) \
+         after three refused wakes, and after the wake that created the session; the warnings \
+         and errors of the row: {:?}",
+        warnings.lock().expect("captured warnings lock")
     );
 }

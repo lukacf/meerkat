@@ -228,6 +228,13 @@ impl MobActor {
     /// answers Ok for it. A refused resolution is what the resume answers
     /// instead (the attempt is then abandoned before the member's work
     /// settles).
+    ///
+    /// A host store that refuses the member's session for a poisoned scope
+    /// is written here as a warning, once for the member's session
+    /// ([`super::member_status_lane::warn_poisoned_scope_retry_once`]): the
+    /// resume answers Ok for the member, and a member that owes no boot work
+    /// gets no owed retry that would write the line. Every other cause keeps
+    /// its INFO line.
     fn resolve_explicit_resume_member_retryable(
         &mut self,
         identity: &mob_dsl::AgentIdentity,
@@ -243,13 +250,24 @@ impl MobActor {
             "resolve_retryable_explicit_resume_member",
         ) {
             Ok(_) => {
-                tracing::info!(
-                    mob_id = %self.definition.id,
-                    agent_identity = %identity.0,
-                    %error,
-                    "an explicitly resumed member's restore waits on work in flight or an unavailable store; its owed retry is armed"
-                );
-                self.schedule_owed_member_wake_retry(&AgentIdentity::from(identity.0.as_str()));
+                let member = AgentIdentity::from(identity.0.as_str());
+                if crate::runtime::builder::restore_error_is_poisoned_scope(&error) {
+                    super::member_status_lane::warn_poisoned_scope_retry_once(
+                        &self.member_status_view_reads,
+                        self.dsl_authority.state(),
+                        &self.definition.id,
+                        &member,
+                        &error,
+                    );
+                } else {
+                    tracing::info!(
+                        mob_id = %self.definition.id,
+                        agent_identity = %identity.0,
+                        %error,
+                        "an explicitly resumed member's restore waits on work in flight or an unavailable store; its owed retry is armed"
+                    );
+                }
+                self.schedule_owed_member_wake_retry(&member);
             }
             Err(refused) => self.retain_explicit_resume_error(refused),
         }

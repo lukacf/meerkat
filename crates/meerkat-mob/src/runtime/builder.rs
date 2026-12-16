@@ -9019,6 +9019,11 @@ struct RuntimeWiring {
     /// The actor's marks for the idle scan, shared by the handles and the
     /// actor (see `idle_marks`).
     idle_marks: Arc<super::idle_marks::IdleScanMarks>,
+    /// The actor's member status reads with their logged-once marks of a
+    /// refused member session, made before a resume's restore pass so that
+    /// the pass and the actor write through the same marks (see
+    /// `MemberStatusViewReads`).
+    member_status_view_reads: super::actor::member_status_lane::MemberStatusViewReads,
 }
 
 /// Owns the supervisor bridge until actor publication succeeds. Builder
@@ -11166,6 +11171,7 @@ impl MobBuilder {
                 boot_set_basis: super::boot_plan::MobBootSetBasisCell::default(),
                 work_guards,
                 idle_marks: Arc::default(),
+                member_status_view_reads: Default::default(),
             };
             let per_spawn_external_tools: super::handle::PerSpawnExternalTools = Arc::default();
             let preview_handle = MobHandle {
@@ -11376,6 +11382,7 @@ impl MobBuilder {
                     resume_restore_concurrency,
                     &wiring.member_residency,
                     wiring.incarnation,
+                    &wiring.member_status_view_reads,
                 ))
                 .await?;
                 // T3 (ADJ-P4-1): re-derive cross-host route-install obligations
@@ -12252,6 +12259,7 @@ impl MobBuilder {
         restore_concurrency: usize,
         member_residency: &super::boot_plan::MemberResidencyConfig,
         incarnation: meerkat_core::service::MobIncarnationId,
+        refusal_marks: &super::actor::member_status_lane::MemberStatusViewReads,
     ) -> Result<
         (
             bool,
@@ -12439,6 +12447,7 @@ impl MobBuilder {
             restored_overlays: &mut restored_overlays,
             tool_handle,
             composition_binding,
+            refusal_marks,
         };
         let mut successor_search = MemberSuccessorSearch {
             listed_sessions: &listed_sessions,
@@ -13023,6 +13032,7 @@ impl MobBuilder {
                 boot_set_basis: super::boot_plan::MobBootSetBasisCell::default(),
                 work_guards,
                 idle_marks: Arc::default(),
+                member_status_view_reads: Default::default(),
             };
             let flow_target_provisioner = Arc::new(std::sync::RwLock::new(None));
             let explicit_resume_operations =
@@ -13192,6 +13202,7 @@ impl MobBuilder {
                 boot_set_basis,
                 work_guards,
                 idle_marks,
+                member_status_view_reads,
             } = wiring;
             let handle_session_service = session_service.clone();
             let wiring_public_phase = seeded_mob_public_phase(dsl_authority.state());
@@ -13553,8 +13564,7 @@ impl MobBuilder {
                 member_status_observation_capacity: Arc::new(tokio::sync::Semaphore::new(
                     super::actor::member_status_lane::MAX_CONCURRENT_MEMBER_STATUS_OBSERVATIONS,
                 )),
-                member_status_view_reads:
-                    super::actor::member_status_lane::MemberStatusViewReads::default(),
+                member_status_view_reads,
                 #[cfg(feature = "openai-live")]
                 live_durable_source_loads:
                     super::actor::live_durable_source_loads::LiveDurableSourceLoads::default(),
@@ -14336,6 +14346,10 @@ pub(super) struct MemberRestoreCommit<'a> {
         &'a mut BTreeMap<AgentIdentity, Option<Arc<dyn AgentToolDispatcher>>>,
     pub(super) tool_handle: &'a MobHandle,
     pub(super) composition_binding: &'a super::composition::MobCompositionBinding,
+    /// The logged-once marks of a refused member session
+    /// (`MemberStatusViewReads`): a restore that ends for a retry against a
+    /// poisoned scope is written once through them.
+    pub(super) refusal_marks: &'a super::actor::member_status_lane::MemberStatusViewReads,
 }
 
 /// The roster a member restore's turn writes.
@@ -14637,6 +14651,15 @@ pub(super) enum RetryableRestoreCause {
     /// obligation, and its retry joins the work still in flight; a member
     /// refused for the limit owes none, and its next caller wakes it.
     RestoreUnavailable,
+    /// The restore met a host store that refuses the member's session for a
+    /// poisoned scope and no other cause
+    /// ([`super::actor::SessionStoreFailureClass::PoisonedScope`]). The store
+    /// serves such a scope again at a later call, so the member stays
+    /// Dormant, as for [`Self::RestoreUnavailable`]. Its host reads one
+    /// line for the refusal however many restores meet it, and one more
+    /// when the store serves the session again
+    /// ([`super::actor::member_status_lane::warn_poisoned_scope_retry_once`]).
+    StoreScopePoisoned,
     /// The durable authority of the member's session moved while the member
     /// was resumed: a store-only write of the session (an operator
     /// instruction record, say) committed between the reads of its resume
@@ -14653,9 +14676,10 @@ impl RetryableRestoreCause {
     pub(super) fn wake_kind(self) -> mob_dsl::MemberWakeRetryableKind {
         match self {
             Self::BuildPreparation => mob_dsl::MemberWakeRetryableKind::BuildPreparationRefused,
-            Self::SeatCreateUnavailable | Self::RestoreUnavailable | Self::ResumeAuthorityMoved => {
-                mob_dsl::MemberWakeRetryableKind::ResumeGateUnavailable
-            }
+            Self::SeatCreateUnavailable
+            | Self::RestoreUnavailable
+            | Self::StoreScopePoisoned
+            | Self::ResumeAuthorityMoved => mob_dsl::MemberWakeRetryableKind::ResumeGateUnavailable,
         }
     }
 
@@ -14663,9 +14687,10 @@ impl RetryableRestoreCause {
     pub(super) fn wake_refusal(self) -> crate::MemberWakeRefusal {
         match self {
             Self::BuildPreparation => crate::MemberWakeRefusal::BuildPreparationRetry,
-            Self::SeatCreateUnavailable | Self::RestoreUnavailable | Self::ResumeAuthorityMoved => {
-                crate::MemberWakeRefusal::ResumeGateUnavailable
-            }
+            Self::SeatCreateUnavailable
+            | Self::RestoreUnavailable
+            | Self::StoreScopePoisoned
+            | Self::ResumeAuthorityMoved => crate::MemberWakeRefusal::ResumeGateUnavailable,
         }
     }
 }
@@ -14717,6 +14742,11 @@ fn retryable_durable_provision_failure(error: &MobError) -> Option<RetryableRest
             reason: SessionResumeUnavailableReason::AuthorityChangedDuringMaterialization,
             ..
         } => Some(RetryableRestoreCause::ResumeAuthorityMoved),
+        // A poisoned scope is named as itself: the store serves it again
+        // later, and the line that says so is written once.
+        MobError::SessionError(error) if session_error_is_poisoned_scope(error) => {
+            Some(RetryableRestoreCause::StoreScopePoisoned)
+        }
         MobError::SessionError(error) if session_error_clears(error) => {
             Some(RetryableRestoreCause::RestoreUnavailable)
         }
@@ -14792,6 +14822,36 @@ pub(super) fn restore_error_is_retryable(error: &MobError) -> bool {
     }
 }
 
+/// Whether a member's restore failed because a host store refuses its
+/// session for a poisoned scope and no other cause
+/// ([`super::actor::SessionStoreFailureClass::PoisonedScope`]): the one
+/// refusal of the store a restore retries ([`restore_error_is_retryable`]).
+/// The line a host reads for it is written once
+/// ([`super::actor::member_status_lane::warn_poisoned_scope_retry_once`]).
+pub(super) fn restore_error_is_poisoned_scope(error: &MobError) -> bool {
+    match error {
+        MobError::SharedLifecycleFailure(inner) => restore_error_is_poisoned_scope(inner),
+        MobError::SessionError(error) => session_error_is_poisoned_scope(error),
+        _ => false,
+    }
+}
+
+/// [`restore_error_is_poisoned_scope`] for the session service's error.
+fn session_error_is_poisoned_scope(error: &meerkat_core::service::SessionError) -> bool {
+    use meerkat_core::service::SessionError;
+
+    match error {
+        SessionError::WithSettlementFailures { error, .. } => {
+            session_error_is_poisoned_scope(error)
+        }
+        SessionError::Store(source) => {
+            super::actor::session_store_failure_class(source.as_ref())
+                == super::actor::SessionStoreFailureClass::PoisonedScope
+        }
+        _ => false,
+    }
+}
+
 /// The name of the cause a retryable restore error
 /// ([`restore_error_is_retryable`]) ends its member's restore for: the name
 /// a wake and a start write for a provision that ends the same way
@@ -14812,7 +14872,10 @@ pub(super) fn retryable_restore_cause_name(error: &MobError) -> &'static str {
 
 /// Whether a session service failure clears on its own: the store could not
 /// serve the request now
-/// ([`super::actor::SessionStoreFailureClass::Unavailable`]), the session was
+/// ([`super::actor::SessionStoreFailureClass::Unavailable`]), or refuses the
+/// session for a poisoned scope and no other cause
+/// ([`super::actor::SessionStoreFailureClass::PoisonedScope`]: the store
+/// serves such a scope again at a later call), the session was
 /// busy, its runtime authority was unavailable, another runtime owner holds
 /// its hosting claim (or the claim cannot be taken now), its external write
 /// authority could not be checked without waiting, or the session's build
@@ -14821,11 +14884,10 @@ pub(super) fn retryable_restore_cause_name(error: &MobError) -> &'static str {
 /// ([`meerkat_core::AuthErrorKind::clears_on_its_own`]: the credential's
 /// source or the credential store cannot answer now, or a lookup of the
 /// credential is in flight). A malformed or
-/// refusing persisted state, a store that refuses the session (a poisoned or
-/// quarantined scope, a lost realm: a restore does not tell them apart, so
-/// one that meets any of them is terminal also where the store can serve a
-/// poisoned scope again later, and the member it breaks is revived by its
-/// host), a durable tail held for or
+/// refusing persisted state, a store that refuses the session until its
+/// realm is reopened (a quarantined scope, a lost realm:
+/// [`super::actor::SessionStoreFailureClass::RefusedUntilReopen`]; the
+/// member it breaks is revived by its host), a durable tail held for or
 /// refused by its
 /// recovery (a hold is reported with the member Broken, so its host sees it),
 /// quarantined or diverged durable evidence (which needs its sanctioned
@@ -14837,10 +14899,11 @@ pub(super) fn session_error_is_retryable(error: &meerkat_core::service::SessionE
 
     match error {
         SessionError::WithSettlementFailures { error, .. } => session_error_is_retryable(error),
-        SessionError::Store(source) => {
-            super::actor::session_store_failure_class(source.as_ref())
-                == super::actor::SessionStoreFailureClass::Unavailable
-        }
+        SessionError::Store(source) => matches!(
+            super::actor::session_store_failure_class(source.as_ref()),
+            super::actor::SessionStoreFailureClass::Unavailable
+                | super::actor::SessionStoreFailureClass::PoisonedScope
+        ),
         SessionError::RuntimeUnavailable { .. }
         | SessionError::Busy { .. }
         | SessionError::ServedElsewhere { .. }
@@ -17066,7 +17129,13 @@ async fn provision_fresh_member_restore_body(
             {
                 MemberRestoreProvisionOutcome::Retryable {
                     reason,
-                    cause: RetryableRestoreCause::SeatCreateUnavailable,
+                    // A poisoned scope is named as itself, as a durable
+                    // provision names it: its line is written once.
+                    cause: if restore_error_is_poisoned_scope(&error) {
+                        RetryableRestoreCause::StoreScopePoisoned
+                    } else {
+                        RetryableRestoreCause::SeatCreateUnavailable
+                    },
                 }
             } else {
                 MemberRestoreProvisionOutcome::Failed(super::handle::RestoreFailureDiagnostic {
@@ -17681,7 +17750,10 @@ async fn restore_member_on_successor(
 /// The member is not recorded broken for such a cause, so the line written
 /// here is where its host reads it: a warning each time, with the member,
 /// the cause and the error's text. The host's own request to prepare the
-/// build later is its decision, not a fault, and stays at INFO.
+/// build later is its decision, not a fault, and stays at INFO. A host
+/// store that refuses the member's session for a poisoned scope is written
+/// once, through the marks the actor takes over
+/// ([`super::actor::member_status_lane::warn_poisoned_scope_retry_once`]).
 #[cfg(feature = "runtime-adapter")]
 fn end_member_restore_retryable(
     commit: &mut MemberRestoreCommit<'_>,
@@ -17713,6 +17785,16 @@ fn end_member_restore_retryable(
             ?cause,
             %reason,
             "the member's restore is to be retried; the member stays dormant"
+        );
+    } else if cause == RetryableRestoreCause::StoreScopePoisoned {
+        // Written once for the member's session and binding, not at every
+        // restore that meets the refusal.
+        super::actor::member_status_lane::warn_poisoned_scope_retry_once(
+            commit.refusal_marks,
+            commit.authority.state(),
+            &commit.tool_handle.definition.id,
+            &entry.agent_identity,
+            &reason,
         );
     } else {
         tracing::warn!(

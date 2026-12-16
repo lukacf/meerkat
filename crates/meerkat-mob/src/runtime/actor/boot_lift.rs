@@ -1304,6 +1304,7 @@ impl MobActor {
                         attempt,
                         "RestoreUnavailable",
                         &reason,
+                        false,
                     );
                 }
                 Err(ExplicitResumeBootMemberUnprepared::HostRefused(reason)) => {
@@ -1597,13 +1598,17 @@ impl MobActor {
     /// The member is not recorded broken for such a cause, so the line
     /// written here is where its host reads it: a warning each time, with
     /// the member, the cause's name (`cause_name`, as a wake and a start
-    /// write it) and the error's text.
+    /// write it) and the error's text. With `poisoned_scope` the cause is a
+    /// host store that refuses the member's session for a poisoned scope:
+    /// that is written once, however many restores meet it
+    /// ([`super::member_status_lane::warn_poisoned_scope_retry_once`]).
     fn end_explicit_resume_boot_member_retryable(
         &mut self,
         identity: &AgentIdentity,
         attempt: u64,
         cause_name: &'static str,
         cause: &dyn std::fmt::Display,
+        poisoned_scope: bool,
     ) {
         match self.apply_dsl_signal_collect_transition(
             mob_dsl::MobMachineSignal::ResolveMemberRevivalRetryable {
@@ -1614,15 +1619,25 @@ impl MobActor {
             "resolve_retryable_explicit_resume_boot_member",
         ) {
             Ok(_) => {
-                tracing::warn!(
-                    mob_id = %self.definition.id,
-                    agent_identity = %identity,
-                    cause = cause_name,
-                    error = %cause,
-                    "a planned member's rebuild could not finish now (work in flight, an \
-                     unavailable store or its host): its owed retry is armed and the member \
-                     stays dormant, not broken"
-                );
+                if poisoned_scope {
+                    super::member_status_lane::warn_poisoned_scope_retry_once(
+                        &self.member_status_view_reads,
+                        self.dsl_authority.state(),
+                        &self.definition.id,
+                        identity,
+                        cause,
+                    );
+                } else {
+                    tracing::warn!(
+                        mob_id = %self.definition.id,
+                        agent_identity = %identity,
+                        cause = cause_name,
+                        error = %cause,
+                        "a planned member's rebuild could not finish now (work in flight, an \
+                         unavailable store or its host): its owed retry is armed and the member \
+                         stays dormant, not broken"
+                    );
+                }
                 self.schedule_owed_member_wake_retry(identity);
             }
             Err(refused) => {
@@ -1651,6 +1666,7 @@ impl MobActor {
                 attempt,
                 crate::runtime::builder::retryable_restore_cause_name(&error),
                 &error,
+                crate::runtime::builder::restore_error_is_poisoned_scope(&error),
             );
             return;
         }

@@ -429,9 +429,26 @@ committed. Four steps, per member:
    is opened again (in a new process, or with a new open of the realm in
    this one), and a start over the reopened realm, under the hold again,
    recovers the member. A member that is woken while the store refuses its
-   session's scope (for example by a delivery or a schedule) is recorded
-   Broken, and it stays Broken after the store serves the scope again: the
-   store's recovery does not revive it, its host does.
+   session for a poisoned scope (for example by a delivery or a schedule)
+   is not recorded Broken: its wake is refused for a retry and it stays
+   dormant, as it does when the store cannot serve the session now, and a
+   member that owes boot work is woken again on the owed retry's backoff
+   until the store serves the scope. Its status reads `store_refused`
+   meanwhile, its identity entry (when the member is one) reads
+   `wake_retrying: resume_gate_unavailable`, one warning names the refusal
+   however many attempts meet it, and one more line says when the store
+   serves the session again. If the
+   store never serves the scope again in this process, the member is woken
+   and refused on that backoff without end and is never recorded Broken:
+   its host sees the one warning and `store_refused`, and the way out is to
+   open the realm again (a restart of the process does), after which the
+   start recovers the member. A member
+   that is woken while its scope is quarantined, or while its realm is
+   lost, is recorded Broken, and its host revives it: those refusals last
+   until the realm is reopened. The mob's own read of a session's resume
+   authority hands the store's refusal on as the store answered it, typed,
+   so that a restore, a dormant seat and a declared apply can ask the store
+   which of the three it is.
 
 ```rust
 use meerkat_mob::{AgentIdentity, HostRunStartHoldReason, MobBuilder, MobError, MobHandle};

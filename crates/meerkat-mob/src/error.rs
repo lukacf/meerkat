@@ -450,7 +450,9 @@ pub enum MemberWakeRefusal {
     /// its durable resume gate was unavailable, a lifecycle operation on its
     /// session (the takeover of its attachment) was still in flight, or the
     /// session service could not serve it now (a store failure that clears
-    /// on its own, a busy session, unavailable runtime authority, a hosting
+    /// on its own, a host store that refuses the session for a poisoned
+    /// scope, which the store serves again at a later call, a busy session,
+    /// unavailable runtime authority, a hosting
     /// claim another owner holds, an external write authority that could not
     /// be checked without waiting, a provider credential whose source or
     /// store cannot answer now or whose lookup is in flight, or, at a wake
@@ -469,7 +471,10 @@ pub enum MemberWakeRefusal {
     /// a retry (a session or a store that cannot serve it now, a session
     /// written again under every verdict), at a wake, a start or the lift
     /// of a stopped mob, the cause is written to the host's log: a warning
-    /// with the member, the cause and the error's text, each time. A cause
+    /// with the member, the cause and the error's text, each time. A host
+    /// store's refusal for a poisoned scope is written once for the member's
+    /// session, however many restores and status reads meet it, and once
+    /// more when the store serves the session again. A cause
     /// that never clears is retried without end: by the mob's own retry of
     /// a member that owes boot work
     /// ([`crate::MobBuilder::with_member_wake_retry_backoff`]), and by every
@@ -2671,7 +2676,8 @@ impl MemberCustodyDeferralCause {
                     // scope, a lost realm) defers nothing: it fails the
                     // operation that met it, as it did before the store
                     // typed it.
-                    SessionStoreFailureClass::RefusedUntilReopen => None,
+                    SessionStoreFailureClass::PoisonedScope
+                    | SessionStoreFailureClass::RefusedUntilReopen => None,
                 }
             }
             _ => None,

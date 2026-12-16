@@ -14884,6 +14884,11 @@ async fn handle_memory_quarantine_decide(
         Ok(scope) => scope,
         Err(err) => return memory_panel_store_error(response_id, err),
     };
+    // Looking up the private owner may have suspended the request. A
+    // revoked credential or a change to the review grant ends it here.
+    if let Err(error) = decider.recheck("meta/memory/quarantine/decide", params) {
+        return response_value(response_id, None, Some(error));
+    }
     let reviewer = crate::memory::review::QuarantineReviewer::Operator {
         principal: Some(decider.principal.clone()),
     };
@@ -19921,6 +19926,7 @@ impl ConsoleApprovalDecider {
         crate::runtime::GatingDecisionEvidence {
             assurance: meerkat_core::ApprovalAssurance::PersonAuthenticated,
             login_scope_digest: self.human.login_scope_digest(),
+            mcp_token_id: self.human.mcp_token_id().map(str::to_owned),
         }
     }
 }
@@ -21803,6 +21809,9 @@ async fn handle_console_runtime_rpc_with_visibility(
             )
         })
         .await,
+        "meta/blob/upload" if governance.verification.as_ref()
+            .and_then(crate::runtime::ConsoleCallerVerification::mcp_token_id).is_some() =>
+            Box::pin(mcp_door::upload_image(runtime,&request.params,response_id)).await,
         "meta/blob/get" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             let Some(blob_id) = request
                 .params

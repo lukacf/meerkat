@@ -3741,6 +3741,7 @@ dependencies = [
  "hmac 0.12.1",
  "icu_normalizer",
  "icu_properties",
+ "jsonschema",
  "jsonwebtoken",
  "meerkat",
  "meerkat-authorization",

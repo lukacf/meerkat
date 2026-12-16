@@ -72,6 +72,7 @@ impl ApprovalConsole {
         let app = console_json_router_with_state(ConsoleJsonState {
             decisions,
             session_fences: fences,
+            mcp_door: ConsoleMcpDoor::On,
             runtime: Some(runtime.clone()),
             module_runtime: Some(owner.clone()),
             access,
@@ -3935,4 +3936,309 @@ async fn member_keyed_delivery_history_judges_a_notifications_request_as_its_own
         ]),
         "an admin"
     );
+}
+
+/// These rows enter through the mounted MCP transport, including login
+/// issuance and revocation. They share the Console fixtures and decide holds.
+#[tokio::test]
+async fn scoped_mcp_approvals_keep_both_authorization_and_audit() {
+    use super::mcp_door::test_client::{create_personal, door_answer, tool_answer};
+    let console = ApprovalConsole::start("mcp-approver", enforced(), detached(), None).await;
+    let login = person_token();
+    let pending = console.pending(None).await;
+    let read = create_personal(
+        &console.app,
+        &login,
+        &["approvals_read"],
+        json!({"kind":"never"}),
+    )
+    .await;
+    let reader = read["token"].as_str().unwrap();
+    let page = tool_answer(
+        &console.app,
+        Some(reader),
+        "meta_list_pending_approvals",
+        json!({}),
+    )
+    .await
+    .unwrap();
+    assert!(
+        page["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["pending_id"] == pending)
+    );
+    let args = json!({"pending_id":pending,"decision":"approve"});
+    let refused = door_answer(
+        &console.app,
+        Some(reader),
+        "tools/call",
+        json!({"name":"meta_decide_approval","arguments":args}),
+    )
+    .await;
+    assert_eq!(refused["error"]["data"]["kind"], "token_scope");
+    let grant = create_personal(
+        &console.app,
+        &login,
+        &["approvals_read", "approvals_decide"],
+        json!({"kind":"never"}),
+    )
+    .await;
+    let bearer = grant["token"].as_str().unwrap();
+    let mut impersonate = args.clone();
+    impersonate["approver"] = json!("admin");
+    let refused = door_answer(
+        &console.app,
+        Some(bearer),
+        "tools/call",
+        json!({"name":"meta_decide_approval","arguments":impersonate}),
+    )
+    .await;
+    assert_eq!(refused["error"]["code"], -32602);
+    assert!(console.still_pending(&pending).await);
+    tool_answer(&console.app, Some(bearer), "meta_decide_approval", args)
+        .await
+        .expect("approve the reviewed gate");
+    let entry = console
+        .decision_audit(&pending)
+        .await
+        .expect("decision recorded");
+    assert_eq!(entry.detail["deciding_principal"], BOB);
+    // A personal credential has its own authentication scope. As for
+    // other signed-in callers without a SID, only its digest is logged.
+    use base64::Engine as _;
+    use sha2::Digest as _;
+    let scope =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(bearer));
+    let expected = format!("sha256:{:x}", sha2::Sha256::digest(scope.as_bytes()));
+    assert_eq!(entry.detail["login_scope_digest"], expected);
+    assert_eq!(entry.detail["mcp_token_id"], grant["id"]);
+    assert!(!serde_json::to_string(&entry).unwrap().contains(&scope));
+    assert!(!serde_json::to_string(&entry).unwrap().contains(bearer));
+    let routed = console.pending(Some("not-held")).await;
+    let result = tool_answer(
+        &console.app,
+        Some(bearer),
+        "meta_decide_approval",
+        json!({"pending_id":routed,"decision":"approve"}),
+    )
+    .await;
+    assert!(result.is_err());
+    assert!(console.still_pending(&routed).await);
+    console.stop().await;
+}
+
+#[tokio::test]
+async fn scoped_mcp_revocation_wins_while_an_approval_waits() {
+    use super::mcp_door::test_client::{create_personal, management, tool_answer};
+    let console = ApprovalConsole::start("mcp-decide-revoke", enforced(), detached(), None).await;
+    let login = person_token();
+    let issued = create_personal(
+        &console.app,
+        &login,
+        &["approvals_read", "approvals_decide"],
+        json!({"kind":"never"}),
+    )
+    .await;
+    let pending = console.pending(None).await;
+    let hold = super::console_decide_holds::ConsoleDecideHold::install(&pending);
+    let decide = tokio::spawn({
+        let app = console.app.clone();
+        let bearer = issued["token"].as_str().unwrap().to_owned();
+        let args = json!({"pending_id":pending,"decision":"approve"});
+        async move { tool_answer(&app, Some(&bearer), "meta_decide_approval", args).await }
+    });
+    let reached = tokio::time::timeout(Duration::from_secs(30), hold.reached()).await;
+    let revoked = management(
+        &console.app,
+        &login,
+        json!({"action":"revoke_named","id":issued["id"]}),
+    )
+    .await;
+    hold.release();
+    reached.expect("decide reaches the owner");
+    assert_eq!(revoked.0, StatusCode::OK);
+    let error = decide
+        .await
+        .unwrap()
+        .expect_err("no longer a current approver");
+    assert_eq!(error["data"]["kind"], "approver_unauthenticated");
+    assert!(console.still_pending(&pending).await);
+    assert!(console.decision_audit(&pending).await.is_none());
+    console.stop().await;
+}
+
+#[tokio::test]
+async fn scoped_mcp_reviews_memory_and_confirms_goals_with_the_reviewed_evidence() {
+    use super::mcp_door::test_client::{create_personal, tool_answer};
+    let memory = tempfile::tempdir().unwrap();
+    let (store, id, hash) = quarantined_record(memory.path()).await;
+    let console = ApprovalConsole::start_with_memory(
+        "mcp-reviews",
+        enforced(),
+        detached(),
+        None,
+        Some(store),
+    )
+    .await;
+    let grant = create_personal(
+        &console.app,
+        &person_token(),
+        &[
+            "approvals_read",
+            "approvals_decide",
+            "memory_read",
+            "workgraph_read",
+        ],
+        json!({"kind":"never"}),
+    )
+    .await;
+    let bearer = grant["token"].as_str();
+    let bad = tool_answer(
+        &console.app,
+        bearer,
+        "meta_review_memory",
+        quarantine_release(&id, &"0".repeat(hash.len())),
+    )
+    .await;
+    assert!(bad.is_err(), "hash of a different version");
+    let decided = tool_answer(
+        &console.app,
+        bearer,
+        "meta_review_memory",
+        quarantine_release(&id, &hash),
+    )
+    .await
+    .unwrap();
+    assert!(decided["decision"].to_string().contains(BOB));
+    let (binding_id, revision) = console.goal().await;
+    let status = tool_answer(
+        &console.app,
+        bearer,
+        "meta_goal_status",
+        json!({"binding_id":binding_id}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status["item"]["revision"], revision);
+    let stale = tool_answer(
+        &console.app,
+        bearer,
+        "meta_confirm_goal",
+        json!({"binding_id":binding_id,"expected_revision":revision+1}),
+    )
+    .await;
+    assert!(stale.is_err());
+    tool_answer(
+        &console.app,
+        bearer,
+        "meta_confirm_goal",
+        json!({"binding_id":binding_id,"expected_revision":revision}),
+    )
+    .await
+    .unwrap();
+    assert!(console.goal_revision(&binding_id).await > revision);
+    console.stop().await;
+}
+
+#[tokio::test]
+async fn scoped_mcp_workgraph_pages_and_live_rules() {
+    use super::mcp_door::test_client::{create_personal, tool_answer};
+    let access = workgraph_access(&[ROOT]);
+    let console =
+        ApprovalConsole::start("mcp-work", enforced(), detached(), Some(access.clone())).await;
+    let grant = create_personal(
+        &console.app,
+        &person_token(),
+        &["workgraph_read", "workgraph_write"],
+        json!({"kind":"duration","seconds":600}),
+    )
+    .await;
+    let bearer = grant["token"].as_str();
+    let first = tool_answer(
+        &console.app,
+        bearer,
+        "meta_create_work",
+        json!({"title":"Build","labels":["release"]}),
+    )
+    .await
+    .unwrap();
+    let id = first["item"]["id"].as_str().unwrap();
+    let updated = tool_answer(
+        &console.app,
+        bearer,
+        "meta_update_work",
+        json!({"id":id,"expected_revision":first["item"]["revision"],"priority":"high"}),
+    )
+    .await
+    .unwrap();
+    let claim = json!({"id":id,"expected_revision":updated["item"]["revision"]});
+    let claimed = tool_answer(&console.app, bearer, "meta_claim_work", claim.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        console.claim_owner(id).await,
+        json!({"kind":"principal","id":BOB})
+    );
+    assert!(
+        tool_answer(&console.app, bearer, "meta_release_work", claim)
+            .await
+            .is_err()
+    );
+    let second = tool_answer(
+        &console.app,
+        bearer,
+        "meta_create_work",
+        json!({"title":"Publish","labels":["release"]}),
+    )
+    .await
+    .unwrap();
+    tool_answer(
+        &console.app,
+        bearer,
+        "meta_link_work",
+        json!({"from_id":id,"to_id":second["item"]["id"],"kind":"blocks"}),
+    )
+    .await
+    .unwrap();
+    let snapshot = tool_answer(
+        &console.app,
+        bearer,
+        "meta_work_snapshot",
+        json!({"limit":1,"labels":["release"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(snapshot["total_items"], 2);
+    assert_eq!(snapshot["truncated"], true);
+    let next = tool_answer(
+        &console.app,
+        bearer,
+        "meta_work_snapshot",
+        json!({"limit":1,"labels":["release"],"cursor":snapshot["next_cursor"]}),
+    )
+    .await
+    .unwrap();
+    assert_ne!(snapshot["items"][0]["id"], next["items"][0]["id"]);
+    assert_eq!(next["truncated"], false);
+    access
+        .upsert_rule(crate::access::AccessRule {
+            id: "workgraph".into(),
+            actions: vec![crate::access::ACTION_WORKGRAPH_VIEW.into()],
+            ..Default::default()
+        })
+        .unwrap();
+    let release = json!({"id":id,"expected_revision":claimed["item"]["revision"]});
+    let denied = tool_answer(&console.app, bearer, "meta_release_work", release)
+        .await
+        .unwrap_err();
+    assert_eq!(denied["code"], -32030);
+    assert_eq!(console.claim_owner(id).await["id"], BOB);
+    assert!(
+        tool_answer(&console.app, bearer, "meta_get_work", json!({"id":id}))
+            .await
+            .is_ok()
+    );
+    console.stop().await;
 }

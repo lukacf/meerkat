@@ -470,19 +470,33 @@ impl ConsoleSessionFences {
             Ok(value) => value,
             Err(error) => return Ok(Err(error)),
         };
-        if let Some(path) = self.path() {
-            if let Some(error) = self.commit_fence_change(path, next)? {
-                return Err(ConsoleSessionFencesError::DurabilityUnconfirmed {
-                    path: path.to_path_buf(),
-                    error,
-                });
+        // A PAT is never login evidence and cannot back a Console event
+        // stream. Publishing a sign-out here would invalidate unrelated
+        // human authorizations on every issue or rotation. MCP checks
+        // this table directly, including after waits at effect boundaries.
+        let unconfirmed = if let Some(path) = self.path() {
+            match write_record(path, &next) {
+                Ok(()) => None,
+                Err(RecordWriteFailure::NotWritten(error)) => return Err(error),
+                Err(RecordWriteFailure::Unconfirmed(error)) => {
+                    Some(ConsoleSessionFencesError::DurabilityUnconfirmed {
+                        path: path.to_path_buf(),
+                        error,
+                    })
+                }
             }
         } else {
-            self.inner
-                .record
-                .write()
-                .unwrap_or_else(PoisonError::into_inner)
-                .mcp_grants = next.mcp_grants;
+            None
+        };
+        // A rename did commit even if the directory sync failed. Keep a
+        // revoked credential revoked in memory while reporting the error.
+        self.inner
+            .record
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .mcp_grants = next.mcp_grants;
+        if let Some(error) = unconfirmed {
+            return Err(error);
         }
         Ok(Ok(value))
     }

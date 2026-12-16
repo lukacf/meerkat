@@ -2853,6 +2853,10 @@ impl PartialEq for AuthenticatedConsoleHuman {
 impl Eq for AuthenticatedConsoleHuman {}
 
 impl AuthenticatedConsoleHuman {
+    pub(crate) fn mcp_token_id(&self) -> Option<&str> {
+        self.verification.as_ref()?.mcp_token_id()
+    }
+
     /// Only interactive logins and credentials explicitly delegated for
     /// Console decisions can act as a decider. This does not bypass the
     /// Console's own live checks or qualify for host consent evidence.

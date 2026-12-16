@@ -72,6 +72,8 @@ pub trait PreparedRead: Send + Sync {
 pub enum RegistrationError {
     #[error("the runtime cannot hold grant requests for this subject")]
     MissingGrantHost,
+    #[error("the native member profile must gate each optional read")]
+    MissingMemberGate,
     #[error("expected a current binding for the declared read")]
     UnavailableRead,
     #[error("invalid operation or resource identifier")]
@@ -191,7 +193,22 @@ impl EmbeddedConnect {
                 return Err(RegistrationError::InvalidCatalog);
             }
         }
-        if !self.gated.is_empty() {
+        if build.mob_member_binding.is_some() {
+            // A member grant is issued against its profile. Inventing a
+            // session-only gate here would leave the operator unable to
+            // issue it. Core may defer names while a member is held.
+            if self.gated.tools.iter().any(|name| {
+                ![
+                    build.grant_gated_tools.as_ref(),
+                    build.grant_gated_tools_where_mounted.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|gate| gate.tools.contains(name.as_str()))
+            }) {
+                return Err(RegistrationError::MissingMemberGate);
+            }
+        } else if !self.gated.is_empty() {
             build
                 .grant_gated_tools
                 .get_or_insert_default()

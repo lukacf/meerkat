@@ -1,5 +1,5 @@
 //! Compose a reviewed portable team with a fresh Meta runtime builder.
-//! No Guide, gateway, setup helper or catalog lookup runs during assembly.
+//! Assembly uses the destination's registry without starting a member.
 
 use super::PortableTeam;
 use crate::{
@@ -14,7 +14,10 @@ use meerkat_mobkit::{
         TopologyProvider,
     },
 };
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// Destination-owned adapters. Core gates each optional read with a scoped
 /// tool grant, including when Meta rebuilds the member after a restart.
@@ -32,6 +35,8 @@ impl HostReads {
 pub enum HostError {
     #[error("this team declares service reads and requires a destination resolver")]
     MissingReads,
+    #[error("each optional read requires a distinct destination tool name on its member profile")]
+    UnresolvedGate,
     #[error(transparent)]
     Hook(#[from] ReadPlanHookError),
 }
@@ -68,21 +73,49 @@ impl PortableTeam {
     /// and the initial message recipient. Peer links are bidirectional.
     ///
     /// Pass `None` for a team without reads. Any declared read requires
-    /// [`HostReads`]. Resolution occurs at member build, so check the full
-    /// plan against destination policy and available adapters before startup.
+    /// [`HostReads`]. Optional names come from the destination registry here.
+    /// Adapter resolution waits for the real member session, so check the
+    /// full plan against destination policy before startup.
     ///
     /// Configure persistence, continuity, models and modules on the returned
     /// builder. Its definition, roster, topology and session hook belong to
     /// this composition. Replacing them can remove required checks. For a
     /// custom session hook chain, compose [`ReadPlanHook`] directly instead.
     pub fn into_meta_builder(
-        self,
+        mut self,
         reads: Option<HostReads>,
     ) -> Result<(UnifiedRuntimeBuilder, AgentIdentity), HostError> {
         let has_reads = self.plan.members().next().is_some();
         let mut builder = UnifiedRuntime::builder();
         if has_reads {
             let reads = reads.ok_or(HostError::MissingReads)?;
+            // Meta issues identity grants against the profile. Project the
+            // destination's names there once, before Core builds its gate.
+            // Portable v1 has one distinct inline profile per member.
+            let profiles: BTreeMap<_, _> = self
+                .roster
+                .iter()
+                .map(|s| (s.identity.as_str(), &s.profile))
+                .collect();
+            for row in self
+                .plan
+                .requirements()
+                .map_err(ReadPlanHookError::from)?
+                .filter(|r| r.operator_reviewed)
+            {
+                let name = reads
+                    .resolver
+                    .reviewed_tool_name(row)
+                    .ok_or(HostError::UnresolvedGate)?;
+                let profile = profiles
+                    .get(row.member.as_str())
+                    .and_then(|id| self.definition.profiles.get_mut(*id))
+                    .and_then(|binding| binding.as_inline_mut())
+                    .ok_or(HostError::UnresolvedGate)?;
+                if !profile.tools.grant_gated.tools.insert(name) {
+                    return Err(HostError::UnresolvedGate);
+                }
+            }
             let hook = ReadPlanHook::new(
                 self.definition.id.clone(),
                 &self.roster,
@@ -111,6 +144,16 @@ mod tests {
         assert!(matches!(
             team.into_meta_builder(None),
             Err(HostError::MissingReads)
+        ));
+
+        // Without a name for the optional read, the destination cannot
+        // declare an identity grant target. Refuse before starting Meta.
+        let unbound = HostReads::new(Arc::new(crate::embedded::SnapshotCatalog::default()));
+        assert!(matches!(
+            PortableTeam::parse("launch-brief", bytes)
+                .unwrap()
+                .into_meta_builder(Some(unbound)),
+            Err(HostError::UnresolvedGate)
         ));
 
         let mut doc: Value = serde_json::from_slice(bytes).unwrap();

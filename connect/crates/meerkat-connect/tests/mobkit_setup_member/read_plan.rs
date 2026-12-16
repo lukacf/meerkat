@@ -218,10 +218,12 @@ async fn read_plan_checks_roster_and_resolves_again_on_rebuild() {
         Some(&original_gate)
     );
 
-    // Both reads must be mounted in the raw catalog. Only the optional
-    // name joins the gate, alongside any names the host already gated.
+    // A session-only gate would hide the read without giving the native
+    // member grant surface a target. Require the profile's gate instead.
+    assert!(hook.before_create(&mut req).await.is_err());
     let expected_gate = original_gate.with_tool("decision");
-    for attempt in 1..=2 {
+    req.build.as_mut().unwrap().grant_gated_tools = Some(expected_gate.clone());
+    for attempt in 2..=3 {
         hook.before_create(&mut req).await.unwrap();
         let build = req.build.as_mut().unwrap();
         let tools = build.host_tools.as_ref().unwrap().tools();
@@ -230,7 +232,7 @@ async fn read_plan_checks_roster_and_resolves_again_on_rebuild() {
         }
         assert_eq!(build.grant_gated_tools.as_ref(), Some(&expected_gate));
         assert_eq!(provider.resolutions.load(Ordering::Relaxed), attempt);
-        if attempt == 1 {
+        if attempt == 2 {
             build.host_tools = Some(Arc::new(RecipeTools::new()));
             build.resume_existing_session(session.clone());
         }
@@ -293,11 +295,13 @@ impl LlmClient for Model {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn read_plan_installs_native_grant_gate_for_the_selected_live_meta_session() {
+async fn read_plan_uses_the_selected_members_native_grant_gate() {
     let directory = tempfile::tempdir().unwrap();
+    let mut specs = fixture_roster();
+    specs.truncate(1);
     let hook = ReadPlanHook::new(
         MobId::from(MOB),
-        &fixture_roster(),
+        &specs,
         plan("read"),
         Arc::new(ProviderReads {
             available: true,
@@ -305,8 +309,18 @@ async fn read_plan_installs_native_grant_gate_for_the_selected_live_meta_session
         }),
     )
     .unwrap();
+    let mut definition = roster_definition(MobId::from(MOB), "gpt-5.4", true);
+    let profile = definition
+        .profiles
+        .get_mut(&specs[0].profile)
+        .unwrap()
+        .as_inline_mut()
+        .unwrap();
+    profile.tools.grant_gated.tools.insert("decision");
     let builder = roster_builder(MobId::from(MOB), directory.path(), "gpt-5.4")
         .await
+        .definition(definition)
+        .roster_provider(Arc::new(MutableRosterProvider::new(specs)))
         .session_hook(Arc::new(hook))
         .default_llm_client(Arc::new(Model));
     let runtime = timeout(BOUND, Box::pin(builder.build()))

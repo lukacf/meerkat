@@ -1230,12 +1230,11 @@ async fn roster_builder(
     roster_with_policy(mob_id, directory, model, true).await
 }
 
-async fn roster_with_policy(
+fn roster_definition(
     mob_id: meerkat_mob::MobId,
-    directory: &std::path::Path,
     model: &str,
     read_only: bool,
-) -> UnifiedRuntimeBuilder {
+) -> meerkat_mob::MobDefinition {
     let mut definition = meerkat_mob::MobDefinition::from_toml(&format!(
         r#"
 [mob]
@@ -1259,6 +1258,16 @@ deny=["send_message","reply_to_peer","send_request","send_response"]
     .unwrap();
     // Isolated state directories do not separate concurrent participant names.
     definition.id = mob_id;
+    definition
+}
+
+async fn roster_with_policy(
+    mob_id: meerkat_mob::MobId,
+    directory: &std::path::Path,
+    model: &str,
+    read_only: bool,
+) -> UnifiedRuntimeBuilder {
+    let definition = roster_definition(mob_id, model, read_only);
     let roster = fixture_roster();
     let access = AccessController::new(AccessControlConfig {
         enabled: true,

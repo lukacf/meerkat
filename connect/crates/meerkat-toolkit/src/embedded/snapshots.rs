@@ -133,6 +133,14 @@ impl SnapshotCatalog {
 }
 
 impl ReadResolver for SnapshotCatalog {
+    fn reviewed_tool_name(
+        &self,
+        row: ReadRequirement<'_>,
+    ) -> Option<meerkat_core::types::ToolName> {
+        let record = self.records.get(&SnapshotScope::key(&row))?;
+        (row.operator_reviewed && record.live()).then(|| record.definition.name.clone())
+    }
+
     fn required(&self, intent: ReadIntent<'_>) -> Option<Arc<dyn PreparedRead>> {
         self.resolve(intent, false)
     }

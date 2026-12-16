@@ -24,14 +24,13 @@ pub use toolkit_package::ContentDigest;
 const SCHEMA: &str = "portable-team-selection";
 
 /// A point-in-time snapshot. Every change, including rollback, advances the
-/// revision and gives the destination a new review generation.
+/// revision and gives the destination a new selection generation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TeamSelection {
     pub revision: u64,
-    /// Identifies this activation. Portable read-only teams keep proposals
-    /// session-local. For hosts with durable decisions, also bind their review
-    /// generation to the current principal, policy, session and bindings.
+    /// Identifies this choice of bytes, including a rollback to a previous
+    /// digest. This identifier carries no member identity or grant authority.
     pub generation: Uuid,
     pub active: ContentDigest,
     pub previous: Option<ContentDigest>,

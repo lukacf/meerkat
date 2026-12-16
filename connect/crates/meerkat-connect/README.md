@@ -151,7 +151,9 @@ This resolver supports reads only.
   tool is available from the first catalog, subject to Core filters.
 - For `may_request`, supply an eligible adapter from `operator_reviewed`.
   Install the result with `reads.install(build)?` just as for required reads.
-  The install extends Core's `grant_gated_tools` with the optional tool names.
+  Standalone installation extends Core's `grant_gated_tools`. For a member
+  the native profile must already gate each name. A session-only gate would
+  hide the tool without giving the operator a grant target.
   Configure Core's grant host for any session that accepts requests.
   When permitted by policy, a member uses Core's `request_tool_grant` by
   name. On a strictly read-only turn the operator can use the host's
@@ -241,7 +243,13 @@ The builder installs a fixed roster, symmetric peer links and the session
 hook. Keep those settings in place. The hook checks the runtime-assigned
 member, profile and realm at each build. A missing required operation stops
 that member's build.
-Hosts composing their own hook chain can install `ReadPlanHook` directly.
+
+For optional reads the destination supplies `ReadResolver::reviewed_tool_name`
+before the member exists. The builder adds these names to the native
+member profiles. On every build the hook checks that the resolved optional
+tools are covered by that member's gate. `SnapshotCatalog` derives the name
+from the same record it uses for the read. A custom host installing
+`ReadPlanHook` directly must declare the gate on the profile itself.
 
 The [two-member test](tests/mobkit_setup_member/paired.rs) starts the
 [launch desk](tests/fixtures/portable/paired.json) and checks the live peer
@@ -252,7 +260,9 @@ The [portable team test](tests/mobkit_setup_member/portable_team.rs) runs
 the single-member [example](tests/fixtures/portable/team.json) twice with
 Meta continuity and a scripted provider. Its strictly read-only profile
 can read required data on both boots. Core refuses the optional read
-without a grant, including when the member guesses its name.
+without a grant, including when the member guesses its name. On the
+resumed host, the operator grants and revokes the read through Meta's
+normal RPC surface. The next turn sees the change in each direction.
 
 ### Select a version and recover it after restart
 

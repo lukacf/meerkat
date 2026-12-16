@@ -11,13 +11,15 @@ use meerkat_connect::{
         selection::{ContentDigest, TeamSelector},
     },
 };
-use meerkat_core::{SessionId, TOOL_GRANT_REQUIRED_CODE};
+use meerkat_core::{SessionId, TOOL_GRANT_REQUIRED_CODE, tool_grant::TOOL_GRANT_REVOKED_CODE};
 use std::{num::NonZeroU64, path::Path, sync::atomic::AtomicBool};
 
 const TEAM: &[u8] = include_bytes!("../fixtures/portable/team.json");
 const PROJECT: &str = "launch-brief";
 const MEMBER: &str = "researcher:main";
 const ASK: &str = "Check the launch channel and decision document.";
+const OPEN: &str = "Read the decision after the operator grants access.";
+const CLOSED: &str = "Read the decision after the operator withdraws access.";
 const AGAIN: &str = "Check the channel and document again.";
 
 // The destination selects these records independently of the exported team.
@@ -71,6 +73,8 @@ fn destination() -> SnapshotCatalog {
 #[derive(Default)]
 struct Model {
     observed_refusal: AtomicBool,
+    observed_read: AtomicBool,
+    observed_revocation: AtomicBool,
 }
 
 #[async_trait]
@@ -91,7 +95,7 @@ impl LlmClient for Model {
             .unwrap();
         let offered = |name: &str| request.tools.iter().any(|tool| tool.name == name);
         assert!(offered("launch_history"));
-        assert!(!offered("launch_decision"));
+        assert_eq!(offered("launch_decision"), prompt.contains(OPEN));
         assert!(!offered("tools_request") && !offered("tools_status"));
         let result = |id: &str| {
             request.messages.iter().find_map(|msg| match msg {
@@ -101,6 +105,28 @@ impl LlmClient for Model {
                 _ => None,
             })
         };
+        if prompt.contains(OPEN) || prompt.contains(CLOSED) {
+            let allowed = prompt.contains(OPEN);
+            let id = if allowed {
+                "approved-read"
+            } else {
+                "revoked-read"
+            };
+            let Some(record) = result(id) else {
+                return response_events(request, Some((id, "launch_decision", json!({}))), "");
+            };
+            let value: Value = serde_json::from_str(&record.text_content()).unwrap();
+            if allowed {
+                assert!(!record.is_error);
+                assert_eq!(value["day"], "Friday");
+                self.observed_read.store(true, Ordering::Relaxed);
+            } else {
+                assert!(record.is_error);
+                assert_eq!(value["data"]["code"], TOOL_GRANT_REVOKED_CODE);
+                self.observed_revocation.store(true, Ordering::Relaxed);
+            }
+            return response_events(request, None, if allowed { "Friday" } else { "Revoked" });
+        }
         let check_history = |record: &ToolResult| {
             assert!(!record.is_error);
             assert_eq!(
@@ -140,6 +166,32 @@ impl LlmClient for Model {
     async fn health_check(&self) -> Result<(), LlmError> {
         Ok(())
     }
+}
+
+// Use the same roster and session owner that booted the imported team.
+async fn operator(runtime: &UnifiedRuntime, method: &str, params: Value) -> Value {
+    let live = runtime.identity_first_context().unwrap();
+    let ctx = meerkat_mobkit::rpc::IdentityFirstContext {
+        runtime: live.runtime(),
+        roster_provider: live.roster_provider.clone(),
+        topology_provider: live.topology_provider.clone(),
+        customizer: live.customizer.clone(),
+        agent_memory_provider: None,
+        mob_definition: None,
+        transcript_edit_service: None,
+        compaction_floors: None,
+    };
+    let raw = meerkat_mobkit::handle_unified_rpc_json(
+        runtime,
+        &json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string(),
+        BOUND,
+        None,
+        Some(&ctx),
+    )
+    .await;
+    let answer: Value = serde_json::from_str(&raw).unwrap();
+    assert!(answer["error"].is_null(), "{answer:#?}");
+    answer["result"].clone()
 }
 
 async fn run_host(directory: &Path, previous: Option<&SessionId>) -> SessionId {
@@ -196,15 +248,45 @@ async fn run_host(directory: &Path, previous: Option<&SessionId>) -> SessionId {
     } else {
         ASK
     };
-    let input = meerkat_core::ContentInput::Text(prompt.to_owned());
-    timeout(
-        BOUND,
-        Box::pin(identities.send_awaiting_commit(&entry, &input)),
-    )
-    .await
-    .unwrap()
-    .unwrap();
+    let turn = async |text: &str| {
+        let input = meerkat_core::ContentInput::Text(text.to_owned());
+        timeout(
+            BOUND,
+            Box::pin(identities.send_awaiting_commit(&entry, &input)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    };
+    turn(prompt).await;
     assert!(model.observed_refusal.load(Ordering::Relaxed));
+    if previous.is_some() {
+        let granted = operator(
+            &runtime,
+            "meta/tool_grants/grant",
+            json!({
+                "identity":MEMBER,
+                "target":{"kind":"tool","name":"launch_decision"},
+                "duration_ms":600000,
+                "reason":"Review the launch decision"
+            }),
+        )
+        .await;
+        assert_eq!(granted["grant"]["status"], "active");
+        turn(OPEN).await;
+        assert!(model.observed_read.load(Ordering::Relaxed));
+        let revoked = operator(
+            &runtime,
+            "meta/tool_grants/revoke",
+            json!({
+                "grant_id":granted["grant"]["grant_id"],"reason":"Review complete"
+            }),
+        )
+        .await;
+        assert_eq!(revoked["grant"]["status"], "revoked");
+        turn(CLOSED).await;
+        assert!(model.observed_revocation.load(Ordering::Relaxed));
+    }
     drop(identities);
     assert!(
         timeout(BOUND, Box::pin(runtime.shutdown()))
@@ -216,7 +298,7 @@ async fn run_host(directory: &Path, previous: Option<&SessionId>) -> SessionId {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn portable_team_resumes_the_same_member_with_optional_reads_still_gated() {
+async fn portable_team_resumes_gated_and_obeys_live_operator_grant_and_revocation() {
     let directory = tempfile::tempdir().unwrap();
     let first = Box::pin(run_host(directory.path(), None)).await;
     Box::pin(run_host(directory.path(), Some(&first))).await;

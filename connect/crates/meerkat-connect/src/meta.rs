@@ -35,6 +35,8 @@ pub enum ReadPlanHookError {
 
 /// Resolves fresh, session-local adapters on every build of a declared
 /// member, including a resume. Other members keep their existing tools.
+/// A custom host must put each optional tool name in the member profile's
+/// native gate. The hook cannot declare a profile through session options.
 pub struct ReadPlanHook {
     mob_id: MobId,
     realm: RealmId,

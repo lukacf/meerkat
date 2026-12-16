@@ -129,6 +129,16 @@ pub struct ReadIntent<'a> {
 /// refusing mismatched purposes. These callbacks must never install software
 /// or create an approval as a side effect of reading a declaration.
 pub trait ReadResolver {
+    /// A stable, host-selected name for the member profile before a session
+    /// exists. Portable Meta teams require it for every optional operation.
+    /// Standalone sessions can use the name on their prepared adapter.
+    fn reviewed_tool_name(
+        &self,
+        _row: ReadRequirement<'_>,
+    ) -> Option<meerkat_core::types::ToolName> {
+        None
+    }
+
     /// A current startup prerequisite. Missing bindings stop the build.
     fn required(&self, intent: ReadIntent<'_>) -> Option<Arc<dyn PreparedRead>>;
 

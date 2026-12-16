@@ -1537,8 +1537,8 @@ pub struct MobMemberSnapshot {
     /// session to observe).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_unavailable: Option<MemberPreviewUnavailable>,
-    /// The store's refusal of the member's session read, when it refuses
-    /// until its realm is reopened (`preview_unavailable` is then
+    /// The store's refusal of the member's session read, when the store
+    /// refuses it now (`preview_unavailable` is then
     /// [`MemberPreviewUnavailable::StoreRefused`]): what a wait on the member
     /// ends with.
     #[serde(skip)]
@@ -1600,11 +1600,11 @@ pub enum MemberPreviewUnavailable {
     /// The member is retiring, and a status read of a retiring member is
     /// answered from the mob's machine state without reading its session.
     NotObservedWhileRetiring,
-    /// The store refuses to read the member's session until its realm is
-    /// reopened (a host store whose scope of the session, or whose realm,
-    /// is poisoned). The refusal is recorded: later status reads answer from
-    /// it without reading the session again, and a wait on the member ends
-    /// with it ([`MobHandle::wait_one`]). Its wire value is `store_refused`.
+    /// The store refuses to read the member's session now (a host store
+    /// whose scope of the session is poisoned or quarantined, or whose realm
+    /// is lost). The refusal answers this read alone: a later status read
+    /// asks the store again, and a wait on the member ends with the refusal
+    /// ([`MobHandle::wait_one`]). Its wire value is `store_refused`.
     StoreRefused,
 }
 
@@ -1668,10 +1668,11 @@ impl MobMemberSnapshot {
     }
 
     /// The error a wait on this member ends with when it is not final and
-    /// the store refuses its session until the realm is reopened: no later
-    /// status read can observe it otherwise, so polling it would last until
-    /// the reopen. The member's lifecycle is MobMachine's and is left as it
-    /// is; this only ends the caller's wait, with the store's typed refusal.
+    /// the store refuses its session read now: the member cannot be observed
+    /// until the store answers again, and the wait does not poll for that. A
+    /// later wait asks the store again. The member's lifecycle is
+    /// MobMachine's and is left as it is; this only ends the caller's wait,
+    /// with the store's typed refusal.
     fn store_refused_wait(&self) -> Option<MobError> {
         if self.is_final {
             return None;
@@ -21386,9 +21387,9 @@ impl MobHandle {
                     status,
                     &kickoff_snapshot.pending_kickoff_member_ids,
                 ) {
-                    // A member whose session the store refuses until the
-                    // realm reopens cannot be observed resolving its
-                    // kickoff: the wait ends with the refusal.
+                    // A member whose session read the store refuses cannot
+                    // be observed resolving its kickoff: the wait ends with
+                    // the refusal.
                     if let Some(refused) = store_refused {
                         return Err(refused);
                     }
@@ -22039,11 +22040,11 @@ impl MobHandle {
     /// Wait for a specific member to reach a terminal state, then return its snapshot.
     ///
     /// Polls canonical member classification until terminal. A member that
-    /// is not terminal and whose session the store refuses until its realm
-    /// is reopened ([`MemberPreviewUnavailable::StoreRefused`]) ends the wait
-    /// with that refusal: a [`MobError::SessionError`] carrying the store's
-    /// typed refusal as its [`meerkat_core::service::SessionError::Store`]
-    /// source.
+    /// is not terminal and whose session read the store refuses
+    /// ([`MemberPreviewUnavailable::StoreRefused`]) ends the wait with that
+    /// refusal: a [`MobError::SessionError`] carrying the store's typed
+    /// refusal as its [`meerkat_core::service::SessionError::Store`] source.
+    /// The wait remembers nothing of it: a later wait asks the store again.
     pub async fn wait_one(&self, identity: &AgentIdentity) -> Result<MobMemberSnapshot, MobError> {
         self.wait_one_snapshot(identity).await
     }
@@ -22054,8 +22055,8 @@ impl MobHandle {
     /// members issues one member-status read at a time instead of competing
     /// with itself for the mob's status observation capacity. Snapshots are
     /// returned in `identities` order; the first failed poll ends the wait,
-    /// and so does a member whose session the store refuses until its realm
-    /// is reopened, with that refusal (as for [`Self::wait_one`]).
+    /// and so does a member whose session read the store refuses, with that
+    /// refusal (as for [`Self::wait_one`]).
     pub async fn wait_all(
         &self,
         identities: &[AgentIdentity],

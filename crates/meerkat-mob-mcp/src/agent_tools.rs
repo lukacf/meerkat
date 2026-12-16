@@ -6529,10 +6529,11 @@ const PREVIEW_NOT_OBSERVED_WHILE_RETIRING_NOTE: &str = "The member is retiring, 
      read did not read its session: output_preview and tokens_used are missing, not empty or \
      zero. status is current.";
 
-const PREVIEW_STORE_REFUSED_NOTE: &str = "The store refuses to read the member's session until \
-     its realm is reopened, so output_preview and tokens_used are missing, not empty or zero, and \
-     checking again will not bring them back before that reopen. status and progress.run_state \
-     are current; the other progress fields may be from an earlier read.";
+const PREVIEW_STORE_REFUSED_NOTE: &str = "The store refuses to read the member's session now, so \
+     output_preview and tokens_used are missing, not empty or zero. A later check asks the store \
+     again; whether it answers then depends on the store (the refusal can last until the store is \
+     repaired or its realm is reopened). status and progress.run_state are current; the other \
+     progress fields may be from an earlier read.";
 
 /// The plain-language note a `mob_check_member` result carries, chosen from
 /// the typed status fields: it opens with the sentence of the member's
@@ -7986,14 +7987,15 @@ mod tests {
         assert!(retiring.contains("retiring"));
         assert!(!retiring.contains("progress"));
 
-        // A store that refuses the session until its realm is reopened: no
-        // check brings the preview back before that reopen, and the run
+        // A store that refuses the session read now: a later check asks the
+        // store again, with no promise that it answers then, and the run
         // state was still observed.
         let refused = note(Some(Marker::StoreRefused), Some(WireMemberRunState::Idle))
             .expect("a refused session read is called out");
         assert_eq!(refused, format!("{seated} {PREVIEW_STORE_REFUSED_NOTE}"));
-        assert!(refused.contains("until its realm is reopened"));
-        assert!(refused.contains("checking again will not bring them back"));
+        assert!(refused.contains("refuses to read the member's session now"));
+        assert!(refused.contains("A later check asks the store again"));
+        assert!(!refused.contains("checking again will not bring them back"));
         assert!(!refused.contains("Check again later"));
         assert!(refused.contains("status and progress.run_state are current"));
         assert_eq!(

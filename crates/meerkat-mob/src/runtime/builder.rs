@@ -14821,8 +14821,11 @@ pub(super) fn retryable_restore_cause_name(error: &MobError) -> &'static str {
 /// ([`meerkat_core::AuthErrorKind::clears_on_its_own`]: the credential's
 /// source or the credential store cannot answer now, or a lookup of the
 /// credential is in flight). A malformed or
-/// refusing persisted state, a store that refuses the session until its realm
-/// is reopened (it answers the same until then), a durable tail held for or
+/// refusing persisted state, a store that refuses the session (a poisoned or
+/// quarantined scope, a lost realm: a restore does not tell them apart, so
+/// one that meets any of them is terminal also where the store can serve a
+/// poisoned scope again later, and the member it breaks is revived by its
+/// host), a durable tail held for or
 /// refused by its
 /// recovery (a hold is reported with the member Broken, so its host sees it),
 /// quarantined or diverged durable evidence (which needs its sanctioned

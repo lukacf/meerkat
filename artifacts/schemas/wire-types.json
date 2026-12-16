@@ -149226,7 +149226,7 @@
           },
           {
             "const": "store_refused",
-            "description": "The store refuses to read the member's session until its realm is\nreopened (a host store whose scope of the session, or whose realm, is\npoisoned). Later reads of the member answer the same until then.",
+            "description": "The store refuses to read the member's session now (a host store\nwhose scope of the session is poisoned or quarantined, or whose realm\nis lost). A later read of the member asks the store again.",
             "type": "string"
           }
         ]
@@ -214985,7 +214985,7 @@
       },
       {
         "const": "store_refused",
-        "description": "The store refuses to read the member's session until its realm is\nreopened (a host store whose scope of the session, or whose realm, is\npoisoned). Later reads of the member answer the same until then.",
+        "description": "The store refuses to read the member's session now (a host store\nwhose scope of the session is poisoned or quarantined, or whose realm\nis lost). A later read of the member asks the store again.",
         "type": "string"
       }
     ],

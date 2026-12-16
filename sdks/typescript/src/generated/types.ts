@@ -4390,6 +4390,12 @@ export interface WorkItemView {
   terminal_at?: string | null;
   title: string;
   updated_at: string;
+  wait_note?: WorkWaitNote | null;
+}
+
+export interface WorkWaitNote {
+  reason: string;
+  resume_when: string;
 }
 
 export interface WorkOrderErrorData {
@@ -9949,6 +9955,16 @@ export function parseWorkItemView(value: unknown): WorkItemView {
     ...(data["terminal_at"] === undefined || data["terminal_at"] === null ? {} : { terminal_at: expectWireString(data["terminal_at"], "WorkItemView.terminal_at") }),
     title: expectWireString(requireWireField(data, "title", "WorkItemView"), "WorkItemView.title"),
     updated_at: expectWireString(requireWireField(data, "updated_at", "WorkItemView"), "WorkItemView.updated_at"),
+    ...(data["wait_note"] === undefined || data["wait_note"] === null ? {} : { wait_note: parseWorkWaitNote(data["wait_note"]) }),
+  };
+}
+
+/** Fail-closed wire parser for WorkWaitNote (K21): throws MeerkatError(INVALID_RESPONSE). */
+export function parseWorkWaitNote(value: unknown): WorkWaitNote {
+  const data = expectWireObject(value, "WorkWaitNote");
+  return {
+    reason: expectWireString(requireWireField(data, "reason", "WorkWaitNote"), "WorkWaitNote.reason"),
+    resume_when: expectWireString(requireWireField(data, "resume_when", "WorkWaitNote"), "WorkWaitNote.resume_when"),
   };
 }
 

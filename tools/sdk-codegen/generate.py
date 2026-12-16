@@ -764,6 +764,7 @@ WORKGRAPH_RPC_CONTRACT_TYPES = [
     # A work item answered with its targets beside its released members: the
     # released WorkItem above keeps the members it was released with.
     "WorkItemView",
+    "WorkWaitNote",
     # Work orders: what a party reads of an order and the page the two
     # reads answer, their request shapes and the error data of a refused
     # call. The stored order record and its ledger entry have no wire form
@@ -2308,6 +2309,7 @@ def _sdk_contract_type_roster() -> list[str]:
 WORKGRAPH_PARSER_ROOT_TYPES = [
     "WorkItem",
     "WorkItemView",
+    "WorkWaitNote",
     "WorkEdge",
     "WorkGraphEvent",
     "WorkGraphItemsResponse",

@@ -680,6 +680,40 @@ impl WorkGraphService {
             .item_write_mark(&item.realm_id, &item.namespace, &item.id, now)
             .await;
         let (item, event) = WorkGraphMachine::update_item(item, request, now)?;
+        self.commit_item_targets(item, expected_previous_revision, event, targets, written_by)
+            .await
+    }
+
+    /// Record the ordinary manual block and its instructions in a single
+    /// revision. A timed wait instead uses an update with a snooze deadline.
+    pub async fn block_with_note(
+        &self,
+        realm_id: Option<String>,
+        namespace: Option<crate::WorkNamespace>,
+        id: crate::WorkItemId,
+        expected_revision: u64,
+        note: crate::WorkWaitNote,
+    ) -> Result<WorkItemView, WorkGraphError> {
+        let now = self.store.get_store_time_utc().await?;
+        let item = self.get(realm_id, namespace, id).await?;
+        let written_by = self
+            .item_write_mark(&item.realm_id, &item.namespace, &item.id, now)
+            .await;
+        let (item, event) = WorkGraphMachine::block_item(item, expected_revision, now)?;
+        let mut targets = WorkItemTargetsUpdate::keep();
+        targets.wait_note = Some(crate::WorkWaitNoteUpdate::Set { value: note });
+        self.commit_item_targets(item, expected_revision, event, targets, written_by)
+            .await
+    }
+
+    async fn commit_item_targets(
+        &self,
+        item: crate::WorkItem,
+        expected_previous_revision: u64,
+        event: crate::WorkGraphEvent,
+        targets: WorkItemTargetsUpdate,
+        written_by: Option<crate::store::AttentionItemWriteMark>,
+    ) -> Result<WorkItemView, WorkGraphError> {
         self.unit(move |service| async move {
             let (item, targets) = match written_by {
                 Some(written_by) => {

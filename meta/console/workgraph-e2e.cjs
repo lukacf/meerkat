@@ -265,6 +265,19 @@ async function runBrowserChecks(page, baseUrl, seeded) {
   await page.click('[data-testid="nav:workgraph"]');
   await page.waitForSelector('[data-testid="workgraph-panel"]', { timeout: 15_000 });
 
+  // The operational snapshot opens the queue even on a wide display.
+  const queue = page.getByTestId("workgraph-queue");
+  await queue.waitFor({ timeout: 15_000 });
+  assert.equal(await queue.getByTestId("workgraph-queue:current").getAttribute("aria-pressed"), "true");
+  assert.equal(await queue.locator('[data-testid^="workgraph-queue-item:"]').count(), 5);
+  assert.match(await queue.getByTestId("workgraph-queue:history").textContent(), /History\s*3/);
+  assert.match(await queue.getByTestId("workgraph-queue:active").textContent(), /Executing\s*0/);
+  assert.match(await queue.getByTestId(`workgraph-queue-item:${seeded.claimedId}`).textContent(), /Execution · Unknown/);
+  assert.equal(await queue.getByRole("button", { name: "Group actions" }).count(), 0, "anonymous view has no group writes");
+  await queue.getByTestId("workgraph-queue:waiting").click();
+  assert.match(await queue.getByTestId(`workgraph-queue-item:${seeded.blockedTargetId}`).textContent(), /Needs Graph layout module/);
+  await page.screenshot({ path: path.join(screenshotDir, "workgraph-queue.png"), fullPage: true });
+
   await page.click('[data-testid="workgraph-view-toggle:graph"]');
   await page.waitForSelector('[data-testid="workgraph-graph"]', { timeout: 15_000 });
   // Snapshot hydration is async; wait for the fixture to draw. The panel
@@ -1067,6 +1080,80 @@ async function runWorkOrderChecks(browser, baseUrl) {
   }
 }
 
+// Signed-in group actions run on fresh, unrelated work. Confirm the exact
+// observed revisions, the receipt, and both sides of the replacement link.
+async function runDispositionChecks(browser, baseUrl) {
+  const person = seedPersonToken();
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 }, extraHTTPHeaders: { authorization: `Bearer ${person}` },
+  });
+  const page = await context.newPage();
+  try {
+    const source = (await rpc(baseUrl, "meta/workgraph/create", { title: "Earlier draft" }, person)).item;
+    const kept = (await rpc(baseUrl, "meta/workgraph/create", { title: "Current draft" }, person)).item;
+    const later = (await rpc(baseUrl, "meta/workgraph/create", { title: "Review later", labels: ["release"] }, person)).item;
+    const called = watchPageCalls(page);
+    await gotoConsole(page, `${baseUrl}/console`);
+    await page.getByTestId("nav:workgraph").click();
+    await page.getByRole("button", { name: "Group actions" }).click();
+    await page.getByLabel("Action", { exact: true }).selectOption("supersede");
+    await page.getByLabel("Select Earlier draft").check();
+    await page.getByLabel("Select Current draft").check();
+    await page.getByLabel("Retain", { exact: true }).selectOption(kept.id);
+    await page.getByLabel("Reason", { exact: true }).fill("Replaced by the reviewed draft");
+    await page.getByRole("button", { name: "Review group" }).click();
+    assert.equal(called.sent("meta/workgraph/dispose").length, 0, "review alone writes nothing");
+    await page.screenshot({ path: path.join(screenshotDir, "workgraph-group-review.png"), fullPage: true });
+    await page.getByRole("button", { name: "Apply reviewed group" }).click();
+    const { sent, answer } = await called("meta/workgraph/dispose");
+    assert.deepEqual(sent.params.items, [{ id: source.id, expected_revision: source.revision }]);
+    assert.deepEqual(sent.params.retained, { id: kept.id, expected_revision: kept.revision });
+    assert.equal(answer.result?.key, sent.params.key, "the gateway returned this group's receipt");
+    await page.getByText(/Group confirmed by receipt/).waitFor();
+    const snapshot = await rpc(baseUrl, "meta/workgraph/snapshot", { include_terminal: true }, person);
+    assert.equal(snapshot.items.find(item => item.id === source.id)?.status, "cancelled");
+    assert.equal(snapshot.items.find(item => item.id === kept.id)?.status, "open");
+    assert(snapshot.edges.some(e => e.kind === "supersedes" && e.from_id === kept.id && e.to_id === source.id));
+    assert.equal(called.sent("meta/workgraph/dispose").length, 1, "exactly one approved group");
+    await page.getByRole("button", { name: "Close and refresh" }).click();
+    await page.getByTestId("workgraph-queue:history").click();
+    const old = page.getByTestId(`workgraph-queue-item:${source.id}`);
+    await old.locator(":scope > summary").click();
+    const history = old.getByTestId("workgraph-group-history");
+    await history.locator("summary").click();
+    const details = await history.innerText();
+    assert(details.includes("Replaced by the reviewed draft"));
+    assert(details.includes(kept.id) && details.includes(source.id) && details.includes(sent.params.key));
+    await page.screenshot({ path: path.join(screenshotDir, "workgraph-group-history.png"), fullPage: true });
+
+    await page.getByTestId("workgraph-queue:current").click();
+    const planned = page.getByTestId(`workgraph-queue-item:${later.id}`);
+    await planned.locator(":scope > summary").click();
+    await planned.getByRole("button", { name: "Add wait note" }).click();
+    await planned.getByLabel("Wait reason").fill("Waiting on a review");
+    await planned.getByLabel("Resume when").fill("Feedback has arrived");
+    await planned.getByLabel(/Defer until/).fill("2099-01-02T09:15");
+    await planned.getByRole("button", { name: "Save note and defer" }).click();
+    const update = await called("meta/workgraph/update");
+    assert.equal(update.sent.params.id, later.id);
+    assert.equal(update.sent.params.expected_revision, later.revision);
+    assert.equal(update.answer.result?.item?.wait_note?.resume_when, "Feedback has arrived");
+    await planned.locator(":scope > summary").getByText(/Feedback has arrived/).waitFor();
+    const deferred = (await rpc(baseUrl, "meta/workgraph/get", { id: later.id }, person)).item;
+    assert.equal(deferred.status, "open");
+    assert.deepEqual(deferred.labels, ["release"]);
+    assert.equal(Date.parse(deferred.snoozed_until), Date.parse(update.sent.params.snoozed_until));
+    assert.deepEqual(deferred.wait_note, update.sent.params.wait_note.value);
+    assert.equal(called.sent("meta/workgraph/block").length, 0, "a timed deferral never issues a manual block");
+    await page.screenshot({ path: path.join(screenshotDir, "workgraph-wait-note.png"), fullPage: true });
+  } catch (error) {
+    await page.screenshot({ path: path.join(screenshotDir, "workgraph-group-failure.png"), fullPage: true }).catch(() => {});
+    throw error;
+  } finally {
+    await context.close();
+  }
+}
+
 // ── Main ─────────────────────────────────────────────────────────────────
 
 async function main() {
@@ -1106,6 +1193,7 @@ async function main() {
     page = await context.newPage();
     await runBrowserChecks(page, baseUrl, seeded);
     await runWorkOrderChecks(browser, baseUrl);
+    await runDispositionChecks(browser, baseUrl);
     console.log("workgraph e2e: PASS");
   } catch (error) {
     if (page) {

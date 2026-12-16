@@ -245,22 +245,79 @@ test('Advanced export belongs to its exact editor and blueprint through preview,
   }
 });
 
-test('Advanced preview shows unresolved member requirements without offering an installation', async t => {
+function capabilityFixture() {
   const state = fixture(), draft = plan();
+  draft.agent_classes[0].tools.read_only = true;
   draft.requirements = { 'planner:main': { needs: [{ operation: 'messages.history', role: 'service_connector',
     resource: 'launch-channel', effect: 'read', purpose: 'weekly-summary' }], may_request: [] } };
   state.values.set(DRAFT_KEY, JSON.stringify(draft));
-  state.validationReply(() => jsonResponse({ files: [], valid: true, package_availability: {
-    available: false, reason: 'This host cannot resolve the declared operations.' } }));
+  return state;
+}
+const reviewedTeam = '{\n  "schema_version": 1, "definition_toml": "Résumé 🚀", "entrypoint": "planner:main"\n}\n';
+const pendingPreview = portable_team => jsonResponse({ files: [], valid: true, portable_team,
+  package_availability: { available: false, reason: 'This host cannot resolve the declared operations.' } });
+const showsExport = document => !!document.querySelector('[aria-label="Portable team definition"]');
+
+test('Advanced saves the exact reviewed definition without offering installation or fetching a package', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const state = capabilityFixture();
+  state.validationReply(() => pendingPreview(reviewedTeam));
   await mountedApp(t, state, async ({ document }) => {
     await enterAdvanced(document);
-    await click(document, 'Download deployment');
+    assert.equal(button(document, 'Download deployment').disabled, true);
+    assert.equal(showsExport(document), false);
+    await click(document, 'Review package');
     const preview = document.querySelector('.package-preview');
     assert.match(preview.textContent, /cannot resolve the declared operations/);
-    assert.match(preview.textContent, /planner:main.*messages\.history.*launch-channel/);
+    assert.match(document.querySelector('.app-shell .capability-requirements').textContent,
+      /planner:main.*messages\.history.*launch-channel/);
+    assert.match(preview.textContent, /contains no installer and grants no access/);
     assert.doesNotMatch(preview.textContent, /Validated|install\.sh/);
+    assert.equal(preview.querySelector('pre').textContent, reviewedTeam);
     assert.equal(button(document, 'Download deployment').disabled, true);
+    const callsBeforeSave = state.calls.length;
+    await click(document, 'Save team JSON');
+    assert.equal(state.calls.length, callsBeforeSave);
     assert.equal(state.calls.some(call => call.url === '/api/blueprint/package'), false);
+    assert.equal(state.downloads.length, 1);
+    const [{ name, href }] = state.downloads;
+    assert.equal(name, 'owned-export-draft.team.json');
+    const file = state.blobs.get(href);
+    assert.equal(file.type, 'application/json');
+    assert.deepEqual(Buffer.from(await file.arrayBuffer()), Buffer.from(reviewedTeam, 'utf8'));
+    assert.equal(success(document), false);
+  });
+});
+
+test('Advanced rejects stale team previews after edits, retry or replacement by an identical editor', async t => {
+  const state = capabilityFixture();
+  state.validationReply(() => pendingPreview(reviewedTeam));
+  await mountedApp(t, state, async ({ document, finish }) => {
+    await enterAdvanced(document);
+    await click(document, 'Review package');
+    assert.ok(showsExport(document));
+    await newIdenticalOwner(document);
+    assert.equal(showsExport(document), false);
+    await click(document, 'Review package');
+    assert.ok(showsExport(document));
+    const waiting = deferred();
+    state.validationReply(() => waiting.promise);
+    await click(document, 'Review package');
+    assert.equal(showsExport(document), false);
+    await newIdenticalOwner(document);
+    await finish(waiting, pendingPreview(reviewedTeam));
+    assert.equal(showsExport(document), false);
+    state.validationReply(() => pendingPreview(reviewedTeam));
+    await click(document, 'Review package');
+    assert.ok(showsExport(document));
+    await act(async () => { document.querySelector('button[aria-label="Linux machine"]').click(); await settle(); });
+    assert.equal(showsExport(document), false);
+    assert.equal(button(document, 'Download deployment').disabled, true);
+    for (const invalid of [undefined, '  ', { stale: true }]) {
+      state.validationReply(() => pendingPreview(invalid));
+      await click(document, 'Review package');
+      assert.equal(showsExport(document), false);
+    }
     assert.deepEqual(state.downloads, []);
   });
 });

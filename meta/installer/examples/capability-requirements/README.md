@@ -30,7 +30,10 @@ PY
 With Forge running, `meta-forge plan validate examples/capability-requirements/blueprint.json --json`
 returns the same declaration in `result.resolved.requirements`.
 
-The current package targets cannot resolve these declarations, so Forge
+For a fixed local team with read-only profiles, [export the complete team
+definition](portable.md) and supply it to a compatible Rust host.
+
+The current deployment ZIP targets cannot resolve these declarations, so Forge
 keeps the plan reviewable and refuses to package it. A compatible destination
 would need to resolve each resource locally, verify the operation and effect
 against its adapter, apply current policy and obtain any necessary approvals.

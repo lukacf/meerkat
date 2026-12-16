@@ -54,6 +54,28 @@ def test_export_example_offline(plan):
         compiler.mob_toml(plan)
 
 
+def test_browser_preview_matches_cli_without_offering_installation(plan):
+    from fastapi.testclient import TestClient
+    from launchkit.server import app
+
+    client = TestClient(app)
+    def preview():
+        response = client.post("/api/blueprint/validate", json=plan)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    reviewed = preview()
+    assert reviewed["portable_team"].encode() == run_export(EXAMPLE).stdout
+    assert reviewed["files"] == [] and not reviewed["package_availability"]["available"]
+    assert "portable_team" not in compiler.package_preview(plan)
+    plan["agent_classes"][0]["tools"]["read_only"] = False
+    unsupported = preview()
+    assert unsupported["valid"] and "portable_team" not in unsupported
+    assert not unsupported["package_availability"]["available"]
+    plan.pop("requirements")
+    assert "portable_team" not in preview()
+
+
 def test_rust_consumer_uses_current_export(plan):
     if not CONNECT.is_dir():
         pytest.skip("The standalone Meta source does not ship Connect's Rust fixtures.")

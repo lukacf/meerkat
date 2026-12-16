@@ -13,6 +13,18 @@ before giving it to the destination. The Rust host needs only the reviewed
 `team.json` from Forge. It supplies its own runtime, model credentials, service
 adapters, storage and access policy. No Python process runs on its behalf.
 
+In Forge’s Advanced editor, import the example Blueprint and review the
+package. The deployment ZIP remains unavailable. Under **Read-only team
+definition**, inspect the generated file, then select **Save team JSON**.
+This saves the same bytes as the command above. After editing the plan,
+review it again to refresh the download.
+
+The destination can use Connect's `meta-host` feature with default features
+off. Parse the approved bytes with `PortableTeam::parse` and mount the
+resolver via `ReadPlanHook`. This example's strict read-only policy permits
+in-memory requests only. A member must request a fresh review after a rebuild.
+The host still checks its live binding before every read.
+
 ## What the file contains
 
 Version 1 has six fields.

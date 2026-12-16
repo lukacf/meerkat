@@ -297,6 +297,7 @@ export function App() {
   const latest = useRef(bp),
     fileInput = useRef(null);
   const advancedOwner = useRef(null), guidedBlueprint = useRef(null);
+  const activeReview = useRef(null);
   const startup = useRef({ mounted: false, sequence: 0, pending: null });
   const draftStorage = useRef(null);
   latest.current = bp;
@@ -389,6 +390,7 @@ export function App() {
           setDraftStorageAvailable(true);
         }
       } catch { setDraftStorageAvailable(false); }
+      activeReview.current = null;
       setValidation(null);
     }
   }, [bp]);
@@ -532,7 +534,10 @@ export function App() {
     const owner = advancedOwner.current;
     const ownsSelection = () => advancedOwner.current === owner &&
       (typeof isCurrent !== "function" || isCurrent());
-    if (!ownsSelection()) return null;
+    if (!owner || !ownsSelection()) return null;
+    const review = { owner, blueprint: bp };
+    activeReview.current = review;
+    setValidation(null);
     setValidating(true);
     setError("");
     const snapshot = JSON.stringify(bp);
@@ -542,18 +547,26 @@ export function App() {
         body: bp,
       });
       if (!ownsSelection()) return null;
-      if (JSON.stringify(latest.current) !== snapshot)
+      if (activeReview.current !== review || JSON.stringify(latest.current) !== snapshot)
         throw new Error(
           "The blueprint changed during validation. Review the current package again.",
         );
+      review.result = result;
       setValidation(result);
       return result;
     } catch (e) {
       if (ownsSelection()) setError(e.message);
       return null;
     } finally {
-      setValidating(false);
+      if (advancedOwner.current === owner) setValidating(false);
     }
+  }
+  function saveTeam() {
+    const review = activeReview.current;
+    if (!review || review.owner !== advancedOwner.current || review.blueprint !== latest.current ||
+        review.result !== validation || !validation?.portable_team || validating) return;
+    // Keep the exact reviewed UTF-8 bytes, including the final newline.
+    downloadBlob(new Blob([validation.portable_team], { type: "application/json" }), `${bp.project.slug}.team.json`);
   }
   async function download() {
     const owner = advancedOwner.current, selected = bp, snapshot = JSON.stringify(selected);
@@ -917,6 +930,7 @@ export function App() {
           validating={validating}
           validate={validate}
           download={download}
+          saveTeam={saveTeam}
         />
       )}
     </div>
@@ -1037,6 +1051,9 @@ export function App() {
                 blueprint: clone(bp),
               });
               advancedOwner.current = null;
+              activeReview.current = null;
+              setValidating(false);
+              setValidation(null);
               if (guidedBlueprint.current) update(guidedBlueprint.current);
               setMode("guide");
             }}
@@ -3007,17 +3024,23 @@ function Deployment({
   validating,
   validate,
   download,
+  saveTeam,
 }) {
   const [selected, setSelected] = useState("");
   const unavailable = validation?.package_availability?.available === false;
+  const declared = Object.keys(bp.requirements || {}).length > 0;
+  const portable = declared && validation?.valid === true &&
+    typeof validation.portable_team === "string" && validation.portable_team.trim().length > 0;
   const files = validation?.files || [],
     chosen = files.find((f) => f.path === selected) || files[0];
   return (
     <div className="section-scroll">
       <SectionHeading
         eyebrow="YOUR SYSTEM, ON YOUR TERMS"
-        title="From blueprint to running team."
-        description="Choose where your system lives. Inspect the exact package, then run the installer on your machine."
+        title={declared ? "Review your team and its requirements." : "From blueprint to running team."}
+        description={declared
+          ? "A compatible host must resolve the declared services before launch. You can save eligible read-only teams as JSON."
+          : "Choose where your system lives. Inspect the exact package, then run the installer on your machine."}
       />
       <div className="deployment-targets">
         {[
@@ -3172,7 +3195,7 @@ function Deployment({
             </>
           )}
         </div>
-        <div className="deployment-summary">
+        {declared ? <CapabilityRequirements plan={bp} /> : <div className="deployment-summary">
           <span className="eyebrow">IN YOUR PACKAGE</span>
           {[
             [
@@ -3208,14 +3231,14 @@ function Deployment({
               </span>
             </div>
           ))}
-        </div>
+        </div>}
       </div>
       <div className="build-bar">
         <div>
-          <strong>Ready to make it real?</strong>
-          <p>
-            Validate the complete blueprint and inspect every generated file.
-          </p>
+          <strong>{declared ? "Review your team definition" : "Ready to make it real?"}</strong>
+          <p>{declared
+            ? "Check whether this plan can be saved for a compatible host."
+            : "Validate the complete blueprint and inspect every generated file."}</p>
         </div>
         <div className="button-row">
           <Button icon="code" disabled={validating} onClick={validate}>
@@ -3224,7 +3247,7 @@ function Deployment({
           <Button
             icon="download"
             tone="primary"
-            disabled={validating || unavailable}
+            disabled={validating || unavailable || declared}
             onClick={download}
           >
             Download deployment
@@ -3234,7 +3257,19 @@ function Deployment({
       {unavailable ? (
         <section className="package-preview">
           <p className="notice amber" role="status">{validation.package_availability.reason}</p>
-          <CapabilityRequirements plan={bp} />
+          {portable && (
+            <section aria-label="Portable team definition" style={{ marginTop: "1rem" }}>
+              <div className="subheading">
+                <h2>Read-only team definition</h2>
+                <Button icon="download" disabled={validating} onClick={saveTeam}>Save team JSON</Button>
+              </div>
+              <p>Take this fixed team and its requirements to a compatible host. The JSON contains no installer and grants no access.</p>
+              <details>
+                <summary>Inspect {bp.project.slug}.team.json</summary>
+                <pre style={{ maxHeight: "24rem", overflow: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{validation.portable_team}</pre>
+              </details>
+            </section>
+          )}
         </section>
       ) : validation && (
         <section className="package-preview">

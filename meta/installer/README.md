@@ -25,6 +25,9 @@ for the application layer and its relationship to Core.
 - [Declare the operations each member needs](examples/capability-requirements/README.md)
   to review startup prerequisites separately from later requests. The source
   compiler can export these declarations. Packaging refuses unresolved ones.
+- [Export a portable read-only team](examples/capability-requirements/portable.md)
+  for an independent Rust Meta host. The JSON contains a definition and
+  service requirements. The destination supplies the adapters and decisions.
 - Inspect source, release inputs and installation evidence offline. From
   `meta/installer`, run `python3 -B -m launchkit.compatibility` in the Forge
   Python environment. Use `--help` for optional receipt, installed directory,

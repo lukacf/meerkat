@@ -8,7 +8,8 @@ use sha2::{Digest, Sha256};
 use crate::{
     WorkDecisionTopic, WorkExecutionBinding, WorkExecutionBindingId, WorkExecutionBridge,
     WorkExecutionTransition, WorkGraphError, WorkGraphEventKind, WorkRegisterError,
-    WorkRegisterService, WorkRulingId, WorkRulingRead, WorkRulingState, WorkVerdict,
+    WorkRegisterReadback, WorkRegisterService, WorkRulingId, WorkRulingRead, WorkRulingState,
+    WorkVerdict,
 };
 
 /// An explicit citation for one attempt, supplied by the launching host.
@@ -30,6 +31,38 @@ pub struct WorkExecutionDecision {
     pub binding: WorkExecutionBinding,
     pub topic: WorkDecisionTopic,
     pub ruling: WorkRulingRead,
+}
+
+/// The approval cited at launch and the rulings for a proposed next action,
+/// read from one authorized register snapshot. The topics can differ.
+/// This is a point-in-time observation, never a grant or a reservation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WorkExecutionReview {
+    pub binding: WorkExecutionBinding,
+    /// The exact topic the caller supplied for the next action.
+    pub topic: WorkDecisionTopic,
+    /// The original launch citation, if any, even after supersession.
+    pub cited: Option<WorkExecutionDecision>,
+    /// All matching rulings in readback order, including rejections.
+    pub operative: Vec<WorkRulingRead>,
+}
+
+struct ExecutionReadback {
+    binding: WorkExecutionBinding,
+    snapshot: WorkRegisterReadback,
+    citation: Option<(WorkDecisionTopic, WorkRulingRead)>,
+}
+
+impl ExecutionReadback {
+    fn into_decision(self) -> Option<WorkExecutionDecision> {
+        let (topic, ruling) = self.citation?;
+        Some(WorkExecutionDecision {
+            binding: self.binding,
+            topic,
+            ruling,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -161,6 +194,36 @@ impl WorkRegisterService {
         &self,
         id: &WorkExecutionBindingId,
     ) -> Result<Option<WorkExecutionDecision>, WorkRegisterError> {
+        Ok(self.execution_readback(id).await?.into_decision())
+    }
+
+    /// Recheck a proposed action on the bound work when an agent resumes.
+    /// The caller supplies the exact topic, even for an uncited launch.
+    /// A current match cannot establish a past citation. Inspect all
+    /// verdicts and exceptions and check permissions before acting.
+    pub async fn review_execution_action(
+        &self,
+        id: &WorkExecutionBindingId,
+        topic: &WorkDecisionTopic,
+    ) -> Result<WorkExecutionReview, WorkRegisterError> {
+        let read = self.execution_readback(id).await?;
+        let operative = read
+            .snapshot
+            .operative_for_action(&read.binding.work_ref.item_id, topic)
+            .cloned()
+            .collect();
+        Ok(WorkExecutionReview {
+            binding: read.binding.clone(),
+            topic: topic.clone(),
+            cited: read.into_decision(),
+            operative,
+        })
+    }
+
+    async fn execution_readback(
+        &self,
+        id: &WorkExecutionBindingId,
+    ) -> Result<ExecutionReadback, WorkRegisterError> {
         self.bound_seat_stands().await?;
         let binding = self.graph.execution_binding(None, None, id.clone()).await?;
         let work = &binding.work_ref;
@@ -183,7 +246,11 @@ impl WorkRegisterService {
         }
         let snapshot = self.readback_for_work(&work.item_id).await?;
         let Some(value) = event.payload.get("decision_reference") else {
-            return Ok(None);
+            return Ok(ExecutionReadback {
+                binding,
+                snapshot,
+                citation: None,
+            });
         };
         let reference: DecisionReference =
             serde_json::from_value(value.clone()).map_err(|_| mismatch())?;
@@ -197,10 +264,11 @@ impl WorkRegisterService {
         {
             return Err(mismatch().into());
         }
-        Ok(Some(WorkExecutionDecision {
+        let citation = Some((reference.topic, row.clone()));
+        Ok(ExecutionReadback {
             binding,
-            topic: reference.topic,
-            ruling: row.clone(),
-        }))
+            snapshot,
+            citation,
+        })
     }
 }

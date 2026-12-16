@@ -214,7 +214,7 @@ pub use order_store::{
 pub use register::*;
 pub use register_service::WorkInstructionHistory;
 pub use register_service::{
-    WorkExecutionCitation, WorkExecutionDecision, WorkInstructionCitation,
+    WorkExecutionCitation, WorkExecutionDecision, WorkExecutionReview, WorkInstructionCitation,
     WorkInstructionCitationError, WorkInstructionContextRequest, WorkInstructionOrigin,
     WorkInstructionOriginRequest, WorkInstructionReader, WorkInstructionSource,
     WorkInstructionSpeaker, WorkRegisterHostAnswer, WorkRegisterHostFacts, WorkRegisterService,

@@ -3358,8 +3358,8 @@ Check the returned approval's ID, affected work and scope against the
 decision you intended to cite. The RPC performs those checks for its caller.
 For the proposal time and participants’ interpretations, look up that
 proposal ID in the register history. The proposal time records when the
-principal filed those words. The original speaker and time of authorship
-remain unknown.
+principal filed those words. An ordinary citation leaves the original
+speaker and time of authorship unknown.
 
 The register checks the exact source commitment and an operative approval
 without exceptions. It rejects ordinary proposals with matching prose,
@@ -3367,6 +3367,45 @@ answers without approval and instructions with pending replacements or
 revocations. The register and session have separate stores. A citation
 describes one point in time and confers no authority. It neither identifies
 the original speaker nor automatically delivers a decision to an agent.
+
+### Verify who wrote the instruction
+
+A Rust host that keeps the original message can implement
+`WorkInstructionSource::original_message`. When recording an instruction,
+keep an independent link from the session and applied instruction revision
+to the exact source message revision. The link must come from a verified
+direct author. A turn requester, a forwarded quote or identical wording
+cannot establish that link.
+
+On proposal, the host checks the principal and scope, then returns a
+`WorkInstructionOrigin` with the session ID, active instruction reference,
+authenticated speaker, channel, message ID, message revision, send time and
+verbatim text. The entire message must equal the instruction. The register
+binds those facts to the proposal with a digest. The words remain visible
+in the proposal. The host keeps the separate source record.
+
+For an authorized reader, hold a fresh source guard and use the Rust API.
+
+```rust
+let (citation, origin) = service.cite_operator_instruction_with_origin(
+    &source, &slot, &responsibility_id, &proposal_id,
+).await?;
+```
+
+The host checks the current reader's access to the original on every read.
+If a committed source disappears or changes, citation fails. An older
+proposal without an origin returns `None` for the origin even if the same
+words appear in an authenticated message later. An older server cannot
+verify a citation with the new digest. Existing SDKs can use an upgraded
+server without changing how they read citations.
+
+For example, Mira wrote “Wait for the restore test on build 417.” A release
+coordinator filed the proposal and an agent approved the condition.
+The source identifies Mira as the author of the condition. It gives no
+evidence that she approved shipping the build. The ordinary citation and
+RPC response include the exact words. They omit the original author,
+channel, message ID, message revision and send time. The model reference
+also omits the words.
 
 ### Reference a ruling in a model request
 

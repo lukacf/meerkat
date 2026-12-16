@@ -47,6 +47,10 @@ them.
   and look up the original decision by ID after a replacement. Rust hosts
   can attach a verified ruling reference to an applied session instruction
   in a model request.
+- A Rust host that retains the authenticated original message can bind
+  its author and exact revision to a new instruction proposal. Older
+  proposals stay unattributed. Older servers can still read the proposal
+  but cannot verify a citation that depends on the new message digest.
 - WorkGraph supports atomic consolidation, supersession and cancellation of
   a reviewed group, with revision checks and an operator receipt. Memory
   and SQLite retain the receipt. SQLite uses a separate

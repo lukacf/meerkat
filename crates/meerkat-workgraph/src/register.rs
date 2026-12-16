@@ -79,7 +79,11 @@ fn invalid(what: impl Into<String>) -> WorkGraphError {
 
 /// Canonical text: not empty, no surrounding whitespace, no control
 /// character, within `max_bytes`. It is refused, never trimmed.
-fn canonical_text(label: &str, value: String, max_bytes: usize) -> Result<String, WorkGraphError> {
+pub(crate) fn canonical_text(
+    label: &str,
+    value: String,
+    max_bytes: usize,
+) -> Result<String, WorkGraphError> {
     if value.is_empty() {
         return Err(invalid(format!("{label} must not be empty")));
     }
@@ -1261,6 +1265,8 @@ impl WorkRegisterInput {
 
     /// Only a host-attested proposal supplies a source. A plain proposal of
     /// the very same words is a different input, including on a key replay.
+    /// A recorded message origin has its own domain so an earlier proposal
+    /// cannot acquire a speaker on replay.
     pub(crate) fn scoped_digest(
         &self,
         realm_id: &str,
@@ -1269,6 +1275,7 @@ impl WorkRegisterInput {
         source: Option<(
             &meerkat_core::SessionId,
             &meerkat_core::InstructionActiveRef,
+            Option<&crate::WorkInstructionOrigin>,
         )>,
     ) -> String {
         let mut hasher = Sha256::new();
@@ -1278,10 +1285,14 @@ impl WorkRegisterInput {
             hasher.update((value.len() as u64).to_le_bytes());
             hasher.update(value.as_bytes());
         };
-        if let Some((session, instruction)) = source {
+        if let Some((session, instruction, origin)) = source {
             put(
                 "domain",
-                "meerkat-workgraph.register-operator-instruction.v1",
+                if origin.is_some() {
+                    "meerkat-workgraph.register-operator-instruction-origin.v1"
+                } else {
+                    "meerkat-workgraph.register-operator-instruction.v1"
+                },
             );
             put("session", &session.to_string());
             put("instruction_namespace", instruction.namespace.as_str());
@@ -1289,6 +1300,18 @@ impl WorkRegisterInput {
             put("revision", &instruction.revision.get().to_string());
             put("content_sha256", instruction.content_sha256.as_str());
             put("body_bytes", &instruction.body_bytes.to_string());
+            if let Some(origin) = origin {
+                put("speaker", &origin.speaker.canonical());
+                put("channel", &origin.channel);
+                put("message_id", &origin.message_id);
+                put("message_revision", &origin.message_revision);
+                put(
+                    "authored_at",
+                    &origin
+                        .authored_at
+                        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true),
+                );
+            }
         } else {
             put("domain", WORK_REGISTER_INPUT_DIGEST_DOMAIN);
         }
@@ -1724,4 +1747,44 @@ impl WorkRegisterReadback {
                 .map(move |exception| (&read.ruling.id, exception))
         })
     }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn proposal_digests_without_a_message_origin_keep_their_v1_bytes() {
+    use meerkat_core::{
+        InstructionActiveRef, InstructionContentDigest, InstructionKey, InstructionNamespace,
+        InstructionRevision, SessionId,
+    };
+
+    let words = "Check café labels.";
+    let proposal = WorkRegisterInput::propose(
+        WorkResponsibilityId::new("resp_1").unwrap(),
+        2,
+        WorkDecisionScope::new([WorkDecisionTopic::new("release").unwrap()]).unwrap(),
+        words,
+    );
+    let caller = WorkOrderParty::local(WorkOwnerKey::principal("proposer").unwrap()).unwrap();
+    let namespace = WorkNamespace::default();
+    let session = SessionId::from_uuid(Uuid::nil());
+    let instruction = InstructionActiveRef {
+        namespace: InstructionNamespace::new("app.example").unwrap(),
+        key: InstructionKey::new("labels").unwrap(),
+        revision: InstructionRevision::new(3).unwrap(),
+        content_sha256: InstructionContentDigest::for_body(words),
+        body_bytes: words.len() as u64,
+    };
+    assert_eq!(
+        proposal.digest("realm-a", &namespace, &caller),
+        "v1:sha256:9118257affa2cd4b377e50f945819c8510357bde9acfdf1ec2ad24609177800d"
+    );
+    assert_eq!(
+        proposal.scoped_digest(
+            "realm-a",
+            &namespace,
+            &caller,
+            Some((&session, &instruction, None))
+        ),
+        "v1:sha256:70591b0b2bc2a5695e6c2a495912a038f4d30f2b966c0db1c2182c1be1e64be2"
+    );
 }

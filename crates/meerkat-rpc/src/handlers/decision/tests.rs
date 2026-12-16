@@ -1402,8 +1402,14 @@ mod operator_connections {
                 }
             });
             Self {
-                operator: DecisionOperator::new(approver, notices)
-                    .expect("an operator in a scope of its own"),
+                operator: DecisionOperator::new(
+                    approver,
+                    crate::server::AcknowledgedNotificationSender {
+                        tx: notices,
+                        admission: crate::protocol::RpcOutboundAdmission::isolated_production(),
+                    },
+                )
+                .expect("an operator in a scope of its own"),
                 written,
             }
         }

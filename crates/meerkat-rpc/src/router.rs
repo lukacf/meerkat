@@ -376,9 +376,16 @@ struct MobStreamEventNotificationParams<'a> {
 impl NotificationSink {
     /// Create a new notification sink backed by the given channel sender.
     pub fn new(tx: mpsc::Sender<RpcNotification>) -> Self {
+        Self::with_outbound_admission(tx, RpcOutboundAdmission::production().for_connection())
+    }
+
+    pub(crate) fn with_outbound_admission(
+        tx: mpsc::Sender<RpcNotification>,
+        outbound_admission: RpcOutboundAdmission,
+    ) -> Self {
         Self {
             tx,
-            outbound_admission: RpcOutboundAdmission::production(),
+            outbound_admission,
             stream_terminal_admission: RpcStreamTerminalAdmission::production(),
         }
     }
@@ -2634,6 +2641,10 @@ impl MethodRouter {
         self
     }
 
+    pub(crate) fn outbound_admission(&self) -> RpcOutboundAdmission {
+        self.notification_sink.outbound_admission.clone()
+    }
+
     /// Bind this router to its connection's callback route: callback tools
     /// registered and sessions created through it route to that connection.
     pub fn with_callback_route(mut self, route: crate::callback_dispatcher::CallbackRoute) -> Self {
@@ -2892,7 +2903,9 @@ impl MethodRouter {
         request_context: Option<RequestContext>,
     ) -> Option<RoutedRpcResponse> {
         let request_id = request.id.clone();
-        routed_arm(|| self.route_request(request, request_context))
+        self.notification_sink
+            .outbound_admission
+            .scope_responses(routed_arm(|| self.route_request(request, request_context)))
             .await
             .map(|routed| routed.answering(request_id))
     }
@@ -15745,6 +15758,36 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn outbound_connection_notifications_and_responses_share_one_slot() {
+        let pool = RpcOutboundAdmission::new(8 * 1024 * 1024, 2);
+        let (mut a, mut rx) = test_router().await;
+        let (mut b, _other_rx) = test_router().await;
+        a.notification_sink.outbound_admission = pool.for_connection();
+        b.notification_sink.outbound_admission = pool.for_connection();
+
+        assert!(a.notification_sink.emit_notification("test/event", &true));
+        let rejected = a
+            .dispatch(make_request_no_params("initialize"))
+            .await
+            .unwrap();
+        assert_eq!(rejected.error.unwrap().code, error::BUDGET_EXHAUSTED);
+        let other = b
+            .dispatch(make_request_no_params("initialize"))
+            .await
+            .unwrap();
+        assert!(other.result.is_some());
+        drop(rx.try_recv().unwrap());
+        let resumed = a
+            .dispatch(make_request_no_params("initialize"))
+            .await
+            .unwrap();
+        assert!(resumed.result.is_some());
+        assert!(!a.notification_sink.emit_notification("test/event", &true));
+        drop(resumed);
+        assert!(a.notification_sink.emit_notification("test/event", &true));
+    }
+
     /// 1. `initialize` returns server capabilities with server info and methods.
     #[tokio::test]
     async fn initialize_returns_capabilities() {
@@ -22397,6 +22440,9 @@ mod tests {
             .session_delivery
             .clone()
             .unwrap();
+        // Simulate having written both responses before filling the budget.
+        drop(created);
+        drop(opened);
         let held: Vec<_> = (0..256).map(|_| admission.try_admit(1).unwrap()).collect();
         let first = router
             .dispatch(make_request(
@@ -22407,7 +22453,8 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert!(first.error.is_none());
+        // The turn ran, but its result shares the saturated notification budget.
+        assert_eq!(first.error.unwrap().code, error::BUDGET_EXHAUSTED);
         tokio::time::timeout(Duration::from_secs(2), async {
             while delivery.lock().await.dropped == 0 {
                 tokio::task::yield_now().await;

@@ -479,6 +479,19 @@ Standard JSON-RPC 2.0 with `"jsonrpc": "2.0"` on every message. Three message ty
   ```
 </Accordion>
 
+### Outbound limits
+
+Responses, data notifications and callback requests share a budget until the
+server writes or discards them. Each connection can hold up to 128 messages
+and 128 MiB of charged memory. Across all connections the limits are 256
+messages and 256 MiB. The server charges four times the estimated wire size,
+with a minimum charge of 256 KiB per message. The maximum message size is
+32 MiB, or 8 MiB for a data notification.
+
+If either limit is reached, a result can return a budget error and a data
+notification can be dropped. Keep reading while requests are in flight.
+Bounded control errors and stream termination notices have separate capacity.
+
 ## Request cancellation
 
 <Warning>

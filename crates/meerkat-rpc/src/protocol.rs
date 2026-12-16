@@ -51,14 +51,26 @@ pub(crate) const RPC_CONTROL_ERROR_MAX_INFLIGHT: usize = 512;
 pub(crate) const RPC_CONTROL_ERROR_WORST_CASE_BYTES: usize =
     RPC_CONTROL_ERROR_MAX_WIRE_BYTES * RPC_CONTROL_ERROR_MAX_INFLIGHT;
 
-/// Process-owned byte/count admission shared by responses, notifications, and
-/// callback requests across every RPC listener and stdio surface.
+/// Responses, notifications and callback requests on a connection share one
+/// local limit. All connections also draw from the same process limit.
 ///
 /// Admission happens after an allocation-free sizing pass and before the
 /// `RawValue`/queue-owned representation is allocated. The permit then travels
 /// with the wire envelope until the transport write completes.
 #[derive(Clone)]
 pub(crate) struct RpcOutboundAdmission {
+    process: Arc<OutboundBudget>,
+    connection: Option<Arc<OutboundBudget>>,
+}
+
+// Response constructors are synchronous and shared across all method handlers.
+// Scope them to the dispatch future. Producers that can outlive dispatch
+// (notifications, callbacks) carry the destination's admission explicitly.
+tokio::task_local! {
+    static RESPONSE_ADMISSION: RpcOutboundAdmission;
+}
+
+struct OutboundBudget {
     memory_semaphore: Arc<Semaphore>,
     count_semaphore: Arc<Semaphore>,
     capacity_bytes: usize,
@@ -67,9 +79,15 @@ pub(crate) struct RpcOutboundAdmission {
 
 #[derive(Debug)]
 pub(crate) struct RpcOutboundPermit {
+    _process: OutboundReservation,
+    _connection: Option<OutboundReservation>,
+    wire_bytes: usize,
+}
+
+#[derive(Debug)]
+struct OutboundReservation {
     _memory_permit: OwnedSemaphorePermit,
     _count_permit: OwnedSemaphorePermit,
-    wire_bytes: usize,
 }
 
 impl RpcOutboundPermit {
@@ -88,7 +106,7 @@ pub enum RpcOutboundAdmissionError {
     #[error("failed to serialize outbound JSON: {0}")]
     Serialize(String),
     #[error(
-        "outbound RPC admission is saturated ({requested_bytes} bytes requested; {capacity_bytes} bytes/{max_inflight} messages available process-wide)"
+        "outbound RPC admission is saturated ({requested_bytes} bytes requested; limit of {capacity_bytes} bytes and {max_inflight} messages)"
     )]
     Backpressured {
         requested_bytes: usize,
@@ -116,11 +134,31 @@ impl RpcOutboundAdmission {
 
     pub(crate) fn new(capacity_bytes: usize, max_inflight: usize) -> Self {
         Self {
-            memory_semaphore: Arc::new(Semaphore::new(capacity_bytes)),
-            count_semaphore: Arc::new(Semaphore::new(max_inflight)),
-            capacity_bytes,
-            max_inflight,
+            process: Arc::new(OutboundBudget::new(capacity_bytes, max_inflight)),
+            connection: None,
         }
+    }
+
+    /// Half the process capacity still fits one maximum-size response and
+    /// leaves room for another connection to do the same.
+    pub(crate) fn for_connection(&self) -> Self {
+        Self {
+            process: self.process.clone(),
+            connection: Some(Arc::new(OutboundBudget::new(
+                self.process.capacity_bytes / 2,
+                self.process.max_inflight / 2,
+            ))),
+        }
+    }
+
+    pub(crate) async fn scope_responses<F: Future>(&self, f: F) -> F::Output {
+        RESPONSE_ADMISSION.scope(self.clone(), f).await
+    }
+
+    fn for_response() -> Self {
+        RESPONSE_ADMISSION
+            .try_with(Clone::clone)
+            .unwrap_or_else(|_| Self::production())
     }
 
     /// Size, admit, and serialize a JSON payload without allocating any
@@ -151,56 +189,33 @@ impl RpcOutboundAdmission {
         let charged_bytes = wire_bytes
             .max(RPC_OUTBOUND_MIN_CHARGE_BYTES)
             .saturating_mul(RPC_OUTBOUND_MEMORY_MULTIPLIER);
-        if charged_bytes > self.capacity_bytes {
-            return Err(RpcOutboundAdmissionError::TooLarge {
-                max_bytes: self.capacity_bytes / RPC_OUTBOUND_MEMORY_MULTIPLIER,
-                actual_bytes: wire_bytes,
-            });
-        }
-        let permits =
-            u32::try_from(charged_bytes).map_err(|_| RpcOutboundAdmissionError::PermitRange)?;
-        let count_permit = match Arc::clone(&self.count_semaphore).try_acquire_owned() {
-            Ok(permit) => permit,
-            Err(tokio::sync::TryAcquireError::NoPermits) => {
-                return Err(RpcOutboundAdmissionError::Backpressured {
-                    requested_bytes: charged_bytes,
-                    capacity_bytes: self.capacity_bytes,
-                    max_inflight: self.max_inflight,
-                });
-            }
-            Err(tokio::sync::TryAcquireError::Closed) => {
-                return Err(RpcOutboundAdmissionError::Closed);
-            }
-        };
-        let memory_permit = match Arc::clone(&self.memory_semaphore).try_acquire_many_owned(permits)
-        {
-            Ok(permit) => permit,
-            Err(tokio::sync::TryAcquireError::NoPermits) => {
-                return Err(RpcOutboundAdmissionError::Backpressured {
-                    requested_bytes: charged_bytes,
-                    capacity_bytes: self.capacity_bytes,
-                    max_inflight: self.max_inflight,
-                });
-            }
-            Err(tokio::sync::TryAcquireError::Closed) => {
-                return Err(RpcOutboundAdmissionError::Closed);
-            }
-        };
+        // Fail locally first. Any failed acquisition unwinds earlier permits.
+        let connection = self
+            .connection
+            .as_ref()
+            .map(|budget| budget.reserve(wire_bytes, charged_bytes))
+            .transpose()?;
+        let process = self.process.reserve(wire_bytes, charged_bytes)?;
         Ok(Arc::new(RpcOutboundPermit {
-            _memory_permit: memory_permit,
-            _count_permit: count_permit,
+            _process: process,
+            _connection: connection,
             wire_bytes,
         }))
     }
 
     #[cfg(test)]
+    pub(crate) fn shares_connection_with(&self, other: &Self) -> bool {
+        matches!((&self.connection, &other.connection), (Some(a), Some(b)) if Arc::ptr_eq(a, b))
+    }
+
+    #[cfg(test)]
     fn available_memory_bytes(&self) -> usize {
-        self.memory_semaphore.available_permits()
+        self.process.memory_semaphore.available_permits()
     }
 
     #[cfg(test)]
     fn available_count(&self) -> usize {
-        self.count_semaphore.available_permits()
+        self.process.count_semaphore.available_permits()
     }
 
     #[cfg(test)]
@@ -209,6 +224,52 @@ impl RpcOutboundAdmission {
             RPC_OUTBOUND_PROCESS_MEMORY_BUDGET_BYTES,
             RPC_OUTBOUND_PROCESS_MAX_INFLIGHT,
         )
+    }
+}
+
+impl OutboundBudget {
+    fn new(capacity_bytes: usize, max_inflight: usize) -> Self {
+        Self {
+            memory_semaphore: Arc::new(Semaphore::new(capacity_bytes)),
+            count_semaphore: Arc::new(Semaphore::new(max_inflight)),
+            capacity_bytes,
+            max_inflight,
+        }
+    }
+
+    fn reserve(
+        &self,
+        wire_bytes: usize,
+        charged_bytes: usize,
+    ) -> Result<OutboundReservation, RpcOutboundAdmissionError> {
+        if charged_bytes > self.capacity_bytes {
+            return Err(RpcOutboundAdmissionError::TooLarge {
+                max_bytes: self.capacity_bytes / RPC_OUTBOUND_MEMORY_MULTIPLIER,
+                actual_bytes: wire_bytes,
+            });
+        }
+        let permits =
+            u32::try_from(charged_bytes).map_err(|_| RpcOutboundAdmissionError::PermitRange)?;
+        let failure = |error| match error {
+            tokio::sync::TryAcquireError::NoPermits => RpcOutboundAdmissionError::Backpressured {
+                requested_bytes: charged_bytes,
+                capacity_bytes: self.capacity_bytes,
+                max_inflight: self.max_inflight,
+            },
+            tokio::sync::TryAcquireError::Closed => RpcOutboundAdmissionError::Closed,
+        };
+        Ok(OutboundReservation {
+            _count_permit: self
+                .count_semaphore
+                .clone()
+                .try_acquire_owned()
+                .map_err(failure)?,
+            _memory_permit: self
+                .memory_semaphore
+                .clone()
+                .try_acquire_many_owned(permits)
+                .map_err(failure)?,
+        })
     }
 }
 
@@ -550,7 +611,7 @@ impl RpcResponse {
         Self::success_with_admission(
             bounded_outbound_id(id),
             result,
-            RpcOutboundAdmission::production(),
+            RpcOutboundAdmission::for_response(),
         )
     }
 
@@ -610,6 +671,22 @@ impl RpcResponse {
         message: impl Into<String>,
         data: serde_json::Value,
     ) -> Self {
+        Self::error_with_admission(
+            id,
+            code,
+            message,
+            data,
+            RpcOutboundAdmission::for_response(),
+        )
+    }
+
+    pub(crate) fn error_with_admission(
+        id: Option<RpcId>,
+        code: i32,
+        message: impl Into<String>,
+        data: serde_json::Value,
+        admission: RpcOutboundAdmission,
+    ) -> Self {
         let id = bounded_outbound_id(id);
         let message = truncate_utf8(message.into(), RPC_OUTBOUND_MAX_ERROR_MESSAGE_BYTES);
         let data_bytes = match bounded_json_size(&data, RPC_OUTBOUND_MAX_ERROR_DATA_BYTES) {
@@ -625,7 +702,7 @@ impl RpcResponse {
         let wire_bytes = data_bytes
             .saturating_add(response_envelope_bytes(id.as_ref()))
             .saturating_add(message.len());
-        match RpcOutboundAdmission::production().try_admit(wire_bytes) {
+        match admission.try_admit(wire_bytes) {
             Ok(permit) => Self {
                 jsonrpc: "2.0".to_string(),
                 id,
@@ -924,6 +1001,92 @@ mod tests {
     }
 
     #[test]
+    fn outbound_connection_byte_limit_leaves_a_maximum_message_for_another_client() {
+        // Reserve the wire sizes only, without allocating the payloads.
+        let pool = RpcOutboundAdmission::isolated_production();
+        let a = pool.for_connection();
+        let b = pool.for_connection();
+        let c = pool.for_connection();
+        let held = a.try_admit(RPC_OUTBOUND_MAX_MESSAGE_BYTES).unwrap();
+        assert!(matches!(
+            a.try_admit(1),
+            Err(RpcOutboundAdmissionError::Backpressured { .. })
+        ));
+        let _other = b.try_admit(RPC_OUTBOUND_MAX_MESSAGE_BYTES).unwrap();
+        assert_eq!(pool.available_memory_bytes(), 0);
+        assert!(matches!(
+            c.try_admit(1),
+            Err(RpcOutboundAdmissionError::Backpressured { .. })
+        ));
+        assert_eq!(
+            pool.available_count(),
+            RPC_OUTBOUND_PROCESS_MAX_INFLIGHT - 2
+        );
+        drop(held);
+        // Failed process admission returned C's entire local reservation.
+        assert!(c.try_admit(RPC_OUTBOUND_MAX_MESSAGE_BYTES).is_ok());
+        assert!(a.try_admit(RPC_OUTBOUND_MAX_MESSAGE_BYTES).is_ok());
+    }
+
+    #[test]
+    fn outbound_connection_count_limit_rolls_back_and_releases_on_last_drop() {
+        let pool = RpcOutboundAdmission::new(RPC_OUTBOUND_PROCESS_MEMORY_BUDGET_BYTES, 2);
+        let a = pool.for_connection();
+        let b = pool.for_connection();
+        let c = pool.for_connection();
+        let held = a.try_admit(1).unwrap();
+        let copy = held.clone();
+        drop(held);
+        assert!(matches!(
+            a.clone().try_admit(1),
+            Err(RpcOutboundAdmissionError::Backpressured {
+                max_inflight: 1,
+                ..
+            })
+        ));
+        let _other = b.try_admit(1).unwrap();
+        assert!(matches!(
+            c.try_admit(1),
+            Err(RpcOutboundAdmissionError::Backpressured {
+                max_inflight: 2,
+                ..
+            })
+        ));
+        drop(copy);
+        assert!(c.try_admit(1).is_ok());
+        assert!(a.try_admit(1).is_ok());
+    }
+
+    #[tokio::test]
+    async fn outbound_connection_scope_charges_error_data_to_the_handling_request() {
+        let pool = RpcOutboundAdmission::new(RPC_OUTBOUND_PROCESS_MEMORY_BUDGET_BYTES, 2);
+        let a = pool.for_connection();
+        let b = pool.for_connection();
+        let error = || {
+            RpcResponse::error_with_data(
+                None,
+                -32602,
+                "invalid params",
+                serde_json::json!({"field":"name"}),
+            )
+        };
+        let _held = a.try_admit(1).unwrap();
+        a.scope_responses(async {
+            assert!(error().error.unwrap().data.is_none());
+            let other = b
+                .scope_responses(async {
+                    tokio::task::yield_now().await;
+                    error()
+                })
+                .await;
+            assert!(other.error.as_ref().unwrap().data.is_some());
+            drop(other);
+            assert!(error().error.unwrap().data.is_none());
+        })
+        .await;
+    }
+
+    #[test]
     fn outbound_response_permit_survives_clone_and_releases_on_last_drop() {
         let capacity = RPC_OUTBOUND_MIN_CHARGE_BYTES * RPC_OUTBOUND_MEMORY_MULTIPLIER;
         let admission = RpcOutboundAdmission::new(capacity, 1);
@@ -1073,7 +1236,7 @@ mod tests {
         assert_eq!(admission.0.available_count(), 4096);
         assert_eq!(
             admission.0.available_memory_bytes(),
-            admission.0.capacity_bytes
+            admission.0.process.capacity_bytes
         );
         let reused = (0..4096)
             .map(|_| {
@@ -1093,7 +1256,7 @@ mod tests {
         assert_eq!(admission.0.available_count(), 4096);
         assert_eq!(
             admission.0.available_memory_bytes(),
-            admission.0.capacity_bytes
+            admission.0.process.capacity_bytes
         );
     }
 

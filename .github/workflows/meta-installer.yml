@@ -194,7 +194,19 @@ jobs:
       - name: Prepare Linux acceptance isolation
         timeout-minutes: 25
         run: |
-          apt_bounds=(-o Acquire::Retries=3 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o DPkg::Lock::Timeout=60)
+          # The runner also has third-party feeds. An unrelated index
+          # returning 403 must not prevent these Ubuntu packages installing.
+          ubuntu_sources=/etc/apt/sources.list.d/ubuntu.sources
+          if [[ ! -s "$ubuntu_sources" ]]; then
+            echo "::error::Missing Ubuntu package sources at $ubuntu_sources"
+            exit 1
+          fi
+          apt_options=(
+            -o "Dir::Etc::sourcelist=$ubuntu_sources" -o Dir::Etc::sourceparts=-
+            -o APT::Get::List-Cleanup=false
+            -o Acquire::Retries=3 -o Acquire::http::Timeout=20
+            -o Acquire::https::Timeout=20 -o DPkg::Lock::Timeout=60
+          )
           bounded() {
             local what=$1 seconds=$2 attempt status
             shift 2
@@ -212,8 +224,8 @@ jobs:
             printf '::error title=Linux acceptance isolation::The %s did not succeed in 2 attempts of at most %s seconds each (last status %s). The isolation packages are not in place, so this shard ran NO installer test.\n' "$what" "$seconds" "$status"
             return 1
           }
-          bounded 'package index refresh' 300 apt-get "${apt_bounds[@]}" update
-          bounded 'install of the isolation packages' 300 apt-get "${apt_bounds[@]}" install --no-install-recommends -y bubblewrap libseccomp2 apparmor apparmor-profiles
+          bounded 'package index refresh' 300 apt-get "${apt_options[@]}" update
+          bounded 'install of the isolation packages' 300 apt-get "${apt_options[@]}" install --no-install-recommends -y bubblewrap libseccomp2 apparmor apparmor-profiles
           bwrap_profile=
           for candidate in /etc/apparmor.d/bwrap /etc/apparmor.d/bwrap-userns-restrict /usr/share/apparmor/extra-profiles/bwrap-userns-restrict; do
             if test -f "$candidate"; then

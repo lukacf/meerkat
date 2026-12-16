@@ -2755,6 +2755,66 @@ fn scoped_delivery_metadata_omits_messages_approval_prompts_and_keys() {
 }
 
 #[test]
+fn scoped_pages_bound_both_an_agents_links_and_the_inbox_of_a_busy_receiver() {
+    let peers: Vec<_> = (0..550).map(|n| format!("worker-{n:03}")).collect();
+    let identity = json!({"identity":"lead","topology_peers":peers});
+    let roster = mcp_door::test_page(
+        "meta/console/list_identities",
+        json!({"identities":[identity]}),
+        Default::default(),
+    )
+    .unwrap();
+    let row = &roster["identities"][0];
+    assert_eq!(row["topology_peer_count"], 550);
+    assert!(row.get("topology_peers").is_none());
+    let first = mcp_door::test_page(
+        "meta/console/inspect_identity",
+        json!({"identity":identity,"peers":peers}),
+        Default::default(),
+    )
+    .unwrap();
+    assert_eq!(first["total"], 550);
+    assert_eq!(first["next_cursor"], "offset:25");
+    assert_eq!(first["peers"], json!(&peers[..25]));
+    assert_eq!(&first["identity"], row);
+
+    let observed = |ids: std::ops::Range<u32>| json!({"state":"observed","value":ids.map(|id|json!({"id":id})).collect::<Vec<_>>()});
+    let inbox = json!({
+        "running":observed(0..3), "waiting": {"state":"hidden"},
+        "queued":observed(3..553), "delivered":{"state":"not_observed","cause":"offline"},
+        "ended":observed(553..569), "senders":observed(569..808)["value"]
+    });
+    let mut args = json!({"limit":100});
+    let mut seen = Vec::new();
+    for size in [100, 100, 100, 100, 100, 100, 100, 100, 8] {
+        let page = mcp_door::test_page(
+            "meta/member_inbox",
+            inbox.clone(),
+            args.as_object().unwrap().clone(),
+        )
+        .unwrap();
+        assert_eq!(page["waiting"], inbox["waiting"]);
+        assert_eq!(page["delivered"], inbox["delivered"]);
+        assert_eq!(page["total"], 808);
+        let before = seen.len();
+        for path in [
+            "/running/value",
+            "/queued/value",
+            "/ended/value",
+            "/senders",
+        ] {
+            for row in page.pointer(path).unwrap().as_array().unwrap() {
+                seen.push(row["id"].as_u64().unwrap());
+            }
+        }
+        assert_eq!(seen.len() - before, size);
+        args["cursor"] = page["next_cursor"].clone();
+    }
+    assert!(args["cursor"].is_null());
+    assert!(seen.into_iter().eq(0..808));
+}
+
+#[test]
 fn scoped_search_pages_a_peak_population_after_visibility() {
     let rows = json!({"identities":(0..550).rev().map(|n|json!({
         "identity":format!("worker-{n:03}"), "addressable":n%2 == 0,

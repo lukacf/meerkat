@@ -254,14 +254,14 @@ static TOOLS: LazyLock<Vec<DoorTool>> = LazyLock::new(|| {
             "meta_list_agents",
             "meta/console/list_identities",
             &[AgentsRead],
-            "Search visible agents of the launch mob by name, identity or label. Use next_cursor as cursor.",
+            "Search visible agents of the launch mob by name, identity or label. Use next_cursor as cursor. See meta_agent_status for peers.",
             no_arguments(),
         ),
         make(
             "meta_agent_status",
             "meta/console/inspect_identity",
             &[AgentsRead],
-            "Inspect an agent's health, labels, availability and visible peers.",
+            "Inspect an agent's health, labels and availability. Page through visible peers with next_cursor as cursor.",
             agent_arguments(),
         ),
         make(

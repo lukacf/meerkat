@@ -350,6 +350,13 @@ maximum is 100. Keep filters fixed while paging. A changing roster is a
 live view, so restart the query if it changes beneath you. Tools with native
 cursors keep the domain's continuation fields.
 
+A roster row can include a `topology_peer_count`. Use `meta_agent_status`
+to page through that agent's visible `peers`. For `meta_agent_inbox`, one
+page limit covers running, waiting, queued, delivered and ended rows, then
+the sender summaries. An observed part has a `value` array. The states
+`hidden` and `not_observed` mean the gateway could not show that part.
+Follow every `next_cursor` before treating an empty array as an empty queue.
+
 For a large team, call `meta_topology` with `identity` to see one agent
 and its connections. The tool pages visible nodes first, then edges,
 sharing the page limit across both lists. A change to the revision

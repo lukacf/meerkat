@@ -203,7 +203,7 @@ pub(super) fn tools() -> Vec<DoorTool> {
             "meta_agent_inbox",
             "meta/member_inbox",
             &[ConversationsRead],
-            "Read unfinished deliveries grouped by sender, including queued work. Browser drafts have not reached the gateway.",
+            "Inspect running, waiting, queued, delivered and ended rows, then sender totals. They share one page limit. Follow next_cursor. Browser drafts are local.",
             json!({"identity":identity_argument(),"member_mob_id":string()}),
             &["identity"],
         ),

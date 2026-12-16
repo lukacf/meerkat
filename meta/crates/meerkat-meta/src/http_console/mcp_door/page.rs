@@ -103,6 +103,8 @@ pub(super) fn tools(
 pub(super) fn list_field(method: &str) -> Option<&'static str> {
     match method {
         ROSTER => Some("identities"),
+        "meta/console/inspect_identity" => Some("peers"),
+        "meta/member_inbox" => Some("queued"),
         TOPOLOGY => Some("nodes"),
         "meta/agent_memory/manifest" => Some("records"),
         "meta/mobs/list" => Some("mobs"),
@@ -165,6 +167,7 @@ pub(super) fn describe(method: &str, properties: &mut Value) {
 
 pub(super) struct Page {
     field: &'static str,
+    scoped: bool,
     offset: usize,
     limit: usize,
     query: Option<String>,
@@ -286,6 +289,7 @@ impl Page {
             .transpose()?;
         Ok(Some(Self {
             field,
+            scoped,
             offset,
             limit,
             query,
@@ -332,32 +336,60 @@ impl Page {
         if self.field == "members" && result.is_array() {
             *result = json!({"members":result.take()});
         }
-        let rows = result
-            .get_mut(self.field)
-            .and_then(Value::as_array_mut)
-            .ok_or_else(|| ErrorData::internal_error("Unexpected Console list response", None))?;
-        if matches!(self.field, "identities" | "members") {
-            rows.retain(|row| self.matches(row));
-            rows.sort_by(|a, b| row_name(a).cmp(&row_name(b)));
-        }
-        let mut total = rows.len();
+        let unexpected = || ErrorData::internal_error("Unexpected Console list response", None);
+        let mut total = 0;
         let end = self.offset.saturating_add(self.limit);
-        rows.truncate(end);
-        rows.drain(..self.offset.min(total));
-        // Use a single budget across both schedule ownership buckets or
-        // across the nodes and edges of a topology snapshot.
-        let second = match self.field {
-            "schedules" => Some("other_schedules"),
-            "nodes" => Some("edges"),
-            _ => None,
-        };
-        if let Some(second) = second
-            && let Some(others) = result.get_mut(second).and_then(Value::as_array_mut)
-        {
-            let count = others.len();
-            others.truncate(end.saturating_sub(total));
-            others.drain(..self.offset.saturating_sub(total).min(count));
+        // Page across consecutive collections without flattening the
+        // domain's result or counting hidden and unavailable rows.
+        let mut select = |rows: &mut Vec<Value>| {
+            let count = rows.len();
+            rows.truncate(end.saturating_sub(total));
+            rows.drain(..self.offset.saturating_sub(total).min(count));
             total += count;
+        };
+        if self.field == "queued" {
+            // An unread inbox part has no value. Preserve its state and
+            // cause, even when every readable row is on a different page.
+            for part in ["running", "waiting", "queued", "delivered", "ended"] {
+                let part = result
+                    .get_mut(part)
+                    .and_then(Value::as_object_mut)
+                    .ok_or_else(unexpected)?;
+                if let Some(value) = part.get_mut("value") {
+                    select(value.as_array_mut().ok_or_else(unexpected)?);
+                }
+            }
+            if let Some(senders) = result.get_mut("senders") {
+                select(senders.as_array_mut().ok_or_else(unexpected)?);
+            }
+        } else {
+            let rows = result
+                .get_mut(self.field)
+                .and_then(Value::as_array_mut)
+                .ok_or_else(unexpected)?;
+            if matches!(self.field, "identities" | "members") {
+                rows.retain(|row| self.matches(row));
+                rows.sort_by(|a, b| row_name(a).cmp(&row_name(b)));
+            }
+            select(rows);
+            match self.field {
+                "identities" if self.scoped => {
+                    for row in rows {
+                        summarize_peers(row);
+                    }
+                }
+                "peers" => summarize_peers(&mut result["identity"]),
+                "schedules" => {
+                    if let Some(others) = result
+                        .get_mut("other_schedules")
+                        .and_then(Value::as_array_mut)
+                    {
+                        select(others);
+                    }
+                }
+                "nodes" => select(result["edges"].as_array_mut().ok_or_else(unexpected)?),
+                _ => {}
+            }
         }
         result["total"] = json!(total);
         result["next_cursor"] = json!((end < total).then(|| match revision {
@@ -365,6 +397,16 @@ impl Page {
             None => format!("offset:{end}"),
         }));
         Ok(())
+    }
+}
+
+/// An agent may have hundreds of links. The inspection returns those
+/// separately under `peers`; avoid duplicating them in every roster row.
+fn summarize_peers(row: &mut Value) {
+    if let Some(object) = row.as_object_mut()
+        && let Some(Value::Array(peers)) = object.remove("topology_peers")
+    {
+        object.insert("topology_peer_count".to_owned(), json!(peers.len()));
     }
 }
 

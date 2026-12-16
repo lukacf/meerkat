@@ -38,8 +38,22 @@ fn result_schema(method: &str) -> Value {
             properties[field]["items"]["properties"] = json!({
                 "identity":string(),"display_name":string(),"health":string(),"addressable":boolean(),
                 "runtime_key":string(),"runtime_member_id":string(),"member_id":cursor(),
-                "topology_peers":strings(),"labels":object()
+                "topology_peers":strings(),"topology_peer_count":number(),"labels":object()
             });
+        } else if field == "peers" {
+            properties["identity"] = object();
+            properties[field] = strings();
+        } else if field == "queued" {
+            let part = json!({"type":"object","properties":{
+                "state":string(),"cause":string(),"value":list()
+            }});
+            for key in ["running", "waiting", "queued", "delivered", "ended"] {
+                properties[key] = part.clone();
+            }
+            properties["senders"] = list();
+            properties["mob_id"] = string();
+            properties["agent_identity"] = string();
+            properties["completeness"] = string();
         } else if field == "schedules" {
             properties["other_schedules"] = list();
         } else if field == "attention" {
@@ -62,15 +76,10 @@ fn result_schema(method: &str) -> Value {
             "actor":object(),"posture":string(),"can_administer":boolean(),"approver_ids":strings(),
             "token_id":string(),"token_expires_at":number(),"token_permissions":strings()
         }),
-        "meta/console/inspect_identity" => json!({"identity":object(),"peers":strings()}),
         "meta/console/attention/dismiss" => json!({"item_id":string(),"dismissed":boolean()}),
         super::SEND_METHOD | "meta/console/recover_send" => json!({
             "interaction_id":string(),"identity":string(),"input_frame_id":string(),
             "conversation_id":cursor(),"session_id":cursor(),"cursor":string(),"status":string()
-        }),
-        "meta/member_inbox" => json!({
-            "mob_id":string(),"agent_identity":string(),"queued":object(),"waiting":object(),
-            "running":object(),"delivered":object(),"ended":object(),"senders":list()
         }),
         "meta/stop_member_run" => json!({"member_id":string(),"receipt":object()}),
         "meta/fork_member" => json!({"agent_identity":string(),"session_id":string(),

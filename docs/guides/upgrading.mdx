@@ -789,8 +789,14 @@ the CHANGELOG under `## [0.9.18]`.
 
 Core's Gemini session-model resolver now selects `gemini-4-neon` instead of
 `gemini-4-argon` when no explicit model or applicable configured/binding default
-is supplied. Both require a paid Gemini API tier. For these sessions, retain
-Argon with `--model gemini-4-argon` or `[models] gemini = "gemini-4-argon"`.
+is supplied. Neon requires a paid Gemini API tier.
+
+**Gemini API availability changed on December 15, 2026.** Pinning the Argon
+ID does not keep the original model. [Google](https://aistudio.google.com/docs/changelog#12-15-2026)
+routes Argon requests from existing projects to `gemini-4-carbon` at Carbon rates.
+New projects cannot call Argon. To select Carbon explicitly on a paid tier,
+use `--model gemini-4-carbon` or set `gemini = "gemini-4-carbon"` under `[models]`.
+
 Explicit model selections, configured/binding defaults and existing sessions'
 recorded models keep their precedence. Hydrogen remains recommended and
 selectable; `gemini-3.1-pro-preview` remains at the supported catalog tier.
@@ -798,7 +804,7 @@ selectable; `gemini-3.1-pro-preview` remains at the supported catalog tier.
 An unset thinking level sends no thinking override. For a session moving from
 Argon to Neon, Google's documented default therefore changes from `medium` to
 `high`; Meerkat does not explicitly send `high`. To retain medium thinking in
-that session, keep Argon or set `--reasoning-effort medium` (or the corresponding
+that session, set `--reasoning-effort medium` (or the corresponding
 `reasoning_effort` parameter). An unsupported turn reasoning preference, such
 as `xhigh`, is recorded as not applied and preserves the existing request level
 or provider default. This is separate from strict `reasoning_effort` validation.
@@ -810,8 +816,8 @@ Two other consumers use the catalog default:
   provider. An existing configured Gemini model remains in effect.
 - When the fallback web-search helper uses Gemini, it now selects Neon directly
   from the catalog. It does not use the main session's explicit model,
-  `[models] gemini` override or binding default. Pinning the session to Argon
-  therefore does not retain Argon for this helper. The helper supplies no
+  `[models] gemini` override or binding default. Selecting Carbon for the session
+  therefore does not change the helper's model. The helper supplies no
   thinking override, so Google's documented Neon default is `high`.
 
 With no provider, model, binding or configured default, the global catalog

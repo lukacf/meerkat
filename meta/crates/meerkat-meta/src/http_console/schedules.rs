@@ -75,7 +75,7 @@ const CONSOLE_SCHEDULE_SEND_ORIGIN: &str = "console:schedule";
 
 /// The shortest interval a console schedule repeats at: a Console caller's
 /// deferred message, not a pacing loop.
-const MIN_CONSOLE_INTERVAL_SECONDS: u64 = 60;
+pub(super) const MIN_CONSOLE_INTERVAL_SECONDS: u64 = 60;
 
 /// Whether `method` writes a console schedule.
 #[cfg(test)]

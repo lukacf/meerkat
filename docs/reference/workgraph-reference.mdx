@@ -3168,8 +3168,8 @@ the host bound nobody, every register tool answers `actor_required`.
 | `workgraph_register_name` | `responsibility_id`, `expected_version`, `participant`, `role` (`consulted` or `informed`), `input_key` |
 | `workgraph_register_bind_decider` | `responsibility_id`, `expected_version`, `decider`, `scope`, `input_key` |
 | `workgraph_register_propose` | `responsibility_id`, `expected_version`, `scope`, `question`, `input_key`; optional `affects` |
-| `workgraph_register_answer` | `responsibility_id`, `expected_version`, `proposal_id`, `text`, `input_key` |
-| `workgraph_register_rule` | `responsibility_id`, `expected_version`, `proposal_id`, `verdict` (`approved` or `rejected`), `statement`, `input_key`; optional `exceptions`, `supersedes` |
+| `workgraph_register_answer` | `responsibility_id`, `expected_version`, `proposal_id`, `text`, `input_key` plus optional `interpretation` |
+| `workgraph_register_rule` | `responsibility_id`, `expected_version`, `proposal_id`, `verdict` (`approved` or `rejected`), `statement`, `input_key` plus optional `reason`, `exceptions`, `supersedes` |
 | `workgraph_register_take_over` | `work_id`, `expected_version`, `input_key` |
 | `workgraph_register_succession` | `work_id` |
 | `workgraph_register_read` | exactly one of `responsibility_id` and `work_id` |
@@ -3289,6 +3289,150 @@ are the server's names for the same reads). No RPC method, REST
 route or SDK wrapper makes a register input, lists responsibilities or
 reads a succession.
 
+### Record an interpretation
+
+The model reads the words of a person or another agent in context and
+decides whether a passage is worth recording. It can supply a structured
+interpretation in the same `workgraph_register_answer` call it uses to
+answer an open proposal. The register does not scan messages or classify
+prose. The host identifies the participant who supplied the reading.
+
+Suppose the proposal contains “For this initiative, send me a summary on
+Fridays.” A participant could send the following arguments.
+
+```json
+{
+  "responsibility_id": "resp_example",
+  "expected_version": 3,
+  "proposal_id": "proposal_example",
+  "input_key": "summary-reading-1",
+  "text": "Send this initiative’s weekly summary on Friday.",
+  "interpretation": {
+    "quote": "For this initiative, send me a summary on Fridays.",
+    "strength": "request",
+    "certainty": "high",
+    "duration": "standing",
+    "context": "The recipient was asking about the weekly project report."
+  }
+}
+```
+
+All five fields are required when `interpretation` is present. The quote
+must be an exact passage in the proposal. That check verifies the words
+only. A proposal can itself be an agent's paraphrase. Use the
+[original message](/reference/workgraph-reference#verify-who-wrote-the-instruction)
+to verify authorship when available.
+
+- `strength` accepts `preference`, `request`, `requirement`, `prohibition`,
+  `permission` or `uncertain`.
+- `certainty` is the participant's confidence in that reading, one of
+  `high`, `medium` or `low`.
+- `duration` accepts `once`, `standing` or `unspecified`. Record conditions
+  and limits in `context`. These fields do not schedule work or change
+  permissions.
+
+An agent who infers “never send updates on other days” owns that inference.
+Silence leaves the answer an answer. Only the bound decider can use
+`workgraph_register_rule` to make a ruling. It can include its own short
+`reason` alongside the verdict and statement. The register records that
+reason with the deciding actor and the grant at the time. A grantor does
+not become the author of an agent's decision.
+
+### Find rulings for an action in Rust
+
+Read through the register service bound to the authorized party. Supply
+the work item and exact topic of the action.
+
+```rust
+let snapshot = service.readback_for_work(&work).await?;
+let rulings = snapshot.operative_for_action(&work, &topic);
+```
+
+The iterator borrows matching rows in readback order, oldest first.
+It includes inherited rulings that affect the work and preserves their
+`inherited_from` and all exceptions. Check each verdict and exception.
+A match can be a rejection. An empty result gives no permission to act.
+Read again through the service before relying on a previous result.
+
+### Look up a past decision
+
+If you have a ruling ID, use `snapshot.ruling_by_id(&ruling_id)` on a fresh
+readback. It returns the original row even when another ruling has replaced
+it. A missing or repeated ID returns `None`.
+
+For example, one agent declined a migration on Friday and its successor
+approved it on Monday. Look up Friday's ID to see who declined
+(`ruling.decider`), when (`ruled_at`), the grant recorded at that time
+(`grant`), the exact statement and any exceptions. Follow `superseded_by`
+separately to inspect Monday's approval. For an inherited ruling, the
+proposal belongs to the parent responsibility and may be absent from this
+readback.
+
+Read `ruling.reason` for the decider's stated rationale. If absent, leave
+the separate rationale unknown and preserve the statement as written.
+The decision alone cannot establish who executed the migration or which
+ruling they relied on. Looking up history grants no permission to act.
+
+### Trace one Flow attempt to the decision it cited
+
+Suppose Rowan approves the Friday migration after a restore test passes.
+Iona launches it. On Monday a different agent changes the plan. To inspect
+Friday's attempt, start with its binding ID. The latest decision for the
+migration might have a different author, scope and reason.
+
+A Rust host can record the explicit ruling and topic when it launches a
+Flow. Bind the register to the current party and use the same graph store,
+realm and namespace as the execution bridge.
+
+```rust
+let citation = WorkExecutionCitation {
+    register: &register,
+    topic: &topic,
+    ruling: &friday_ruling,
+};
+let launched = bridge.launch_workgraph_flow_citing(request, citation).await?;
+let decision = register.execution_decision(&launched.binding.binding_id).await?;
+```
+
+The host must still check the operation, authority and exceptions. For a
+new attempt, the register checks that the named approval was operative
+for this work and exact topic when read. The binding records the reference
+in its private creation event before the Flow runs. The read and the bind
+are separate operations. A citation cannot lock an approval or grant
+access. The built-in Memory and SQLite stores support the lookup.
+
+On an authorized read, inspect `decision.ruling.ruling` inside `Some`
+for the original decider, statement, reason, grant and any replacement.
+Use `decision.binding` to identify the admitted attempt, then check
+the runtime for its outcome. A binding alone cannot establish success.
+
+An ordinary launch has no citation. A missing link stays unknown even if
+one ruling looks like an obvious match. An explicit replay must match the
+original link. A new attempt needs its own citation. A reader who loses
+access cannot use an old binding ID to retrieve the decision.
+
+### Check a resumed Flow against current rulings
+
+Suppose Friday's migration paused. On Monday the decider rejects the
+migration after a restore test fails. Before resuming, a Rust host can
+look up both the attempt's original citation and the rulings that now
+apply to the proposed action in one authorized register read.
+
+```rust
+let review = register.review_execution_action(&binding_id, &next_topic).await?;
+```
+
+Supply the exact topic of the next action. The binding identifies the work.
+In this example, `review.cited` retains Friday's approval and
+`review.operative` contains Monday's rejection for the migration.
+If the next action is a different operation, such as collecting logs,
+changing the topic filters only the current rulings. An uncited attempt
+keeps `cited` set to `None` even when a current approval matches.
+
+Check all verdicts, inherited rulings and exceptions. An empty list grants
+no permission. The result describes the register when read. Recheck access
+and current rulings before acting.
+
 ### Cite the instruction behind a decision
 
 A Rust host can propose a current, applied session instruction using
@@ -3324,8 +3468,8 @@ Check the returned approval's ID, affected work and scope against the
 decision you intended to cite. The RPC performs those checks for its caller.
 For the proposal time and participants’ interpretations, look up that
 proposal ID in the register history. The proposal time records when the
-principal filed those words. The original speaker and time of authorship
-remain unknown.
+principal filed those words. An ordinary citation leaves the original
+speaker and time of authorship unknown.
 
 The register checks the exact source commitment and an operative approval
 without exceptions. It rejects ordinary proposals with matching prose,
@@ -3333,6 +3477,188 @@ answers without approval and instructions with pending replacements or
 revocations. The register and session have separate stores. A citation
 describes one point in time and confers no authority. It neither identifies
 the original speaker nor automatically delivers a decision to an agent.
+
+### Verify who wrote the instruction
+
+A Rust host that keeps the original message can implement
+`WorkInstructionSource::original_message`. When recording an instruction,
+keep an independent link from the session and applied instruction revision
+to the exact source message revision. The link must come from a verified
+direct author. A turn requester, a forwarded quote or identical wording
+cannot establish that link.
+
+On proposal, the host checks the principal and scope, then returns a
+`WorkInstructionOrigin` with the session ID, active instruction reference,
+authenticated speaker, channel, message ID, message revision, send time and
+verbatim text. The entire message must equal the instruction. The register
+binds those facts to the proposal with a digest. The words remain visible
+in the proposal. The host keeps the separate source record.
+
+With a `WorkInstructionReader` installed, ask for the citation and its
+origin together. The service reopens the committed session and holds the
+same guard for both checks. After compaction or restart, make a fresh call.
+
+```rust
+let (citation, origin) = service.cite_current_operator_instruction_with_origin(
+    &slot, &responsibility_id, &proposal_id,
+).await?;
+```
+
+A host already holding a current guard can call
+`service.cite_operator_instruction_with_origin(&source, &slot, &responsibility_id, &proposal_id)`.
+
+The host checks the current reader's access to the original on every read.
+If a committed source disappears or changes, citation fails. An older
+proposal without an origin returns `None` for the origin even if the same
+words appear in an authenticated message later. An older server cannot
+verify a citation with the new digest. Existing SDKs can use an upgraded
+server without changing how they read citations.
+
+For example, Mira wrote “Wait for the restore test on build 417.” A release
+coordinator filed the proposal and an agent approved the condition.
+The source identifies Mira as the author of the condition. It gives no
+evidence that she approved shipping the build. The ordinary citation and
+RPC response include the exact words. They omit the original author,
+channel, message ID, message revision and send time. The model reference
+also omits the words.
+
+### Check the source after withdrawal
+
+If Mira later withdraws that instruction, a current citation fails. A
+Rust host that independently retains the original can still investigate
+who wrote it. Implement `WorkInstructionHistory::original_for_history` to
+check the current reader's right to see that exact archived revision.
+Return `None` if the record is gone or the host cannot authorize the read.
+
+```rust
+let message = service.historical_instruction_origin(
+    &archive, &responsibility_id, &proposal_id,
+).await?;
+```
+
+The register checks the caller's access to the responsibility and verifies
+the returned message against the original proposal commitment. It rejects
+a changed message, an unlinked proposal or a missing source. A successful
+read establishes authorship only. It can apply to an unanswered proposal
+and cannot supply a current instruction or approval to a model. The host
+chooses whether to retain messages and who can read them.
+
+### Check an instruction’s deadline after restart
+
+A team lead asks an agent to send the daily report to a temporary
+reviewer until Friday at noon UTC. The host records the cutoff against
+the exact applied revision. On Monday the session still contains the
+instruction and the approval still stands. A fresh citation can tell
+the host that the instruction has expired.
+
+For a host with such records, implement
+`WorkInstructionSource::citation_validity`. Check the authorized reader,
+proposal, session and revision in the supplied request each time.
+Use the host’s retained record, including after a restart. An answer
+that interprets a deadline cannot establish it.
+
+| Host result | Result of a fresh Rust citation |
+| --- | --- |
+| `Current` | The verified entry has no additional deadline. This is the default for hosts that rely on the session alone. |
+| `Until(deadline)` | Before the cutoff, `citation.expires_at()` returns the deadline. At or after it, the register returns `Expired` using its UTC clock. |
+| `Withdrawn` | The host expressly withdrew this revision. The register returns `Withdrawn`. |
+| `Unavailable` | The host cannot verify or disclose validity. The register returns `Unavailable`. |
+
+The host supplies this answer only after the current entry and its
+approval pass verification. A missing or removed entry still fails the
+session check. Absence alone cannot establish withdrawal. RPC keeps its
+existing generic refusal for an unavailable citation.
+
+These checks affect live citations and model references. They leave the
+session text, ruling and separately authorized archive intact. To remove
+the instruction itself, use the normal session update controls.
+
+### Reference a ruling in a model request
+
+A Rust host can give an agent the ruling ID behind an instruction already
+in its session, even when the agent has no register tools. First check that
+the model may see the identifiers. Use the actual destination session and
+the work and topic of the proposed action. With a `WorkInstructionReader`
+installed on the participating principal's register service, open a fresh
+source for the exact decision on each turn.
+
+```rust
+use meerkat::{PromptInput, WorkInstructionContextRequest};
+use meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata;
+
+let request = WorkInstructionContextRequest {
+    session: &session_id,
+    slot: &slot,
+    responsibility: &responsibility_id,
+    proposal: &proposal_id,
+    ruling: &ruling_id,
+    work: &work_id,
+    topic: &topic,
+};
+let reference = service.current_operator_instruction_context(&request).await?;
+let mut metadata = RuntimeTurnMetadata::default();
+metadata.request_only_context.push(reference);
+let input = PromptInput::new(prompt, Some(metadata));
+```
+
+The service holds the reader's guard through validation. A host that
+already holds a current `WorkInstructionSource` guard can instead call
+`service.operator_instruction_context(&source, &request).await?`.
+Submit the input only to `session_id`.
+A different session, work item, topic outside the approval, or ruling ID
+fails the read. The host gets a complete JSON reference of at most 2048
+UTF-8 bytes. It identifies the session operator entry by slot, revision,
+digest and byte count. It marks the original speaker as unavailable and
+omits the source words, answers and ruling statement.
+
+When the host supplies a deadline, the reference includes `expires_at` in
+UTC. An expired or withdrawn source yields no fresh reference.
+
+The reference accompanies foreground requests for this turn, including
+after compaction. The runtime leaves it out of the stored input and
+transcript. Rebuild it from a fresh read for each new turn or after a
+restart. A change during the turn does not refresh a reference already
+sent. Recheck before acting and apply the host's usual permission checks.
+
+### Select an instruction when the run starts
+
+Suppose Mira asks a coordinator to wait for the restore test on build
+417. The coordinator assigns a reviewer to check that build. A Rust
+host can show the reviewer the approval behind Mira’s instruction even
+when the reviewer has no register tools. The host must already have
+applied that instruction to the reviewer’s session.
+
+With the `session-store` feature, install a selector when you construct
+the persistent executor. Associate the exact session and input ID of the
+review with the action. Only return a selection when the model may see
+its identifiers. Use a participant’s bound register service with a
+`WorkInstructionReader` that opens the current session.
+
+```rust
+use meerkat::surface::{PersistentRuntimeExecutor, WorkInstructionSelection};
+
+let selection = WorkInstructionSelection {
+    register, slot, responsibility, proposal, ruling, work, topic,
+};
+let review_input_id = input.id().clone();
+let executor = PersistentRuntimeExecutor::new(service, machine, session_id.clone())
+    .with_instruction_selector(move |session, input_id| {
+        (session == &session_id && input_id == &review_input_id)
+            .then(|| selection.clone())
+    });
+```
+
+The executor asks the selector on a fresh content turn with a single
+input. It skips retries, resumed runs, checkpoints and batches. Keep
+the lookup local and quick. Reinstall the selector when rebuilding an
+executor and use current host records to match new inputs.
+
+The executor checks the selected approval and instruction at dispatch,
+so a withdrawal while the review was queued can prevent delivery.
+A failed check leaves the reference out and the turn proceeds. A
+successful check attaches the same request-only reference described
+above. It remains available after compaction within this turn. Supply
+it through just one path and check the decision again before acting.
 
 ### Mob host answers
 

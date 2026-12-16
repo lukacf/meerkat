@@ -1588,6 +1588,8 @@ mod live_context_mirror_tests {
         Unstamped,
         /// A host-typed turn (the text chat, `TranscriptTurnInput::TypedText`).
         TextChat,
+        /// The same turn with its reply committed alongside it.
+        TextChatPair,
     }
 
     /// Drive one typed row (canonical row 2) behind a late summary that is
@@ -1645,10 +1647,21 @@ mod live_context_mirror_tests {
             meerkat_core::UserMessage::text("old source"),
         ));
         let mut typed = meerkat_core::UserMessage::text("typed request while history is pending");
-        if matches!(stamp, TypedRowStamp::TextChat) {
+        if matches!(stamp, TypedRowStamp::TextChat | TypedRowStamp::TextChatPair) {
             typed.identity.turn_input = Some(meerkat_core::types::TranscriptTurnInput::TypedText);
         }
         session.push(meerkat_core::Message::User(typed));
+        let with_reply = matches!(stamp, TypedRowStamp::TextChatPair);
+        if with_reply {
+            let mut reply = meerkat_core::types::BlockAssistantMessage::snapshot(vec![
+                meerkat_core::AssistantBlock::Text {
+                    text: "typed reply while history is pending".into(),
+                    meta: None,
+                },
+            ]);
+            reply.identity.turn_input = Some(meerkat_core::types::TranscriptTurnInput::TypedText);
+            session.push(meerkat_core::Message::BlockAssistant(reply));
+        }
         let observation = machine
             .record_live_context_observation(&lease, lease.new_observation_id())
             .await
@@ -1658,7 +1671,7 @@ mod live_context_mirror_tests {
         let origin = serde_json::from_value(serde_json::json!({
             "session_id": session_id,
             "channel_id": channel_id,
-            "canonical_row_sequence": 3,
+            "canonical_row_sequence": if with_reply { 4 } else { 3 },
             "context_observation_id": observation
         }))
         .expect("stored exact live origin");
@@ -1783,6 +1796,38 @@ mod live_context_mirror_tests {
             "the typed row is delivered, not dropped: {:?}",
             appends[1].1
         );
+    }
+
+    #[tokio::test]
+    async fn newer_user_speech_supersedes_both_rows_of_a_text_chat_pair() {
+        use crate::live_execution::LiveContextAppendKind;
+        let appends = typed_row_append_kinds_after_stamped(
+            HeardAfterTyped::UserSpeech,
+            TypedRowStamp::TextChatPair,
+        )
+        .await;
+        assert_eq!(
+            appends.iter().map(|(kind, _)| *kind).collect::<Vec<_>>(),
+            [
+                LiveContextAppendKind::HistoryBootstrap,
+                LiveContextAppendKind::SupersededTypedRow,
+                LiveContextAppendKind::SupersededTypedRow,
+                LiveContextAppendKind::CausalReassertion,
+            ]
+        );
+        assert!(
+            appends[1]
+                .1
+                .contains("typed request while history is pending")
+        );
+        assert!(
+            appends[2]
+                .1
+                .contains("typed reply while history is pending")
+        );
+        for (_, text) in &appends[1..=2] {
+            assert!(text.contains("an unrelated remark said aloud"));
+        }
     }
 
     /// The same text-chat row with only the assistant's own speech after it
@@ -3107,7 +3152,14 @@ mod live_context_mirror_tests {
     #[tokio::test]
     async fn a_typed_turn_mid_call_is_quiet_text_chat_context() {
         let (machine, session_id, channel_id) = bound_experimental_live_machine(0).await;
-        let host = Arc::new(RecordingMirrorHost::default());
+        let barrier = Arc::new(MirrorAppendBarrier {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Semaphore::new(0),
+        });
+        let host = Arc::new(RecordingMirrorHost {
+            first_append_barrier: Some(barrier.clone()),
+            ..Default::default()
+        });
         machine.set_live_context_mirror_host(host.clone());
         let key = (session_id.clone(), channel_id.clone());
         // The conversation has started: the user's first turn finished.
@@ -3124,7 +3176,7 @@ mod live_context_mirror_tests {
             .expect("the user's first turn starts");
         machine
             .observe_live_provider_turn_finished(&meerkat_live::LiveSidebandObservation::new(
-                provider_binding,
+                provider_binding.clone(),
                 meerkat_live::LiveSidebandObservationKind::TurnFinished {
                     turn,
                     role: meerkat_live::LiveSidebandTurnRole::User,
@@ -3158,24 +3210,64 @@ mod live_context_mirror_tests {
             )
             .await
             .expect("enqueue the typed turn");
+        // S98: the next provider user turn starts before the first receipt.
+        // The reply must already be on its way, even if this turn stays open.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            barrier.entered.notified(),
+        )
+        .await
+        .expect("the first quiet append reached the provider");
+        let next_turn = meerkat_live::LiveSidebandTurnRef::__from_provider_observation(
+            &channel_id,
+            "second-user-turn".into(),
+            "private-second-user-turn".into(),
+        )
+        .expect("turn");
+        machine
+            .observe_live_provider_turn_started(&meerkat_live::LiveSidebandObservation::new(
+                provider_binding,
+                meerkat_live::LiveSidebandObservationKind::TurnStarted {
+                    turn: next_turn,
+                    role: meerkat_live::LiveSidebandTurnRole::User,
+                },
+            ))
+            .await
+            .expect("the next user turn starts during delivery");
+        barrier.release.add_permits(1);
         machine
             .drain_live_context_outbox_for_channel(&session_id, &channel_id)
             .await
             .expect("drain the typed turn");
+        let state = machine.session_dsl_state(&session_id).await.expect("state");
+        assert!(
+            state
+                .live_provider_turn_by_channel
+                .contains_key(channel_id.as_str())
+        );
+        assert_eq!(
+            state
+                .live_context_cursor_by_channel
+                .get(channel_id.as_str()),
+            Some(&2)
+        );
+        assert_live_context_outbox_is_empty(
+            &machine,
+            &state,
+            &session_id,
+            "typed turn acknowledged",
+        );
         let appends = host.appends.lock().expect("appends");
-        assert_eq!(appends.len(), 2, "{appends:?}");
+        assert_eq!(appends.len(), 1, "{appends:?}");
         assert!(
             appends[0]
                 .1
                 .contains("Correction: the numbers are 21 and 42.")
         );
-        assert!(appends[1].1.contains("The numbers are 21 and 42."));
+        assert!(appends[0].1.contains("The numbers are 21 and 42."));
         assert_eq!(
             host.append_kinds.lock().expect("kinds").as_slice(),
-            &[
-                crate::live_execution::LiveContextAppendKind::TextChatReplay,
-                crate::live_execution::LiveContextAppendKind::TextChatReplay,
-            ],
+            &[crate::live_execution::LiveContextAppendKind::TextChatReplay],
             "quiet text chat, never an Ordinary (voiced) append"
         );
     }
@@ -14424,7 +14516,7 @@ impl MeerkatMachine {
             // run it cannot take as one (the turn boundary, a close or a
             // recovery); the ordinary one-row edge then decides, with its
             // typed deferrals.
-            let tail_batch = if queued.is_causal_reassertion() {
+            let batch_rows = if queued.is_causal_reassertion() {
                 let run = {
                     let queued_rows = self
                         .shared
@@ -14445,17 +14537,40 @@ impl MeerkatMachine {
                     }
                     run
                 };
-                if run.len() >= 2 {
-                    self.authorize_live_context_causal_tail_batch(&run)
-                        .await?
-                        .map(|authority| (authority, run))
-                } else {
-                    None
-                }
+                (run.len() >= 2).then_some(run)
+            } else if queued.is_text_chat_replay()
+                && queued.row().author() == crate::meerkat_machine::dsl::LiveContextRowAuthor::User
+            {
+                // A new user turn between two receipts can strand the reply
+                // behind the open turn (S98). Offer only an adjacent reply
+                // already present in this commit. Never wait for a future row.
+                next_cursor.checked_add(1).and_then(|reply_cursor| {
+                    let reply_key = (session_id.clone(), reply_cursor);
+                    let rows = self
+                        .shared
+                        .live_context_queued_rows
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let reply = rows.get(&reply_key)?;
+                    (reply.is_text_chat_replay()
+                        && reply.row().author()
+                            == crate::meerkat_machine::dsl::LiveContextRowAuthor::Assistant
+                        && reply.row().store_commit_authority()
+                            == queued.row().store_commit_authority()
+                        && reply.provider_context().is_some())
+                    .then(|| vec![(key.clone(), queued.clone()), (reply_key, reply.clone())])
+                })
             } else {
                 None
             };
-            let (authority, context, carried) = if let Some((authority, run)) = tail_batch {
+            let batch = if let Some(run) = batch_rows {
+                self.authorize_live_context_quiet_batch(&run)
+                    .await?
+                    .map(|authority| (authority, run))
+            } else {
+                None
+            };
+            let (authority, context, carried) = if let Some((authority, run)) = batch {
                 let context = run
                     .iter()
                     .filter_map(|(_, row)| row.provider_context())
@@ -14881,13 +14996,13 @@ impl MeerkatMachine {
         ))
     }
 
-    /// Authorize one append for the contiguous causal tail `run` at the
+    /// Authorize a heard-speech run or one text-chat pair at the
     /// outbox head (generated edge AuthorizeLiveContextCausalTailBatch).
     /// `None` when the generated state refuses the run as one append (a
     /// typed refusal leaves it unchanged); the caller then takes the
     /// ordinary one-row edge, which owns the typed deferrals.
     #[cfg(feature = "live")]
-    pub(crate) async fn authorize_live_context_causal_tail_batch(
+    pub(crate) async fn authorize_live_context_quiet_batch(
         &self,
         run: &[(
             (SessionId, u64),
@@ -14941,7 +15056,7 @@ impl MeerkatMachine {
         };
         for effect in effects.as_slice() {
             if let Some(authority) =
-                crate::live_execution::LiveContextAppendAuthority::from_causal_tail_batch_effect(
+                crate::live_execution::LiveContextAppendAuthority::from_quiet_batch_effect(
                     head,
                     previous_cursor,
                     next_cursor,
@@ -14953,7 +15068,7 @@ impl MeerkatMachine {
             }
         }
         Err(RuntimeDriverError::Internal(
-            "generated causal tail authorization emitted no matching authority effect".to_string(),
+            "generated quiet batch authorization emitted no matching authority effect".to_string(),
         ))
     }
 

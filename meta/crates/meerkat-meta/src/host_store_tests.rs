@@ -1930,6 +1930,7 @@ async fn host_store_audit_log_keeps_its_age_bound() {
                         issuer: None,
                         subject: None,
                         assurance: None,
+                        mcp_token_id: None,
                         login_scope_digest: None,
                     },
                     "meta/mob_labels/set".to_string(),

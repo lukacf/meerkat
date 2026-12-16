@@ -127,6 +127,22 @@ malformed schedule, occurrence, and tool arrays—or required facts within their
 entries—throw `MeerkatError` with `INVALID_RESPONSE` instead of becoming empty
 or zero-valued results.
 
+### Find rulings for an action
+
+Use the exported `operativeWorkRulings(snapshot, { work_id, topic })`
+on a fresh `readWorkGraphRegister` result. This local filter matches both
+fields exactly and keeps inherited decisions, rejections and exceptions in
+order. An empty result grants no permission.
+
+Use `workRulingById(snapshot, rulingId)` to
+[look up a past decision](/reference/workgraph-reference#look-up-a-past-decision).
+It returns the original row, including inherited and superseded decisions,
+or `undefined` for a missing or repeated ID. Inspect `row.ruling.decider`,
+`row.ruling.grant` and `row.ruling.statement` for the record at decision time.
+The optional `row.ruling.reason` belongs to that decider. A proposal answer's
+optional `interpretation` records the participant's reading of an exact
+passage. See [the structured fields](/reference/workgraph-reference#record-an-interpretation).
+
 ### Auth wrappers
 
 The SDK also exposes the auth-profile wrappers from the RPC surface:

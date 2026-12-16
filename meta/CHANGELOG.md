@@ -17,6 +17,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   anyone actually accepted the assignment. Missing observations leave
   the start unconfirmed.
 
+- In **Agent Details**, check a loaded hosted team member’s model, overrides,
+  pending model switch and visible tools. The Console matches the team and
+  session even when two teams use the same member name.
+- **Today → Coordination** shows per-agent token cost estimates, the
+  reference rates and the number of turns priced in each interval.
+- In **Roster → Team settings**, preview and verify display groups,
+  context and instructions for several agents. The Console defers a
+  member’s whole change if a profile or runtime change would replace
+  its setup.
+
+- In **MCP access**, issue named personal tokens with individual permissions,
+  a chosen expiration or **Never expires**. Copy the gateway endpoint and
+  client setup, check last use, rotate a token or revoke it. Named tokens
+  survive sign-out and persist across restarts on a durable gateway.
+- Use a scoped token at `/console/mcp` to operate agents, conversations,
+  WorkGraphs, schedules, memory and teams under your current access rules.
+  An explicit permission lets a client decide approvals as you. Existing
+  tokens keep their original tools and expiration.
+
+### Fixed
+
+- In chat, acknowledged alerts stay where you acknowledged them.
+  Later messages and tool calls appear below the alert, even within
+  the same turn. Answered and dismissed questions follow the same rule.
+
 ## [0.9.25] - 2026-12-16
 
 ### Breaking

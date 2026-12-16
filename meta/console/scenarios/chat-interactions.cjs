@@ -1,5 +1,93 @@
 const assert = require("node:assert/strict");
 
+async function runAlertPlacementProof({ withWorkbench, openSidebarAgentChat, rpcMethodsFromRequests }) {
+  const identity = "identity:luka";
+  const pendingId = "decision:" + "a".repeat(64);
+  const text = "The release needs a scope decider.\nThe other items can proceed.";
+  const frame = (i, kind, payload, time, turn = "release") => ({
+    id: "step-" + i, cursor: "console:" + i, kind, payload, timestamp_ms: time,
+    identity, interaction_id: turn, session_id: "roadmap", run_id: turn,
+  });
+  const now = Date.now();
+  const options = {
+    alerts: [{ pending_id: pendingId, origin: { identity }, text, subject_digest: "sha256:" + "b".repeat(64), created_at_ms: now - 5_000 }],
+    holdTimelineStream: true,
+    timelineFramesByIdentity: { [identity]: [
+      frame(1, "user_input", { content: "Check the release plan." }, now - 30_000),
+      frame(2, "run_started", {}, now - 29_000),
+      frame(3, "tool_call_requested", { id: "list", name: "workgraph_list", args: {} }, now - 10_000),
+    ] },
+  };
+  await withWorkbench({ width: 1280, height: 800 }, options, async (page, server) => {
+    const capture = async name => {
+      if (process.env.ALERT_SCREENSHOT_DIR) await page.screenshot({ animations: "disabled", path: `${process.env.ALERT_SCREENSHOT_DIR}/${name}.png` });
+    };
+    await openSidebarAgentChat(page, /Identity Example/i);
+    const feed = page.getByLabel("Conversation transcript", { exact: true });
+    const turn = feed.getByTestId("chat-turn:" + identity + ":0");
+    const card = feed.getByTestId("alert:" + pendingId);
+    const receipt = turn.getByTestId("alert-receipt:" + pendingId);
+    const line = receipt.locator("summary");
+    await turn.getByText("workgraph_list", { exact: true }).waitFor();
+    const action = card.getByRole("button", { name: "Acknowledge" });
+    await action.focus();
+    await capture("pending");
+    await action.press("Enter");
+    await line.waitFor();
+    assert.equal(await card.count(), 0);
+    assert.ok(await line.evaluate(node => node === document.activeElement));
+    assert.match(await line.innerText(), /Acknowledged/);
+    await line.press("Enter");
+    await receipt.getByText(text).waitFor();
+    assert.equal(await receipt.locator("button").count(), 0);
+
+    // Work continues on the very same turn, with no new user message.
+    const later = Date.now() + 1_000;
+    assert.ok(server.emitTimelineStreamFrames([
+      frame(4, "tool_call_requested", { id: "read", name: "workgraph_register_read", args: {} }, later),
+    ]) > 0);
+    const tool = turn.getByText("workgraph_register_read", { exact: true });
+    await tool.waitFor();
+    const top = async locator => (await locator.boundingBox()).y;
+    assert.ok(await top(turn.getByText("workgraph_list", { exact: true })) < await top(receipt));
+    assert.ok(await top(receipt) < await top(tool));
+    assert.equal(await feed.getByTestId("alert-receipt:" + pendingId).count(), 1);
+    await capture("same-turn");
+    await page.setViewportSize({ width: 390, height: 780 });
+    await line.scrollIntoViewIfNeeded();
+    assert.ok(await receipt.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+    await capture("phone");
+    await line.press("Enter");
+    await page.setViewportSize({ width: 1280, height: 800 });
+    assert.ok(server.emitTimelineStreamFrames([
+      frame(5, "user_input", { content: "What can proceed?" }, later + 1_000, "follow-up"),
+      frame(6, "interaction_complete", { result: "All six proposed outcomes can proceed." }, later + 2_000, "follow-up"),
+    ]) > 0);
+    const next = feed.getByTestId("chat-turn:" + identity + ":1");
+    await next.getByText("All six proposed outcomes can proceed.").waitFor();
+    assert.ok(await top(receipt) < await top(next));
+    assert.equal(await feed.locator(".conv__updates").getByText("Acknowledged").count(), 0);
+    assert.equal(rpcMethodsFromRequests(server.requests).filter(method => method === "meta/gating/decide").length, 1);
+    await capture("later-turn");
+
+    // Let the original turn leave the 120-turn window, then scroll back.
+    // The folded line must leave and return with the same two tools.
+    await page.getByTestId("chat-composer:" + identity).focus();
+    assert.ok(server.emitTimelineStreamFrames(Array.from({ length: 125 }, (_, i) =>
+      frame(7 + i, "user_input", { content: "Check milestone " + i }, later + 3_000 + i, "milestone-" + i))) > 0);
+    await feed.getByTestId("chat-reveal-earlier:" + identity).waitFor({ state: "attached" });
+    await feed.evaluate(node => { node.scrollTop = node.scrollHeight; });
+    await feed.getByText("Check milestone 124", { exact: true }).waitFor();
+    assert.equal(await feed.getByTestId("alert-receipt:" + pendingId).count(), 0);
+    await feed.evaluate(node => { node.scrollTop = 0; });
+    await feed.getByTestId("chat-reveal-earlier:" + identity).waitFor({ state: "detached" });
+    await feed.evaluate(node => { node.scrollTop = 0; });
+    await line.waitFor();
+    assert.ok(await top(receipt) < await top(tool));
+    assert.equal(await feed.getByTestId("alert-receipt:" + pendingId).count(), 1);
+  });
+}
+
 async function runQueueControlsProof({ withWorkbench, openSidebarAgentChat }) {
   const identity = "person-worker-alpha";
   const timeline = ["user_input", "run_started"].map((kind, i) => ({
@@ -410,6 +498,7 @@ async function runPagedTurnRailProof({ withWorkbench, openSidebarAgentChat }) {
 }
 
 module.exports = { scenarios: [
+  { id: "chat-alert-placement", family: "console", backend: "mock", run: runAlertPlacementProof },
   { id: "queue-controls", family: "console", backend: "mock", run: runQueueControlsProof },
   { id: "tool-disclosure", family: "console", backend: "mock", run: runToolDisclosureProof },
   { id: "quote-context", family: "console", backend: "mock", run: runQuoteContextProof },

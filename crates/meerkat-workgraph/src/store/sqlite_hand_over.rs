@@ -700,6 +700,17 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         .await
     }
 
+    async fn execution_bind_event(
+        &self,
+        binding: &WorkExecutionBinding,
+    ) -> Result<Option<WorkGraphEvent>, WorkGraphError> {
+        let binding = binding.clone();
+        hand_over(self, move |store| {
+            answered(store.execution_bind_event(&binding))
+        })
+        .await
+    }
+
     async fn get_execution_binding_by_target_run(
         &self,
         realm_id: &str,

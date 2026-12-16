@@ -55,6 +55,8 @@ them.
 - Rust hosts can cite an approval when launching a WorkGraph Flow.
   An authorized reader can trace that attempt to the original decision,
   its author and stated reason even after another decision replaces it.
+  When resuming, the host can review that citation alongside the current
+  rulings for the next action, including any rejection.
 - A Rust host that retains the authenticated original message can bind
   its author and exact revision to a new instruction proposal. Older
   proposals stay unattributed. A host with separate archive access can

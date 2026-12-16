@@ -69,7 +69,7 @@
 
 #[path = "execution_decision.rs"]
 mod execution_decision;
-pub use execution_decision::{WorkExecutionCitation, WorkExecutionDecision};
+pub use execution_decision::{WorkExecutionCitation, WorkExecutionDecision, WorkExecutionReview};
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

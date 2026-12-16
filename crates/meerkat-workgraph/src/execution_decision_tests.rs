@@ -2,12 +2,12 @@
 
 #![allow(clippy::unwrap_used)]
 
-use crate::register_rows::{Rig, Seated, StoreKind, actor, scope};
+use crate::register_rows::{Rig, Seated, StoreKind, actor, refusal, scope};
 use crate::{
     WorkDecisionTopic, WorkExecutionAuthority, WorkExecutionBinding, WorkExecutionBindingId,
     WorkExecutionCitation, WorkExecutionMachine, WorkExecutionTarget, WorkGraphError,
     WorkGraphEvent, WorkGraphEventKind, WorkItem, WorkItemRef, WorkRegisterInput,
-    WorkRegisterService, WorkRulingId, WorkRulingState, WorkVerdict,
+    WorkRegisterRefusal, WorkRegisterService, WorkRulingId, WorkRulingState, WorkVerdict,
 };
 
 const REASON: &str = "The chair reviewed the migration schedule.";
@@ -200,6 +200,97 @@ async fn an_execution_keeps_its_exact_decision_across_replacement_and_reopen() {
                 .bind_execution_citing(binding, revision, citation)
                 .await,
         );
+    }
+}
+
+#[tokio::test]
+async fn review_execution_action_keeps_the_cited_approval_when_a_rejection_now_stands() {
+    for &kind in STORES {
+        let mut row = Seated::on(kind).await;
+        let approved = decide(&mut row, WorkVerdict::Approved, None).await;
+        let cut = WorkDecisionTopic::new("release.cut").unwrap();
+        let binding = attempt(&row.plan);
+        let id = &binding.binding_id;
+        {
+            let register = row.rig.as_actor("liaison", 3);
+            row.rig
+                .graph()
+                .execution_bridge()
+                .bind_execution_citing(
+                    binding.clone(),
+                    row.plan.revision,
+                    cite(&register, &cut, &approved),
+                )
+                .await
+                .unwrap();
+            let initial = register.review_execution_action(id, &cut).await.unwrap();
+            assert_eq!(initial.operative, [initial.cited.unwrap().ruling]);
+        }
+
+        let rejected = decide(&mut row, WorkVerdict::Rejected, Some(approved.clone())).await;
+        row.rig.reopen();
+        let register = row.rig.as_actor("liaison", 3);
+        let review = register.review_execution_action(id, &cut).await.unwrap();
+        assert_eq!(review.binding, binding);
+        assert_eq!(review.topic, cut);
+        let cited = review.cited.as_ref().unwrap();
+        assert_eq!(cited.binding, binding);
+        assert_eq!(cited.topic, cut);
+        assert_eq!(cited.ruling.ruling.id, approved);
+        assert_eq!(cited.ruling.ruling.verdict, WorkVerdict::Approved);
+        assert_eq!(cited.ruling.ruling.state, WorkRulingState::Superseded);
+        assert_eq!(cited.ruling.ruling.superseded_by.as_ref(), Some(&rejected));
+        assert_eq!(review.operative.len(), 1);
+        let current = &review.operative[0].ruling;
+        assert_eq!(current.id, rejected);
+        assert_eq!(current.verdict, WorkVerdict::Rejected);
+        assert_eq!(current.state, WorkRulingState::Operative);
+        assert_eq!(current.supersedes.as_ref(), Some(&approved));
+
+        // Changing the next action filters only the current rulings.
+        let publish = WorkDecisionTopic::new("release.publish").unwrap();
+        let next = register
+            .review_execution_action(id, &publish)
+            .await
+            .unwrap();
+        assert_eq!(next.binding, binding);
+        assert_eq!(next.topic, publish);
+        assert_eq!(next.cited, review.cited);
+        assert!(next.operative.is_empty());
+
+        row.rig.host.unseat("liaison");
+        assert_eq!(
+            refusal(register.review_execution_action(id, &publish).await),
+            WorkRegisterRefusal::ResponsibilityNotFound
+        );
+    }
+}
+
+#[tokio::test]
+async fn review_execution_action_does_not_infer_a_citation_from_a_current_approval() {
+    for &kind in STORES {
+        let mut row = Seated::on(kind).await;
+        let approved = decide(&mut row, WorkVerdict::Approved, None).await;
+        let binding = attempt(&row.plan);
+        row.rig
+            .graph()
+            .execution_bridge()
+            .bind_execution(binding.clone(), row.plan.revision)
+            .await
+            .unwrap();
+        row.rig.reopen();
+        let register = row.rig.as_actor("liaison", 3);
+        let cut = WorkDecisionTopic::new("release.cut").unwrap();
+        let review = register
+            .review_execution_action(&binding.binding_id, &cut)
+            .await
+            .unwrap();
+        assert_eq!(review.binding, binding);
+        assert_eq!(review.topic, cut);
+        assert_eq!(review.cited, None);
+        assert_eq!(review.operative.len(), 1);
+        assert_eq!(review.operative[0].ruling.id, approved);
+        assert_eq!(review.operative[0].ruling.verdict, WorkVerdict::Approved);
     }
 }
 

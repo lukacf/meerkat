@@ -3411,6 +3411,28 @@ one ruling looks like an obvious match. An explicit replay must match the
 original link. A new attempt needs its own citation. A reader who loses
 access cannot use an old binding ID to retrieve the decision.
 
+### Check a resumed Flow against current rulings
+
+Suppose Friday's migration paused. On Monday the decider rejects the
+migration after a restore test fails. Before resuming, a Rust host can
+look up both the attempt's original citation and the rulings that now
+apply to the proposed action in one authorized register read.
+
+```rust
+let review = register.review_execution_action(&binding_id, &next_topic).await?;
+```
+
+Supply the exact topic of the next action. The binding identifies the work.
+In this example, `review.cited` retains Friday's approval and
+`review.operative` contains Monday's rejection for the migration.
+If the next action is a different operation, such as collecting logs,
+changing the topic filters only the current rulings. An uncited attempt
+keeps `cited` set to `None` even when a current approval matches.
+
+Check all verdicts, inherited rulings and exceptions. An empty list grants
+no permission. The result describes the register when read. Recheck access
+and current rulings before acting.
+
 ### Cite the instruction behind a decision
 
 A Rust host can propose a current, applied session instruction using

@@ -8120,6 +8120,11 @@ const WORKGRAPH_REQUESTS: &[(&str, &str)] = &[
         "meta/workgraph/close",
         r#"{"id":"ITEM","expected_revision":987654,"status":"completed"}"#,
     ),
+    (
+        "meta/workgraph/dispose",
+        r#"{"key":"door-rows-stale-review","action":"cancel","reason":"door rows",
+            "items":[{"id":"ITEM","expected_revision":987654}]}"#,
+    ),
     ("meta/workgraph/events", "{}"),
     (
         "meta/workgraph/evidence/add",
@@ -9196,7 +9201,7 @@ async fn a_mob_of_undecided_creation_is_listed_for_the_launch_mob_alone() {
 /// the family beside the two that create, which the row gives each graph
 /// its items with, and the confirmation, which only a signed-in person
 /// makes.
-const WORKGRAPH_CHANGES: [&str; 14] = [
+const WORKGRAPH_CHANGES: [&str; 15] = [
     "meta/workgraph/update",
     "meta/workgraph/evidence/add",
     "meta/workgraph/claim",
@@ -9211,14 +9216,15 @@ const WORKGRAPH_CHANGES: [&str; 14] = [
     "meta/workgraph/policy/escalate",
     "meta/workgraph/attention/break_glass_reassign",
     "meta/workgraph/close",
+    "meta/workgraph/dispose",
     "meta/workgraph/attention/prune",
 ];
 
 /// The changes of [`WORKGRAPH_CHANGES`] that are answered a result in the
-/// row below, in the order it asks them: the same thirteen for each of its
+/// row below, in the order it asks them: the same fourteen for each of its
 /// two mobs. The one other change is refused there, for each mob alike
 /// ([`WORKGRAPH_CHANGE_REFUSED`]).
-const WORKGRAPH_CHANGES_THAT_LAND: [&str; 13] = [
+const WORKGRAPH_CHANGES_THAT_LAND: [&str; 14] = [
     "meta/workgraph/update",
     "meta/workgraph/evidence/add",
     "meta/workgraph/claim",
@@ -9231,6 +9237,7 @@ const WORKGRAPH_CHANGES_THAT_LAND: [&str; 13] = [
     "meta/workgraph/policy/escalate",
     "meta/workgraph/attention/break_glass_reassign",
     "meta/workgraph/close",
+    "meta/workgraph/dispose",
     "meta/workgraph/attention/prune",
 ];
 
@@ -9316,6 +9323,15 @@ async fn a_workgraph_change_lands_in_the_graph_of_the_mob_its_request_names_and_
             mob_id,
         )
         .await;
+        let reviewed = ask(
+            "meta/workgraph/create",
+            json!({"title": format!("an item reviewed for cancellation of {named}")}),
+            mob_id,
+        )
+        .await;
+        let reviewed_id = reviewed["result"]["item"]["id"]
+            .as_str()
+            .expect("an item was created for the group disposition");
         let held = goal("a goal that is paused", "door-rows-holds").await;
         let moved = goal("a goal that is reassigned", "door-rows-hands-over").await;
         let closing = goal("a goal that is closed", "door-rows-closes").await;
@@ -9411,6 +9427,15 @@ async fn a_workgraph_change_lands_in_the_graph_of_the_mob_its_request_names_and_
                     "id": item_id,
                     "expected_revision": item_now,
                     "status": "completed",
+                }),
+                "meta/workgraph/dispose" => json!({
+                    "key": "door-rows-reviewed-cancellation",
+                    "action": "cancel",
+                    "reason": "door rows",
+                    "items": [{
+                        "id": reviewed_id,
+                        "expected_revision": item_revision(reviewed_id).await,
+                    }],
                 }),
                 _ => json!({}),
             };

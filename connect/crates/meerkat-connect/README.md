@@ -131,6 +131,10 @@ Run the [local provider tests](tests/connected_read.rs) with
 `./scripts/repo-cargo test --locked -p meerkat-connect --no-default-features --features setup --test connected_read`.
 They need Python 3 at `/usr/bin/python3` or an absolute `CONNECT_FIXTURE_PYTHON`.
 The fixture uses an explicitly trusted test host and a scripted model.
+The configured-server test serializes the session and reopens Core's
+SQLite stores while the request is pending, between approval and issuance,
+after issuance and after revocation. It verifies that the pending request
+joins the original decision and that only one grant and one read occur.
 
 ### Resolve a team’s service requirements
 

@@ -19,8 +19,7 @@ use meerkat_core::{
         },
         decision::{
             AttestedDecision, DecisionIngress, DecisionPhase, DecisionPrincipalKey,
-            DecisionReference, InMemoryDecisionStore, PresentationAudience, PresentationRecord,
-            StoredDecision,
+            DecisionReference, PresentationAudience, PresentationRecord, StoredDecision,
         },
     },
     lifecycle::{RuntimeExecutionKind, run_primitive::ProviderParamsOverride},
@@ -424,10 +423,18 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
-        let machine = Arc::new(MeerkatMachine::ephemeral());
-        let session = SessionId::new();
+        Self::open(tempfile::tempdir().unwrap(), SessionId::new()).await
+    }
+
+    async fn open(tmp: tempfile::TempDir, session: SessionId) -> Self {
+        let store =
+            meerkat_runtime::store::SqliteRuntimeStore::new(tmp.path().join("runtime.sqlite3"))
+                .unwrap();
+        let machine = Arc::new(MeerkatMachine::persistent_without_blobs(Arc::new(store)).unwrap());
         let host = Arc::new(Host(session.clone()));
-        let decisions = DurableDecisionService::new(Arc::new(InMemoryDecisionStore::new()));
+        let decisions = DurableDecisionService::new(Arc::new(
+            meerkat_store::SqliteDecisionStore::in_store_path(tmp.path()),
+        ));
         machine.set_tool_grant_request_host(Some(ToolGrantRequestHost {
             decisions: decisions.clone(),
             policy: ToolGrantRequestPolicy::default(),
@@ -437,12 +444,19 @@ impl Fixture {
         }));
         let bindings = machine.prepare_bindings(session).await.unwrap();
         Self {
-            tmp: tempfile::tempdir().unwrap(),
+            tmp,
             machine,
             host,
             decisions,
             bindings,
         }
+    }
+
+    async fn reopen(self) -> Self {
+        let session = self.host.0.clone();
+        let tmp = self.tmp;
+        drop((self.machine, self.host, self.bindings, self.decisions));
+        Self::open(tmp, session).await
     }
 
     fn build(&self, scenario: Scenario) -> AgentBuildConfig {
@@ -523,6 +537,10 @@ impl Fixture {
 
     async fn issue(&self, held: &StoredDecision) {
         approve(&self.decisions, held, &self.host);
+        self.execute(held).await;
+    }
+
+    async fn execute(&self, held: &StoredDecision) {
         let executor: Arc<dyn DecisionExecutor> = Arc::new(
             self.machine
                 .tool_grant_issue_executor(self.host.clone(), self.host.clone())
@@ -605,31 +623,35 @@ async fn run_session(scenario: Scenario) {
 async fn the_same_session_starts_its_configured_server_only_on_a_build_with_a_live_grant() {
     let fixture = Fixture::new().await;
     let subject = ToolGrantSubject::session(fixture.host.0.clone());
-    let factory = AgentFactory::new(fixture.tmp.path())
-        .with_mcp_stdio_launch_profile(McpStdioLaunchProfile::trusted_host())
-        .mcp_call_context_provider(Arc::new(LaunchReads));
-    let config = Config::default();
-    let mut template = fixture.build(Scenario::Configured);
-    template.mcp_servers = vec![peer_config(fixture.tmp.path())];
-    template.wait_for_mcp = true;
-
-    // Rebuild from the previous transcript and the same runtime registration.
-    // Each construction gets a fresh request tool and the factory's own router.
-    let build = |previous: Option<DynAgent>| {
-        let mut next = template.clone();
-        next.resume_session = previous.map(|agent| agent.session().clone());
+    let script = Arc::new(Script {
+        step: AtomicUsize::new(0),
+        scenario: Scenario::Configured,
+    });
+    let build = |fixture: &Fixture, transcript: Option<&[u8]>| {
+        let mut next = fixture.build(Scenario::Configured);
+        next.agent_llm_client_override = Some(script.clone());
+        next.mcp_servers = vec![peer_config(fixture.tmp.path())];
+        next.wait_for_mcp = true;
+        next.resume_session = transcript.map(|bytes| serde_json::from_slice(bytes).unwrap());
         next.external_tools = Some(Arc::new(
             McpReadRequests::configured(&fixture.bindings, vec![launch_read()]).unwrap(),
         ));
-        factory.build_agent(next, &config)
+        let factory = AgentFactory::new(fixture.tmp.path())
+            .with_mcp_stdio_launch_profile(McpStdioLaunchProfile::trusted_host())
+            .mcp_call_context_provider(Arc::new(LaunchReads));
+        async move { factory.build_agent(next, &Config::default()).await.unwrap() }
     };
-
-    let mut agent = build(None).await.unwrap();
+    // Only the serialized session and Core's two stores carry runtime state
+    // across builds. The external scripted model keeps its place in the test.
+    let save = |agent: DynAgent| serde_json::to_vec(agent.session()).unwrap();
+    let mut agent = build(&fixture, None).await;
     fixture.assert_dormant();
     let held = fixture.request(&mut agent).await.unwrap();
     fixture.assert_dormant();
 
-    let mut agent = build(Some(agent)).await.unwrap();
+    let transcript = save(agent);
+    let fixture = fixture.reopen().await;
+    let mut agent = build(&fixture, Some(&transcript)).await;
     let repeat: Value = serde_json::from_str(&turn(&mut agent, "Ask again").await).unwrap();
     assert_eq!(repeat["phase"], DecisionPhase::Open.as_str());
     assert_eq!(repeat["request_id"], held.decision_id.as_str());
@@ -644,14 +666,31 @@ async fn the_same_session_starts_its_configured_server_only_on_a_build_with_a_li
     );
     fixture.assert_dormant();
 
-    fixture.issue(&held).await;
+    // Lose the runtime after the operator decided but before issuance.
+    let transcript = save(agent);
+    approve(&fixture.decisions, &held, &fixture.host);
+    let fixture = fixture.reopen().await;
+    assert!(
+        fixture
+            .machine
+            .list_tool_grants(&subject, None)
+            .await
+            .unwrap()
+            .grants
+            .is_empty()
+    );
+    fixture.execute(&held).await;
     fixture.assert_dormant();
-    let mut agent = build(Some(agent)).await.unwrap();
+
+    let fixture = fixture.reopen().await;
+    let mut agent = build(&fixture, Some(&transcript)).await;
     fixture.assert_started_once();
     fixture.assert_no_calls();
     fixture.read_then_revoke(&mut agent, &held).await;
 
-    let mut agent = build(Some(agent)).await.unwrap();
+    let transcript = save(agent);
+    let fixture = fixture.reopen().await;
+    let mut agent = build(&fixture, Some(&transcript)).await;
     assert_eq!(turn(&mut agent, "Check after rebuilding").await, "closed");
     fixture.assert_started_once();
     let grants = fixture

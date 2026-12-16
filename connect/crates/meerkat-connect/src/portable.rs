@@ -132,7 +132,19 @@ impl PortableTeam {
             .collect::<Result<Vec<_>, _>>()?;
         let mut identities = BTreeSet::new();
         let mut profiles = BTreeSet::new();
+        let mut singleton_by_class = BTreeMap::new();
         for row in &roster {
+            let (class, _) = row
+                .identity
+                .as_str()
+                .split_once(':')
+                .ok_or(PortableTeamError::Roster)?;
+            let singleton = row.profile.as_str() == class;
+            if let Some(previous) = singleton_by_class.insert(class, singleton)
+                && (previous || singleton)
+            {
+                return Err(PortableTeamError::Roster);
+            }
             if !identities.insert(row.identity.as_str()) || !profiles.insert(&row.profile) {
                 return Err(PortableTeamError::Roster);
             }
@@ -399,6 +411,19 @@ mod tests {
         );
         doc["definition_toml"] = json!(format!("{toml}\n[profiles.researcher__other]{second}"));
         doc["edges"] = json!([{"a":"researcher:other", "b":"researcher:main"}]);
+        // No unnamed singleton can share a class with another member.
+        assert!(matches!(parse(&doc), Err(PortableTeamError::Roster)));
+        doc["roster"][0]["profile"] = json!("researcher__main");
+        doc["definition_toml"] = json!(
+            doc["definition_toml"]
+                .as_str()
+                .unwrap()
+                .replace("[profiles.researcher]", "[profiles.researcher__main]")
+                .replace(
+                    "[profiles.researcher.tools]",
+                    "[profiles.researcher__main.tools]"
+                )
+        );
         let team = parse(&doc).unwrap();
         assert_eq!(team.edges[0].a(), &team.entrypoint);
         assert_eq!(team.edges[0].b(), &team.roster[1].identity);

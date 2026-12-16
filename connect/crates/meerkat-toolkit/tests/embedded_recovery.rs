@@ -31,6 +31,7 @@ const APPROVE: ReviewDecision = ReviewDecision::Approve { revision: 3 };
 struct Account {
     name: &'static str,
     revision: AtomicU64,
+    rotate_on_next_check: std::sync::atomic::AtomicBool,
     reads: AtomicUsize,
 }
 
@@ -46,6 +47,9 @@ impl PreparedRead for Account {
 
     fn current_revision(&self) -> Option<u64> {
         let revision = self.revision.load(Ordering::SeqCst);
+        if self.rotate_on_next_check.swap(false, Ordering::SeqCst) {
+            self.revision.store(revision + 1, Ordering::SeqCst);
+        }
         (revision != 0).then_some(revision)
     }
 
@@ -94,6 +98,7 @@ impl Host {
             account: Arc::new(Account {
                 name: TOOL,
                 revision: 3.into(),
+                rotate_on_next_check: false.into(),
                 reads: 0.into(),
             }),
             session: SessionId::new(),
@@ -416,4 +421,61 @@ async fn a_review_cannot_move_to_a_different_purpose_or_tool_definition() {
     Arc::get_mut(&mut host.account).unwrap().name = "other_document";
     assert!(matches!(host.open().await, Err(RecoveryError::Mismatch)));
     assert_eq!(host.account.reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn rotation_during_commit_retires_the_already_decided_proposal() {
+    let host = Host::new();
+    let leaf = host.open().await.unwrap();
+    let pending = host.request(&leaf).await;
+    host.account
+        .rotate_on_next_check
+        .store(true, Ordering::SeqCst);
+    assert!(matches!(
+        leaf.settle_persisted_review(&pending, APPROVE).await,
+        Err(RecoveryError::StaleRevision)
+    ));
+    assert!(leaf.pending_reviews().is_empty());
+    assert_eq!(
+        host.status(&leaf, &pending).await.unwrap()["status"],
+        "stale"
+    );
+    assert!(
+        !leaf
+            .settle_persisted_review(&pending, ReviewDecision::Deny)
+            .await
+            .unwrap()
+    );
+    leaf.poll_external_updates().await;
+    assert!(!visible(&leaf));
+    assert!(matches!(
+        host.open().await,
+        Err(RecoveryError::StaleRevision)
+    ));
+}
+
+#[tokio::test]
+async fn competing_approval_and_denial_observe_the_same_winner_after_reopen() {
+    let host = Host::new();
+    let first = host.open().await.unwrap();
+    let pending = host.request(&first).await;
+    let second = host.open().await.unwrap();
+    let (a, b) = tokio::join!(
+        first.settle_persisted_review(&pending, APPROVE),
+        second.settle_persisted_review(&pending, ReviewDecision::Deny),
+    );
+    let approved = a.unwrap();
+    assert_ne!(approved, b.unwrap());
+    for leaf in [first, second, host.open().await.unwrap()] {
+        assert!(leaf.pending_reviews().is_empty());
+        assert!(!visible(&leaf));
+        leaf.poll_external_updates().await;
+        assert_eq!(visible(&leaf), approved);
+        let status = host.status(&leaf, &pending).await.unwrap();
+        assert_eq!(
+            status["status"],
+            if approved { "published" } else { "denied" }
+        );
+        assert_eq!(host.read(&leaf).await.is_ok(), approved);
+    }
 }

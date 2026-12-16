@@ -99,19 +99,21 @@ impl Journal {
         let next = match receipt.decision {
             None => Slot::Pending(p),
             Some(ReviewDecision::Deny) => Slot::Denied(p),
-            Some(ReviewDecision::Approve { revision }) => {
-                if entry.owner.current_revision() != Some(revision) {
-                    return Err(RecoveryError::StaleRevision);
-                }
-                Slot::Bound(
-                    Projection {
-                        id: p.request_id,
-                        revision,
-                        published: false,
-                    },
-                    Some(p),
-                )
+            // A revision can rotate while the decision is committing.
+            // Retire the local proposal even when we cannot stage its tool.
+            Some(ReviewDecision::Approve { revision })
+                if entry.owner.current_revision() != Some(revision) =>
+            {
+                Slot::Stale(p)
             }
+            Some(ReviewDecision::Approve { revision }) => Slot::Bound(
+                Projection {
+                    id: p.request_id,
+                    revision,
+                    published: false,
+                },
+                Some(p),
+            ),
         };
         let mut slot = entry
             .projection
@@ -121,11 +123,17 @@ impl Journal {
             if old.receipt().0 != next.receipt().0 {
                 return Err(RecoveryError::Mismatch);
             }
-            if !matches!(old, Slot::Pending(_)) {
+            if matches!(old, Slot::Stale(_)) {
+                return Err(RecoveryError::StaleRevision);
+            }
+            if !matches!(old, Slot::Pending(_)) && !matches!(&next, Slot::Stale(_)) {
                 return Ok(old.clone());
             }
         }
         *slot = Some(next.clone());
+        if matches!(next, Slot::Stale(_)) {
+            return Err(RecoveryError::StaleRevision);
+        }
         Ok(next)
     }
 

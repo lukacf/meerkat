@@ -134,6 +134,42 @@ async fn read_plan_checks_roster_and_resolves_again_on_rebuild() {
         hook.before_create(&mut req).await.unwrap();
         assert!(req.build.unwrap().host_tools.is_none());
     }
+    for wrong_realm in [false, true] {
+        let mut saved = binding.clone();
+        if !wrong_realm {
+            saved.member = roster_member_id_for_identity(OTHER).to_string();
+        }
+        let mut carrier = meerkat_core::Session::new();
+        carrier
+            .set_session_metadata(meerkat_core::SessionMetadata {
+                model_fallback: None,
+                schema_version: meerkat_core::SESSION_METADATA_SCHEMA_VERSION,
+                model: RESEARCH_MODEL.into(),
+                max_tokens: 512,
+                structured_output_retries: 2,
+                provider: Provider::OpenAI,
+                self_hosted_server_id: None,
+                provider_params: None,
+                tooling: meerkat_core::SessionTooling::default(),
+                keep_alive: false,
+                comms_name: None,
+                peer_meta: None,
+                realm_id: Some(
+                    meerkat_core::mob_realm_id(if wrong_realm { "other" } else { RESEARCH_MOB })
+                        .unwrap(),
+                ),
+                instance_id: None,
+                backend: None,
+                config_generation: None,
+                auth_binding: None,
+                mob_member_binding: Some(saved),
+            })
+            .unwrap();
+        let mut req = research_hook_request(Some(binding.clone()));
+        req.build.as_mut().unwrap().resume_existing_session(carrier);
+        assert!(hook.before_create(&mut req).await.is_err());
+        assert!(observed.lock().unwrap().is_empty());
+    }
     let mut req = research_hook_request(Some(binding));
     assert!(hook.before_create(&mut req).await.is_err());
     let session = meerkat_core::Session::new();

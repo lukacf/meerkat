@@ -131,11 +131,27 @@ impl SessionHook for ReadPlanHook {
             ));
         }
         // Meta preassigns the session ID even when minting a new member.
-        let session = build
+        let carrier = build
             .resume_session
             .as_ref()
-            .ok_or_else(|| SessionError::Unsupported("missing read plan member session".into()))?
-            .id();
+            .ok_or_else(|| SessionError::Unsupported("missing read plan member session".into()))?;
+        if let Some(saved) = carrier
+            .try_session_metadata()
+            .map_err(|_| SessionError::Unsupported("invalid read plan member session".into()))?
+            && (saved
+                .mob_member_binding
+                .as_ref()
+                .is_some_and(|old| old != binding)
+                || saved
+                    .realm_id
+                    .as_ref()
+                    .is_some_and(|old| old != &self.realm))
+        {
+            return Err(SessionError::Unsupported(
+                "read plan session belongs to a different member or realm".into(),
+            ));
+        }
+        let session = carrier.id();
         let dispatcher = self
             .plan
             .for_member(session.clone(), identity.as_str(), self.resolver.as_ref())

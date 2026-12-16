@@ -113,6 +113,7 @@ pub enum ReviewDecision {
 enum Slot {
     Pending(Arc<PendingRead>),
     Denied(Arc<PendingRead>),
+    Stale(Arc<PendingRead>),
     Bound(Projection, Option<Arc<PendingRead>>),
 }
 
@@ -120,6 +121,7 @@ impl Slot {
     fn receipt(&self) -> (Uuid, &'static str) {
         match self {
             Self::Pending(p) => (p.request_id, "pending_review"),
+            Self::Stale(p) => (p.request_id, "stale"),
             Self::Denied(p) => (p.request_id, "denied"),
             Self::Bound(p, _) => (p.id, if p.published { "published" } else { "staged" }),
         }
@@ -127,7 +129,7 @@ impl Slot {
 
     fn belongs_to(&self, context: &ToolDispatchContext) -> bool {
         match self {
-            Self::Pending(p) | Self::Denied(p) | Self::Bound(_, Some(p)) => {
+            Self::Pending(p) | Self::Denied(p) | Self::Stale(p) | Self::Bound(_, Some(p)) => {
                 p.requester.as_ref() == context.requester()
             }
             Self::Bound(_, None) => true,
@@ -180,7 +182,9 @@ impl Entry {
         // Only replace a stale binding we actually saw before that lookup.
         let observed = match self.projection.lock().ok()?.as_ref() {
             Some(old) if !old.belongs_to(context) => return None,
-            Some(old @ (Slot::Pending(_) | Slot::Denied(_))) => return Some(old.clone()),
+            Some(old @ (Slot::Pending(_) | Slot::Denied(_) | Slot::Stale(_))) => {
+                return Some(old.clone());
+            }
             Some(Slot::Bound(p, _)) => Some(p.id),
             None => None,
         };
@@ -197,7 +201,7 @@ impl Entry {
             {
                 return None;
             }
-            Some(Slot::Pending(_) | Slot::Denied(_)) => return slot.clone(),
+            Some(Slot::Pending(_) | Slot::Denied(_) | Slot::Stale(_)) => return slot.clone(),
             _ => {}
         }
         *slot = Some(match &self.exposure {

@@ -762,6 +762,7 @@ const ADDRESSED_METHODS: &[(&str, bool, bool, UnknownMob)] = &[
     ("meta/workgraph/claim", true, true, UnknownMob::Foreign),
     ("meta/workgraph/close", true, true, UnknownMob::Foreign),
     ("meta/workgraph/create", true, true, UnknownMob::Foreign),
+    ("meta/workgraph/dispose", true, true, UnknownMob::Foreign),
     ("meta/workgraph/events", true, true, UnknownMob::Foreign),
     (
         "meta/workgraph/evidence/add",
@@ -2061,6 +2062,7 @@ const CONSOLE_METHODS_THAT_SERVE_ONE_MOB: &[&str] = &[
     "meta/workgraph/claim",
     "meta/workgraph/close",
     "meta/workgraph/create",
+    "meta/workgraph/dispose",
     "meta/workgraph/events",
     "meta/workgraph/evidence/add",
     "meta/workgraph/exchanges/get",

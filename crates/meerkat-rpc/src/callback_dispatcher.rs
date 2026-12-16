@@ -2357,6 +2357,24 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn outbound_connection_embedded_sink_reserves_the_callback_slot() {
+        let pool = RpcOutboundAdmission::new(8 * 1024 * 1024, 2);
+        let (tx, _rx) = mpsc::channel(1);
+        let mut route = CallbackRoute::new(tx);
+        route.outbound_admission = pool.for_connection();
+        let (notifications, mut deliveries) = mpsc::channel(1);
+        let sink = crate::router::NotificationSink::for_callback_route(notifications, &route);
+        assert!(sink.emit_notification("test/event", &true));
+        assert!(route.outbound_admission().try_admit(1).is_err());
+        assert!(pool.for_connection().try_admit(1).is_ok());
+        drop(deliveries.try_recv().unwrap());
+        let held = route.outbound_admission().try_admit(1).unwrap();
+        assert!(!sink.emit_notification("test/event", &true));
+        drop(held);
+        assert!(sink.emit_notification("test/event", &true));
+    }
+
     #[tokio::test]
     async fn outbound_connection_detached_callback_uses_its_destination_budget() {
         let pool = RpcOutboundAdmission::new(8 * 1024 * 1024, 2);

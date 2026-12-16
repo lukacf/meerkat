@@ -126,6 +126,13 @@ async fn persistent_router(root: &Path) -> (MethodRouter, Arc<SessionRuntime>) {
 
 /// A router over `bundle`.
 fn router_over(bundle: meerkat::PersistenceBundle) -> (MethodRouter, Arc<SessionRuntime>) {
+    router_over_sink(bundle, NotificationSink::noop())
+}
+
+fn router_over_sink(
+    bundle: meerkat::PersistenceBundle,
+    sink: NotificationSink,
+) -> (MethodRouter, Arc<SessionRuntime>) {
     let runtime = Arc::new(
         SessionRuntime::new(
             AgentFactory::minimal(),
@@ -140,8 +147,8 @@ fn router_over(bundle: meerkat::PersistenceBundle) -> (MethodRouter, Arc<Session
         Config::default(),
         meerkat_models::canonical(),
     ));
-    let router = MethodRouter::new(Arc::clone(&runtime), config_store, NotificationSink::noop())
-        .expect("construct the router");
+    let router =
+        MethodRouter::new(Arc::clone(&runtime), config_store, sink).expect("construct the router");
     (router, runtime)
 }
 
@@ -1155,6 +1162,33 @@ mod authenticated_event {
         )
         .await;
         assert!(presented.error.is_none(), "{presented:?}");
+    }
+
+    #[tokio::test]
+    async fn outbound_connection_decision_response_holds_only_the_router_slot() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let pool = crate::protocol::RpcOutboundAdmission::new(8 * 1024 * 1024, 2);
+        let admission = pool.for_connection();
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        let sink = crate::router::NotificationSink::with_outbound_admission(tx, admission.clone());
+        let (router, runtime) =
+            super::router_over_sink(super::realm_bundle(root.path()).await, sink);
+        let held = runtime
+            .decision_service()
+            .hold(hold_request("release", "build-1", "team:owners"), false)
+            .expect("hold");
+        present(&router, &held.decision_id, 2_000).await;
+        let reply = decide(
+            &router,
+            &decide_body(&held.decision_id, true),
+            event(&held.decision_id, true, 3_000),
+        )
+        .await;
+        assert!(reply.result.is_some(), "{reply:?}");
+        assert!(admission.try_admit(1).is_err());
+        assert!(pool.for_connection().try_admit(1).is_ok());
+        drop(reply);
+        assert!(admission.try_admit(1).is_ok());
     }
 
     #[tokio::test]

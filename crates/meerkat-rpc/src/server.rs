@@ -1112,9 +1112,10 @@ impl<R: AsyncBufRead + Unpin, W: TransportWriter> RpcServer<R, W> {
         // so another connection on the same runtime cannot replace it.
         let callback_route =
             crate::callback_dispatcher::CallbackRoute::new(callback_request_tx.clone());
-        let outbound_admission = callback_route.outbound_admission();
         let notification_sink =
-            NotificationSink::with_outbound_admission(notification_tx, outbound_admission.clone());
+            NotificationSink::for_callback_route(notification_tx, &callback_route);
+        #[cfg(feature = "openai-live")]
+        let outbound_admission = callback_route.outbound_admission();
         let callback_id_counter = callback_route.id_counter();
 
         let router = MethodRouter::new_on_connection(
@@ -1317,9 +1318,10 @@ impl<R: AsyncBufRead + Unpin, W: TransportWriter> RpcServer<R, W> {
         });
         let callback_request_tx = callback_route.sender();
         let callback_id_counter = callback_route.id_counter();
-        let outbound_admission = callback_route.outbound_admission();
         let notification_sink =
-            NotificationSink::with_outbound_admission(notification_tx, outbound_admission.clone());
+            NotificationSink::for_callback_route(notification_tx, &callback_route);
+        #[cfg(feature = "openai-live")]
+        let outbound_admission = callback_route.outbound_admission();
 
         let router = MethodRouter::new_with_mob_state(
             Arc::clone(&runtime),

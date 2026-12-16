@@ -374,9 +374,21 @@ struct MobStreamEventNotificationParams<'a> {
 }
 
 impl NotificationSink {
-    /// Create a new notification sink backed by the given channel sender.
+    /// Create a sink with its own connection budget. For a connection that
+    /// also sends callbacks, use [`Self::for_callback_route`].
     pub fn new(tx: mpsc::Sender<RpcNotification>) -> Self {
         Self::with_outbound_admission(tx, RpcOutboundAdmission::production().for_connection())
+    }
+
+    /// Share a connection's outbound budget with its callback route.
+    /// Pass this sink to [`MethodRouter::new`] and the same route to
+    /// [`MethodRouter::with_callback_route`] so replies, notifications and
+    /// callbacks all reserve against the same limit.
+    pub fn for_callback_route(
+        tx: mpsc::Sender<RpcNotification>,
+        route: &crate::callback_dispatcher::CallbackRoute,
+    ) -> Self {
+        Self::with_outbound_admission(tx, route.outbound_admission())
     }
 
     pub(crate) fn with_outbound_admission(
@@ -2647,6 +2659,8 @@ impl MethodRouter {
 
     /// Bind this router to its connection's callback route: callback tools
     /// registered and sessions created through it route to that connection.
+    /// Construct the sink first with [`NotificationSink::for_callback_route`].
+    /// This method leaves the budget of already cloned sinks unchanged.
     pub fn with_callback_route(mut self, route: crate::callback_dispatcher::CallbackRoute) -> Self {
         self.callback_route = Some(route);
         self
@@ -2802,12 +2816,17 @@ impl MethodRouter {
                 format!("an authenticated consent event only decides {CONSENT_DECIDE_METHOD}"),
             );
         }
-        handlers::approval::handle_consent_decide(
-            id,
-            request.params.as_deref(),
-            self.runtime.clone(),
-            event,
-        )
+        self.notification_sink
+            .outbound_admission
+            .scope_responses(async {
+                handlers::approval::handle_consent_decide(
+                    id,
+                    request.params.as_deref(),
+                    self.runtime.clone(),
+                    event,
+                )
+            })
+            .await
     }
 
     /// Dispatch one durable decision whose human event the embedding host's
@@ -2845,12 +2864,17 @@ impl MethodRouter {
                 format!("an authenticated decision event only decides {DECISION_DECIDE_METHOD}"),
             );
         }
-        handlers::decision::handle_decide_event(
-            id,
-            request.params.as_deref(),
-            self.runtime.clone(),
-            event,
-        )
+        self.notification_sink
+            .outbound_admission
+            .scope_responses(async {
+                handlers::decision::handle_decide_event(
+                    id,
+                    request.params.as_deref(),
+                    self.runtime.clone(),
+                    event,
+                )
+            })
+            .await
     }
 
     /// Dispatch a request to the appropriate handler.
@@ -14533,7 +14557,9 @@ mod tests {
     /// a stock authorization-policy test or a host-authentication test.
     #[tokio::test]
     async fn a_matching_consent_event_reaches_the_approval_owner() {
-        let (router, _rx) = test_router().await;
+        let (mut router, _rx) = test_router().await;
+        let pool = RpcOutboundAdmission::new(8 * 1024 * 1024, 2);
+        router.notification_sink.outbound_admission = pool.for_connection();
         let approval_id = pending_runtime_approval(&router).await;
         let refused = router
             .dispatch_with_consent_event(
@@ -14620,6 +14646,11 @@ mod tests {
         let decided = decide().await;
         assert!(decided.error.is_none(), "{:?}", decided.error);
         assert_eq!(result_value(&decided)["status"], "approved");
+        // The direct reply holds this connection's only slot until written.
+        assert!(router.outbound_admission().try_admit(1).is_err());
+        assert!(pool.for_connection().try_admit(1).is_ok());
+        drop(decided);
+        assert!(router.outbound_admission().try_admit(1).is_ok());
         assert_eq!(effect.entered(), 0, "the decision itself executes nothing");
 
         meerkat_core::dispatch_retained_consent_attempt(&effect, &context, &consent_id)

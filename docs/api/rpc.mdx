@@ -492,6 +492,14 @@ If either limit is reached, a result can return a budget error and a data
 notification can be dropped. Keep reading while requests are in flight.
 Bounded control errors and stream termination notices have separate capacity.
 
+The stock server connects these budgets automatically. Rust hosts that build
+their own router should create one `CallbackRoute` per connection. Pass the
+same route to `NotificationSink::for_callback_route` when constructing the
+sink, to `MethodRouter::with_callback_route` and to
+`CallbackToolDispatcher::from_route`. A separately constructed sink or a
+route rebuilt from channel parts has its own connection budget. Cloning a
+route or sink preserves its budget.
+
 ## Request cancellation
 
 <Warning>

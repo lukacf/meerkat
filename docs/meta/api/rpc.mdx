@@ -4,7 +4,7 @@ description: "JSON-RPC 2.0 protocol for Meta runtime operations: gating, memory,
 icon: "plug"
 ---
 
-*Mirrored from Meerkat Meta main at [627d548b0e54](https://github.com/lukacf/meerkat/commit/627d548b0e54ed6588e050afdd61596471afdf78) on 2026-12-15; Meta version 0.9.24 at that commit.*
+*Mirrored from Meerkat Meta main at [2c6b17a0bcc6](https://github.com/lukacf/meerkat/commit/2c6b17a0bcc6982473a2af3d28cd85641d6e5ee1) on 2026-12-16; Meta version 0.9.25 at that commit.*
 
 Meta exposes its operational API over JSON-RPC 2.0. SDK gateways use JSON lines over stdio, while the embedded console uses `POST /console/rpc` for console-specific methods and explicitly implemented runtime operations. The HTTP dispatcher is not a general stdio passthrough; check `meta/capabilities` on the surface you use.
 
@@ -3559,6 +3559,15 @@ runtime_mode_override?}`.
 `meta/identity/get` takes `{name}` and
 answers the same members and `instructions`, `context?`, `labels` and
 `peers`.
+
+On the Console RPC, an authorized `get` can also include
+`instruction_status` for a stored agent. Match its `identity`, `mob_id`,
+`session_id`, `spec_digest` and `spec_revision` to the member and record
+you are checking. Its `revision` counts changes of the instruction slot.
+The optional `recorded_revision` and `effective_revision` refer to that
+counter. The `state` is `effective`, `pending` or `blocked`. The latter two
+carry a `reason`. Preserve reasons you do not recognize. A missing or
+mismatched status gives no evidence of delivery or use.
 
 Since 0.9.24, `get` returns the configured `model` when known. Only
 an agent with its own model choice also returns `model_override`.

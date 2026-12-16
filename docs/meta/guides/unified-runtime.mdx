@@ -4,7 +4,7 @@ description: "Combine a Meerkat mob with Meta modules into a single managed runt
 icon: "layer-group"
 ---
 
-*Mirrored from Meerkat Meta main at [627d548b0e54](https://github.com/lukacf/meerkat/commit/627d548b0e54ed6588e050afdd61596471afdf78) on 2026-12-15; Meta version 0.9.24 at that commit.*
+*Mirrored from Meerkat Meta main at [2c6b17a0bcc6](https://github.com/lukacf/meerkat/commit/2c6b17a0bcc6982473a2af3d28cd85641d6e5ee1) on 2026-12-16; Meta version 0.9.25 at that commit.*
 
 The unified runtime is the production entry point for Meta. It bootstraps a Meerkat mob and Meta's module subsystems together, merges their event streams, and manages the combined lifecycle through a single handle.
 
@@ -397,17 +397,23 @@ process per realm; several replicas need several realms.
 
 **Readiness.** A lost fence poisons the whole realm: every call refuses
 until the process opens the realm again, so the host restarts it. A batch
-that fails poisons only the scopes it touched: they refuse until the realm
-is opened again, and the realm keeps serving every other member and
-document. Poll `provider.readiness()` from your readiness probe:
+that fails poisons only the scopes it touched: they refuse until they are
+recovered or the realm is opened again, and the realm keeps serving every
+other member and document. Poll `provider.readiness()` from your readiness
+probe:
 `is_ready()` is false while the realm is poisoned, and after a start that
 found restored members without their comms identity on this host
 (`comms_identity_degraded`) or members Core restored broken
 (`broken_members`): those members serve nothing until they are repaired. A
 poisoned scope alone leaves `is_ready()` true: `scope_poisoned` says one
 exists and `poisoned_scopes` names each with its cause (a session's runtime
-scope is `rt:<runtime id>`). Alert on it, and restart at a planned point,
-after a drain, to recover those members and documents. A scope your store
+scope is `rt:<runtime id>`). Alert on it. Core recovers a session's scope by
+itself, at the next call that needs it, once the realm's writer has stopped
+and acquired its fence again since the scope was poisoned ("Recovering A
+Poisoned Scope" in Core's host store reference); `poisoned_scopes` then
+names it no more. A scope poisoned under a writer that never stopped, and a
+scope of a document or of a mob, stays refused: restart at a planned point,
+after a drain, to recover those. A scope your store
 reports conflicted (two batches at one of its versions) is quarantined:
 the realm opens without it, it refuses the same way, `is_ready()` stays
 true and `quarantined_scopes` names it with its cause. A restart alone
@@ -446,8 +452,9 @@ such a release: withdraw the declaration, restart, and call
 `HostStoreRealm`). It saves every document the realm still holds as segments
 whole and names the sessions it saved and the ones it could not save; go
 back once its answer's `is_clear()` is true. Make the call when the process
-can be restarted: a session whose batch did not land refuses until the
-restart, and `provider.readiness()` names its scope.
+can be restarted: a session whose batch did not land refuses until its scope
+is recovered or the process restarts, and `provider.readiness()` names its
+scope.
 `provider.sessions_holding_segments()` lists the sessions that still hold
 segments, without writing anything.
 

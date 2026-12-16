@@ -6,7 +6,10 @@ use super::*;
 use meerkat_connect::{
     embedded::{Id, PendingRead, ReviewDecision, ServiceAccess, SnapshotCatalog, SnapshotScope},
     meta::ReadPlanHook,
-    portable::PortableTeam,
+    portable::{
+        PortableTeam,
+        selection::{ContentDigest, TeamSelector},
+    },
 };
 use std::{num::NonZeroU64, path::Path};
 
@@ -141,15 +144,28 @@ impl LlmClient for Model {
 }
 
 async fn run_host(directory: &Path, previous: Option<PendingRead>) -> PendingRead {
-    let team = PortableTeam::parse(PROJECT, TEAM).unwrap();
-    assert!(team.edges.is_empty());
     let (catalog, document) = destination();
-    assert!(
-        team.plan
-            .requirements()
-            .unwrap()
-            .all(|row| catalog.contains(&row))
-    );
+    let store = toolkit_store::SqliteStore::open(directory.join("selection.sqlite")).unwrap();
+    let selector = TeamSelector::new(&store, "demo", PROJECT).unwrap();
+    // Supplied by the destination's review, independently of the incoming bytes.
+    let digest =
+        ContentDigest::parse("705e7373d5bc8b44ca96e5112e65637e036187ec03d062d28ddc3bad10a477d9")
+            .unwrap();
+    let ready = async |team: &PortableTeam| {
+        team.edges.is_empty()
+            && team.roster.len() == 1
+            && team.entrypoint.as_str() == MEMBER
+            && team
+                .plan
+                .requirements()
+                .unwrap()
+                .all(|row| catalog.contains(&row))
+    };
+    if previous.is_none() {
+        selector.activate(None, &digest, TEAM, ready).await.unwrap();
+    }
+    // First boot and restart both revalidate the selected bytes and current bindings.
+    let (_, team) = selector.recover(1, &digest, TEAM, ready).await.unwrap();
     let account = Arc::new(catalog);
     let observed = Arc::new(Mutex::new(None));
     let seen = observed.clone();

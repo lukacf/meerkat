@@ -3,10 +3,14 @@
 
 #[path = "mobkit_setup_member/embedded.rs"]
 mod embedded;
+#[path = "mobkit_setup_member/paired.rs"]
+mod paired;
 #[path = "mobkit_setup_member/portable_team.rs"]
 mod portable_team;
 #[path = "mobkit_setup_member/read_plan.rs"]
 mod read_plan;
+#[path = "mobkit_setup_member/selection.rs"]
+mod selection;
 
 use std::{
     collections::{BTreeMap, BTreeSet},

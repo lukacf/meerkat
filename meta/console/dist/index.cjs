@@ -27662,8 +27662,8 @@ function experienceOfListedGateway(experience) {
     }
     const sidebar = record7(config2.sidebar);
     if (sidebar && "buttons" in sidebar) {
-      const { buttons, ...controls } = sidebar;
-      kept.sidebar = Array.isArray(buttons) ? { ...controls, buttons: buttons.filter(listedSidebarButtonTaken) } : controls;
+      const { buttons, ...controls2 } = sidebar;
+      kept.sidebar = Array.isArray(buttons) ? { ...controls2, buttons: buttons.filter(listedSidebarButtonTaken) } : controls2;
     }
     taken.console_config = kept;
   }
@@ -34005,7 +34005,7 @@ function ViewOptions({
   anchorRef,
   onClose,
   ariaLabel,
-  controls,
+  controls: controls2,
   onReset,
   resetDisabled,
   resetLabel = "Reset view",
@@ -34038,7 +34038,7 @@ function ViewOptions({
       initialFocus: (popover) => popover.querySelector('.cc-seg__btn[aria-pressed="true"]'),
       children: [
         /* @__PURE__ */ (0, import_jsx_runtime42.jsxs)("div", { className: "cc-view-options__body", ref: bodyRef, children: [
-          controls.map((control) => /* @__PURE__ */ (0, import_jsx_runtime42.jsxs)("div", { className: "cc-view-options__control", children: [
+          controls2.map((control) => /* @__PURE__ */ (0, import_jsx_runtime42.jsxs)("div", { className: "cc-view-options__control", children: [
             /* @__PURE__ */ (0, import_jsx_runtime42.jsx)("div", { className: "cc-view-options__label", "aria-hidden": "true", children: control.label }),
             /* @__PURE__ */ (0, import_jsx_runtime42.jsx)(
               SegmentedControl,
@@ -58681,7 +58681,7 @@ var GraphView = import_react57.default.forwardRef(function GraphView2(props, ref
     hoverHighlight = "neighbours",
     legend = "auto",
     minimap = "auto",
-    controls = true,
+    controls: controls2 = true,
     wheelZoom = "always",
     fitPadding,
     renderer = "auto",
@@ -58742,7 +58742,7 @@ var GraphView = import_react57.default.forwardRef(function GraphView2(props, ref
   const layoutHeight = size.height > 0 ? Math.max(200, size.height - 2 * ZOOM.pad) : 560;
   const chromeRef = import_react57.default.useRef(null);
   const [chromeHeight, setChromeHeight] = import_react57.default.useState(0);
-  const chromeKey = "".concat(legend, ":").concat(controls);
+  const chromeKey = "".concat(legend, ":").concat(controls2);
   import_react57.default.useLayoutEffect(() => {
     const element2 = chromeRef.current;
     if (!element2) {
@@ -60149,7 +60149,7 @@ var GraphView = import_react57.default.forwardRef(function GraphView2(props, ref
               onMove: (ty) => setViewport((current) => ({ ...current, ty }), true, "y")
             }
           ) : null,
-          showLegend || controls ? /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("div", { className: cx4("cc-viz-chrome__left", !showMinimap && "is-wide"), ref: chromeRef, children: [
+          showLegend || controls2 ? /* @__PURE__ */ (0, import_jsx_runtime85.jsxs)("div", { className: cx4("cc-viz-chrome__left", !showMinimap && "is-wide"), ref: chromeRef, children: [
             showLegend ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
               Legend,
               {
@@ -60171,7 +60171,7 @@ var GraphView = import_react57.default.forwardRef(function GraphView2(props, ref
                 note: props.legendNote
               }
             ) : null,
-            controls ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(ZoomControls, { scale: viewport.scale, onZoom, minimap: { available: minimapAvailable, shown: showMinimap }, testIdOf: zoomTestId }) : null
+            controls2 ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(ZoomControls, { scale: viewport.scale, onZoom, minimap: { available: minimapAvailable, shown: showMinimap }, testIdOf: zoomTestId }) : null
           ] }) : null,
           showMinimap ? /* @__PURE__ */ (0, import_jsx_runtime85.jsx)(
             Minimap,
@@ -90237,7 +90237,7 @@ function TeamPanel({
 }
 
 // src/panels/RosterPanel.tsx
-var import_react106 = __toESM(require("react"));
+var import_react107 = __toESM(require("react"));
 
 // src/panels/roster-window.tsx
 var import_react98 = __toESM(require("react"));
@@ -92980,6 +92980,52 @@ function targetChanged(target2, agent, team) {
   const current = team.workIds(target2.name);
   return JSON.stringify(current?.slice().sort()) !== JSON.stringify(originalWork?.slice().sort());
 }
+function controls(value) {
+  return /\p{Cc}/u.test(value);
+}
+function teamProposal(text21, settings) {
+  const set3 = {};
+  if (text21.trim()) set3.instructions = [text21];
+  const group = presentationGroupOf(settings.group);
+  if (group && (settings.clearGroup || controls(group))) return { error: "Enter a single display group or clear it." };
+  if (group) set3.presentation_group = group;
+  if (settings.clearGroup) set3.clear_presentation_group = true;
+  if (settings.context?.trim()) {
+    try {
+      const context = JSON.parse(settings.context, (_2, value) => {
+        if (typeof value === "number" && (!Number.isFinite(value) || Number.isInteger(value) && !Number.isSafeInteger(value))) {
+          throw new Error("Unrepresentable number");
+        }
+        return value;
+      });
+      if (!context || typeof context !== "object" || Array.isArray(context)) return { error: "Use a JSON object for the context." };
+      set3.context = context;
+    } catch {
+      return { error: "Enter valid JSON with finite numbers and safe integers." };
+    }
+  }
+  const profile = settings.profile?.trim();
+  if (profile && controls(profile)) return { error: "Enter a single profile name." };
+  if (profile) set3.profile = profile;
+  if (settings.runtimeMode) set3.runtime_mode_override = settings.runtimeMode;
+  return { set: set3 };
+}
+function difference(record15, proposed) {
+  const set3 = { ...proposed };
+  if (canonicalJson(set3.instructions) === canonicalJson(record15.instructions)) delete set3.instructions;
+  if (set3.presentation_group === record15.presentationGroup) delete set3.presentation_group;
+  if (!record15.presentationGroup) delete set3.clear_presentation_group;
+  if (canonicalJson(set3.context) === canonicalJson(record15.context)) delete set3.context;
+  if (set3.profile === record15.profile) delete set3.profile;
+  if (set3.runtime_mode_override === record15.runtimeMode) delete set3.runtime_mode_override;
+  return set3;
+}
+function matchesTeamSet(record15, set3) {
+  return Object.keys(difference(record15, set3)).length === 0;
+}
+function disruptive(set3) {
+  return set3.profile !== void 0 || set3.runtime_mode_override !== void 0;
+}
 var CHANGED = "The member, session or work changed. Preview again before applying.";
 function readIssue(error48) {
   if (isConsoleMobNotLoaded(error48)) return "This team is not loaded. Nothing was requested.";
@@ -92994,9 +93040,11 @@ function unavailable(record15, name2) {
   if (record15.openOperations.length) return "An earlier request is open. Check it before previewing again.";
   return null;
 }
-async function previewInstructions(target2, text21, team, current) {
+async function previewTeamChange(target2, text21, team, current, settings = {}) {
   const blocked = (reason) => ({ ...target2, kind: "blocked", reason });
-  if (!text21.trim()) return blocked("Enter replacement instructions.");
+  const proposal = teamProposal(text21, settings);
+  if ("error" in proposal) return blocked(proposal.error);
+  if (!Object.keys(proposal.set).length) return blocked("Enter at least one change.");
   if (!current()) return blocked(CHANGED);
   let record15;
   try {
@@ -93007,24 +93055,25 @@ async function previewInstructions(target2, text21, team, current) {
   if (!current()) return blocked(CHANGED);
   const issue2 = unavailable(record15, target2.name);
   if (issue2) return blocked(issue2);
-  if (record15.instructions.length === 1 && record15.instructions[0] === text21) return { ...target2, kind: "same", record: record15 };
-  const request = { name: target2.name, expected_spec_digest: record15.specDigest, set: { instructions: [text21] } };
+  const set3 = difference(record15, proposal.set);
+  if (!Object.keys(set3).length) return { ...target2, kind: "same", record: record15 };
+  const request = { name: target2.name, expected_spec_digest: record15.specDigest, set: set3 };
   try {
     const result = await team.plan("update", request);
     if (!current()) return blocked(CHANGED);
     if (result.kind === "refused") return blocked(refusalSentence(result.refusal));
     const plan = result.kind === "plan" ? result.plan.outcome : null;
     if (plan === "allow" || plan === "notify" || plan === "require_approval") {
-      return { ...target2, kind: "ready", record: record15, request, plan };
+      return { ...target2, kind: disruptive(set3) ? "deferred" : "ready", record: record15, request, plan };
     }
   } catch {
   }
   return blocked("The gateway did not provide a usable preview.");
 }
-async function applyInstructions(review, api, current) {
+async function applyTeamChange(review, api, current) {
   const team = api.team;
   const blocked = (reason) => ({ kind: "blocked", reason });
-  if (!team || !current()) return blocked(CHANGED);
+  if (!team || !current() || disruptive(review.request.set)) return blocked(CHANGED);
   let latest;
   try {
     latest = await team.loadRecord(review.name);
@@ -93034,7 +93083,7 @@ async function applyInstructions(review, api, current) {
   if (!current()) return blocked(CHANGED);
   const issue2 = unavailable(latest, review.name);
   if (issue2) return blocked(issue2);
-  if (latest.specDigest !== review.request.expected_spec_digest || latest.specRevision !== review.record.specRevision || JSON.stringify(latest.instructions) !== JSON.stringify(review.record.instructions)) {
+  if (latest.specDigest !== review.request.expected_spec_digest || latest.specRevision !== review.record.specRevision || latest.presentationGroup !== review.record.presentationGroup || latest.profile !== review.record.profile || latest.runtimeMode !== review.record.runtimeMode || canonicalJson(latest.context) !== canonicalJson(review.record.context) || canonicalJson(latest.instructions) !== canonicalJson(review.record.instructions)) {
     return blocked("The saved record changed. Preview the new revision before applying.");
   }
   const requestId = api.mintRequestId();
@@ -93058,10 +93107,10 @@ async function applyInstructions(review, api, current) {
 }
 
 // src/panels/TeamInstructions.tsx
-var import_react103 = __toESM(require("react"));
+var import_react104 = __toESM(require("react"));
 
 // src/panels/InstructionVerification.tsx
-var import_react102 = __toESM(require("react"));
+var import_react103 = __toESM(require("react"));
 
 // src/lib/instruction-observation.ts
 var revision = (value) => typeof value === "number" && Number.isSafeInteger(value) && value > 0;
@@ -93087,15 +93136,199 @@ function instructionObservation(record15, agent) {
   };
 }
 
-// src/panels/InstructionVerification.tsx
+// src/panels/AgentModelAndTools.tsx
+var import_react102 = __toESM(require("react"));
+
+// src/lib/agent-observations.ts
+function object3(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
+}
+function text17(value) {
+  return typeof value === "string" && value && value.trim() === value ? value : void 0;
+}
+function inspectedSession(identity, view, agent) {
+  const sessionId = text17(view.continuity?.session_id);
+  if (!sessionId || !text17(identity) || view.identity !== identity || view.session_repair) return null;
+  if (agent && (agent.identity || agent.member_id) !== identity) return null;
+  if (agent?.session_id !== void 0 && agent.session_id !== sessionId) return null;
+  const generation = view.continuity?.generation ?? view.generation;
+  if (view.generation !== void 0 && view.generation !== generation) return null;
+  if (generation !== void 0 && agent?.generation !== void 0 && agent.generation !== generation) return null;
+  for (const missing of [view.unobserved, agent?.unobserved]) {
+    if (missing?.reason === "refresh_pending" || missing?.fields.some(
+      (field) => ["continuity", "session_id", "continuity.session_id", "generation", "agent_runtime_id"].includes(field)
+    )) return null;
+  }
+  return { identity, sessionId };
+}
+function matching(raw, session) {
+  const row = object3(raw);
+  return row?.identity === session.identity && row.session_id === session.sessionId ? row : void 0;
+}
+function target(raw) {
+  return raw === void 0 ? "None" : text17(object3(raw)?.target_model) ?? "Unknown";
+}
+function pendingSwitch(raw) {
+  const change = object3(raw);
+  const model = target(raw);
+  if (!change || !text17(change.target_model)) return model;
+  const phase2 = text17(object3(change.phase)?.phase)?.replaceAll("_", " ");
+  const duration3 = object3(change.duration);
+  const finite2 = object3(duration3?.duration);
+  const length = duration3?.duration_type === "until_changed" ? "until changed" : duration3?.duration_type !== "finite" ? void 0 : finite2?.duration === "one_turn" ? "one turn" : finite2?.duration === "turns" && typeof finite2.turns === "number" && Number.isSafeInteger(finite2.turns) && finite2.turns > 0 ? "".concat(finite2.turns, " turns") : void 0;
+  return [model, phase2, length].filter(Boolean).join(" \xB7 ");
+}
+function sessionModels(raw, session) {
+  const row = matching(raw, session);
+  const baseline = text17(row?.baseline_model);
+  const effective = text17(row?.effective_model);
+  if (!row || !baseline || !effective) return null;
+  return {
+    baseline,
+    effective,
+    provider: text17(row.session_provider) ?? "Unknown",
+    turn: target(row.active_turn_override),
+    operation: target(row.active_operation_override),
+    pending: pendingSwitch(row.pending_switch_turn)
+  };
+}
+function sessionTools(raw, session) {
+  const row = matching(raw, session);
+  if (!row || !Array.isArray(row.tools) || !row.tools.every((name2) => text17(name2))) return null;
+  const names = row.tools;
+  if (new Set(names).size !== names.length) return null;
+  if (row.tools_source === "recorded") {
+    const { record_revision: revision2, published_at_ms: publishedAt } = row;
+    return {
+      source: "recorded",
+      names,
+      revision: typeof revision2 === "number" && Number.isSafeInteger(revision2) && revision2 >= 0 ? revision2 : void 0,
+      publishedAt: typeof publishedAt === "number" && Number.isSafeInteger(publishedAt) && publishedAt >= 0 && publishedAt <= 864e13 ? publishedAt : void 0
+    };
+  }
+  if (row.tools_source === "no_build_recorded" && !names.length) return { source: "no_build_recorded" };
+  if (row.tools_source !== "live" || row.record_revision !== void 0 || row.published_at_ms !== void 0) return null;
+  return { source: "live", names };
+}
+function familyUsability(record15, session, visible, tools) {
+  if (visible?.source !== "live" || !record15 || hasNoMember(record15) || record15.name !== session.identity || !tools || tools.inconsistent || tools.agent !== session.identity || !tools.specDigest || tools.specDigest !== record15.specDigest || !tools.profile || tools.profile !== record15.profile) return [];
+  const names = new Set(visible.names);
+  return tools.units.filter((unit) => unit.kind === "family").map((unit) => {
+    const label2 = toolUnitTitle(unit);
+    const visibleFamily = unit.active.state === "on" && unit.tools.length > 0 && unit.tools.every((name2) => names.has(name2));
+    const absentFamily = unit.active.state === "off" && unit.tools.length === 0 && unit.usable.state === "no";
+    if (unit.active.source !== "live" || !visibleFamily && !absentFamily) return { label: label2, value: "Unknown" };
+    const reason = unit.usable.reason;
+    const use = unit.usable.state === "yes" && !reason ? "Usable" : unit.usable.state === "no" ? "Not usable" : "Unknown";
+    return { label: label2, value: reason ? "".concat(use, " \xB7 ").concat(toolReasonWords(reason)) : use };
+  });
+}
+
+// src/panels/AgentModelAndTools.tsx
 var import_jsx_runtime129 = require("react/jsx-runtime");
+function AgentModelAndTools({ identity, view, agent, api, work }) {
+  if (!api.loadRoutingStatus && !api.loadResolvedTools) return null;
+  const session = inspectedSession(identity, view, agent);
+  const key = JSON.stringify([
+    identity,
+    session?.sessionId,
+    view.continuity?.agent_runtime_id,
+    view.continuity?.generation,
+    view.generation,
+    view.state,
+    agent?.mob_id,
+    agent?.member_id,
+    agent?.agent_id,
+    agent?.generation,
+    agent?.state,
+    work?.map((item) => [item.id, item.status, item.claimedAt]),
+    api.revision,
+    view.progress?.run_state,
+    agent?.progress?.run_state,
+    view.progress?.in_flight_work,
+    agent?.progress?.in_flight_work,
+    view.progress?.last_progress_at_ms,
+    agent?.progress?.last_progress_at_ms,
+    view.last_activity_ms,
+    agent?.last_activity_ms,
+    !!api.loadRoutingStatus,
+    !!api.loadResolvedTools,
+    !!api.loadObservedRecord,
+    !!api.loadObservedTools
+  ]);
+  return /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(PanelSection, { label: "Model and tools", headerAs: "h3", padded: true, testId: "inspect-model-tools:".concat(identity), children: session ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(SessionCheck, { api, session }, key) : /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("p", { className: "agent-details__muted", children: "Unknown. The current session could not be verified." }) });
+}
+async function read(load, identity) {
+  try {
+    return load ? await load(identity) : null;
+  } catch {
+    return null;
+  }
+}
+function SessionCheck({ api, session }) {
+  const [seen, setSeen] = import_react102.default.useState(null);
+  const busy = seen !== null && (seen.models === void 0 || seen.record === void 0 || seen.tools === void 0 || seen.families === void 0);
+  const { identity } = session;
+  function check2() {
+    setSeen({ started: Date.now() });
+    const add2 = (values) => setSeen((current) => current && { ...current, ...values });
+    void read(api.loadObservedRecord, identity).then((record16) => {
+      add2({ record: record16?.name === identity ? record16 : null });
+    });
+    void read(api.loadRoutingStatus, identity).then((value) => add2({ models: sessionModels(value, session) }));
+    void read(api.loadResolvedTools, identity).then((value) => add2({ tools: sessionTools(value, session) }));
+    void read(api.loadResolvedTools && api.loadObservedTools, identity).then((result) => {
+      add2({ families: result?.kind === "tools" ? result.tools : null });
+    });
+  }
+  const record15 = seen?.record;
+  const models = seen?.models;
+  const tools = seen?.tools;
+  const rows2 = familyUsability(record15 ?? null, session, tools ?? null, seen?.families ?? null);
+  return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "agent-details__part", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "agent-details__part-head", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(Button, { size: "sm", disabled: busy, onClick: check2, children: busy ? "Checking\u2026" : "Check model and tools" }),
+        seen && /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(RelativeTime, { value: seen.started, prefix: "requested" })
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("p", { role: "status", className: "agent-details__muted", children: !seen ? "Unknown until checked. This read leaves the agent and its work undisturbed." : busy ? "Reading this session. A tool list may take until the current run ends." : "Each result reflects a separate read. Check again after changes." })
+    ] }),
+    seen && /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(KeyValueList, { items: [
+      { label: "Configured model", value: record15 === void 0 ? "Checking\u2026" : record15?.model ? "".concat(record15.model, " (").concat(record15.modelOverride ? "Agent override" : "Profile default", ")") : "Unknown" },
+      { label: "Session baseline", value: models === void 0 ? "Checking\u2026" : models?.baseline ?? "Unknown" },
+      { label: "Effective model", value: models === void 0 ? "Checking\u2026" : models?.effective ?? "Unknown" },
+      { label: "Session provider", value: models?.provider ?? "Unknown" },
+      { label: "Turn override", value: models?.turn ?? "Unknown" },
+      { label: "Operation override", value: models?.operation ?? "Unknown" },
+      { label: "Pending switch", value: models?.pending ?? "Unknown" }
+    ] }),
+    seen && /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { className: "agent-details__part", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(KeyValueList, { items: [
+        { label: "Live tools", value: tools === void 0 ? "Checking\u2026" : tools?.source === "live" ? tools.names.join(", ") || "None" : "Unknown" },
+        tools?.source === "recorded" && { label: "Last recorded build", value: tools.names.join(", ") || "None" },
+        tools?.source === "recorded" && tools.revision !== void 0 && { label: "Tool record revision", value: tools.revision },
+        tools?.source === "recorded" && tools.publishedAt !== void 0 && { label: "Recorded", value: /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(RelativeTime, { value: tools.publishedAt }) },
+        tools?.source === "no_build_recorded" && { label: "Last recorded build", value: "No build recorded" },
+        !rows2.length && { label: "Usable tools", value: busy ? "Checking\u2026" : "Unknown" }
+      ] }),
+      rows2.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("span", { className: "agent-details__part-label", children: "Tool families" }),
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("p", { className: "agent-details__muted", children: "Usable means the agent can call at least one tool in the family." }),
+        /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(KeyValueList, { items: rows2 })
+      ] })
+    ] })
+  ] });
+}
+
+// src/panels/InstructionVerification.tsx
+var import_jsx_runtime130 = require("react/jsx-runtime");
 function InstructionFacts({ agent, record: record15 }) {
   const status = instructionObservation(record15, agent);
   const words3 = { effective: "Effective", pending: "Pending", blocked: "Blocked" };
-  return /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(KeyValueList, { items: [
-    { label: "Instructions", value: status ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(StatusPill, { tone: status.state === "effective" ? "ok" : status.state === "pending" ? "warn" : "crit", children: words3[status.state] }),
-      status.reason ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)(import_jsx_runtime129.Fragment, { children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(KeyValueList, { items: [
+    { label: "Instructions", value: status ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(import_jsx_runtime130.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(StatusPill, { tone: status.state === "effective" ? "ok" : status.state === "pending" ? "warn" : "crit", children: words3[status.state] }),
+      status.reason ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(import_jsx_runtime130.Fragment, { children: [
         " \xB7 ",
         status.reason.replaceAll("_", " ")
       ] }) : null
@@ -93105,12 +93338,12 @@ function InstructionFacts({ agent, record: record15 }) {
     status ? { label: "In effect", value: String(status.effective ?? "Unknown") } : null
   ] });
 }
-function InstructionVerification({ api, agent, original, originalWork, record: record15, saved, expectedInstructions, refresh = 0 }) {
+function InstructionVerification({ api, agent, original, originalWork, record: record15, saved, expectedSet, refresh = 0 }) {
   const name2 = record15.name;
   const expected = saved ?? record15;
   const work = api.team?.workIds(name2);
   const same = !original || original.identity === agent.identity && original.member_id === agent.member_id && original.agent_id === agent.agent_id && original.mob_id === agent.mob_id && original.generation === agent.generation && original.session_id === agent.session_id;
-  const sameWork = work && originalWork ? JSON.stringify(work) === JSON.stringify(originalWork) : void 0;
+  const sameWork = work && originalWork ? JSON.stringify(work.slice().sort()) === JSON.stringify(originalWork.slice().sort()) : void 0;
   const key = JSON.stringify([
     name2,
     agent.mob_id,
@@ -93118,14 +93351,14 @@ function InstructionVerification({ api, agent, original, originalWork, record: r
     agent.generation,
     expected.specDigest,
     expected.specRevision,
-    expectedInstructions,
+    expectedSet,
     refresh,
     Boolean(saved),
     same
   ]);
   const read2 = api.team?.loadRecord;
-  const [result, setResult] = import_react102.default.useState();
-  import_react102.default.useEffect(() => {
+  const [result, setResult] = import_react103.default.useState();
+  import_react103.default.useEffect(() => {
     if (!read2 || !same) return;
     let active = true;
     void read2(name2).then(
@@ -93141,80 +93374,240 @@ function InstructionVerification({ api, agent, original, originalWork, record: r
     };
   }, [key, name2, read2, same]);
   const current = result?.key === key && read2 && same ? result.record : void 0;
-  const matches = sameWork !== false && current && matchesRecord(current, agent, expected) && (!expectedInstructions || JSON.stringify(current.instructions) === JSON.stringify(expectedInstructions));
+  const matches = sameWork !== false && current && matchesRecord(current, agent, expected) && (!expectedSet || matchesTeamSet(current, expectedSet));
+  const checkedSession = matches && agent.session_id && instructionObservation(current, agent) ? agent.session_id : null;
+  const sessionKey = JSON.stringify([
+    key,
+    agent.state,
+    agent.progress?.run_state,
+    agent.progress?.in_flight_work,
+    agent.progress?.last_progress_at_ms,
+    agent.last_activity_ms,
+    work,
+    api.revision
+  ]);
+  const checkSettings = expectedSet?.presentation_group || expectedSet?.clear_presentation_group || expectedSet?.context;
   const nextSession = saved?.instructions?.kind === "applies_at_next_session" ? saved.instructions : void 0;
-  return /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("div", { "data-testid": "verify-instructions:".concat(name2), "aria-live": "polite", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(KeyValueList, { items: [
+  return /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("div", { "data-testid": "verify-instructions:".concat(name2), "aria-live": "polite", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(KeyValueList, { items: [
       { label: "Session", value: !same ? "Changed" : agent.session_id || "Unknown" },
       { label: "Work at last read", value: sameWork === void 0 ? "Unknown" : sameWork ? work?.length ? "Same items \xB7 ".concat(work.join(", ")) : "No open items" : "Changed" },
       { label: "Saved revision", value: matches ? String(current.specRevision) : "Unknown" }
     ] }),
-    !same || sameWork === false ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("p", { children: "The session or work changed. Check the member again." }) : null,
-    nextSession ? /* @__PURE__ */ (0, import_jsx_runtime129.jsxs)("p", { children: [
+    !same || sameWork === false ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("p", { children: "The session or work changed. Check the member again." }) : null,
+    checkSettings && /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("p", { children: matches ? "Saved settings verified" : "Saved settings \xB7 Unknown" }),
+    nextSession ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("p", { children: [
       instructionOutcomeWords(nextSession),
       nextSession.reason ? " (".concat(nextSession.reason, ")") : ""
     ] }) : null,
-    matches && !nextSession ? /* @__PURE__ */ (0, import_jsx_runtime129.jsx)(InstructionFacts, { agent, record: current }) : /* @__PURE__ */ (0, import_jsx_runtime129.jsx)("p", { children: read2 && same && result?.key !== key ? "Checking instructions\u2026" : "Instructions \xB7 Unknown" })
+    matches && !nextSession ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(InstructionFacts, { agent, record: current }) : /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("p", { children: read2 && same && result?.key !== key ? "Checking instructions\u2026" : "Instructions \xB7 Unknown" }),
+    (api.loadRoutingStatus || api.loadResolvedTools) && (checkedSession ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(SessionCheck, { api, session: { identity: name2, sessionId: checkedSession } }, sessionKey) : /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("p", { children: "Model and tools \xB7 Unknown" }))
   ] });
 }
 
 // src/panels/TeamInstructions.tsx
-var import_jsx_runtime130 = require("react/jsx-runtime");
+var import_jsx_runtime131 = require("react/jsx-runtime");
 function Result({ result, api }) {
   switch (result.kind) {
     case "skipped":
-      return /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(StatusPill, { tone: "neutral", children: "Skipped" });
+      return /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(StatusPill, { tone: "neutral", children: "Skipped" });
     case "blocked":
-      return /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Notice, { tone: "crit", children: result.reason });
+      return /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Notice, { tone: "crit", children: result.reason });
     case "unknown":
-      return /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(Notice, { tone: "warn", children: [
+      return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(Notice, { tone: "warn", children: [
         "Outcome unknown. Check request ",
-        /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("code", { children: result.requestId }),
+        /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("code", { children: result.requestId }),
         " and the saved record before making another change."
       ] });
     case "held": {
       const ended = api.ended.find((row) => row.requestId === result.requestId);
-      if (ended) return /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Notice, { tone: "crit", children: refusalSentence(ended.refusal) });
+      if (ended) return /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Notice, { tone: "crit", children: refusalSentence(ended.refusal) });
       const waiting = api.pending.some((row) => row.requestId === result.requestId);
-      return /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(Notice, { tone: "warn", children: [
+      return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(Notice, { tone: "warn", children: [
         waiting ? "Waiting for approval." : "Approval was requested. Preview again to check the current record.",
         " ",
         "Decision ",
-        /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("code", { children: result.decisionId })
+        /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("code", { children: result.decisionId })
       ] });
     }
     case "saved":
-      return /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(import_jsx_runtime130.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(StatusPill, { tone: "ok", children: result.saved.specRevision === void 0 ? "Saved" : "Saved revision ".concat(result.saved.specRevision) }),
-        result.preparing ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Notice, { tone: "warn", children: "Waiting for the host to finish preparation." }) : null,
-        result.saved.instructions && result.saved.instructions.kind !== "applies_at_next_session" ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "identity-notice__line", children: instructionOutcomeWords(result.saved.instructions) }) : null
+      return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(StatusPill, { tone: "ok", children: result.saved.specRevision === void 0 ? "Saved" : "Saved revision ".concat(result.saved.specRevision) }),
+        result.preparing ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Notice, { tone: "warn", children: "Waiting for the host to finish preparation." }) : null,
+        result.saved.instructions && result.saved.instructions.kind !== "applies_at_next_session" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-notice__line", children: instructionOutcomeWords(result.saved.instructions) }) : null
       ] });
   }
+}
+function Settings({ settings, onChange, draft }) {
+  return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "identity-form__field", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-form__label", children: "Display group" }),
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+        "input",
+        {
+          className: "cc-input",
+          "aria-label": "Display group",
+          readOnly: !draft,
+          disabled: settings.clearGroup,
+          value: settings.group ?? "",
+          onChange: (event) => onChange({ ...settings, group: event.currentTarget.value })
+        }
+      )
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "identity-form__option", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+        "input",
+        {
+          type: "checkbox",
+          checked: !!settings.clearGroup,
+          disabled: !draft,
+          onChange: (event) => onChange({ ...settings, clearGroup: event.currentTarget.checked, group: "" })
+        }
+      ),
+      "Clear the display group"
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "identity-form__field", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-form__label", children: "Replacement context (JSON)" }),
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+        "textarea",
+        {
+          className: "cc-input identity-form__code",
+          "aria-label": "Replacement context (JSON)",
+          rows: 3,
+          readOnly: !draft,
+          value: settings.context ?? "",
+          onChange: (event) => onChange({ ...settings, context: event.currentTarget.value })
+        }
+      ),
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-form__hint", children: "A JSON object replaces the whole saved context. Existing sessions keep their current context." })
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("details", { open: !draft && !!(settings.profile || settings.runtimeMode) || void 0, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("summary", { children: "Preview profile and runtime changes" }),
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("p", { className: "identity-form__hint", children: "If either change would replace a member\u2019s setup, that member\u2019s entire update is deferred." }),
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "identity-form__field", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-form__label", children: "Profile" }),
+        /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+          "input",
+          {
+            className: "cc-input",
+            "aria-label": "Profile",
+            readOnly: !draft,
+            value: settings.profile ?? "",
+            onChange: (event) => onChange({ ...settings, profile: event.currentTarget.value })
+          }
+        )
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "identity-form__field", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-form__label", children: "Runtime mode" }),
+        /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(
+          "select",
+          {
+            className: "cc-input",
+            "aria-label": "Runtime mode",
+            disabled: !draft,
+            value: settings.runtimeMode ?? "",
+            onChange: (event) => onChange({ ...settings, runtimeMode: event.currentTarget.value }),
+            children: [
+              /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("option", { value: "", children: "Keep current mode" }),
+              /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("option", { value: "turn_driven", children: "Turn driven" }),
+              /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("option", { value: "autonomous_host", children: "Autonomous host" })
+            ]
+          }
+        )
+      ] })
+    ] })
+  ] });
+}
+function ReviewFields({ row }) {
+  const { record: record15, request: { set: set3 } } = row;
+  return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("div", { className: "identity-form__field", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("span", { className: "identity-form__label", children: [
+      set3.instructions ? "Current instructions" : "Current record",
+      record15.specRevision !== void 0 ? " \xB7 revision ".concat(record15.specRevision) : ""
+    ] }),
+    set3.instructions && (record15.instructions.length ? record15.instructions.map((section, index3) => /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+      "textarea",
+      {
+        className: "cc-input",
+        readOnly: true,
+        rows: 3,
+        value: section,
+        "aria-label": "".concat(row.name, " current instructions, section ").concat(index3 + 1)
+      },
+      index3
+    )) : /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-form__hint", children: "No instructions recorded." })),
+    (set3.presentation_group || set3.clear_presentation_group) && /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("span", { children: [
+      "Display group \xB7 ",
+      record15.presentationGroup ?? "None",
+      " \u2192 ",
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("strong", { children: set3.presentation_group ?? "None" })
+    ] }),
+    set3.context && /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { children: "Current context" }),
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+        "textarea",
+        {
+          className: "cc-input identity-form__code",
+          readOnly: true,
+          rows: 3,
+          "aria-label": "".concat(row.name, " current context"),
+          value: record15.context === void 0 ? "None" : JSON.stringify(record15.context, null, 2)
+        }
+      ),
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { children: "Proposed context" }),
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+        "textarea",
+        {
+          className: "cc-input identity-form__code",
+          readOnly: true,
+          rows: 3,
+          "aria-label": "".concat(row.name, " proposed context"),
+          value: JSON.stringify(set3.context, null, 2)
+        }
+      )
+    ] }),
+    set3.profile && /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("span", { children: [
+      "Profile \xB7 ",
+      record15.profile || "Unknown",
+      " \u2192 ",
+      set3.profile
+    ] }),
+    set3.runtime_mode_override && /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("span", { children: [
+      "Runtime mode \xB7 ",
+      record15.runtimeMode ?? "From profile",
+      " \u2192 ",
+      set3.runtime_mode_override
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(StatusPill, { tone: row.plan === "require_approval" ? "warn" : "ok", children: row.plan === "require_approval" ? "Needs approval" : row.plan === "notify" ? "Allowed with notification" : "Allowed" })
+  ] });
 }
 function toggle(names, name2) {
   return names.includes(name2) ? names.filter((entry) => entry !== name2) : [...names, name2];
 }
 function TeamInstructions({ api, agents, onClose }) {
-  const members = import_react103.default.useMemo(() => editableTeam(agents, api), [agents, api]);
-  const [step2, setStep] = import_react103.default.useState("draft");
-  const [selected, setSelected] = import_react103.default.useState([]);
-  const [text21, setText] = import_react103.default.useState("");
-  const [reviews, setReviews] = import_react103.default.useState([]);
-  const [checked, setChecked] = import_react103.default.useState([]);
-  const [results, setResults] = import_react103.default.useState(/* @__PURE__ */ new Map());
-  const [refresh, setRefresh] = import_react103.default.useState(0);
-  const [stale, setStale] = import_react103.default.useState(/* @__PURE__ */ new Set());
-  const live = import_react103.default.useRef({ members, api, stale });
-  const targets = import_react103.default.useRef([]);
-  const mounted = import_react103.default.useRef(false);
-  const busy = import_react103.default.useRef(false);
-  import_react103.default.useLayoutEffect(() => {
+  const members = import_react104.default.useMemo(() => editableTeam(agents, api), [agents, api]);
+  const [step2, setStep] = import_react104.default.useState("draft");
+  const [selected, setSelected] = import_react104.default.useState([]);
+  const [text21, setText] = import_react104.default.useState("");
+  const [settings, setSettings] = import_react104.default.useState({});
+  const proposal = import_react104.default.useMemo(() => teamProposal(text21, settings), [text21, settings]);
+  const canPreview = "set" in proposal && Object.keys(proposal.set).length > 0;
+  const [reviews, setReviews] = import_react104.default.useState([]);
+  const [checked, setChecked] = import_react104.default.useState([]);
+  const [results, setResults] = import_react104.default.useState(/* @__PURE__ */ new Map());
+  const [refresh, setRefresh] = import_react104.default.useState(0);
+  const [stale, setStale] = import_react104.default.useState(/* @__PURE__ */ new Set());
+  const live = import_react104.default.useRef({ members, api, stale });
+  const targets = import_react104.default.useRef([]);
+  const mounted = import_react104.default.useRef(false);
+  const busy = import_react104.default.useRef(false);
+  import_react104.default.useLayoutEffect(() => {
     mounted.current = true;
     return () => {
       mounted.current = false;
     };
   }, []);
-  import_react103.default.useLayoutEffect(() => {
+  import_react104.default.useLayoutEffect(() => {
     const changed = targets.current.filter((target2) => !stale.has(target2.name) && targetChanged(target2, members.get(target2.name), api.team));
     const invalid2 = changed.length ? /* @__PURE__ */ new Set([...stale, ...changed.map((target2) => target2.name)]) : stale;
     live.current = { members, api, stale: invalid2 };
@@ -93228,7 +93621,7 @@ function TeamInstructions({ api, agents, onClose }) {
     live.current.api.team
   );
   const preview3 = async () => {
-    if (busy.current || step2 !== "draft" || !api.team || !selectedNow.length || !text21.trim()) return;
+    if (busy.current || step2 !== "draft" || !api.team || !selectedNow.length || !canPreview) return;
     busy.current = true;
     const team = api.team;
     setStep("previewing");
@@ -93241,7 +93634,7 @@ function TeamInstructions({ api, agents, onClose }) {
     }));
     for (const target2 of targets.current) {
       if (!mounted.current) return;
-      const review = await previewInstructions(target2, text21, team, () => current(target2));
+      const review = await previewTeamChange(target2, text21, team, () => current(target2), settings);
       if (!mounted.current) return;
       setReviews((rows2) => [...rows2, review]);
     }
@@ -93257,7 +93650,7 @@ function TeamInstructions({ api, agents, onClose }) {
     for (const row of reviews) {
       if (!mounted.current) return;
       if (row.kind !== "ready") continue;
-      const result = ready.includes(row) ? await applyInstructions(row, live.current.api, () => current(row)) : stale.has(row.name) ? { kind: "blocked", reason: CHANGED } : { kind: "skipped" };
+      const result = ready.includes(row) ? await applyTeamChange(row, live.current.api, () => current(row)) : stale.has(row.name) ? { kind: "blocked", reason: CHANGED } : { kind: "skipped" };
       if (!mounted.current) return;
       setResults((previous3) => new Map(previous3).set(row.name, result));
     }
@@ -93285,16 +93678,16 @@ function TeamInstructions({ api, agents, onClose }) {
   };
   const draft = step2 === "draft";
   const working = step2 === "previewing" || step2 === "applying";
-  return /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("div", { className: "identity-form", "data-testid": "team-instructions", children: [
-    draft && members.size === 0 ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Notice, { tone: "warn", children: "No members are available to edit." }) : null,
-    draft && members.size > 0 ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("div", { className: "identity-form__field", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("span", { className: "identity-form__label", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("div", { className: "identity-form", "data-testid": "team-instructions", children: [
+    draft && members.size === 0 ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Notice, { tone: "warn", children: "No members are available to edit." }) : null,
+    draft && members.size > 0 ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("div", { className: "identity-form__field", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("span", { className: "identity-form__label", children: [
         "Members \xB7 ",
         selectedNow.length,
         " selected"
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("div", { className: "identity-form__options", role: "group", "aria-label": "Members", children: [...members].map(([name2, agent]) => /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("label", { className: "identity-form__option", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("div", { className: "identity-form__options", role: "group", "aria-label": "Members", children: [...members].map(([name2, agent]) => /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "identity-form__option", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
           "input",
           {
             type: "checkbox",
@@ -93303,13 +93696,14 @@ function TeamInstructions({ api, agents, onClose }) {
             "data-testid": "team-member:".concat(name2)
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "identity-form__option-name", children: agentDisplayTitle(agent) }),
-        /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "identity-form__option-meta", children: name2 })
+        /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-form__option-name", children: agentDisplayTitle(agent) }),
+        /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-form__option-meta", children: name2 })
       ] }, name2)) })
     ] }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("label", { className: "identity-form__field", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "identity-form__label", children: "Replacement instructions" }),
-      /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("p", { className: "identity-form__hint", children: "Leave fields blank to keep each member\u2019s settings. The gateway judges each change separately." }),
+    /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "identity-form__field", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-form__label", children: "Replacement instructions" }),
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
         "textarea",
         {
           className: "cc-input",
@@ -93320,15 +93714,17 @@ function TeamInstructions({ api, agents, onClose }) {
           onChange: (event) => setText(event.currentTarget.value)
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "identity-form__hint", children: "This replaces all instruction sections with one. Each change is independent and may require approval." })
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-form__hint", children: "New text replaces all instruction sections with one. A run in progress keeps its instructions." })
     ] }),
-    draft ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Button, { size: "sm", variant: "primary", disabled: !selectedNow.length || !text21.trim(), onClick: preview3, children: "Preview changes" }) : null,
-    working ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("span", { role: "status", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Settings, { settings, onChange: setSettings, draft }),
+    "error" in proposal && /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Notice, { tone: "crit", children: proposal.error }),
+    draft ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Button, { size: "sm", variant: "primary", disabled: !selectedNow.length || !canPreview, onClick: preview3, children: "Preview changes" }) : null,
+    working ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("span", { role: "status", children: [
       step2 === "previewing" ? "Reading records and previewing changes\u2026" : "Applying reviewed changes\u2026",
       " ",
       "Closing stops unsent changes."
     ] }) : null,
-    step2 === "results" ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("span", { role: "status", children: [
+    step2 === "results" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("span", { role: "status", children: [
       "The gateway confirmed ",
       Array.from(results.values()).filter((r3) => r3.kind === "saved").length,
       " of ",
@@ -93341,29 +93737,13 @@ function TeamInstructions({ api, agents, onClose }) {
       const changed = stale.has(row.name);
       const saved = result?.kind === "saved" ? result.saved : void 0;
       const verify = !working && (saved || !changed && (row.kind === "same" || step2 === "review"));
-      return /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(DrawerSection, { label: row.name, testId: "team-review:".concat(row.name), children: /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("div", { className: "identity-form__field", children: [
-        !agent ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Notice, { tone: "warn", children: "This member is no longer available to edit." }) : row.kind === "blocked" ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Notice, { tone: "crit", children: row.reason }) : /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(import_jsx_runtime130.Fragment, { children: [
-          row.kind === "ready" && !result && !changed ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(import_jsx_runtime130.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("div", { className: "identity-form__field", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("span", { className: "identity-form__label", children: [
-                "Current instructions",
-                row.record.specRevision !== void 0 ? " \xB7 revision ".concat(row.record.specRevision) : ""
-              ] }),
-              row.record.instructions.length ? row.record.instructions.map((section, index3) => /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
-                "textarea",
-                {
-                  className: "cc-input",
-                  readOnly: true,
-                  rows: 3,
-                  value: section,
-                  "aria-label": "".concat(row.name, " current instructions, section ").concat(index3 + 1)
-                },
-                index3
-              )) : /* @__PURE__ */ (0, import_jsx_runtime130.jsx)("span", { className: "identity-form__hint", children: "No instructions recorded." })
-            ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(StatusPill, { tone: row.plan === "require_approval" ? "warn" : "ok", children: row.plan === "require_approval" ? "Needs approval" : row.plan === "notify" ? "Allowed with notification" : "Allowed" }),
-            step2 === "review" ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("label", { className: "identity-form__option", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(DrawerSection, { label: row.name, testId: "team-review:".concat(row.name), children: /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("div", { className: "identity-form__field", children: [
+        !agent ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Notice, { tone: "warn", children: "This member is no longer available to edit." }) : row.kind === "blocked" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Notice, { tone: "crit", children: row.reason }) : /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
+          row.kind === "deferred" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Notice, { tone: "warn", children: "Deferred. A profile or runtime change would replace this member\u2019s setup. Nothing will be sent for this member." }) : null,
+          (row.kind === "ready" || row.kind === "deferred") && !result && !changed ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(ReviewFields, { row }),
+            step2 === "review" && row.kind === "ready" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: "identity-form__option", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
                 "input",
                 {
                   type: "checkbox",
@@ -93372,12 +93752,12 @@ function TeamInstructions({ api, agents, onClose }) {
                   "data-testid": "team-reviewed:".concat(row.name)
                 }
               ),
-              "I reviewed this replacement for ",
+              "I reviewed this change for ",
               row.name
             ] }) : null
           ] }) : null,
-          changed && !result ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Notice, { tone: "warn", children: CHANGED }) : row.kind === "same" ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(StatusPill, { tone: "neutral", children: "Already matches \xB7 no change" }) : null,
-          verify && /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(
+          changed && !result ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Notice, { tone: "warn", children: CHANGED }) : row.kind === "same" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(StatusPill, { tone: "neutral", children: "Already matches \xB7 no change" }) : null,
+          verify && /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
             InstructionVerification,
             {
               api,
@@ -93386,33 +93766,33 @@ function TeamInstructions({ api, agents, onClose }) {
               saved,
               original: row.original,
               originalWork: row.originalWork,
-              expectedInstructions: saved || row.kind === "same" ? [text21] : void 0,
+              expectedSet: (saved || row.kind === "same") && "set" in proposal ? proposal.set : void 0,
               refresh
             }
           )
         ] }),
-        result ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Result, { result, api }) : null
+        result ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Result, { result, api }) : null
       ] }) }, row.name);
     }),
-    !working ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)("div", { className: "cc-btn-row identity-form__actions", children: [
-      step2 === "review" ? /* @__PURE__ */ (0, import_jsx_runtime130.jsxs)(Button, { variant: "primary", size: "sm", disabled: !ready.length, onClick: apply, children: [
+    !working ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("div", { className: "cc-btn-row identity-form__actions", children: [
+      step2 === "review" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(Button, { variant: "primary", size: "sm", disabled: !ready.length, onClick: apply, children: [
         "Apply reviewed (",
         ready.length,
         ")"
       ] }) : null,
-      reviews.some((row) => members.has(row.name) && (row.kind === "same" && !stale.has(row.name) || results.get(row.name)?.kind === "saved")) ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Button, { size: "sm", onClick: verifyAgain, children: "Verify again" }) : null,
-      !draft ? /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Button, { size: "sm", onClick: edit, children: "Edit selection" }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime130.jsx)(Button, { size: "sm", variant: "ghost", onClick: onClose, children: "Close" })
+      reviews.some((row) => members.has(row.name) && (row.kind === "same" && !stale.has(row.name) || results.get(row.name)?.kind === "saved")) ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Button, { size: "sm", onClick: verifyAgain, children: "Verify again" }) : null,
+      !draft ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Button, { size: "sm", onClick: edit, children: "Edit selection" }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Button, { size: "sm", variant: "ghost", onClick: onClose, children: "Close" })
     ] }) : null
   ] });
 }
 
 // src/panels/IdentityChangePanels.tsx
-var import_react105 = __toESM(require("react"));
+var import_react106 = __toESM(require("react"));
 
 // src/panels/AgentToolsField.tsx
-var import_react104 = __toESM(require("react"));
-var import_jsx_runtime131 = require("react/jsx-runtime");
+var import_react105 = __toESM(require("react"));
+var import_jsx_runtime132 = require("react/jsx-runtime");
 var TONE = { ok: "ok", warn: "warn", crit: "crit", neutral: "neutral" };
 var WORDS = {
   agent: {
@@ -93457,18 +93837,18 @@ function AgentToolsField({
   const recordProfile = subject.kind === "agent" ? subject.record.profile : void 0;
   const visit2 = subject.visit;
   const key = subject.kind === "agent" ? "agent\n".concat(name2, "\n").concat(digest, "\n").concat(profile, "\n").concat(visit2) : "profile\n".concat(profile, "\n").concat(visit2);
-  const none = import_react104.default.useMemo(() => noStoredToolOverrides(), []);
+  const none = import_react105.default.useMemo(() => noStoredToolOverrides(), []);
   const stored = subject.kind === "agent" ? subject.record.toolOverrides : none;
-  const asked = import_react104.default.useMemo(() => name2 ? profile ? { name: name2, profile } : { name: name2 } : profile ? { profile } : null, [name2, profile]);
-  const [kept, setKept] = import_react104.default.useState(null);
+  const asked = import_react105.default.useMemo(() => name2 ? profile ? { name: name2, profile } : { name: name2 } : profile ? { profile } : null, [name2, profile]);
+  const [kept, setKept] = import_react105.default.useState(null);
   const read2 = kept && kept.key === key ? kept.read : null;
-  const load = import_react104.default.useRef(loadTools);
+  const load = import_react105.default.useRef(loadTools);
   load.current = loadTools;
-  const tell = import_react104.default.useRef(onSection);
+  const tell = import_react105.default.useRef(onSection);
   tell.current = onSection;
-  const [jump, setJump] = import_react104.default.useState();
-  const turn = import_react104.default.useRef(0);
-  const ask = import_react104.default.useCallback(() => {
+  const [jump, setJump] = import_react105.default.useState();
+  const turn = import_react105.default.useRef(0);
+  const ask = import_react105.default.useCallback(() => {
     if (!asked) return;
     const mine = turn.current += 1;
     setJump(void 0);
@@ -93484,48 +93864,48 @@ function AgentToolsField({
     void load.current(asked).then(answer, () => answer({ kind: "unreadable" }));
   }, [asked, profile, key, stored, digest, recordProfile]);
   const opened = read2 !== null;
-  import_react104.default.useImperativeHandle(handle2, () => ({ readAgain: () => {
+  import_react105.default.useImperativeHandle(handle2, () => ({ readAgain: () => {
     if (opened) ask();
   } }), [opened, ask]);
   const result = read2?.kind === "answer" ? read2.result : null;
   const section = read2?.kind === "answer" ? read2.section : null;
-  const groupName = import_react104.default.useId();
+  const groupName = import_react105.default.useId();
   const rowsShown = Boolean(section && read2?.kind === "answer");
   const errorAtRow = Boolean(error48 && section && rowsShown && (error48.family ? section.tools.units.some((unit) => unit.id === error48.family) : error48.tool ? section.tools.units.some((unit) => unit.entries.some((entry) => entry.name === error48.tool)) : false));
-  const held = import_react104.default.useMemo(() => section ? draft ?? toolDraftOf(section) : null, [section, draft]);
+  const held = import_react105.default.useMemo(() => section ? draft ?? toolDraftOf(section) : null, [section, draft]);
   const resetEffects = section && held ? toolsResetEffects(section, held) : [];
   const resetWithMove = section ? toolsResetGoesWithMove(section) : false;
-  const reset = section && held && toolsResetOffered(section, held) ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("div", { className: "identity-tools__reset", children: [
-    resetWithMove ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-form__hint", role: "status", "data-testid": "identity-tools-reset-with-move", children: TOOLS_RESET_WITH_MOVE }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Button, { size: "sm", onClick: () => onDraft(withoutToolChoices(section, held)), "data-testid": "identity-tools-reset", children: TOOLS_RESET_LABEL }),
-    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("ul", { className: "identity-tools__notes", "data-testid": "identity-tools-reset-effects", children: resetEffects.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("li", { children: line }, index3)) })
+  const reset = section && held && toolsResetOffered(section, held) ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "identity-tools__reset", children: [
+    resetWithMove ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__hint", role: "status", "data-testid": "identity-tools-reset-with-move", children: TOOLS_RESET_WITH_MOVE }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", onClick: () => onDraft(withoutToolChoices(section, held)), "data-testid": "identity-tools-reset", children: TOOLS_RESET_LABEL }),
+    /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("ul", { className: "identity-tools__notes", "data-testid": "identity-tools-reset-effects", children: resetEffects.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("li", { children: line }, index3)) })
   ] }) : null;
   const heldBack = section && held ? toolChoicesHeldBack(section, held) : false;
-  return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("div", { className: "identity-form__field identity-tools", "data-field": "tools", "data-testid": "identity-tools", "data-invalid": error48 ? "true" : void 0, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-form__label", children: "Tools" }),
-    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-form__hint", children: words3.hint }),
-    dropped ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-tools__unsaved", role: "status", "data-testid": "identity-tools-dropped", children: TOOL_CHOICES_DROPPED_WITH_PROFILE }) : null,
-    error48 && !errorAtRow ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-form__error", role: "alert", "data-testid": "identity-tools-error", children: error48.family ? "".concat(toolUnitTitle({ kind: "family", id: error48.family }), ": ").concat(error48.sentence) : error48.tool ? "".concat(toolTitlesOf(section)(error48.tool), ": ").concat(error48.sentence) : error48.sentence }),
-      error48.detail ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", testId: "identity-tools-error-details", children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-refusal__gateway", children: error48.detail }) }) : null
+  return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "identity-form__field identity-tools", "data-field": "tools", "data-testid": "identity-tools", "data-invalid": error48 ? "true" : void 0, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__label", children: "Tools" }),
+    /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__hint", children: words3.hint }),
+    dropped ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-tools__unsaved", role: "status", "data-testid": "identity-tools-dropped", children: TOOL_CHOICES_DROPPED_WITH_PROFILE }) : null,
+    error48 && !errorAtRow ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__error", role: "alert", "data-testid": "identity-tools-error", children: error48.family ? "".concat(toolUnitTitle({ kind: "family", id: error48.family }), ": ").concat(error48.sentence) : error48.tool ? "".concat(toolTitlesOf(section)(error48.tool), ": ").concat(error48.sentence) : error48.sentence }),
+      error48.detail ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", testId: "identity-tools-error-details", children: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-refusal__gateway", children: error48.detail }) }) : null
     ] }) : null,
-    !asked ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-form__hint", "data-testid": "identity-tools-choose-profile", children: "Choose a profile to see its tools." }) : read2 === null ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("div", { className: "cc-btn-row", children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Button, { size: "sm", onClick: ask, "data-testid": "identity-tools-open", children: words3.open }) }) : read2.kind === "reading" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(LoadingState, { label: words3.reading, rows: 3, testId: "identity-tools-loading" }) : /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
-      section && held ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
-        section.state.mode === "read_only" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Notice, { tone: "neutral", role: "status", testId: "identity-tools-state", children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { "data-testid": "identity-tools-state-why", "data-cause": section.state.cause, children: section.state.why }) }) : /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("ul", { className: "identity-tools__notes", "data-testid": "identity-tools-notes", children: toolsSectionNotes(section).map((note, index3) => /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("li", { children: note }, index3)) }),
-        toolsPageStatements(section).map((statement) => /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Notice, { tone: statement.tone === "warn" ? "warn" : "neutral", role: "status", testId: "identity-tools-page:".concat(statement.kind), children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { children: statement.text }) }, statement.kind)),
-        toolsAddedNotListedWords(section) ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-form__hint", role: "status", "data-testid": "identity-tools-added-not-listed", children: toolsAddedNotListedWords(section) }) : null,
-        moved ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-form__hint", role: "status", "data-testid": "identity-tools-move-note", children: TOOLS_ON_THE_FORMS_PROFILE }) : null,
+    !asked ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__hint", "data-testid": "identity-tools-choose-profile", children: "Choose a profile to see its tools." }) : read2 === null ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("div", { className: "cc-btn-row", children: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", onClick: ask, "data-testid": "identity-tools-open", children: words3.open }) }) : read2.kind === "reading" ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(LoadingState, { label: words3.reading, rows: 3, testId: "identity-tools-loading" }) : /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
+      section && held ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
+        section.state.mode === "read_only" ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Notice, { tone: "neutral", role: "status", testId: "identity-tools-state", children: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { "data-testid": "identity-tools-state-why", "data-cause": section.state.cause, children: section.state.why }) }) : /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("ul", { className: "identity-tools__notes", "data-testid": "identity-tools-notes", children: toolsSectionNotes(section).map((note, index3) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("li", { children: note }, index3)) }),
+        toolsPageStatements(section).map((statement) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Notice, { tone: statement.tone === "warn" ? "warn" : "neutral", role: "status", testId: "identity-tools-page:".concat(statement.kind), children: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { children: statement.text }) }, statement.kind)),
+        toolsAddedNotListedWords(section) ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__hint", role: "status", "data-testid": "identity-tools-added-not-listed", children: toolsAddedNotListedWords(section) }) : null,
+        moved ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__hint", role: "status", "data-testid": "identity-tools-move-note", children: TOOLS_ON_THE_FORMS_PROFILE }) : null,
         resetWithMove ? reset : null,
-        toolsResetChosenWithMove(section, held) ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("div", { className: "identity-tools__reset", "data-testid": "identity-tools-reset-chosen", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-tools__unsaved", role: "status", children: TOOLS_RESET_WITH_MOVE_CHOSEN }),
-          /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Button, { size: "sm", onClick: () => onDraft(toolDraftOf(section)), "data-testid": "identity-tools-reset-undo", children: "Keep the stored choices" })
+        toolsResetChosenWithMove(section, held) ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "identity-tools__reset", "data-testid": "identity-tools-reset-chosen", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-tools__unsaved", role: "status", children: TOOLS_RESET_WITH_MOVE_CHOSEN }),
+          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", onClick: () => onDraft(toolDraftOf(section)), "data-testid": "identity-tools-reset-undo", children: "Keep the stored choices" })
         ] }) : null,
-        heldBack ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("div", { className: "identity-tools__reset", "data-testid": "identity-tools-held-back", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-tools__unsaved", role: "status", children: TOOL_CHOICES_HELD_BACK }),
-          /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Button, { size: "sm", onClick: () => onDraft(toolDraftOf(section)), "data-testid": "identity-tools-drop", children: "Drop the choices made in this form" })
+        heldBack ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "identity-tools__reset", "data-testid": "identity-tools-held-back", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-tools__unsaved", role: "status", children: TOOL_CHOICES_HELD_BACK }),
+          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", onClick: () => onDraft(toolDraftOf(section)), "data-testid": "identity-tools-drop", children: "Drop the choices made in this form" })
         ] }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(ToolFinder, { section, held, onJump: setJump }),
-        /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("ul", { className: "identity-tools__rows", "data-testid": "identity-tools-rows", "aria-label": words3.rows, children: section.tools.units.map((unit) => {
+        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(ToolFinder, { section, held, onJump: setJump }),
+        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("ul", { className: "identity-tools__rows", "data-testid": "identity-tools-rows", "aria-label": words3.rows, children: section.tools.units.map((unit) => {
           const shown = toolUnitShown(section, unit, formatAbsoluteTime);
           const hint = toolUnitHint(unit);
           const title = toolUnitTitle(unit);
@@ -93533,7 +93913,7 @@ function AgentToolsField({
           const chosen = toolChoiceOf(held, unit);
           const unsaved = toolChoiceUnsaved(section, held, unit);
           const rowError = error48?.family === unit.id ? error48 : null;
-          return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(
+          return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
             "li",
             {
               className: "identity-tools__row",
@@ -93541,15 +93921,15 @@ function AgentToolsField({
               "data-mark": shown.mark,
               "data-invalid": rowError ? "true" : void 0,
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("span", { className: "identity-tools__head", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-tools__title", children: title }),
-                  /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(StatusPill, { tone: TONE[shown.tone] ?? "neutral", variant: "quiet", testId: "identity-tool-state", children: shown.label })
+                /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "identity-tools__head", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-tools__title", children: title }),
+                  /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(StatusPill, { tone: TONE[shown.tone] ?? "neutral", variant: "quiet", testId: "identity-tool-state", children: shown.label })
                 ] }),
-                hint ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-tools__hint", children: hint }) : null,
-                shown.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-tools__line", children: line }, index3)),
-                /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-tools__stored", children: toolStoredChoiceWords(section, unit) }),
-                control.kind === "choices" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("div", { className: "identity-form__options identity-tools__choices", role: "radiogroup", "aria-label": "".concat(title, ": ").concat(words3.choice), children: control.options.map((option) => /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("label", { className: option.offered ? "identity-form__option" : "identity-form__option is-refused", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+                hint ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-tools__hint", children: hint }) : null,
+                shown.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-tools__line", children: line }, index3)),
+                /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-tools__stored", children: toolStoredChoiceWords(section, unit) }),
+                control.kind === "choices" ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("div", { className: "identity-form__options identity-tools__choices", role: "radiogroup", "aria-label": "".concat(title, ": ").concat(words3.choice), children: control.options.map((option) => /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("label", { className: option.offered ? "identity-form__option" : "identity-form__option is-refused", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
                     "input",
                     {
                       type: "radio",
@@ -93561,12 +93941,12 @@ function AgentToolsField({
                       "data-testid": "identity-tool-choice:".concat(unit.id, ":").concat(option.value)
                     }
                   ),
-                  /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-form__option-name", children: option.label }),
-                  /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-form__option-hint", children: option.offered ? option.hint : option.why })
-                ] }, option.value)) }) : control.why ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-tools__stored", "data-testid": "identity-tool-why:".concat(unit.id), children: control.why }) : null,
-                unsaved ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-tools__unsaved", "data-testid": "identity-tool-unsaved:".concat(unit.id), children: toolChoiceUnsavedNote(section, chosen, held) }) : null,
-                unit.entriesUnreadable ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-tools__stored", "data-testid": "identity-tool-entries-unread:".concat(unit.id), children: TOOL_ENTRIES_UNREADABLE }) : null,
-                unit.entries.length ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+                  /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__option-name", children: option.label }),
+                  /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__option-hint", children: option.offered ? option.hint : option.why })
+                ] }, option.value)) }) : control.why ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-tools__stored", "data-testid": "identity-tool-why:".concat(unit.id), children: control.why }) : null,
+                unsaved ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-tools__unsaved", "data-testid": "identity-tool-unsaved:".concat(unit.id), children: toolChoiceUnsavedNote(section, chosen, held) }) : null,
+                unit.entriesUnreadable ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-tools__stored", "data-testid": "identity-tool-entries-unread:".concat(unit.id), children: TOOL_ENTRIES_UNREADABLE }) : null,
+                unit.entries.length ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
                   ToolEntries,
                   {
                     section,
@@ -93578,9 +93958,9 @@ function AgentToolsField({
                     onJump: setJump
                   }
                 ) : null,
-                rowError ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-form__error", role: "alert", "data-testid": "identity-tool-error:".concat(unit.id), children: rowError.sentence }),
-                  rowError.detail ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-refusal__gateway", children: rowError.detail }) }) : null
+                rowError ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__error", role: "alert", "data-testid": "identity-tool-error:".concat(unit.id), children: rowError.sentence }),
+                  rowError.detail ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", children: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-refusal__gateway", children: rowError.detail }) }) : null
                 ] }) : null
               ]
             },
@@ -93588,7 +93968,7 @@ function AgentToolsField({
           );
         }) }),
         resetWithMove ? null : reset,
-        /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
           TechnicalDetails,
           {
             summary: "Details",
@@ -93605,22 +93985,22 @@ function AgentToolsField({
         )
       ] }) : read2.other ? (
         // An answer, and not the one asked for: nothing of it is shown, and it is not said as a read that failed.
-        /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Notice, { tone: "warn", role: "status", testId: "identity-tools-other-profile", children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { children: TOOLS_OF_ANOTHER_PROFILE }) })
+        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Notice, { tone: "warn", role: "status", testId: "identity-tools-other-profile", children: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { children: TOOLS_OF_ANOTHER_PROFILE }) })
       ) : result?.kind === "refused" ? (
         // An answered refusal is an answer: it is not said as a read that failed.
-        /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(Notice, { tone: "warn", role: "status", testId: "identity-tools-refused", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { "data-testid": "identity-tools-refused-sentence", "data-origin": result.refusal.origin ?? "family", children: refusedReadWords(result.refusal, words3) }),
-          refusalDetail(result.refusal) ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", testId: "identity-tools-refusal-details", children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-refusal__gateway", children: refusalDetail(result.refusal) }) }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(Notice, { tone: "warn", role: "status", testId: "identity-tools-refused", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { "data-testid": "identity-tools-refused-sentence", "data-origin": result.refusal.origin ?? "family", children: refusedReadWords(result.refusal, words3) }),
+          refusalDetail(result.refusal) ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", testId: "identity-tools-refusal-details", children: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-refusal__gateway", children: refusalDetail(result.refusal) }) }) : null
         ] })
       ) : (
         // No answer the console can read: the call was lost, or it answered no units.
-        /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Notice, { tone: "warn", role: "status", testId: "identity-tools-unread", children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { children: toolsUnreadableWords(asked) }) })
+        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Notice, { tone: "warn", role: "status", testId: "identity-tools-unread", children: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { children: toolsUnreadableWords(asked) }) })
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("div", { className: "cc-btn-row", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Button, { size: "sm", variant: "ghost", onClick: ask, "data-testid": "identity-tools-reread", children: "Read the tools again" }),
-        onReloadAgent && section?.state.mode === "read_only" && section.state.cause === "not_one_revision" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(Button, { size: "sm", variant: "ghost", onClick: onReloadAgent, "data-testid": "identity-tools-reload-agent", children: "Read the agent again" }) : null
+      /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "cc-btn-row", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", variant: "ghost", onClick: ask, "data-testid": "identity-tools-reread", children: "Read the tools again" }),
+        onReloadAgent && section?.state.mode === "read_only" && section.state.cause === "not_one_revision" ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", variant: "ghost", onClick: onReloadAgent, "data-testid": "identity-tools-reload-agent", children: "Read the agent again" }) : null
       ] }),
-      onReloadAgent && section?.state.mode === "read_only" && section.state.cause === "not_one_revision" ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-form__hint", "data-testid": "identity-tools-reload-says", children: "Reading the agent again replaces what you changed in this form, your tool choices included, with what the agent's record holds." }) : null
+      onReloadAgent && section?.state.mode === "read_only" && section.state.cause === "not_one_revision" ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__hint", "data-testid": "identity-tools-reload-says", children: "Reading the agent again replaces what you changed in this form, your tool choices included, with what the agent's record holds." }) : null
     ] })
   ] });
 }
@@ -93628,7 +94008,7 @@ var ENTRIES_PER_PAGE = 12;
 function ToolFinder({ section, held, onJump }) {
   const { units } = section.tools;
   const total = units.reduce((sum, unit) => sum + unit.entries.length, 0);
-  const choices = import_react104.default.useCallback(() => units.flatMap((unit) => {
+  const choices = import_react105.default.useCallback(() => units.flatMap((unit) => {
     const family = toolUnitTitle(unit);
     return unit.entries.map((entry) => {
       const { title, nameDetail, label: label2, control, unsaved } = toolEntryShown(section, held, entry);
@@ -93644,13 +94024,13 @@ function ToolFinder({ section, held, onJump }) {
     });
   }).sort((a2, b2) => a2.rank - b2.rank), [section, units, held]);
   if (total <= ENTRIES_PER_PAGE) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("div", { className: "identity-tools__find", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("span", { children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "identity-tools__find", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { children: [
       plural(total, "tool"),
       " \xB7 ",
       plural(units.length, "family", "families")
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
       SearchPicker,
       {
         label: "Find a tool",
@@ -93673,9 +94053,9 @@ function ToolFinder({ section, held, onJump }) {
 function ToolEntries({ section, unit, held, error: error48, onDraft, jump, onJump }) {
   const title = toolUnitTitle(unit);
   const { entries } = unit;
-  const target2 = import_react104.default.useRef(null);
+  const target2 = import_react105.default.useRef(null);
   const problem = error48?.tool ? entries.findIndex((entry) => entry.name === error48.tool) : -1;
-  const [position3, setPosition] = import_react104.default.useState(() => {
+  const [position3, setPosition] = import_react105.default.useState(() => {
     const first = entries.findIndex((entry) => entry.add.allowed || entry.stored === "add" || toolAddedIn(held, entry));
     return {
       open: first >= 0,
@@ -93693,7 +94073,7 @@ function ToolEntries({ section, unit, held, error: error48, onDraft, jump, onJum
       problem
     });
   }
-  import_react104.default.useLayoutEffect(() => {
+  import_react105.default.useLayoutEffect(() => {
     const row = target2.current;
     if (!jump || !row) return;
     row.focus({ preventScroll: true });
@@ -93712,8 +94092,8 @@ function ToolEntries({ section, unit, held, error: error48, onDraft, jump, onJum
   const range = pageRange(entries.length, ENTRIES_PER_PAGE, position3.page);
   const visible = position3.open || range.total === 1 ? entries.slice(range.start, range.end) : [];
   const hiddenProblem = problem >= 0 && (!position3.open || problem < range.start || problem >= range.end);
-  return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
       "details",
       {
         className: "identity-tools__entries",
@@ -93724,7 +94104,7 @@ function ToolEntries({ section, unit, held, error: error48, onDraft, jump, onJum
           setPosition((previous3) => previous3.open === open ? previous3 : { ...previous3, open });
         },
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
             "summary",
             {
               className: "identity-tools__entries-summary",
@@ -93735,12 +94115,12 @@ function ToolEntries({ section, unit, held, error: error48, onDraft, jump, onJum
               children: toolEntriesSummary(held, unit)
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(RangePager, { label: title, range, onChange: (page) => setPosition((previous3) => ({ ...previous3, page })) }),
-          /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("ul", { className: "identity-tools__entry-rows", "aria-label": "".concat(title, ": its tools one by one"), children: visible.map((entry) => {
+          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(RangePager, { label: title, range, onChange: (page) => setPosition((previous3) => ({ ...previous3, page })) }),
+          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("ul", { className: "identity-tools__entry-rows", "aria-label": "".concat(title, ": its tools one by one"), children: visible.map((entry) => {
             const row = toolEntryShown(section, held, entry);
             const control = row.control;
             const entryError = error48?.tool === entry.name ? error48 : null;
-            return /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(
+            return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
               "li",
               {
                 className: "identity-tools__entry",
@@ -93750,13 +94130,13 @@ function ToolEntries({ section, unit, held, error: error48, onDraft, jump, onJum
                 "data-mark": row.mark,
                 "data-invalid": entryError ? "true" : void 0,
                 children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)("span", { className: "identity-tools__head", children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-tools__entry-title", children: row.title }),
-                    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(StatusPill, { tone: TONE[row.tone] ?? "neutral", variant: "quiet", testId: "identity-tool-entry-state", children: row.label })
+                  /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "identity-tools__head", children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-tools__entry-title", children: row.title }),
+                    /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(StatusPill, { tone: TONE[row.tone] ?? "neutral", variant: "quiet", testId: "identity-tool-entry-state", children: row.label })
                   ] }),
-                  row.description ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-tools__hint", children: row.description }) : null,
-                  row.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-tools__line", children: line }, index3)),
-                  row.verdicts.map((verdict) => /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+                  row.description ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-tools__hint", children: row.description }) : null,
+                  row.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-tools__line", children: line }, index3)),
+                  row.verdicts.map((verdict) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
                     "span",
                     {
                       className: "identity-tools__line",
@@ -93768,7 +94148,7 @@ function ToolEntries({ section, unit, held, error: error48, onDraft, jump, onJum
                     },
                     verdict.action
                   )),
-                  control ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("div", { className: "cc-btn-row", children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(
+                  control ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("div", { className: "cc-btn-row", children: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
                     Button,
                     {
                       size: "sm",
@@ -93779,12 +94159,12 @@ function ToolEntries({ section, unit, held, error: error48, onDraft, jump, onJum
                       children: control.label
                     }
                   ) }) : null,
-                  row.unsaved ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-tools__unsaved", "data-testid": "identity-tool-entry-unsaved:".concat(entry.name), children: row.unsaved }) : null,
-                  entryError ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(import_jsx_runtime131.Fragment, { children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-form__error", role: "alert", "data-testid": "identity-tool-entry-error:".concat(entry.name), children: entryError.sentence }),
-                    entryError.detail ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", children: /* @__PURE__ */ (0, import_jsx_runtime131.jsx)("span", { className: "identity-refusal__gateway", children: entryError.detail }) }) : null
+                  row.unsaved ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-tools__unsaved", "data-testid": "identity-tool-entry-unsaved:".concat(entry.name), children: row.unsaved }) : null,
+                  entryError ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__error", role: "alert", "data-testid": "identity-tool-entry-error:".concat(entry.name), children: entryError.sentence }),
+                    entryError.detail ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", children: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-refusal__gateway", children: entryError.detail }) }) : null
                   ] }) : null,
-                  row.nameDetail ? /* @__PURE__ */ (0, import_jsx_runtime131.jsx)(TechnicalId, { value: row.nameDetail, label: "Tool name", copy: false, className: "identity-tools__entry-name" }) : null
+                  row.nameDetail ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(TechnicalId, { value: row.nameDetail, label: "Tool name", copy: false, className: "identity-tools__entry-name" }) : null
                 ]
               },
               entry.name
@@ -93793,7 +94173,7 @@ function ToolEntries({ section, unit, held, error: error48, onDraft, jump, onJum
         ]
       }
     ),
-    hiddenProblem ? /* @__PURE__ */ (0, import_jsx_runtime131.jsxs)(Button, { className: "identity-tools__review", size: "sm", onClick: () => onJump({ unit, name: entries[problem].name }), children: [
+    hiddenProblem ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(Button, { className: "identity-tools__review", size: "sm", onClick: () => onJump({ unit, name: entries[problem].name }), children: [
       "Review ",
       entries[problem].title
     ] }) : null
@@ -93801,7 +94181,7 @@ function ToolEntries({ section, unit, held, error: error48, onDraft, jump, onJum
 }
 
 // src/panels/IdentityChangePanels.tsx
-var import_jsx_runtime132 = require("react/jsx-runtime");
+var import_jsx_runtime133 = require("react/jsx-runtime");
 function saidOf(refusal) {
   const detail = refusalDetail(refusal);
   return { sentence: refusalSentence(refusal), ...detail ? { detail } : {} };
@@ -93814,12 +94194,12 @@ function readFailure(error48) {
 }
 function RefusalDetails({ detail }) {
   if (!detail) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", testId: "identity-refusal-details", children: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-refusal__gateway", children: detail }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(TechnicalDetails, { summary: "Details", inline: false, copyAll: false, showCount: false, className: "identity-refusal__details", testId: "identity-refusal-details", children: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-refusal__gateway", children: detail }) });
 }
 function useFieldErrorFocus(errors, toolsError) {
-  const ref = import_react105.default.useRef(null);
+  const ref = import_react106.default.useRef(null);
   const problem = toolsError ?? Object.values(errors).find(Boolean);
-  import_react105.default.useLayoutEffect(() => {
+  import_react106.default.useLayoutEffect(() => {
     const form = ref.current;
     if (!form || !problem) return;
     const { activeElement, body } = form.ownerDocument;
@@ -93842,30 +94222,30 @@ function Field({
   required: required2,
   children
 }) {
-  const inputId = import_react105.default.useId();
+  const inputId = import_react106.default.useId();
   const errorId = inputId + "-error";
   const hintId = inputId + "-hint";
   const describedBy = [error48 && errorId, hint && hintId].filter(Boolean).join(" ") || void 0;
   const group = ["profile", "peers", "addressability", "runtime_mode", "labels"].includes(field);
-  return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "identity-form__field", "data-field": field, "data-invalid": error48 ? "true" : void 0, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "identity-form__label", children: [
-      group ? label2 : /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("label", { htmlFor: inputId, children: label2 }),
-      required2 && /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__required", children: "Required" })
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "identity-form__field", "data-field": field, "data-invalid": error48 ? "true" : void 0, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { className: "identity-form__label", children: [
+      group ? label2 : /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("label", { htmlFor: inputId, children: label2 }),
+      required2 && /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-form__required", children: "Required" })
     ] }),
     children({ inputId, describedBy, invalid: Boolean(error48) }),
-    hint ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { id: hintId, className: "identity-form__hint", children: hint }) : null,
-    error48 ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__error", id: errorId, role: "alert", "data-testid": "identity-field-error:".concat(field), children: error48.sentence }),
-      /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(RefusalDetails, { detail: error48.detail })
+    hint ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { id: hintId, className: "identity-form__hint", children: hint }) : null,
+    error48 ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-form__error", id: errorId, role: "alert", "data-testid": "identity-field-error:".concat(field), children: error48.sentence }),
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(RefusalDetails, { detail: error48.detail })
     ] }) : null
   ] });
 }
 var VERDICT_TONE = { ok: "ok", warn: "warn", crit: "crit", neutral: "neutral" };
 function Verdict({ entry }) {
   const words3 = verdictWords(entry);
-  return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(StatusPill, { tone: VERDICT_TONE[words3.tone], variant: "quiet", children: words3.label }),
-    words3.detail.length ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__verdict-detail", children: words3.detail.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { children: line }, index3)) }) : null
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(StatusPill, { tone: VERDICT_TONE[words3.tone], variant: "quiet", children: words3.label }),
+    words3.detail.length ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-form__verdict-detail", children: words3.detail.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { children: line }, index3)) }) : null
   ] });
 }
 function ProfilePicker({
@@ -93876,13 +94256,13 @@ function ProfilePicker({
   invalid: invalid2,
   verdicts = true
 }) {
-  const name2 = import_react105.default.useId();
+  const name2 = import_react106.default.useId();
   const listed2 = directory.profiles.some((entry) => entry.profile === value) || !value ? directory.profiles : [{ profile: value, verdict: "", lines: [] }, ...directory.profiles];
-  return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "identity-form__options", role: "radiogroup", "aria-label": "Profile", "aria-required": verdicts || void 0, "aria-describedby": describedBy, "aria-invalid": invalid2 || void 0, "data-testid": "identity-field:profile", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "identity-form__options", role: "radiogroup", "aria-label": "Profile", "aria-required": verdicts || void 0, "aria-describedby": describedBy, "aria-invalid": invalid2 || void 0, "data-testid": "identity-field:profile", children: [
     listed2.map((entry) => {
       const pickable = !verdicts || verdictWords(entry).pickable;
-      return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("label", { className: cx("identity-form__option", !pickable && "is-refused"), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("label", { className: cx("identity-form__option", !pickable && "is-refused"), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
           "input",
           {
             type: "radio",
@@ -93894,19 +94274,19 @@ function ProfilePicker({
             "data-testid": "identity-profile:".concat(entry.profile)
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__option-name", children: humanizeEnum(entry.profile) }),
-        verdicts && entry.verdict ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Verdict, { entry }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-form__option-name", children: humanizeEnum(entry.profile) }),
+        verdicts && entry.verdict ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Verdict, { entry }) : null
       ] }, entry.profile);
     }),
-    listed2.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__hint", children: "This team lists no profile." }) : null
+    listed2.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-form__hint", children: "This team lists no profile." }) : null
   ] });
 }
 function NoPickableProfileNotice({ directory }) {
   const words3 = noPickableProfileWords(directory);
   if (!words3) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(Notice, { tone: "warn", role: "status", testId: "identity-no-profile", className: "identity-notice", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-notice__title", children: words3.title }),
-    words3.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-notice__line", children: line }, index3))
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(Notice, { tone: "warn", role: "status", testId: "identity-no-profile", className: "identity-notice", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-notice__title", children: words3.title }),
+    words3.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-notice__line", children: line }, index3))
   ] });
 }
 function SettingPicker({
@@ -93918,9 +94298,9 @@ function SettingPicker({
   describedBy,
   invalid: invalid2
 }) {
-  const name2 = import_react105.default.useId();
-  return /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("div", { className: "identity-form__options", role: "radiogroup", "aria-label": label2, "aria-describedby": describedBy, "aria-invalid": invalid2 || void 0, children: choices.map((choice) => /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("label", { className: "identity-form__option", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+  const name2 = import_react106.default.useId();
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("div", { className: "identity-form__options", role: "radiogroup", "aria-label": label2, "aria-describedby": describedBy, "aria-invalid": invalid2 || void 0, children: choices.map((choice) => /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("label", { className: "identity-form__option", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
       "input",
       {
         type: "radio",
@@ -93931,8 +94311,8 @@ function SettingPicker({
         "data-testid": "".concat(testIdPrefix, ":").concat(choice.value || "profile")
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__option-name", children: choice.label }),
-    /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__option-hint", children: choice.hint })
+    /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-form__option-name", children: choice.label }),
+    /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-form__option-hint", children: choice.hint })
   ] }, choice.value)) });
 }
 function PeerPicker({
@@ -93945,12 +94325,12 @@ function PeerPicker({
   const listed2 = directory.peers.filter((peer) => peer.name !== exclude);
   const unlisted = value.filter((peer) => !listed2.some((entry) => entry.name === peer));
   const toggle2 = (peer, checked) => onChange(checked ? [...value, peer] : value.filter((entry) => entry !== peer));
-  return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "identity-form__options", role: "group", "aria-label": "Peers", "aria-describedby": describedBy, "data-testid": "identity-field:peers", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "identity-form__options", role: "group", "aria-label": "Peers", "aria-describedby": describedBy, "data-testid": "identity-field:peers", children: [
     listed2.map((peer) => {
       const words3 = verdictWords(peer);
       const checked = value.includes(peer.name);
-      return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("label", { className: cx("identity-form__option", !words3.pickable && "is-refused"), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("label", { className: cx("identity-form__option", !words3.pickable && "is-refused"), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
           "input",
           {
             type: "checkbox",
@@ -93960,16 +94340,16 @@ function PeerPicker({
             "data-testid": "identity-peer:".concat(peer.name)
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__option-name", title: peer.name, children: agentShownName(peer) }),
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__option-meta", children: humanizeEnum(peer.profile) }),
-        peer.verdict !== "allowed" ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Verdict, { entry: peer }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-form__option-name", title: peer.name, children: agentShownName(peer) }),
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-form__option-meta", children: humanizeEnum(peer.profile) }),
+        peer.verdict !== "allowed" ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Verdict, { entry: peer }) : null
       ] }, peer.name);
     }),
-    unlisted.map((peer) => /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("label", { className: "identity-form__option", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("input", { type: "checkbox", checked: true, onChange: () => toggle2(peer, false), "data-testid": "identity-peer:".concat(peer) }),
-      /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__option-name", children: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(AgentName, { id: peer }) })
+    unlisted.map((peer) => /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("label", { className: "identity-form__option", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("input", { type: "checkbox", checked: true, onChange: () => toggle2(peer, false), "data-testid": "identity-peer:".concat(peer) }),
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-form__option-name", children: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(AgentName, { id: peer }) })
     ] }, peer)),
-    listed2.length + unlisted.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__hint", children: "No other agent to connect to yet." }) : null
+    listed2.length + unlisted.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-form__hint", children: "No other agent to connect to yet." }) : null
   ] });
 }
 function IdentityResultNotice({
@@ -93985,65 +94365,65 @@ function IdentityResultNotice({
   savedReading
 }) {
   if (result.kind === "note") {
-    return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(Notice, { tone: result.alert ? "crit" : "neutral", role: result.alert ? "alert" : "status", testId: "identity-notice", className: "identity-notice", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { "data-outcome": result.alert ? "unread" : "note", className: "identity-notice__title", children: result.message }),
-      /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(RefusalDetails, { detail: result.detail })
+    return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(Notice, { tone: result.alert ? "crit" : "neutral", role: result.alert ? "alert" : "status", testId: "identity-notice", className: "identity-notice", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { "data-outcome": result.alert ? "unread" : "note", className: "identity-notice__title", children: result.message }),
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(RefusalDetails, { detail: result.detail })
     ] });
   }
   if (result.kind === "withdrawn") {
-    return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(Notice, { tone: "neutral", role: "status", testId: "identity-notice", className: "identity-notice", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { "data-outcome": "withdrawn", className: "identity-notice__title", children: "The request is withdrawn" }),
-      /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-notice__line", children: "Nothing changed." })
+    return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(Notice, { tone: "neutral", role: "status", testId: "identity-notice", className: "identity-notice", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { "data-outcome": "withdrawn", className: "identity-notice__title", children: "The request is withdrawn" }),
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-notice__line", children: "Nothing changed." })
     ] });
   }
   if (result.kind === "settled") {
     const ended = result.refusal ? endedRequestWords(result.refusal) : null;
     if (result.refusal && ended) {
-      return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(Notice, { tone: VERDICT_TONE[ended.tone], role: ended.alert ? "alert" : "status", testId: "identity-notice", className: "identity-notice", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { "data-outcome": ended.state, className: "identity-notice__title", children: ended.title }),
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-notice__line", children: ended.line }),
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(RefusalDetails, { detail: refusalDetail(result.refusal) })
+      return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(Notice, { tone: VERDICT_TONE[ended.tone], role: ended.alert ? "alert" : "status", testId: "identity-notice", className: "identity-notice", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { "data-outcome": ended.state, className: "identity-notice__title", children: ended.title }),
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-notice__line", children: ended.line }),
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(RefusalDetails, { detail: refusalDetail(result.refusal) })
       ] });
     }
-    return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(Notice, { tone: "neutral", role: "status", testId: "identity-notice", className: "identity-notice", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { "data-outcome": "settled", className: "identity-notice__title", children: "The request is no longer waiting for approval" }),
-      /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-notice__line", children: "The roster shows the team as it is now." })
+    return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(Notice, { tone: "neutral", role: "status", testId: "identity-notice", className: "identity-notice", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { "data-outcome": "settled", className: "identity-notice__title", children: "The request is no longer waiting for approval" }),
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-notice__line", children: "The roster shows the team as it is now." })
     ] });
   }
   if (result.kind === "failed") {
-    return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(
       Notice,
       {
         tone: "warn",
         role: "alert",
         testId: "identity-notice",
         className: "identity-notice",
-        action: onRetry ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", disabled: busy, onClick: onRetry, "data-testid": "identity-retry", children: "Try again" }) : void 0,
+        action: onRetry ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { size: "sm", disabled: busy, onClick: onRetry, "data-testid": "identity-retry", children: "Try again" }) : void 0,
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { "data-outcome": "failed", className: "identity-notice__title", children: "The console got no answer" }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "identity-notice__line", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { "data-outcome": "failed", className: "identity-notice__title", children: "The console got no answer" }),
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { className: "identity-notice__line", children: [
             "The change may or may not have been made.",
             " ",
             onRetry ? "Trying again sends the same request, so nothing is done twice." : "Check the roster before submitting a new request."
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-notice__line identity-notice__line--quiet", children: result.message })
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-notice__line identity-notice__line--quiet", children: result.message })
         ]
       }
     );
   }
   if (result.kind === "refused") {
     const stale = result.refusal.kind === "stale_spec";
-    return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(
       Notice,
       {
         tone: "crit",
         role: "alert",
         testId: "identity-notice",
         className: "identity-notice",
-        action: result.refusal.retryable && onRetry ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", disabled: busy, onClick: onRetry, "data-testid": "identity-retry", children: "Try again" }) : stale && onReload ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", disabled: busy, onClick: onReload, "data-testid": "identity-reload", children: "Read it again" }) : void 0,
+        action: result.refusal.retryable && onRetry ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { size: "sm", disabled: busy, onClick: onRetry, "data-testid": "identity-retry", children: "Try again" }) : stale && onReload ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { size: "sm", disabled: busy, onClick: onReload, "data-testid": "identity-reload", children: "Read it again" }) : void 0,
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { "data-outcome": "refused", className: "identity-notice__title", children: refusedAs ?? refusalSentence(result.refusal) }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(RefusalDetails, { detail: refusalDetail(result.refusal) })
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { "data-outcome": "refused", className: "identity-notice__title", children: refusedAs ?? refusalSentence(result.refusal) }),
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(RefusalDetails, { detail: refusalDetail(result.refusal) })
         ]
       }
     );
@@ -94053,27 +94433,27 @@ function IdentityResultNotice({
   const pending = outcome.outcome === "pending_decision";
   const followAgain = schedulesOweRetry(outcome) && onRetry;
   const scheduleIds = "agents" in outcome ? outcome.agents.flatMap((agent) => agent.schedules?.schedules ?? []).map((schedule) => schedule.scheduleId) : [];
-  return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(
     Notice,
     {
       tone: VERDICT_TONE[words3.tone],
       role: "status",
       testId: "identity-notice",
       className: "identity-notice",
-      action: pending && onWithdraw ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", disabled: busy, onClick: onWithdraw, "data-testid": "identity-withdraw", children: "Withdraw request" }) : followAgain ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", disabled: busy, onClick: onRetry, "data-testid": "identity-retry", children: "Try again" }) : void 0,
+      action: pending && onWithdraw ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { size: "sm", disabled: busy, onClick: onWithdraw, "data-testid": "identity-withdraw", children: "Withdraw request" }) : followAgain ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { size: "sm", disabled: busy, onClick: onRetry, "data-testid": "identity-retry", children: "Try again" }) : void 0,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { "data-outcome": outcome.outcome, className: "identity-notice__title", children: words3.title }),
-        words3.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-notice__line", children: line }, index3)),
-        outcome.outcome === "done" || outcome.outcome === "pending_preparation" ? (savedLines ?? []).map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-notice__line", "data-testid": "identity-notice-saved", children: line }, index3)) : null,
-        outcome.outcome === "done" && savedReading ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-notice__line identity-notice__line--quiet", "data-testid": "identity-notice-saved-reading", children: savedReading }) : null,
-        pending ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "identity-notice__line", "data-testid": "identity-deadline", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { "data-outcome": outcome.outcome, className: "identity-notice__title", children: words3.title }),
+        words3.lines.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-notice__line", children: line }, index3)),
+        outcome.outcome === "done" || outcome.outcome === "pending_preparation" ? (savedLines ?? []).map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-notice__line", "data-testid": "identity-notice-saved", children: line }, index3)) : null,
+        outcome.outcome === "done" && savedReading ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-notice__line identity-notice__line--quiet", "data-testid": "identity-notice-saved-reading", children: savedReading }) : null,
+        pending ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { className: "identity-notice__line", "data-testid": "identity-deadline", children: [
           "It is waiting for approval until ",
           formatAbsoluteTime(outcome.deadlineMs),
           " (",
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Countdown, { to: outcome.deadlineMs }),
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Countdown, { to: outcome.deadlineMs }),
           ")."
         ] }) : null,
-        "operationId" in outcome && outcome.operationId ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+        "operationId" in outcome && outcome.operationId ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
           TechnicalDetails,
           {
             className: "identity-notice__tech",
@@ -94089,12 +94469,12 @@ function IdentityResultNotice({
   );
 }
 function useChangeSender(api, change, name2) {
-  const slot = import_react105.default.useRef(null);
-  const first = import_react105.default.useRef(null);
-  const [busy, setBusy] = import_react105.default.useState(false);
-  const [result, setResult] = import_react105.default.useState(null);
-  const alive = import_react105.default.useRef(true);
-  import_react105.default.useEffect(() => {
+  const slot = import_react106.default.useRef(null);
+  const first = import_react106.default.useRef(null);
+  const [busy, setBusy] = import_react106.default.useState(false);
+  const [result, setResult] = import_react106.default.useState(null);
+  const alive = import_react106.default.useRef(true);
+  import_react106.default.useEffect(() => {
     alive.current = true;
     return () => {
       alive.current = false;
@@ -94131,8 +94511,8 @@ function useChangeSender(api, change, name2) {
   const requestId = slot.current?.requestId;
   const listed2 = api.pending.some((entry) => entry.requestId === requestId);
   const endedAs = api.ended.find((entry) => entry.requestId === requestId)?.refusal;
-  const wasListed = import_react105.default.useRef(false);
-  import_react105.default.useEffect(() => {
+  const wasListed = import_react106.default.useRef(false);
+  import_react106.default.useEffect(() => {
     if (!waiting) {
       wasListed.current = false;
     } else if (listed2) {
@@ -94145,16 +94525,16 @@ function useChangeSender(api, change, name2) {
   return { busy, result, setResult, send, withdraw };
 }
 function GroupField({ value, onChange, error: error48, hostGroup }) {
-  const listId = import_react105.default.useId();
-  return /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+  const listId = import_react106.default.useId();
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
     Field,
     {
       field: "group",
       label: "Group",
       hint: hostGroup ? "The host's console_group label (\"".concat(hostGroup, '") takes precedence. This display setting leaves labels and permissions unchanged.') : "Choose a section, type a name, or leave blank for the default. Host grouping rules take precedence. This display setting leaves labels and permissions unchanged.",
       error: error48,
-      children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+      children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
           "input",
           {
             className: "cc-input",
@@ -94169,7 +94549,7 @@ function GroupField({ value, onChange, error: error48, hostGroup }) {
             "data-testid": "identity-field:group"
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("datalist", { id: listId, children: AGENT_BUCKET_ORDER.map((section) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("option", { value: section }, section)) })
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("datalist", { id: listId, children: AGENT_BUCKET_ORDER.map((section) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("option", { value: section }, section)) })
       ] })
     }
   );
@@ -94185,11 +94565,11 @@ function keepsForm(result) {
   return result === null || result.kind === "refused" || result.kind === "failed" || result.kind === "note";
 }
 function useDirectory(api, about) {
-  const [directory, setDirectory] = import_react105.default.useState(null);
-  const [error48, setError] = import_react105.default.useState(null);
-  const load = import_react105.default.useRef(api.loadDirectory);
+  const [directory, setDirectory] = import_react106.default.useState(null);
+  const [error48, setError] = import_react106.default.useState(null);
+  const load = import_react106.default.useRef(api.loadDirectory);
   load.current = api.loadDirectory;
-  import_react105.default.useEffect(() => {
+  import_react106.default.useEffect(() => {
     let active = true;
     (about ? load.current(about) : load.current()).then(
       (value) => {
@@ -94206,26 +94586,26 @@ function useDirectory(api, about) {
   return { directory, error: error48 };
 }
 function NewAgentForm({ api, onClose }) {
-  const [draft, setDraft] = import_react105.default.useState(EMPTY_NEW_AGENT_DRAFT);
-  const [errors, setErrors] = import_react105.default.useState({});
-  const [preview3, setPreview] = import_react105.default.useState(null);
-  const previewVersion = import_react105.default.useRef(0);
-  const clearPreview = import_react105.default.useCallback(() => {
+  const [draft, setDraft] = import_react106.default.useState(EMPTY_NEW_AGENT_DRAFT);
+  const [errors, setErrors] = import_react106.default.useState({});
+  const [preview3, setPreview] = import_react106.default.useState(null);
+  const previewVersion = import_react106.default.useRef(0);
+  const clearPreview = import_react106.default.useCallback(() => {
     previewVersion.current += 1;
     setPreview(null);
   }, []);
-  const [toolsDraft, setToolsDraft] = import_react105.default.useState(null);
-  const toolsSectionNow = import_react105.default.useRef(null);
-  const setToolsSection = import_react105.default.useCallback((section) => {
+  const [toolsDraft, setToolsDraft] = import_react106.default.useState(null);
+  const toolsSectionNow = import_react106.default.useRef(null);
+  const setToolsSection = import_react106.default.useCallback((section) => {
     if (toolsSectionNow.current !== section) clearPreview();
     toolsSectionNow.current = section;
   }, [clearPreview]);
-  const [toolsError, setToolsError] = import_react105.default.useState(null);
-  const toolsField = import_react105.default.useRef(null);
-  const [toolsDropped, setToolsDropped] = import_react105.default.useState(false);
-  const [toolsVisit, setToolsVisit] = import_react105.default.useState(0);
-  const [toolsSaid, setToolsSaid] = import_react105.default.useState({ stored: null, reading: false, refusedAs: null });
-  const loadRecord = import_react105.default.useRef(api.loadRecord);
+  const [toolsError, setToolsError] = import_react106.default.useState(null);
+  const toolsField = import_react106.default.useRef(null);
+  const [toolsDropped, setToolsDropped] = import_react106.default.useState(false);
+  const [toolsVisit, setToolsVisit] = import_react106.default.useState(0);
+  const [toolsSaid, setToolsSaid] = import_react106.default.useState({ stored: null, reading: false, refusedAs: null });
+  const loadRecord = import_react106.default.useRef(api.loadRecord);
   loadRecord.current = api.loadRecord;
   const { directory, error: directoryError } = useDirectory(api);
   const selected = directory?.profiles.find((entry) => entry.profile === draft.profile && verdictWords(entry).pickable);
@@ -94233,7 +94613,7 @@ function NewAgentForm({ api, onClose }) {
   const complete2 = Boolean(draft.name.trim() && selected && (!draft.model || choices.includes(draft.model)));
   const shownName = draft.displayName.trim() || draft.name.trim();
   const sender2 = useChangeSender(api, "create", shownName);
-  const [submitted, setSubmitted] = import_react105.default.useState(null);
+  const [submitted, setSubmitted] = import_react106.default.useState(null);
   const canRetry = submitted?.draft === draft && submitted.tools === toolsDraft;
   const set3 = (key, field, value) => {
     if (sender2.busy) return;
@@ -94321,7 +94701,7 @@ function NewAgentForm({ api, onClose }) {
   };
   const planned = preview3 && preview3 !== "loading" && preview3.kind === "plan" ? planWords(preview3.plan) : null;
   const formRef = useFieldErrorFocus(errors, toolsError);
-  return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(
     "form",
     {
       ref: formRef,
@@ -94333,21 +94713,21 @@ function NewAgentForm({ api, onClose }) {
         void submit();
       },
       children: [
-        open ? directoryError ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(Notice, { tone: "crit", role: "alert", testId: "identity-directory-error", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-notice__title", children: "The team's profiles could not be read." }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-notice__line", children: directoryError.sentence }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(RefusalDetails, { detail: directoryError.detail })
-        ] }) : !directory ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(LoadingState, { label: "Loading the team's profiles", rows: 3 }) : /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("fieldset", { className: "identity-form__inputs", disabled: sender2.busy, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(NoPickableProfileNotice, { directory }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Field, { field: "profile", label: "Profile", required: true, hint: "The profile gives the agent its default model, tools and skills.", error: errors.profile, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(ProfilePicker, { directory, value: draft.profile, onChange: chooseProfile, ...ids }) }),
-          selected ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+        open ? directoryError ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(Notice, { tone: "crit", role: "alert", testId: "identity-directory-error", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-notice__title", children: "The team's profiles could not be read." }),
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-notice__line", children: directoryError.sentence }),
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(RefusalDetails, { detail: directoryError.detail })
+        ] }) : !directory ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(LoadingState, { label: "Loading the team's profiles", rows: 3 }) : /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("fieldset", { className: "identity-form__inputs", disabled: sender2.busy, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(NoPickableProfileNotice, { directory }),
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Field, { field: "profile", label: "Profile", required: true, hint: "The profile gives the agent its default model, tools and skills.", error: errors.profile, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(ProfilePicker, { directory, value: draft.profile, onChange: chooseProfile, ...ids }) }),
+          selected ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
             Field,
             {
               field: "model",
               label: "Model",
               error: errors.model,
               hint: choices.length ? "Applies only to this agent. Choosing another profile resets the model." : void 0,
-              children: (ids) => choices.length ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
+              children: (ids) => choices.length ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(
                 "select",
                 {
                   className: "cc-input",
@@ -94361,14 +94741,14 @@ function NewAgentForm({ api, onClose }) {
                     if (id === "" || choices.includes(id)) set3("model", "model", id);
                   },
                   children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("option", { value: "", children: selected.model ? "Use profile default (".concat(selected.model, ")") : "Use profile default" }),
-                    choices.map((id) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("option", { value: id, children: id }, id))
+                    /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("option", { value: "", children: selected.model ? "Use profile default (".concat(selected.model, ")") : "Use profile default" }),
+                    choices.map((id) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("option", { value: id, children: id }, id))
                   ]
                 }
-              ) : /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("output", { id: ids.inputId, "aria-describedby": ids.describedBy, children: selected.model ? "Profile default: ".concat(selected.model) : "Uses the profile default" })
+              ) : /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("output", { id: ids.inputId, "aria-describedby": ids.describedBy, children: selected.model ? "Profile default: ".concat(selected.model) : "Uses the profile default" })
             }
           ) : null,
-          api.loadTools ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+          api.loadTools ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
             AgentToolsField,
             {
               loadTools: api.loadTools,
@@ -94387,7 +94767,7 @@ function NewAgentForm({ api, onClose }) {
               handle: toolsField
             }
           ) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Field, { field: "name", label: "Name", required: true, hint: "How the agent is addressed. It cannot be changed later, and a removed agent's name is never free again.", error: errors.name, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Field, { field: "name", label: "Name", required: true, hint: "How the agent is addressed. It cannot be changed later, and a removed agent's name is never free again.", error: errors.name, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
             "input",
             {
               className: "cc-input",
@@ -94403,7 +94783,7 @@ function NewAgentForm({ api, onClose }) {
               "data-testid": "identity-field:name"
             }
           ) }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Field, { field: "display_name", label: "Display name", hint: "Optional. What people see; you can change it later.", error: errors.display_name, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Field, { field: "display_name", label: "Display name", hint: "Optional. What people see; you can change it later.", error: errors.display_name, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
             "input",
             {
               className: "cc-input",
@@ -94416,8 +94796,8 @@ function NewAgentForm({ api, onClose }) {
               "data-testid": "identity-field:display_name"
             }
           ) }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(GroupField, { value: draft.group ?? "", onChange: (value) => set3("group", "group", value), error: errors.group }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Field, { field: "instructions", label: "Instructions", hint: "Optional. The agent's standing brief.", error: errors.instructions, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(GroupField, { value: draft.group ?? "", onChange: (value) => set3("group", "group", value), error: errors.group }),
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Field, { field: "instructions", label: "Instructions", hint: "Optional. The agent's standing brief.", error: errors.instructions, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
             "textarea",
             {
               className: "cc-input",
@@ -94431,8 +94811,8 @@ function NewAgentForm({ api, onClose }) {
               "data-testid": "identity-field:instructions:0"
             }
           ) }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Field, { field: "peers", label: "Peers", hint: "Optional. The agents it can message. Nothing else is connected to it.", error: errors.peers, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(PeerPicker, { directory, value: draft.peers, onChange: (peers) => set3("peers", "peers", peers), describedBy: ids.describedBy }) }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Field, { field: "addressability", label: "Reachability", error: errors.addressability, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Field, { field: "peers", label: "Peers", hint: "Optional. The agents it can message. Nothing else is connected to it.", error: errors.peers, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(PeerPicker, { directory, value: draft.peers, onChange: (peers) => set3("peers", "peers", peers), describedBy: ids.describedBy }) }),
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Field, { field: "addressability", label: "Reachability", error: errors.addressability, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
             SettingPicker,
             {
               label: "Reachability",
@@ -94443,7 +94823,7 @@ function NewAgentForm({ api, onClose }) {
               ...ids
             }
           ) }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Field, { field: "runtime_mode", label: "How it runs", error: errors.runtime_mode, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Field, { field: "runtime_mode", label: "How it runs", error: errors.runtime_mode, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
             SettingPicker,
             {
               label: "How it runs",
@@ -94454,7 +94834,7 @@ function NewAgentForm({ api, onClose }) {
               ...ids
             }
           ) }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Field, { field: "first_message", label: "First message", hint: "Optional. The agent is given it once, when it starts; what an agent does at its start follows from how it runs, which its profile decides unless you choose above.", error: errors.first_message, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Field, { field: "first_message", label: "First message", hint: "Optional. The agent is given it once, when it starts; what an agent does at its start follows from how it runs, which its profile decides unless you choose above.", error: errors.first_message, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
             "textarea",
             {
               className: "cc-input",
@@ -94469,15 +94849,15 @@ function NewAgentForm({ api, onClose }) {
             }
           ) })
         ] }) : null,
-        open && preview3 ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("div", { className: "identity-form__plan", role: "status", "data-testid": "identity-create-plan", children: preview3 === "loading" ? "Checking this request..." : preview3.kind === "refused" ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(StatusPill, { tone: "crit", variant: "quiet", children: "Not allowed" }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { children: refusalSentence(preview3.refusal) }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(RefusalDetails, { detail: refusalDetail(preview3.refusal) })
-        ] }) : planned ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(StatusPill, { tone: planned.tone, variant: "quiet", children: planned.label }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { children: planned.line })
+        open && preview3 ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("div", { className: "identity-form__plan", role: "status", "data-testid": "identity-create-plan", children: preview3 === "loading" ? "Checking this request..." : preview3.kind === "refused" ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(StatusPill, { tone: "crit", variant: "quiet", children: "Not allowed" }),
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { children: refusalSentence(preview3.refusal) }),
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(RefusalDetails, { detail: refusalDetail(preview3.refusal) })
+        ] }) : planned ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(StatusPill, { tone: planned.tone, variant: "quiet", children: planned.label }),
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { children: planned.line })
         ] }) : "Preview unavailable. The gateway checks the request when you submit it." }) : null,
-        sender2.result ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+        sender2.result ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
           IdentityResultNotice,
           {
             change: "create",
@@ -94491,26 +94871,26 @@ function NewAgentForm({ api, onClose }) {
             savedReading: toolsSaid.reading ? NEW_AGENT_TOOL_CHOICES_READING : null
           }
         ) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "cc-btn-row identity-form__actions", children: [
-          open ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { type: "submit", variant: "primary", disabled: !canSubmit, "data-testid": "identity-submit", children: sender2.busy ? "Creating" : "Create agent" }),
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { type: "button", variant: "ghost", onClick: () => void submit("preview"), disabled: !canSubmit || preview3 === "loading", "data-testid": "identity-preview", children: "Preview" })
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "cc-btn-row identity-form__actions", children: [
+          open ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { type: "submit", variant: "primary", disabled: !canSubmit, "data-testid": "identity-submit", children: sender2.busy ? "Creating" : "Create agent" }),
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { type: "button", variant: "ghost", onClick: () => void submit("preview"), disabled: !canSubmit || preview3 === "loading", "data-testid": "identity-preview", children: "Preview" })
           ] }) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { variant: "ghost", onClick: onClose, "data-testid": "identity-cancel", children: open ? "Cancel" : "Close" })
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { variant: "ghost", onClick: onClose, "data-testid": "identity-cancel", children: open ? "Cancel" : "Close" })
         ] })
       ]
     }
   );
 }
 function useProfilePlan(api, record15, profile, toolChoices) {
-  const [answer, setAnswer] = import_react105.default.useState(null);
-  const plan = import_react105.default.useRef(api.plan);
+  const [answer, setAnswer] = import_react106.default.useState(null);
+  const plan = import_react106.default.useRef(api.plan);
   plan.current = api.plan;
   const name2 = record15?.name ?? "";
   const digest = record15?.specDigest ?? "";
   const chosen = toolChoices ? JSON.stringify(toolChoices) : "";
   const key = record15 && profile && profile !== record15.profile ? "".concat(name2, "\n").concat(digest, "\n").concat(profile, "\n").concat(chosen) : "";
-  import_react105.default.useEffect(() => {
+  import_react106.default.useEffect(() => {
     if (!key) return void 0;
     let active = true;
     const set3 = chosen ? { profile, tool_overrides: JSON.parse(chosen) } : { profile };
@@ -94529,27 +94909,27 @@ function EditAgentForm({
   displayName,
   onClose
 }) {
-  const [record15, setRecord] = import_react105.default.useState(null);
-  const [draft, setDraft] = import_react105.default.useState(null);
-  const [loadError, setLoadError] = import_react105.default.useState(null);
-  const [errors, setErrors] = import_react105.default.useState({});
-  const [toolsDraft, setToolsDraft] = import_react105.default.useState(null);
-  const toolsSectionNow = import_react105.default.useRef(null);
-  const [toolsAccess, setToolsAccess] = import_react105.default.useState(void 0);
-  const setToolsSection = import_react105.default.useCallback((section) => {
+  const [record15, setRecord] = import_react106.default.useState(null);
+  const [draft, setDraft] = import_react106.default.useState(null);
+  const [loadError, setLoadError] = import_react106.default.useState(null);
+  const [errors, setErrors] = import_react106.default.useState({});
+  const [toolsDraft, setToolsDraft] = import_react106.default.useState(null);
+  const toolsSectionNow = import_react106.default.useRef(null);
+  const [toolsAccess, setToolsAccess] = import_react106.default.useState(void 0);
+  const setToolsSection = import_react106.default.useCallback((section) => {
     toolsSectionNow.current = section;
     setToolsAccess(section?.tools.accessConfigured);
   }, []);
-  const [toolsError, setToolsError] = import_react105.default.useState(null);
-  const toolsField = import_react105.default.useRef(null);
-  const [toolsDropped, setToolsDropped] = import_react105.default.useState(false);
-  const [toolsVisit, setToolsVisit] = import_react105.default.useState(0);
-  const [toolsSaid, setToolsSaid] = import_react105.default.useState({ saved: null, reading: false, refusedAs: null });
+  const [toolsError, setToolsError] = import_react106.default.useState(null);
+  const toolsField = import_react106.default.useRef(null);
+  const [toolsDropped, setToolsDropped] = import_react106.default.useState(false);
+  const [toolsVisit, setToolsVisit] = import_react106.default.useState(0);
+  const [toolsSaid, setToolsSaid] = import_react106.default.useState({ saved: null, reading: false, refusedAs: null });
   const { directory, error: directoryError } = useDirectory(api, name2);
   const sender2 = useChangeSender(api, "update", displayName);
-  const loadRecord = import_react105.default.useRef(api.loadRecord);
+  const loadRecord = import_react106.default.useRef(api.loadRecord);
   loadRecord.current = api.loadRecord;
-  const read2 = import_react105.default.useCallback(() => {
+  const read2 = import_react106.default.useCallback(() => {
     let active = true;
     setLoadError(null);
     loadRecord.current(name2).then(
@@ -94570,7 +94950,7 @@ function EditAgentForm({
       active = false;
     };
   }, [name2, setToolsSection]);
-  import_react105.default.useEffect(() => read2(), [read2]);
+  import_react106.default.useEffect(() => read2(), [read2]);
   const set3 = (key, field, value) => {
     setDraft((current) => current ? { ...current, [key]: value } : current);
     setErrors((current) => current[field] ? { ...current, [field]: void 0 } : current);
@@ -94699,11 +95079,11 @@ function EditAgentForm({
   const planOwnWords = planRefusal && plannedTools && !planToolsTarget ? toolsRefusalWords(planRefusal, { onlyTools: false, reset: plannedReset, access: toolsAccess }) : null;
   const planSaid = planRefusal && !planToolsTarget ? saidOf(planRefusal) : void 0;
   const planToolsWords = planCarriedWords ?? planOwnWords;
-  import_react105.default.useEffect(() => {
+  import_react106.default.useEffect(() => {
     if (planRefusal && toolsReadOutdatedBy(planRefusal)) toolsField.current?.readAgain();
   }, [planRefusal]);
   const profileError = errors.profile ?? (planSaid && planToolsWords ? { ...planSaid, sentence: planToolsWords } : planSaid);
-  return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(
     "form",
     {
       ref: formRef,
@@ -94715,11 +95095,11 @@ function EditAgentForm({
         if (open && ready && !sender2.busy) void submit();
       },
       children: [
-        open ? failed ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(Notice, { tone: "crit", role: "alert", testId: "identity-load-error", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-notice__title", children: failed.sentence }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(RefusalDetails, { detail: failed.detail })
-        ] }) : !ready ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(LoadingState, { label: "Loading the agent's record", rows: 3 }) : /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Field, { field: "display_name", label: "Display name", error: errors.display_name, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+        open ? failed ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(Notice, { tone: "crit", role: "alert", testId: "identity-load-error", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-notice__title", children: failed.sentence }),
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(RefusalDetails, { detail: failed.detail })
+        ] }) : !ready ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(LoadingState, { label: "Loading the agent's record", rows: 3 }) : /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Field, { field: "display_name", label: "Display name", error: errors.display_name, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
             "input",
             {
               className: "cc-input",
@@ -94732,7 +95112,7 @@ function EditAgentForm({
               "data-testid": "identity-field:display_name"
             }
           ) }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
             GroupField,
             {
               value: draft.group ?? "",
@@ -94741,14 +95121,14 @@ function EditAgentForm({
               hostGroup: record15.labels.console_group?.trim() || null
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
             Field,
             {
               field: "instructions",
               label: "Instructions",
               hint: "The result says when new instructions reach the agent. Earlier instructions are never rewritten.",
               error: errors.instructions,
-              children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(import_jsx_runtime132.Fragment, { children: draft.instructions.map((section, index3) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+              children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(import_jsx_runtime133.Fragment, { children: draft.instructions.map((section, index3) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
                 "textarea",
                 {
                   className: "cc-input",
@@ -94765,15 +95145,15 @@ function EditAgentForm({
               )) })
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Field, { field: "profile", label: "Profile", hint: "A new profile moves the agent to that profile's model and tools, on the same conversation.", error: profileError, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(ProfilePicker, { directory, value: draft.profile, onChange: chooseProfile, verdicts: false, ...ids }),
-            planned && profilePlan?.kind === "plan" ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "identity-form__plan", role: "status", "data-testid": "identity-profile-plan", "data-plan": profilePlan.plan.outcome, children: [
-              /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(StatusPill, { tone: VERDICT_TONE[planned.tone], variant: "quiet", children: planned.label }),
-              /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { children: planned.line }),
-              plannedTools ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { "data-testid": "identity-profile-plan-covers", children: plannedReset ? "Asked for the move together with the reset of this agent's own tool choices." : "Asked for the move together with the tool choices this form holds." }) : null
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Field, { field: "profile", label: "Profile", hint: "A new profile moves the agent to that profile's model and tools, on the same conversation.", error: profileError, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(ProfilePicker, { directory, value: draft.profile, onChange: chooseProfile, verdicts: false, ...ids }),
+            planned && profilePlan?.kind === "plan" ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { className: "identity-form__plan", role: "status", "data-testid": "identity-profile-plan", "data-plan": profilePlan.plan.outcome, children: [
+              /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(StatusPill, { tone: VERDICT_TONE[planned.tone], variant: "quiet", children: planned.label }),
+              /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { children: planned.line }),
+              plannedTools ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { "data-testid": "identity-profile-plan-covers", children: plannedReset ? "Asked for the move together with the reset of this agent's own tool choices." : "Asked for the move together with the tool choices this form holds." }) : null
             ] }) : null
           ] }) }),
-          api.loadTools ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+          api.loadTools ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
             AgentToolsField,
             {
               loadTools: api.loadTools,
@@ -94791,8 +95171,8 @@ function EditAgentForm({
               handle: toolsField
             }
           ) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Field, { field: "peers", label: "Peers", hint: "The agents it can message.", error: errors.peers, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(PeerPicker, { directory, value: draft.peers, exclude: name2, onChange: (peers) => set3("peers", "peers", peers), describedBy: ids.describedBy }) }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Field, { field: "addressability", label: "Reachability", error: errors.addressability, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Field, { field: "peers", label: "Peers", hint: "The agents it can message.", error: errors.peers, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(PeerPicker, { directory, value: draft.peers, exclude: name2, onChange: (peers) => set3("peers", "peers", peers), describedBy: ids.describedBy }) }),
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Field, { field: "addressability", label: "Reachability", error: errors.addressability, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
             SettingPicker,
             {
               label: "Reachability",
@@ -94803,14 +95183,14 @@ function EditAgentForm({
               ...ids
             }
           ) }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
             Field,
             {
               field: "runtime_mode",
               label: "How it runs",
               hint: record15.runtimeMode ? "It can be changed, not handed back to the profile." : void 0,
               error: errors.runtime_mode,
-              children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+              children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
                 SettingPicker,
                 {
                   label: "How it runs",
@@ -94823,9 +95203,9 @@ function EditAgentForm({
               )
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Field, { field: "labels", label: "Labels", error: errors.labels, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "identity-form__labels", "aria-describedby": ids.describedBy, children: [
-            draft.labels.map((label2, index3) => /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "identity-form__label-row", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Field, { field: "labels", label: "Labels", error: errors.labels, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "identity-form__labels", "aria-describedby": ids.describedBy, children: [
+            draft.labels.map((label2, index3) => /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "identity-form__label-row", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
                 "input",
                 {
                   className: "cc-input",
@@ -94836,7 +95216,7 @@ function EditAgentForm({
                   "data-testid": "identity-label-key:".concat(index3)
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
                 "input",
                 {
                   className: "cc-input",
@@ -94847,11 +95227,11 @@ function EditAgentForm({
                   "data-testid": "identity-label-value:".concat(index3)
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", variant: "ghost", onClick: () => set3("labels", "labels", draft.labels.filter((_2, at) => at !== index3)), "data-testid": "identity-label-remove:".concat(index3), children: "Remove" })
+              /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { size: "sm", variant: "ghost", onClick: () => set3("labels", "labels", draft.labels.filter((_2, at) => at !== index3)), "data-testid": "identity-label-remove:".concat(index3), children: "Remove" })
             ] }, index3)),
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", onClick: () => set3("labels", "labels", [...draft.labels, { key: "", value: "" }]), "data-testid": "identity-label-add", children: "Add a label" })
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { size: "sm", onClick: () => set3("labels", "labels", [...draft.labels, { key: "", value: "" }]), "data-testid": "identity-label-add", children: "Add a label" })
           ] }) }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Field, { field: "context", label: "Context", hint: "Optional, as JSON. Descriptive only; it is replaced whole and gives the agent no permission.", error: errors.context, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Field, { field: "context", label: "Context", hint: "Optional, as JSON. Descriptive only; it is replaced whole and gives the agent no permission.", error: errors.context, children: (ids) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
             "textarea",
             {
               className: "cc-input identity-form__code",
@@ -94867,7 +95247,7 @@ function EditAgentForm({
             }
           ) })
         ] }) : null,
-        sender2.result ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+        sender2.result ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
           IdentityResultNotice,
           {
             change: "update",
@@ -94882,9 +95262,9 @@ function EditAgentForm({
             savedReading: toolsSaid.reading ? TOOL_CHOICES_SAVED_READING : null
           }
         ) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "cc-btn-row identity-form__actions", children: [
-          open && !failed ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { type: "submit", variant: "primary", disabled: !ready || sender2.busy, "data-testid": "identity-submit", children: sender2.busy ? "Saving" : "Save changes" }) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { variant: "ghost", onClick: onClose, "data-testid": "identity-cancel", children: open ? "Cancel" : "Close" })
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "cc-btn-row identity-form__actions", children: [
+          open && !failed ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { type: "submit", variant: "primary", disabled: !ready || sender2.busy, "data-testid": "identity-submit", children: sender2.busy ? "Saving" : "Save changes" }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { variant: "ghost", onClick: onClose, "data-testid": "identity-cancel", children: open ? "Cancel" : "Close" })
         ] })
       ]
     }
@@ -94902,18 +95282,18 @@ function AgentChangeConfirm({
 }) {
   const words3 = agentChangeConfirmWords(change, displayName, { waiting, archived });
   const sender2 = useChangeSender(api, change, displayName);
-  const request = import_react105.default.useRef(null);
-  const [reading, setReading] = import_react105.default.useState(false);
-  const [schedules, setSchedules] = import_react105.default.useState(null);
-  const [asked, setAsked] = import_react105.default.useState(0);
-  const opening = import_react105.default.useRef(null);
-  const loadRecord = import_react105.default.useRef(api.loadRecord);
+  const request = import_react106.default.useRef(null);
+  const [reading, setReading] = import_react106.default.useState(false);
+  const [schedules, setSchedules] = import_react106.default.useState(null);
+  const [asked, setAsked] = import_react106.default.useState(0);
+  const opening = import_react106.default.useRef(null);
+  const loadRecord = import_react106.default.useRef(api.loadRecord);
   loadRecord.current = api.loadRecord;
-  const plan = import_react105.default.useRef(api.plan);
+  const plan = import_react106.default.useRef(api.plan);
   plan.current = api.plan;
-  const questionId = import_react105.default.useId();
-  const consequenceId = import_react105.default.useId();
-  import_react105.default.useEffect(() => {
+  const questionId = import_react106.default.useId();
+  const consequenceId = import_react106.default.useId();
+  import_react106.default.useEffect(() => {
     setSchedules(null);
     opening.current = null;
     if (waiting) return void 0;
@@ -94968,10 +95348,10 @@ function AgentChangeConfirm({
   const busy = reading || sender2.busy;
   const open = keepsForm(sender2.result);
   const { rootRef, cancelRef, onKeyDown } = useConfirmDialog(onClose, busy);
-  import_react105.default.useEffect(() => {
+  import_react106.default.useEffect(() => {
     if (!open) cancelRef.current?.focus({ preventScroll: true });
   }, [open, cancelRef]);
-  return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(
     "div",
     {
       ref: rootRef,
@@ -94985,23 +95365,23 @@ function AgentChangeConfirm({
       "data-testid": "identity-confirm:".concat(name2, ":").concat(change),
       onKeyDown,
       children: [
-        open ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("p", { className: "lifecycle-confirm__question", id: questionId, children: [
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(StatusMark, { tone: change === "remove" ? "crit" : "warn" }),
+        open ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("p", { className: "lifecycle-confirm__question", id: questionId, children: [
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(StatusMark, { tone: change === "remove" ? "crit" : "warn" }),
             words3.question
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("p", { className: "lifecycle-confirm__consequence", id: consequenceId, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("p", { className: "lifecycle-confirm__consequence", id: consequenceId, children: [
             words3.consequence,
             schedules ? (
               // Part of what the dialog is described by, on a line of its own.
-              /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
                 " ",
-                /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-confirm__schedules", "data-testid": "identity-confirm-schedules", children: schedules })
+                /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-confirm__schedules", "data-testid": "identity-confirm-schedules", children: schedules })
               ] })
             ) : null
           ] })
         ] }) : null,
-        sender2.result ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+        sender2.result ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
           IdentityResultNotice,
           {
             change,
@@ -95013,10 +95393,10 @@ function AgentChangeConfirm({
             onReload: reload
           }
         ) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "cc-btn-row lifecycle-confirm__actions", children: [
-          open ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { variant: change === "remove" ? "danger" : "primary", size: "sm", disabled: busy, onClick: () => void confirm(), "data-testid": "identity-confirm-yes", children: words3.confirm }) : null,
-          open && change === "remove" && onArchiveInstead ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", disabled: busy, onClick: onArchiveInstead, "data-testid": "identity-confirm-archive-instead", children: "Archive instead" }) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { ref: cancelRef, size: "sm", variant: open ? "default" : "ghost", onClick: onClose, "data-testid": "identity-confirm-cancel", children: open ? "Cancel" : "Close" })
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "cc-btn-row lifecycle-confirm__actions", children: [
+          open ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { variant: change === "remove" ? "danger" : "primary", size: "sm", disabled: busy, onClick: () => void confirm(), "data-testid": "identity-confirm-yes", children: words3.confirm }) : null,
+          open && change === "remove" && onArchiveInstead ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { size: "sm", disabled: busy, onClick: onArchiveInstead, "data-testid": "identity-confirm-archive-instead", children: "Archive instead" }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { ref: cancelRef, size: "sm", variant: open ? "default" : "ghost", onClick: onClose, "data-testid": "identity-confirm-cancel", children: open ? "Cancel" : "Close" })
         ] })
       ]
     }
@@ -95027,14 +95407,14 @@ function AgentChangePanel({
   change,
   name: name2,
   displayName,
-  controls,
+  controls: controls2,
   waiting,
   archived,
   onClose,
   onSwitch
 }) {
-  if (change === "edit") return /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(EditAgentForm, { api, name: name2, displayName, onClose });
-  return /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+  if (change === "edit") return /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(EditAgentForm, { api, name: name2, displayName, onClose });
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
     AgentChangeConfirm,
     {
       api,
@@ -95044,35 +95424,35 @@ function AgentChangePanel({
       waiting,
       archived,
       onClose,
-      onArchiveInstead: change === "remove" && controls.archive ? () => onSwitch("archive") : void 0
+      onArchiveInstead: change === "remove" && controls2.archive ? () => onSwitch("archive") : void 0
     },
     change
   );
 }
 function AgentChangeButtons({
-  controls,
+  controls: controls2,
   open,
   onOpen,
   testIdPrefix
 }) {
-  if (!controls.edit && !controls.archive && !controls.remove) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "cc-btn-row", role: "group", "aria-label": "Agent record", children: [
-    controls.edit ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", "aria-expanded": open === "edit", onClick: () => onOpen("edit"), "data-testid": "".concat(testIdPrefix, ":edit"), children: "Edit" }) : null,
-    controls.archive ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", "aria-expanded": open === "archive", onClick: () => onOpen("archive"), "data-testid": "".concat(testIdPrefix, ":archive"), children: "Archive" }) : null,
-    controls.remove ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", variant: "danger", "aria-expanded": open === "remove", onClick: () => onOpen("remove"), "data-testid": "".concat(testIdPrefix, ":remove"), children: "Remove" }) : null
+  if (!controls2.edit && !controls2.archive && !controls2.remove) return null;
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "cc-btn-row", role: "group", "aria-label": "Agent record", children: [
+    controls2.edit ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { size: "sm", "aria-expanded": open === "edit", onClick: () => onOpen("edit"), "data-testid": "".concat(testIdPrefix, ":edit"), children: "Edit" }) : null,
+    controls2.archive ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { size: "sm", "aria-expanded": open === "archive", onClick: () => onOpen("archive"), "data-testid": "".concat(testIdPrefix, ":archive"), children: "Archive" }) : null,
+    controls2.remove ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { size: "sm", variant: "danger", "aria-expanded": open === "remove", onClick: () => onOpen("remove"), "data-testid": "".concat(testIdPrefix, ":remove"), children: "Remove" }) : null
   ] });
 }
 function ArchivedAgents({
   api,
   onOpen
 }) {
-  const [open, setOpen] = import_react105.default.useState(false);
-  const [agents, setAgents] = import_react105.default.useState(null);
-  const [error48, setError] = import_react105.default.useState(null);
-  const load = import_react105.default.useRef(api.loadOffRoster);
+  const [open, setOpen] = import_react106.default.useState(false);
+  const [agents, setAgents] = import_react106.default.useState(null);
+  const [error48, setError] = import_react106.default.useState(null);
+  const load = import_react106.default.useRef(api.loadOffRoster);
   load.current = api.loadOffRoster;
-  const listId = import_react105.default.useId();
-  import_react105.default.useEffect(() => {
+  const listId = import_react106.default.useId();
+  import_react106.default.useEffect(() => {
     if (!open) return void 0;
     let active = true;
     load.current().then(
@@ -95089,8 +95469,8 @@ function ArchivedAgents({
       active = false;
     };
   }, [open, api.revision]);
-  const controls = archivedAgentControls(api.flags);
-  const canGiveUp = controls.remove;
+  const controls2 = archivedAgentControls(api.flags);
+  const canGiveUp = controls2.remove;
   const toggle2 = () => {
     if (open) {
       setAgents(null);
@@ -95100,45 +95480,45 @@ function ArchivedAgents({
   };
   const waiting = (agents ?? []).filter(waitsForItsHost);
   const archived = (agents ?? []).filter((agent) => agent.archived);
-  return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "identity-archived", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", variant: "ghost", "aria-expanded": open, "aria-controls": open ? listId : void 0, onClick: toggle2, "data-testid": "roster-archived-open", children: "Archived and waiting agents" }),
-    open ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("section", { className: "identity-archived__section", id: listId, "aria-label": "Archived and waiting agents", "data-testid": "roster-archived", children: error48 ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(Notice, { tone: "crit", role: "alert", testId: "roster-archived-error", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-notice__title", children: "The archived and waiting agents could not be read." }),
-      /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-notice__line", children: error48.sentence }),
-      /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(RefusalDetails, { detail: error48.detail })
-    ] }) : agents === null ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(LoadingState, { label: "Loading the archived and waiting agents", rows: 2 }) : waiting.length + archived.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__hint", children: "No archived agents, and none that waits for its host." }) : /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
-      waiting.length ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "roster__group-head", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "identity-archived", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { size: "sm", variant: "ghost", "aria-expanded": open, "aria-controls": open ? listId : void 0, onClick: toggle2, "data-testid": "roster-archived-open", children: "Archived and waiting agents" }),
+    open ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("section", { className: "identity-archived__section", id: listId, "aria-label": "Archived and waiting agents", "data-testid": "roster-archived", children: error48 ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(Notice, { tone: "crit", role: "alert", testId: "roster-archived-error", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-notice__title", children: "The archived and waiting agents could not be read." }),
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-notice__line", children: error48.sentence }),
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(RefusalDetails, { detail: error48.detail })
+    ] }) : agents === null ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(LoadingState, { label: "Loading the archived and waiting agents", rows: 2 }) : waiting.length + archived.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-form__hint", children: "No archived agents, and none that waits for its host." }) : /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
+      waiting.length ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "roster__group-head", children: [
           "Waiting for their host ",
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "cc-count", children: waiting.length })
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "cc-count", children: waiting.length })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("ul", { className: "identity-archived__list", children: waiting.map((agent) => (
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("ul", { className: "identity-archived__list", children: waiting.map((agent) => (
           // It has no member yet, so nothing can be done with
           // it but to give it up: where the launch offers
           // removals, Remove is its one control. It joins the
           // roster when its host is done.
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("li", { className: "identity-archived__row", "data-testid": "roster-waiting:".concat(agent.name), children: [
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-archived__name", title: agent.name, children: agentShownName(agent) }),
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-archived__meta", children: humanizeEnum(agent.profile) }),
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "cc-btn-row identity-archived__actions", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(StatusPill, { tone: "warn", variant: "quiet", children: "Waiting for its host" }),
-              canGiveUp ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", variant: "danger", onClick: () => onOpen(agent, "remove"), "data-testid": "roster-waiting-action:".concat(agent.name, ":remove"), children: "Remove" }) : null
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("li", { className: "identity-archived__row", "data-testid": "roster-waiting:".concat(agent.name), children: [
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-archived__name", title: agent.name, children: agentShownName(agent) }),
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-archived__meta", children: humanizeEnum(agent.profile) }),
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { className: "cc-btn-row identity-archived__actions", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(StatusPill, { tone: "warn", variant: "quiet", children: "Waiting for its host" }),
+              canGiveUp ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { size: "sm", variant: "danger", onClick: () => onOpen(agent, "remove"), "data-testid": "roster-waiting-action:".concat(agent.name, ":remove"), children: "Remove" }) : null
             ] })
           ] }, agent.name)
         )) }),
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-form__hint identity-archived__hint", children: "Its host is still preparing it. It joins the roster when that ends." })
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-form__hint identity-archived__hint", children: "Its host is still preparing it. It joins the roster when that ends." })
       ] }) : null,
-      archived.length ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(import_jsx_runtime132.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "roster__group-head", children: [
+      archived.length ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "roster__group-head", children: [
           "Archived ",
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "cc-count", children: archived.length })
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "cc-count", children: archived.length })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("ul", { className: "identity-archived__list", children: archived.map((agent) => /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("li", { className: "identity-archived__row", "data-testid": "roster-archived:".concat(agent.name), children: [
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-archived__name", title: agent.name, children: agentShownName(agent) }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-archived__meta", children: humanizeEnum(agent.profile) }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "cc-btn-row identity-archived__actions", children: [
-            controls.unarchive ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", onClick: () => onOpen(agent, "unarchive"), "data-testid": "roster-archived-action:".concat(agent.name, ":unarchive"), children: "Unarchive" }) : null,
-            controls.remove ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", variant: "danger", onClick: () => onOpen(agent, "remove"), "data-testid": "roster-archived-action:".concat(agent.name, ":remove"), children: "Remove" }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("ul", { className: "identity-archived__list", children: archived.map((agent) => /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("li", { className: "identity-archived__row", "data-testid": "roster-archived:".concat(agent.name), children: [
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-archived__name", title: agent.name, children: agentShownName(agent) }),
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-archived__meta", children: humanizeEnum(agent.profile) }),
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { className: "cc-btn-row identity-archived__actions", children: [
+            controls2.unarchive ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { size: "sm", onClick: () => onOpen(agent, "unarchive"), "data-testid": "roster-archived-action:".concat(agent.name, ":unarchive"), children: "Unarchive" }) : null,
+            controls2.remove ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { size: "sm", variant: "danger", onClick: () => onOpen(agent, "remove"), "data-testid": "roster-archived-action:".concat(agent.name, ":remove"), children: "Remove" }) : null
           ] })
         ] }, agent.name)) })
       ] }) : null
@@ -95153,8 +95533,8 @@ var CHANGE_WORDS = {
   remove: "Remove"
 };
 function PendingIdentityRequests({ api }) {
-  const [busy, setBusy] = import_react105.default.useState("");
-  const [error48, setError] = import_react105.default.useState(null);
+  const [busy, setBusy] = import_react106.default.useState("");
+  const [error48, setError] = import_react106.default.useState(null);
   if (api.pending.length === 0 && !error48) return null;
   const withdraw = async (requestId) => {
     setBusy(requestId);
@@ -95164,36 +95544,36 @@ function PendingIdentityRequests({ api }) {
     if (answer.kind === "refused") setError(saidOf(answer.refusal));
     else if (answer.kind === "failed") setError({ sentence: "The console got no answer. The request may still be open.", detail: answer.message });
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("section", { className: "identity-pending", "aria-label": "Requests waiting for approval", "data-testid": "identity-pending", children: [
-    api.pending.map((entry) => /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("section", { className: "identity-pending", "aria-label": "Requests waiting for approval", "data-testid": "identity-pending", children: [
+    api.pending.map((entry) => /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(
       Notice,
       {
         tone: "warn",
         role: "status",
         className: "identity-notice",
         testId: "identity-pending:".concat(entry.name),
-        action: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Button, { size: "sm", disabled: busy === entry.requestId, onClick: () => void withdraw(entry.requestId), "data-testid": "identity-pending-withdraw:".concat(entry.name), children: "Withdraw request" }),
+        action: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { size: "sm", disabled: busy === entry.requestId, onClick: () => void withdraw(entry.requestId), "data-testid": "identity-pending-withdraw:".concat(entry.name), children: "Withdraw request" }),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "identity-notice__title", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { className: "identity-notice__title", children: [
             CHANGE_WORDS[entry.change],
             ": ",
             entry.name,
             " is waiting for a person's approval"
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("span", { className: "identity-notice__line", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { className: "identity-notice__line", children: [
             "Nothing has changed yet. It is waiting for approval until ",
             formatAbsoluteTime(entry.deadlineMs),
             " (",
-            /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(Countdown, { to: entry.deadlineMs }),
+            /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Countdown, { to: entry.deadlineMs }),
             ")."
           ] })
         ]
       },
       entry.requestId
     )),
-    error48 ? /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)(Notice, { tone: "crit", role: "alert", testId: "identity-pending-error", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("span", { className: "identity-notice__title", children: error48.sentence }),
-      /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(RefusalDetails, { detail: error48.detail })
+    error48 ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(Notice, { tone: "crit", role: "alert", testId: "identity-pending-error", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "identity-notice__title", children: error48.sentence }),
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(RefusalDetails, { detail: error48.detail })
     ] }) : null
   ] });
 }
@@ -95203,10 +95583,10 @@ function AgentRecordFacts({
   name: name2,
   refreshToken
 }) {
-  const [record15, setRecord] = import_react105.default.useState(null);
-  const loadRef = import_react105.default.useRef(load);
+  const [record15, setRecord] = import_react106.default.useState(null);
+  const loadRef = import_react106.default.useRef(load);
   loadRef.current = load;
-  import_react105.default.useEffect(() => {
+  import_react106.default.useEffect(() => {
     let active = true;
     loadRef.current(name2).then((value) => {
       if (active) setRecord(value);
@@ -95220,18 +95600,18 @@ function AgentRecordFacts({
   if (!record15) return null;
   const provenance = record15.provenance;
   const requester = provenance ? requesterWords(provenance, principalName) : null;
-  return /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("section", { className: "cc-section identity-record", "data-testid": "inspect-record:".concat(name2), "aria-label": "Record", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("div", { className: "cc-section-head", children: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("h3", { className: "cc-section-head__label", children: "Record" }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime132.jsxs)("div", { className: "cc-section__content cc-section__content--padded", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("section", { className: "cc-section identity-record", "data-testid": "inspect-record:".concat(name2), "aria-label": "Record", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("div", { className: "cc-section-head", children: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("h3", { className: "cc-section-head__label", children: "Record" }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "cc-section__content cc-section__content--padded", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
         KeyValueList,
         {
           items: [
             requester ? {
               label: "Asked for by",
-              value: requester.kind === "agent" ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(AgentName, { id: requester.identity, link: true }) : requester.kind === "person" ? requester.name : requester.words
+              value: requester.kind === "agent" ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(AgentName, { id: requester.identity, link: true }) : requester.kind === "person" ? requester.name : requester.words
             } : null,
-            provenance ? { label: "When", value: /* @__PURE__ */ (0, import_jsx_runtime132.jsx)("time", { dateTime: new Date(provenance.atMs).toISOString(), children: formatAbsoluteTime(provenance.atMs) }) } : null,
+            provenance ? { label: "When", value: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("time", { dateTime: new Date(provenance.atMs).toISOString(), children: formatAbsoluteTime(provenance.atMs) }) } : null,
             provenance?.consentForm ? { label: "Consent", value: consentWords(provenance.consentForm) } : null,
             record15.model ? {
               label: "Configured model",
@@ -95245,8 +95625,8 @@ function AgentRecordFacts({
           ]
         }
       ),
-      agent ? /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(InstructionFacts, { agent, record: record15 }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime132.jsx)(
+      agent ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(InstructionFacts, { agent, record: record15 }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
         TechnicalDetails,
         {
           items: [
@@ -95264,7 +95644,7 @@ function AgentRecordFacts({
 }
 
 // src/panels/RosterPanel.tsx
-var import_jsx_runtime133 = require("react/jsx-runtime");
+var import_jsx_runtime134 = require("react/jsx-runtime");
 var AGENT_CHANGE_WORDS = {
   edit: "Edit",
   archive: "Archive",
@@ -95384,9 +95764,9 @@ function RosterPanel({
   agentListConfig,
   identityChanges
 }) {
-  const [form, setForm] = import_react106.default.useState(null);
-  const teamOffered = import_react106.default.useMemo(() => Boolean(identityChanges && editableTeam(agents, identityChanges).size), [identityChanges, agents]);
-  const [agentChange, setAgentChange] = import_react106.default.useState(null);
+  const [form, setForm] = import_react107.default.useState(null);
+  const teamOffered = import_react107.default.useMemo(() => Boolean(identityChanges && editableTeam(agents, identityChanges).size), [identityChanges, agents]);
+  const [agentChange, setAgentChange] = import_react107.default.useState(null);
   const ledger2 = useActivityLedger({ tickMs: 3e4 });
   const nowMs = now3 ? now3() : ledger2.nowMs;
   const navigation = useConsoleNavigation();
@@ -95395,20 +95775,20 @@ function RosterPanel({
   const [viewChoice, setViewChoice] = usePanelPreference("meta-console-roster-view", "auto", ROSTER_VIEW_CHOICES);
   const [measureRef, width] = useMeasuredWidth2();
   const view = viewChoice === "auto" ? width >= ROSTER_CARDS_MIN_WIDTH ? "cards" : "list" : viewChoice;
-  const [query, setQuery] = import_react106.default.useState("");
-  const [group, setGroup] = import_react106.default.useState("");
-  const [filtersOpen, setFiltersOpen] = import_react106.default.useState(false);
-  const [membership, setMembership] = import_react106.default.useState("all");
-  const [parent, setParent] = import_react106.default.useState("");
-  const [stateFilter, setStateFilter] = import_react106.default.useState(null);
-  const [sel, setSel] = import_react106.default.useState(defaultOpenMemberId || selectedMemberId || "");
-  const [detailOpen, setDetailOpen] = import_react106.default.useState(Boolean(defaultOpenMemberId));
-  import_react106.default.useEffect(() => {
+  const [query, setQuery] = import_react107.default.useState("");
+  const [group, setGroup] = import_react107.default.useState("");
+  const [filtersOpen, setFiltersOpen] = import_react107.default.useState(false);
+  const [membership, setMembership] = import_react107.default.useState("all");
+  const [parent, setParent] = import_react107.default.useState("");
+  const [stateFilter, setStateFilter] = import_react107.default.useState(null);
+  const [sel, setSel] = import_react107.default.useState(defaultOpenMemberId || selectedMemberId || "");
+  const [detailOpen, setDetailOpen] = import_react107.default.useState(Boolean(defaultOpenMemberId));
+  import_react107.default.useEffect(() => {
     if (selectedMemberId) setSel(selectedMemberId);
   }, [selectedMemberId]);
   const sectionRule = agentSectionRuleFor(agentListConfig);
-  const findPeer = import_react106.default.useMemo(() => peerDirectory(agents), [agents]);
-  const entries = import_react106.default.useMemo(() => {
+  const findPeer = import_react107.default.useMemo(() => peerDirectory(agents), [agents]);
+  const entries = import_react107.default.useMemo(() => {
     const byReference = /* @__PURE__ */ new Map();
     for (const agent of agents) {
       for (const reference of [agentKey(agent), agent.member_id, agent.identity]) {
@@ -95423,12 +95803,12 @@ function RosterPanel({
     };
     return agents.map((agent) => rosterEntry(agent, sectionRule.sectionOf(spawnChain(agent, parentOf)), ledger2, nowMs, spawnedByOf(agent, lineage), byReference));
   }, [agents, ledger2.version, nowMs, lineage, sectionRule]);
-  const buckets = import_react106.default.useMemo(() => {
+  const buckets = import_react107.default.useMemo(() => {
     const counts = /* @__PURE__ */ new Map();
     for (const entry of entries) counts.set(entry.bucket, (counts.get(entry.bucket) || 0) + 1);
     return orderSections(counts.keys(), sectionRule.order).map((bucket) => ({ bucket, count: counts.get(bucket) || 0 }));
   }, [entries, sectionRule]);
-  const rows2 = import_react106.default.useMemo(() => {
+  const rows2 = import_react107.default.useMemo(() => {
     const words3 = query.toLowerCase().split(/\s+/).filter(Boolean);
     return entries.filter((entry) => {
       if (membership === "retired" && !entry.retired) return false;
@@ -95457,12 +95837,12 @@ function RosterPanel({
   const longLived = members.length - helpers;
   const workingLongLived = working.filter((entry) => !entry.parent).length;
   const teamEnd = hourCeiling(nowMs);
-  const teamTurnsToday = import_react106.default.useMemo(
+  const teamTurnsToday = import_react107.default.useMemo(
     () => ledger2.totals(null, { sinceMs: localDayStart(nowMs), untilMs: nowMs }).turnsStarted,
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [ledger2.version, Math.floor(nowMs / 6e4)]
   );
-  const teamTurns = import_react106.default.useMemo(
+  const teamTurns = import_react107.default.useMemo(
     () => ledger2.series(null, "turnsStarted", { bins: 24, binMs: HOUR_MS2, endMs: teamEnd }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [ledger2.version, teamEnd]
@@ -95504,11 +95884,11 @@ function RosterPanel({
     count: byType[id],
     testId: "roster-type:".concat(id)
   }));
-  const parentName = import_react106.default.useCallback((key) => {
+  const parentName = import_react107.default.useCallback((key) => {
     const agent = key ? findPeer(key) : void 0;
     return agent ? agentDisplayTitle(agent) : key;
   }, [findPeer]);
-  const parentChoices = import_react106.default.useCallback(() => {
+  const parentChoices = import_react107.default.useCallback(() => {
     const counts = /* @__PURE__ */ new Map();
     for (const entry of entries) {
       if (!entry.retired && entry.parent) counts.set(entry.parent, (counts.get(entry.parent) || 0) + 1);
@@ -95525,7 +95905,7 @@ function RosterPanel({
   ];
   const showGroups = buckets.length > 1 || group !== "";
   const groupPicker = helpers > 0 || showTypes && groups.length > 4 || group && !buckets.some(({ bucket }) => bucket === group) || groups.length > 8 || buckets.some(({ bucket }) => bucket.length > 24) || width > 0 && width < 660 && groups.length > 4;
-  const groupChoices = import_react106.default.useCallback(() => buckets.map(({ bucket, count: count5 }) => ({
+  const groupChoices = import_react107.default.useCallback(() => buckets.map(({ bucket, count: count5 }) => ({
     key: bucket,
     label: bucket,
     count: count5
@@ -95562,14 +95942,14 @@ function RosterPanel({
     })),
     testIdPrefix: "roster"
   });
-  const empty4 = rows2.length === 0 ? entries.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+  const empty4 = rows2.length === 0 ? entries.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
     EmptyState,
     {
       illustration: "agents",
       title: "No agents yet",
       body: "Agents appear here once a team is running. Start a team, or check that this console can see it."
     }
-  ) : /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+  ) : /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
     EmptyState,
     {
       kind: "filtered",
@@ -95580,10 +95960,10 @@ function RosterPanel({
         group,
         stateFilter ? STATE_FILTER_WORDS[stateFilter].label : ""
       ) || void 0,
-      action: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { size: "sm", onClick: clearFilters, children: "Clear filters" })
+      action: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(Button, { size: "sm", onClick: clearFilters, children: "Clear filters" })
     }
   ) : null;
-  const cardFor = (entry) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+  const cardFor = (entry) => /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
     RosterCard,
     {
       entry,
@@ -95601,15 +95981,15 @@ function RosterPanel({
   const rowFor = (entry) => {
     const { agent, activity: activity2 } = entry;
     const identity = agent.identity || agent.member_id;
-    return /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
       EntityRow,
       {
         kind: "agent",
         testId: "roster-row:".concat(agent.member_id),
         className: entry.retired ? "roster__row is-retired" : "roster__row",
         dataAttributes: { "data-state": agentStateWord(agent) || "unknown", "data-health": agent.progress?.health || void 0, "data-status": entry.health.kind },
-        mark: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(AgentAvatar, { name: entry.name, size: 22, live: entry.working }),
-        title: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { title: identity, children: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(NumberedName, { children: entry.name }) }),
+        mark: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(AgentAvatar, { name: entry.name, size: 22, live: entry.working }),
+        title: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { title: identity, children: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(NumberedName, { children: entry.name }) }),
         activateLabel: entry.name,
         subtitle: joinMeta(roleWords(agent), rosterActivity(agent)) || void 0,
         trend: {
@@ -95619,7 +95999,7 @@ function RosterPanel({
           kind: "bars"
         },
         figures: showIds ? [
-          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
             TechnicalId,
             {
               className: "roster__id",
@@ -95630,8 +96010,8 @@ function RosterPanel({
             "id"
           )
         ] : void 0,
-        status: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(StatusPill, { tone: entry.status.tone, variant: "quiet", children: entry.status.word }),
-        time: activity2.lastActivityMs ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(RelativeTime, { value: activity2.lastActivityMs }) : void 0,
+        status: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(StatusPill, { tone: entry.status.tone, variant: "quiet", children: entry.status.word }),
+        time: activity2.lastActivityMs ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(RelativeTime, { value: activity2.lastActivityMs }) : void 0,
         selected: detailOpen && active?.agent.member_id === agent.member_id,
         live: entry.working,
         onActivate: () => select(agent)
@@ -95639,7 +96019,7 @@ function RosterPanel({
       agent.member_id
     );
   };
-  const agentDrawer = active ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+  const agentDrawer = active ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
     RosterDrawer,
     {
       entry: active,
@@ -95654,23 +96034,23 @@ function RosterPanel({
       onSelectPeer: select,
       onClose: () => setDetailOpen(false),
       identityControls: identityChanges ? agentIdentityControls(identityChanges.flags, active.agent.affordances) : void 0,
-      onIdentityChange: (change, controls) => setAgentChange({ name: active.agent.identity || active.agent.member_id, displayName: active.name, change, controls })
+      onIdentityChange: (change, controls2) => setAgentChange({ name: active.agent.identity || active.agent.member_id, displayName: active.name, change, controls: controls2 })
     },
     active.agent.member_id
   ) : null;
-  const changeDrawer = identityChanges && agentChange ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+  const changeDrawer = identityChanges && agentChange ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
     DetailDrawer,
     {
       testId: "roster-change:".concat(agentChange.name),
       className: "roster__drawer",
-      title: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { title: agentChange.name, children: agentChange.displayName }),
+      title: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { title: agentChange.name, children: agentChange.displayName }),
       ariaLabel: "".concat(AGENT_CHANGE_WORDS[agentChange.change], " ").concat(agentChange.displayName),
-      mark: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(AgentAvatar, { name: agentChange.displayName, size: 36 }),
+      mark: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(AgentAvatar, { name: agentChange.displayName, size: 36 }),
       subtitle: AGENT_CHANGE_WORDS[agentChange.change],
       onClose: () => setAgentChange(null),
       closeTestId: "roster-change-close",
       autoFocus: agentChange.change === "edit",
-      children: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+      children: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
         AgentChangePanel,
         {
           api: identityChanges,
@@ -95687,7 +96067,7 @@ function RosterPanel({
     },
     "".concat(agentChange.name, ":change")
   ) : null;
-  const createDrawer = identityChanges && form === "create" ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+  const createDrawer = identityChanges && form === "create" ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
     DetailDrawer,
     {
       testId: "roster-new-agent-drawer",
@@ -95696,19 +96076,19 @@ function RosterPanel({
       subtitle: "A long-term agent of this team",
       onClose: () => setForm(null),
       closeTestId: "roster-new-agent-close",
-      children: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(NewAgentForm, { api: identityChanges, onClose: () => setForm(null) })
+      children: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(NewAgentForm, { api: identityChanges, onClose: () => setForm(null) })
     }
   ) : null;
-  const teamDrawer = identityChanges?.team && form === "team" ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+  const teamDrawer = identityChanges?.team && form === "team" ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
     DetailDrawer,
     {
       testId: "roster-team-drawer",
       className: "roster__drawer",
-      title: "Team instructions",
+      title: "Team settings",
       subtitle: "Review each agent before applying changes",
       onClose: () => setForm(null),
       closeTestId: "roster-team-close",
-      children: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(TeamInstructions, { api: identityChanges, agents, onClose: () => setForm(null) })
+      children: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(TeamInstructions, { api: identityChanges, agents, onClose: () => setForm(null) })
     }
   ) : null;
   const drawer = changeDrawer ?? createDrawer ?? teamDrawer ?? (detailOpen ? agentDrawer : null);
@@ -95717,7 +96097,7 @@ function RosterPanel({
     else if (createDrawer || teamDrawer) setForm(null);
     else setDetailOpen(false);
   };
-  const main = empty4 ?? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+  const main = empty4 ?? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
     RosterWindow,
     {
       buckets,
@@ -95730,16 +96110,16 @@ function RosterPanel({
       render: view === "cards" ? cardFor : rowFor
     }
   );
-  return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(PanelShell, { className: "roster", testId: "roster-panel", density, showTechnicalIds: showIds, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("div", { ref: measureRef, className: "roster__measure", "aria-hidden": "true" }),
-    /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(PanelShell, { className: "roster", testId: "roster-panel", density, showTechnicalIds: showIds, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("div", { ref: measureRef, className: "roster__measure", "aria-hidden": "true" }),
+    /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
       PanelHeader,
       {
         title: "Roster",
         summary,
         summaryTestId: "roster-summary",
-        actions: teamOffered || identityChanges?.flags.canCreate ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
-          teamOffered ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+        actions: teamOffered || identityChanges?.flags.canCreate ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(import_jsx_runtime134.Fragment, { children: [
+          teamOffered ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
             Button,
             {
               size: "sm",
@@ -95749,10 +96129,10 @@ function RosterPanel({
                 setForm("team");
               },
               "data-testid": "roster-team-instructions",
-              children: "Team instructions"
+              children: "Team settings"
             }
           ) : null,
-          identityChanges?.flags.canCreate ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+          identityChanges?.flags.canCreate ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
             Button,
             {
               variant: "primary",
@@ -95780,8 +96160,8 @@ function RosterPanel({
         menu: { label: "More actions for Roster", items: menuItems, triggerTestId: "roster-menu" }
       }
     ),
-    entries.length ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(GlanceStrip, { ariaLabel: "Roster at a glance", testId: "roster-glance", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+    entries.length ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(GlanceStrip, { ariaLabel: "Roster at a glance", testId: "roster-glance", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
         FigureTile,
         {
           hero: true,
@@ -95789,7 +96169,7 @@ function RosterPanel({
           value: members.length,
           meter: ({ width: room }) => {
             const meterWidth = Math.min(132, room);
-            return /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+            return /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
               BarcodeMeter,
               {
                 filled: longLived,
@@ -95802,11 +96182,11 @@ function RosterPanel({
               }
             );
           },
-          foot: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(BarcodeLegend, { filled: longLived, outlined: helpers, live: working.length, labels: { live: "working" } }),
+          foot: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(BarcodeLegend, { filled: longLived, outlined: helpers, live: working.length, labels: { live: "working" } }),
           testId: "roster-glance:agents"
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
         FigureTile,
         {
           label: "Working",
@@ -95820,7 +96200,7 @@ function RosterPanel({
           testId: "roster-glance:working"
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
         FigureTile,
         {
           label: "Idle",
@@ -95831,35 +96211,35 @@ function RosterPanel({
           testId: "roster-glance:idle"
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
         FigureTile,
         {
           label: "Need attention",
           value: problems.length,
           tone: critical ? "crit" : warning ? "warn" : void 0,
-          foot: problems.length ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { className: "roster__attention-foot", children: [
-            degradedCount ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(StatusMark, { tone: "warn" }),
+          foot: problems.length ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { className: "roster__attention-foot", children: [
+            degradedCount ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(StatusMark, { tone: "warn" }),
               " ",
               degradedCount,
               " degraded"
             ] }) : null,
-            repairCount ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(StatusMark, { tone: "warn" }),
+            repairCount ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(StatusMark, { tone: "warn" }),
               " ",
               repairCount,
               " need",
               repairCount === 1 ? "s" : "",
               " repair"
             ] }) : null,
-            stalledCount ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(StatusMark, { tone: "crit" }),
+            stalledCount ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(StatusMark, { tone: "crit" }),
               " ",
               stalledCount,
               " stalled"
             ] }) : null,
-            brokenCount ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(StatusMark, { tone: "crit" }),
+            brokenCount ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(StatusMark, { tone: "crit" }),
               " ",
               brokenCount,
               " broken"
@@ -95872,14 +96252,14 @@ function RosterPanel({
         }
       )
     ] }) : null,
-    entries.length ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(
+    entries.length ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(
       FilterBar,
       {
         ariaLabel: "Roster filters",
         className: cx("roster__filters", filtersOpen && "is-expanded"),
-        afterSearch: showTypes || showGroups || stateFilter ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "roster__refine", children: [
-          filtered && /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { role: "status", children: plural(rows2.length, "match", "matches") }),
-          /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(
+        afterSearch: showTypes || showGroups || stateFilter ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "roster__refine", children: [
+          filtered && /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { role: "status", children: plural(rows2.length, "match", "matches") }),
+          /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(
             Button,
             {
               size: "sm",
@@ -95888,9 +96268,9 @@ function RosterPanel({
               "data-testid": "roster-refine",
               onClick: () => setFiltersOpen((open) => !open),
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(KitGlyph, { name: "filter" }),
+                /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(KitGlyph, { name: "filter" }),
                 "Filters",
-                filterCount > 0 && /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "cc-count", children: filterCount })
+                filterCount > 0 && /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { className: "cc-count", children: filterCount })
               ]
             }
           )
@@ -95901,7 +96281,7 @@ function RosterPanel({
         onClear: clearFilters,
         testId: "roster-filters",
         children: [
-          showTypes && (width > 0 && width < 720 ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+          showTypes && (width > 0 && width < 720 ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
             SelectField,
             {
               label: "Agent type",
@@ -95916,7 +96296,7 @@ function RosterPanel({
                 label: "".concat(label2, " (").concat(count5, ")")
               }))
             }
-          ) : /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+          ) : /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
             SegmentedControl,
             {
               ariaLabel: "Agent type",
@@ -95926,7 +96306,7 @@ function RosterPanel({
               className: "roster__groups"
             }
           )),
-          membership === "helpers" && /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+          membership === "helpers" && /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
             SearchPicker,
             {
               noun: "agent",
@@ -95940,7 +96320,7 @@ function RosterPanel({
               testId: "roster-parent-picker"
             }
           ),
-          showGroups && groupPicker ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+          showGroups && groupPicker ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
             SearchPicker,
             {
               noun: "group",
@@ -95953,18 +96333,18 @@ function RosterPanel({
               className: cx("cc-filter-chip", "roster__group-picker", group && "is-pressed"),
               testId: "roster-group-picker"
             }
-          ) : showGroups ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(SegmentedControl, { ariaLabel: "Agent groups", value: group, onChange: setGroup, options: groups, className: "roster__groups" }) : null
+          ) : showGroups ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(SegmentedControl, { ariaLabel: "Agent groups", value: group, onChange: setGroup, options: groups, className: "roster__groups" }) : null
         ]
       }
     ) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
       DrawerLayout,
       {
         className: "roster__layout",
-        main: /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "roster__main", "data-view": view, children: [
-          identityChanges ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(PendingIdentityRequests, { api: identityChanges }) : null,
+        main: /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "roster__main", "data-view": view, children: [
+          identityChanges ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(PendingIdentityRequests, { api: identityChanges }) : null,
           main,
-          identityChanges ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+          identityChanges ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
             ArchivedAgents,
             {
               api: identityChanges,
@@ -95999,9 +96379,9 @@ function PeerNames({ peers, findPeer, parent }) {
   const candidates = peers.slice(0, limit + 1).map((key) => ({ key, agent: findPeer(key) }));
   if (parent) candidates.sort((a2, b2) => Number(a2.agent === parent) - Number(b2.agent === parent));
   const shown = candidates.slice(0, limit);
-  return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { className: "roster__relations", "aria-label": "Connected to ".concat(plural(peers.length, "agent")), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(KitConnections, {}),
-    shown.map(({ key, agent }) => /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { className: "roster__relations", "aria-label": "Connected to ".concat(plural(peers.length, "agent")), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(KitConnections, {}),
+    shown.map(({ key, agent }) => /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
       AgentName,
       {
         id: agent?.identity || agent?.member_id || key,
@@ -96010,14 +96390,14 @@ function PeerNames({ peers, findPeer, parent }) {
       },
       key
     )),
-    peers.length > shown.length ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { className: "roster__relation-more", title: "Open the card for all connections", children: [
+    peers.length > shown.length ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { className: "roster__relation-more", title: "Open the card for all connections", children: [
       "+",
       peers.length - shown.length
     ] }) : null
   ] });
 }
 function KitConnections() {
-  return /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(KitGlyph, { name: "link", className: "roster__relations-mark" });
+  return /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(KitGlyph, { name: "link", className: "roster__relations-mark" });
 }
 function RosterCard({
   entry,
@@ -96038,24 +96418,24 @@ function RosterCard({
   const parent = entry.parent ? findPeer(entry.parent) : void 0;
   const relation = sideChatOf ? "Side chat" : "Helper";
   const parentName = parent && agentDisplayTitle(parent);
-  return /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
     EntityCard,
     {
       kind: "agent",
       testId: "roster-card:".concat(agent.member_id),
       className: entry.retired ? "roster__card is-retired" : "roster__card",
       dataAttributes: { "data-state": agentStateWord(agent) || "unknown", "data-health": agent.progress?.health || void 0, "data-status": entry.health.kind },
-      mark: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(AgentAvatar, { name: entry.name, size: 28, live: entry.working }),
-      title: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { title: identity, children: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(NumberedName, { children: entry.name }) }),
+      mark: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(AgentAvatar, { name: entry.name, size: 28, live: entry.working }),
+      title: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { title: identity, children: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(NumberedName, { children: entry.name }) }),
       activateLabel: entry.name,
-      subtitle: entry.parent ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("span", { className: "roster__parent", title: joinMeta(role, parentName ? "".concat(relation, " ").concat(sideChatOf ? "of" : "for", " ").concat(parentName) : relation), children: [
-        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(KitGlyph, { name: sideChatOf ? "chat" : "tree" }),
-        parentName ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "cc-visually-hidden", children: sideChatOf ? "Side chat of " : "Helper for " }),
-          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { className: "roster__parent-name", children: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(NumberedName, { children: parentName }) })
+      subtitle: entry.parent ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("span", { className: "roster__parent", title: joinMeta(role, parentName ? "".concat(relation, " ").concat(sideChatOf ? "of" : "for", " ").concat(parentName) : relation), children: [
+        /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(KitGlyph, { name: sideChatOf ? "chat" : "tree" }),
+        parentName ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(import_jsx_runtime134.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { className: "cc-visually-hidden", children: sideChatOf ? "Side chat of " : "Helper for " }),
+          /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { className: "roster__parent-name", children: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(NumberedName, { children: parentName }) })
         ] }) : relation
       ] }) : role || void 0,
-      status: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(StatusPill, { tone: entry.status.tone, children: entry.status.word }),
+      status: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(StatusPill, { tone: entry.status.tone, children: entry.status.word }),
       now: { text: entry.now.text, live: entry.now.live },
       trend: {
         values: activity2.hourly,
@@ -96064,11 +96444,11 @@ function RosterCard({
         kind: "bars"
       },
       figures: [countWords2(turns, "turn") + " today"],
-      relations: entry.peers.length ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(PeerNames, { peers: entry.peers, findPeer, parent }) : void 0,
+      relations: entry.peers.length ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(PeerNames, { peers: entry.peers, findPeer, parent }) : void 0,
       technical: showIds ? [{ label: "Identity", value: identity }] : void 0,
-      actions: onChat || onDetails ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
-        onChat ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(IconButton, { glyph: "chat", size: "sm", label: "".concat(chatLabel, ": ").concat(entry.name), onClick: onChat, "data-testid": "roster-card-chat:".concat(agent.member_id) }) : null,
-        onDetails ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(IconButton, { glyph: "open", size: "sm", label: "".concat(detailsLabel, ": ").concat(entry.name), onClick: onDetails, "data-testid": "roster-card-details:".concat(agent.member_id) }) : null
+      actions: onChat || onDetails ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(import_jsx_runtime134.Fragment, { children: [
+        onChat ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(IconButton, { glyph: "chat", size: "sm", label: "".concat(chatLabel, ": ").concat(entry.name), onClick: onChat, "data-testid": "roster-card-chat:".concat(agent.member_id) }) : null,
+        onDetails ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(IconButton, { glyph: "open", size: "sm", label: "".concat(detailsLabel, ": ").concat(entry.name), onClick: onDetails, "data-testid": "roster-card-details:".concat(agent.member_id) }) : null
       ] }) : void 0,
       selected,
       live: entry.working,
@@ -96100,7 +96480,7 @@ function RosterDrawer({
   const ledger2 = useActivityLedger();
   const { agent, activity: activity2 } = entry;
   const identity = agent.identity || agent.member_id;
-  const [confirming, setConfirming] = import_react106.default.useState(null);
+  const [confirming, setConfirming] = import_react107.default.useState(null);
   const change = lastChange(agent);
   const inFlight = agent.progress?.in_flight_work ?? 0;
   const showRespawn = actionVisibility?.respawn !== false && agent.affordances?.can_respawn && restartOffered(agent);
@@ -96108,7 +96488,7 @@ function RosterDrawer({
   const showRetire = actionVisibility?.retire !== false && agent.affordances?.can_retire;
   const sideChatOf = agent.side_chat_of || agent.labels?.side_chat_of;
   const spawnedBy = entry.spawnedBy;
-  const heatRows = import_react106.default.useMemo(
+  const heatRows = import_react107.default.useMemo(
     () => HEAT_ROWS.map((row) => ({
       key: row.key,
       label: row.label,
@@ -96117,7 +96497,7 @@ function RosterDrawer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [ledger2.version, entry.key, activity2.endMs]
   );
-  const heatColumns = import_react106.default.useMemo(
+  const heatColumns = import_react107.default.useMemo(
     () => Array.from({ length: 24 }, (_2, index3) => hourLabel(activity2.endMs - (24 - index3) * HOUR_MS2)),
     [activity2.endMs]
   );
@@ -96126,15 +96506,15 @@ function RosterDrawer({
     setConfirming(null);
     onLifecycle(identity, action2 === "retire" ? "meta/retire" : "meta/reset");
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(
     DetailDrawer,
     {
       testId: "roster-detail:".concat(agent.member_id),
       className: "roster__drawer",
-      title: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)("span", { title: identity, children: entry.name }),
+      title: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { title: identity, children: entry.name }),
       ariaLabel: "".concat(entry.name, ", details"),
-      mark: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(AgentAvatar, { name: entry.name, size: 36, live: entry.working }),
-      status: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(StatusPill, { tone: entry.status.tone, children: entry.status.word }),
+      mark: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(AgentAvatar, { name: entry.name, size: 36, live: entry.working }),
+      status: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(StatusPill, { tone: entry.status.tone, children: entry.status.word }),
       subtitle: roleAndGroup(agent) || void 0,
       onClose,
       closeTestId: "roster-detail-close",
@@ -96149,14 +96529,14 @@ function RosterDrawer({
         { label: "Profile", value: agent.role, plain: true }
       ],
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "roster__actions", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "cc-btn-row", children: [
-            actionVisibility?.chat !== false ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { variant: "primary", onClick: () => onChat(agent), children: actionLabels?.chat || "Open chat" }) : null,
-            actionVisibility?.inspect !== false ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { onClick: () => onDetails(agent), children: actionLabels?.inspect || "Details" }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "roster__actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "cc-btn-row", children: [
+            actionVisibility?.chat !== false ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(Button, { variant: "primary", onClick: () => onChat(agent), children: actionLabels?.chat || "Open chat" }) : null,
+            actionVisibility?.inspect !== false ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(Button, { onClick: () => onDetails(agent), children: actionLabels?.inspect || "Details" }) : null
           ] }),
-          showRespawn || showReset || showRetire ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("div", { className: "cc-btn-row", role: "group", "aria-label": "Lifecycle", children: [
-            showRespawn ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(Button, { size: "sm", onClick: () => onLifecycle(identity, "meta/respawn"), children: actionLabels?.respawn || "Respawn" }) : null,
-            showReset ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+          showRespawn || showReset || showRetire ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "cc-btn-row", role: "group", "aria-label": "Lifecycle", children: [
+            showRespawn ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(Button, { size: "sm", onClick: () => onLifecycle(identity, "meta/respawn"), children: actionLabels?.respawn || "Respawn" }) : null,
+            showReset ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
               Button,
               {
                 size: "sm",
@@ -96166,7 +96546,7 @@ function RosterDrawer({
                 children: actionLabels?.reset || "Reset"
               }
             ) : null,
-            showRetire ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+            showRetire ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
               Button,
               {
                 size: "sm",
@@ -96178,7 +96558,7 @@ function RosterDrawer({
               }
             ) : null
           ] }) : null,
-          identityControls ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+          identityControls ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
             AgentChangeButtons,
             {
               controls: identityControls,
@@ -96187,7 +96567,7 @@ function RosterDrawer({
               testIdPrefix: "roster-action:".concat(agent.member_id)
             }
           ) : null,
-          confirming ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+          confirming ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
             LifecycleConfirm,
             {
               action: confirming,
@@ -96201,12 +96581,12 @@ function RosterDrawer({
             }
           ) : null
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(DrawerSection, { label: "Now", testId: "roster-detail-now", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)("p", { className: "roster__now", "data-live": entry.now.live ? "true" : void 0, children: [
-            entry.now.live ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(StatusMark, { tone: "live" }) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(DrawerSection, { label: "Now", testId: "roster-detail-now", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("p", { className: "roster__now", "data-live": entry.now.live ? "true" : void 0, children: [
+            entry.now.live ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(StatusMark, { tone: "live" }) : null,
             entry.now.text
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
             KeyValueList,
             {
               items: [
@@ -96214,28 +96594,28 @@ function RosterDrawer({
                 agent.progress ? { label: "In flight", value: inFlight === 0 ? "Nothing" : plural(inFlight, "task") } : null,
                 change.words ? {
                   label: "Last change",
-                  value: /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
+                  value: /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(import_jsx_runtime134.Fragment, { children: [
                     change.words,
-                    change.at ? /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(import_jsx_runtime133.Fragment, { children: [
+                    change.at ? /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(import_jsx_runtime134.Fragment, { children: [
                       ", ",
-                      /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(RelativeTime, { value: change.at })
+                      /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(RelativeTime, { value: change.at })
                     ] }) : null
                   ] })
                 } : null,
                 agent.addressable === false ? { label: "Reachability", value: "Internal only" } : null,
-                sideChatOf ? { label: "Side chat of", value: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(AgentName, { id: sideChatOf, link: true }) } : null,
-                spawnedBy ? { label: "Started by", value: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(AgentName, { id: spawnedBy, link: true }) } : null
+                sideChatOf ? { label: "Side chat of", value: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(AgentName, { id: sideChatOf, link: true }) } : null,
+                spawnedBy ? { label: "Started by", value: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(AgentName, { id: spawnedBy, link: true }) } : null
               ]
             }
           )
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
           DrawerSection,
           {
             label: "Activity \xB7 24h",
             action: "".concat(countWords2(activity2.today.turnsStarted, "turn"), " today"),
             testId: "roster-detail-activity",
-            children: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+            children: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
               ActivityBars,
               {
                 values: activity2.hourly,
@@ -96249,7 +96629,7 @@ function RosterDrawer({
             )
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(DrawerSection, { label: "By hour", action: heatRows[0].values[busiest] ? "busiest ".concat(hourLabel(activity2.endMs - (24 - busiest) * HOUR_MS2)) : void 0, testId: "roster-detail-heat", children: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(DrawerSection, { label: "By hour", action: heatRows[0].values[busiest] ? "busiest ".concat(hourLabel(activity2.endMs - (24 - busiest) * HOUR_MS2)) : void 0, testId: "roster-detail-heat", children: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(
           HeatStrip,
           {
             rows: heatRows,
@@ -96263,14 +96643,14 @@ function RosterDrawer({
             testId: "roster-detail-heat-strip"
           }
         ) }),
-        entry.peers.length ? /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(DrawerSection, { label: "Connected to", count: entry.peers.length, testId: "roster-detail-peers", children: /* @__PURE__ */ (0, import_jsx_runtime133.jsx)(AgentConnections, { peers: entry.peers, findPeer, onSelect: onSelectPeer }) }) : null
+        entry.peers.length ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(DrawerSection, { label: "Connected to", count: entry.peers.length, testId: "roster-detail-peers", children: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(AgentConnections, { peers: entry.peers, findPeer, onSelect: onSelectPeer }) }) : null
       ]
     }
   );
 }
 
 // src/lib/use-identity-changes.ts
-var import_react107 = __toESM(require("react"));
+var import_react108 = __toESM(require("react"));
 var CHANGE_COMMANDS = {
   create: "createAgent",
   update: "updateAgent",
@@ -96294,22 +96674,22 @@ function useIdentityChanges({
   run,
   onChanged
 }) {
-  const [pending, setPending] = import_react107.default.useState([]);
-  const [ended, setEnded] = import_react107.default.useState([]);
-  const [revision2, setRevision] = import_react107.default.useState(0);
-  const workRef = import_react107.default.useRef(workIds);
+  const [pending, setPending] = import_react108.default.useState([]);
+  const [ended, setEnded] = import_react108.default.useState([]);
+  const [revision2, setRevision] = import_react108.default.useState(0);
+  const workRef = import_react108.default.useRef(workIds);
   workRef.current = workIds;
-  const refreshWorkRef = import_react107.default.useRef(refreshWork);
+  const refreshWorkRef = import_react108.default.useRef(refreshWork);
   refreshWorkRef.current = refreshWork;
-  const runRef = import_react107.default.useRef(run);
+  const runRef = import_react108.default.useRef(run);
   runRef.current = run;
-  const changedRef = import_react107.default.useRef(onChanged);
+  const changedRef = import_react108.default.useRef(onChanged);
   changedRef.current = onChanged;
-  const pendingRef = import_react107.default.useRef(pending);
+  const pendingRef = import_react108.default.useRef(pending);
   pendingRef.current = pending;
-  const aboutRef = import_react107.default.useRef(/* @__PURE__ */ new Map());
-  const sentRef = import_react107.default.useRef(/* @__PURE__ */ new Set());
-  const api = import_react107.default.useMemo(() => {
+  const aboutRef = import_react108.default.useRef(/* @__PURE__ */ new Map());
+  const sentRef = import_react108.default.useRef(/* @__PURE__ */ new Set());
+  const api = import_react108.default.useMemo(() => {
     const changed = () => {
       setRevision((current) => current + 1);
       changedRef.current();
@@ -96485,7 +96865,7 @@ function useIdentityChanges({
   }, []);
   const { available, canCreate, canChange, canRemove } = flags;
   const teamAvailable = canChange && recordReadable && Boolean(workIds);
-  return import_react107.default.useMemo(
+  return import_react108.default.useMemo(
     () => available || readable ? {
       ...api,
       team: teamAvailable ? api.team : void 0,
@@ -96505,190 +96885,6 @@ function useIdentityChanges({
 
 // src/panels/AgentDetailsPanel.tsx
 var import_react109 = __toESM(require("react"));
-
-// src/panels/AgentModelAndTools.tsx
-var import_react108 = __toESM(require("react"));
-
-// src/lib/agent-observations.ts
-function object3(value) {
-  return value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
-}
-function text17(value) {
-  return typeof value === "string" && value && value.trim() === value ? value : void 0;
-}
-function inspectedSession(identity, view, agent) {
-  const sessionId = text17(view.continuity?.session_id);
-  if (!sessionId || !text17(identity) || view.identity !== identity || view.session_repair) return null;
-  if (agent && (agent.identity || agent.member_id) !== identity) return null;
-  if (agent?.session_id !== void 0 && agent.session_id !== sessionId) return null;
-  const generation = view.continuity?.generation ?? view.generation;
-  if (view.generation !== void 0 && view.generation !== generation) return null;
-  if (generation !== void 0 && agent?.generation !== void 0 && agent.generation !== generation) return null;
-  for (const missing of [view.unobserved, agent?.unobserved]) {
-    if (missing?.reason === "refresh_pending" || missing?.fields.some(
-      (field) => ["continuity", "session_id", "continuity.session_id", "generation", "agent_runtime_id"].includes(field)
-    )) return null;
-  }
-  return { identity, sessionId };
-}
-function matching(raw, session) {
-  const row = object3(raw);
-  return row?.identity === session.identity && row.session_id === session.sessionId ? row : void 0;
-}
-function target(raw) {
-  return raw === void 0 ? "None" : text17(object3(raw)?.target_model) ?? "Unknown";
-}
-function pendingSwitch(raw) {
-  const change = object3(raw);
-  const model = target(raw);
-  if (!change || !text17(change.target_model)) return model;
-  const phase2 = text17(object3(change.phase)?.phase)?.replaceAll("_", " ");
-  const duration3 = object3(change.duration);
-  const finite2 = object3(duration3?.duration);
-  const length = duration3?.duration_type === "until_changed" ? "until changed" : duration3?.duration_type !== "finite" ? void 0 : finite2?.duration === "one_turn" ? "one turn" : finite2?.duration === "turns" && typeof finite2.turns === "number" && Number.isSafeInteger(finite2.turns) && finite2.turns > 0 ? "".concat(finite2.turns, " turns") : void 0;
-  return [model, phase2, length].filter(Boolean).join(" \xB7 ");
-}
-function sessionModels(raw, session) {
-  const row = matching(raw, session);
-  const baseline = text17(row?.baseline_model);
-  const effective = text17(row?.effective_model);
-  if (!row || !baseline || !effective) return null;
-  return {
-    baseline,
-    effective,
-    provider: text17(row.session_provider) ?? "Unknown",
-    turn: target(row.active_turn_override),
-    operation: target(row.active_operation_override),
-    pending: pendingSwitch(row.pending_switch_turn)
-  };
-}
-function sessionTools(raw, session) {
-  const row = matching(raw, session);
-  if (!row || !Array.isArray(row.tools) || !row.tools.every((name2) => text17(name2))) return null;
-  const names = row.tools;
-  if (new Set(names).size !== names.length) return null;
-  if (row.tools_source === "recorded") {
-    const { record_revision: revision2, published_at_ms: publishedAt } = row;
-    return {
-      source: "recorded",
-      names,
-      revision: typeof revision2 === "number" && Number.isSafeInteger(revision2) && revision2 >= 0 ? revision2 : void 0,
-      publishedAt: typeof publishedAt === "number" && Number.isSafeInteger(publishedAt) && publishedAt >= 0 && publishedAt <= 864e13 ? publishedAt : void 0
-    };
-  }
-  if (row.tools_source === "no_build_recorded" && !names.length) return { source: "no_build_recorded" };
-  if (row.tools_source !== "live" || row.record_revision !== void 0 || row.published_at_ms !== void 0) return null;
-  return { source: "live", names };
-}
-function familyUsability(record15, session, visible, tools) {
-  if (visible?.source !== "live" || !record15 || hasNoMember(record15) || record15.name !== session.identity || !tools || tools.inconsistent || tools.agent !== session.identity || !tools.specDigest || tools.specDigest !== record15.specDigest || !tools.profile || tools.profile !== record15.profile) return [];
-  const names = new Set(visible.names);
-  return tools.units.filter((unit) => unit.kind === "family").map((unit) => {
-    const label2 = toolUnitTitle(unit);
-    const visibleFamily = unit.active.state === "on" && unit.tools.length > 0 && unit.tools.every((name2) => names.has(name2));
-    const absentFamily = unit.active.state === "off" && unit.tools.length === 0 && unit.usable.state === "no";
-    if (unit.active.source !== "live" || !visibleFamily && !absentFamily) return { label: label2, value: "Unknown" };
-    const reason = unit.usable.reason;
-    const use = unit.usable.state === "yes" && !reason ? "Usable" : unit.usable.state === "no" ? "Not usable" : "Unknown";
-    return { label: label2, value: reason ? "".concat(use, " \xB7 ").concat(toolReasonWords(reason)) : use };
-  });
-}
-
-// src/panels/AgentModelAndTools.tsx
-var import_jsx_runtime134 = require("react/jsx-runtime");
-function AgentModelAndTools({ identity, view, agent, api, work }) {
-  if (!api.loadRoutingStatus && !api.loadResolvedTools) return null;
-  const session = inspectedSession(identity, view, agent);
-  const key = JSON.stringify([
-    identity,
-    session?.sessionId,
-    view.continuity?.agent_runtime_id,
-    view.continuity?.generation,
-    view.generation,
-    view.state,
-    agent?.mob_id,
-    agent?.member_id,
-    agent?.agent_id,
-    agent?.generation,
-    agent?.state,
-    work?.map((item) => [item.id, item.status, item.claimedAt]),
-    api.revision,
-    view.progress?.run_state,
-    agent?.progress?.run_state,
-    view.progress?.in_flight_work,
-    agent?.progress?.in_flight_work,
-    view.progress?.last_progress_at_ms,
-    agent?.progress?.last_progress_at_ms,
-    view.last_activity_ms,
-    agent?.last_activity_ms,
-    !!api.loadRoutingStatus,
-    !!api.loadResolvedTools,
-    !!api.loadObservedRecord,
-    !!api.loadObservedTools
-  ]);
-  return /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(PanelSection, { label: "Model and tools", headerAs: "h3", padded: true, testId: "inspect-model-tools:".concat(identity), children: session ? /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(SessionCheck, { api, session }, key) : /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("p", { className: "agent-details__muted", children: "Unknown. The current session could not be verified." }) });
-}
-async function read(load, identity) {
-  try {
-    return load ? await load(identity) : null;
-  } catch {
-    return null;
-  }
-}
-function SessionCheck({ api, session }) {
-  const [seen, setSeen] = import_react108.default.useState(null);
-  const busy = seen !== null && (seen.models === void 0 || seen.record === void 0 || seen.tools === void 0 || seen.families === void 0);
-  const { identity } = session;
-  function check2() {
-    setSeen({ started: Date.now() });
-    const add2 = (values) => setSeen((current) => current && { ...current, ...values });
-    void read(api.loadObservedRecord, identity).then((record16) => {
-      add2({ record: record16?.name === identity ? record16 : null });
-    });
-    void read(api.loadRoutingStatus, identity).then((value) => add2({ models: sessionModels(value, session) }));
-    void read(api.loadResolvedTools, identity).then((value) => add2({ tools: sessionTools(value, session) }));
-    void read(api.loadResolvedTools && api.loadObservedTools, identity).then((result) => {
-      add2({ families: result?.kind === "tools" ? result.tools : null });
-    });
-  }
-  const record15 = seen?.record;
-  const models = seen?.models;
-  const tools = seen?.tools;
-  const rows2 = familyUsability(record15 ?? null, session, tools ?? null, seen?.families ?? null);
-  return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(import_jsx_runtime134.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "agent-details__part", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "agent-details__part-head", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(Button, { size: "sm", disabled: busy, onClick: check2, children: busy ? "Checking\u2026" : "Check model and tools" }),
-        seen && /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(RelativeTime, { value: seen.started, prefix: "requested" })
-      ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("p", { role: "status", className: "agent-details__muted", children: !seen ? "Unknown until checked. This read leaves the agent and its work undisturbed." : busy ? "Reading this session. A tool list may take until the current run ends." : "Each result reflects a separate read. Check again after changes." })
-    ] }),
-    seen && /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(KeyValueList, { items: [
-      { label: "Configured model", value: record15 === void 0 ? "Checking\u2026" : record15?.model ? "".concat(record15.model, " (").concat(record15.modelOverride ? "Agent override" : "Profile default", ")") : "Unknown" },
-      { label: "Session baseline", value: models === void 0 ? "Checking\u2026" : models?.baseline ?? "Unknown" },
-      { label: "Effective model", value: models === void 0 ? "Checking\u2026" : models?.effective ?? "Unknown" },
-      { label: "Session provider", value: models?.provider ?? "Unknown" },
-      { label: "Turn override", value: models?.turn ?? "Unknown" },
-      { label: "Operation override", value: models?.operation ?? "Unknown" },
-      { label: "Pending switch", value: models?.pending ?? "Unknown" }
-    ] }),
-    seen && /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)("div", { className: "agent-details__part", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(KeyValueList, { items: [
-        { label: "Live tools", value: tools === void 0 ? "Checking\u2026" : tools?.source === "live" ? tools.names.join(", ") || "None" : "Unknown" },
-        tools?.source === "recorded" && { label: "Last recorded build", value: tools.names.join(", ") || "None" },
-        tools?.source === "recorded" && tools.revision !== void 0 && { label: "Tool record revision", value: tools.revision },
-        tools?.source === "recorded" && tools.publishedAt !== void 0 && { label: "Recorded", value: /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(RelativeTime, { value: tools.publishedAt }) },
-        tools?.source === "no_build_recorded" && { label: "Last recorded build", value: "No build recorded" },
-        !rows2.length && { label: "Usable tools", value: busy ? "Checking\u2026" : "Unknown" }
-      ] }),
-      rows2.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(import_jsx_runtime134.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("span", { className: "agent-details__part-label", children: "Tool families" }),
-        /* @__PURE__ */ (0, import_jsx_runtime134.jsx)("p", { className: "agent-details__muted", children: "Usable means the agent can call at least one tool in the family." }),
-        /* @__PURE__ */ (0, import_jsx_runtime134.jsx)(KeyValueList, { items: rows2 })
-      ] })
-    ] })
-  ] });
-}
 
 // src/lib/member-inbox.ts
 function memberInboxOffered(methods) {
@@ -99145,8 +99341,8 @@ var ScheduleWeek = import_react112.default.memo(function ScheduleWeek2({
   const setPage = (page) => {
     setPosition({ page, filter });
     const list5 = hourRef.current;
-    const controls = list5?.firstElementChild;
-    if (list5 && controls && list5.getBoundingClientRect().top + 1 < controls.getBoundingClientRect().top) {
+    const controls2 = list5?.firstElementChild;
+    if (list5 && controls2 && list5.getBoundingClientRect().top + 1 < controls2.getBoundingClientRect().top) {
       list5.scrollIntoView?.({ block: "start", inline: "nearest" });
     }
   };
@@ -99243,9 +99439,9 @@ var ScheduleWeek = import_react112.default.memo(function ScheduleWeek2({
             title: "".concat(name2, " \xB7 ").concat(nameOf(schedule.identity)),
             onFocus: (event) => {
               const job = event.currentTarget;
-              const controls = hourRef.current?.firstElementChild;
-              if (!controls || !job.matches(":focus-visible")) return;
-              const gap2 = job.getBoundingClientRect().top - controls.getBoundingClientRect().bottom;
+              const controls2 = hourRef.current?.firstElementChild;
+              if (!controls2 || !job.matches(":focus-visible")) return;
+              const gap2 = job.getBoundingClientRect().top - controls2.getBoundingClientRect().bottom;
               if (gap2 < 0) job.closest(".cc-drawer-layout__main")?.scrollBy?.(0, Math.floor(gap2));
             },
             onClick: () => onOpen(schedule),
@@ -104953,7 +105149,7 @@ function WorkGraphLinks(props) {
   const [measure, shape, shortHeight] = useTraceShape();
   const branchSize = shape === "wide" ? BRANCH_SIZE : 1;
   const primary = import_react121.default.useRef(null);
-  const controls = import_react121.default.useRef(null);
+  const controls2 = import_react121.default.useRef(null);
   const moveFocus = import_react121.default.useRef(false);
   import_react121.default.useLayoutEffect(() => {
     if (scope.current === props.filterKey) return;
@@ -104974,7 +105170,7 @@ function WorkGraphLinks(props) {
     if (moveFocus.current) {
       moveFocus.current = false;
       primary.current?.querySelector(".work-map__item")?.focus({ preventScroll: true });
-    } else if (!shortHeight || !controls.current?.contains(document.activeElement)) {
+    } else if (!shortHeight || !controls2.current?.contains(document.activeElement)) {
       return;
     }
     primary.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
@@ -105071,7 +105267,7 @@ function WorkGraphLinks(props) {
         restore: restoreImpact
       }
     ) : showTrace ? /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(import_jsx_runtime146.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("div", { className: "work-links__navigation", ref: controls, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)("div", { className: "work-links__navigation", ref: controls2, children: [
         last >= 0 ? /* @__PURE__ */ (0, import_jsx_runtime146.jsxs)(Button, { size: "sm", variant: "ghost", onClick: () => {
           const previous3 = trail2[last];
           if (previous3.fromImpact && index3.hasImpact) {
@@ -105334,7 +105530,7 @@ function WorkGraphOverview({
   });
   const page = (key, count5, size, label2) => {
     const range = pageRange(count5, size, pages[key] ?? 0);
-    const controls = /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(RangePager, { range, label: label2, onChange: (index3) => {
+    const controls2 = /* @__PURE__ */ (0, import_jsx_runtime147.jsx)(RangePager, { range, label: label2, onChange: (index3) => {
       setPages((current) => ({ ...current, [key]: index3 }));
       const root4 = scroll.current;
       const section = root4?.querySelector('[data-section="'.concat(key, '"]'));
@@ -105344,7 +105540,7 @@ function WorkGraphOverview({
         if (offset < 0) surface.scrollTop += offset - 6;
       }
     } });
-    return { ...range, controls };
+    return { ...range, controls: controls2 };
   };
   const goals = page("goals", map4.goals.length, 12, "goals");
   const other = page(by, map4[by].length, 24, by === "status" ? "statuses" : "holders");
@@ -111346,7 +111542,7 @@ function DisplayOptions({
   const [open, setOpen] = import_react133.default.useState(false);
   const triggerRef = import_react133.default.useRef(null);
   const popoverId = "".concat(import_react133.default.useId(), "-display");
-  const controls = [
+  const controls2 = [
     {
       label: "Theme",
       testId: "display-theme",
@@ -111415,7 +111611,7 @@ function DisplayOptions({
         anchorRef: triggerRef,
         onClose: () => setOpen(false),
         ariaLabel: "Display",
-        controls,
+        controls: controls2,
         onReset,
         resetDisabled: !chosen,
         resetLabel: "Reset display",
@@ -121364,7 +121560,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "a05557a77f91".trim() : "";
+  const named = true ? "00a557db68b7".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   session even when two teams use the same member name.
 - **Today → Coordination** shows per-agent token cost estimates, the
   reference rates and the number of turns priced in each interval.
+- In **Roster → Team settings**, preview and verify display groups,
+  context and instructions for several agents. The Console defers a
+  member’s whole change if a profile or runtime change would replace
+  its setup.
 
 ## [0.9.25] - 2026-12-16
 

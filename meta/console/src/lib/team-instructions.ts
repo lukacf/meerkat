@@ -2,7 +2,7 @@ import { memberNameInMob } from "../../../packages/console-core/src/member-ref";
 import { isConsoleMobNotLoaded } from "../../../packages/console-core/src/mob-door";
 import type { ConsoleAgent } from "../types";
 import {
-  agentIdentityControls, answeredRefusalOf, hasNoMember, readRefusalSentence, refusalSentence,
+  agentIdentityControls, answeredRefusalOf, canonicalJson, hasNoMember, presentationGroupOf, readRefusalSentence, refusalSentence,
   type AgentOutcome, type AgentRecord,
 } from "./identity-changes";
 import type { IdentityChangesApi } from "./use-identity-changes";
@@ -42,13 +42,85 @@ export function targetChanged(target: TeamTarget, agent: ConsoleAgent | undefine
   return JSON.stringify(current?.slice().sort()) !== JSON.stringify(originalWork?.slice().sort());
 }
 
-type InstructionUpdate = { name: string; expected_spec_digest: string; set: { instructions: string[] } };
+export interface TeamSettings {
+  group?: string;
+  clearGroup?: boolean;
+  context?: string;
+  profile?: string;
+  runtimeMode?: "" | "turn_driven" | "autonomous_host";
+}
+
+export interface TeamSet {
+  instructions?: string[];
+  presentation_group?: string;
+  clear_presentation_group?: true;
+  context?: Record<string, unknown>;
+  profile?: string;
+  runtime_mode_override?: string;
+}
+
+type TeamUpdate = { name: string; expected_spec_digest: string; set: TeamSet };
+type Proposed = { record: AgentRecord; request: TeamUpdate; plan: "allow" | "notify" | "require_approval" };
 
 export type TeamReview = TeamTarget & (
   | { kind: "blocked"; reason: string }
   | { kind: "same"; record: AgentRecord }
-  | { kind: "ready"; record: AgentRecord; request: InstructionUpdate; plan: "allow" | "notify" | "require_approval" }
+  | ({ kind: "deferred" } & Proposed)
+  | ({ kind: "ready" } & Proposed)
 );
+
+function controls(value: string) {
+  return /\p{Cc}/u.test(value);
+}
+
+/** Leave unspecified fields out. In particular, an empty text box must
+ * never erase instructions, clear a group or replace an existing context. */
+export function teamProposal(text: string, settings: TeamSettings): { set: TeamSet } | { error: string } {
+  const set: TeamSet = {};
+  if (text.trim()) set.instructions = [text];
+  const group = presentationGroupOf(settings.group);
+  if (group && (settings.clearGroup || controls(group))) return { error: "Enter a single display group or clear it." };
+  if (group) set.presentation_group = group;
+  if (settings.clearGroup) set.clear_presentation_group = true;
+  if (settings.context?.trim()) {
+    try {
+      const context = JSON.parse(settings.context, (_, value) => {
+        if (typeof value === "number" && (!Number.isFinite(value) || (Number.isInteger(value) && !Number.isSafeInteger(value)))) {
+          throw new Error("Unrepresentable number");
+        }
+        return value;
+      });
+      if (!context || typeof context !== "object" || Array.isArray(context)) return { error: "Use a JSON object for the context." };
+      set.context = context;
+    } catch {
+      return { error: "Enter valid JSON with finite numbers and safe integers." };
+    }
+  }
+  const profile = settings.profile?.trim();
+  if (profile && controls(profile)) return { error: "Enter a single profile name." };
+  if (profile) set.profile = profile;
+  if (settings.runtimeMode) set.runtime_mode_override = settings.runtimeMode;
+  return { set };
+}
+
+function difference(record: AgentRecord, proposed: TeamSet): TeamSet {
+  const set = { ...proposed };
+  if (canonicalJson(set.instructions) === canonicalJson(record.instructions)) delete set.instructions;
+  if (set.presentation_group === record.presentationGroup) delete set.presentation_group;
+  if (!record.presentationGroup) delete set.clear_presentation_group;
+  if (canonicalJson(set.context) === canonicalJson(record.context)) delete set.context;
+  if (set.profile === record.profile) delete set.profile;
+  if (set.runtime_mode_override === record.runtimeMode) delete set.runtime_mode_override;
+  return set;
+}
+
+export function matchesTeamSet(record: AgentRecord, set: TeamSet) {
+  return Object.keys(difference(record, set)).length === 0;
+}
+
+function disruptive(set: TeamSet) {
+  return set.profile !== undefined || set.runtime_mode_override !== undefined;
+}
 
 export type TeamResult =
   | { kind: "skipped" }
@@ -74,13 +146,15 @@ function unavailable(record: AgentRecord, name: string): string | null {
   return null;
 }
 
-/** Plan one replacement. Grouping, tools, labels and other settings stay
- * out of this request even when the agent has no explicit value for them. */
-export async function previewInstructions(
-  target: TeamTarget, text: string, team: TeamApi, current: () => boolean,
+// Each plan names the member and digest just read. Never send a subset of
+// an update that would move the member to another profile or runtime mode.
+export async function previewTeamChange(
+  target: TeamTarget, text: string, team: TeamApi, current: () => boolean, settings: TeamSettings = {},
 ): Promise<TeamReview> {
   const blocked = (reason: string): TeamReview => ({ ...target, kind: "blocked", reason });
-  if (!text.trim()) return blocked("Enter replacement instructions.");
+  const proposal = teamProposal(text, settings);
+  if ("error" in proposal) return blocked(proposal.error);
+  if (!Object.keys(proposal.set).length) return blocked("Enter at least one change.");
   if (!current()) return blocked(CHANGED);
   let record: AgentRecord;
   try {
@@ -91,15 +165,16 @@ export async function previewInstructions(
   if (!current()) return blocked(CHANGED);
   const issue = unavailable(record, target.name);
   if (issue) return blocked(issue);
-  if (record.instructions.length === 1 && record.instructions[0] === text) return { ...target, kind: "same", record };
-  const request = { name: target.name, expected_spec_digest: record.specDigest, set: { instructions: [text] } };
+  const set = difference(record, proposal.set);
+  if (!Object.keys(set).length) return { ...target, kind: "same", record };
+  const request = { name: target.name, expected_spec_digest: record.specDigest, set };
   try {
     const result = await team.plan("update", request);
     if (!current()) return blocked(CHANGED);
     if (result.kind === "refused") return blocked(refusalSentence(result.refusal));
     const plan = result.kind === "plan" ? result.plan.outcome : null;
     if (plan === "allow" || plan === "notify" || plan === "require_approval") {
-      return { ...target, kind: "ready", record, request, plan };
+      return { ...target, kind: disruptive(set) ? "deferred" : "ready", record, request, plan };
     }
   } catch {
     // A failed or unknown preview never authorizes a write.
@@ -109,13 +184,13 @@ export async function previewInstructions(
 
 /** Re-read for staleness only. The reviewed payload and its digest are never
  * rebuilt. A lost answer is reported with its request id and never retried. */
-export async function applyInstructions(
+export async function applyTeamChange(
   review: Extract<TeamReview, { kind: "ready" }>,
   api: IdentityChangesApi, current: () => boolean,
 ): Promise<TeamResult> {
   const team = api.team;
   const blocked = (reason: string): TeamResult => ({ kind: "blocked", reason });
-  if (!team || !current()) return blocked(CHANGED);
+  if (!team || !current() || disruptive(review.request.set)) return blocked(CHANGED);
   let latest: AgentRecord;
   try {
     latest = await team.loadRecord(review.name);
@@ -126,7 +201,9 @@ export async function applyInstructions(
   const issue = unavailable(latest, review.name);
   if (issue) return blocked(issue);
   if (latest.specDigest !== review.request.expected_spec_digest || latest.specRevision !== review.record.specRevision
-    || JSON.stringify(latest.instructions) !== JSON.stringify(review.record.instructions)) {
+    || latest.presentationGroup !== review.record.presentationGroup || latest.profile !== review.record.profile
+    || latest.runtimeMode !== review.record.runtimeMode || canonicalJson(latest.context) !== canonicalJson(review.record.context)
+    || canonicalJson(latest.instructions) !== canonicalJson(review.record.instructions)) {
     return blocked("The saved record changed. Preview the new revision before applying.");
   }
   const requestId = api.mintRequestId();

@@ -936,6 +936,14 @@ impl ServerHandler for ConsoleTools {
             .dispatch(caller, tool.method, tool.params(arguments), id)
             .await;
         if let Some(result) = answer.get_mut("result").filter(|r| !r.is_null()) {
+            if tool.method == "meta/workgraph/snapshot"
+                && matches!(&self.access, Access::Scoped(p) if !p.contains(&Permission::WorkgraphWrite))
+            {
+                // These flags advertise editing actions in the Console.
+                // A read-only token can still see notes and group history.
+                result["supports_disposition"] = Value::Bool(false);
+                result["supports_wait_note"] = Value::Bool(false);
+            }
             if delivery_metadata_only {
                 page::delivery_metadata(result)?;
             }

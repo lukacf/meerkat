@@ -17,7 +17,12 @@ fn result_schema(method: &str) -> Value {
     let strings = || json!({"type":"array","items":string()});
     let item = || {
         json!({"type":"object","properties":{
-            "id":string(),"title":string(),"status":string(),"revision":number()
+            "id":string(),"title":string(),"status":string(),"revision":number(),
+            "wait_note":{"type":"object","properties":{"reason":string(),"resume_when":string()}},
+            "operational":{"type":"object","properties":{
+                "state":string(),"claim":string(),"ready":boolean(),"waiting_on":list(),
+                "dispositions":list()
+            }}
         }})
     };
     let binding = || {
@@ -168,7 +173,12 @@ fn result_schema(method: &str) -> Value {
         "meta/workgraph/list" | "meta/workgraph/snapshot" | "meta/workgraph/ready" => json!({
             "items":{"type":"array","items":item()},"edges":list(),"attention":{"type":"array","items":binding()},
             "total_items":number(),"truncated":{"type":"boolean"},
-            "next_cursor":cursor(),"anchor_event_seq":number(),"changed_since_anchor":{"type":"boolean"}
+            "next_cursor":cursor(),"anchor_event_seq":number(),"changed_since_anchor":{"type":"boolean"},
+            "operational":boolean(),"supports_wait_note":boolean(),"supports_disposition":boolean()
+        }),
+        "meta/workgraph/dispose" => json!({
+            "realm_id":string(),"namespace":string(),"actor":object(),"at":string(),
+            "key":string(),"action":string(),"reason":string(),"items":list(),"retained":object()
         }),
         "meta/workgraph/events" | "meta/mob_events/query" => {
             json!({"events":list(),"next_after_seq":number()})

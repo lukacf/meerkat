@@ -289,8 +289,14 @@ async function operations(call, fixture, tools) {
   await call("meta_link_work", { from_id: first.id, to_id: second.id, kind: "blocks" });
   const snapshot = await call("meta_work_snapshot", { labels: ["sdk"], limit: 1 });
   assert.equal(snapshot.total_items, 2);
+  assert.equal(snapshot.operational, true);
+  assert.equal(snapshot.supports_disposition, true);
+  assert.equal(snapshot.supports_wait_note, true);
   const next = await call("meta_work_snapshot", { labels: ["sdk"], limit: 1, cursor: snapshot.next_cursor });
   assert.notEqual(next.items[0].id, snapshot.items[0].id);
+  const waiting = [snapshot.items[0], next.items[0]].find(item => item.id === second.id);
+  assert.ok(waiting.operational.waiting_on.some(reason =>
+    reason.kind === "unresolved_blocker" && reason.item_id === first.id));
   const atRevision = item => ({ id: item.id, expected_revision: item.revision });
   const current = async item => (await call("meta_get_work", { id: item.id })).item;
   const claimed = (await call("meta_claim_work", atRevision(await current(first)))).item;
@@ -298,8 +304,17 @@ async function operations(call, fixture, tools) {
   await assert.rejects(() => call("meta_close_work", atRevision(first)), /Console error/);
   const completed = await call("meta_close_work", { ...atRevision(claimed), status: "completed" });
   assert.equal(completed.item.status, "completed");
-  const blocked = await call("meta_block_work", atRevision(await current(second)));
+  const note = { reason: "Release on hold", resume_when: "Build finishes" };
+  const blocked = await call("meta_block_work", { ...atRevision(await current(second)), wait_note: note });
   assert.equal(blocked.item.status, "blocked");
+  assert.deepEqual(blocked.item.wait_note, note);
+  const value = { ...note, resume_when: "Tests pass" };
+  const edited = await call("meta_update_work", { ...atRevision(blocked.item), wait_note: { op: "set", value } });
+  assert.deepEqual((await current(second)).wait_note, value);
+  const cleared = await call("meta_update_work", { ...atRevision(edited.item), wait_note: { op: "clear" } });
+  assert.equal(cleared.item.status, "blocked");
+  assert.equal(cleared.item.wait_note, undefined);
+  await groupedChanges(call, atRevision, current);
   await goalsAndOrders(call, name);
 
   // Library mode has no Console schedule editor. The production gateway
@@ -336,6 +351,36 @@ async function operations(call, fixture, tools) {
 
 // The digest identifies the subject actually reviewed. Even two prompts
 // from the same agent in the same team cannot authorize one another.
+async function groupedChanges(call, atRevision, current) {
+  const create = async title => (await call("meta_create_work", { title, labels: ["group"] })).item;
+  const retained = await create("Release checklist");
+  const change = args => call("meta_dispose_work", args);
+  for (const action of ["cancel", "consolidate", "supersede"]) {
+    const sources = [await create(action + " A"), await create(action + " B")];
+    const args = {
+      action, key: "review-" + action, reason: "Reviewed both duplicates", items: sources.map(atRevision),
+      ...(action === "cancel" ? {} : { retained: atRevision(retained) }),
+    };
+    const stale = args.items.map(pin => ({ ...pin }));
+    stale[1].expected_revision++;
+    await assert.rejects(() => change({ ...args, items: stale }), /Console error/);
+    assert.equal((await current(sources[0])).revision, sources[0].revision);
+    const receipt = await change(args);
+    assert.deepEqual(await change(args), receipt);
+    await assert.rejects(() => change({ ...args, reason: "Changed after commit" }), /Console error/);
+    assert.equal(receipt.action, action);
+    assert.equal(receipt.actor.kind, "principal");
+    assert.deepEqual(receipt.retained, args.retained);
+    assert.deepEqual(receipt.items.map(row => row.id), sources.map(row => row.id));
+    for (const source of sources) {
+      assert.equal((await current(source)).status, action === "consolidate" ? source.status : "cancelled");
+    }
+    assert.equal((await current(retained)).revision, retained.revision);
+  }
+  const history = await call("meta_work_snapshot", { labels: ["group"], include_terminal: true });
+  assert.ok(history.items.some(item => item.operational.dispositions?.some(row => row.key === "review-cancel")));
+}
+
 async function reviewPrompts(call, fixture) {
   const ids = await fixture.control("review-prompts", {});
   const questions = async () => (await call("meta_list_questions")).question_sets;
@@ -563,7 +608,10 @@ async function exerciseGateway(stateDir, cleanup, report) {
   const reader = await connect(cleanup, restarted, observer.credential);
   const me = await reader.callTool({ name: "meta_whoami", arguments: {} });
   assert.ok(me.structuredContent.result.token_permissions.includes("agents_read"));
-  for (const name of ["meta_send_message", "meta_decide_approval"]) {
+  const work = (await reader.callTool({ name: "meta_work_snapshot", arguments: { limit: 1 } })).structuredContent.result;
+  assert.equal(work.supports_wait_note, false);
+  assert.equal(work.supports_disposition, false);
+  for (const name of ["meta_send_message", "meta_decide_approval", "meta_dispose_work"]) {
     await assert.rejects(() => reader.callTool({ name, arguments: {} }), /Outside token permissions/);
   }
   assert.ok(!fixture.logs().includes(observer.credential));

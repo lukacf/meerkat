@@ -4270,6 +4270,72 @@ async fn scoped_mcp_reviews_memory_and_confirms_goals_with_the_reviewed_evidence
 }
 
 #[tokio::test]
+async fn scoped_mcp_grouped_changes_require_the_reviewers_read_and_write_access() {
+    use super::mcp_door::test_client::{create_personal, door_answer, tool_answer};
+    let access = workgraph_access(&[ROOT]);
+    let console =
+        ApprovalConsole::start("mcp-dispose", enforced(), detached(), Some(access.clone())).await;
+    let app = &console.app;
+    let grant = create_personal(
+        app,
+        &person_token(),
+        &["workgraph_read", "workgraph_write"],
+        json!({"kind":"duration","seconds":600}),
+    )
+    .await;
+    let bearer = grant["token"].as_str();
+    let item = tool_answer(
+        app,
+        bearer,
+        "meta_create_work",
+        json!({"title":"Duplicate"}),
+    )
+    .await
+    .unwrap();
+    let pin = json!({"id":item["item"]["id"],"expected_revision":item["item"]["revision"]});
+    let args =
+        json!({"key":"discard-1","action":"cancel","items":[pin],"reason":"Reviewed duplicate"});
+    let name = "meta_dispose_work";
+    for permission in ["workgraph_read", "workgraph_write"] {
+        let limited =
+            create_personal(app, &person_token(), &[permission], json!({"kind":"never"})).await;
+        let token = limited["token"].as_str();
+        let response = door_answer(
+            app,
+            token,
+            "tools/call",
+            json!({"name":name,"arguments":args}),
+        )
+        .await;
+        assert_eq!(response["error"]["data"]["kind"], "token_scope");
+        if permission == "workgraph_read" {
+            let snapshot = tool_answer(app, token, "meta_work_snapshot", json!({}))
+                .await
+                .unwrap();
+            assert_eq!(snapshot["supports_disposition"], false);
+            assert_eq!(snapshot["supports_wait_note"], false);
+        }
+    }
+    let receipt = tool_answer(app, bearer, name, args.clone()).await.unwrap();
+    assert_eq!(receipt["actor"], json!({"kind":"principal","id":BOB}));
+    assert_eq!(receipt["items"][0]["id"], pin["id"]);
+    assert_eq!(
+        receipt,
+        tool_answer(app, bearer, name, args.clone()).await.unwrap()
+    );
+    // Even an exact replay is subject to the live access rules.
+    access
+        .upsert_rule(crate::access::AccessRule {
+            id: "workgraph".into(),
+            actions: vec![crate::access::ACTION_WORKGRAPH_VIEW.into()],
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(tool_answer(app, bearer, name, args).await.is_err());
+    console.stop().await;
+}
+
+#[tokio::test]
 async fn scoped_mcp_workgraph_pages_and_live_rules() {
     use super::mcp_door::test_client::{create_personal, tool_answer};
     let access = workgraph_access(&[ROOT]);

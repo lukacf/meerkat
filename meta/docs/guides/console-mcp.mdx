@@ -180,7 +180,7 @@ one permission.
 | --- | --- | --- |
 | Agents | `agents_read` | `agents_manage` for lifecycle and settings. Setting or changing peers also needs `topology_write`. A first message needs `messages_send`. Forking a conversation needs `conversations_read` too. |
 | Conversations | `conversations_read` | `messages_send` for sending, recovery, uploads, stopping turns and dismissing attention items. |
-| WorkGraph | `workgraph_read` | `workgraph_write` for items, assignments, goals and orders. Confirmation requires `workgraph_read` and `approvals_decide`. |
+| WorkGraph | `workgraph_read` | `workgraph_write` for items, assignments, goals and orders. Grouped changes require both. Confirmation requires `workgraph_read` and `approvals_decide`. |
 | Approvals | `approvals_read` | `approvals_decide` for decisions and authorized withdrawals. Usually grant both so the client can review what it decides. |
 | Schedules | `schedules_read` | `schedules_write` to pause or delete. Creating, editing or resuming also needs `messages_send`. |
 | Memory | `memory_read` for records and history. Reading quarantine evidence also needs `approvals_read`. | `memory_write` to maintain and erase memories. Review needs `memory_read` and `approvals_decide`. |
@@ -335,7 +335,9 @@ Here is a first call after initialization.
 Each request authenticates separately. An invalid, expired or revoked
 credential receives `401` with `WWW-Authenticate: Bearer`. The gateway
 also rejects credential query parameters, even alongside a valid bearer.
-It rejects an untrusted browser Origin. The [Console host
+It rejects an untrusted browser `Origin` with `403` before checking the
+credential. Verify the public base URL and proxy headers if a trusted
+browser receives this response. The [Console host
 checks](/guides/console#authentication) and [listed gateway
 rules](/guides/authentication#a-console-page-of-another-gateway) apply.
 Other HTTP methods receive `405`. An unsupported content type receives
@@ -489,6 +491,25 @@ Use the revision from a fresh read as `expected_revision` for changes.
 `mode: "coordinate"` at creation if the goal may need a new assignee.
 The default mode, `pursue`, keeps the original target.
 
+For execution and waits, inspect `items[].operational` on the snapshot.
+An active claim alone does not mean work is running. If `supports_wait_note`
+is true, `meta_block_work` accepts a `wait_note` with `reason` and
+`resume_when`. Use `meta_update_work` to replace it with
+`{"op":"set","value":{"reason":"Awaiting review","resume_when":"Review lands"}}`
+or clear it with `{"op":"clear"}` in the `wait_note` field. Notes describe
+the wait and leave scheduling and readiness unchanged.
+
+If `supports_disposition` is true, use `meta_dispose_work` to change up to
+32 items together. Review each source and put its `id` and
+`expected_revision` in `items`. Keep the group in one namespace.
+Use `action: "cancel"` to cancel the sources. To replace them, use
+`"supersede"` and pass a distinct `retained` item with its own revision.
+Use `"consolidate"` with a retained item to link them without cancelling.
+Supply a single-line `reason` and a new `key`. A retry must send the same
+ordered pins, action and reason with that key. The receipt contains both
+the observed and committed revisions. If the selection is stale, review a
+fresh snapshot before trying a new operation.
+
 Use the `attention.binding_id` from the create result with `meta_goal_status`.
 Two different revisions protect changes.
 
@@ -621,10 +642,10 @@ header. For `404`, check the base path and whether the gateway enabled MCP.
 
 ## Tool inventory
 
-Of the 99 methods in the shared Console command contract, 91 have named
+Of the 101 methods in the shared Console command contract, 93 have named
 MCP tools. The other eight cover discovery, access administration and
-host preparation. The catalog also includes 30 operations available
-through the same gateway, for 121 tools in total. **Console** marks a contract
+host preparation. The catalog also includes 29 operations available
+through the same gateway, for 122 tools in total. **Console** marks a contract
 method and **Additional** marks one of these other operations.
 
 All rows require the issuer's current Console rights.
@@ -751,6 +772,7 @@ The [RPC reference](/api/rpc) documents the underlying operations.
 | `meta_claim_work` | `meta/workgraph/claim` | Console | `workgraph_write` |
 | `meta_close_work` | `meta/workgraph/close` | Console | `workgraph_write` |
 | `meta_create_work` | `meta/workgraph/create` | Additional | `workgraph_write` |
+| `meta_dispose_work` | `meta/workgraph/dispose` | Console | `workgraph_read` + `workgraph_write` |
 | `meta_work_events` | `meta/workgraph/events` | Console | `workgraph_read` |
 | `meta_add_work_evidence` | `meta/workgraph/evidence/add` | Additional | `workgraph_write` |
 | `meta_work_facts` | `meta/workgraph/facts` | Additional | `workgraph_read` |
@@ -775,7 +797,7 @@ The [RPC reference](/api/rpc) documents the underlying operations.
 | `meta_ready_work` | `meta/workgraph/ready` | Additional | `workgraph_read` |
 | `meta_release_work` | `meta/workgraph/release` | Console | `workgraph_write` |
 | `meta_work_snapshot` | `meta/workgraph/snapshot` | Console | `workgraph_read` |
-| `meta_update_work` | `meta/workgraph/update` | Additional | `workgraph_write` |
+| `meta_update_work` | `meta/workgraph/update` | Console | `workgraph_write` |
 
 ### Schedules
 

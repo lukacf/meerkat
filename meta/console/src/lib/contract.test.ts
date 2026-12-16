@@ -124,6 +124,10 @@ test("every Console command has a documented MCP tool or an explicit boundary", 
     "meta/access/rules/upsert", "meta/access/rules/delete", "meta/access/groups/set", "meta/access/groups/delete",
   ];
   assert.deepEqual([...commands].filter(method => !methods.has(method)).sort(), boundaries.sort());
+  const mapped = commands.size - boundaries.length;
+  assert.ok(inventory.includes(`Of the ${commands.size} methods in the shared Console command contract, ${mapped} have named`));
+  assert.ok(inventory.includes(`includes ${tools.size - mapped} operations available`));
+  assert.ok(inventory.includes(`for ${tools.size} tools in total`));
   const explanation = guide.split("### Boundaries")[1].split("###")[0];
   for (const method of boundaries) assert.ok(explanation.includes("`" + method + "`"), method);
 });

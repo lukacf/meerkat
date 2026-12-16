@@ -110,7 +110,15 @@ and what is refused, and why, is the same as on this page. Core's
 [work order tools](https://docs.rkat.ai/reference/workgraph-reference#work-order-tools)
 reference has their arguments.
 
-**Choose a member of your own mob.** For `assign` and `transfer`, pass
+**Choose a member of your own mob.**
+
+The `member_id` and `identity` forms of `workgraph_order_offer` require
+0.9.26 or later. In 0.9.25, use the full `local` key. For member ID
+`intake` in mob `ops`, set `acceptor` to
+`{"kind":"local","key":{"kind":"agent","id":"mob/ops/agent/intake"}}`.
+The older `member` form belongs to Meta RPC, not to the agent tool.
+
+For `assign` and `transfer`, pass
 the recipient in `acceptor` to `workgraph_order_offer`. If the agent’s
 `identity_list` tool shows the durable `name` as `ops:reviewer`, offer
 a check like this.
@@ -221,7 +229,9 @@ and a person signed in to the Console.
    read it. If the item changed since, the offer is refused and you read it
    again.
 3. **Offer it** by durable name (`identity`) or exact roster ID
-   (`member_id`). The gateway also accepts the RPC form `member`, which
+   (`member_id`) from 0.9.26. For a 0.9.25 gateway, use
+   `"acceptor": {"kind":"member","member":"intake"}` for `intake`.
+   The RPC still accepts `member` in 0.9.26. This form
    reads values starting with `mk--` as literal IDs. Use `identity` for
    a durable name that starts that way.
 

@@ -2584,7 +2584,15 @@ of the other WorkGraph tools; a scope other than the graph's own is refused.
 | `workgraph_order_list` | optional `mine` (`acceptor`, `offerer`, `holder`), `acceptor`, `offerer`, `item_id`, `parent_item_id`, `exchange`, `counterpart_order`, `states`, `limit`, `cursor`, `answer` |
 | `workgraph_order_pending` | optional `limit`, `cursor`, `answer` |
 
-**Offer work to a member of your own mob.** For `assign` and `transfer`,
+**Offer work to a member of your own mob.**
+
+The `member_id` and `identity` forms of `workgraph_order_offer` require
+0.9.26 or later. In 0.9.25, use the full `local` key. For member ID
+`intake` in mob `ops`, set `acceptor` to
+`{"kind":"local","key":{"kind":"agent","id":"mob/ops/agent/intake"}}`.
+The older `member` form belongs to Meta RPC, not to the agent tool.
+
+For `assign` and `transfer`,
 choose the `acceptor` form that matches the source of the address.
 Core supplies the mob from the acting member’s binding.
 

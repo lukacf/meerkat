@@ -2232,6 +2232,19 @@ async fn operator_instruction_citation_requires_principal_and_current_reader(kin
             .await,
         Err(CitationError::HostPrincipalRequired)
     ));
+    // The service-bound source path checks identity before any source lookup.
+    assert!(matches!(
+        rig.as_actor("liaison", 3)
+            .cite_current_operator_instruction_with_origin(&row.slot, owner, &proposal)
+            .await,
+        Err(CitationError::HostPrincipalRequired)
+    ));
+    assert!(matches!(
+        row.proposer()
+            .cite_current_operator_instruction_with_origin(&row.slot, owner, &proposal)
+            .await,
+        Err(CitationError::Unavailable)
+    ));
     let outsider =
         WorkActor::host_principal(WorkOwnerKey::principal("another-office").unwrap()).unwrap();
     assert!(matches!(

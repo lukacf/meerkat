@@ -260,8 +260,9 @@ mod tests {
         };
         use meerkat_core::service::SessionServiceInstructionExt;
         use meerkat_core::{
-            InstructionEffect, InstructionKey, InstructionNamespace, InstructionRevision,
-            InstructionSlot, InstructionWriteDisposition, SessionId, SessionInstructionChange,
+            InstructionActiveRef, InstructionContentDigest, InstructionEffect, InstructionKey,
+            InstructionNamespace, InstructionRevision, InstructionSlot,
+            InstructionWriteDisposition, SessionId, SessionInstructionChange,
             SessionInstructionWrite,
         };
         use meerkat_workgraph::{
@@ -269,14 +270,15 @@ mod tests {
             WorkAdmissionKey, WorkDecisionGrant, WorkDecisionGrantAnswer, WorkDecisionScope,
             WorkDecisionTopic, WorkGrantRef, WorkGrantSource, WorkGraphService,
             WorkInstructionCitation, WorkInstructionCitationError as CitationError,
-            WorkInstructionContextRequest, WorkInstructionSource, WorkInstructionSpeaker,
-            WorkItemId, WorkNamespace, WorkOrderHoldAnswer, WorkOrderParty, WorkOwner,
-            WorkOwnerKey, WorkParticipantRole, WorkProposalId, WorkRegisterHostAnswer,
-            WorkRegisterHostFacts, WorkRegisterInput, WorkRegisterOutcome, WorkRegisterReceipt,
-            WorkRegisterRequest, WorkRegisterSeatAnswer, WorkRegisterService, WorkResponsibilityId,
-            WorkRulingId, WorkSuccessionAnswer, WorkSuccessionUseAnswer, WorkVerdict,
+            WorkInstructionContextRequest, WorkInstructionOrigin, WorkInstructionOriginRequest,
+            WorkInstructionSource, WorkInstructionSpeaker, WorkItemId, WorkNamespace,
+            WorkOrderHoldAnswer, WorkOrderParty, WorkOwner, WorkOwnerKey, WorkParticipantRole,
+            WorkProposalId, WorkRegisterHostAnswer, WorkRegisterHostFacts, WorkRegisterInput,
+            WorkRegisterOutcome, WorkRegisterReceipt, WorkRegisterRequest, WorkRegisterSeatAnswer,
+            WorkRegisterService, WorkResponsibilityId, WorkRulingId, WorkSuccessionAnswer,
+            WorkSuccessionUseAnswer, WorkVerdict,
         };
-        use std::sync::Arc;
+        use std::sync::{Arc, Mutex};
 
         // Observe only the injected request tail. Compaction uses the same
         // client, so a leaked reference on the summary call is visible too.
@@ -425,14 +427,15 @@ mod tests {
             }
         }
 
-        // Host permissions, independent of the register. No transcript, words or
-        // decision are kept here. This host serializes its writes and reads.
+        // The host keeps its permissions and optional original message outside
+        // the session and register. It serializes its writes and reads.
         #[derive(Clone)]
         struct Owner {
             session: SessionId,
             responsibility: WorkResponsibilityId,
             share: Option<WorkOwnerKey>,
             read: Option<(WorkOwnerKey, WorkProposalId)>,
+            message: Option<WorkInstructionOrigin>,
         }
 
         struct Current {
@@ -477,12 +480,33 @@ mod tests {
                     && source == &slot())
                     .then_some(&self.document)
             }
+
+            fn original_message(
+                &self,
+                request: &WorkInstructionOriginRequest<'_>,
+            ) -> Option<WorkInstructionOrigin> {
+                let message = self.owner.message.as_ref()?;
+                let allowed =
+                    match request.proposal {
+                        Some(proposal) => self.owner.read.as_ref().is_some_and(|(reader, id)| {
+                            reader == request.principal && id == proposal
+                        }),
+                        None => self.owner.share.as_ref() == Some(request.principal),
+                    };
+                (allowed
+                    && request.realm_id == REALM
+                    && request.namespace == &WorkNamespace::default()
+                    && request.responsibility == &self.owner.responsibility
+                    && request.session_id == &message.session_id
+                    && request.instruction == &message.instruction)
+                    .then(|| message.clone())
+            }
         }
 
         // A service that remains bound across calls must reopen the
         // committed session every time, even if its read policy is fixed.
         struct SourceReader {
-            owner: Owner,
+            owner: Mutex<Owner>,
             service: Arc<Service>,
         }
 
@@ -497,7 +521,8 @@ mod tests {
                 proposal: &WorkProposalId,
                 source: &InstructionSlot,
             ) -> Option<Arc<dyn WorkInstructionSource + Send>> {
-                let current = self.owner.current(&self.service).await;
+                let owner = self.owner.lock().unwrap().clone();
+                let current = owner.current(&self.service).await;
                 current.for_citation(
                     principal,
                     realm,
@@ -592,6 +617,16 @@ mod tests {
                 // reviewer's interpretation stay behind the citation read.
                 for line in WORDS.lines().chain([PARAPHRASE]) {
                     assert!(!context.as_str().contains(line.trim()));
+                }
+                if let Some(message) = &self.message {
+                    for private in [
+                        &message.speaker.id,
+                        &message.channel,
+                        &message.message_id,
+                        &message.message_revision,
+                    ] {
+                        assert!(!context.as_str().contains(private));
+                    }
                 }
                 Ok(context)
             }
@@ -711,6 +746,15 @@ mod tests {
 
         #[tokio::test]
         async fn operator_instruction_citation_requires_current_committed_session() {
+            check_restart(None).await;
+        }
+
+        #[tokio::test]
+        async fn operator_instruction_citation_requires_current_committed_session_with_origin() {
+            check_restart(Some(WorkOwnerKey::principal("release-author").unwrap())).await;
+        }
+
+        async fn check_restart(author: Option<WorkOwnerKey>) {
             let temp = tempfile::tempdir().unwrap();
             let principal = |name: &str| {
                 WorkActor::host_principal(WorkOwnerKey::principal(name).unwrap()).unwrap()
@@ -736,6 +780,24 @@ mod tests {
                 let session = Session::new();
                 let id = session.id().clone();
                 materialize(&service, &machine, session).await;
+                // The host binds its authenticated message at the original
+                // write, before the session has a transcript to compact.
+                let message = author.map(|speaker| WorkInstructionOrigin {
+                    session_id: id.clone(),
+                    instruction: InstructionActiveRef {
+                        namespace: slot().namespace,
+                        key: slot().key,
+                        revision: InstructionRevision::new(1).unwrap(),
+                        content_sha256: InstructionContentDigest::for_body(WORDS),
+                        body_bytes: WORDS.len() as u64,
+                    },
+                    speaker,
+                    channel: "private-release-inbox".into(),
+                    message_id: "release-notes-417".into(),
+                    message_revision: "edit-2".into(),
+                    authored_at: "2026-09-11T13:28:05.127Z".parse().unwrap(),
+                    words: WORDS.into(),
+                });
                 record(&service, &id, 1, Some(WORDS)).await;
                 let pending = service.read_session_instructions(&id).await.unwrap();
                 assert!(pending.effective.is_empty());
@@ -751,6 +813,7 @@ mod tests {
                     responsibility: bound.responsibility_id,
                     share: None,
                     read: None,
+                    message,
                 };
                 let version = bound.responsibility_version;
                 // Register participation alone does not authorize sharing. The same
@@ -964,12 +1027,31 @@ mod tests {
                     .await,
                 Err(CitationError::Unavailable)
             ));
-            let bound_reader = reviewer
-                .clone()
-                .with_instruction_reader(Arc::new(SourceReader {
-                    owner: owner.clone(),
-                    service: service.clone(),
-                }));
+            assert!(matches!(
+                reviewer
+                    .cite_current_operator_instruction_with_origin(
+                        &slot(),
+                        &owner.responsibility,
+                        &proposal
+                    )
+                    .await,
+                Err(CitationError::Unavailable)
+            ));
+            let host = Arc::new(SourceReader {
+                owner: Mutex::new(owner.clone()),
+                service: service.clone(),
+            });
+            let bound_reader = reviewer.clone().with_instruction_reader(host.clone());
+            let (fresh, original) = bound_reader
+                .cite_current_operator_instruction_with_origin(
+                    &slot(),
+                    &owner.responsibility,
+                    &proposal,
+                )
+                .await
+                .unwrap();
+            assert_eq!(fresh, citation);
+            assert_eq!(original, owner.message);
             assert_eq!(
                 bound_reader
                     .cite_current_operator_instruction(&slot(), &owner.responsibility, &proposal)
@@ -994,6 +1076,26 @@ mod tests {
                 Err(CitationError::Unrelated)
             ));
 
+            // Neither the session nor the approval changed. An earlier
+            // successful citation must not outlive the host's evidence.
+            if let Some(mut changed) = original {
+                changed.message_revision = "edit-3".into();
+                for evidence in [Some(changed), None] {
+                    host.owner.lock().unwrap().message = evidence;
+                    assert!(matches!(
+                        bound_reader
+                            .cite_current_operator_instruction_with_origin(
+                                &slot(),
+                                &owner.responsibility,
+                                &proposal
+                            )
+                            .await,
+                        Err(CitationError::Unrelated)
+                    ));
+                }
+                host.owner.lock().unwrap().message = owner.message.clone();
+            }
+            drop(host);
             // The dormant write invalidates the citation before the next run.
             // Applying the exact paraphrase in both answer and ruling cannot
             // transfer the original approval to the changed instruction.
@@ -1066,6 +1168,19 @@ mod tests {
             assert_ne!(cited.approval().id, ruling);
             assert_eq!(Some(&cited.approval().id), second.ruling_id.as_ref());
             assert_eq!(&cited.approval().proposal, replacement);
+
+            // Approving an agent's paraphrase cannot transfer the old
+            // message's author to a new instruction in the same slot.
+            let (_, origin) = reviewer
+                .cite_operator_instruction_with_origin(
+                    &owner.current(&service).await,
+                    &slot(),
+                    &owner.responsibility,
+                    replacement,
+                )
+                .await
+                .unwrap();
+            assert!(origin.is_none());
 
             // The target revokes the source before the next run applies the change.
             record(&service, &owner.session, 3, None).await;

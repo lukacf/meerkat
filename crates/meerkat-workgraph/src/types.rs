@@ -591,7 +591,8 @@ pub struct WorkClaim {
 
 /// Public upper bound for relative WorkGraph claim leases. Absolute leases
 /// remain supported, but callers must choose exactly one lease representation.
-pub const MAX_WORK_CLAIM_LEASE_SECONDS: u64 = 365 * 24 * 60 * 60;
+pub const MAX_WORK_CLAIM_LEASE_SECONDS: u64 =
+    meerkat_core::WorkGraphAttentionHostKeys::MAX_INTERVAL_SECONDS;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

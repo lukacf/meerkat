@@ -829,28 +829,20 @@ async fn reconciler_projects_a_bound_runs_end_by_a_wake_before_any_safety_tick()
     );
 }
 
-/// WITHOUT A RECONCILER PASS A HOST PROJECTS NO BOUND RUN'S END BY ITSELF.
-/// The premise of the row above, held by a row of its own. The same bound
-/// Flow is launched on a host whose reconciler was never started (no
-/// dispatcher and no public tools call is made, and nothing else starts
-/// one). The launch answers while the run is going; the run ends; and the
-/// work item carries no evidence of the run's end, although the clock is
-/// then let run for two safety ticks with every task of the runtime idle.
-/// Then the reconciler is started, and its first pass puts that evidence on
-/// the item.
-///
-/// So of what a host does by itself, only a pass of the reconciler projects
-/// a run that ends after its launch answered: a reconciler that made no
-/// pass for the run's end would leave the item as this row finds it, until
-/// its safety tick. A caller's own reconcile or abandon call projects it
-/// too; this row makes none. The absence is judged for what runs on this
-/// runtime and by its clock, within two safety ticks.
-#[tokio::test]
-async fn reconciler_pass_alone_projects_a_bound_runs_end() {
+async fn launch_unreconciled(
+    name: &str,
+    delay_ms: u64,
+    timeout_ms: u64,
+) -> (
+    meerkat::WorkGraphService,
+    Arc<MobMcpState>,
+    meerkat_mob::MobId,
+    WorkItem,
+    meerkat_mob::WorkGraphFlowLaunchResult,
+) {
     let workgraph = meerkat::WorkGraphService::new(Arc::new(meerkat::MemoryWorkGraphStore::new()));
     let sessions = Arc::new(MockSessionSvc::new());
-    // As in the row above: the launch answers before the step's turn does.
-    sessions.set_interaction_answer_delay_ms(750);
+    sessions.set_interaction_answer_delay_ms(delay_ms);
     let state = Arc::new(
         MobMcpState::new(sessions, meerkat_mob::MobControlPrincipal::Owner)
             .expect("runtime custody")
@@ -859,11 +851,10 @@ async fn reconciler_pass_alone_projects_a_bound_runs_end() {
 
     // The mob is made through the state's own calls: a dispatcher would
     // start the reconciler.
+    let mut input = flow_enabled_definition(name);
+    input["flows"]["demo"]["steps"]["start"]["timeout_ms"] = json!(timeout_ms);
     let definition = crate::agent_input::decode_agent_mob_definition(
-        serde_json::from_value(flow_enabled_definition(
-            "flow-reconciler-bound-run-unreconciled",
-        ))
-        .expect("the definition's input form"),
+        serde_json::from_value(input).expect("the definition's input form"),
     )
     .expect("the mob's definition");
     let mob = state
@@ -898,7 +889,7 @@ async fn reconciler_pass_alone_projects_a_bound_runs_end() {
             mob_id: mob.clone(),
             flow_id: meerkat_mob::FlowId::from("demo"),
             activation_params: json!({"ticket": "WG-1"}),
-            idempotency_key: "flow-reconciler-bound-run-unreconciled".to_string(),
+            idempotency_key: name.to_string(),
             supersedes: None,
         })
         .await
@@ -908,6 +899,74 @@ async fn reconciler_pass_alone_projects_a_bound_runs_end() {
         "the launch answered after the run had ended and projected its end itself: run {:?}",
         launched.run.as_ref().map(|run| &run.status),
     );
+    (workgraph, state, mob, item, launched)
+}
+
+#[tokio::test]
+async fn operational_page_observes_only_the_running_bound_attempt_without_reconciliation() {
+    use meerkat::WorkRuntimeReader as _;
+    let (workgraph, state, mob, _, launched) =
+        launch_unreconciled("workgraph-operational-live-sample", 30_000, 60_000).await;
+    let bridge = meerkat_mob::WorkGraphFlowBridge::new(state.as_ref());
+    let before = workgraph
+        .operational_page(Default::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(before.rows.len(), 1);
+    assert!(before.rows[0].running.is_none() && before.rows[0].queued.is_none());
+
+    let mut changed = launched.binding.clone();
+    changed.correlation_id.push_str("-changed");
+    assert!(bridge.observe(&changed).await.is_none());
+    let page = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let page = workgraph
+                .operational_page(Default::default(), Some(&bridge))
+                .await
+                .unwrap();
+            if page.rows[0].running.is_some() {
+                break page;
+            }
+            if let Some(sample) = &page.rows[0].queued {
+                assert_eq!(sample.run_id, launched.binding.target.run_id());
+                assert_eq!(page.rows[0].state, meerkat::WorkOperationalState::Queued);
+                assert!(page.active().next().is_none() && page.next_ready().is_none());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("a live run is visible through its exact binding");
+    let run_id = launched.run.unwrap().run_id;
+    let row = &page.rows[0];
+    assert_eq!(row.state, meerkat::WorkOperationalState::Executing);
+    assert!(row.queued.is_none());
+    assert_eq!(row.running.as_ref().unwrap().run_id, run_id.to_string());
+    assert_eq!(page.snapshot.items, before.snapshot.items);
+    assert!(page.next_ready().is_none());
+    state.mob_cancel_flow(&mob, run_id).await.unwrap();
+}
+
+/// WITHOUT A RECONCILER PASS A HOST PROJECTS NO BOUND RUN'S END BY ITSELF.
+/// The premise of the row above, held by a row of its own. The same bound
+/// Flow is launched on a host whose reconciler was never started (no
+/// dispatcher and no public tools call is made, and nothing else starts
+/// one). The launch answers while the run is going; the run ends; and the
+/// work item carries no evidence of the run's end, although the clock is
+/// then let run for two safety ticks with every task of the runtime idle.
+/// Then the reconciler is started, and its first pass puts that evidence on
+/// the item.
+///
+/// So of what a host does by itself, only a pass of the reconciler projects
+/// a run that ends after its launch answered: a reconciler that made no
+/// pass for the run's end would leave the item as this row finds it, until
+/// its safety tick. A caller's own reconcile or abandon call projects it
+/// too; this row makes none. The absence is judged for what runs on this
+/// runtime and by its clock, within two safety ticks.
+#[tokio::test]
+async fn reconciler_pass_alone_projects_a_bound_runs_end() {
+    let (workgraph, state, mob, item, launched) =
+        launch_unreconciled("flow-reconciler-bound-run-unreconciled", 750, 1_000).await;
     let evidence_id = launched.binding.evidence_id();
     let run_id = launched
         .run
@@ -945,6 +1004,15 @@ async fn reconciler_pass_alone_projects_a_bound_runs_end() {
     })
     .await;
     assert!(ended.is_ok(), "the bound run ends as failed");
+
+    // The durable binding still says Running. Observing the ended run must
+    // neither report execution nor do the reconciler's work.
+    let bridge = meerkat_mob::WorkGraphFlowBridge::new(state.as_ref());
+    let page = workgraph
+        .operational_page(Default::default(), Some(&bridge))
+        .await
+        .unwrap();
+    assert!(page.rows[0].running.is_none() && page.rows[0].queued.is_none());
 
     // Whatever would project the run's end without a reconciler has every
     // chance here: the paused clock moves only when no task has anything

@@ -405,6 +405,14 @@ pub use meerkat_schedule::{ReservedHostRunnable, ScheduleWake};
 pub use meerkat_tools::ToolError;
 #[cfg(not(target_arch = "wasm32"))]
 pub use meerkat_workgraph::SqliteWorkGraphStore;
+pub use meerkat_workgraph::{
+    WorkClaimState, WorkOperationalPage, WorkOperationalRow, WorkOperationalState,
+    WorkRunObservation, WorkRuntimeObservation, WorkRuntimeReader, WorkWaitReason,
+};
+pub use meerkat_workgraph::{
+    WorkDispositionAction, WorkDispositionPin, WorkDispositionReceipt, WorkDispositionRequest,
+    WorkDispositionResult,
+};
 // The notice of a committed write, and what a host's producer of owed
 // attention turns hands over and is answered, in statements of their own:
 // the list below is rewritten by several lines of this release.
@@ -453,7 +461,8 @@ pub use meerkat_workgraph::{
 pub use meerkat_workgraph::{
     CreateWorkItemWithTargets, GoalCreateWithTargets, PublicGoalCreateWithTargets,
     UpdateWorkItemWithTargets, WorkFinishByUpdate, WorkGoalView, WorkGraphItemViewsResponse,
-    WorkGraphSnapshotView, WorkItemTargets, WorkItemTargetsUpdate, WorkItemView,
+    WorkGraphSnapshotView, WorkItemTargets, WorkItemTargetsUpdate, WorkItemView, WorkWaitNote,
+    WorkWaitNoteUpdate,
 };
 /// WorkGraph waits: the hosted tool and the lists a surface offers over a
 /// service, the wait and its wakes, and the host side a schedule host

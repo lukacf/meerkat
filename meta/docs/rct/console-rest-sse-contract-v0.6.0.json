@@ -3342,6 +3342,96 @@
           ],
           "mob_scope": "one_mob"
         },
+        "meta/workgraph/dispose": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/read_only",
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "required_fields": [
+              "key",
+              "action",
+              "items",
+              "reason"
+            ],
+            "optional_fields": [
+              "namespace",
+              "retained"
+            ]
+          },
+          "success": {
+            "required_fields": [
+              "realm_id",
+              "namespace",
+              "key",
+              "action",
+              "items",
+              "reason",
+              "actor",
+              "at"
+            ],
+            "optional_fields": [
+              "retained"
+            ]
+          },
+          "errors": [
+            {
+              "codes": [
+                -32030,
+                -32041,
+                -32042,
+                -32602,
+                -32000,
+                -32601
+              ]
+            }
+          ],
+          "mob_scope": "one_mob"
+        },
+        "meta/workgraph/update": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/read_only",
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "required_fields": [
+              "id",
+              "expected_revision"
+            ],
+            "optional_fields": [
+              "namespace",
+              "title",
+              "description",
+              "priority",
+              "completion_policy",
+              "labels",
+              "due_at",
+              "not_before",
+              "snoozed_until",
+              "external_refs",
+              "finish_by",
+              "wait_note"
+            ]
+          },
+          "success": {
+            "required_fields": [
+              "item"
+            ]
+          },
+          "errors": [
+            {
+              "codes": [
+                -32030,
+                -32041,
+                -32042,
+                -32602,
+                -32000,
+                -32601
+              ]
+            }
+          ],
+          "mob_scope": "one_mob"
+        },
         "meta/workgraph/goal/confirm": {
           "policy_error_refs": [
             "#/surfaces/rpc/policy_errors/read_only",

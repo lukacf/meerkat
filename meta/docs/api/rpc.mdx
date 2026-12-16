@@ -8290,6 +8290,35 @@ value says nothing of audiences answers every caller as before.
 - `close` without `status` records `completed`. Pass `status` explicitly when
   the outcome is anything else.
 
+### Operational snapshots and group receipts
+
+Snapshots with `operational: true` add an `operational` object to each
+item. Match `work_ref` and `revision` before using its `state`, `claim`,
+`ready` and `waiting_on`. Optional fields include `queued` or `running` (mob, flow,
+run IDs and `observed_at`), `display_holder`, `progress_at` and `stale`.
+An absent observation leaves activity unknown. Use the item's original
+claim for any write. A display grouping grants no rights.
+
+For grouped changes check `supports_disposition` and the Console's mutation
+capability. The caller needs both WorkGraph view and manage access.
+Submit 1 to 32 source pins in `items`. Each pin contains `id` and
+`expected_revision`. Supply another pin in `retained` for `consolidate`
+(related links) or `supersede` (replacement links and cancellation).
+Omit it for `cancel`. Give a single-line reason up to 512 UTF-8 bytes.
+Choose a fresh `key` for each decision. Repeat the exact request with
+that key after a lost response. Access and resulting revisions are
+checked again. The receipt includes the resulting source revisions.
+
+When a snapshot reports `supports_wait_note: true`, a create or manual
+block can include a `wait_note` object with `reason` and `resume_when`.
+Each string must contain 1–512 Unicode scalar values after trimming.
+The note follows the item's audience. On update, pass
+`{"op":"set","value":{"reason":"Waiting for review","resume_when":"Review attached"}}`
+as `wait_note` or use `{"op":"clear"}`. Omitting the field leaves it alone.
+An optional `snoozed_until` timestamp on the same update defers readiness
+in that revision. A manual block has no automatic return to open.
+Neither clearing the note nor reaching the time clears a block.
+
 ### Read methods (ABAC `workgraph.view`)
 
 | Method | Params | Result |
@@ -8316,12 +8345,13 @@ The paging rules are Meerkat's (`docs/api/rpc.mdx`, `workgraph/list`).
 
 | Method | Params | Result |
 |--------|--------|--------|
-| `meta/workgraph/create` | `{title, description?, priority?, completion_policy?, labels?, due_at?, finish_by?, not_before?, snoozed_until?, external_refs?, evidence_refs?, status?, namespace?}`; `status` is `open` or `blocked`; `finish_by` is an RFC 3339 timestamp, a target that gates nothing | `{item}` |
-| `meta/workgraph/update` | `{id, expected_revision, title?, description?, priority?, labels?, due_at?, finish_by?, not_before?, snoozed_until?, namespace?}`; `finish_by` is `{op: "set", value}` with an RFC 3339 timestamp or `{op: "clear"}`, and an omitted or null `finish_by` keeps the target | `{item}` |
+| `meta/workgraph/create` | `{title, description?, priority?, completion_policy?, labels?, due_at?, finish_by?, not_before?, snoozed_until?, wait_note?, external_refs?, evidence_refs?, status?, namespace?}`; `status` is `open` or `blocked`; `finish_by` is an RFC 3339 timestamp, a target that gates nothing | `{item}` |
+| `meta/workgraph/update` | `{id, expected_revision, title?, description?, priority?, labels?, due_at?, finish_by?, not_before?, snoozed_until?, wait_note?, namespace?}`; `finish_by` is `{op: "set", value}` with an RFC 3339 timestamp or `{op: "clear"}`, and an omitted or null `finish_by` keeps the target | `{item}` |
 | `meta/workgraph/claim` | `{id, expected_revision, owner: {kind, id, display_name?}, lease_seconds?, namespace?}`; the nested `{key: {kind, id}}` owner form is also accepted, and results always use it. On the console (`POST /console/rpc`) the claim is owned by its caller, owner `{kind: "principal", id}` of the caller's access principal: `owner` may be left out, one that names anyone else or carries `display_name` is refused `-32602`, and an open console's caller without a token is refused `-32057` `person_authentication_required` | `{item}` |
 | `meta/workgraph/release` | `{id, expected_revision, namespace?}`; on the console the claim's owner releases it, and so does an access admin: an admin's release of someone else's claim is a break-glass release, whose Released event in the work graph's events records the admin and the released claim under `break_glass`. Anyone else is refused `-32030` `access_denied`, an open console's caller without a token `-32057` `person_authentication_required`. The release is bound to `expected_revision`, and the console reads the caller's grants again after its item read. The stdio gateway releases any claim | `{item}` |
+| `meta/workgraph/dispose` | Signed-in Console only. `{key, action, items, retained?, reason, namespace?}` | Atomic receipt with `realm_id`, `namespace`, `actor`, `at`, `key`, `action`, `reason`, `items` and any `retained` pin |
 | `meta/workgraph/close` | `{id, expected_revision, status?, namespace?}`; `status` is `completed` (default), `cancelled`, or `failed` | `{item}` |
-| `meta/workgraph/block` | `{id, expected_revision, namespace?}`; blocker edges are `link` with kind `blocks` | `{item}` |
+| `meta/workgraph/block` | `{id, expected_revision, namespace?, wait_note?}`; blocker edges are `link` with kind `blocks` | `{item}` |
 | `meta/workgraph/link` | `{kind, from_id, to_id, namespace?}`; `kind` is `blocks`, `parent`, `related`, `supersedes`, or `derived_from` | `{edge: WorkEdge}` |
 | `meta/workgraph/evidence/add` | `{id, expected_revision, evidence: {kind, id, label?, summary?, withdraws?}, namespace?}`; `evidence` is an object, not a string; `withdraws` lists the ids of earlier evidence on the item that the new ref withdraws (nothing is removed; a withdrawal of an unknown id, of the ref's own id, of another withdrawal, or of confirmation or execution evidence is refused `-32602`) | `{item}` |
 | `meta/workgraph/policy/escalate` | `{binding_id, id, expected_revision, completion_policy, namespace?}`; the authority witness is fetched server-side from `binding_id`, `authority_projection` is rejected | `{item}` |

@@ -578,7 +578,7 @@ function parseJsonRpcDispatchMethods(source: string): Set<string> {
 
 function parseWorkGraphMethodLists(source: string): Set<string> {
   const methods = new Set<string>();
-  const listPattern = /const WORKGRAPH_(?:READ|MUTATE)_METHODS: &\[&str\] = &\[([^\]]+)\]/g;
+  const listPattern = /const WORKGRAPH_(?:READ|MUTATE|CONSOLE_MUTATE)_METHODS: &\[&str\] = &\[([^\]]+)\]/g;
   for (const list of source.matchAll(listPattern)) {
     for (const entry of list[1]!.matchAll(/"([^"]+)"/g)) {
       methods.add(entry[1]!);
@@ -1673,7 +1673,6 @@ const DOOR_PER_MOB_METHODS_OUTSIDE_THE_CONTRACT = [
   "meta/workgraph/orders/pairs",
   "meta/workgraph/policy/escalate",
   "meta/workgraph/ready",
-  "meta/workgraph/update",
 ];
 
 test("a method the gateway's door serves per mob is a method of contract v0.6.0 or one of the named methods the contract does not list", () => {

@@ -262,7 +262,8 @@ pub use workgraph_flow::{
     AbandonUncertainWorkGraphFlowRequest, LaunchWorkGraphFlowRequest, WorkGraphFlowAbandonResult,
     WorkGraphFlowAdmission, WorkGraphFlowBridge, WorkGraphFlowBridgeError,
     WorkGraphFlowCustodyGuard, WorkGraphFlowExecutionAuthority, WorkGraphFlowHost,
-    WorkGraphFlowLaunchResult, WorkGraphFlowObservationAuthority, WorkGraphFlowReconcileResult,
+    WorkGraphFlowLaunchResult, WorkGraphFlowObservationAuthority, WorkGraphFlowObserver,
+    WorkGraphFlowReconcileResult,
 };
 
 #[doc(hidden)]

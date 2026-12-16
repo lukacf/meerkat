@@ -1799,6 +1799,132 @@ adds no action witnesses. Deep still requires a successor for every
 checked transition independently of that baseline.
 Full Deep exploration remains incomplete.
 
+### Why the earlier Deep run could not meet its coverage target
+
+At `627d548b0e54`, at least 16 of the 87 Meerkat pairs in
+`crates/meerkat-machine-schema/tests/transition_arm_exclusivity.rs` could not
+fire on either side within the configured horizon. This follows from the
+writers in `specs/machines/meerkat_machine/model.tla` and the binders in
+`exclusivity.tla` with `exclusivity-deep.cfg`. The clock starts at zero and
+each action increments it once. Even counting outgoing transitions from
+step eight, an action at step ten is too late.
+
+**Fifteen context-append pairs.** Each of Idle, Attached and Running has
+five pairs among the four `AuthorizeLiveContextAppendDeferredBy…` actions
+and `AuthorizeLiveContextAppendDeliveredReplay`. The replay requires a
+delivered ID. Only `ResolveLiveContextAppendDelivered` adds one. Its
+`replacement_channel_id` must be empty, while `StringValues` contains only
+`"sessionid_1"` and `"alpha"`.
+
+Each deferred action requires an execution binding and a queued
+cursor for the append. Only `EnqueueLiveContextRow` can introduce the first such cursor.
+The retained-cursor inputs must be subsets of the previous cursor map's
+domain. The causal-tail fold only removes keys. Counting the target,
+seven distinct steps are already necessary.
+
+1. Leave Initializing.
+2. Register a session.
+3. Prepare runtime bindings.
+4. Accept a channel opening.
+5. Bind execution.
+6. Enqueue a row.
+7. Attempt the deferred action.
+
+This counts prerequisites. Their order can vary. Enqueue also requires
+staging or an experimental execution channel. Every route adds at least
+three distinct steps to that count.
+
+- A WebRTC answer that binds execution needs a staged runtime, execution
+  mode admission for staging and registration of the playback owner.
+- A recovery binding needs an earlier execution binding, a delivery or
+  append authorization, and an ambiguous resolution to supply the
+  replacement channel. Neither recovery binding can be the first binding.
+- With only ordinary binding, enqueue needs staging and hence execution
+  mode admission. With one opening, staging and binding refer to the same
+  channel. Each requires the other's runtime entry to be absent. Clearing
+  the earlier entry takes another action. Using a second opening also
+  takes another action.
+
+Thus all four deferred actions need at least ten steps in every phase.
+
+**One Idle supersession pair.** Both `SupersedeLiveInteraction` arms
+require a worker identity. Only `AuthorizeLiveDelegationWorkerStart`
+creates one. It needs confirmed reconciliation, which first requires a
+provisional delegation. The first five prerequisites above, admission of
+the delegation, confirmation, worker authorization and supersession use
+all nine steps. This budget allows only an ordinary execution binding.
+Registration has no Initializing arm. Reaching Stopped for a new
+registration would cost an extra step, leaving Idle and Running as
+the two possible paths. In Idle, preparing bindings moves to Attached.
+In Running, it stays in Running. The other required steps preserve
+those phases. Returning to Idle needs a tenth action.
+
+The lower bound of 16 exceeded the ceiling of 12 on that revision.
+The current structural baseline excludes all sixteen of those pairs.
+The earlier lower bound therefore does not apply to the current pair
+count. Both checked actions of each pair remain in the model. In particular,
+the empty string still lies outside the replacement channel domain, so
+waiting longer cannot supply the missing delivered replay. The full Deep
+requirement for checked successors remains unsatisfied.
+
+### Which recovery inputs share a successor?
+
+For a fixed pre-state, work on one `RecoverInputLifecycle` action at a time.
+The five source phases use the same payload relation. Three parts of its
+input can vary without changing the result in specific cases.
+
+- Without an abandonment reason, the update removes the attempt-count
+  entry. The three values for the abandonment count have the same effect.
+- An input queued without an explicit admission sequence can use
+  `QueueAccepted`, `RollbackStaged` or `MissingBoundaryReceipt`. The guards
+  agree and the writes use only the presence of that reason. An explicit
+  admission sequence stays separate.
+- Live boundary delivery matters for a queued input on the Steer lane with
+  no run and zero attempts. Keep all four choices separate there. Everywhere
+  else the action removes the delivery entry for every choice.
+
+Each grouping partitions one original domain into disjoint, nonempty
+sets. Its condition depends only on fields held fixed by all three
+groupings. Take their Cartesian product, evaluate one representative, and
+retain each set of original values with the result. Expanding those sets
+recovers every label exactly once. A weight alone would lose the labels.
+
+The table counts enabled labels per input ID and matching source phase at
+`max_stage_attempts = 3`, before filtering by `DeepStateConstraint`.
+The admission flag and recorded lane are conditions on a fixed predecessor.
+The six combinations need not all be reachable. Different classes can still
+produce the same successor.
+
+| Input history | Original labels | Representative evaluations |
+| --- | ---: | ---: |
+| No admission or no recorded lane | 25,920 | 5,040 |
+| Admitted, Queue | 92,736 | 8,880 |
+| Admitted, Steer | 92,736 | 10,032 |
+
+Run `python3 scripts/verify-recovery-label-classes.py --jar /path/to/tla2tools.jar`
+against the pinned sources. The script verifies the hashes of the jar,
+model, original checked companion and Deep configuration. It checks each
+of the 19 binders in both next-state relations and compares the domains
+and binding names with the optimized manifest. The five recovery wrappers
+set the ambiguity flag to false. The phase, 24 assignments and 497 unchanged
+fields account for all 522 state variables.
+
+TLC checks the partitions and equality of the affected guards and symbolic
+writes in a separate module. Sequence writes keep the same counter
+expressions for every source counter. The other assignments and the frame
+are independent of the three varying arguments. The lane check covers both
+input IDs and changes the other key's admission and lane independently.
+The census requires each of 2,592 combinations of guard factors exactly
+once. Controls change each grouping, introduce a key-dependent lane rule,
+widen the attempt domain, omit a frame field and duplicate a census row.
+
+This is a local feasibility result. Equal successor states give the same
+state predicates, including at the outgoing boundary. This check neither
+runs the optimized dispatcher nor explores the states. It cannot measure
+the speed of a full run or supply coverage for any of the 3,278 actions. The
+canonical verifier still enumerates its original inputs and retains all
+coverage requirements.
+
 ### State option reads
 
 `self.field.get("value")` on a state field of type `Option<T>` is a lenient

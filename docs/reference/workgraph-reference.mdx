@@ -3373,6 +3373,44 @@ the separate rationale unknown and preserve the statement as written.
 The decision alone cannot establish who executed the migration or which
 ruling they relied on. Looking up history grants no permission to act.
 
+### Trace one Flow attempt to the decision it cited
+
+Suppose Rowan approves the Friday migration after a restore test passes.
+Iona launches it. On Monday a different agent changes the plan. To inspect
+Friday's attempt, start with its binding ID. The latest decision for the
+migration might have a different author, scope and reason.
+
+A Rust host can record the explicit ruling and topic when it launches a
+Flow. Bind the register to the current party and use the same graph store,
+realm and namespace as the execution bridge.
+
+```rust
+let citation = WorkExecutionCitation {
+    register: &register,
+    topic: &topic,
+    ruling: &friday_ruling,
+};
+let launched = bridge.launch_workgraph_flow_citing(request, citation).await?;
+let decision = register.execution_decision(&launched.binding.binding_id).await?;
+```
+
+The host must still check the operation, authority and exceptions. For a
+new attempt, the register checks that the named approval was operative
+for this work and exact topic when read. The binding records the reference
+in its private creation event before the Flow runs. The read and the bind
+are separate operations. A citation cannot lock an approval or grant
+access. The built-in Memory and SQLite stores support the lookup.
+
+On an authorized read, inspect `decision.ruling.ruling` inside `Some`
+for the original decider, statement, reason, grant and any replacement.
+Use `decision.binding` to identify the admitted attempt, then check
+the runtime for its outcome. A binding alone cannot establish success.
+
+An ordinary launch has no citation. A missing link stays unknown even if
+one ruling looks like an obvious match. An explicit replay must match the
+original link. A new attempt needs its own citation. A reader who loses
+access cannot use an old binding ID to retrieve the decision.
+
 ### Cite the instruction behind a decision
 
 A Rust host can propose a current, applied session instruction using

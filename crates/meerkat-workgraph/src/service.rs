@@ -4439,6 +4439,16 @@ impl WorkGraphService {
         binding: WorkExecutionBinding,
         expected_item_revision: u64,
     ) -> Result<WorkExecutionTransition, WorkGraphError> {
+        self.bind_with_reference(binding, expected_item_revision, None)
+            .await
+    }
+
+    pub(crate) async fn bind_with_reference(
+        &self,
+        binding: WorkExecutionBinding,
+        expected_item_revision: u64,
+        reference: Option<serde_json::Value>,
+    ) -> Result<WorkExecutionTransition, WorkGraphError> {
         self.scope(
             Some(binding.work_ref.realm_id.clone()),
             Some(binding.work_ref.namespace.clone()),
@@ -4447,13 +4457,17 @@ impl WorkGraphService {
         let binding = commit.binding().clone();
         let effect = commit.effect().clone();
         let now = self.store.get_store_time_utc().await?;
+        let mut payload = json!({ "execution_binding": binding });
+        if let Some(reference) = reference {
+            payload["decision_reference"] = reference;
+        }
         let event = WorkGraphEvent::item(
             binding.work_ref.realm_id.clone(),
             binding.work_ref.namespace.clone(),
             binding.work_ref.item_id.clone(),
             WorkGraphEventKind::ExecutionBound,
             now,
-            json!({ "execution_binding": binding.clone() }),
+            payload,
         );
         let binding = self
             .store

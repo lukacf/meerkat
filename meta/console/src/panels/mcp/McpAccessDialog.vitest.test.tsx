@@ -99,8 +99,9 @@ describe("MCP access", () => {
     click("Full access");
     click("Custom");
     fireEvent.click(screen.getByLabelText("Read approvals"));
-    expect(screen.getByText(/Add Read approvals/)).toBeVisible();
+    expect(screen.getByText(/Add Read approvals to see quarantined memories/)).toBeVisible();
     fireEvent.click(screen.getByLabelText("Read approvals"));
+    expect(screen.queryByText(/Add Read approvals/)).not.toBeInTheDocument();
     click("Review access");
     expect(screen.getByText("Research")).toBeVisible();
     expect(screen.getByText(/approve or reject requests/)).toBeVisible();

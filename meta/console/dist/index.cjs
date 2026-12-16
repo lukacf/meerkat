@@ -69777,7 +69777,7 @@ var permissionGroups = [
   { title: "WorkGraph", read: "workgraph_read", see: "Work, goals and orders", write: "workgraph_write", act: "Edit and assign work" },
   { title: "Approvals", read: "approvals_read", see: "Requests and decisions", write: "approvals_decide", act: "Decide approvals" },
   { title: "Schedules", read: "schedules_read", see: "Schedules", write: "schedules_write", act: "Manage schedules" },
-  { title: "Memory", read: "memory_read", see: "Memories and reviews", write: "memory_write", act: "Edit and erase memory" },
+  { title: "Memory", read: "memory_read", see: "Memories and history", write: "memory_write", act: "Edit and erase memory" },
   { title: "Topology", read: "topology_read", see: "Routing and connections", write: "topology_write", act: "Change links" },
   { title: "Operations", read: "operations_read", see: "Health, events and audit" },
   { title: "Access", read: "access_read", see: "Rules and groups" }
@@ -110296,7 +110296,10 @@ function ScopeNotes({ permissions }) {
       has("workgraph_read") && " It can confirm goal completion.",
       has("memory_read") && " It can release or remove quarantined memory."
     ] }) : null,
-    has("approvals_decide") && !has("approvals_read") ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "mcp-note", children: "Add Read approvals to find requests and see the evidence needed to decide them." }) : null,
+    !has("approvals_read") && (has("approvals_decide") || has("memory_read")) ? /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("p", { className: "mcp-note", children: [
+      "Add Read approvals to ",
+      has("memory_read") ? "see quarantined memories and other requests." : "find requests and see the evidence needed to decide them."
+    ] }) : null,
     has("schedules_write") && !has("messages_send") ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "mcp-caution", children: "Add Send and stop to create, edit or resume schedules. This selection allows pausing and deleting them." }) : null,
     has("agents_manage") && !has("messages_send") ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "mcp-note", children: "Starting a new agent with a message also needs Send and stop." }) : null
   ] });
@@ -121036,7 +121039,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "8b05c4bd4f1a".trim() : "";
+  const named = true ? "a4d7fb93f644".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

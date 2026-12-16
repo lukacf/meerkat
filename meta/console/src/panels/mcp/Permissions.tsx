@@ -29,8 +29,10 @@ export function ScopeNotes({ permissions }: { permissions: readonly McpPermissio
       {has("approvals_decide") ? <p className="mcp-caution">This client can approve or reject requests as you, answer questions and acknowledge alerts.
         {has("workgraph_read") && " It can confirm goal completion."}
         {has("memory_read") && " It can release or remove quarantined memory."}</p> : null}
-      {has("approvals_decide") && !has("approvals_read") ?
-        <p className="mcp-note">Add Read approvals to find requests and see the evidence needed to decide them.</p> : null}
+      {!has("approvals_read") && (has("approvals_decide") || has("memory_read")) ?
+        <p className="mcp-note">Add Read approvals to {has("memory_read")
+          ? "see quarantined memories and other requests."
+          : "find requests and see the evidence needed to decide them."}</p> : null}
       {has("schedules_write") && !has("messages_send") ?
         <p className="mcp-caution">Add Send and stop to create, edit or resume schedules. This selection allows pausing and deleting them.</p> : null}
       {has("agents_manage") && !has("messages_send") ?

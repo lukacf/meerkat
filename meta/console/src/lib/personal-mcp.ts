@@ -34,7 +34,7 @@ export const permissionGroups = [
   { title: "WorkGraph", read: "workgraph_read", see: "Work, goals and orders", write: "workgraph_write", act: "Edit and assign work" },
   { title: "Approvals", read: "approvals_read", see: "Requests and decisions", write: "approvals_decide", act: "Decide approvals" },
   { title: "Schedules", read: "schedules_read", see: "Schedules", write: "schedules_write", act: "Manage schedules" },
-  { title: "Memory", read: "memory_read", see: "Memories and reviews", write: "memory_write", act: "Edit and erase memory" },
+  { title: "Memory", read: "memory_read", see: "Memories and history", write: "memory_write", act: "Edit and erase memory" },
   { title: "Topology", read: "topology_read", see: "Routing and connections", write: "topology_write", act: "Change links" },
   { title: "Operations", read: "operations_read", see: "Health, events and audit" },
   { title: "Access", read: "access_read", see: "Rules and groups" },

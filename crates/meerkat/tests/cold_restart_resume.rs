@@ -215,20 +215,16 @@ mod tests {
         session_id: &meerkat::SessionId,
         prompt: &str,
     ) {
-        run_prompt_with_metadata(adapter, session_id, prompt, None).await;
+        run_prompt_input(adapter, session_id, PromptInput::new(prompt, None)).await;
     }
 
-    async fn run_prompt_with_metadata(
+    async fn run_prompt_input(
         adapter: &Arc<MeerkatMachine>,
         session_id: &meerkat::SessionId,
-        prompt: &str,
-        metadata: Option<meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata>,
+        prompt: PromptInput,
     ) {
         let (_outcome, handle) = adapter
-            .accept_input_with_completion(
-                session_id,
-                Input::Prompt(PromptInput::new(prompt, metadata)),
-            )
+            .accept_input_with_completion(session_id, Input::Prompt(prompt))
             .await
             .expect("accept prompt input");
         let handle = handle.expect("completion handle");
@@ -281,17 +277,17 @@ mod tests {
         };
         use std::sync::{Arc, Mutex};
 
-        // Observe only the injected request tail. Compaction uses the same
-        // client, so a leaked reference on the summary call is visible too.
+        // Keep the position of every injected row, including duplicates and
+        // any reference that leaks into the compactor's summary request.
         #[cfg(feature = "session-compaction")]
-        struct RequestTails {
+        struct RequestObserver {
             client: super::TestClient,
-            tails: std::sync::Mutex<Vec<Option<String>>>,
+            rows: Mutex<Vec<Option<String>>>,
         }
 
         #[cfg(feature = "session-compaction")]
         #[async_trait::async_trait]
-        impl meerkat_client::LlmClient for RequestTails {
+        impl meerkat_client::LlmClient for RequestObserver {
             fn provider(&self) -> meerkat_core::Provider {
                 self.client.provider()
             }
@@ -311,16 +307,18 @@ mod tests {
                 &'a self,
                 request: &'a meerkat_client::LlmRequest,
             ) -> meerkat_client::types::LlmStream<'a> {
-                let tail = match request.messages.last() {
-                    Some(meerkat_core::Message::User(user))
-                        if user.transcript_role
-                            == meerkat_core::types::TranscriptUserRole::InjectedContext =>
-                    {
-                        Some(user.text_content())
-                    }
-                    _ => None,
-                };
-                self.tails.lock().unwrap().push(tail);
+                self.rows
+                    .lock()
+                    .unwrap()
+                    .extend(request.messages.iter().map(|message| match message {
+                        meerkat_core::Message::User(user)
+                            if user.transcript_role
+                                == meerkat_core::types::TranscriptUserRole::InjectedContext =>
+                        {
+                            Some(user.text_content())
+                        }
+                        _ => None,
+                    }));
                 self.client.stream(request)
             }
         }
@@ -809,9 +807,9 @@ mod tests {
             let chair = principal("chair");
             let (mut owner, proposal, ruling) = {
                 #[cfg(feature = "session-compaction")]
-                let observer = Arc::new(RequestTails {
+                let observer = Arc::new(RequestObserver {
                     client: super::TestClient::for_provider(meerkat_core::Provider::OpenAI),
-                    tails: std::sync::Mutex::default(),
+                    rows: Mutex::default(),
                 });
                 #[cfg(feature = "session-compaction")]
                 let (service, machine) = super::build_service_with_client(
@@ -824,7 +822,43 @@ mod tests {
                 let (service, machine) = build_service(temp.path()).await;
                 let session = Session::new();
                 let id = session.id().clone();
+                #[cfg(not(feature = "session-compaction"))]
                 materialize(&service, &machine, session).await;
+                #[cfg(feature = "session-compaction")]
+                let selected = {
+                    use meerkat::surface::{PersistentRuntimeExecutor, WorkInstructionSelection};
+                    use meerkat_core::lifecycle::InputId;
+
+                    let selected =
+                        Arc::new(Mutex::new(None::<(InputId, WorkInstructionSelection)>));
+                    let next = selected.clone();
+                    let sessions = service.clone();
+                    let runtime = machine.clone();
+                    Box::pin(super::materialize_session(
+                        &service,
+                        &machine,
+                        session,
+                        super::create_request(),
+                        move |session_id| {
+                            let executor = PersistentRuntimeExecutor::new(
+                                sessions,
+                                runtime,
+                                session_id.clone(),
+                            );
+                            Box::new(executor.with_instruction_selector(
+                                move |destination, input| {
+                                    let (expected, selection) = next.lock().unwrap().take()?;
+                                    assert_eq!(destination, &session_id);
+                                    assert_eq!(input, &expected);
+                                    Some(selection)
+                                },
+                            ))
+                        },
+                    ))
+                    .await
+                    .expect("materialize with the host's instruction selector");
+                    selected
+                };
                 // The host binds its authenticated message at the original
                 // write, before the session has a transcript to compact.
                 let message = author.map(|speaker| WorkInstructionOrigin {
@@ -928,22 +962,33 @@ mod tests {
                         machine.request_compaction(&owner.session).await.unwrap(),
                         CompactionRequestReceipt::Requested
                     );
-                    let mut metadata =
-                        meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata::default();
-                    metadata.request_only_context.push(context.clone());
-                    super::run_prompt_with_metadata(
-                        &machine,
-                        &owner.session,
-                        "Continue the review.",
-                        Some(metadata),
-                    )
-                    .await;
+                    let host = Arc::new(SourceReader {
+                        owner: Mutex::new(owner.clone()),
+                        service: service.clone(),
+                    });
+                    let selection = meerkat::surface::WorkInstructionSelection {
+                        register: reviewer.clone().with_instruction_reader(host.clone()),
+                        slot: slot(),
+                        responsibility: owner.responsibility.clone(),
+                        proposal: proposal.clone(),
+                        ruling: ruled.ruling_id.clone().unwrap(),
+                        work: before.approval().affects[0].clone(),
+                        topic: WorkDecisionTopic::new("release.cut").unwrap(),
+                    };
+                    let select = |prompt: &str| {
+                        let input = super::PromptInput::new(prompt, None);
+                        *selected.lock().unwrap() =
+                            Some((input.header.id.clone(), selection.clone()));
+                        input
+                    };
+                    let input = select("Continue the review.");
+                    super::run_prompt_input(&machine, &owner.session, input).await;
+                    assert!(selected.lock().unwrap().is_none());
                     {
-                        let tails = observer.tails.lock().unwrap();
-                        assert_eq!(tails.last().unwrap().as_deref(), Some(context.as_str()));
+                        let rows = observer.rows.lock().unwrap();
+                        assert_eq!(rows.last().unwrap().as_deref(), Some(context.as_str()));
                         assert_eq!(
-                            tails
-                                .iter()
+                            rows.iter()
                                 .flatten()
                                 .filter(|t| t.as_str() == context.as_str())
                                 .count(),
@@ -984,6 +1029,21 @@ mod tests {
                         owner.cite(&service, &reviewer, &proposal).await,
                         Err(CitationError::Unavailable)
                     ));
+                    // The host still selects this ruling for a new input, but
+                    // its reader can no longer disclose the instruction.
+                    host.owner.lock().unwrap().read = None;
+                    observer.rows.lock().unwrap().clear();
+                    let input = select("Review again.");
+                    super::run_prompt_input(&machine, &owner.session, input).await;
+                    assert!(selected.lock().unwrap().is_none());
+                    let rows = observer.rows.lock().unwrap();
+                    assert!(!rows.is_empty());
+                    assert!(
+                        !rows
+                            .iter()
+                            .flatten()
+                            .any(|row| row.contains(context.as_str()))
+                    );
                 }
                 stand_down(&service, &machine).await;
                 (owner, proposal, ruled.ruling_id.unwrap())

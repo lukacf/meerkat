@@ -56,6 +56,10 @@ them.
   rebuilding a model reference after restart. An expired source cannot
   supply a fresh citation. Historical records remain available to
   authorized readers.
+- Rust hosts can select a ruling by session and input ID when a fresh
+  turn starts. The persistent executor verifies it and shows the agent
+  a reference that survives compaction for that turn. A failed check
+  leaves the reference out. No register tools are required.
 - Rust hosts can cite an approval when launching a WorkGraph Flow.
   An authorized reader can trace that attempt to the original decision,
   its author and stated reason even after another decision replaces it.

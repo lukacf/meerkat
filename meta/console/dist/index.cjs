@@ -110504,9 +110504,22 @@ function Secret({ value }) {
 var import_jsx_runtime156 = require("react/jsx-runtime");
 function draftFor(token) {
   const permissions = token?.permissions ?? presets.read;
-  const seconds = token && token.expires_at ? String(token.expires_at - token.created_at) : null;
-  const lifetime = token?.expires_at === null ? "never" : lifetimes.find(([id]) => id === seconds)?.[0] ?? "3600";
-  return { name: token?.name ?? "", lifetime, date: "", permissions, preset: presetOf(permissions), replacing: token && (token.status === "active" || token.status === "restricted") && (token.expires_at === null || token.expires_at > Date.now() / 1e3) ? token : void 0 };
+  const seconds = token?.expires_at ? String(token.expires_at - token.created_at) : null;
+  const duration3 = lifetimes.find(([id]) => id === seconds)?.[0];
+  const replacing = token && (token.status === "active" || token.status === "restricted") && (token.expires_at === null || token.expires_at > Date.now() / 1e3) ? token : void 0;
+  const cutoff = replacing?.expires_at && !duration3 ? new Date(replacing.expires_at * 1e3) : null;
+  const date6 = cutoff ? new Date(cutoff.getTime() - cutoff.getTimezoneOffset() * 6e4).toISOString().slice(0, cutoff.getSeconds() ? 19 : 16) : "";
+  const lifetime = token?.expires_at === null ? "never" : duration3 ?? (date6 ? "custom" : "3600");
+  return { name: token?.name ?? "", lifetime, date: date6, permissions, preset: presetOf(permissions), replacing };
+}
+function repeatedNames(tokens) {
+  const seen = /* @__PURE__ */ new Set();
+  const repeated = /* @__PURE__ */ new Set();
+  for (const { name: name2 } of tokens) {
+    if (seen.has(name2)) repeated.add(name2);
+    seen.add(name2);
+  }
+  return repeated;
 }
 function when(seconds) {
   return new Date(seconds * 1e3).toLocaleString(void 0, { dateStyle: "medium", timeStyle: "short" });
@@ -110516,7 +110529,7 @@ function expires(seconds, now3) {
   return (seconds <= now3 ? "Expired " : "Expires ") + when(seconds);
 }
 var statuses = { active: "Active", expired: "Expired", revoked: "Revoked", restricted: "Restricted" };
-function TokenRow({ token, now: now3, onRevoke, onReplace }) {
+function TokenRow({ token, sameName, now: now3, onRevoke, onReplace }) {
   const ended = token.expires_at !== null && token.expires_at <= now3;
   const status = token.status !== "revoked" && ended ? "expired" : token.status;
   const revocable = status === "active" || status === "restricted";
@@ -110526,6 +110539,13 @@ function TokenRow({ token, now: now3, onRevoke, onReplace }) {
       /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(Icon, { name: "i-chevron" }),
       /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("span", { className: "mcp-token__info", children: [
         /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("strong", { children: token.name }),
+        sameName && /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("span", { className: "mcp-note", children: [
+          "ID ",
+          /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("code", { children: [
+            "\u2026",
+            token.id.slice(-8)
+          ] })
+        ] }),
         /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("span", { className: "mcp-note", children: [
           presetLabels[presetOf(token.permissions)],
           " \xB7 ",
@@ -110590,6 +110610,7 @@ function Editor({ draft, onChange }) {
           {
             type: "datetime-local",
             value: draft.date,
+            step: draft.date.length > 16 ? 1 : 60,
             required: true,
             onChange: (event) => onChange({ ...draft, date: event.target.value })
           }
@@ -110744,6 +110765,7 @@ function McpAccessDialog({ owner, endpoint, user, onClose }) {
   const valid2 = editing && !!editing.name.trim() && !editing.name.includes("mcp_pat_") && editing.permissions.length > 0 && !!expirationFor(editing.lifetime, editing.date);
   const title = page.kind === "list" ? "MCP access" : page.kind === "new" ? page.draft.replacing ? "Rotate token" : "New personal token" : page.kind === "review" ? "Review access" : page.kind === "created" ? "Token created" : "Revoke token?";
   const legacy = inventory?.legacy_expires_at;
+  const duplicates = import_react131.default.useMemo(() => repeatedNames(inventory?.tokens ?? []), [inventory]);
   const edit = (draft) => go({ kind: "new", draft });
   const askRevoke = (token) => go({ kind: "revoke", token });
   return /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)(
@@ -110810,6 +110832,7 @@ function McpAccessDialog({ owner, endpoint, user, onClose }) {
                 TokenRow,
                 {
                   token,
+                  sameName: duplicates.has(token.name),
                   now: now3,
                   onReplace: (old) => edit(draftFor(old)),
                   onRevoke: askRevoke
@@ -121011,7 +121034,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "e1a1b90b228e".trim() : "";
+  const named = true ? "cd474d2731b0".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

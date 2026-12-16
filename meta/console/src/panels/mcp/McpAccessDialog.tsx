@@ -28,10 +28,27 @@ type Page =
 
 function draftFor(token?: McpToken): Draft {
   const permissions = token?.permissions ?? presets.read;
-  const seconds = token && token.expires_at ? String(token.expires_at - token.created_at) : null;
-  const lifetime = token?.expires_at === null ? "never" : lifetimes.find(([id]) => id === seconds)?.[0] ?? "3600";
-  return { name: token?.name ?? "", lifetime, date: "", permissions, preset: presetOf(permissions), replacing: token && (token.status === "active" || token.status === "restricted") &&
-    (token.expires_at === null || token.expires_at > Date.now() / 1000) ? token : undefined };
+  const seconds = token?.expires_at ? String(token.expires_at - token.created_at) : null;
+  const duration = lifetimes.find(([id]) => id === seconds)?.[0];
+  const replacing = token && (token.status === "active" || token.status === "restricted") &&
+    (token.expires_at === null || token.expires_at > Date.now() / 1000) ? token : undefined;
+  // Preserve a custom cutoff when rotating. An ended token gets a fresh,
+  // short lifetime instead of pre-filling a date in the past.
+  const cutoff = replacing?.expires_at && !duration ? new Date(replacing.expires_at * 1000) : null;
+  const date = cutoff ? new Date(cutoff.getTime() - cutoff.getTimezoneOffset() * 60000)
+    .toISOString().slice(0, cutoff.getSeconds() ? 19 : 16) : "";
+  const lifetime = token?.expires_at === null ? "never" : duration ?? (date ? "custom" : "3600");
+  return { name: token?.name ?? "", lifetime, date, permissions, preset: presetOf(permissions), replacing };
+}
+
+function repeatedNames(tokens: McpToken[]): Set<string> {
+  const seen = new Set<string>();
+  const repeated = new Set<string>();
+  for (const { name } of tokens) {
+    if (seen.has(name)) repeated.add(name);
+    seen.add(name);
+  }
+  return repeated;
 }
 
 function when(seconds: number): string {
@@ -45,8 +62,9 @@ function expires(seconds: number | null, now: number): string {
 
 const statuses = { active: "Active", expired: "Expired", revoked: "Revoked", restricted: "Restricted" };
 
-function TokenRow({ token, now, onRevoke, onReplace }: {
+function TokenRow({ token, sameName, now, onRevoke, onReplace }: {
   token: McpToken;
+  sameName: boolean;
   now: number;
   onRevoke: (token: Revoke) => void;
   onReplace: (token: McpToken) => void;
@@ -62,6 +80,7 @@ function TokenRow({ token, now, onRevoke, onReplace }: {
           <Icon name="i-chevron" />
           <span className="mcp-token__info">
             <strong>{token.name}</strong>
+            {sameName && <span className="mcp-note">ID <code>…{token.id.slice(-8)}</code></span>}
             <span className="mcp-note">{presetLabels[presetOf(token.permissions)]} · {label}</span>
           </span>
           <Chip tone={status === "active" ? "ok" : status === "restricted" ? "warn" : "neutral"} dot>{statuses[status]}</Chip>
@@ -110,7 +129,7 @@ function Editor({ draft, onChange }: { draft: Draft; onChange: (draft: Draft) =>
         </div>
         {draft.name.includes("mcp_pat_") && <span role="alert" className="mcp-error">Use a label, never a token.</span>}
         {draft.lifetime === "custom" ? <label className="mcp-local">Expires at (local time)
-          <input type="datetime-local" value={draft.date} required
+          <input type="datetime-local" value={draft.date} step={draft.date.length > 16 ? 1 : 60} required
             onChange={event => onChange({ ...draft, date: event.target.value })} />
           {draft.date && !expirationFor(draft.lifetime, draft.date) ?
             <span className="mcp-error">Choose a future time within 366 days.</span> : null}
@@ -272,6 +291,7 @@ export function McpAccessDialog({ owner, endpoint, user, onClose }: Props) {
     page.kind === "new" ? (page.draft.replacing ? "Rotate token" : "New personal token") :
     page.kind === "review" ? "Review access" : page.kind === "created" ? "Token created" : "Revoke token?";
   const legacy = inventory?.legacy_expires_at;
+  const duplicates = React.useMemo(() => repeatedNames(inventory?.tokens ?? []), [inventory]);
   const edit = (draft: Draft) => go({ kind: "new", draft });
   const askRevoke = (token: Revoke) => go({ kind: "revoke", token });
 
@@ -316,7 +336,7 @@ export function McpAccessDialog({ owner, endpoint, user, onClose }: Props) {
                 ) : null}
                 {inventory.tokens.length ? (
                   <ul className="mcp-tokens">{inventory.tokens.map(token => (
-                    <TokenRow key={token.id} token={token} now={now}
+                    <TokenRow key={token.id} token={token} sameName={duplicates.has(token.name)} now={now}
                       onReplace={old => edit(draftFor(old))} onRevoke={askRevoke} />
                   ))}</ul>
                 ) : !legacy || legacy <= now ? (

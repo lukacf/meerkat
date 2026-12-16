@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import test from "node:test";
+import { allPermissions } from "./personal-mcp";
 
 import {
   CONSOLE_CONTRACT_VERSION,
@@ -92,6 +93,40 @@ type ContractSchema = {
     } | string>;
   };
 };
+
+test("every Console command has a documented MCP tool or an explicit boundary", () => {
+  const guide = readFileSync(resolve(process.cwd(), "../docs/guides/console-mcp.mdx"), "utf8");
+  const contract = JSON.parse(readFileSync(
+    resolve(process.cwd(), "../docs/rct/console-rest-sse-contract-v0.6.0.json"), "utf8",
+  ));
+  const management = contract.surfaces.rest.mcp_token.request;
+  assert.deepEqual(management.action_values, ["issue", "status", "revoke", "list", "create", "revoke_named"]);
+  assert.deepEqual([...management.create.permission_values].sort(), [...allPermissions].sort());
+
+  const commands = new Set<string>(Object.values(CONSOLE_RPC_METHODS));
+  const tools = new Set<string>();
+  const methods = new Set<string>();
+  const permissions = new Set<string>();
+  const inventory = guide.slice(guide.indexOf("## Tool inventory"));
+  for (const row of inventory.split("\n").filter(line => line.startsWith("| `meta_"))) {
+    const [, name, method, surface, grants] = row.split("|").map(cell => cell.trim().replaceAll("`", ""));
+    assert.ok(name && !tools.has(name), name);
+    assert.ok(method && !methods.has(method), method);
+    tools.add(name);
+    methods.add(method);
+    assert.equal(surface, commands.has(method) ? "Console" : "Additional", method);
+    if (name === "meta_whoami") assert.equal(grants, "Any valid token");
+    else for (const grant of grants.split(" + ")) permissions.add(grant);
+  }
+  assert.deepEqual(permissions, new Set(allPermissions));
+  const boundaries = [
+    "meta/capabilities", "meta/identity/settle_preparation", "meta/access/set", "meta/access/enable",
+    "meta/access/rules/upsert", "meta/access/rules/delete", "meta/access/groups/set", "meta/access/groups/delete",
+  ];
+  assert.deepEqual([...commands].filter(method => !methods.has(method)).sort(), boundaries.sort());
+  const explanation = guide.split("### Boundaries")[1].split("###")[0];
+  for (const method of boundaries) assert.ok(explanation.includes("`" + method + "`"), method);
+});
 
 test("console contract constants stay synchronized with docs/rct contract v0.6.0", () => {
   const schema = JSON.parse(

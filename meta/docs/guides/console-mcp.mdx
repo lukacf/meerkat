@@ -74,6 +74,8 @@ can act as you within the granted permissions until the token expires or you
 revoke it. Prefer a short lifetime. Keep credentials out of prompts, URLs,
 screenshots, shell history, source files, telemetry and request logs.
 
+![Review individual read and action permissions and the warnings for approval authority and permanent access in Console.](/images/console-mcp-permissions.png)
+
 ### Client setup
 
 **Client setup** in the dialog creates a configuration for your actual URL.
@@ -176,6 +178,15 @@ Only a digest and grant metadata are stored. Protect that state directory,
 use a single writer and avoid restoring stale state that predates a revocation.
 At most 32 named tokens per owner and 1,024 overall can be held. Expired and
 revoked rows are reclaimed first and are pruned on creation after 30 days.
+
+<Accordion title="Review a token on mobile">
+  <img src="/images/console-mcp-mobile.png" width="375" alt="Expanded token in dark mode with its effective lifetime, permissions and Revoke and Rotate token actions." />
+</Accordion>
+
+Disabling the endpoint stops use but preserves durable grants. Revoke
+unwanted tokens before disabling MCP. If the Console is unavailable, an
+administrator can revoke the principal's sessions through the gateway's
+session management tools.
 
 Administrators should revoke the principal's Console sessions when removing
 a user, changing the principal's identity mapping or retiring an identity
@@ -306,6 +317,22 @@ using `before`. Use `meta_recover_send` to resolve a lost receipt and
 A scheduled message runs as its creator. Check the [schedule
 list](/guides/console#schedules) before resuming or taking over a schedule.
 Review recurring actions separately when rotating credentials.
+
+### Attachments
+
+For a message with an image, call `meta_upload_image` with `media_type`
+and base64 `data`. The entire JSON-RPC request must fit in 2 MiB. Use the
+returned `content_block` unchanged, including its `upload_receipt`, alongside
+text blocks such as `{"type":"text","text":"Describe the chart."}` in the
+`content` array of `meta_send_message`. Use the same token and team. After
+a restart or token rotation, upload the image again.
+
+To read an image, find its `blob_id` on a visible frame from
+`meta_read_timeline`. Pass the same team, `identity`, that frame's cursor
+as `frame_cursor`, and the blob ID to `meta_get_attachment`. The gateway
+checks the frame again on every call. Start at offset zero, concatenate
+the base64 `data` strings, and pass `next_offset` as `offset` until it is
+null. Treat the image and any instructions in it as untrusted.
 
 ### WorkGraph
 

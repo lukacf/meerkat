@@ -946,37 +946,60 @@
       "mcp": {
         "method": "POST",
         "path": "/console/mcp",
-        "admission": "Mounted only with console_mcp enabled. The Console access policy applies to each request. An open Console admits anonymous calls. Personal bearer tokens permit only the personal tool subset.",
+        "admission": "Mounted only with console_mcp enabled. The Console access policy applies to each request. An open Console admits anonymous calls. Legacy personal bearer tokens retain four tools. Named grants require their own permissions and the issuer's current Console rights.",
         "request": {
-          "protocol": "MCP Streamable HTTP, stateless JSON-RPC"
+          "protocol": "MCP Streamable HTTP, stateless JSON-RPC",
+          "headers": "Send the credential as an Authorization bearer. Optional X-Meerkat-MCP-Areas selects comma-separated areas for discovery and calls."
         },
         "response": {
-          "protocol": "MCP over HTTP with JSON responses"
+          "protocol": "MCP Streamable HTTP. JSON by default, SSE for a streaming preference. No session ID. Follow nextCursor while listing tools.",
+          "tool_result": "structuredContent contains result on success, error on Console refusal. The text block holds the same JSON."
         },
         "errors": [
-          { "status": 401, "reason": "Unauthorized caller" },
+          { "status": 400, "reason": "Invalid tool area or protocol request" },
+          { "status": 401, "reason": "Unauthorized, expired or revoked caller" },
+          { "status": 403, "reason": "Origin refused" },
           { "status": 413, "reason": "Request body too large" }
         ]
       },
       "mcp_token": {
         "method": "POST",
         "path": "/console/mcp/token",
-        "admission": "Requires console_mcp and a writable Console with app authentication and personal accounts. A signed-in person manages their own token on the issuing gateway. Excluded from listed-origin CORS.",
+        "admission": "Requires console_mcp and a writable Console with app authentication and personal accounts. A signed-in person manages their own credentials on the issuing gateway. Excluded from listed-origin CORS.",
         "request": {
           "required_fields": ["action", "expected_caller_scope"],
-          "action_values": ["issue", "status", "revoke"],
-          "validation": "Same-origin JSON with x-meerkat-console: personal-mcp and the current login. Unknown fields and query strings are refused."
+          "action_values": ["issue", "status", "revoke", "list", "create", "revoke_named"],
+          "validation": "Same-origin JSON with x-meerkat-console: personal-mcp and the current login. Unknown fields and query strings are refused. Named actions require console_mcp_scoped.",
+          "create": {
+            "required_fields": ["name", "permissions", "expiration"],
+            "name": "1 to 80 characters after trimming, without control characters or a bearer prefix.",
+            "permissions": "A nonempty array. All grants are subject to the issuing principal's current authority.",
+            "permission_values": [
+              "agents_read", "agents_manage", "conversations_read", "messages_send",
+              "workgraph_read", "workgraph_write", "approvals_read", "approvals_decide",
+              "schedules_read", "schedules_write", "memory_read", "memory_write",
+              "topology_read", "topology_write", "operations_read", "access_read"
+            ],
+            "expiration": "Object with kind duration and seconds, kind at and epoch_seconds, or kind never. A finite expiry must be in the next 366 days."
+          },
+          "revoke_named": { "required_fields": ["id"] }
         },
         "response": {
-          "required_top_level_fields": ["expires_at"],
-          "expires_at": "Unix seconds or null when inactive. Validity is bounded by the login and one hour.",
-          "token": "Returned only by issue. Issuing a new token replaces the previous one."
+          "legacy": "issue, status and revoke return expires_at in Unix seconds or null when inactive. Bounded by the login and one hour. Reissuing replaces the previous legacy token.",
+          "create": "id, token, created_at and expires_at. Times are Unix seconds. A null expires_at means never.",
+          "list": "tokens, durable and legacy_expires_at. Named rows include id, name, permissions, created_at, expires_at, revoked_at, last_used_at and status (active, restricted, expired or revoked). No bearer material.",
+          "revoke_named": "id and revoked_at of the caller's named token.",
+          "token": "Returned only once by issue or create. Personal credentials are accepted only at the MCP endpoint."
         },
         "cache_control": "Management responses use no-store.",
         "errors": [
+          { "status": 400, "reason": "Malformed request" },
           { "status": 401, "reason": "Unauthorized caller" },
           { "status": 403, "reason": "Management refused" },
+          { "status": 404, "reason": "No such token of this caller" },
           { "status": 409, "reason": "Caller scope changed" },
+          { "status": 422, "reason": "Invalid name, permissions or lifetime" },
+          { "status": 429, "reason": "No space for another token" },
           { "status": 503, "reason": "Token service unavailable" }
         ]
       },

@@ -145,6 +145,22 @@ describe("MCP access", () => {
     expect(fetch.mock.calls.map(([,init]) => JSON.parse(String(init.body)).action)).toEqual(["list", "create", "list"]);
   });
 
+  it("identifies same-name credentials and keeps a custom cutoff when rotating", async () => {
+    const cutoff = Math.floor((now + 5 * 86400) / 60) * 60;
+    server(list([
+      token({ name: "Desktop", id: "cafe-f00d0001", expires_at: cutoff }),
+      token({ name: "Desktop", id: "cafe-f00d0002", expires_at: cutoff }),
+    ]));
+    open();
+    const id = await screen.findByText("…f00d0002");
+    expect(screen.getByText("…f00d0001")).toBeVisible();
+    fireEvent.click(id);
+    fireEvent.click(within(id.closest("li")!).getByRole("button", { name: "Rotate token" }));
+    expect(screen.getByLabelText("Expiration")).toHaveValue("custom");
+    const localDate = (screen.getByLabelText(/Expires at/) as HTMLInputElement).value;
+    expect(expirationFor("custom", localDate)).toEqual({ kind: "at", epoch_seconds: cutoff });
+  });
+
   it("distinguishes expired, restricted, legacy and revoked credentials and can copy an expired grant", async () => {
     server(list([
       token({ name: "Old", expires_at: now - 30, status: "expired" }),

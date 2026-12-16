@@ -1,5 +1,6 @@
 """A portable team carries native intent and a service declaration together."""
 from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -65,15 +66,34 @@ def test_browser_preview_matches_cli_without_offering_installation(plan):
         return response.json()
 
     reviewed = preview()
-    assert reviewed["portable_team"].encode() == run_export(EXAMPLE).stdout
+    expected = run_export(EXAMPLE).stdout
+    assert reviewed["portable_team"].encode() == expected
+    assert reviewed["portable_team_sha256"] == hashlib.sha256(expected).hexdigest()
     assert reviewed["files"] == [] and not reviewed["package_availability"]["available"]
     assert "portable_team" not in compiler.package_preview(plan)
     plan["agent_classes"][0]["tools"]["read_only"] = False
     unsupported = preview()
     assert unsupported["valid"] and "portable_team" not in unsupported
+    assert "portable_team_sha256" not in unsupported
     assert not unsupported["package_availability"]["available"]
     plan.pop("requirements")
     assert "portable_team" not in preview()
+
+
+def test_review_includes_portable_team_alongside_unchanged_zip(plan):
+    from fastapi.testclient import TestClient
+    from launchkit.server import app
+
+    plan.pop("requirements")
+    plan["agent_classes"][0]["instructions"] = "Summarize the launch notes. 🚀"
+    response = TestClient(app).post("/api/blueprint/validate", json=plan)
+    assert response.status_code == 200, response.text
+    reviewed = response.json()
+    expected = export_team(plan)
+    assert reviewed.pop("portable_team").encode("utf-8") == expected
+    assert reviewed.pop("portable_team_sha256") == hashlib.sha256(expected).hexdigest()
+    assert reviewed["package_availability"]["available"] and reviewed["files"]
+    assert reviewed == compiler.package_preview(plan)
 
 
 def test_rust_consumer_uses_current_export(plan):

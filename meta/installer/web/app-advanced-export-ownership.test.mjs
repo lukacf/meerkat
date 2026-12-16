@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { webcrypto } from 'node:crypto';
+import { createHash, webcrypto } from 'node:crypto';
 
 const repository = process.env.FORGE_EXPORT_TEST_REPO_ROOT || fileURLToPath(new URL('../../', import.meta.url));
 const web = join(repository, 'installer/web');
@@ -258,7 +258,9 @@ function capabilityFixture() {
   return state;
 }
 const reviewedTeam = '{\n  "schema_version": 1, "definition_toml": "Résumé 🚀", "entrypoint": "planner:main"\n}\n';
+const reviewedDigest = createHash('sha256').update(reviewedTeam).digest('hex');
 const pendingPreview = portable_team => jsonResponse({ files: [], valid: true, portable_team,
+  portable_team_sha256: reviewedDigest,
   package_availability: { available: false, reason: 'This host cannot resolve the declared operations.' } });
 const showsExport = document => !!document.querySelector('[aria-label="Portable team definition"]');
 
@@ -276,6 +278,7 @@ test('Advanced saves the exact reviewed definition without offering installation
     assert.match(document.querySelector('.app-shell .capability-requirements').textContent,
       /planner:main.*messages\.history.*launch-channel/);
     assert.match(preview.textContent, /contains no installer and grants no access/);
+    assert.equal(preview.querySelector('code').textContent, reviewedDigest);
     assert.doesNotMatch(preview.textContent, /Validated|install\.sh/);
     assert.equal(preview.querySelector('pre').textContent, reviewedTeam);
     assert.equal(button(document, 'Download deployment').disabled, true);
@@ -290,6 +293,39 @@ test('Advanced saves the exact reviewed definition without offering installation
     assert.equal(file.type, 'application/json');
     assert.deepEqual(Buffer.from(await file.arrayBuffer()), Buffer.from(reviewedTeam, 'utf8'));
     assert.equal(success(document), false);
+  });
+});
+
+test('Fixed teams without service requests retain both reviewed JSON and their ordinary ZIP', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const state = fixture(), draft = plan();
+  draft.agent_classes[0].tools.read_only = true;
+  state.values.set(DRAFT_KEY, JSON.stringify(draft));
+  const ready = digest => jsonResponse({ valid: true, files: [{ path: 'README.md', content: 'Install the team.' }],
+    package_availability: { available: true }, portable_team: reviewedTeam, portable_team_sha256: digest });
+  state.validationReply(() => ready(reviewedDigest));
+  await mountedApp(t, state, async ({ document }) => {
+    await enterAdvanced(document);
+    await click(document, 'Review package');
+    const preview = document.querySelector('[aria-label="Portable team definition"]');
+    assert.match(preview.textContent, /A person must review/);
+    assert.equal(preview.querySelector('code').textContent, reviewedDigest);
+    assert.match(document.querySelector('.file-browser').textContent, /Install the team/);
+    await click(document, 'Save team JSON');
+    const bytes = Buffer.from(await state.blobs.get(state.downloads[0].href).arrayBuffer());
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), reviewedDigest);
+    assert.equal(state.calls.some(call => call.url === '/api/blueprint/package'), false);
+    await click(document, 'Download deployment');
+    assert.deepEqual(state.downloads.map(d => d.name), ['owned-export-draft.team.json', 'owned-export-draft.zip']);
+    await act(async () => { document.querySelector('button[aria-label="Linux machine"]').click(); await settle(); });
+    assert.equal(showsExport(document), false);
+    assert.equal(document.body.textContent.includes(reviewedDigest), false);
+    for (const digest of [undefined, 'incomplete', [reviewedDigest]]) {
+      state.validationReply(() => ready(digest));
+      await click(document, 'Review package');
+      assert.equal(showsExport(document), false);
+      assert.equal(button(document, 'Download deployment').disabled, false);
+    }
   });
 });
 

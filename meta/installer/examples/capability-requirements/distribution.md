@@ -22,6 +22,17 @@ For this example the command prints the following SHA-256 digest.
 [Launch desk](team-of-two/README.md) shows the same handoff for two peers
 with different read permissions.
 
+## Export from the browser
+
+In the Advanced editor, import the Blueprint, open **Deployment** and
+choose **Review package**. Inspect the read-only team definition, save the
+JSON and compare its SHA-256 with the value in the review. Editing the
+Blueprint clears the review. Validate it again before downloading.
+
+Teams without service requests can save both the portable definition and
+an eligible deployment ZIP. Teams with service requests can take the
+definition to a compatible host. That host decides which reads are available.
+
 ## Review and transfer
 
 1. Review the complete `team.json`, including instructions, roster, provider,

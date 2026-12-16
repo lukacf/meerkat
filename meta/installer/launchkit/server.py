@@ -1931,20 +1931,18 @@ async def blueprint_schema():
 @app.post("/api/blueprint/validate")
 async def validate_blueprint(value: dict):
     from .compiler import package_preview
+    from .portable_team import export_team
     spec = blueprint_or_error(value)
     try:
         preview = await asyncio.to_thread(package_preview, spec)
-        if spec.requirements:
-            # Include the exact reviewed declaration in the browser response
-            # only. Keep the Guide context and the deployment ZIP unchanged.
-            from .portable_team import export_team
-            try:
-                team = await asyncio.to_thread(export_team, spec)
-            except ValueError:
-                # A valid editable design may exceed the fixed roster subset.
-                # Keep its package refusal and normal design review available.
-                return preview
-            preview["portable_team"] = team.decode("utf-8")
+        # The portable definition and the installer have independent eligibility.
+        # Keep the additional bytes in this review, outside the ZIP and Guide.
+        try:
+            team = await asyncio.to_thread(export_team, spec)
+        except ValueError:
+            return preview
+        preview["portable_team"] = team.decode("utf-8")
+        preview["portable_team_sha256"] = hashlib.sha256(team).hexdigest()
         return preview
     except ValueError as error:
         raise HTTPException(422, str(error)) from None

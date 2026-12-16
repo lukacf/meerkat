@@ -3126,7 +3126,8 @@ function Deployment({
   const [selected, setSelected] = useState("");
   const unavailable = validation?.package_availability?.available === false;
   const declared = Object.keys(bp.requirements || {}).length > 0;
-  const portable = declared && validation?.valid === true &&
+  const portable = validation?.valid === true &&
+    typeof validation.portable_team_sha256 === "string" && /^[a-f0-9]{64}$/.test(validation.portable_team_sha256) &&
     typeof validation.portable_team === "string" && validation.portable_team.trim().length > 0;
   const files = validation?.files || [],
     chosen = files.find((f) => f.path === selected) || files[0];
@@ -3351,9 +3352,9 @@ function Deployment({
           </Button>
         </div>
       </div>
-      {unavailable ? (
+      {(unavailable || portable) && (
         <section className="package-preview">
-          <p className="notice amber" role="status">{validation.package_availability.reason}</p>
+          {unavailable && <p className="notice amber" role="status">{validation.package_availability.reason}</p>}
           {declared && !portable && validation.valid === true && (
             <p>To save team JSON, use a local Mac or Linux target with fixed members and API key models.
               Enable Native read-only policy in each class’s Tools tab. Keep only native memory and service reads,
@@ -3365,7 +3366,10 @@ function Deployment({
                 <h2>Read-only team definition</h2>
                 <Button icon="download" disabled={validating} onClick={saveTeam}>Save team JSON</Button>
               </div>
-              <p>Take this fixed team and its requirements to a compatible host. The JSON contains no installer and grants no access.</p>
+              <p>Take this team to a compatible host. The JSON contains no installer and grants no access.</p>
+              <p>A person must review the complete file before deployment. Record the approved digest separately
+                and verify the received file against it.</p>
+              <p>SHA-256 <code style={{ overflowWrap: "anywhere" }}>{validation.portable_team_sha256}</code></p>
               <details>
                 <summary>Inspect {bp.project.slug}.team.json</summary>
                 <pre style={{ maxHeight: "24rem", overflow: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{validation.portable_team}</pre>
@@ -3373,7 +3377,8 @@ function Deployment({
             </section>
           )}
         </section>
-      ) : validation && (
+      )}
+      {validation && !unavailable && (
         <section className="package-preview">
           <div className="subheading">
             <h2>Deployment package</h2>

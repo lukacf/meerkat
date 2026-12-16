@@ -210,6 +210,7 @@ pub use order_store::{
     WorkOrderStepOutcome,
 };
 pub use register::*;
+pub use register_service::WorkInstructionHistory;
 pub use register_service::{
     WorkInstructionCitation, WorkInstructionCitationError, WorkInstructionContextRequest,
     WorkInstructionOrigin, WorkInstructionOriginRequest, WorkInstructionReader,

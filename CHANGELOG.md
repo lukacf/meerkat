@@ -54,7 +54,9 @@ them.
   added fields when updating a proposal or replacing a ruling.
 - A Rust host that retains the authenticated original message can bind
   its author and exact revision to a new instruction proposal. Older
-  proposals stay unattributed. Older servers can still read the proposal
+  proposals stay unattributed. A host with separate archive access can
+  verify authorship after withdrawal without restoring the instruction.
+  Older servers can still read the proposal
   but cannot verify a citation that depends on the new message digest.
 - WorkGraph supports atomic consolidation, supersession and cancellation of
   a reviewed group, with revision checks and an operator receipt. Memory

@@ -611,6 +611,7 @@ pub use meerkat_workgraph::{
 // `WorkRegisterStore` beside its WorkGraph store. These are the answers a
 // host gives, the input and its receipt, the typed refusal, and what a
 // party reads back.
+pub use meerkat_workgraph::WorkInstructionHistory;
 pub use meerkat_workgraph::{
     MemoryWorkRegisterStore, WORK_REGISTER_REFUSAL_CODES, WorkDeciderBinding,
     WorkDecisionCertainty, WorkDecisionDuration, WorkDecisionGrant, WorkDecisionGrantAnswer,

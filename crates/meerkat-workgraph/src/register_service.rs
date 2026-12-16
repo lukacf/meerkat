@@ -410,6 +410,23 @@ impl WorkInstructionOriginRequest<'_> {
     }
 }
 
+/// A host's separately authorized archive of original messages. A host
+/// that retains no such archive need not implement this interface. There
+/// is no fallback to the current session or to matching text.
+pub trait WorkInstructionHistory: Sync {
+    /// Check disclosure for this principal and exact proposal now. Return
+    /// only the independently retained record linked to that proposal.
+    /// Return None if the record is gone or access cannot be established.
+    fn original_for_history(
+        &self,
+        principal: &WorkOwnerKey,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        responsibility: &WorkResponsibilityId,
+        proposal: &WorkProposalId,
+    ) -> Option<WorkInstructionOrigin>;
+}
+
 /// The host's source for one session. Bind this to the session owner and
 /// the current authenticated request, never to a caller-supplied document.
 /// A register role is not session access. The owner must enforce its own
@@ -2595,23 +2612,15 @@ impl WorkRegisterService {
             .map(|(citation, _)| citation)
     }
 
-    /// Recheck the citation and, when committed, its original message.
-    /// An older proposal remains unattributed even if the host later
-    /// supplies a message with identical text. The source is evidence
-    /// of authorship only and conveys no grant or decision authority.
-    pub async fn cite_operator_instruction_with_origin(
+    async fn instruction_proposal(
         &self,
-        source: &dyn WorkInstructionSource,
-        slot: &InstructionSlot,
         responsibility: &WorkResponsibilityId,
         proposal_id: &WorkProposalId,
     ) -> Result<
-        (WorkInstructionCitation, Option<WorkInstructionOrigin>),
+        (WorkProposal, WorkProposalCommitment, Vec<WorkRulingRead>),
         WorkInstructionCitationError,
     > {
-        use WorkInstructionCitationError::{NotApproved, Unavailable, Unrelated};
-
-        let principal = self.instruction_principal()?;
+        use WorkInstructionCitationError::Unrelated;
         self.bound_seat_stands().await?;
         let (owner, role) = self.load(responsibility).await?;
         let (read, recorded) = self
@@ -2629,6 +2638,83 @@ impl WorkRegisterService {
         {
             return Err(Unrelated);
         }
+        Ok((proposal, recorded, read.operative))
+    }
+
+    fn original_instruction_input(
+        proposal: &WorkProposal,
+        recorded: &WorkProposalCommitment,
+    ) -> Result<WorkRegisterInput, WorkInstructionCitationError> {
+        use WorkInstructionCitationError::Unrelated;
+        // RecordProposalStep advanced the version once. Rebuild the original
+        // request (implicit own work), not the version after answers or rulings.
+        Ok(WorkRegisterInput::propose(
+            proposal.responsibility.clone(),
+            recorded
+                .responsibility_version
+                .checked_sub(1)
+                .ok_or(Unrelated)?,
+            proposal.scope.clone(),
+            proposal.question.clone(),
+        ))
+    }
+
+    /// Verify the original message committed with a proposal, even after
+    /// withdrawal or replacement. A principal must have current access to
+    /// both the register record and the host's archive. This returns only
+    /// historical evidence. It never produces a current citation, checks
+    /// a verdict, or supplies context to a model.
+    pub async fn historical_instruction_origin(
+        &self,
+        history: &dyn WorkInstructionHistory,
+        responsibility: &WorkResponsibilityId,
+        proposal_id: &WorkProposalId,
+    ) -> Result<WorkInstructionOrigin, WorkInstructionCitationError> {
+        use WorkInstructionCitationError::{Unavailable, Unrelated};
+        let principal = self.instruction_principal()?;
+        let (proposal, recorded, _) = self
+            .instruction_proposal(responsibility, proposal_id)
+            .await?;
+        let (realm, namespace) = self.scope()?;
+        let origin = history
+            .original_for_history(principal, &realm, &namespace, responsibility, proposal_id)
+            .ok_or(Unavailable)?;
+        if origin.words != proposal.question || origin.speaker.kind != WorkOwnerKind::Principal {
+            return Err(Unrelated);
+        }
+        let input = Self::original_instruction_input(&proposal, &recorded)?;
+        let digest = input.scoped_digest(
+            &realm,
+            &namespace,
+            &proposal.proposer.party,
+            Some((&origin.session_id, &origin.instruction, Some(&origin))),
+        );
+        if recorded.request_digest != digest {
+            return Err(Unrelated);
+        }
+        Ok(origin)
+    }
+
+    /// Recheck the citation and, when committed, its original message.
+    /// An older proposal remains unattributed even if the host later
+    /// supplies a message with identical text. The source is evidence
+    /// of authorship only and conveys no grant or decision authority.
+    pub async fn cite_operator_instruction_with_origin(
+        &self,
+        source: &dyn WorkInstructionSource,
+        slot: &InstructionSlot,
+        responsibility: &WorkResponsibilityId,
+        proposal_id: &WorkProposalId,
+    ) -> Result<
+        (WorkInstructionCitation, Option<WorkInstructionOrigin>),
+        WorkInstructionCitationError,
+    > {
+        use WorkInstructionCitationError::{NotApproved, Unavailable, Unrelated};
+
+        let principal = self.instruction_principal()?;
+        let (proposal, recorded, operative) = self
+            .instruction_proposal(responsibility, proposal_id)
+            .await?;
         // The source owner answers for the current reader, never the
         // recorded proposer or decider. No further register reads follow.
         let (realm, namespace) = self.scope()?;
@@ -2646,17 +2732,7 @@ impl WorkRegisterService {
         if proposal.question != words {
             return Err(Unrelated);
         }
-        // RecordProposalStep advanced the version once. Rebuild the original
-        // request (implicit own work), not the version after answers or rulings.
-        let input = WorkRegisterInput::propose(
-            proposal.responsibility.clone(),
-            recorded
-                .responsibility_version
-                .checked_sub(1)
-                .ok_or(Unrelated)?,
-            proposal.scope.clone(),
-            words,
-        );
+        let input = Self::original_instruction_input(&proposal, &recorded)?;
         let digest = |origin: Option<&WorkInstructionOrigin>| {
             input.scoped_digest(
                 &realm,
@@ -2684,8 +2760,7 @@ impl WorkRegisterService {
             }
             Some(origin)
         };
-        let approval = read
-            .operative
+        let approval = operative
             .into_iter()
             .find(|row| {
                 row.inherited_from.is_none() && Some(&row.ruling.id) == proposal.ruling.as_ref()

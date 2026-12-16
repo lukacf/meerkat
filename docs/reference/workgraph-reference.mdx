@@ -3462,6 +3462,27 @@ RPC response include the exact words. They omit the original author,
 channel, message ID, message revision and send time. The model reference
 also omits the words.
 
+### Check the source after withdrawal
+
+If Mira later withdraws that instruction, a current citation fails. A
+Rust host that independently retains the original can still investigate
+who wrote it. Implement `WorkInstructionHistory::original_for_history` to
+check the current reader's right to see that exact archived revision.
+Return `None` if the record is gone or the host cannot authorize the read.
+
+```rust
+let message = service.historical_instruction_origin(
+    &archive, &responsibility_id, &proposal_id,
+).await?;
+```
+
+The register checks the caller's access to the responsibility and verifies
+the returned message against the original proposal commitment. It rejects
+a changed message, an unlinked proposal or a missing source. A successful
+read establishes authorship only. It can apply to an unanswered proposal
+and cannot supply a current instruction or approval to a model. The host
+chooses whether to retain messages and who can read them.
+
 ### Reference a ruling in a model request
 
 A Rust host can give an agent the ruling ID behind an instruction already

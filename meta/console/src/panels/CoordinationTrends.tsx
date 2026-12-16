@@ -78,7 +78,7 @@ function Comparison({ previous, current }: { previous: CoordinationInterval; cur
   const intervals = [previous, current];
   const duration = intervals.some(i => i.durationCalls > 0 && i.durationMs !== null);
   const tokens = intervals.some(i => i.tokenTurns > 0 && i.tokens !== null);
-  const cost = intervals.some(i => i.costTurns > 0 && i.costUsd !== null);
+  const cost = intervals.some(i => i.estimate !== null);
   const row = (label: string, render: (interval: CoordinationInterval) => React.ReactNode) => (
     <tr>
       <th scope="row">{label}</th>
@@ -119,13 +119,23 @@ function Comparison({ previous, current }: { previous: CoordinationInterval; cur
           : interval.coverage === "unavailable" ? "Unknown" : "None seen")}
         {intervals.some(i => i.possibleStall) && row("Possible stall", interval => interval.possibleStall ? "Uncertain" : "Unknown")}
       </tbody>
-      {(duration || tokens || cost) && (
+      {(duration || tokens) && (
         <tbody>
           <tr><th colSpan={3} scope="rowgroup">Measured totals</th></tr>
           {duration && row("Tool duration", i => measured(i.durationMs, i.durationCalls, i.total, "call", n => `${n.toLocaleString()} ms`))}
           {tokens && row("Tokens", i => measured(i.tokens, i.tokenTurns, i.turns, "turn", n => n.toLocaleString()))}
-          {cost && row("Cost (USD)", i => measured(i.costUsd, i.costTurns, i.turns, "turn",
-            n => n.toLocaleString(undefined, { maximumSignificantDigits: 6 })))}
+        </tbody>
+      )}
+      {cost && (
+        <tbody>
+          {row("Est. token cost (USD)", interval => {
+            const estimate = interval.estimate;
+            if (!estimate) return <span>Unavailable</span>;
+            const { lowUsd, highUsd, turns } = estimate;
+            const fmt = (n: number) => n.toLocaleString(undefined, { maximumFractionDigits: 9 });
+            return <>{fmt(lowUsd)}{lowUsd !== highUsd && `–${fmt(highUsd)}`}{" "}
+              <small>{turns.toLocaleString()} of {plural(interval.turns, "turn")}</small></>;
+          })}
         </tbody>
       )}
     </table>
@@ -190,9 +200,19 @@ export function CoordinationTrends({ input, agents, nameOf, initialAgent, range,
               </p>
               <p className="coordination-trends__note">
                 Duration covers timed calls. Tokens include only turns with reported usage.
-                {trend.previous.costUsd === null && trend.current.costUsd === null
-                  && " Charge data is unavailable in this view."}
+                {!trend.previous.estimate && !trend.current.estimate && " Charge data is unavailable in this view."}
               </p>
+              {(trend.previous.estimate || trend.current.estimate) && (
+                <p className="coordination-trends__note">
+                  Both intervals use <a href="https://developers.openai.com/api/docs/pricing"
+                    target="_blank" rel="noopener noreferrer">OpenAI Standard short-context rates</a> and{" "}
+                  <a href="https://platform.claude.com/docs/en/about-claude/pricing"
+                    target="_blank" rel="noopener noreferrer">Anthropic standard rates</a> from 15 Dec 2026.
+                  Ranges cover cache writes lasting 30 minutes to 12 hours on OpenAI or 5 minutes to 1 hour on Anthropic.
+                  Only turns with matching rates and complete counters count.
+                  Tool fees and discounts are excluded. Actual charges can differ.
+                </p>
+              )}
               {trend.previous.possibleStall || trend.current.possibleStall ? (
                 <p className="coordination-trends__note">An open run went quiet. Gaps in activity can look like a stall.</p>
               ) : null}

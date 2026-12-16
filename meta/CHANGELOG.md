@@ -20,6 +20,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - In **Agent Details**, check a loaded hosted team member’s model, overrides,
   pending model switch and visible tools. The Console matches the team and
   session even when two teams use the same member name.
+- **Today → Coordination** shows per-agent token cost estimates, the
+  reference rates and the number of turns priced in each interval.
 
 ## [0.9.25] - 2026-12-16
 

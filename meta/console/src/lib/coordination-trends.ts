@@ -41,8 +41,8 @@ export interface CoordinationInterval {
   durationCalls: number;
   tokens: number | null;
   tokenTurns: number;
-  costUsd: number | null;
-  costTurns: number;
+  /** Reference prices applied to observed model turns. No reported bill is inferred. */
+  estimate: { lowUsd: number; highUsd: number; turns: number } | null;
 }
 
 export interface CoordinationTrend {
@@ -122,8 +122,7 @@ function interval(fromMs: number, untilMs: number, coverage: CoordinationCoverag
     fromMs, untilMs, coverage, total: 0, coordination: 0, other: 0, mixed: 0, unattributed: 0,
     share: null, events: 0, turns: 0, lastActivityMs: null, possibleStall: false,
     instructionMarkers: [], durationMs: null, durationCalls: 0, tokens: null, tokenTurns: 0,
-    // Neither Core's turn_usage nor the Console tool completion carries a measured price.
-    costUsd: null, costTurns: 0,
+    estimate: null,
   };
 }
 
@@ -219,7 +218,67 @@ function observeTool(call: Call, tool: ToolObservation, at: number): void {
   }
 }
 
-function completedTurn(row: CoordinationInterval, data: Data): void {
+// Standard reference prices checked 15 Dec 2026.
+// https://developers.openai.com/api/docs/pricing
+// https://developers.openai.com/api/docs/guides/prompt-caching
+// Integer nanodollars per token. Match exact IDs so a newer model cannot
+// silently inherit a rate. Hold the same reference price for both intervals.
+const OPENAI_STANDARD = new Map([
+  ["gpt-6.3-astra", { input: 8000, cached: 400, output: 40000, shortWrite: 10000, longWrite: 20000 }],
+  ["gpt-6.2-sol", { input: 2000, cached: 100, output: 10000, shortWrite: 2500, longWrite: 5000 }],
+  ["gpt-6.1-terra", { input: 1000, cached: 50, output: 5000, shortWrite: 1250, longWrite: 2500 }],
+  ["gpt-6-luna", { input: 100, cached: 10, output: 500, shortWrite: 125, longWrite: 250 }],
+]);
+
+// https://platform.claude.com/docs/en/about-claude/pricing
+// https://platform.claude.com/docs/en/build-with-claude/prompt-caching
+const CLAUDE_STANDARD = new Map([
+  ["claude-fable-5-2", { input: 8000, cached: 200, output: 40000, shortWrite: 10000, longWrite: 16000 }],
+  ["claude-opus-5-5", { input: 4000, cached: 200, output: 20000, shortWrite: 5000, longWrite: 8000 }],
+  ["claude-sonnet-5-5", { input: 2000, cached: 100, output: 10000, shortWrite: 2500, longWrite: 4000 }],
+  ["claude-haiku-5-5", { input: 100, cached: 10, output: 500, shortWrite: 125, longWrite: 200 }],
+  ["claude-opus-4-8", { input: 5000, cached: 500, output: 25000, shortWrite: 6250, longWrite: 10000 }],
+  ["claude-sonnet-4-6", { input: 3000, cached: 300, output: 15000, shortWrite: 3750, longWrite: 6000 }],
+]);
+const HAIKU_LONG = { input: 500, cached: 50, output: 2500, shortWrite: 625, longWrite: 1000 };
+
+interface TokenCost {
+  low: number;
+  high: number;
+  turns: number;
+}
+
+// A price range covers unknown write lifetimes at Standard rates. The
+// accounting record determines whether input already includes cache tokens.
+function addEstimate(total: TokenCost, usage: Data, accounting: Data): void {
+  const { input_tokens: input, output_tokens: output, cache_read_tokens: read, cache_creation_tokens: write } = usage;
+  if (!count(input) || !count(output) || !count(read) || !count(write)
+    || (count(usage.reasoning_tokens) && usage.reasoning_tokens > output)) return;
+  const model = text(accounting.model);
+  const presented = accounting.presented_tokens;
+  let ordinary: number;
+  let price;
+  if (accounting.provider === "openai" && accounting.convention === "open_ai_input_includes_cached_subset"
+    && accounting.aggregation === "provider_inclusive_input_total") {
+    if (presented !== input || input > 272_000 || read + write > input) return;
+    ordinary = input - read - write;
+    price = OPENAI_STANDARD.get(model);
+  } else if (accounting.provider === "anthropic" && accounting.convention === "anthropic_disjoint_input_components"
+    && accounting.aggregation === "sum_disjoint_provider_components") {
+    if (presented !== input + read + write) return;
+    ordinary = input;
+    price = model === "claude-haiku-5-5" && presented > 100_000 ? HAIKU_LONG : CLAUDE_STANDARD.get(model);
+  } else return;
+  if (!price) return;
+  const base = ordinary * price.input + read * price.cached + output * price.output;
+  const high = total.high + base + write * price.longWrite;
+  if (!count(high)) return;
+  total.low += base + write * price.shortWrite;
+  total.high = high;
+  total.turns++;
+}
+
+function completedTurn(row: CoordinationInterval, data: Data, cost: TokenCost): void {
   row.turns++;
   const usage = object(data.usage);
   const accounting = object(usage.accounting);
@@ -233,6 +292,7 @@ function completedTurn(row: CoordinationInterval, data: Data): void {
   if (!count(sum)) return;
   row.tokens = sum;
   row.tokenTurns++;
+  addEstimate(cost, usage, accounting);
 }
 
 function possibleStall(row: CoordinationInterval, open: Set<string>, last: number | null): void {
@@ -327,6 +387,7 @@ export function coordinationTrend(input: CoordinationTrendInput): CoordinationTr
   const visibleEvents = new Set<string>();
   const calls = new Map<string, Call>();
   const turns = new Set<string>();
+  const costs = new Map([previous, current].map(row => [row, { low: 0, high: 0, turns: 0 }] as const));
   const markers = new Set(input.instructionMarkers);
   const entries = new Set<string>();
   const open = new Set<string>();
@@ -365,7 +426,7 @@ export function coordinationTrend(input: CoordinationTrendInput): CoordinationTr
       const key = JSON.stringify([scope, message || null, message ? null : frame.id]);
       if (turns.has(key)) continue;
       turns.add(key);
-      completedTurn(row, data);
+      completedTurn(row, data, costs.get(row)!);
     }
     if (event === "operator_instructions_applied" && Array.isArray(data.changes)
       && data.changes.some(change => ["activate", "revoke"].includes(text(object(change).change)))) {
@@ -416,7 +477,10 @@ export function coordinationTrend(input: CoordinationTrendInput): CoordinationTr
       at(marker).instructionMarkers.push(marker);
     }
   }
-  for (const row of [previous, current]) {
+  for (const [row, cost] of costs) {
+    if (cost.turns > 0) {
+      row.estimate = { lowUsd: cost.low / 1e9, highUsd: cost.high / 1e9, turns: cost.turns };
+    }
     row.share = row.total ? row.coordination / row.total : null;
   }
   return result;

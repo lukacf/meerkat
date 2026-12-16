@@ -501,10 +501,8 @@ def check_input_controls(model, companion, output):
     rejects(lambda: totals(output.replace(zero, other)), "duplicate or unexpected")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--jar", required=True, type=Path)
-    jar = parser.parse_args().jar.resolve()
+def verify(jar, extra=""):
+    """Run all checks and return the report and the successful TLC transcript."""
     pinned(jar, JAR)
     model, companion, config = (
         pinned(ROOT / file, digest).decode() for file, digest in PINS.items()
@@ -512,7 +510,7 @@ def main():
     manifest = ROOT / "exclusivity-optimized.sha256.json"
     check_manifest(json.loads(manifest.read_text()))
     guards, updates = clauses(model, companion)
-    text = module(model, config, projection(guards, updates), census(guards))
+    text = module(model, config, projection(guards, updates), census(guards) + extra)
     result = evaluate(jar, text)
     require(
         result.returncode == 0
@@ -522,22 +520,24 @@ def main():
     per_input = totals(result.stdout)
     check_input_controls(model, companion, result.stdout)
     check_controls(jar, text)
-    print(
-        json.dumps(
-            {
-                "per_input_before_constraint": per_input,
-                "tlc_mutations_rejected": 4,
-                "input_mutations_rejected": 3,
-                "census_cells": 2592,
-                "tlc": JAR,
-                "source": PINS,
-                "arms": PHASES,
-                "class_checks": "passed",
-                "module_sha256": hashlib.sha256(text.encode()).hexdigest(),
-            },
-            indent=2,
-        )
-    )
+    return {
+        "per_input_before_constraint": per_input,
+        "tlc_mutations_rejected": 4,
+        "input_mutations_rejected": 3,
+        "census_cells": 2592,
+        "tlc": JAR,
+        "source": PINS,
+        "arms": PHASES,
+        "class_checks": "passed",
+        "module_sha256": hashlib.sha256(text.encode()).hexdigest(),
+    }, result.stdout
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--jar", required=True, type=Path)
+    report, _ = verify(parser.parse_args().jar.resolve())
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

@@ -430,6 +430,18 @@ The sidebar, the roster panel and the topology use one rule, so an agent is list
 
 A helper is listed in the section of the agent that started it. Its own display group is ignored.
 
+<Warning>
+**Before saving a presentation group in 0.9.25**, stop all writers and back
+up the store and configuration together. A 0.9.24 gateway cannot read an
+identity record containing `presentation_group`. To roll back, restore both
+from that same backup. Leaving the field unset keeps the earlier record format.
+</Warning>
+
+In 0.9.23 and 0.9.24 the **Group** field wrote the `group` label. From
+0.9.25 it sets a presentation group instead, as do `presentation_group` in
+Python and `presentationGroup` in TypeScript. The older SDK helpers
+`display_group` and `displayGroup` still change the label.
+
 When you have permission to create or edit an agent, use **Group** in **New agent** or **Edit** to choose a section or type a name. Clear **Group** to return to the other grouping rules. The field changes only `presentation_group`. It leaves labels, permissions and caller memberships unchanged.
 
 The `group` label remains editable under **Labels**. Changing that label can affect which host [access rule](/concepts/access-control) matches through `match_labels`. Configured selectors still read their original inputs. For example, `labels.group` reads the label and `group` reads the gateway’s group value, which defaults to the role.

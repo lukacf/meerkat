@@ -35,6 +35,8 @@ them.
 
 ## [Unreleased]
 
+## [0.9.26] - 2026-12-16
+
 ### Breaking
 
 - **Operation ownership across a runtime reload.** Add an empty
@@ -64085,7 +64087,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.25...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.26...HEAD
+[0.9.26]: https://github.com/lukacf/meerkat/compare/v0.9.25...v0.9.26
 [0.9.25]: https://github.com/lukacf/meerkat/compare/v0.9.24...v0.9.25
 [0.9.24]: https://github.com/lukacf/meerkat/compare/v0.9.23...v0.9.24
 [0.9.23]: https://github.com/lukacf/meerkat/compare/v0.9.22...v0.9.23

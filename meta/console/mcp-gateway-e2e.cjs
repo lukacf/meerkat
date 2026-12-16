@@ -9,6 +9,7 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
+const { setTimeout: delay } = require("node:timers/promises");
 const { chromium } = require("playwright");
 const { Client, StreamableHTTPClientTransport } = require("@modelcontextprotocol/client");
 const { startFixture, eventually } = require("./acceptance-runtime.cjs");
@@ -193,6 +194,47 @@ async function manageConversation(call, fixture) {
   assert.equal(fork.agent_identity, "side-branch");
 }
 
+// Walk a separate identity through the session lifecycle. A wake or an
+// outstanding registration can hold an operation. Retry only a named
+// transient refusal and keep the original arguments, including request_id.
+async function lifecycle(call) {
+  const name = "lighthouse";
+  const request = {
+    request_id: "register-lighthouse",
+    agents: [{ name, profile: "lead", instructions: ["Summarize activity."] }],
+  };
+  await call("meta_hold_agent_changes", { held: true, reason: "Operator review" });
+  await assert.rejects(() => call("meta_create_agents", request), { kind: "changes_held" });
+  await call("meta_hold_agent_changes", { held: false });
+  assert.equal((await call("meta_create_agents", request)).outcome, "done");
+  const settled = async (tool, args) => {
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      try {
+        return await call(tool, args);
+      } catch (error) {
+        if (!["admission_unsettled", "identity_wake_retryable"].includes(error.kind) ||
+            Date.now() >= deadline) throw error;
+        await delay(150);
+      }
+    }
+  };
+  const warm = await settled("meta_warm_agent", { identity: name });
+  assert.equal(warm.identity, name);
+  const loaded = await settled("meta_reload_agent", { member_id: name });
+  assert.equal(loaded.session_id, warm.session_id);
+  assert.equal((await settled("meta_retire_agent", { identity: name })).identity, name);
+  const replacement = await settled("meta_respawn_agent", { identity: name });
+  assert.equal(replacement.identity, name);
+  const reset = await settled("meta_reset_agent", { identity: name });
+  assert.notEqual(reset.session_id, replacement.session_id);
+  for (const tool of ["meta_archive_agent", "meta_remove_agent"]) {
+    const { spec_digest } = await call("meta_get_agent", { name });
+    const receipt = await settled(tool, { name, request_id: tool + "-lighthouse", expected_spec_digest: spec_digest });
+    assert.equal(receipt.outcome, "done");
+  }
+}
+
 async function operations(call, fixture, tools) {
   // Use the advertised capabilities. Optional modules are present only
   // on the corresponding host. The SDK checks each result's outputSchema.
@@ -203,6 +245,9 @@ async function operations(call, fixture, tools) {
     meta_list_attention: {}, meta_list_managed_agents: {}, meta_list_goals: {},
     meta_list_work: {}, meta_ready_work: {}, meta_events: {}, meta_access_status: {},
     meta_routes: {}, meta_deliveries: {}, meta_topology: { limit: 1 },
+    meta_work_events: {}, meta_work_facts: {}, meta_list_orders: {}, meta_order_exchanges: {},
+    meta_agent_tools: { profile: "lead" }, meta_routing_status: { identity }, meta_resolved_tools: { identity },
+    meta_find_members: { label_key: "department", label_value: "services" },
   })) {
     if (tools.has(tool)) await call(tool, args);
   }
@@ -351,11 +396,26 @@ async function heldIdentityChange(call, tools) {
 }
 
 async function goalsAndOrders(call, member) {
-  const goal = await call("meta_create_goal", {
-    title: "Verify the report", target: { kind: "identity", identity: member },
+  const target = { kind: "identity", identity: member };
+  const draft = await call("meta_create_goal", {
+    title: "Verify the report", target: { kind: "identity", identity }, mode: "coordinate",
+    completion_policy: { kind: "self_attest" },
+  });
+  const original = { binding_id: draft.attention.binding_id };
+  const work = (await call("meta_goal_status", original)).item;
+  const escalated = await call("meta_escalate_work_policy", {
+    ...original, id: work.id, expected_revision: work.revision,
     completion_policy: { kind: "principal_confirmed" },
   });
+  assert.equal(escalated.item.completion_policy.kind, "principal_confirmed");
+  const source = await call("meta_goal_status", original);
+  const goal = await call("meta_reassign_goal", {
+    ...original, expected_revision: source.attention.machine_state.revision, target,
+  });
+  assert.equal(goal.previous.binding_id, original.binding_id);
   const { binding_id } = goal.attention;
+  assert.notEqual(binding_id, original.binding_id);
+  assert.equal((await call("meta_goal_status", { binding_id })).item.id, work.id);
   const binding = ({ attention }) => ({ binding_id, expected_revision: attention.machine_state.revision });
   const paused = await call("meta_pause_goal", binding(goal));
   assert.equal(paused.attention.status.state, "paused");
@@ -464,7 +524,10 @@ async function exerciseGateway(stateDir, cleanup, report) {
   report("SDK discovered " + tools.size + " tools");
   const call = async (name, args = {}) => {
     const reply = await client.callTool({ name, arguments: args });
-    assert.ok(!reply.isError, name + " returned Console error " + reply.structuredContent?.error?.code);
+    if (reply.isError) {
+      const error = reply.structuredContent?.error;
+      throw Object.assign(new Error(name + " returned Console error " + error?.code), { kind: error?.data?.kind });
+    }
     return reply.structuredContent.result;
   };
   const who = await call("meta_whoami");
@@ -475,6 +538,7 @@ async function exerciseGateway(stateDir, cleanup, report) {
   if (!live) {
     await manageConversation(call, fixture);
     await operations(call, fixture, tools);
+    await lifecycle(call);
     await imageRoundTrip(call, page);
     if (require.main === module && process.env.META_MCP_SCALE === "1") await largeGraph(call, report);
   }

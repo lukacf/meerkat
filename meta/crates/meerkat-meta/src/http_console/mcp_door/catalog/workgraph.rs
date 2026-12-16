@@ -196,7 +196,7 @@ fn item_tools() -> Vec<DoorTool> {
             "meta_escalate_work_policy",
             "meta/workgraph/policy/escalate",
             WRITE,
-            "Strengthen completion requirements under a live attention binding.",
+            "Strengthen completion requirements under a live attention binding. Use item.revision as expected_revision.",
             &["binding_id", "id", "expected_revision", "completion_policy"],
         ),
         (
@@ -204,7 +204,7 @@ fn item_tools() -> Vec<DoorTool> {
             "meta_reassign_goal",
             "meta/workgraph/attention/reassign",
             WRITE,
-            "Move a live goal to another target. Use attention.machine_state.revision as expected_revision.",
+            "Move a coordinate-mode goal to a new target. Use attention.machine_state.revision as expected_revision. Continue with the new attention.binding_id.",
             &["binding_id", "expected_revision", "target"],
         ),
         (
@@ -212,7 +212,7 @@ fn item_tools() -> Vec<DoorTool> {
             "meta_create_goal",
             "meta/workgraph/goal/create",
             WRITE,
-            "Create work with a goal and target. To assign to an agent, supply target kind identity and its name.",
+            "Create work with a goal and target. For an agent, use target kind identity and its name. Choose mode coordinate to allow reassignment. The default is pursue.",
             &["title", "target"],
         ),
     ] {

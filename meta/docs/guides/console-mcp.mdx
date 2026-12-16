@@ -398,6 +398,12 @@ Omit it to follow the profile default. Poll
 `spec_digest` from `meta_get_agent` as `expected_spec_digest`. Resolve a
 conflict by rereading the agent and reviewing the change.
 
+If the host returns `changes_held`, wait for the operator to release the
+hold. For `admission_unsettled` or `identity_wake_retryable`, let the
+current step settle before retrying. Keep the arguments and any
+`request_id` unchanged. After a lost response, check the operation or
+agent status first, especially for a reset that creates a fresh session.
+
 An agent change with `outcome: "pending_decision"` is waiting for its
 designated approver. Save both IDs. Use `operation_id` to follow the change
 or withdraw your request with `meta_withdraw_agent_change`. Use `decision_id`
@@ -477,16 +483,19 @@ Use the revision from a fresh read as `expected_revision` for changes.
 `meta_claim_work` records the caller as owner. Link two items with
 `meta_link_work`. For example, `from_id` blocks `to_id` when `kind` is
 `blocks`. Use `meta_create_goal` with `target` set to
-`{"kind":"identity","identity":"scout"}` to assign new work.
+`{"kind":"identity","identity":"scout"}` to assign new work. Choose
+`mode: "coordinate"` at creation if the goal may need a new assignee.
+The default mode, `pursue`, keeps the original target.
 
 Use the `attention.binding_id` from the create result with `meta_goal_status`.
 Two different revisions protect changes.
 
 - Use `attention.machine_state.revision` as `expected_revision` to pause,
   resume or reassign a goal. Reassignment returns the previous binding
-  under `previous` and the new binding under `attention`.
-- Use `item.revision` as `expected_revision` for `meta_confirm_goal` and
-  `meta_request_goal_close`. Confirmation records evidence. To complete
+  under `previous` and the new binding under `attention`. Use the new
+  `attention.binding_id` for subsequent operations on the same item.
+- Use `item.revision` as `expected_revision` for `meta_escalate_work_policy`,
+  `meta_confirm_goal` and `meta_request_goal_close`. Confirmation records evidence. To complete
   the work after confirming, request closure with the **new** item
   revision and `status: "completed"`.
 

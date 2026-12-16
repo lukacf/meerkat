@@ -5344,18 +5344,40 @@ fn yield_segments(
     {
         return Ok(YieldObservation::NotSpeakingAtOnset { onset_ms, heard_ms });
     }
+    // The user transcript closes the browser's preceding response. Audio
+    // from before that close cannot establish playout for a new burst.
+    // Compare with the start of the burst, not its end. A new input may
+    // close the interrupted response while its audio is still playing.
+    let previous_end = timeline
+        .iter()
+        .rev()
+        .find(|entry| entry.kind == TimelineKind::ResponseEnd && entry.t_ms < started_ms);
+    let mut voiced = frames.iter().filter(|frame| frame.voiced).peekable();
     let mut last_voiced_output = None;
-    for (elapsed_ms, raw) in sideband_server_frames(lines, channel, "session.output_audio.delta") {
-        let t = elapsed_ms as i64 - offset;
-        if t > last_audible_ms as i64 {
-            break;
-        }
-        if pcm16_rms(&raw["delta"])? > VOICED_FRAME_RMS {
-            last_voiced_output = Some(t);
-        }
+    while let Some(frame) = voiced.next_if(|frame| frame.arrival_ms <= last_audible_ms as i64) {
+        last_voiced_output = Some(frame.arrival_ms);
     }
     let last_voiced_output = last_voiced_output
         .ok_or("no voiced provider output frame arrived before the last audible window")?;
+    if let Some(previous) = previous_end
+        && last_voiced_output <= previous.t_ms as i64
+    {
+        let previous_response_end_ms = previous.t_ms;
+        let next_voiced_ms = voiced.peek().map(|frame| frame.arrival_ms);
+        let output_frames_in_window = frames
+            .iter()
+            .filter(|frame| {
+                frame.arrival_ms > previous_response_end_ms as i64
+                    && frame.arrival_ms <= last_audible_ms as i64
+            })
+            .count();
+        return Err(format!(
+            "no voiced provider frame for the interrupted response: onset_ms={onset_ms} \
+             started_ms={started_ms} last_audible_ms={last_audible_ms} \
+             previous_response_end_ms={previous_response_end_ms} last_voiced_ms={last_voiced_output} \
+             next_voiced_ms={next_voiced_ms:?} output_frames_in_window={output_frames_in_window}"
+        ));
+    }
     Ok(YieldObservation::Yield(YieldSegments {
         onset_ms,
         last_audible_ms,
@@ -16894,6 +16916,90 @@ mod config_tests {
             ),
         ];
         (entries, lines)
+    }
+
+    // S103 on 49775846475. The correction interrupted response 3. The last
+    // voiced frame by its final audible window preceded the close of response
+    // 2. Preserve the measured times but use synthetic PCM and a later voiced
+    // frame to make borrowing from either side detectable.
+    #[test]
+    fn a_yield_cannot_borrow_output_across_a_response_boundary() {
+        use serde_json::json;
+        let entries = timeline(&[
+            (1000, "commentary_appended", json!({})),
+            (
+                58_085,
+                "assistant_audio_end",
+                json!({"response": 2, "started_ms": 57_189, "last_active_ms": 57_391}),
+            ),
+            (58_618, "response_end", json!({"index": 2})),
+            (61_988, "assistant_audio_start", json!({"response": 3})),
+            (61_994, "fixture_start", json!({"id": 7, "speech_ms": 1559})),
+            (
+                62_890,
+                "assistant_audio_end",
+                json!({"response": 3, "started_ms": 61_988, "last_active_ms": 62_186}),
+            ),
+            (63_603, "response_end", json!({"index": 3})),
+        ]);
+        let output = |seq, at: u64, start: u64, level| {
+            server_frame(
+                seq,
+                at + 500,
+                json!({"type": "session.output_audio.delta", "delta": pcm(level),
+                   "start_ms": start, "end_ms": start + 200}),
+            )
+        };
+        let mut lines = vec![
+            server_frame(1, 1500, json!({"type": "session.commentary.appended"})),
+            output(2, 58_102, 56_000, 1500),
+            output(3, 61_800, 59_800, 4),
+            server_frame(
+                4,
+                62_620,
+                json!({"type": "session.input_audio.append", "audio": pcm(2000)}),
+            ),
+            output(5, 62_187, 60_200, 1500),
+        ];
+        let reason = super::yield_segments(&entries, &lines, 1, 7, 600).unwrap_err();
+        for detail in [
+            "previous_response_end_ms=58618",
+            "last_voiced_ms=58102",
+            "last_audible_ms=62186",
+            "next_voiced_ms=Some(62187)",
+            "output_frames_in_window=1",
+        ] {
+            assert!(reason.contains(detail), "{reason}");
+        }
+
+        // Even an apparently fast measurement must fail if its frame
+        // belongs to the previous response.
+        let mut close = entries.clone();
+        close[2].t_ms = 61_700;
+        lines[2] = output(3, 61_650, 59_800, 1500);
+        assert!(super::yield_segments(&close, &lines, 1, 7, 600).is_err());
+
+        // Input can close this response before the final audible window.
+        // That close is not a boundary for the burst already playing.
+        let mut entries = entries;
+        entries.insert(
+            5,
+            timeline(&[(62_150, "response_end", json!({"index": 3}))]).remove(0),
+        );
+        entries.pop();
+        // A frame from the interrupted response can precede the audible
+        // start. The original playout bound still decides its result.
+        for playout in [900, 901] {
+            lines[2] = output(3, 62_186 - playout, 59_800, 1500);
+            let super::YieldObservation::Yield(segments) =
+                super::yield_segments(&entries, &lines, 1, 7, 600).unwrap()
+            else {
+                panic!("expected a yield");
+            };
+            assert_eq!(segments.playout_ms, playout as i64);
+            assert_eq!(segments.total_ms(), 192);
+            assert_eq!(segments.violations().len(), usize::from(playout > 900));
+        }
     }
 
     #[test]

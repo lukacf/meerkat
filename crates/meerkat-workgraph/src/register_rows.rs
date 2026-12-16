@@ -1309,6 +1309,81 @@ async fn operator_instruction_citation_requires_the_recorded_approval(kind: Stor
     assert_eq!(before, row.seated.rig.steps().await);
 }
 
+async fn operator_instruction_context_binds_one_action_in_the_source_session(kind: StoreKind) {
+    use crate::WorkInstructionContextRequest;
+    use meerkat_core::lifecycle::run_primitive::RuntimeTurnMetadata;
+
+    let mut row = OperatorRow::on(kind).await;
+    let proposal = row.propose().await;
+    let ruling = row.approve(&proposal).await.ruling_id.unwrap();
+    let reader = row.proposer();
+    let source = Source(&row.session);
+    let topic = WorkDecisionTopic::new("release.cut").unwrap();
+    let request = WorkInstructionContextRequest {
+        session: row.session.id(),
+        slot: &row.slot,
+        responsibility: &row.seated.responsibility,
+        proposal: &proposal,
+        ruling: &ruling,
+        work: &row.seated.plan.id,
+        topic: &topic,
+    };
+    let before = row.seated.rig.steps().await;
+    let context = reader
+        .operator_instruction_context(&source, &request)
+        .await
+        .unwrap();
+    let value: serde_json::Value = serde_json::from_str(context.as_str()).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "origin": "session_operator_instruction",
+            "original_speaker": "unavailable",
+            "instruction": row.cite(&proposal).await.unwrap().instruction(),
+            "responsibility_id": request.responsibility,
+            "proposal_id": proposal,
+            "ruling_id": ruling,
+            "work_id": request.work,
+            "topic": topic,
+            "verdict_at_read": "approved",
+            "grants_permission": false,
+        })
+    );
+    let mut metadata = RuntimeTurnMetadata::default();
+    metadata.request_only_context.push(context);
+    let stored = serde_json::to_value(&metadata).unwrap();
+    assert!(stored.get("request_only_context").is_none());
+    assert!(!stored.to_string().contains(ruling.as_str()));
+
+    let other = Session::new();
+    for mismatch in [
+        WorkInstructionContextRequest {
+            session: other.id(),
+            ..request
+        },
+        WorkInstructionContextRequest {
+            ruling: &WorkRulingId::generated(),
+            ..request
+        },
+        WorkInstructionContextRequest {
+            work: &WorkItemId::generated(),
+            ..request
+        },
+        WorkInstructionContextRequest {
+            topic: &WorkDecisionTopic::new("release.publish").unwrap(),
+            ..request
+        },
+    ] {
+        assert!(matches!(
+            reader
+                .operator_instruction_context(&source, &mismatch)
+                .await,
+            Err(CitationError::Unrelated)
+        ));
+    }
+    assert_eq!(before, row.seated.rig.steps().await);
+}
+
 async fn operator_instruction_citation_requires_the_same_current_source(kind: StoreKind) {
     let mut row = OperatorRow::on(kind).await;
     let proposal = row.propose().await;
@@ -2262,6 +2337,8 @@ async fn a_consulted_voice_does_not_rule_a_replaced_ruling_stays_and_a_successor
     );
     assert_eq!(found.superseded.len(), 1);
     assert_eq!(found.superseded[0].ruling, expected);
+    assert_eq!(found.ruling_by_id(&first_ruling), found.superseded.first());
+    assert_eq!(found.ruling_by_id(&second_ruling), found.operative.first());
     assert_eq!(found.delegated.len(), 1);
     assert_eq!(found.delegated[0].work, migration);
     assert_eq!(
@@ -2325,6 +2402,81 @@ async fn a_consulted_voice_does_not_rule_a_replaced_ruling_stays_and_a_successor
             .collect::<Vec<_>>(),
         vec![(first_ruling, Some(id))]
     );
+}
+
+async fn ruling_by_id_keeps_the_original_decider_after_replacement(kind: StoreKind) {
+    let mut seated = Seated::on(kind).await;
+    let work = seated.migration.id.clone();
+    let cut = || scope(&["release.cut"]);
+    let propose = |id, version| {
+        WorkRegisterInput::propose(id, version, cut(), "Ship the migration?")
+            .affecting(vec![work.clone()])
+    };
+    let first = seated.liaison(propose).await.proposal_id.unwrap();
+    // A principal issued the grant after binding. The agent made the decision.
+    seated.rig.host.revoke_grants();
+    seated
+        .rig
+        .host
+        .grant_as(party("chair", 5), &seated.plan.id, cut(), renewed_grant());
+    let exception = WorkRulingException::about(work.clone(), "Hotfixes still ship.");
+    let statement = "Wait for the migration.\nCheck again on Friday.";
+    let original = seated
+        .by("chair", 5, |id, version| {
+            WorkRegisterInput::rule(id, version, first, WorkVerdict::Rejected, statement)
+                .with_exception(exception.clone())
+        })
+        .await
+        .ruling_id
+        .unwrap();
+
+    seated.rig.host.revoke_grants();
+    seated.rig.host.seat("chair", 6);
+    seated
+        .rig
+        .host
+        .grant(party("chair", 6), &seated.plan.id, cut());
+    seated
+        .liaison(|id, version| WorkRegisterInput::bind_decider(id, version, to("chair"), cut()))
+        .await;
+    let second = seated.liaison(propose).await.proposal_id.unwrap();
+    let replacement = seated
+        .by("chair", 6, |id, version| {
+            WorkRegisterInput::rule(id, version, second, WorkVerdict::Approved, "Ship now.")
+                .superseding(original.clone())
+        })
+        .await
+        .ruling_id
+        .unwrap();
+
+    seated.rig.host.revoke_grants();
+    seated.rig.reopen();
+    let mut child = seated
+        .rig
+        .as_actor("worker", 4)
+        .readback_for_work(&work)
+        .await
+        .unwrap();
+    let old = child.ruling_by_id(&original).unwrap();
+    assert_eq!(old.inherited_from, Some(seated.responsibility));
+    assert_eq!(old.ruling.state, WorkRulingState::Superseded);
+    assert_eq!(old.ruling.superseded_by.as_ref(), Some(&replacement));
+    assert_eq!(old.ruling.decider, actor("chair", 5).record());
+    assert_eq!(old.ruling.grant, renewed_grant());
+    assert_eq!(old.ruling.verdict, WorkVerdict::Rejected);
+    assert_eq!(old.ruling.statement, statement);
+    assert_eq!(old.ruling.exceptions, [exception]);
+    let current = child.ruling_by_id(&replacement).unwrap();
+    assert_eq!(current.ruling.decider, actor("chair", 6).record());
+    assert_eq!(current.ruling.supersedes.as_ref(), Some(&original));
+    assert_eq!(child.ruling_by_id(&WorkRulingId::generated()), None);
+
+    // A malformed snapshot cannot resolve a repeated id, even across lists.
+    child.operative.push(child.superseded[0].clone());
+    assert_eq!(child.ruling_by_id(&original), None);
+    assert_eq!(child.ruling_by_id(&replacement), child.operative.first());
+    child.superseded.push(child.operative.pop().unwrap());
+    assert_eq!(child.ruling_by_id(&original), None);
 }
 
 /// A ruling stands on the grant as the host holds it at the commit: a
@@ -2741,7 +2893,7 @@ async fn a_replacement_covers_the_scope_and_the_work_of_the_ruling_it_replaces(k
         .await
         .proposal_id
         .unwrap();
-    for narrow in [fewer_topics, less_work] {
+    for narrow in [fewer_topics.clone(), less_work] {
         assert_eq!(
             seated
                 .refused(
@@ -2818,6 +2970,52 @@ async fn a_replacement_covers_the_scope_and_the_work_of_the_ruling_it_replaces(k
             .map(|read| (read.ruling.id.clone(), read.ruling.superseded_by.clone()))
             .collect::<Vec<_>>(),
         vec![(ruled, Some(replacement))]
+    );
+
+    // A narrower ruling can stand alongside the replacement. The worker
+    // sees both for the cut, but only the broader one for the scope.
+    let exception = WorkRulingException::about(migration.clone(), "Hotfixes still ship.");
+    seated
+        .by("chair", 5, |id, version| {
+            WorkRegisterInput::rule(id, version, fewer_topics, WorkVerdict::Rejected, "No cut.")
+                .with_exception(exception.clone())
+        })
+        .await;
+    let current = seated
+        .rig
+        .as_actor("worker", 4)
+        .readback_for_work(&migration)
+        .await
+        .unwrap();
+    let cut = WorkDecisionTopic::new("release.cut").unwrap();
+    let scope = WorkDecisionTopic::new("release.scope").unwrap();
+    assert_eq!(current.operative.len(), 2);
+    assert!(
+        current
+            .operative_for_action(&migration, &cut)
+            .eq(current.operative.iter())
+    );
+    assert!(current.operative_for_action(&migration, &cut).any(|row| {
+        row.inherited_from.as_ref() == Some(&id)
+            && row.ruling.verdict == WorkVerdict::Rejected
+            && row.ruling.exceptions.as_slice() == std::slice::from_ref(&exception)
+    }));
+    assert!(
+        current
+            .operative_for_action(&migration, &scope)
+            .eq(child.operative.iter())
+    );
+    assert!(
+        current
+            .operative_for_action(&WorkItemId::generated(), &cut)
+            .next()
+            .is_none()
+    );
+    assert!(
+        current
+            .operative_for_action(&migration, &WorkDecisionTopic::new("release").unwrap())
+            .next()
+            .is_none()
     );
 }
 
@@ -6073,6 +6271,7 @@ register_rows!(
     operator_instruction_citation_without_lookup_refuses_only_the_citation,
     operator_instruction_citation_requires_the_source_owners_current_read,
     operator_instruction_citation_requires_the_recorded_approval,
+    operator_instruction_context_binds_one_action_in_the_source_session,
     operator_instruction_citation_requires_the_same_current_source,
     operator_instruction_citation_requires_an_unconditional_operative_ruling,
     operator_instruction_citation_separates_proposal_kinds_and_retries,
@@ -6082,6 +6281,7 @@ register_rows!(
     operator_instruction_citation_never_substitutes_a_paraphrase,
     operator_instruction_citation_requires_principal_and_current_reader,
     a_consulted_voice_does_not_rule_a_replaced_ruling_stays_and_a_successor_reads_what_stands,
+    ruling_by_id_keeps_the_original_decider_after_replacement,
     a_ruling_is_written_only_while_the_host_still_gives_the_grant,
     a_repeated_key_is_the_first_receipt_and_a_stale_version_is_refused,
     a_stored_proposal_that_is_no_machine_state_faults_every_input_on_it,

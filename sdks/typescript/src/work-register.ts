@@ -46,6 +46,7 @@ import type {
   WorkRegisterCitation,
   WorkRegisterCiteParams,
   WorkRegisterReadback,
+  WorkRulingRead,
   WorkRulingState,
 } from "./generated/types.js";
 import { parseWorkOrderParty } from "./work-orders.js";
@@ -288,6 +289,40 @@ export function parseWorkRegisterCitation(
     throw invalid(context, "expected current, unconditional approval of the requested instruction");
   }
   return data as unknown as WorkRegisterCitation;
+}
+
+/**
+ * Select operative rulings for one work item and exact decision topic.
+ * Use a fresh register read. Rows retain their order, origin, verdict and
+ * exceptions. This local query gives no permission to act.
+ */
+export function operativeWorkRulings(
+  snapshot: WorkRegisterReadback,
+  action: { work_id: string; topic: string },
+): WorkRulingRead[] {
+  return (snapshot.operative ?? []).filter(({ ruling }) =>
+    ruling.affects.includes(action.work_id) && ruling.scope.includes(action.topic),
+  );
+}
+
+/**
+ * Find the unique ruling with this exact ID in an authorized snapshot.
+ * Returns the recorded row without following replacements, or undefined
+ * for a missing or ambiguous ID. This history gives no permission to act.
+ */
+export function workRulingById(
+  snapshot: WorkRegisterReadback,
+  rulingId: string,
+): WorkRulingRead | undefined {
+  let match: WorkRulingRead | undefined;
+  for (const rows of [snapshot.operative, snapshot.superseded]) {
+    for (const row of rows ?? []) {
+      if (row.ruling.id !== rulingId) continue;
+      if (match) return undefined;
+      match = row;
+    }
+  }
+  return match;
 }
 
 /**

@@ -4,9 +4,10 @@ From `meta/installer`, use Forge’s Python environment to compile the [example
 Blueprint](blueprint.json) into a single UTF-8 file.
 
 ```sh
-python -m launchkit.portable_team examples/capability-requirements/blueprint.json > team.json
+python -m launchkit.portable_distribution export examples/capability-requirements/blueprint.json team.json
 ```
 
+See [Hand off a reviewed team](distribution.md) for verification and transfer.
 The command runs offline without a Guide session or model credentials. Check
 that it exited successfully and review the entire file, including the prompts,
 before giving it to the destination. The Rust host needs only the reviewed

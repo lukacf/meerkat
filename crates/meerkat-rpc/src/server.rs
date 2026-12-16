@@ -24,7 +24,9 @@ use meerkat_core::ConfigStore;
 use crate::NOTIFICATION_CHANNEL_CAPACITY;
 use crate::callback_dispatcher::{CallbackRequestEnvelope, CallbackResponseHandoff};
 use crate::handlers::RpcResponseExt;
-use crate::protocol::{RpcId, RpcMessage, RpcNotification, RpcRequest, RpcResponse};
+use crate::protocol::{
+    RpcId, RpcMessage, RpcNotification, RpcOutboundAdmission, RpcRequest, RpcResponse,
+};
 use crate::router::{MethodRouter, NotificationSink, ProcessDefaultRoute, RoutedRpcResponse};
 use crate::session_runtime::SessionRuntime;
 use crate::transport::{
@@ -66,6 +68,7 @@ impl Drop for ExperimentalLiveRpcNotification {
 
 #[cfg(feature = "openai-live")]
 struct ExperimentalLiveRpcObservationPublisher {
+    outbound_admission: RpcOutboundAdmission,
     tx: mpsc::Sender<ExperimentalLiveRpcNotification>,
 }
 
@@ -89,21 +92,23 @@ impl meerkat::experimental_gpt_live::ExperimentalLivePublicObservationPublisher
         let output = observation.into_output();
         let notification = match kind {
             meerkat::experimental_gpt_live::ExperimentalLivePublicObservationKind::MediaHealthRequested => {
-                RpcNotification::try_new(
+                RpcNotification::try_new_with_admission(
                     "live/media_health_requested",
                     &meerkat_contracts::LiveMediaHealthRequestedParams {
                         channel_id: output.channel_id.to_string(),
                         output_id: output.output_id,
                     },
+                    self.outbound_admission.clone(),
                 )
             }
-            _ => RpcNotification::try_new(
+            _ => RpcNotification::try_new_with_admission(
                 "live/assistant_output_available",
                 &meerkat_contracts::LiveAssistantOutputAvailableParams {
                     channel_id: output.channel_id.to_string(),
                     output_id: output.output_id,
                     content_index: output.content_index,
                 },
+                self.outbound_admission.clone(),
             ),
         }
         .map_err(|_| ExperimentalLivePublicObservationDeliveryError::Rejected)?;
@@ -131,12 +136,13 @@ impl meerkat::experimental_gpt_live::ExperimentalLivePublicObservationPublisher
             }
             _ => return Err(ExperimentalLivePublicObservationDeliveryError::Rejected),
         };
-        let notification = RpcNotification::try_new(
+        let notification = RpcNotification::try_new_with_admission(
             "live/assistant_playback_hint",
             &meerkat_contracts::LiveAssistantPlaybackHintParams {
                 channel_id: binding.channel_id().to_string(),
                 hint,
             },
+            self.outbound_admission.clone(),
         )
         .map_err(|_| ExperimentalLivePublicObservationDeliveryError::Rejected)?;
         self.deliver(binding, notification).await
@@ -860,6 +866,7 @@ impl RpcRequestAdmissionError {
 fn rpc_admission_error_response(
     request: &RpcRequest,
     error: &RpcRequestAdmissionError,
+    admission: RpcOutboundAdmission,
 ) -> RpcResponse {
     let data = if request.method == "live/send_input" {
         match error {
@@ -891,11 +898,12 @@ fn rpc_admission_error_response(
     } else {
         error.response_data()
     };
-    RpcResponse::error_with_data(
+    RpcResponse::error_with_admission(
         error.response_id(request),
         error.jsonrpc_code(),
         error.to_string(),
         data,
+        admission,
     )
 }
 
@@ -913,6 +921,13 @@ struct LongRunningResponse {
 struct AdmittedRpcResponse {
     routed: RoutedRpcResponse,
     _request_permit: RpcRequestAdmissionPermit,
+}
+
+/// Keep the destination's budget with the sender even outside request dispatch.
+#[cfg_attr(not(all(unix, feature = "local-authorization")), allow(dead_code))]
+pub(crate) struct AcknowledgedNotificationSender {
+    pub(crate) tx: mpsc::Sender<AcknowledgedNotification>,
+    pub(crate) admission: RpcOutboundAdmission,
 }
 
 /// Errors from the RPC server.
@@ -1079,7 +1094,6 @@ impl<R: AsyncBufRead + Unpin, W: TransportWriter> RpcServer<R, W> {
         default_route: ProcessDefaultRoute,
     ) -> Result<Self, ServerError> {
         let (notification_tx, notification_rx) = mpsc::channel(NOTIFICATION_CHANNEL_CAPACITY);
-        let notification_sink = NotificationSink::new(notification_tx);
         let (experimental_live_notification_tx, experimental_live_notification_rx) =
             mpsc::channel(NOTIFICATION_CHANNEL_CAPACITY);
         #[cfg(not(feature = "openai-live"))]
@@ -1098,6 +1112,10 @@ impl<R: AsyncBufRead + Unpin, W: TransportWriter> RpcServer<R, W> {
         // so another connection on the same runtime cannot replace it.
         let callback_route =
             crate::callback_dispatcher::CallbackRoute::new(callback_request_tx.clone());
+        let notification_sink =
+            NotificationSink::for_callback_route(notification_tx, &callback_route);
+        #[cfg(feature = "openai-live")]
+        let outbound_admission = callback_route.outbound_admission();
         let callback_id_counter = callback_route.id_counter();
 
         let router = MethodRouter::new_on_connection(
@@ -1112,6 +1130,7 @@ impl<R: AsyncBufRead + Unpin, W: TransportWriter> RpcServer<R, W> {
         let router = router.with_experimental_live_public_observation_publisher(Arc::new(
             ExperimentalLiveRpcObservationPublisher {
                 tx: experimental_live_notification_tx,
+                outbound_admission,
             },
         ));
         Ok(Self {
@@ -1161,10 +1180,11 @@ impl<R: AsyncBufRead + Unpin, W: TransportWriter> RpcServer<R, W> {
     /// The sender of notifications this connection acknowledges once it
     /// wrote them to its client.
     #[cfg_attr(not(all(unix, feature = "local-authorization")), allow(dead_code))]
-    pub(crate) fn acknowledged_notification_sender(
-        &self,
-    ) -> mpsc::Sender<AcknowledgedNotification> {
-        self.acknowledged_notification_tx.clone()
+    pub(crate) fn acknowledged_notification_sender(&self) -> AcknowledgedNotificationSender {
+        AcknowledgedNotificationSender {
+            tx: self.acknowledged_notification_tx.clone(),
+            admission: self.router.outbound_admission(),
+        }
     }
 
     /// Give this stdio connection its operator for durable decisions: the
@@ -1277,7 +1297,6 @@ impl<R: AsyncBufRead + Unpin, W: TransportWriter> RpcServer<R, W> {
         callback_request_rx: mpsc::Receiver<CallbackRequestEnvelope>,
     ) -> Self {
         let (notification_tx, notification_rx) = mpsc::channel(NOTIFICATION_CHANNEL_CAPACITY);
-        let notification_sink = NotificationSink::new(notification_tx);
         let (experimental_live_notification_tx, experimental_live_notification_rx) =
             mpsc::channel(NOTIFICATION_CHANNEL_CAPACITY);
         #[cfg(not(feature = "openai-live"))]
@@ -1288,18 +1307,21 @@ impl<R: AsyncBufRead + Unpin, W: TransportWriter> RpcServer<R, W> {
         let (response_tx, response_rx) = mpsc::channel(NOTIFICATION_CHANNEL_CAPACITY);
         let (long_running_tx, long_running_rx) = mpsc::channel(NOTIFICATION_CHANNEL_CAPACITY);
 
-        // Callback channel was pre-created by the caller via init_callback_channel().
-        // Read the shared state (tx, counter, tools) from the runtime.
-        // If somehow not initialized, the callback_request_rx the caller passed
-        // will never receive, but the server won't crash.
-        let callback_request_tx = runtime.callback_request_tx().unwrap_or_else(|| {
+        // Use the same route initialized before mob creation, including its
+        // budget. Preserve the closed-channel fallback for missing setup.
+        let callback_route = runtime.default_callback_route().unwrap_or_else(|| {
             tracing::warn!(
                 "callback channel not pre-initialized on runtime; callback tools will not work"
             );
             let (tx, _) = mpsc::channel(1);
-            tx
+            crate::callback_dispatcher::CallbackRoute::new(tx)
         });
-        let callback_id_counter = runtime.callback_id_counter();
+        let callback_request_tx = callback_route.sender();
+        let callback_id_counter = callback_route.id_counter();
+        let notification_sink =
+            NotificationSink::for_callback_route(notification_tx, &callback_route);
+        #[cfg(feature = "openai-live")]
+        let outbound_admission = callback_route.outbound_admission();
 
         let router = MethodRouter::new_with_mob_state(
             Arc::clone(&runtime),
@@ -1312,6 +1334,7 @@ impl<R: AsyncBufRead + Unpin, W: TransportWriter> RpcServer<R, W> {
         let router = router.with_experimental_live_public_observation_publisher(Arc::new(
             ExperimentalLiveRpcObservationPublisher {
                 tx: experimental_live_notification_tx,
+                outbound_admission,
             },
         ));
         Self {
@@ -1473,7 +1496,7 @@ impl<R: AsyncBufRead + Unpin, W: TransportWriter> RpcServer<R, W> {
                                 if request.is_notification() {
                                     drop(_frame_memory_permit);
                                 } else {
-                                    let response = rpc_admission_error_response(&request, &error);
+                                    let response = rpc_admission_error_response(&request, &error, self.router.outbound_admission());
                                     drop(request);
                                     drop(_frame_memory_permit);
                                     self.transport.write_response(&response).await?;
@@ -1491,7 +1514,7 @@ impl<R: AsyncBufRead + Unpin, W: TransportWriter> RpcServer<R, W> {
                                         drop(_frame_memory_permit);
                                     } else {
                                         let response =
-                                            rpc_admission_error_response(&request, &error);
+                                            rpc_admission_error_response(&request, &error, self.router.outbound_admission());
                                         drop(request);
                                         drop(_frame_memory_permit);
                                         self.transport.write_response(&response).await?;
@@ -2619,7 +2642,11 @@ mod tests {
             } if *max_inflight_bytes == admission_capacity
                 && *requested_bytes == admission_capacity
         ));
-        let response = rpc_admission_error_response(&live_request, &second);
+        let response = rpc_admission_error_response(
+            &live_request,
+            &second,
+            RpcOutboundAdmission::isolated_production(),
+        );
         assert_eq!(response.id, live_request.id);
         assert_eq!(
             response.error.as_ref().map(|error| error.code),
@@ -2654,6 +2681,29 @@ mod tests {
             .expect("ordinary request must use the released process budget");
         drop(ordinary);
         assert!(admission.admit(&live_request).is_ok());
+    }
+
+    #[tokio::test]
+    async fn outbound_connection_budget_follows_the_destination_callback_route() {
+        let temp = tempfile::tempdir().unwrap();
+        let (runtime, config_store) = build_test_runtime(&temp);
+        let connect = || {
+            RpcServer::new_on_connection(
+                BufReader::new(tokio::io::empty()),
+                SharedBufferWriter(Arc::default()),
+                runtime.clone(),
+                config_store.clone(),
+                None,
+                ProcessDefaultRoute::Leave,
+            )
+            .unwrap()
+        };
+        let a = connect();
+        let b = connect();
+        let callback = a.router.callback_route().unwrap().outbound_admission();
+        assert!(callback.shares_connection_with(&a.router.outbound_admission()));
+        assert!(!callback.shares_connection_with(&b.router.outbound_admission()));
+        assert!(callback.shares_connection_with(&a.acknowledged_notification_sender().admission));
     }
 
     #[test]
@@ -2828,7 +2878,11 @@ mod tests {
                 && *actual_bytes == oversized_id.len()
         ));
 
-        let response = rpc_admission_error_response(&request, &error);
+        let response = rpc_admission_error_response(
+            &request,
+            &error,
+            RpcOutboundAdmission::isolated_production(),
+        );
         assert!(response.id.is_none(), "oversized id must not be echoed");
         assert_eq!(
             response.error.as_ref().map(|error| error.code),
@@ -2866,7 +2920,11 @@ mod tests {
             error,
             RpcRequestAdmissionError::RequestEnvelopeTooLarge { .. }
         ));
-        let response = rpc_admission_error_response(&request, &error);
+        let response = rpc_admission_error_response(
+            &request,
+            &error,
+            RpcOutboundAdmission::isolated_production(),
+        );
         assert!(response.id.is_none());
         assert_eq!(
             response.error.as_ref().map(|error| error.code),
@@ -3142,7 +3200,10 @@ mod tests {
         };
 
         let (tx, mut rx) = mpsc::channel(4);
-        let publisher = Arc::new(ExperimentalLiveRpcObservationPublisher { tx });
+        let publisher = Arc::new(ExperimentalLiveRpcObservationPublisher {
+            tx,
+            outbound_admission: RpcOutboundAdmission::isolated_production(),
+        });
         for (hint, wire, delivered) in [
             (ExperimentalLivePlaybackHint::Duck, "duck", true),
             (ExperimentalLivePlaybackHint::Restore, "restore", false),

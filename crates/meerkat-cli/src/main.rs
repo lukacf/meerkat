@@ -27947,7 +27947,7 @@ where
     let runtime = Arc::new(runtime);
 
     // Pre-initialize the callback channel so the ExternalToolsProvider closure
-    // can read callback_request_tx() during mob creation and resume.
+    // can reuse the connection route during mob creation and resume.
     let callback_rx = runtime.init_callback_channel();
     if let Some(warning) = mobpack_rpc_realm_mcp_warning(&config.tools.mcp_servers) {
         eprintln!("warning: {warning}");
@@ -27967,15 +27967,12 @@ where
         let runtime = runtime.clone();
         let mcp_external_tools = mcp_external_tools.clone();
         move || {
-            let tx = runtime.callback_request_tx()?;
-            // This CLI deployment is an RPC host: callback delivery and the
-            // live registration generation both come from the same runtime
-            // authority used by tools/register.
+            // Preserve this connection's admission budget as well as its
+            // callback channel, id space and live registration generation.
+            let route = runtime.default_callback_route()?;
             let callback_tools: Arc<dyn meerkat_core::AgentToolDispatcher> = Arc::new(
-                meerkat_rpc::callback_dispatcher::CallbackToolDispatcher::from_registry(
-                    runtime.callback_tool_registry(),
-                    tx,
-                    runtime.callback_id_counter(),
+                meerkat_rpc::callback_dispatcher::CallbackToolDispatcher::from_route(
+                    &route,
                     vec![],
                 ),
             );

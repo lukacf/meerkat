@@ -62,7 +62,7 @@ use meerkat_runtime::decision::{
     SystemDecisionClock,
 };
 use serde_json::value::RawValue;
-use tokio::sync::{Mutex, mpsc, oneshot};
+use tokio::sync::{Mutex, oneshot};
 use tokio::task::JoinHandle;
 
 use super::{
@@ -72,7 +72,7 @@ use super::{
 use crate::error;
 use crate::handlers::{RpcResponseExt, parse_params};
 use crate::protocol::{RpcError, RpcId, RpcNotification, RpcResponse};
-use crate::server::AcknowledgedNotification;
+use crate::server::{AcknowledgedNotification, AcknowledgedNotificationSender};
 use crate::session_runtime::SessionRuntime;
 
 /// How a decision the operator decides on a stdio connection reached the
@@ -99,7 +99,7 @@ pub(crate) struct DecisionOperator {
     /// Cleared when the connection ends: no later decide on it is eligible.
     open: Arc<AtomicBool>,
     /// The connection's notices whose sending waits until they are written.
-    notices: mpsc::Sender<AcknowledgedNotification>,
+    notices: AcknowledgedNotificationSender,
     /// The decisions this connection presented to its operator. Its lock is
     /// the presentation pass: a decide waits for a pass in flight.
     presented: Mutex<HashSet<DecisionId>>,
@@ -183,7 +183,7 @@ impl DecisionOperator {
     /// when the user cannot be named as an approver.
     pub(crate) fn for_local_operator(
         realm: &RealmId,
-        notices: mpsc::Sender<AcknowledgedNotification>,
+        notices: AcknowledgedNotificationSender,
     ) -> Option<Self> {
         let operator = match StockPrincipals::for_local_operator(realm) {
             Ok(principals) => principals.operator,
@@ -210,7 +210,7 @@ impl DecisionOperator {
     /// presenting through `notices`. `None` for an approver without a scope.
     pub(crate) fn new(
         approver: AuthenticatedApprover,
-        notices: mpsc::Sender<AcknowledgedNotification>,
+        notices: AcknowledgedNotificationSender,
     ) -> Option<Self> {
         let scope = approver.authentication_scope()?;
         let channel_ref =
@@ -456,7 +456,11 @@ impl DecisionOperator {
             }
         };
         let notice = presented_notice(row, notice_id);
-        let notification = match RpcNotification::try_new(DECISION_NOTICE_NOTIFICATION, &notice) {
+        let notification = match RpcNotification::try_new_with_admission(
+            DECISION_NOTICE_NOTIFICATION,
+            &notice,
+            self.notices.admission.clone(),
+        ) {
             Ok(notification) => notification,
             Err(error) => {
                 tracing::warn!(%error, "a decision notice could not be admitted");
@@ -466,6 +470,7 @@ impl DecisionOperator {
         let (written, acknowledged) = oneshot::channel();
         if self
             .notices
+            .tx
             .send(AcknowledgedNotification {
                 notification,
                 written,

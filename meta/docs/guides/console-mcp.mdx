@@ -409,6 +409,16 @@ conflict by rereading the agent and reviewing the change. Before saving a
 `presentation_group`, review the [group rollback guidance](/guides/console#which-section-an-agent-is-listed-in).
 A 0.9.24 gateway cannot read an agent record containing this field.
 
+For [team settings](/guides/console#change-settings-for-several-agents),
+review each agent separately. Preview `change: "update"` with the agent's
+`name`, `expected_spec_digest` and `set`. Include only changed fields.
+`instructions` replaces the sections, `context` replaces the saved context
+and `clear_presentation_group: true` removes the display group. To preserve
+existing sessions, defer profile and runtime mode changes as Console does.
+Recheck the agent before applying the reviewed values with
+`meta_update_agent` and a new request ID. Verify each saved record with
+`meta_get_agent`. Each member can have a different policy outcome.
+
 If the host returns `changes_held`, wait for the operator to release the
 hold. For `admission_unsettled` or `identity_wake_retryable`, let the
 current step settle before retrying. Keep the arguments and any

@@ -274,12 +274,25 @@ async function operations(call, fixture, tools) {
   assert.equal(created.model_override, model);
   assert.equal(created.provenance.requester_kind, "human");
   assert.deepEqual(created.peers, [identity]);
-  await call("meta_update_agent", { request_id: "edit-scout", name,
-    expected_spec_digest: created.spec_digest, set: { display_name: "Archive scout" } });
+  const set = {
+    display_name: "Archive scout", presentation_group: "Release desk",
+    context: { project: "Release" }, instructions: ["Report progress to the release desk."],
+  };
+  const change = { name, expected_spec_digest: created.spec_digest, set, only_if_loaded: true };
+  const preview = await call("meta_plan_agent_change", { ...change, change: "update", request_id: "preview-edit" });
+  assert.ok(["allow", "notify"].includes(preview.outcome));
+  assert.equal((await read()).spec_digest, created.spec_digest);
+  await call("meta_update_agent", { request_id: "edit-scout", ...change });
   const updated = await read();
-  assert.equal(updated.display_name, "Archive scout");
+  for (const [field, value] of Object.entries(set)) assert.deepEqual(updated[field], value);
   assert.notEqual(created.spec_digest, updated.spec_digest);
-  await call("meta_archive_agent", { request_id: "archive-scout", name, expected_spec_digest: updated.spec_digest });
+  await assert.rejects(() => call("meta_update_agent", { ...change, request_id: "stale-edit" }), /Console error/);
+  await call("meta_update_agent", { request_id: "ungroup", name,
+    expected_spec_digest: updated.spec_digest, set: { clear_presentation_group: true } });
+  const ungrouped = await read();
+  assert.ok(!ungrouped.presentation_group);
+  assert.deepEqual(ungrouped.instructions, set.instructions);
+  await call("meta_archive_agent", { request_id: "archive-scout", name, expected_spec_digest: ungrouped.spec_digest });
   await call("meta_unarchive_agent", { request_id: "restore-scout", name, expected_spec_digest: (await read()).spec_digest });
   await heldIdentityChange(call, tools);
 

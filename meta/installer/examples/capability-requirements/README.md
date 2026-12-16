@@ -17,12 +17,12 @@ without starting Forge, choosing a provider or calling a model.
 
 ```sh
 python - <<'PY'
-import json
 from pathlib import Path
+from launchkit.blueprint import parse_blueprint_json
 from launchkit.capability_requirements import compile_requirements
 
 source = Path("examples/capability-requirements/blueprint.json")
-declaration = compile_requirements(json.loads(source.read_text()))
+declaration = compile_requirements(parse_blueprint_json(source.read_bytes()))
 print(declaration.model_dump_json(indent=2))
 PY
 ```

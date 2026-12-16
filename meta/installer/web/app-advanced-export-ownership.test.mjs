@@ -426,3 +426,71 @@ test('editing or dismissing the JSON source retires a pending import', async t =
     }
   });
 });
+
+async function fillRequirement(document, fields) {
+  const form = document.querySelector('#read-requirement');
+  assert.ok(form);
+  await act(async () => {
+    for (const [name, value] of Object.entries(fields)) {
+      const input = form.elements.namedItem(name);
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set.call(input, value);
+      input.dispatchEvent(new document.defaultView.Event(input.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+    }
+  });
+}
+
+test('Advanced authors, reviews and saves service reads, then invalidates the review on change', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const state = fixture(), draft = plan();
+  draft.agent_classes[0].tools.read_only = true;
+  state.values.set(DRAFT_KEY, JSON.stringify(draft));
+  state.validationReply(() => pendingPreview(reviewedTeam));
+  await mountedApp(t, state, async ({ document }) => {
+    const requirements = () => JSON.parse(state.values.get(DRAFT_KEY)).requirements;
+    const action = async label => act(async () => {
+      const node = document.querySelector('button[aria-label="' + label + '"]');
+      assert.ok(node && !node.disabled, label);
+      node.click();
+      await settle();
+    });
+    await enterAdvanced(document);
+    await click(document, 'Connections');
+    await click(document, 'Add read requirement');
+    const fields = { operation: 'messages.history', resource: 'launch-channel', purpose: 'weekly-summary' };
+    await fillRequirement(document, fields);
+    await click(document, 'Add requirement');
+    const startup = { role: 'service_connector', effect: 'read', ...fields };
+    assert.deepEqual(requirements()['planner:main'].needs, [startup]);
+    await click(document, 'Add read requirement');
+    await fillRequirement(document, { ...fields, group: 'may_request' });
+    await click(document, 'Add requirement');
+    assert.match(document.querySelector('.requirement-error[role=alert]').textContent, /already has/);
+    await click(document, 'Cancel');
+    await click(document, 'Review team');
+    assert.ok(showsExport(document));
+    assert.deepEqual(state.calls.findLast(call => call.url === '/api/blueprint/validate').body,
+      { ...draft, requirements: requirements() });
+    await click(document, 'Save team JSON');
+    assert.equal(await state.blobs.get(state.downloads[0].href).text(), reviewedTeam);
+    await click(document, 'Connections');
+    const row = 'messages.history on launch-channel for planner:main';
+    await action('Edit ' + row);
+    await fillRequirement(document, { group: 'may_request', purpose: 'extra-context' });
+    await click(document, 'Save changes');
+    const optional = { ...startup, purpose: 'extra-context', review: 'operator' };
+    assert.deepEqual(requirements()['planner:main'], { needs: [], may_request: [optional] });
+    await click(document, 'Deployment');
+    assert.equal(showsExport(document), false);
+    assert.equal(button(document, 'Download deployment').disabled, true);
+    await click(document, 'Connections');
+    await action('Undo last change');
+    assert.deepEqual(requirements()['planner:main'].needs, [startup]);
+    await action('Redo last change');
+    assert.deepEqual(requirements()['planner:main'].may_request, [optional]);
+    await action('Remove ' + row);
+    assert.equal(requirements(), undefined);
+    await action('Undo last change');
+    assert.deepEqual(requirements()['planner:main'].may_request, [optional]);
+    assert.equal(state.calls.some(call => call.url === '/api/blueprint/package'), false);
+  });
+});

@@ -21,3 +21,24 @@
 }
 .capability-requirements dt { font-size: 12px; color: var(--ep-muted, var(--forest)); }
 .capability-requirements dd { margin: 2px 0 0; }
+.requirement-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.requirement-heading .button-row .button { padding: 6px 10px; }
+.requirement-review { border-top: 1px solid var(--requirement-line); padding-top: 12px; }
+.requirement-review p { margin: 0; flex: 1 1 260px; }
+.requirement-form .field > small { font-size: 12px; color: var(--forest); }
+.requirement-form .field > span { font-size: 12px; color: var(--ink); }
+.requirement-form .field input:not([type="checkbox"]),
+.requirement-form .field select { font-size: 14px; color: var(--ink); }
+.notice.amber.requirement-error {
+  margin: 0 19px 12px;
+  flex-shrink: 0;
+  color: #74462b;
+  font-size: 13px;
+  line-height: 1.5;
+}

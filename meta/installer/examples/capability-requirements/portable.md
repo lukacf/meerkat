@@ -13,9 +13,18 @@ before giving it to the destination. The Rust host needs only the reviewed
 `team.json` from Forge. It supplies its own runtime, model credentials, service
 adapters, storage and access policy. No Python process runs on its behalf.
 
-In Forge’s Advanced editor, import the example Blueprint and review the
-package. The deployment ZIP remains unavailable. Under **Read-only team
-definition**, inspect the generated file, then select **Save team JSON**.
+In Forge’s Advanced editor, import the [example Blueprint](blueprint.json)
+and open **Connections**. You can edit the two reads there, or use **Add
+read requirement** to declare them on another fixed read-only team. Select
+the member who will make the request. For the example, use `researcher:main`.
+
+| When needed | Operation | Resource | Purpose |
+| --- | --- | --- | --- |
+| Required at startup | `messages.history` | `launch-channel` | `weekly-summary` |
+| Request later for operator review | `documents.read` | `project-documents` | `decision-context` |
+
+Select **Review team**. The deployment ZIP remains unavailable. Under
+**Read-only team definition**, inspect the generated file, then select **Save team JSON**.
 This saves the same bytes as the command above. After editing the plan,
 review it again to refresh the download.
 

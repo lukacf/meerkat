@@ -5,6 +5,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import example from "../examples/capability-requirements/blueprint.json" with { type: "json" };
 import { blueprintDiff, canResizeClass, removeClass, resizeClass } from "./state.mjs";
+import { changeReadRequirement } from "./capability-requirements.mjs";
 import { manualFeedback } from "./guided-state.mjs";
 import { loadTestModule } from "./test-support/bundle.mjs";
 
@@ -92,4 +93,52 @@ test("roster changes cannot transfer, orphan or implicitly duplicate requirement
   assert.equal(canResizeClass(expanded, "researcher", 1), true);
   expanded.agent_classes[1].members.reverse();
   assert.equal(canResizeClass(expanded, "researcher", 1), false);
+});
+
+test("changing timing and identity is atomic, keeps imported effects and removes empty declarations", () => {
+  const bp = plan();
+  bp.agent_classes[0].tools = { read_only: false };
+  bp.agent_classes[0].members = [{ key: "launch", name: "Launch" }];
+  const write = { role: "service_connector", operation: "documents.update", resource: "doc",
+    purpose: "revision", effect: "write", review: "operator" };
+  bp.requirements["lead:launch"] = { may_request: [write] };
+  const before = structuredClone(bp);
+  const original = { member: "researcher:main", group: "may_request",
+    row: bp.requirements["researcher:main"].may_request[0] };
+  const draft = { ...original.row, member: "lead:launch", group: "needs", purpose: "research" };
+  const changed = changeReadRequirement(bp, original, draft);
+  assert.deepEqual(bp, before);
+  assert.deepEqual(changed.requirements["researcher:main"].may_request, []);
+  const lead = changed.requirements["lead:launch"];
+  assert.deepEqual(lead.may_request, [write]);
+  assert.deepEqual(lead.needs, [{ role: "service_connector", operation: "documents.read",
+    resource: "project-documents", purpose: "research", effect: "read" }]);
+  assert.throws(() => changeReadRequirement(bp, { member: "lead:launch", group: "may_request", row: write }, null), /current read/);
+  assert.throws(() => changeReadRequirement(bp, null, { ...draft, operation: write.operation }), /different effect/);
+  assert.throws(() => changeReadRequirement(changed, original, null), /current read/);
+  assert.deepEqual(changed.agent_classes, bp.agent_classes);
+});
+
+test("read form matches operation, logical name, scope, member and list constraints", () => {
+  const bp = plan();
+  const draft = { member: "researcher:main", group: "needs", operation: "calendar.events.list",
+    resource: "team_calendar", purpose: "morning-brief" };
+  const before = structuredClone(bp);
+  for (const [patch, error] of [
+    [{ member: "researcher:1" }, /existing member/],
+    [{ group: "optional" }, /when/],
+    [{ operation: "unknown" }, /dotted operation/],
+    [{ operation: "read.1thing" }, /dotted operation/],
+    [{ operation: "x." + "y".repeat(191) }, /dotted operation/],
+    [{ resource: " bad" }, /Resource/],
+    [{ purpose: "a".repeat(81) }, /Purpose/],
+    [{ operation: "documents.read", resource: "project-documents" }, /already has/],
+  ]) assert.throws(() => changeReadRequirement(bp, null, { ...draft, ...patch }), error);
+  assert.deepEqual(bp, before);
+  const rows = bp.requirements[draft.member].needs;
+  for (let i = 1; i < 128; i++) rows.push({ ...rows[0], resource: "scope-" + i });
+  assert.throws(() => changeReadRequirement(bp, null, draft), /128/);
+  const replaced = changeReadRequirement(bp, { member: draft.member, group: draft.group, row: rows[0] }, draft);
+  assert.equal(replaced.requirements[draft.member].needs.length, 128);
+  assert.equal(replaced.requirements[draft.member].needs[0].operation, draft.operation);
 });

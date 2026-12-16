@@ -181,10 +181,15 @@ impl Grants {
             caller.verification.current_at(now)?;
             (caller, Access::Legacy)
         };
-        Some((
-            super::console_caller_auth_context(caller, state.access.as_ref()),
-            access,
-        ))
+        let mut context = super::console_caller_auth_context(caller, state.access.as_ref());
+        // The memory panel's projection also controls history, aggregates
+        // and cross-runtime reads. Keep one visibility rule for all of them.
+        if matches!(&access, Access::Scoped(scopes) if !scopes.contains(&Permission::ApprovalsRead))
+        {
+            context.audience = context.audience.without_quarantine_evidence();
+            context.access_view = state.access.as_ref().map(|_| context.audience.clone());
+        }
+        Some((context, access))
     }
 
     fn legacy(&self, caller: ResolvedConsoleCaller, owner: String, action: Action) -> Answer {

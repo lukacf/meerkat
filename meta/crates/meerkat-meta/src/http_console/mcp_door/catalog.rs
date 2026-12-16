@@ -170,7 +170,7 @@ fn approvals() -> Vec<DoorTool> {
             "meta_confirm_goal",
             "meta/workgraph/goal/confirm",
             &[WorkgraphRead, ApprovalsDecide],
-            "Confirm a goal as the caller using the goal item's revision from meta_goal_status. Its completion policy still applies.",
+            "Record confirmation as the caller. Use item.revision from meta_goal_status as expected_revision. Confirmation adds evidence. Request closure separately under the completion policy.",
             json!({"binding_id":string(),"namespace":string(),"expected_revision":integer(),
                 "evidence":object(json!({"kind":string(),"id":string(),"label":string(),"summary":string()}), &["kind","id"])}),
             &["binding_id", "expected_revision"],

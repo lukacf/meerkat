@@ -146,7 +146,7 @@ fn item_tools() -> Vec<DoorTool> {
             "meta_reassign_goal",
             "meta/workgraph/attention/reassign",
             WRITE,
-            "Move a live goal to another target at the binding revision.",
+            "Move a live goal to another target. Use attention.machine_state.revision as expected_revision.",
             &["binding_id", "expected_revision", "target"],
         ),
         (
@@ -197,7 +197,7 @@ fn item_tools() -> Vec<DoorTool> {
         "meta_resume_goal",
         "meta/workgraph/attention/resume",
         WRITE,
-        "Resume a paused goal at its current binding revision.",
+        "Resume a paused goal. Use attention.machine_state.revision as expected_revision.",
         change.clone(),
         binding,
     ));
@@ -206,7 +206,7 @@ fn item_tools() -> Vec<DoorTool> {
         "meta_pause_goal",
         "meta/workgraph/attention/pause",
         WRITE,
-        "Pause a goal, optionally until a timestamp, at its binding revision.",
+        "Pause a goal, optionally until a timestamp. Use attention.machine_state.revision as expected_revision.",
         change,
         binding,
     ));
@@ -220,7 +220,7 @@ fn item_tools() -> Vec<DoorTool> {
                 "target":{"type":"object","properties":{"kind":choices(&["session","lowered_owner"]),"session_id":string(),"owner_key":{"type":"object"}},"required":["kind"]},
                 "status":object(json!({"state":choices(&["active","paused","superseded","stopped"]),"until":string()}),&["state"])}),&[]),
         entry("meta_goal_status","meta/workgraph/goal/status",READ,
-            "Read the work item, attention binding and revisions for a goal.",
+            "Read a goal. Use item.revision for confirmation or closure and attention.machine_state.revision for pause, resume or reassignment.",
             json!({"binding_id":string(),"namespace":string()}),&["binding_id"]),
         entry("meta_request_goal_close","meta/workgraph/goal/request_close",WRITE,
             "Request closure against the work item's revision. Confirmation may still be required.",
@@ -246,7 +246,7 @@ fn order_tools() -> Vec<DoorTool> {
             "meta_offer_order",
             "meta/workgraph/orders/offer",
             WRITE,
-            "Assign new work with subject.proposed, or transfer work you hold with subject.item. Acceptance commits the assignment.",
+            "Assign new work with subject.proposed, or transfer work you hold with subject.item. Read receipt.order_id and receipt.order_version. Acceptance commits the assignment.",
             &["kind", "acceptor", "subject", "operation_key"][..],
         ),
         (

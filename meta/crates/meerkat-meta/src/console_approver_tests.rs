@@ -4070,6 +4070,56 @@ async fn scoped_mcp_revocation_wins_while_an_approval_waits() {
 }
 
 #[tokio::test]
+async fn scoped_mcp_memory_reads_cannot_recover_quarantine_through_general_reads() {
+    use super::mcp_door::test_client::{create_personal, tool_answer};
+    let memory = tempfile::tempdir().unwrap();
+    let (store, id, hash) = quarantined_record(memory.path()).await;
+    // Both credentials belong to the same administrator. Only one was
+    // given the right to review requests.
+    let console = ApprovalConsole::start_with_memory(
+        "mcp-memory-boundary",
+        enforced(),
+        detached(),
+        Some(workgraph_access(&[BOB])),
+        Some(store),
+    )
+    .await;
+    let login = person_token();
+    for (permissions, review) in [
+        (&["memory_read"][..], false),
+        (&["memory_read", "approvals_read"][..], true),
+        (&["memory_read", "approvals_decide"][..], false),
+    ] {
+        let token =
+            create_personal(&console.app, &login, permissions, json!({"kind":"never"})).await;
+        let bearer = token["token"].as_str();
+        let record = tool_answer(
+            &console.app,
+            bearer,
+            "meta_get_memory",
+            json!({"memory_id":id}),
+        )
+        .await;
+        if review {
+            assert_eq!(record.unwrap()["record"]["content_hash"], hash);
+        } else {
+            let refusal = record.unwrap_err();
+            assert_eq!(refusal["data"]["kind"], "access_denied");
+            assert!(!refusal.to_string().contains(&hash));
+        }
+        for filter in [json!({}), json!({"status":"quarantined"})] {
+            let page = tool_answer(&console.app, bearer, "meta_list_memories", filter)
+                .await
+                .unwrap();
+            assert_eq!(
+                page["records"].as_array().unwrap().len(),
+                usize::from(review)
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn scoped_mcp_reviews_memory_and_confirms_goals_with_the_reviewed_evidence() {
     use super::mcp_door::test_client::{create_personal, tool_answer};
     let memory = tempfile::tempdir().unwrap();

@@ -13533,8 +13533,10 @@ fn memory_panel_record_visible(
 /// evidence (a quarantined record, or a tombstoned one that was ever
 /// quarantined) is reviewer-only.
 fn memory_panel_quarantine_evidence_visible(view: Option<&AccessView>) -> bool {
-    view.filter(|view| view.enforced())
-        .is_none_or(|view| view.allows(ACTION_MEMORY_QUARANTINE_REVIEW))
+    view.is_none_or(|view| {
+        !view.withholds_quarantine_evidence()
+            && (!view.enforced() || view.allows(ACTION_MEMORY_QUARANTINE_REVIEW))
+    })
 }
 
 /// The scope half of [`memory_panel_record_visible`]: whether the caller may
@@ -13931,12 +13933,12 @@ fn memory_panel_listing_may_be_readable(
     scope_key: Option<&str>,
     status: Option<&str>,
 ) -> bool {
-    let Some(view) = caller.enforced() else {
-        return true;
-    };
     if status == Some("quarantined") && !memory_panel_quarantine_evidence_visible(caller.view) {
         return false;
     }
+    let Some(view) = caller.enforced() else {
+        return true;
+    };
     // Identity rows need the read action and `agent.view` on the identity
     // the listing names, or on some identity when it names none.
     let identity_rows = match scope_key {
@@ -14647,9 +14649,8 @@ async fn handle_memory_panel_record(
     // than in the requirements table.
     if !memory_panel_record_visible(caller, &record) {
         let action = if memory_panel_record_is_quarantine_evidence(&record)
-            && caller.view.is_some_and(|view| {
-                view.enforced() && !view.allows(ACTION_MEMORY_QUARANTINE_REVIEW)
-            }) {
+            && !memory_panel_quarantine_evidence_visible(caller.view)
+        {
             ACTION_MEMORY_QUARANTINE_REVIEW
         } else if matches!(
             record.scope,

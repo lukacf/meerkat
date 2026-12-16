@@ -15,6 +15,21 @@ fn result_schema(method: &str) -> Value {
     let object = || json!({"type":"object"});
     let boolean = || json!({"type":"boolean"});
     let strings = || json!({"type":"array","items":string()});
+    let item = || {
+        json!({"type":"object","properties":{
+            "id":string(),"title":string(),"status":string(),"revision":number()
+        }})
+    };
+    let binding = || {
+        json!({"type":"object","properties":{
+            "binding_id":string(),"work_ref":object(),"target":object(),
+            "machine_state":{"type":"object","properties":{"revision":number()}}
+        }})
+    };
+    let order = || {
+        json!({"id":string(),"version":number(),"kind":string(),
+        "state":string(),"offerer":object(),"acceptor":object(),"subject":object()})
+    };
     if let Some(field) = list_field(method) {
         let mut properties = json!({
             (field):list(),"next_cursor":cursor(),"total":{"type":"integer"}
@@ -27,6 +42,8 @@ fn result_schema(method: &str) -> Value {
             });
         } else if field == "schedules" {
             properties["other_schedules"] = list();
+        } else if field == "attention" {
+            properties[field]["items"] = binding();
         } else if field == "nodes" {
             properties["edges"] = list();
             properties["revision"] = json!({"type":"integer"});
@@ -135,36 +152,39 @@ fn result_schema(method: &str) -> Value {
             json!({"records":list(),"next_after_seq":number(),"has_more":{"type":"boolean"}})
         }
         "meta/workgraph/list" | "meta/workgraph/snapshot" | "meta/workgraph/ready" => json!({
-            "items":list(),"edges":list(),"attention":list(),"total_items":number(),"truncated":{"type":"boolean"},
+            "items":{"type":"array","items":item()},"edges":list(),"attention":{"type":"array","items":binding()},
+            "total_items":number(),"truncated":{"type":"boolean"},
             "next_cursor":cursor(),"anchor_event_seq":number(),"changed_since_anchor":{"type":"boolean"}
         }),
         "meta/workgraph/events" | "meta/mob_events/query" => {
             json!({"events":list(),"next_after_seq":number()})
         }
         "meta/workgraph/orders/list" | "meta/workgraph/orders/pending" => {
-            json!({"orders":list(),"next_cursor":cursor()})
+            json!({"orders":{"type":"array","items":{"type":"object","properties":order()}},"next_cursor":cursor()})
         }
-        "meta/workgraph/orders/get" => json!({"id":string(),"version":number(),"kind":string(),
-            "offerer":object(),"acceptor":object(),"subject":object()}),
+        "meta/workgraph/orders/get" => order(),
         "meta/workgraph/orders/offer"
         | "meta/workgraph/orders/accept"
         | "meta/workgraph/orders/decline"
         | "meta/workgraph/orders/withdraw"
         | "meta/workgraph/orders/close"
         | "meta/workgraph/orders/sever" => {
-            json!({"outcome":string(),"receipt":object(),"order_id":string()})
+            json!({"outcome":string(),"receipt":{"type":"object","properties":{
+                "order_id":string(),"order_version":number(),"state":string()
+            }}})
         }
         "meta/workgraph/link" => json!({"edge":object()}),
         "meta/workgraph/facts" => json!({"facts":list(),"next_after_seq":number()}),
-        "meta/workgraph/attention/pause"
-        | "meta/workgraph/attention/resume"
-        | "meta/workgraph/attention/reassign" => {
-            json!({"binding_id":string(),"work_ref":object(),"target":object()})
+        "meta/workgraph/attention/pause" | "meta/workgraph/attention/resume" => {
+            json!({"attention":binding()})
+        }
+        "meta/workgraph/attention/reassign" => {
+            json!({"previous":binding(),"attention":binding()})
         }
         "meta/workgraph/goal/create"
         | "meta/workgraph/goal/status"
         | "meta/workgraph/goal/confirm"
-        | "meta/workgraph/goal/request_close" => json!({"item":object(),"attention":object()}),
+        | "meta/workgraph/goal/request_close" => json!({"item":item(),"attention":binding()}),
         "meta/memory/panel/records" | "meta/memory/panel/quarantine" => {
             json!({"records":list(),"next_cursor":cursor()})
         }
@@ -196,9 +216,7 @@ fn result_schema(method: &str) -> Value {
         | "meta/workgraph/block"
         | "meta/workgraph/close"
         | "meta/workgraph/evidence/add"
-        | "meta/workgraph/policy/escalate" => json!({
-            "item":{"type":"object","properties":{"id":string(),"title":string(),"revision":number()}}
-        }),
+        | "meta/workgraph/policy/escalate" => json!({"item":item()}),
         _ => return json!({"description":format!("Console result for {method}.")}),
     };
     json!({"type":"object","properties":properties})

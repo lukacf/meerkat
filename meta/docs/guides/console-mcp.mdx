@@ -145,7 +145,7 @@ one permission.
 | WorkGraph | `workgraph_read` | `workgraph_write` for items, assignments, goals and orders. Confirmation requires `workgraph_read` and `approvals_decide`. |
 | Approvals | `approvals_read` | `approvals_decide` for decisions and authorized withdrawals. Usually grant both so the client can review what it decides. |
 | Schedules | `schedules_read` | `schedules_write` to pause or delete. Creating, editing or resuming also needs `messages_send`. |
-| Memory | `memory_read` | `memory_write` to maintain and erase memories. Listing quarantine also needs `approvals_read`. Review needs `memory_read` and `approvals_decide`. |
+| Memory | `memory_read` for records and history. Reading quarantine evidence also needs `approvals_read`. | `memory_write` to maintain and erase memories. Review needs `memory_read` and `approvals_decide`. |
 | Topology | `topology_read` for routing, links, history and plans | `topology_write` to apply a plan. |
 | Operations | `operations_read` for status, health, events and audit | None |
 | Access | `access_read` for authorized reads and previews | None |
@@ -360,11 +360,24 @@ Use the revision from a fresh read as `expected_revision` for changes.
 `meta_claim_work` records the caller as owner. Link two items with
 `meta_link_work`. For example, `from_id` blocks `to_id` when `kind` is
 `blocks`. Use `meta_create_goal` with `target` set to
-`{"kind":"identity","identity":"scout"}` to assign new work. A goal's binding
-revision and its work item's revision serve different operations.
-Reassignment and pause use the binding revision. A close request and
-confirmation use the item's revision. Work orders retain their normal
-party, exchange and replay rules.
+`{"kind":"identity","identity":"scout"}` to assign new work.
+
+Use the `attention.binding_id` from the create result with `meta_goal_status`.
+Two different revisions protect changes.
+
+- Use `attention.machine_state.revision` as `expected_revision` to pause,
+  resume or reassign a goal. Reassignment returns the previous binding
+  under `previous` and the new binding under `attention`.
+- Use `item.revision` as `expected_revision` for `meta_confirm_goal` and
+  `meta_request_goal_close`. Confirmation records evidence. To complete
+  the work after confirming, request closure with the **new** item
+  revision and `status: "completed"`.
+
+To offer work for another party to accept, call `meta_offer_order` with
+a unique `operation_key`. Retry with that key and unchanged arguments.
+The response includes `receipt.order_id` and `receipt.order_version`.
+Use `meta_get_order` for the latest `version` before an action requiring
+`expected_version`. Each new action needs a new key.
 
 ## Approvals and other Console operations
 

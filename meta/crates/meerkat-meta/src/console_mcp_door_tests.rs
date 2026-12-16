@@ -2854,6 +2854,22 @@ async fn scoped_calls_do_not_reach_privileged_or_indirect_operations() {
             "meta_claim_work",
             json!({"id":"work","owner":{},"expected_revision":0}),
         ),
+        (
+            "meta_create_work",
+            json!({"title":"untrusted","realm_id":"another-team"}),
+        ),
+        (
+            "meta_close_work",
+            json!({"id":"work","expected_revision":1,"authority_projection":{"admin":true}}),
+        ),
+        (
+            "meta_accept_order",
+            json!({"order_id":"order","expected_version":1,"operation_key":"mine","input_key":"theirs"}),
+        ),
+        (
+            "meta_update_work",
+            json!({"id":"work","expected_revision":1,"answer":"full"}),
+        ),
         ("meta_update_agent", json!({"requester":"operator"})),
         ("meta_list_agents", json!({"url":"https://other.invalid"})),
     ] {

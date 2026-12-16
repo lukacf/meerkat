@@ -7,6 +7,74 @@ use super::*;
 const READ: &[Permission] = &[WorkgraphRead];
 const WRITE: &[Permission] = &[WorkgraphWrite];
 
+// Borrow Core's validators only for inputs that this adapter delegates.
+// In particular, adding a new Core parameter must not make it an argument
+// on an already issued credential. Required inputs are named at each call
+// site. The Console supplies the actor, realm and admission keys.
+fn delegated_fields(core: &[Value], tool: &str, required: &[&str]) -> Value {
+    let optional: &[&str] = match tool {
+        "workgraph_snapshot" | "workgraph_list" => &[
+            "all_namespaces",
+            "cursor",
+            "include_terminal",
+            "labels",
+            "statuses",
+        ],
+        "workgraph_ready" => &["cursor", "labels"],
+        "workgraph_create" => &[
+            "cancelled_child_join_policy",
+            "description",
+            "due_at",
+            "evidence_refs",
+            "external_refs",
+            "failed_child_join_policy",
+            "finish_by",
+            "labels",
+            "not_before",
+            "priority",
+            "snoozed_until",
+            "status",
+        ],
+        "workgraph_update" => &[
+            "description",
+            "due_at",
+            "external_refs",
+            "finish_by",
+            "labels",
+            "not_before",
+            "priority",
+            "snoozed_until",
+            "title",
+        ],
+        "workgraph_claim" => &["lease_seconds"],
+        "workgraph_close" => &["status"],
+        "workgraph_order_offer" => &["parent", "supersedes", "terms"],
+        "workgraph_order_withdraw" | "workgraph_order_sever" => &["reason"],
+        "workgraph_order_close" => &["evidence_ids", "reason", "result"],
+        "workgraph_order_list" => &[
+            "acceptor",
+            "counterpart_order",
+            "cursor",
+            "exchange",
+            "item_id",
+            "mine",
+            "offerer",
+            "parent_item_id",
+            "states",
+        ],
+        "workgraph_order_pending" => &["cursor"],
+        _ => &[],
+    };
+    let mut fields = core_fields(core, tool);
+    if let Some(fields) = fields.as_object_mut() {
+        fields.retain(|name, _| {
+            let key = name.as_str();
+            key == "namespace" || required.contains(&key) || optional.contains(&key)
+        });
+    }
+    fields
+}
+
 fn item_tools() -> Vec<DoorTool> {
     let core = meerkat::workgraph_tools_list();
     let policy = core_fields(&core, "workgraph_policy_escalate")["completion_policy"].clone();
@@ -148,15 +216,7 @@ fn item_tools() -> Vec<DoorTool> {
             &["title", "target"],
         ),
     ] {
-        let mut fields = core_fields(&core, core_name);
-        if let Some(fields) = fields.as_object_mut() {
-            fields.retain(|key, _| {
-                !matches!(
-                    key.as_str(),
-                    "realm_id" | "answer" | "owner" | "authority_projection"
-                )
-            });
-        }
+        let mut fields = delegated_fields(&core, core_name, required);
         match core_name {
             "workgraph_get" => fields = json!({"id":string(),"namespace":string()}),
             "workgraph_events" => {
@@ -304,10 +364,7 @@ fn order_tools() -> Vec<DoorTool> {
             &[],
         ),
     ] {
-        let mut fields = core_fields(&core, core_name);
-        if let Some(fields) = fields.as_object_mut() {
-            fields.retain(|key, _| !matches!(key.as_str(), "realm_id" | "answer" | "input_key"));
-        }
+        let mut fields = delegated_fields(&core, core_name, required);
         if scopes == WRITE {
             fields["operation_key"] = request_id();
         }

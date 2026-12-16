@@ -1351,28 +1351,45 @@ async fn capabilities_offer_decisions_only_to_a_person() {
 /// the goal stays as it was.
 #[tokio::test]
 async fn goal_confirm_grant_removed_while_waiting_is_refused() {
+    check_grant_withdrawal_during_confirmation("approvers-confirm-grant", false).await;
+}
+
+#[tokio::test]
+async fn scoped_mcp_cannot_confirm_after_access_is_withdrawn_during_the_evidence_read() {
+    check_grant_withdrawal_during_confirmation("mcp-confirm-grant", true).await;
+}
+
+async fn check_grant_withdrawal_during_confirmation(name: &str, mcp: bool) {
+    use super::mcp_door::test_client::{create_personal, tool_answer};
     let access = workgraph_access(&[ROOT]);
-    let console = ApprovalConsole::start(
-        "approvers-confirm-grant",
-        enforced(),
-        detached(),
-        Some(access.clone()),
-    )
-    .await;
+    let console = ApprovalConsole::start(name, enforced(), detached(), Some(access.clone())).await;
     let (binding_id, revision) = console.goal().await;
     let hold = super::console_decide_holds::ConsoleDecideHold::install(&binding_id);
+    let login = person_token();
+    let grant = if mcp {
+        Some(
+            create_personal(
+                &console.app,
+                &login,
+                &["workgraph_read", "approvals_decide"],
+                json!({"kind":"never"}),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
     let confirm = tokio::spawn({
         let app = console.app.clone();
-        let bearer = person_token();
-        let binding_id = binding_id.clone();
+        let params = json!({ "binding_id": binding_id, "expected_revision": revision });
         async move {
-            console_rpc_as(
-                &app,
-                Some(&bearer),
-                CONFIRM,
-                json!({ "binding_id": binding_id, "expected_revision": revision }),
-            )
-            .await
+            if let Some(grant) = grant {
+                tool_answer(&app, grant["token"].as_str(), "meta_confirm_goal", params)
+                    .await
+                    .expect_err("the owner's access was withdrawn")
+            } else {
+                console_rpc_as(&app, Some(&login), CONFIRM, params).await["error"].clone()
+            }
         }
     });
     let reached = tokio::time::timeout(Duration::from_secs(30), hold.reached()).await;
@@ -1391,7 +1408,7 @@ async fn goal_confirm_grant_removed_while_waiting_is_refused() {
     let answer = answer
         .expect("the confirmation answered")
         .expect("the confirmation task");
-    assert_eq!(answer["error"]["code"], json!(-32030), "{answer}");
+    assert_eq!(answer["code"], json!(-32030), "{answer}");
     assert_eq!(after, revision, "{answer}");
 }
 

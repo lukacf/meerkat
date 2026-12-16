@@ -110,7 +110,16 @@ and what is refused, and why, is the same as on this page. Core's
 [work order tools](https://docs.rkat.ai/reference/workgraph-reference#work-order-tools)
 reference has their arguments.
 
-**Choose a member of your own mob.** For either `assign` or `transfer`,
+**Choose a member of your own mob.**
+
+The `member` shorthand below requires `workgraph_order_offer` from 0.9.26
+or later. In 0.9.25, use the full `local` key instead. For member `intake`
+in mob `ops`, set `acceptor` to
+`{"kind":"local","key":{"kind":"agent","id":"mob/ops/agent/intake"}}`.
+This version distinction applies to the agent tool, not to the Meta RPC
+`meta/workgraph/orders/offer`.
+
+For either `assign` or `transfer`,
 pass the recipient in `acceptor` to `workgraph_order_offer`. For example,
 a Meta member can offer a check to the colleague named `ops:reviewer`.
 

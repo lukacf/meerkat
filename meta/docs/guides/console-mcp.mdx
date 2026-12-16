@@ -396,7 +396,9 @@ can include a `model` from its profile's `model_choices` in the directory.
 Omit it to follow the profile default. Poll
 `meta_agent_operation` for pending changes. For edits, use the
 `spec_digest` from `meta_get_agent` as `expected_spec_digest`. Resolve a
-conflict by rereading the agent and reviewing the change.
+conflict by rereading the agent and reviewing the change. Before saving a
+`presentation_group`, review the [group rollback guidance](/guides/console#which-section-an-agent-is-listed-in).
+A 0.9.24 gateway cannot read an agent record containing this field.
 
 If the host returns `changes_held`, wait for the operator to release the
 hold. For `admission_unsettled` or `identity_wake_retryable`, let the
@@ -527,6 +529,11 @@ Use `meta_get_order` for the latest `version` before an action requiring
   Only the intended recipient can accept and close the order. An offerer
   can withdraw an undecided offer with `meta_withdraw_order`. Agents decide
   their own offers through their tools.
+
+  An offer doesn't wake the receiving agent. If the agent should act now,
+  use `meta_send_message` to send the order ID. Group multiple IDs in one
+  message. When the coordinator is an agent, send it the completed IDs
+  as well. Closing an order doesn't wake the coordinator.
 </Accordion>
 
 ## Approvals and other Console operations
@@ -546,6 +553,11 @@ authenticated person.
 | Quarantined memory | `meta_quarantined_memories` | `meta_review_memory` with the reviewed content hash and a verdict of `release` or `tombstone`. |
 | Goal completion | `meta_goal_status` | `meta_confirm_goal` with the item revision and any required evidence. Completion policy still applies. |
 | Durable decision | `meta_list_decisions`, `meta_get_decision` and `meta_decision_rendering` | A requester can withdraw their own held agent change. `meta_withdraw_decision` requires withdrawal rights. Complete host-only consent on the host's review page. |
+
+Question and alert deadlines run independently of the token lifetime.
+From 0.9.25 the running gateway delivers timeouts even when idle. Gating
+checks expiration of held actions when it processes a request. Refresh
+the relevant list before acting on an older prompt.
 
 For a question with a choice and a question that accepts free text, the
 arguments to `meta_decide_approval` look like this. Use only the questions,

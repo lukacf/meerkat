@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [0.9.25] - 2026-12-15
+## [0.9.25] - 2026-12-16
 
 ### Breaking
 
@@ -43,6 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   still edit the `group` label, which a host may use in access rules.
 
 ### Fixed
+
+- Updating the tools of an adopted identity through the native host could
+  overflow a worker stack in debug builds. The RPC dispatcher now builds
+  large send futures in a separate frame.
 
 - On Windows, a Meta runtime can now start with a valid persistent state
   directory, save its topology and reopen the same mob after a clean shutdown.

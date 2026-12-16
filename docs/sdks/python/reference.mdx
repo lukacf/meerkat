@@ -340,6 +340,9 @@ Use `meerkat.work_ruling_by_id(snapshot, ruling_id)` to
 It returns the original row, including inherited and superseded decisions,
 or `None` for a missing or repeated ID. Inspect `row.ruling.decider`,
 `row.ruling.grant` and `row.ruling.statement` for the record at decision time.
+The optional `row.ruling.reason` belongs to that decider. A proposal answer's
+optional `interpretation` records the participant's reading of an exact
+passage. See [the structured fields](/reference/workgraph-reference#record-an-interpretation).
 
 `cite_workgraph_instruction` rechecks an approved instruction against its
 current source. Pass the named arguments `responsibility_id`, `proposal_id`,

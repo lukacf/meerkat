@@ -515,6 +515,9 @@ export type {
 // The responsibility register: the read's types, the closed vocabularies
 // and the checked readers.
 export {
+  WORK_DECISION_CERTAINTIES,
+  WORK_DECISION_DURATIONS,
+  WORK_DECISION_STRENGTHS,
   WORK_PARTICIPANT_ROLES,
   WORK_PROPOSAL_STATES,
   WORK_REGISTER_REFUSAL_CODES,
@@ -529,6 +532,12 @@ export {
   workRegisterRefusal,
   workRulingById,
 } from "./work-register.js";
+export type {
+  WorkDecisionCertainty,
+  WorkDecisionDuration,
+  WorkDecisionInterpretation,
+  WorkDecisionStrength,
+} from "./generated/types.js";
 export type {
   WireWorkRegisterRefusal,
   WorkActorRecord,

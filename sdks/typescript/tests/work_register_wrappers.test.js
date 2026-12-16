@@ -23,6 +23,9 @@ import { fileURLToPath } from "node:url";
 import {
   MeerkatClient,
   MeerkatError,
+  WORK_DECISION_CERTAINTIES,
+  WORK_DECISION_DURATIONS,
+  WORK_DECISION_STRENGTHS,
   WORK_PARTICIPANT_ROLES,
   WORK_PROPOSAL_STATES,
   WORK_REGISTER_REFUSAL_CODES,
@@ -416,6 +419,63 @@ describe("the register read", () => {
   });
 });
 
+describe("participant interpretations and decider reasons", () => {
+  const reading = {
+    quote: "Move the notes to Tuesday",
+    strength: "request",
+    certainty: "medium",
+    duration: "once",
+    context: "  The reviewers meet on Tuesday.\nThe date varies each week.  ",
+  };
+
+  it("keeps the participant's own reading and each decider's original explanation", async () => {
+    const data = fullerReadback();
+    data.proposals[2].answers[0].interpretation = reading;
+    data.superseded[0].ruling.reason = "Friday was the scheduled cut.";
+    data.operative[0].ruling.reason = "  The audit runs through Friday.\nWait until Monday.  ";
+    const { client } = fakeClient({ "workgraph/register/read": data });
+    const snapshot = await client.readWorkGraphRegister({ responsibilityId: RESPONSIBILITY_ID });
+
+    assert.deepEqual(snapshot.proposals[2], data.proposals[2]);
+    assert.deepEqual(workRulingById(snapshot, FIRST_RULING_ID), data.superseded[0]);
+    assert.equal(snapshot.operative[0].ruling.reason, data.operative[0].ruling.reason);
+  });
+
+  it("leaves both fields absent in an older readback", () => {
+    const snapshot = parseWorkRegisterReadback(fullerReadback());
+    assert.equal("interpretation" in snapshot.proposals[2].answers[0], false);
+    assert.equal("reason" in snapshot.operative[0].ruling, false);
+  });
+
+  it("rejects missing fields, unknown values and quotes outside the proposal", () => {
+    function assertInvalid(interpretation) {
+      const data = fullerReadback();
+      data.proposals[2].answers[0].interpretation = interpretation;
+      assert.throws(() => parseWorkRegisterReadback(data), invalidResponse);
+    }
+    for (const key of Object.keys(reading)) {
+      const partial = { ...reading };
+      delete partial[key];
+      assertInvalid(partial);
+    }
+    for (const bad of [
+      [],
+      "request",
+      { ...reading, quote: "Tuesday suits the reviewers." },
+      { ...reading, quote: " " },
+      { ...reading, quote: 123 },
+      { ...reading, strength: "optional" },
+      { ...reading, certainty: "certain" },
+      { ...reading, duration: "forever" },
+      { ...reading, context: null },
+      { ...reading, context: "\n" },
+      { ...reading, verdict: "approved" },
+    ]) {
+      assertInvalid(bad);
+    }
+  });
+});
+
 describe("a readback with an unknown closed value fails the read", () => {
   // One row for each closed vocabulary, at each place the readback holds it.
   const rows = [
@@ -533,6 +593,8 @@ describe("the readback's shape", () => {
       altered(readback(), ["operative", 0, "ruling", "grant"], "grant-release-chair"),
       altered(readback(), ["operative", 0, "ruling", "grant", "source"], "host"),
       altered(readback(), ["operative", 0, "ruling", "exceptions", 0], "none"),
+      altered(readback(), ["operative", 0, "ruling", "reason"], false),
+      altered(readback(), ["superseded", 0, "ruling", "reason"], "  "),
       altered(readback(), ["proposals", 0, "affects"], [7]),
       altered(readback(), ["proposals", 0, "proposer"], "liaison"),
     ]) {
@@ -629,6 +691,9 @@ describe("register refusals", () => {
     assert.deepEqual([...WORK_PROPOSAL_STATES], consts(defs.WorkProposalState));
     assert.deepEqual([...WORK_RULING_STATES], consts(defs.WorkRulingState));
     assert.deepEqual([...WORK_VERDICTS], consts(defs.WorkVerdict));
+    assert.deepEqual([...WORK_DECISION_STRENGTHS], consts(defs.WorkDecisionStrength));
+    assert.deepEqual([...WORK_DECISION_CERTAINTIES], consts(defs.WorkDecisionCertainty));
+    assert.deepEqual([...WORK_DECISION_DURATIONS], consts(defs.WorkDecisionDuration));
     assert.deepEqual([...WORK_RULING_STATES], ["operative", "superseded"]);
     for (const role of WORK_REGISTER_ROLES) {
       const document = altered(readback(), ["reader_role"], role);
@@ -671,6 +736,7 @@ describe("fresh operator citation", () => {
 
   it("pins the decision and slot without forwarding identity or words", async () => {
     const doc = citation();
+    doc.approval.reason = "The reviewer verified the café labels.";
     const { client, calls } = fakeClient({ "workgraph/register/cite": doc });
     const result = await client.citeWorkGraphInstruction({ ...request, actor: "someone", words: "forged" });
     assert.deepEqual(calls, [["workgraph/register/cite", request]]);
@@ -688,6 +754,7 @@ describe("fresh operator citation", () => {
     [["approval", "superseded_by"], FIRST_RULING_ID],
     [["approval", "exceptions"], [{ text: "Except today." }]],
     [["approval", "verdict"], "rejected"],
+    [["approval", "reason"], []],
     [["approval", "scope"], ["another.topic"]],
     [["approval", "affects"], [WORK_ID, CHILD_WORK_ID]],
     [["proposed_by", "source"], "mob_member"],

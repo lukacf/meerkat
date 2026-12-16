@@ -1113,13 +1113,17 @@ impl WorkRegisterService {
                 expected_version,
                 proposal,
                 text,
+                interpretation,
             } => {
                 self.answer(
                     &actor,
                     &responsibility,
                     expected_version,
                     &proposal,
-                    text,
+                    Answered {
+                        text,
+                        interpretation,
+                    },
                     now,
                 )
                 .await?
@@ -1130,6 +1134,7 @@ impl WorkRegisterService {
                 proposal,
                 verdict,
                 statement,
+                reason,
                 exceptions,
                 supersedes,
             } => {
@@ -1141,6 +1146,7 @@ impl WorkRegisterService {
                     Ruled {
                         verdict,
                         statement,
+                        reason,
                         exceptions,
                         supersedes,
                     },
@@ -1889,7 +1895,7 @@ impl WorkRegisterService {
         id: &WorkResponsibilityId,
         expected_version: u64,
         proposal: &WorkProposalId,
-        text: String,
+        answer: Answered,
         now: DateTime<Utc>,
     ) -> Result<Writes, WorkRegisterError> {
         let stored = self.taken_part_in(id, actor).await?;
@@ -1923,10 +1929,21 @@ impl WorkRegisterService {
                 "the ruling lifecycle recorded an answer of no party or to no proposal",
             ));
         };
+        // The caller interprets the proposal. Only check that the quotation
+        // is verbatim, after the ordinary participation and version checks.
+        if let Some(reading) = &answer.interpretation
+            && !proposal.question.contains(&reading.quote)
+        {
+            return Err(crate::WorkGraphError::InvalidInput(
+                "interpretation.quote must be an exact passage from the proposal".into(),
+            )
+            .into());
+        }
         proposal.answers.push(WorkProposalAnswer {
             by: actor.record(),
             role,
-            text,
+            text: answer.text,
+            interpretation: answer.interpretation,
             at: now,
         });
         responsibility.version = register_lifecycle::version_after_proposal_step(&responsibility)?;
@@ -2127,6 +2144,7 @@ impl WorkRegisterService {
             affects: proposal.affects.clone(),
             verdict: ruled.verdict,
             statement: ruled.statement,
+            reason: ruled.reason,
             exceptions: ruled.exceptions,
             supersedes: ruled.supersedes.clone(),
             superseded_by: None,
@@ -2920,6 +2938,12 @@ fn ruling_work(ruling: &WorkRuling) -> impl Iterator<Item = &WorkItemId> {
 struct Ruled {
     verdict: WorkVerdict,
     statement: String,
+    reason: Option<String>,
     exceptions: Vec<WorkRulingException>,
     supersedes: Option<WorkRulingId>,
+}
+
+struct Answered {
+    text: String,
+    interpretation: Option<crate::WorkDecisionInterpretation>,
 }

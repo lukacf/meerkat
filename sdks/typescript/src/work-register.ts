@@ -17,7 +17,8 @@
  *
  * - Closed: the reader's role, the role of each participant, proposer and
  *   answer, the `state` of the responsibility, of each proposal and of each
- *   ruling, a ruling's `verdict`, the `kind` of every party and the `code`
+ *   ruling, a ruling's `verdict`, an interpretation's `strength`, `certainty`
+ *   and `duration`, the `kind` of every party and the `code`
  *   of a refusal. A value this SDK does not know fails the read
  *   (`INVALID_RESPONSE`). These say who answers, who decided and what
  *   stands, so none is ever read as another. The lists are held to their
@@ -27,12 +28,16 @@
  * - Kept as sent: the source of a decision grant and where an actor's party
  *   was bound from are the host's own words. A value this SDK does not know
  *   is kept, so a newer server never fails a reader over them. Scopes,
- *   affected work, statements, exception and answer texts are text.
+ *   affected work, statements, reasons, exceptions and answers are kept
+ *   verbatim. Only a participant can supply an interpretation.
  */
 
 import { createHash } from "node:crypto";
 import { MeerkatError } from "./generated/errors.js";
 import {
+  WORK_DECISION_CERTAINTIES,
+  WORK_DECISION_DURATIONS,
+  WORK_DECISION_STRENGTHS,
   WORK_PARTICIPANT_ROLES,
   WORK_PROPOSAL_STATES,
   WORK_REGISTER_REFUSAL_CODES,
@@ -54,6 +59,9 @@ import { parseWorkOrderParty } from "./work-orders.js";
 // The vocabularies are the generated inventories of the schema, each closed
 // here: the reader lists no value by hand.
 export {
+  WORK_DECISION_CERTAINTIES,
+  WORK_DECISION_DURATIONS,
+  WORK_DECISION_STRENGTHS,
   WORK_PARTICIPANT_ROLES,
   WORK_PROPOSAL_STATES,
   WORK_REGISTER_REFUSAL_CODES,
@@ -80,8 +88,16 @@ function present(value: unknown): boolean {
   return value !== undefined && value !== null;
 }
 
-function str(data: Wire, key: string, context: string): void {
-  if (typeof data[key] !== "string") throw invalid(context, `${key} must be a string`);
+function str(data: Wire, key: string, context: string): string {
+  const value = data[key];
+  if (typeof value !== "string") throw invalid(context, `${key} must be a string`);
+  return value;
+}
+
+function nonBlank(data: Wire, key: string, context: string): string {
+  const value = str(data, key, context);
+  if (!value.trim()) throw invalid(context, `${key} must not be blank`);
+  return value;
 }
 
 function optionalStr(data: Wire, key: string, context: string): void {
@@ -182,25 +198,44 @@ function responsibility(value: unknown, context: string): void {
   if (present(data.decider)) decider(data.decider, `${context}.decider`);
 }
 
-function answer(value: unknown, context: string): void {
+function interpretation(value: unknown, context: string, question: string): void {
+  const data = record(value, context);
+  const fields = ["quote", "strength", "certainty", "duration", "context"];
+  for (const key of Object.keys(data)) {
+    if (!fields.includes(key)) throw invalid(context, `unexpected field ${key}`);
+  }
+  if (!question.includes(nonBlank(data, "quote", context))) {
+    throw invalid(context, "quote must be an exact passage from the proposal");
+  }
+  closed(data.strength, WORK_DECISION_STRENGTHS, "strength", context);
+  closed(data.certainty, WORK_DECISION_CERTAINTIES, "certainty", context);
+  closed(data.duration, WORK_DECISION_DURATIONS, "duration", context);
+  nonBlank(data, "context", context);
+}
+
+function answer(value: unknown, context: string, question: string): void {
   const data = record(value, context);
   actor(data.by, `${context}.by`);
   closed(data.role, WORK_REGISTER_ROLES, "role", context);
   str(data, "text", context);
+  if (present(data.interpretation)) {
+    interpretation(data.interpretation, `${context}.interpretation`, question);
+  }
   str(data, "at", context);
 }
 
 function proposal(value: unknown, context: string): void {
   const data = record(value, context);
-  for (const key of ["id", "responsibility", "question", "created_at"]) {
+  for (const key of ["id", "responsibility", "created_at"]) {
     str(data, key, context);
   }
+  const question = str(data, "question", context);
   actor(data.proposer, `${context}.proposer`);
   closed(data.proposer_role, WORK_REGISTER_ROLES, "proposer role", context);
   strings(data, "scope", context);
   strings(data, "affects", context);
   closed(data.state, WORK_PROPOSAL_STATES, "state", context);
-  each(data, "answers", context, answer);
+  each(data, "answers", context, (entry, where) => answer(entry, where, question));
   optionalStr(data, "ruling", context);
 }
 
@@ -221,6 +256,7 @@ function ruling(value: unknown, context: string): Wire {
   strings(data, "affects", context);
   closed(data.verdict, WORK_VERDICTS, "verdict", context);
   closed(data.state, WORK_RULING_STATES, "state", context);
+  if (present(data.reason)) nonBlank(data, "reason", context);
   each(data, "exceptions", context, exception);
   optionalStr(data, "supersedes", context);
   optionalStr(data, "superseded_by", context);
@@ -329,7 +365,8 @@ export function workRulingById(
  * Read what a party reads of one responsibility, from its wire form.
  *
  * Throws `MeerkatError` (`INVALID_RESPONSE`) on a missing or mistyped field,
- * on a role, a state, a verdict or a party `kind` this SDK does not know, on
+ * on an interpretation that misquotes the proposal, on an unknown closed
+ * value (including strength, certainty or duration), on
  * an entry of `operative` that is not an operative ruling or names a
  * `superseded_by`, and on an entry of `superseded` that is not a superseded
  * one or names no `superseded_by`. A

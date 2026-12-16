@@ -612,19 +612,21 @@ pub use meerkat_workgraph::{
 // host gives, the input and its receipt, the typed refusal, and what a
 // party reads back.
 pub use meerkat_workgraph::{
-    MemoryWorkRegisterStore, WORK_REGISTER_REFUSAL_CODES, WorkDeciderBinding, WorkDecisionGrant,
-    WorkDecisionGrantAnswer, WorkDecisionScope, WorkDecisionTopic, WorkDelegationRead,
-    WorkGrantRef, WorkGrantSource, WorkInstructionCitation, WorkInstructionCitationError,
-    WorkInstructionContextRequest, WorkInstructionOrigin, WorkInstructionOriginRequest,
-    WorkInstructionReader, WorkInstructionSource, WorkInstructionSpeaker, WorkParticipant,
-    WorkParticipantRole, WorkProposal, WorkProposalAnswer, WorkProposalCommitment, WorkProposalId,
-    WorkProposalState, WorkRegisterError, WorkRegisterEvent, WorkRegisterHostAnswer,
-    WorkRegisterHostFacts, WorkRegisterInput, WorkRegisterOutcome, WorkRegisterReadback,
-    WorkRegisterReceipt, WorkRegisterRefusal, WorkRegisterRequest, WorkRegisterRole,
-    WorkRegisterSeatAnswer, WorkRegisterStep, WorkRegisterStore, WorkResponsibility,
-    WorkResponsibilityId, WorkResponsibilityState, WorkResponsibilityTenure, WorkRuling,
-    WorkRulingException, WorkRulingId, WorkRulingRead, WorkRulingState, WorkSuccessionAnswer,
-    WorkSuccessionRead, WorkSuccessionUseAnswer, WorkSuccessionUseRefusal, WorkVerdict,
+    MemoryWorkRegisterStore, WORK_REGISTER_REFUSAL_CODES, WorkDeciderBinding,
+    WorkDecisionCertainty, WorkDecisionDuration, WorkDecisionGrant, WorkDecisionGrantAnswer,
+    WorkDecisionInterpretation, WorkDecisionScope, WorkDecisionStrength, WorkDecisionTopic,
+    WorkDelegationRead, WorkGrantRef, WorkGrantSource, WorkInstructionCitation,
+    WorkInstructionCitationError, WorkInstructionContextRequest, WorkInstructionOrigin,
+    WorkInstructionOriginRequest, WorkInstructionReader, WorkInstructionSource,
+    WorkInstructionSpeaker, WorkParticipant, WorkParticipantRole, WorkProposal, WorkProposalAnswer,
+    WorkProposalCommitment, WorkProposalId, WorkProposalState, WorkRegisterError,
+    WorkRegisterEvent, WorkRegisterHostAnswer, WorkRegisterHostFacts, WorkRegisterInput,
+    WorkRegisterOutcome, WorkRegisterReadback, WorkRegisterReceipt, WorkRegisterRefusal,
+    WorkRegisterRequest, WorkRegisterRole, WorkRegisterSeatAnswer, WorkRegisterStep,
+    WorkRegisterStore, WorkResponsibility, WorkResponsibilityId, WorkResponsibilityState,
+    WorkResponsibilityTenure, WorkRuling, WorkRulingException, WorkRulingId, WorkRulingRead,
+    WorkRulingState, WorkSuccessionAnswer, WorkSuccessionRead, WorkSuccessionUseAnswer,
+    WorkSuccessionUseRefusal, WorkVerdict,
 };
 // A host's record of the decision grants it declared and the successions it
 // recorded, UNSTABLE as the register is: `WorkDeclaredRows` holds the

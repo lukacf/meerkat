@@ -116,6 +116,43 @@ reviewer. Valid areas are `agents`, `conversations`, `workgraph`, `approvals`,
 any selected area is eligible. The header only filters discovery and calls
 on requests that send it. Use token permissions to restrict credentials.
 
+<Accordion title="Verify a connection with the Python MCP SDK">
+  Install `mcp` 1.30 and `httpx`. Set `MEERKAT_MCP_TOKEN` through your
+  secret manager, then replace the example URL with the endpoint you
+  copied. This check lists tools and prints the public token ID. It
+  works with a read-only token.
+
+  ```python
+  import asyncio
+  import os
+
+  import httpx
+  from mcp import ClientSession
+  from mcp.client.streamable_http import streamable_http_client
+
+  async def check():
+      url = "https://colony.example.org/ops/console/mcp"
+      headers = {"Authorization": "Bearer " + os.environ["MEERKAT_MCP_TOKEN"]}
+      async with httpx.AsyncClient(headers=headers, follow_redirects=False) as http:
+          async with streamable_http_client(url, http_client=http) as (read, write, _):
+              async with ClientSession(read, write) as client:
+                  await client.initialize()
+                  cursor = None
+                  while True:
+                      page = await client.list_tools(cursor=cursor)
+                      print([tool.name for tool in page.tools])
+                      cursor = page.nextCursor
+                      if not cursor:
+                          break
+                  reply = await client.call_tool("meta_whoami", {})
+                  if reply.isError:
+                      raise RuntimeError("The gateway refused the account check")
+                  print(reply.structuredContent["result"]["token_id"])
+
+  asyncio.run(check())
+  ```
+</Accordion>
+
 ### What the client can do
 
 The gateway checks the token's permissions **and** the current access rules,
@@ -214,6 +251,16 @@ when a browser session also exists. Preserve Host and Origin or configure
 prefix when routing to the gateway. Forward Accept, Content-Type and
 MCP-Protocol-Version and disable response buffering for event streams.
 Route management and tool requests to the same gateway instance.
+Use a native MCP client or a trusted same-origin browser host. The Console's
+cross-origin preflight for listed gateways does not allow browser pages
+to supply their own Authorization header.
+
+For example, to publish under `/ops`, serve the Console at `/ops/console`
+and set `<meta name="meta-base-url" content="/ops">` in its HTML. An
+embedding can pass `baseUrl: "/ops"` instead. Serve the assets at the paths
+in the HTML or rewrite their URLs to include the same prefix. Forward
+`/ops/console/mcp` to `/console/mcp` and `/ops/console/mcp/token` to
+`/console/mcp/token`. The client copies the public URL, including `/ops`.
 
 ### Existing Console credentials
 
@@ -278,7 +325,8 @@ Here is a first call after initialization.
 
 Each request authenticates separately. An invalid, expired or revoked
 credential receives `401` with `WWW-Authenticate: Bearer`. The gateway
-rejects an untrusted browser Origin. The [Console host
+also rejects credential query parameters, even alongside a valid bearer.
+It rejects an untrusted browser Origin. The [Console host
 checks](/guides/console#authentication) and [listed gateway
 rules](/guides/authentication#a-console-page-of-another-gateway) apply.
 Other HTTP methods receive `405`. An unsupported content type receives
@@ -313,13 +361,28 @@ payloads, set `include_payload` to true. This also requires
 an approval prompt.
 
 To add a long-term agent, read `meta_agent_directory` and use
-`meta_plan_agent_change`. Send `meta_create_agents` with a stable
+`meta_plan_agent_change` with a `request_id` for the preview and
+`change: "create"`. Send `meta_create_agents` with a new, stable
 `request_id` and an `agents` array of names and allowed profiles. Each agent
 can include a `model` from its profile's `model_choices` in the directory.
 Omit it to follow the profile default. Poll
 `meta_agent_operation` for pending changes. For edits, use the
 `spec_digest` from `meta_get_agent` as `expected_spec_digest`. Resolve a
 conflict by rereading the agent and reviewing the change.
+
+An agent change with `outcome: "pending_decision"` is waiting for its
+designated approver. Save both IDs. Use `operation_id` to follow the change
+or withdraw your request with `meta_withdraw_agent_change`. Use `decision_id`
+to inspect the decision card. A runtime gate uses a separate `pending_id`.
+Giving the requester a full-access token does not let them sign their own
+held change.
+
+To set peers on creation, include `peers` on each agent that needs links.
+For edits, use `peers_add` and `peers_remove`. These fields require **Change
+links** as well as **Manage agents**. To change the team's connections
+directly, read `meta_topology`, check the operations with `meta_plan_topology`
+and submit them to `meta_apply_topology` with that `expected_revision` and a
+fresh `idempotency_key`. Keep the same `mob_id` throughout.
 
 ### Sending a message
 
@@ -332,9 +395,31 @@ receipt. Continue with `mode: "since"` and `after`, or read older frames
 using `before`. Use `meta_recover_send` to resolve a lost receipt and
 `meta_stop_run` to request cancellation.
 
-A scheduled message runs as its creator. Check the [schedule
-list](/guides/console#schedules) before resuming or taking over a schedule.
-Review recurring actions separately when rotating credentials.
+### Schedules
+
+A scheduled message runs as the schedule's sender. For example, to send a
+daily check-in at 09:00 in London, call `meta_create_schedule` with these
+arguments after replacing the agent name.
+
+```json
+{
+  "identity": "scout",
+  "name": "Morning report",
+  "content": "Summarize yesterday's progress and any blockers.",
+  "trigger": {
+    "type": "calendar",
+    "timezone": "Europe/London",
+    "hour": { "kind": "values", "values": [9] },
+    "minute": { "kind": "values", "values": [0] }
+  }
+}
+```
+
+For a single delivery, use `once` with an RFC 3339 `due_at_utc`. For a
+fixed cadence, use `interval` with `start_at_utc` and `every_seconds` of
+at least 60. Check `meta_list_schedules` for the sender and latest
+`revision` before editing, resuming or taking over a [schedule](/guides/console#schedules).
+Review recurring actions separately when rotating or revoking a credential.
 
 ### Attachments
 
@@ -395,7 +480,7 @@ authenticated person.
 | Alerts | `meta_list_alerts` | Acknowledge with `approve` and the reviewed `presented_digest`. Omit answers. |
 | Quarantined memory | `meta_quarantined_memories` | `meta_review_memory` with the reviewed content hash and a verdict of `release` or `tombstone`. |
 | Goal completion | `meta_goal_status` | `meta_confirm_goal` with the item revision and any required evidence. Completion policy still applies. |
-| Durable decision | `meta_list_decisions`, `meta_get_decision` and `meta_decision_rendering` | Use the applicable flow above. `meta_withdraw_decision` withdraws where permitted. Host-only consent and signed presentation stay with their designated ingress. |
+| Durable decision | `meta_list_decisions`, `meta_get_decision` and `meta_decision_rendering` | A requester can withdraw their own held agent change. `meta_withdraw_decision` requires withdrawal rights. Complete host-only consent on the host's review page. |
 
 For a question with a choice and a question that accepts free text, the
 arguments to `meta_decide_approval` look like this. Use only the questions,
@@ -483,6 +568,8 @@ The [RPC reference](/api/rpc) documents the underlying operations.
   Host-only durable consent, including `meta/decisions/present` and
   `meta/decisions/decide`, needs its own trusted presentation and evidence.
   A personal token cannot attest an interactive host login.
+  Custom attention sources can link Console users to a host review page
+  with `decide_href`. MCP never forwards a bearer to these pages.
 - Local drafts, unsent browser queues, navigation, layout, voice devices,
   browser-hosted MCP Apps and browser sign-in are local experiences.
   Supported backend actions include queueing or steering a turn, recovering

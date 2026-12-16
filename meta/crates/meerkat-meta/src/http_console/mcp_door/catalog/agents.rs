@@ -147,9 +147,9 @@ pub(super) fn tools() -> Vec<DoorTool> {
             "meta_plan_agent_change",
             "meta/identity/plan",
             &[AgentsRead],
-            "Preview a proposed change and its policy outcome without committing it. Supply change alongside the operation's fields.",
+            "Preview a proposed change and its policy outcome without committing it. Supply a preview request_id and change alongside the operation's fields.",
             plan,
-            &["change"],
+            &["change", "request_id"],
         ),
         entry(
             "meta_create_agents",

@@ -75,6 +75,13 @@ them.
   item. Older tools may flag the receipt domain as unknown. Changing
   software versions leaves committed links and cancellations in place.
 
+### Fixed
+
+- During a Live call, a typed message and its reply committed together now
+  reach the voice model in one quiet update. Starting to speak while that
+  update is being acknowledged can no longer leave the reply waiting for
+  another turn.
+
 ## [0.9.25] - 2026-12-16
 
 ### Breaking

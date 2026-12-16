@@ -242,4 +242,41 @@ AuditNeverRedeliveredAfterReject ==
     ~(/\ audit_reenqueued
       /\ AuditChannel \in DOMAIN live_context_cursor_by_channel
       /\ live_context_cursor_by_channel[AuditChannel] = 3)
+
+\* S98. Use the same setup through staging, then bind a seeded channel.
+\* A fresh provider turn can open after dispatch but before the first
+\* acknowledgement. Both typed rows must settle even with that turn open.
+TextChatPairStep ==
+    \/ model_step_count < 6 /\ AuditPrefix
+    \/ model_step_count = 6 /\ RegisterLivePlaybackOwnerAttached(AuditSession, AuditChannel, AuditRuntime, 1, 1, "owner_1", "ready_1", "pending_a")
+    \/ model_step_count = 7 /\ RecordLiveWebrtcAnswerAcceptedAndBindExecutionAttached(AuditSession, AuditChannel, 1, AuditRuntime, 1, 1, 0, "activation_a")
+    \* Offer one commit, split commits, and a non-chat reply.
+    \/ model_step_count = 8 /\ EnqueueLiveContextRowAttached(AuditChannel, AuditRuntime, 1, 1, AuditTailA, 1, "digest_2", "commit_2", "MirrorParentText", "Materializable", "TextChat", "User", None)
+    \/ model_step_count = 9 /\ \E token \in {"commit_2", "commit_3"}, source \in {"TextChat", "Conversation"} :
+          EnqueueLiveContextRowAttached(AuditChannel, AuditRuntime, 1, 1, AuditTailB, 2, "digest_3", token, "MirrorParentText", "Materializable", source, "Assistant", None)
+    \/ model_step_count = 10 /\ ObserveLiveProviderTurnStartedAttached(AuditChannel, AuditRuntime, 1, 1, "interaction_1", "turn_1")
+    \/ model_step_count = 11 /\ CompleteLiveInteractionAttached(AuditChannel, AuditRuntime, 1, 1, "turn_1")
+    \* Try before the first turn, during it, and after it.
+    \/ model_step_count \in 10..12 /\ AuthorizeLiveContextCausalTailBatchAttached(AuditChannel, AuditRuntime, 1, 1, AuditTailA, 0, 2, {1, 2})
+    \/ model_step_count = 13 /\ ObserveLiveProviderTurnStartedAttached(AuditChannel, AuditRuntime, 1, 1, "interaction_2", "turn_2")
+    \/ model_step_count = 14 /\ Resolve("Delivered", AuditTailA, 0, 2)
+
+TextChatPairNext == TextChatPairStep /\ UNCHANGED auditVars
+AuditTextChatPairSpec ==
+    /\ Init
+    /\ audit_batch_delivered = FALSE
+    /\ audit_batch_rejected = FALSE
+    /\ audit_reenqueued = FALSE
+    /\ audit_delivered_cursors = {}
+    /\ [][TextChatPairNext]_<<vars, auditVars>>
+
+AuditTextChatPairSafe ==
+    [][NewlyPendingRun(AuditTailA) =>
+         /\ model_step_count = 12
+         /\ live_context_queued_commit_token_by_append[AuditTailB] = "commit_2"
+         /\ live_context_queued_disposition_by_append[AuditTailB] = "ReplayTextChat"]_<<vars, auditVars>>
+AuditTextChatPairNeverDelivered ==
+    ~(model_step_count = 15 /\ AuditChannel \in DOMAIN live_provider_turn_by_channel
+      /\ live_context_cursor_by_channel[AuditChannel] = 2
+      /\ AuditChannel \notin DOMAIN live_context_pending_append_by_channel)
 ====

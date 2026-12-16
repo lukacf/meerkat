@@ -39768,8 +39768,12 @@ macro_rules! meerkat_catalog_machine_dsl {
         // under the same binding, bootstrap, recovery and safe-boundary
         // guards as one row; its single pending append is acknowledged,
         // rejected or recovered by the ordinary resolve edges, which pin the
-        // exact range by the pending append. Every other row keeps one-row
-        // appends (cursor_edge_is_next).
+        // exact range by the pending append.
+        //
+        // S98: a new user turn can start before the first receipt and hold
+        // the second row indefinitely. Two text-chat rows from one commit
+        // may share this edge, never mixed with speech. Both must be safe to
+        // send together. Newer user speech still takes the superseded path.
         transition AuthorizeLiveContextCausalTailBatch {
             per_phase [Idle, Attached, Running]
             on input AuthorizeLiveContextCausalTailBatch {
@@ -39811,7 +39815,7 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.live_context_queued_append_by_cursor.get_cloned(previous_cursor + 1) == Some(append_id)
                 && self.live_context_queued_cursor_by_append.get_copied(append_id) == Some(previous_cursor + 1)
             }
-            guard "every_tail_row_is_a_queued_heard_speech_replay" {
+            guard "every_batch_row_is_queued_for_the_channel" {
                 for_all(tail_cursor in tail_cursors,
                     self.live_context_queued_append_by_cursor.contains_key(tail_cursor)
                     && self.live_context_queued_session_by_append.get_cloned(
@@ -39820,13 +39824,31 @@ macro_rules! meerkat_catalog_machine_dsl {
                     && self.live_context_queued_digest_by_append.contains_key(
                         self.live_context_queued_append_by_cursor.get_cloned(tail_cursor).get("value"))
                     && self.live_context_queued_commit_token_by_append.contains_key(
-                        self.live_context_queued_append_by_cursor.get_cloned(tail_cursor).get("value"))
-                    && (self.live_context_queued_disposition_by_append.get_copied(
+                        self.live_context_queued_append_by_cursor.get_cloned(tail_cursor).get("value")))
+            }
+            guard "heard_speech_run_or_unsuperseded_text_chat_pair" {
+                for_all(tail_cursor in tail_cursors,
+                    self.live_context_queued_disposition_by_append.get_copied(
                             self.live_context_queued_append_by_cursor.get_cloned(tail_cursor).get("value"))
                             == Some(LiveContextRowDisposition::ReassertCausalTail)
                         || self.live_context_queued_disposition_by_append.get_copied(
                             self.live_context_queued_append_by_cursor.get_cloned(tail_cursor).get("value"))
-                            == Some(LiveContextRowDisposition::ReassertAssistantOutput)))
+                            == Some(LiveContextRowDisposition::ReassertAssistantOutput))
+                || (tail_cursors.len() == 2
+                    && self.live_conversation_started_channels.contains_key(channel_id)
+                    && for_all(tail_cursor in tail_cursors,
+                        self.live_context_queued_disposition_by_append.get_copied(
+                            self.live_context_queued_append_by_cursor.get_cloned(tail_cursor).get("value"))
+                            == Some(LiveContextRowDisposition::ReplayTextChat)
+                        && self.live_context_queued_commit_token_by_append.get_cloned(
+                            self.live_context_queued_append_by_cursor.get_cloned(tail_cursor).get("value"))
+                            == self.live_context_queued_commit_token_by_append.get_cloned(append_id))
+                    && !exists(later in self.live_context_queued_cursor_by_append.keys(),
+                        self.live_context_queued_session_by_append.get_cloned(later)
+                            == self.live_channel_session_by_channel.get_cloned(channel_id)
+                        && self.live_context_queued_cursor_by_append.get_copied(later).get("value") > next_cursor
+                        && self.live_context_queued_disposition_by_append.get_copied(later)
+                            == Some(LiveContextRowDisposition::ReassertCausalTail)))
             }
             guard "channel_has_no_pending_append" {
                 !self.live_context_pending_append_by_channel.contains_key(channel_id)
@@ -39834,7 +39856,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "channel_accepts_context_delivery" {
                 !self.live_revoked_execution_channels.contains(channel_id)
             }
-            // Replays of heard speech wait for the turn boundary, as one row does.
+            // Both quiet batches wait for the turn boundary, as one row does.
             guard "safe_provider_turn_boundary" {
                 !self.live_provider_turn_by_channel.contains_key(channel_id)
             }

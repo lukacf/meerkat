@@ -63,11 +63,23 @@ pub(super) fn tools(
                 )
             })?,
     };
+    // The upload route is optional, even on a host that can send. Check
+    // the whole visible catalog, since upload and send may be on different
+    // pages. Old credentials continue to discover plain text messages.
+    let uploads = tools.iter().any(|tool| tool.method == "meta/blob/upload");
     let mut result = ListToolsResult::with_all_items(
         tools[start..]
             .iter()
             .take(TOOL_PAGE)
-            .map(|tool| tool.descriptor.clone())
+            .map(|tool| {
+                let mut descriptor = tool.descriptor.clone();
+                if tool.method == super::SEND_METHOD && !uploads {
+                    let schema = std::sync::Arc::make_mut(&mut descriptor.input_schema);
+                    schema["properties"]["content"] =
+                        json!({"type":"string","description":"The message."});
+                }
+                descriptor
+            })
             .collect(),
     );
     result.next_cursor = tools

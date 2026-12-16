@@ -424,6 +424,9 @@ async fn the_door_lists_its_tools_and_none_that_decides_an_approval() {
         );
         let schema = &tool["inputSchema"];
         assert_eq!(schema["type"], "object", "{tool}");
+        if name == "meta_send_message" {
+            assert_eq!(schema["properties"]["content"]["type"], "string");
+        }
         assert_eq!(
             schema["required"],
             json!(required_arguments(name)),
@@ -2562,6 +2565,20 @@ fn scoped_inventory_has_valid_schemas_and_no_ambient_writes() {
         let schema = &tool.input_schema;
         let fields = schema["properties"].as_object().expect("schema fields");
         assert_eq!(schema["additionalProperties"], false, "{name}");
+        if matches!(method, "meta/identity/create" | "meta/identity/plan") {
+            let mut change = json!({
+                "request_id":"new-agent",
+                "agents":[{"name":"scout","profile":"worker","model":"profile-approved-model"}]
+            });
+            if method == "meta/identity/plan" {
+                change["change"] = json!("create");
+            }
+            let validator = jsonschema::Validator::new(&Value::Object(schema.as_ref().clone()))
+                .expect("valid agent schema");
+            assert!(validator.is_valid(&change), "{name}");
+            change["agents"][0]["proposer"] = json!("another person");
+            assert!(!validator.is_valid(&change), "{name}");
+        }
         for key in [
             "actor",
             "principal",
@@ -3000,6 +3017,13 @@ async fn scoped_mcp_images_require_a_matching_upload_and_visible_frame() -> Test
     let grant = create_personal(app, &issuer, &scopes, json!({"kind":"never"})).await;
     let sibling = create_personal(app, &issuer, &scopes, json!({"kind":"never"})).await;
     let token = grant["token"].as_str();
+    let tools = listed(app, token).await;
+    assert!(tools.iter().any(|tool| tool["name"] == "meta_upload_image"));
+    let send = tools
+        .iter()
+        .find(|tool| tool["name"] == "meta_send_message")
+        .unwrap();
+    assert!(send["inputSchema"]["properties"]["content"]["oneOf"].is_array());
     let data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
     let image = tool_answer(
         app,

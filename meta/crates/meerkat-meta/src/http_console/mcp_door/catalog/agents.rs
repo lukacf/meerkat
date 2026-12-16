@@ -17,6 +17,9 @@ fn spec(edit: bool) -> Value {
         object(fields, &[])
     } else {
         fields["name"] = text("Unique durable name in this team.");
+        fields["model"] = text(
+            "Optional model ID from this profile's model_choices in meta_agent_directory. Omit for the profile default.",
+        );
         fields["first_message"] = text("Optional kickoff. Requires messages_send.");
         fields["peers"] = strings();
         object(fields, &["name", "profile"])

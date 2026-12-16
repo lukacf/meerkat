@@ -271,9 +271,9 @@ a query token.
 
 From 0.9.24, the Console's MCP door (`POST /console/mcp`, on a gateway whose
 launch asked for it) takes a personal MCP token generated from the identity
-menu or the Console's existing credentials. Use the bearer header. Tokens
-in a URL alone are refused. On an authenticated Console a request without a
-caller receives `401` with `WWW-Authenticate: Bearer`. See
+menu or the Console's existing credentials. Use the bearer header. The
+gateway refuses credential query parameters even alongside a valid bearer.
+On an authenticated Console a request without a caller receives `401` with `WWW-Authenticate: Bearer`. See
 [The Console over MCP](/guides/console-mcp#credentials).
 
 Named personal grants are independent of login lifetime and survive

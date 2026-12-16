@@ -609,10 +609,13 @@ header. For `404`, check the base path and whether the gateway enabled MCP.
 
 ## Tool inventory
 
-This inventory compares the Console command contract with the MCP
-catalog. **Console** identifies a command used by the stock Console or its
-shared API. **Additional** identifies another operation on the same gateway
-exposed to clients. All rows require the issuer's current Console rights.
+Of the 99 methods in the shared Console command contract, 91 have named
+MCP tools. The other eight cover discovery, access administration and
+host preparation. The catalog also includes 30 operations available
+through the same gateway, for 121 tools in total. **Console** marks a contract
+method and **Additional** marks one of these other operations.
+
+All rows require the issuer's current Console rights.
 A gateway can omit tools for services it does not run. The granted scopes
 in the last column are cumulative. Check the discovered schema for required
 fields, additional content-dependent permissions, pagination and revisions.
@@ -635,11 +638,18 @@ The [RPC reference](/api/rpc) documents the underlying operations.
   A personal token cannot attest an interactive host login.
   Custom attention sources can link Console users to a host review page
   with `decide_href`. MCP never forwards a bearer to these pages.
-- Local drafts, unsent browser queues, navigation, layout, voice devices,
-  browser-hosted MCP Apps and browser sign-in are local experiences.
-  Supported backend actions include queueing or steering a turn, recovering
-  a send, stopping a run, reading attention and inboxes, and transferring
-  bounded images. Timeline polling uses the same frames as Console.
+- Local drafts, unsent browser queues, navigation, layout, browser-hosted
+  MCP Apps and browser sign-in belong to the Console. Voice readiness,
+  WebRTC negotiation and captions (`meta/console/voice/*`), playback
+  ownership (`meta/live/playback_owner/register`) and `meta/live/status`
+  are part of the browser's audio session. A stateless MCP client doesn't
+  take over that session.
+- For agent details, `meta_agent_status` uses `meta/console/inspect_identity`.
+  Clients don't need the old `meta/inspect_identity` fallback. For live
+  updates, poll `meta_read_timeline` with a cursor and refresh pending
+  approvals. The browser's event streams and MCP share the same underlying
+  frames and decisions. Clients can queue or steer a turn, recover a send,
+  stop a run, read attention items and inboxes, and transfer bounded images.
 - Team discovery, membership, routing inspection, deliveries and topology
   use the teams the gateway serves. Creating a deployment, configuring
   gateway hosts and editing routing policy files stay with the host.

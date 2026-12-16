@@ -15,6 +15,7 @@ Run:
     scripts/repo-cargo build -p meerkat-meta --bin rpc_gateway
     PYTHONPATH=sdk/python python3 -m pytest sdk/python/tests/test_console_mcp_real_gateway.py -q
 """
+
 from __future__ import annotations
 
 import asyncio
@@ -111,7 +112,9 @@ def _sign_in_token(email: str = _PERSON) -> str:
         ).encode("utf-8")
     )
     signature = hmac.new(
-        _SIGNING_KEY.encode("utf-8"), f"{header}.{claims}".encode("ascii"), hashlib.sha256
+        _SIGNING_KEY.encode("utf-8"),
+        f"{header}.{claims}".encode("ascii"),
+        hashlib.sha256,
     ).digest()
     return f"{header}.{claims}.{_segment(signature)}"
 
@@ -204,9 +207,14 @@ def _post(url: str, message: dict, token: str | None) -> tuple[int, dict | None]
     return status, body if isinstance(body, dict) else None
 
 
-async def _request(url: str, token: str | None, method: str, params: dict) -> tuple[int, dict | None]:
+async def _request(
+    url: str, token: str | None, method: str, params: dict
+) -> tuple[int, dict | None]:
     return await asyncio.to_thread(
-        _post, url, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}, token
+        _post,
+        url,
+        {"jsonrpc": "2.0", "id": 1, "method": method, "params": params},
+        token,
     )
 
 
@@ -396,6 +404,80 @@ async def test_named_tokens_follow_gateway_storage_and_permissions(tmp_path):
     async with started(tmp_path, door=True, personal=True) as runtime:
         status, _ = await _request(runtime.console_mcp_url, secret, "tools/list", {})
         assert status == 401
+
+
+async def test_discovery_matches_the_documented_grants_on_every_page(tmp_path):
+    """Check the inventory against a real host, including combined grants.
+
+    The host can omit optional services. Take its full-access listing as
+    the upper bound, then check each minimal grant and remove each permission
+    in turn. Use a fresh credential for each check so no client state carries
+    authority from one request to the next.
+    """
+    guide = Path(__file__).resolve().parents[3] / "docs/guides/console-mcp.mdx"
+    table = guide.read_text(encoding="utf-8").split("## Tool inventory", 1)[1]
+    requirements: dict[str, frozenset[str]] = {}
+    for row in table.splitlines():
+        if row.startswith("| `meta_"):
+            _, name, _, _, grants, _ = (
+                cell.strip().replace("`", "") for cell in row.split("|")
+            )
+            requirements[name] = (
+                frozenset()
+                if grants == "Any valid token"
+                else frozenset(grants.split(" + "))
+            )
+
+    async with started(
+        tmp_path, door=True, personal=True, memory=True, manage_agents=True
+    ) as runtime:
+        login = _sign_in_token()
+        scope = (await _console(runtime, login, "meta/console/whoami", {}))[
+            "caller_scope"
+        ]
+
+        async def listed(permissions: frozenset[str]) -> set[str]:
+            grant = await _manage(
+                runtime,
+                login,
+                scope,
+                action="create",
+                name="Inventory check",
+                permissions=sorted(permissions),
+                expiration={"kind": "duration", "seconds": 300},
+            )
+            token = grant.pop("token")
+            try:
+                names: set[str] = set()
+                params: dict[str, str] = {}
+                while True:
+                    page = await _through_the_door(runtime, token, "tools/list", params)
+                    assert 0 < len(page["tools"]) <= 20
+                    for tool in page["tools"]:
+                        assert tool["name"] not in names
+                        names.add(tool["name"])
+                    if not page.get("nextCursor"):
+                        return names
+                    params = {"cursor": page["nextCursor"]}
+            finally:
+                await _manage(
+                    runtime, login, scope, action="revoke_named", id=grant["id"]
+                )
+
+        permissions = frozenset.union(*requirements.values())
+        available = await listed(permissions)
+        assert {
+            "meta_list_agents",
+            "meta_decide_approval",
+            "meta_get_memory",
+        } <= available
+        assert available <= requirements.keys()
+        cases = {required for required in requirements.values() if required}
+        cases.update(frozenset({key}) for key in permissions)
+        cases.update(permissions - {key} for key in permissions)
+        for granted in sorted(cases, key=sorted):
+            expected = {name for name in available if requirements[name] <= granted}
+            assert await listed(granted) == expected, sorted(granted)
 
 
 async def test_diagnostics_use_only_the_gateways_own_state_directory(tmp_path):

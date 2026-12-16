@@ -3112,6 +3112,32 @@ class InstallerWorkflowTests(unittest.TestCase):
                         for path in str(step["with"]["path"]).splitlines():
                             self.assertRegex(path, r"^(meta/|\$\{\{ runner\.temp \}\})")
 
+    def test_installer_shards_use_only_ubuntu_for_the_isolation_packages(self):
+        """A third-party feed on the runner can fail even when Ubuntu is healthy."""
+        job = load(INSTALLER_WORKFLOW)["jobs"]["backend-shard"]
+        step, = (s for s in job["steps"] if s.get("name") == "Prepare Linux acceptance isolation")
+        source = "/etc/apt/sources.list.d/ubuntu.sources"
+        with tempfile.TemporaryDirectory() as tmp:
+            ubuntu = Path(tmp) / "ubuntu.sources"
+            ubuntu.write_text("fixture\n")
+            # Exercise the actual commands without root, a network or an
+            # installed profile. Stop after recording apt's second invocation.
+            script = """sudo() {
+              printf '%s\\n' "$*"
+              if [[ " $* " == *' install '* ]]; then exit 0; fi
+            }
+            """ + step["run"].replace(source, str(ubuntu))
+            result = subprocess.run(["/bin/bash", "-eu", "-c", script], env={"PATH": tmp},
+                                    text=True, capture_output=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            refresh, install = result.stdout.splitlines()
+            for command, action in ((refresh, "update"), (install, "install")):
+                args = command.split()
+                self.assertIn("apt-get", args)
+                self.assertIn(action, args)
+                self.assertIn(f"Dir::Etc::sourcelist={ubuntu}", args)
+                self.assertIn("Dir::Etc::sourceparts=-", args)
+
     def test_every_job_that_installs_the_installer_installs_this_commits_meta_sdk_first(self):
         """The installer pins meerkat-meta at Meta's own version, and a release
         bump moves that pin before the wheel of that version is published. A

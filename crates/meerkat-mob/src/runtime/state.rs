@@ -1375,6 +1375,7 @@ pub(super) enum MobCommand {
     },
     FlowStatus {
         run_id: RunId,
+        live_only: bool,
         reply_tx: oneshot::Sender<Result<Option<MobRun>, MobError>>,
     },
     CommitFlowRunCommand {

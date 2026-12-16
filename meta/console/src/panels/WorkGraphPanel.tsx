@@ -110,10 +110,14 @@ import type { WorkGraphActionHandlers, WorkGraphBindingHandlers, WorkGraphItemHa
 import { preferWorkCards } from "../lib/workgraph-overview";
 import { DEFAULT_CARD_OPTIONS, type CardOptions, type CardView } from "./WorkGraphCards";
 import type { CardBookmark } from "./WorkCardList";
+import type { QueueScope } from "../lib/workgraph-queue";
+import type { DispositionApi } from "../lib/workgraph-disposition";
+import type { UpdateWait } from "./WorkGraphWait";
+import { WorkGraphQueue } from "./WorkGraphQueue";
 
 export { WORKGRAPH_EVENTS_LIMIT, WORKGRAPH_SNAPSHOT_LIMIT };
 
-export type WorkGraphViewMode = "tree" | "graph" | "cards";
+export type WorkGraphViewMode = "tree" | "graph" | "cards" | "queue";
 
 // Module-level so view choices survive dock remounts (same trick as the
 // conversation card's expansion registries - dock panels are torn down and
@@ -174,6 +178,9 @@ export interface WorkGraphActivityState {
 /// access outcome (rendered as "no access", never as an empty store);
 /// `unavailable` means no WorkGraph service is configured on the runtime.
 export interface WorkGraphPanelData {
+  operational?: boolean;
+  supportsDisposition?: boolean;
+  supportsWaitNote?: boolean;
   items: WorkGraphWireItem[];
   edges: WorkGraphWireEdge[];
   attention: WorkGraphWireBinding[];
@@ -219,6 +226,9 @@ export interface WorkGraphPanelData {
 }
 
 interface WorkGraphPanelProps extends WorkGraphActionHandlers {
+  updateWait?: UpdateWait;
+  observer?: string;
+  disposition?: DispositionApi;
   /** The team picker, when the console serves more than one team; shown
    * next to the title. */
   runtimeControl?: React.ReactNode;
@@ -997,6 +1007,9 @@ function startOfToday(now: number): number {
 
 export function WorkGraphPanel({
   runtimeControl,
+  updateWait,
+  observer,
+  disposition,
   data,
   canManage,
   onRefresh,
@@ -1042,7 +1055,7 @@ export function WorkGraphPanel({
   const measureRef = React.useRef<HTMLDivElement | null>(null);
   const width = useMeasuredWidth(measureRef);
   // What is shown: open work unless the person asks for finished items too,
-  // narrowed by their filters. All three views draw from the same set.
+  // narrowed by their filters. The Queue has separate scopes and search.
   const [filter, setFilterState] = React.useState<WorkGraphFilter>(workGraphFilterMemory);
   const [filtersOpen, setFiltersOpen] = React.useState(false);
   const [cardSummary, setCardSummary] = React.useState(false);
@@ -1066,6 +1079,7 @@ export function WorkGraphPanel({
     setFilterState(next);
   };
   const [viewChoice, setViewChoice] = React.useState<WorkGraphViewMode | null>(workGraphViewModeMemory);
+  const [queueScope, setQueueScope] = React.useState<QueueScope>("current");
   const [cardOptions, setCardOptions] = React.useState<CardOptions>(workGraphCardMemory);
   const cardBookmark = React.useRef<CardBookmark | null>(null);
   const browseGroup = React.useRef<(() => boolean) | null>(null);
@@ -1130,6 +1144,7 @@ export function WorkGraphPanel({
     [filterWork, applied, keptId, unheld],
   );
   const viewMode: WorkGraphViewMode = viewChoice ?? (
+    data.operational === true ? "queue" :
     width && preferWorkCards(model, shownView.matched) ? "cards" : workGraphDefaultView(width, shownView.inScope)
   );
   // Reopening a cached ledger only needs the pane width on the first
@@ -1239,8 +1254,9 @@ export function WorkGraphPanel({
   }, [loadedOnce, openedHeld, filter]);
   // The host reads finished rows while a person asks for them: all of them,
   // or one goal's.
-  const wantFinished = filter.showFinished || openedHeld.length > 0;
-  const wantFailures = filter.showFinished && filter.statuses.includes("failed");
+  const queue = viewMode === "queue";
+  const wantFinished = queue ? queueScope === "history" : filter.showFinished || openedHeld.length > 0;
+  const wantFailures = !queue && filter.showFinished && filter.statuses.includes("failed");
   const toldWantFinished = React.useRef<boolean | "failed" | null>(null);
   React.useEffect(() => {
     const wish = wantFailures ? "failed" : wantFinished;
@@ -1447,7 +1463,7 @@ export function WorkGraphPanel({
   const ledgerHasItems = model.items.size > 0 || finishedTotal > 0 || (loaded && !finishedFigures.known);
   /// Finished rows were asked for and are not held yet.
   const finishedPending = wantFinished && !finishedHeld;
-  const showFigures = !data.denied && !loading && ledgerHasItems;
+  const showFigures = !queue && !data.denied && !loading && ledgerHasItems;
   const nothingShown = shownView.shown.size === 0;
   /// The body shows items (a view of them), not a state on its own.
   const showsItems = !data.denied && !loading && model.items.size > 0 && !nothingShown;
@@ -1570,6 +1586,10 @@ export function WorkGraphPanel({
         ) : null}
       </>
     );
+  } else if (queue) {
+    content = <WorkGraphQueue data={data} observer={observer} scope={queueScope} onScope={setQueueScope} onReadActivity={readActivity}
+      updateWait={canManage && observer && data.supportsWaitNote === true ? updateWait : undefined}
+      onRefresh={onRefresh} disposition={canManage && data.supportsDisposition === true ? disposition : undefined} />;
   } else if (nothingShown && finishedPending) {
     // Finished items were asked for and their rows are on the way.
     content = <LoadingState variant="cards" rows={3} label="Reading finished items" />;
@@ -1784,10 +1804,10 @@ export function WorkGraphPanel({
         { key: "items", text: partialTotal
           ? `${ledgerTotal.toLocaleString()} of ${plural(partialTotal, "item")}`
           : finishedFigures.known ? plural(ledgerTotal, "item") : plural(liveCount, "open item") },
-        counts.inProgress ? { key: "in-progress", text: `${counts.inProgress.toLocaleString()} in progress`, tone: "live" } : null,
+        !queue && counts.inProgress ? { key: "in-progress", text: `${counts.inProgress.toLocaleString()} in progress`, tone: "live" } : null,
         counts.blocked ? { key: "blocked", text: `${counts.blocked.toLocaleString()} blocked`, tone: "warn" } : null,
         finishedFigures.failed ? { key: "failed", text: `${finishedFigures.failed.toLocaleString()} failed`, tone: "crit" } : null,
-        counts.ready ? { key: "ready", text: `${counts.ready.toLocaleString()} ready`, tone: "ok" } : null,
+        !queue && counts.ready ? { key: "ready", text: `${counts.ready.toLocaleString()} ready`, tone: "ok" } : null,
         // A single independent item does not explain how far the work is from done.
         width && width < 480 && chainLength >= 2
           ? { key: "to-finish", text: plural(chainLength, "linked step") }
@@ -1853,7 +1873,7 @@ export function WorkGraphPanel({
     }
   }
   // ── Filters ──────────────────────────────────────────────────────────
-  const showFilters = !data.denied && !loading && ledgerHasItems;
+  const showFilters = !queue && !data.denied && !loading && ledgerHasItems;
   const facetMenu = (
     kind: "holder" | "label" | "priority",
     word: string,
@@ -1977,6 +1997,11 @@ export function WorkGraphPanel({
           ariaLabel: "WorkGraph view mode",
           value: viewMode,
           onChange: (mode: WorkGraphViewMode) => {
+            if (mode === "queue" && !queue) {
+              select(null);
+              setFocusChoice(null);
+              setQueueScope("current");
+            }
             if (mode === "cards") {
               if (viewMode === "graph" && browseGroup.current?.()) return;
               setFocusChoice(null);
@@ -1989,6 +2014,7 @@ export function WorkGraphPanel({
             { id: "graph", label: "Graph", glyph: "graph", ariaLabel: "Graph", testId: "workgraph-view-toggle:graph" },
             { id: "cards", label: "Cards", glyph: "cards", ariaLabel: "Cards", testId: "workgraph-view-toggle:cards" },
             { id: "tree", label: "Outline", glyph: "tree", ariaLabel: "Outline", testId: "workgraph-view-toggle:tree" },
+            { id: "queue", label: "Queue", glyph: "list", ariaLabel: "Queue", testId: "workgraph-view-toggle:queue" },
           ],
         }}
         tools={(
@@ -2280,13 +2306,13 @@ export function WorkGraphPanel({
           "workgraph__body",
           // The Graph, and the Outline beside its drawer, fill the body and
           // scroll inside it.
-          showsItems && viewMode !== "tree" && "is-graph",
+          showsItems && !queue && viewMode !== "tree" && "is-graph",
           showsItems && viewMode === "tree" && "is-split",
           // A state on its own (no access, failed, nothing yet, nothing
           // shown) sits mid-pane.
           (data.denied
-            || (!loading && model.items.size === 0 && (ledgerHasItems || data.attention.length === 0))
-            || (!loading && model.items.size > 0 && nothingShown)) && "is-state",
+            || (!queue && !loading && model.items.size === 0 && (ledgerHasItems || data.attention.length === 0))
+            || (!queue && !loading && model.items.size > 0 && nothingShown)) && "is-state",
         )}
       >
         <div ref={measureRef} className="workgraph__measure" aria-hidden="true" />

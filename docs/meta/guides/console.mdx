@@ -4,7 +4,7 @@ description: "Embedded Meta console with configurable branding, grouped roster, 
 icon: "desktop"
 ---
 
-*Mirrored from Meerkat Meta main at [627d548b0e54](https://github.com/lukacf/meerkat/commit/627d548b0e54ed6588e050afdd61596471afdf78) on 2026-12-15; Meta version 0.9.24 at that commit.*
+*Mirrored from Meerkat Meta main at [2c6b17a0bcc6](https://github.com/lukacf/meerkat/commit/2c6b17a0bcc6982473a2af3d28cd85641d6e5ee1) on 2026-12-16; Meta version 0.9.25 at that commit.*
 
 <Note>
 Folded Q&A history and the chat-only reasoning-notice filter are available starting in Meta 0.9.19. In Meta 0.9.18, neither feature is available.
@@ -419,20 +419,34 @@ first or last hour, and Enter to open the focused agent.
 The sidebar, the roster panel and the topology use one rule, so an agent is listed in the same section in all three:
 
 1. **Selectors.** When `agent_list.group_by` names any selectors, the first value they find wins. The selectors are searched from the top of the agent's spawn chain down to the agent.
-2. **Explicit group.** Otherwise, the label `console_group` decides. Without it, the label `group` decides. A host's `console_group` wins over `group` when both are present. A group whose name contains one of these words, in any case, is listed in that word's section:
+2. **Explicit group.** If no selector matches, the console uses the first nonempty value from the host’s `console_group` label, the agent’s **Group** field (`presentation_group`), and the legacy `group` label. A group whose name contains one of these words, in any case, is listed in that word's section:
    - `coordinator`: Coordinators;
    - `personal`: Personal;
    - `internal`: Internal;
    - `domain`, `specialist`, `responder` or `communication`: Domains.
 
-   So `Internal audit` is listed under Internal and `Specialists` under Domains. A group named exactly `Other` or `Others`, in any case, is listed under Other. Any other group is listed as a section of its own name; two groups that differ only by case are two sections. The role's name is never read when a group is explicit. A label whose value is empty or only spaces is no explicit group: the agent is listed as if it had no such label.
+   So `Internal audit` is listed under Internal and `Specialists` under Domains. A group named exactly `Other` or `Others`, in any case, is listed under Other. Any other group is listed as a section of its own name; two groups that differ only by case are two sections. The role's name is never read when a group is explicit. Empty values and values containing only spaces are skipped.
 3. **Missing.** An agent without an explicit group is listed as before:
    - in the configuration's `fallback_group` (default `Agents`) when the console names selectors;
    - otherwise in the section the role's words suggest, `Domains` when they suggest none.
 
-A helper is listed in the section of the agent that started it; its own group is not read. The New agent and Edit forms set the label `group` through their Group field, which offers the sections and takes any other name. When no configured selector matches, a nonempty `console_group` takes precedence over the Group field's value.
+A helper is listed in the section of the agent that started it. Its own display group is ignored.
 
-A section is a display choice, not a permission. The Group field writes an agent label, not a caller's group membership. If a host access rule uses `match_labels` on `group`, changing that label can change which rule matches, even if the displayed section stays the same.
+<Warning>
+**Before saving a presentation group in 0.9.25**, stop all writers and back
+up the store and configuration together. A 0.9.24 gateway cannot read an
+identity record containing `presentation_group`. To roll back, restore both
+from that same backup. Leaving the field unset keeps the earlier record format.
+</Warning>
+
+In 0.9.23 and 0.9.24 the **Group** field wrote the `group` label. From
+0.9.25 it sets a presentation group instead, as do `presentation_group` in
+Python and `presentationGroup` in TypeScript. The older SDK helpers
+`display_group` and `displayGroup` still change the label.
+
+When you have permission to create or edit an agent, use **Group** in **New agent** or **Edit** to choose a section or type a name. Clear **Group** to return to the other grouping rules. The field changes only `presentation_group`. It leaves labels, permissions and caller memberships unchanged.
+
+The `group` label remains editable under **Labels**. Changing that label can affect which host [access rule](/meta/concepts/access-control) matches through `match_labels`. Configured selectors still read their original inputs. For example, `labels.group` reads the label and `group` reads the gateway’s group value, which defaults to the role.
 
 A sidebar button can open a stock `control`, link to an `href`, or dock an operator `panel`. A `panel` is a same-origin path (one leading `/`, at most 2048 UTF-8 bytes, no whitespace, control characters or backslashes, and no `.` or `..` segment in any spelling, `%2e` included) that the console shows in a docked frame. The path is used exactly as written; surrounding whitespace is refused, not trimmed. It cannot be combined with `control` or `href`; an invalid button is dropped.
 
@@ -971,6 +985,25 @@ The last row combines the agents on other pages. A handoff can show a
 recipient before that agent acts. These quiet recipients don’t increase
 the active count. The working count covers the whole list. Collapse
 **Agent activity** to leave more room for the story.
+
+Open **Coordination** from the tool summary or the Today menu and choose
+an agent. Compare the two halves of the window or split at a recorded
+instruction change. The share divides recognized coordination calls by
+all observed tool calls. Mixed and unattributed calls stay in the total.
+With no observed calls, the share is unavailable. A share of 49% means
+49 out of every 100 observed calls were coordination. It tells you
+nothing about the fraction of time or money spent on those calls.
+The comparison counts identifiable provider tool calls once, even
+when a provider reports several phases of the same call. Citations
+alone do not establish a call.
+
+The comparison uses only activity and history already visible to you.
+Gaps can hide calls and instruction changes. A possible stall means an
+observed run was still open after at least five quiet minutes. Missing
+events can produce the same pattern. Duration and token counts appear
+only where measured. Check how many calls and turns contributed to
+each total before comparing intervals. The Console has no price
+measurement for these events. Changes in the numbers cannot establish cause or performance.
 
 In a short pane, **Show summary** reveals the totals. If the chart starts
 folded, choose **Agent activity** to open it. Your choice stays in effect
@@ -1568,6 +1601,51 @@ answers the same state again and writes nothing twice (the reference states
 the limits:
 [Requests, operations and retries](/meta/api/rpc#requests-operations-and-retries)).
 
+#### Change instructions for several agents
+
+1. In **Roster**, choose **Team instructions**. Select the agents you can
+   edit. Enter the replacement instructions. This replaces every existing
+   instruction section on each selected agent with the one text you enter.
+2. Choose **Preview changes**. Review each agent's current instructions
+   and the gateway's verdict. A preview writes nothing. Agents whose
+   instructions already match need no change.
+3. Check each replacement you want to submit, then choose **Apply reviewed**.
+   Each submission names the record you saw. The gateway judges each one
+   separately. Some may succeed while others need approval or a new preview.
+   Closing stops unsent changes. It cannot cancel a request already sent.
+4. Choose **Verify again** to read the results without resubmitting.
+   Compare the saved revision, session and open work. A change of session
+   or work calls for a fresh look. Work is **Unknown** where the Console
+   has no complete working set for that team. These are separate reads.
+   Other work can change between them.
+
+**Saved** confirms the record. **Effective** confirms that this session uses
+the corresponding instruction revision. **Pending** can mean the record
+still needs delivery or the next run has yet to start. **Blocked** includes
+the gateway's reason. If the change requires a new session, the result
+states that exception. A missing or stale observation is **Unknown**.
+The spec revision counts all edits, so it can differ from the instruction
+revision. You can also check the instructions in **Agent Details → Record**.
+
+The Console leaves a sleeping team asleep. It never starts a run, resumes
+work or resets a conversation as part of this workflow. A request held
+for approval follows the usual decision path. Check its outcome before
+planning another change.
+
+#### Check the model and tools of a session
+
+In **Agent Details**, choose **Check model and tools**. Compare the saved
+model with the session baseline and effective model. Turn and operation
+overrides and a pending switch can explain differences. The provider is
+**Unknown** unless the gateway names it.
+
+**Live tools** lists the tools currently visible to the model. A recorded
+build describes an earlier observation of this session. A family marked
+**Usable** has at least one tool the agent can call. This does not establish
+that every tool in the family is callable. The session reads are available
+for the launch team. For another team, a changed session or incomplete
+information, unavailable values remain **Unknown**. Check again after edits.
+
 #### Tools of one agent
 
 A profile gives every agent of it the same tools. The Tools section of
@@ -1876,6 +1954,27 @@ gateway serves work orders to you) lists the work orders the gateway shows
 you in one list, with one order in a detail view beside it. Agents make
 work orders, with their own tools: the panel has no form to offer work.
 [Work orders](/meta/guides/work-orders) describes what an order is.
+
+Team standing and unresolved orders appear together. An idle team can
+still have offers waiting for acceptance or blocked work. Counts cover
+the loaded orders. The panel marks an incomplete list and distinguishes
+a reading of visible members from a reading of the whole team.
+
+If the team reports that it is idle with open handoffs, follow the
+warning to **Review handoff** or **Next handoff**. The panel visits
+loaded offers and blocked work first, then other accepted orders.
+Reviewing an order leaves it unchanged. Delivery of an FYI gives
+no evidence that anyone accepted work. For a transfer of work,
+check for an explicit acceptance before relying on the new owner.
+
+Choose **Check handoffs** where WorkGraph is available to you. The panel
+reads a snapshot for this team, including finished work. Open an order
+to compare its recorded acceptance and outcome with the item's holder
+and visible dependencies at the time of the snapshot. A claim alone
+cannot establish acceptance. Missing or outdated evidence leaves details
+unknown. Team counts cannot tell you whether a particular order is
+running or queued. Reading the orders again refreshes the comparison.
+After switching teams, choose **Check handoffs** again.
 
 - **What is listed.** Your own orders, newest first, with the offers that
   wait for your answer on top. An operator of the host is also listed every
@@ -2381,8 +2480,8 @@ SpawnMemberSpec::new(
 | Label | Purpose |
 |-------|---------|
 | `display_name` | Human-readable name shown on every console surface; without it the console names the agent by its identity in words |
-| `console_group` | Host-declared display group. Configured grouping selectors are checked first; if none matches, a nonempty `console_group` wins over `group` (see [which section an agent is listed in](#which-section-an-agent-is-listed-in)) |
-| `group` | Agent label written by the **Group** field in the New agent and Edit forms. It can determine the displayed section and can also match a host [access rule](/meta/concepts/access-control) that selects agents by this label. |
+| `console_group` | Reserved host label. When no configured selector matches, it takes precedence over the **Group** field and the `group` label. See [which section an agent is listed in](#which-section-an-agent-is-listed-in). |
+| `group` | Legacy label that can match a host [access rule](/meta/concepts/access-control) and supply a fallback section. Edit it under **Labels**. |
 | `org` / `realm` | Common subgroup selectors |
 | `addressable` | Set `"false"` to hide send-message actions for internal agents |
 | `singleton` | Set `"true"` to prevent agent retirement |

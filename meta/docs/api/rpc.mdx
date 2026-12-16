@@ -4856,6 +4856,7 @@ A row:
 | `actor.principal` | `string` | The caller's principal; absent for `anonymous` |
 | `actor.issuer`, `actor.subject` | `string` | A person's verified OIDC issuer and `sub` |
 | `actor.assurance` | `string` | `person_authenticated` or `service_credential`; absent otherwise |
+| `actor.mcp_token_id` | `string` | Public ID of a named personal MCP grant when it was used for the operation. The bearer is never an audit field. |
 | `actor.login_scope_digest` | `string` | A person's login, as `sha256:` and the lowercase hex SHA-256 of the token's signed `sid`, else of the token's unpadded base64url SHA-256 digest (the form a gating decision record keeps); never the token |
 | `method` | `string` | The console method, or `/console/mcp-apps/call-tool` for an MCP app tool call |
 | `target` | `object` | The identifiers among the params (the member a change targets: `identity`, `member_id`, `agent_id`, `agent_identity`; an upserted access rule's `rule_id`; `realm`, `role`, `principal`, `name`, `decision`, `action`, `operation`, `enabled`, `expected_revision`; the known target ids `id`, `run_id`, `flow_id`, `session_id`, `resume_session_id`, `source_member_id`, `from_member_id`, `local_member_id`, `remote_member_id`, `remote_mob_id`, `remote_peer_id`, `mob_id`, `schedule_id`, `memory_id`, `pending_id`, `approver_id`, `operation_id`, `binding_id`, `subscription_id`, `source_id`, `batch_id`, `blob_id` and `decision_id`; and the other `id` and `*_id` fields; a checked access edit's inside its `checked_v1` envelope), or a tool call's `identity` and `tool`; never content such as messages, memory bodies, labels or configurations |
@@ -12263,9 +12264,54 @@ on `rpc_gateway`, the `console_mcp` init param on `meta_gateway`) also serves
 the Console's operations as MCP tools at `POST /console/mcp`, and then lists
 `console_mcp` in `meta/capabilities.feature_capabilities`, on the stdio
 surface and on the Console route. A gateway that does not list it has no
-route at that path. Each tool is one of the Console methods on this page,
-answered for the caller the Console takes the request for, and no tool
-decides an approval. See [The Console over MCP](/guides/console-mcp).
+route at that path. Named credentials on an authenticated writable Console
+with `console_mcp_personal` and `console_mcp_scoped` can delegate operations
+including the Console's approval flows. Each tool maps to one Console
+operation. See [the tool inventory](/guides/console-mcp#tool-inventory) for
+the required permissions, [the protocol](/guides/console-mcp#the-protocol)
+for transport details and [approval examples](/guides/console-mcp#approvals-and-other-console-operations)
+for the evidence that must accompany a decision.
+
+### Personal token management
+
+`POST /console/mcp/token` accepts a JSON body from a verified Console
+login. The request must include `X-Meerkat-Console: personal-mcp` and
+`expected_caller_scope` from `meta/console/whoami`. Use the same-origin
+browser session or the signed-in person's bearer. A personal MCP token
+itself cannot authenticate to this endpoint. Keep these responses out
+of HTTP logs and caches. Responses use `Cache-Control: no-store`.
+
+```json
+{
+  "action": "create",
+  "expected_caller_scope": "<caller_scope>",
+  "name": "Review desk",
+  "expiration": { "kind": "duration", "seconds": 3600 },
+  "permissions": ["agents_read", "approvals_read"]
+}
+```
+
+| Action | Additional fields | Result |
+| --- | --- | --- |
+| `create` | `name` (1–80 characters after trimming), a nonempty `permissions` array of [scope names](/guides/console-mcp#what-the-client-can-do) and `expiration` | `id`, the one-time `token`, `created_at` and `expires_at` |
+| `list` | None | `durable`, `legacy_expires_at` and the caller's `tokens` with `id`, `name`, `permissions`, `created_at`, `expires_at`, `last_used_at`, `revoked_at` and `status` of `active`, `restricted`, `expired` or `revoked` |
+| `revoke_named` | `id` of one of this person's credentials | `id` and `revoked_at`. Replaying a revocation preserves the original timestamp while the record is retained. |
+| `issue`, `status`, `revoke` | None | Original login-bound credential contract. Only `issue` returns its value. |
+
+All timestamps here are Unix seconds. `expiration` accepts
+`{"kind":"duration","seconds":3600}`, `{"kind":"at","epoch_seconds":...}`
+or `{"kind":"never"}`. A finite deadline must be between one second and
+366 days in the future. `expires_at: null` on a named grant means it has
+no deadline. A null last use means no observed authentication since this
+instance started. Only the issuer and subject that created the token can
+list or revoke it. An administrator can use `meta/console/revoke_sessions`
+to invalidate all of a principal's credentials.
+
+A malformed request or unknown scope returns `400`. A stale caller scope
+returns `409`, an invalid name or expiration `422` and capacity exhaustion
+`429`. If a create response is lost, check the list before trying again and
+revoke any credential whose value you did not receive.
+
 
 ## Mob announcements (optional)
 

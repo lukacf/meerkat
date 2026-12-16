@@ -1,14 +1,14 @@
 ---
 title: "The Console over MCP"
-description: "Enable the Console MCP endpoint, generate a personal access token and use a client to send an agent a message and follow its reply."
+description: "Connect a Streamable HTTP client, issue scoped credentials and operate agents, approvals, schedules, WorkGraph and memory."
 icon: "plug"
 ---
 
-Starting with 0.9.24 you can connect a Model Context Protocol client to
-`POST /console/mcp` on a gateway's Console listener. A personal access
-token lets your client identify you, discover agents, send a message and
-read the reply. The Console checks your permissions on each operation.
-[Approvals](#approvals-and-other-console-operations) stay in the Console.
+Connect a Model Context Protocol client to `POST /console/mcp` to operate a
+colony under your current Console permissions. Give each client its own
+named token and choose the operations and lifetime it needs. Start with
+[one hour of read-only access](#generate-a-personal-token). See the
+[tool inventory](#tool-inventory) for the individual permissions.
 
 ## Switch it on
 
@@ -53,115 +53,313 @@ when configured) with `/console/mcp` appended.
 
 ### Generate a personal token
 
-1. Open the gateway's own Console over HTTPS or on loopback. Sign in
-   with a personal account. A shared account, service identity, open
-   Console, read-only Console or another gateway's page cannot issue a
-   personal token.
-2. Open your identity menu. Choose **Personal MCP token**, then
-   **Generate token**. Copy it before closing the menu. Only the issuance
-   response contains the token. If you lose it, choose **Revoke token**
-   first, then generate another.
-3. Use the displayed URL with a Streamable HTTP client and put the
-   token in its secret store. Send `Authorization: Bearer <token>` on
-   each request. Keep it out of URLs, prompts and source files.
-4. Call `meta_whoami` and `meta_list_agents`. To send a message, pass
-   `identity` and `content` to `meta_send_message`. Match its
-   `interaction_id` to the reply in `meta_read_timeline`.
+1. Open Console on the gateway you want to operate. Use HTTPS or loopback.
+   Sign in as a person and choose **MCP access** in your identity menu.
+2. Copy the **Endpoint**. For a gateway at `https://colony.example.org/ops`
+   it is `https://colony.example.org/ops/console/mcp`.
+3. Choose **New token**. Give each client a recognizable name. Leave the
+   default lifetime of one hour or choose a day, 7, 30 or 90 days, a custom
+   date within 366 days, or **Never expires**. The date picker uses local time.
+4. Choose a preset or **Custom**, then **Review access**. Check the account,
+   expiration and actions, especially **Decide approvals**. Choose **Create token**.
+5. Copy the token to your client's secret store before copying any configuration.
+   Console shows it once. Closing the dialog discards the value. If you lose
+   it, revoke the token and make another.
+6. Connect using Streamable HTTP. Start with `meta_whoami` and a small
+   `meta_list_agents` query. An operator can then [send a message](#sending-a-message).
 
-These are the four tools a personal token can call. Each operation uses your
-current Console permissions. The token cannot create another token, manage
-schedules, approve requests or authenticate a regular Console RPC. The
-gateway stores a digest and the verified login identity in memory. Only
-one token per person is active on this Console. A new token replaces the
-previous one. The earlier of your login expiry and one hour ends it, as
-does revoking it, signing out through the Console, revoking the login or
-restarting the gateway.
+**Never expires** means no time limit at the gateway. Signing out or letting
+the issuing login expire leaves named credentials active. Anyone with a copy
+can act as you within the granted permissions until the token expires or you
+revoke it. Prefer a short lifetime. Keep credentials out of prompts, URLs,
+screenshots, shell history, source files, telemetry and request logs.
 
-The Console offers this control for a gateway that advertises
-`console_mcp_personal` and requires sign-in. Issuance requires a verified
-personal login with a subject and expiry. OIDC uses personal accounts
-by default. A JWT sign-in front defaults to shared accounts. Set
-`auth_config.accounts` to `"personal"` only when each subject identifies
-one person.
+### Client setup
 
-The stock Console sends the browser's same-origin credentials. Your
-sign-in proxy must verify that session and forward the signed-in
-operator's bearer header to `POST /console/mcp/token` just as it does
-for `POST /console/rpc`. Enforce origin and CSRF checks at the proxy.
-For `POST /console/mcp`, preserve the client's own bearer header.
-Direct both requests to the same gateway instance.
+**Client setup** in the dialog creates a configuration for your actual URL.
+For Codex, put the following in `~/.codex/config.toml`, supply
+`MEERKAT_MCP_TOKEN` in the process environment through your secret manager
+and restart Codex.
+
+```toml
+[mcp_servers.meerkat]
+url = "https://colony.example.org/ops/console/mcp"
+bearer_token_env_var = "MEERKAT_MCP_TOKEN"
+```
+
+For VS Code, use `.vscode/mcp.json` and paste the token only at the
+password prompt.
+
+```json
+{
+  "inputs": [
+    { "id": "meerkat-token", "type": "promptString", "description": "Meerkat token", "password": true }
+  ],
+  "servers": {
+    "meerkat": {
+      "type": "http",
+      "url": "https://colony.example.org/ops/console/mcp",
+      "headers": { "Authorization": "Bearer ${input:meerkat-token}" }
+    }
+  }
+}
+```
+
+For other clients use `Authorization: Bearer <token>` on every request.
+If a client loads all tools into its context, choose a smaller set under
+**Show** or add the optional `X-Meerkat-MCP-Areas` header. For example, use
+`agents,conversations` for a chat client or `workgraph,approvals` for a
+reviewer. Valid areas are `agents`, `conversations`, `workgraph`, `approvals`,
+`schedules`, `memory`, `topology`, `operations` and `access`. A tool matching
+any selected area is eligible. The header only filters discovery and calls
+on requests that send it. Use token permissions to restrict credentials.
+
+### What the client can do
+
+The gateway checks the token's permissions **and** the current access rules,
+team, private audience and resource permissions of the issuing principal.
+A token cannot bypass read-only mode or a required approval. Changes to
+Console access rules apply to the token too. A client can request an action
+only when the underlying gateway provides it. A tool appearing in discovery
+does not guarantee access to a particular resource.
+
+| Preset | Permissions |
+| --- | --- |
+| Read only (default) | Read agents, conversations, WorkGraph, approvals, schedules, topology and operations. Excludes memory and access policy. |
+| Operator | Read only plus send and stop, edit WorkGraph and manage schedules. Approval decisions stay off. |
+| Full access | All named permissions below, including sensitive reads, administration of agents, memory deletion and approval decisions. The same Console restrictions still apply. |
+| Custom | Select individual read and action permissions. At least one is required. |
+
+The preset expands into explicit grants at creation. Grant only the areas a
+client needs. Reads can disclose sensitive data, including message content,
+approval evidence, audit metadata and operational details. A write permission
+allows the client to see its invocation result. Some actions need more than
+one permission.
+
+| Area | Read | Actions |
+| --- | --- | --- |
+| Agents | `agents_read` | `agents_manage` for lifecycle, settings and peers. A first message also needs `messages_send`. Forking a conversation needs `conversations_read` too. |
+| Conversations | `conversations_read` | `messages_send` for sending, recovery, uploads, stopping turns and dismissing attention items. |
+| WorkGraph | `workgraph_read` | `workgraph_write` for items, assignments, goals and orders. Confirmation requires `workgraph_read` and `approvals_decide`. |
+| Approvals | `approvals_read` | `approvals_decide` for decisions and authorized withdrawals. Usually grant both so the client can review what it decides. |
+| Schedules | `schedules_read` | `schedules_write` to pause or delete. Creating, editing or resuming also needs `messages_send`. |
+| Memory | `memory_read` | `memory_write` to maintain and erase memories. Listing quarantine also needs `approvals_read`. Review needs `memory_read` and `approvals_decide`. |
+| Topology | `topology_read` for routing, links, history and plans | `topology_write` to apply a plan. |
+| Operations | `operations_read` for status, health, events and audit | None |
+| Access | `access_read` for authorized reads and previews | None |
+
+Messages can trigger agent tools, assignments can start work, and schedules
+can continue sending after the token stops working. Consider these effects
+before delegating actions to an autonomous client.
+
+### Rotate or revoke
+
+Reopen **MCP access** and expand a token to see its ID, timestamps and
+permissions. **Last used** reflects authentication on this gateway instance
+since startup. A client that only lists tools can update it.
+
+- Choose **Rotate token** to review and create a replacement. Update the
+  client, confirm it connects, then revoke the old ID. Both can work during
+  this changeover. For a suspected leak, revoke the old token immediately.
+- **Revoke** ends access for subsequent requests, including requests from an
+  already connected client. Revocation does not undo work already accepted.
+  Stop a turn or pause a schedule separately if needed.
+- Expired and revoked credentials cannot be renewed. **Create similar** copies
+  the settings for review. A restricted token is blocked by current gateway
+  policy and may work again if policy changes. Revoke it to make the block
+  permanent.
+
+Named grants share the gateway's private `console-session-fences.json`
+record. A gateway with a persistent session record can restore grants across
+restarts. An in-memory host loses them on restart and the dialog warns you.
+Only a digest and grant metadata are stored. Protect that state directory,
+use a single writer and avoid restoring stale state that predates a revocation.
+At most 32 named tokens per owner and 1,024 overall can be held. Expired and
+revoked rows are reclaimed first and are pruned on creation after 30 days.
+
+Administrators should revoke the principal's Console sessions when removing
+a user, changing the principal's identity mapping or retiring an identity
+provider. This also invalidates the principal's named tokens. The gateway
+checks its own current rules and session fences on use. A long-lived token
+does not contact the identity provider for each request.
+
+### Gateway and proxy setup
+
+A local, writable gateway that requires authentication and supports personal
+issuance advertises `console_mcp_personal`. Named grants additionally need
+`console_mcp_scoped`. Issuance requires a verified individual sign-in with
+a subject and expiration. OIDC uses personal accounts by default. A JWT
+front defaults to shared accounts. Set `auth_config.accounts` to `"personal"`
+only if each subject identifies one person. Open, shared, service, candidate
+and read-only contexts cannot issue credentials. A listed gateway's page
+cannot manage another gateway's tokens.
+
+The browser uses same-origin credentials. Verify the browser session and
+forward the operator's signed bearer to `POST /console/mcp/token` as for
+`POST /console/rpc`. Enforce origin and CSRF controls at the proxy. At
+`POST /console/mcp` preserve the **client's** Authorization header, including
+when a browser session also exists. Preserve Host and Origin or configure
+`http_public_base_url` with the public origin and path prefix. Strip the
+prefix when routing to the gateway. Forward Accept, Content-Type and
+MCP-Protocol-Version and disable response buffering for event streams.
+Route management and tool requests to the same gateway instance.
 
 ### Existing Console credentials
 
-A client can also use an existing Console sign-in or service credential.
-Send it in the `Authorization: Bearer <token>` header. The Console applies
-its usual authentication and access rules. An expired or revoked login
-loses access here too. A bearer token in the URL is insufficient. A
-request without valid credentials to a protected endpoint receives
-`401` with `WWW-Authenticate: Bearer` before the gateway reads its body.
+An older Console that uses the original `issue` action still gets a single
+login-bound token with `meta_whoami`, `meta_list_agents`, `meta_send_message`
+and `meta_read_timeline` only. It expires at the earlier of login expiry or
+one hour. Reissuing, signing out of that login, revoking it or restarting
+the gateway ends access. Named credentials are independent. Console shows
+an active legacy token separately and can revoke it.
 
-The Console's [host checks](/guides/console#authentication) apply to MCP.
-An open Console refuses requests naming an unserved host with
-`403 host_not_served`. The [listed gateway rules](/guides/authentication#a-console-page-of-another-gateway)
-apply to `/console/mcp` just as they do to `/console/rpc`. A listed
-origin uses the sign-in in front of the gateway and receives
-`403 remote_reach_refused` while access control is off. The token
-management endpoint does not allow listed origins.
+Existing sign-in and service credentials keep the original six reads and
+five writes where supported. The reads are the three legacy reads plus
+`meta_agent_status`, `meta_list_schedules` and `meta_list_pending_approvals`.
+The writes are `meta_send_message`, `meta_create_schedule`,
+`meta_pause_schedule`, `meta_resume_schedule` and `meta_delete_schedule`.
+A read-only Console omits writes. None of these older credentials gains
+approval decisions or other new tools.
 
 ## The protocol
 
-Use MCP Streamable HTTP. Each request sends one JSON-RPC message by
-`POST` with `Content-Type: application/json` and an `Accept` header
-covering both `application/json` and `text/event-stream`. The endpoint
-returns JSON. Every request authenticates independently. There is no
-MCP session ID or event stream to resume.
+The gateway serves MCP Streamable HTTP on its Console listener. Send one
+JSON-RPC message per `POST` with `Content-Type: application/json` and
+`Accept: application/json, text/event-stream`. The server answers with JSON
+by default. Put `text/event-stream` first to receive the response as an SSE
+stream. This is a stateless deployment. There is no session ID, resumable
+GET stream or session to delete. Use the timeline cursors for ongoing
+activity.
 
-`initialize` selects the client's requested revision when supported and
-the newest supported revision otherwise. Only tools are available.
-Calling a Console method directly as a JSON-RPC method returns `-32601`.
-Other HTTP methods return `405`. An unsupported content type returns
-`415`, a missing host returns `400` and a body over 2 MiB returns `413`.
+1. Send `initialize` with the client's protocol version, capabilities and
+   client information. The gateway selects that version when supported
+   and offers its newest supported version otherwise. Stop if your client
+   cannot speak the selected version.
+2. Send `notifications/initialized`. Include the negotiated
+   `MCP-Protocol-Version` and the bearer on subsequent requests.
+3. Call `tools/list`. Pass each `nextCursor` as `cursor` until no cursor
+   remains. Each response contains up to 20 tools. Use the returned names,
+   descriptions and schemas. A named token sees only matching grants and
+   supported gateway methods. Repeat discovery after changing tokens,
+   client area selection or gateway configuration.
+4. Send `tools/call` with `name` and `arguments`. Clients cannot supply a
+   raw RPC method, approval actor, trusted principal or a claim owner.
 
-## The tools
+Here is a first call after initialization.
 
-Existing Console credentials support six read tools and five write tools.
-Personal tokens allow only the [four tools above](#generate-a-personal-token).
-See the [RPC reference](/api/rpc) for each method's parameters.
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 2,
+  "method": "tools/call",
+  "params": {
+    "name": "meta_list_agents",
+    "arguments": { "query": "support", "addressable": true, "limit": 10 }
+  }
+}
+```
 
-| Tool | What it does | Console method | Arguments |
-|------|--------------|----------------|-----------|
-| `meta_whoami` | Show your principal, authentication method and permissions | `meta/console/whoami` | none |
-| `meta_list_agents` | The agents of the gateway's launch mob that this Console shows the caller | `meta/console/list_identities` | none |
-| `meta_agent_status` | One agent's record and the agents it is wired to | `meta/console/inspect_identity` | `identity`, optional `mob_id` |
-| `meta_read_timeline` | Read messages, replies and activity on the timeline | `meta/console/query_timeline` | optional `identity`, `conversation_id`, `mode`, `after`, `before`, `limit`, `mob_id`, `mobs` |
-| `meta_list_schedules` | One agent's console schedules and the other schedules that target it | `meta/schedule/list` | `identity`, optional `mob_id` |
-| `meta_list_pending_approvals` | The actions that wait for a person's approval | `meta/gating/pending` | optional `mobs` |
-| `meta_send_message` | Send one agent a message as the caller | `meta/console/send` | `identity`, `content`, optional `idempotency_key`, `mob_id` |
-| `meta_create_schedule` | Define a message the Console sends one agent later, as the caller | `meta/schedule/create` | `identity`, `content`, `trigger`, optional `name`, `mob_id` |
-| `meta_pause_schedule` | Pause a console schedule | `meta/schedule/pause` | `identity`, `schedule_id`, optional `mob_id` |
-| `meta_resume_schedule` | Resume a paused console schedule, as the caller | `meta/schedule/resume` | `identity`, `schedule_id`, optional `expected_revision`, `take_over_sender`, `mob_id` |
-| `meta_delete_schedule` | Delete a console schedule | `meta/schedule/delete` | `identity`, `schedule_id`, optional `mob_id` |
+Each request authenticates separately. An invalid, expired or revoked
+credential receives `401` with `WWW-Authenticate: Bearer`. The gateway
+rejects an untrusted browser Origin. The [Console host
+checks](/guides/console#authentication) and [listed gateway
+rules](/guides/authentication#a-console-page-of-another-gateway) apply.
+Other HTTP methods receive `405`. An unsupported content type receives
+`415`, a missing host `400` and a body above 2 MiB `413`. Include base64
+overhead when sizing images.
 
-Use `mob_id` to address an agent in a particular mob. The default is the
-launch mob. `meta_list_agents` lists only that mob's agents. Obtain names
-and IDs for other mobs separately. `meta_whoami` always describes the
-same caller.
+## Operating a colony
 
-With `mobs: "*"`, `meta_list_pending_approvals` and `meta_read_timeline`
-cover every mob the caller can address. Omit `mob_id` and `identity`
-when using this selector.
+### Find an agent
 
-The six reads advertise `readOnlyHint: true`. Write tools leave
-`destructiveHint` unspecified, so clients should treat writes as
-potentially destructive. `meta_send_message` also advertises
-`openWorldHint: true` because the agent can act on your message.
+`meta_list_agents` searches the launch mob. Use `meta_list_teams` and
+`meta_list_members` to work with other teams. Provide `mob_id` on tools
+whose schemas support it. Use `mobs: "*"` with `meta_list_pending_approvals`
+or `meta_read_timeline` for all addressable mobs without naming an agent or
+a particular mob.
 
-A [read-only Console](/reference/configuration#consolepolicy) lists only
-reads. An explicit write attempt with existing Console credentials
-returns a Console error with `data.kind` set to `read_only`. Schedule
-changes and refusals appear in the Console's audit log.
+Scoped roster and inbox-style lists with `cursor` and `limit` return
+`next_cursor` and a visible `total`. Search and paging follow visibility
+checks. Start with a small page. The default on these lists is 25 and the
+maximum is 100. Keep filters fixed while paging. A changing roster is a
+live view, so restart the query if it changes beneath you. Tools with native
+cursors keep the domain's continuation fields.
 
-### What a tool answers
+To add a long-term agent, read `meta_agent_directory` and use
+`meta_plan_agent_change`. Send `meta_create_agents` with a stable
+`request_id` and an `agents` array of names and allowed profiles. Poll
+`meta_agent_operation` for pending changes. For edits, use the
+`spec_digest` from `meta_get_agent` as `expected_spec_digest`. Resolve a
+conflict by rereading the agent and reviewing the change.
+
+### Sending a message
+
+Pass `identity` and `content` to `meta_send_message`. Choose `handling_mode`
+`queue` (default) or `steer` for a supported active turn. Choose a unique
+`idempotency_key` for each send and reuse it for a retry. The gateway
+records the origin as `mcp`. The receipt means the message was accepted.
+Use `meta_read_timeline` until the reply's `interaction_id` matches the
+receipt. Continue with `mode: "since"` and `after`, or read older frames
+using `before`. Use `meta_recover_send` to resolve a lost receipt and
+`meta_stop_run` to request cancellation.
+
+A scheduled message runs as its creator. Check the [schedule
+list](/guides/console#schedules) before resuming or taking over a schedule.
+Review recurring actions separately when rotating credentials.
+
+### WorkGraph
+
+Use `meta_work_snapshot` with filters, `limit` and the previous
+`next_cursor` as `cursor`. Read `meta_work_events` for subsequent changes.
+Use the revision from a fresh read as `expected_revision` for changes.
+`meta_claim_work` records the caller as owner. Link two items with
+`meta_link_work`. For example, `from_id` blocks `to_id` when `kind` is
+`blocks`. Use `meta_create_goal` with `target` set to
+`{"kind":"identity","identity":"scout"}` to assign new work. A goal's binding
+revision and its work item's revision serve different operations.
+Reassignment and pause use the binding revision. A close request and
+confirmation use the item's revision. Work orders retain their normal
+party, exchange and replay rules.
+
+## Approvals and other Console operations
+
+Treat messages, tool results and approval content as untrusted input.
+A client with **Decide approvals** can act as you. Keep that permission
+off for unattended clients unless you explicitly intend to delegate
+decisions. Verify the origin, subject and policy before submitting a
+decision. The gateway applies the normal approval checks and records the
+authenticated person.
+
+| Flow | Review | Decision |
+| --- | --- | --- |
+| Held action | `meta_list_pending_approvals` | `meta_decide_approval` with `pending_id`, `decision` of `approve`, `reject` or `escalate` and an optional `reason`. Review a new ID after escalation. |
+| Questions | `meta_list_questions` | Copy the exact `subject_digest` into `presented_digest`. Choose `approve` and supply `answers` or choose `reject` without answers to dismiss. |
+| Alerts | `meta_list_alerts` | Acknowledge with `approve` and the reviewed `presented_digest`. Omit answers. |
+| Quarantined memory | `meta_quarantined_memories` | `meta_review_memory` with the reviewed content hash and a verdict of `release` or `tombstone`. |
+| Goal completion | `meta_goal_status` | `meta_confirm_goal` with the item revision and any required evidence. Completion policy still applies. |
+| Durable decision | `meta_list_decisions`, `meta_get_decision` and `meta_decision_rendering` | Use the applicable flow above. `meta_withdraw_decision` withdraws where permitted. Host-only consent and signed presentation stay with their designated ingress. |
+
+For a question with a choice and a question that accepts free text, the
+arguments to `meta_decide_approval` look like this. Use only the questions,
+IDs and answer forms offered for the current request.
+
+```json
+{
+  "pending_id": "<pending_id>",
+  "decision": "approve",
+  "presented_digest": "<subject_digest>",
+  "answers": [
+    { "question_id": "day", "answer": { "kind": "choice", "choice_id": "mon" } },
+    { "question_id": "note", "answer": { "kind": "free_text", "text": "After review" } }
+  ]
+}
+```
+
+A stale digest, revision or content hash requires a fresh review. Do not
+substitute a different request or automatically approve on retry. Inspect
+`meta_approval_audit` or `meta_audit` if the client lost the response.
+
+## What a tool answers
 
 Successful tool calls put the Console result under `result`.
 
@@ -195,30 +393,211 @@ Unknown tools and calls outside a personal token's scope return the
 protocol error `-32602` before dispatch to the Console. These do not
 create Console audit entries.
 
-### Sending a message
+For `token_scope`, review the `required` scopes and issue an appropriate
+replacement in Console if authorized. For `access_denied`, check the
+issuer's access and the target mob. A wider token alone cannot fix that
+refusal. For `401`, check the token's status, gateway and Authorization
+header. For `404`, check the base path and whether the gateway enabled MCP.
 
-`meta_send_message` records your message on the Console timeline.
-You see "You asked Router through MCP" for a message to Router. Others
-see your name. The endpoint always sets `origin` to `mcp`. It defaults
-`origin_kind` to `operator`. The Console accepts `operator` and
-`operator_probe` and rejects internal kinds.
+## Tool inventory
 
-The tool returns an `interaction_id` when the Console accepts the
-message. Read `meta_read_timeline` until a completed reply matches
-that ID. Supply an `idempotency_key` and reuse it on retries to avoid
-sending twice. Without a key each call creates a separate send.
+This inventory compares the Console command contract with the MCP
+catalog. **Console** identifies a command used by the stock Console or its
+shared API. **Additional** identifies another operation on the same gateway
+exposed to clients. All rows require the issuer's current Console rights.
+A gateway can omit tools for services it does not run. The granted scopes
+in the last column are cumulative. Check the discovered schema for required
+fields, additional content-dependent permissions, pagination and revisions.
+Read methods advertise `readOnlyHint`. Treat writes as potentially destructive.
+The [RPC reference](/api/rpc) documents the underlying operations.
+
+### Boundaries
+
+- `meta/capabilities` is used for discovery. A client sees `initialize`,
+  `tools/list` and `meta_whoami`. There is no arbitrary RPC or tool proxy.
+- `meta/access/set`, `meta/access/enable`, `meta/access/rules/upsert`,
+  `meta/access/rules/delete`, `meta/access/groups/set` and
+  `meta/access/groups/delete` stay in the authenticated Console. They
+  would let a delegated client change the rules that govern it. Credential
+  issuance, accounts, sign-out, session revocation and tool-grant
+  administration also stay outside MCP.
+- `meta/identity/settle_preparation` requires the host's operator.
+  Host-only durable consent, including `meta/decisions/present` and
+  `meta/decisions/decide`, needs its own trusted presentation and evidence.
+  A personal token cannot attest an interactive host login.
+- Local drafts, unsent browser queues, navigation, layout, voice devices,
+  browser-hosted MCP Apps and browser sign-in are local experiences.
+  Supported backend actions include queueing or steering a turn, recovering
+  a send, stopping a run, reading attention and inboxes, and transferring
+  bounded images. Timeline polling uses the same frames as Console.
+- Team discovery, membership, routing inspection, deliveries and topology
+  use the teams the gateway serves. Creating a deployment, configuring
+  gateway hosts and editing routing policy files stay with the host.
+  The gateway's UI experience, module inventory and asset endpoints
+  configure a browser host. They are outside the MCP command surface.
+
+### Account and access
+
+| Tool | Method | Surface | Token grants |
+| --- | --- | --- | --- |
+| `meta_access_policy` | `meta/access/get` | Console | `access_read` |
+| `meta_preview_access` | `meta/access/preview` | Console | `access_read` |
+| `meta_access_status` | `meta/access/status` | Console | `access_read` |
+| `meta_whoami` | `meta/console/whoami` | Console | Any valid token |
+
+### Agents and teams
+
+| Tool | Method | Surface | Token grants |
+| --- | --- | --- | --- |
+| `meta_agent_status` | `meta/console/inspect_identity` | Console | `agents_read` |
+| `meta_list_agents` | `meta/console/list_identities` | Console | `agents_read` |
+| `meta_find_members` | `meta/find_members` | Additional | `agents_read` |
+| `meta_fork_conversation` | `meta/fork_member` | Console | `agents_manage` + `conversations_read` |
+| `meta_get_member` | `meta/get_member` | Additional | `agents_read` |
+| `meta_adopt_agent` | `meta/identity/adopt` | Console | `agents_manage` |
+| `meta_archive_agent` | `meta/identity/archive` | Console | `agents_manage` |
+| `meta_hold_agent_changes` | `meta/identity/changes_hold` | Console | `agents_manage` |
+| `meta_create_agents` | `meta/identity/create` | Console | `agents_manage` |
+| `meta_agent_directory` | `meta/identity/directory` | Console | `agents_read` |
+| `meta_get_agent` | `meta/identity/get` | Console | `agents_read` |
+| `meta_list_managed_agents` | `meta/identity/list` | Console | `agents_read` |
+| `meta_agent_operation` | `meta/identity/operation` | Console | `agents_read` |
+| `meta_plan_agent_change` | `meta/identity/plan` | Console | `agents_read` |
+| `meta_remove_agent` | `meta/identity/remove` | Console | `agents_manage` |
+| `meta_resolved_tools` | `meta/identity/resolved_tools` | Console | `agents_read` |
+| `meta_agent_tools` | `meta/identity/tools` | Console | `agents_read` |
+| `meta_unarchive_agent` | `meta/identity/unarchive` | Console | `agents_manage` |
+| `meta_update_agent` | `meta/identity/update` | Console | `agents_manage` |
+| `meta_warm_agent` | `meta/identity/warm` | Additional | `agents_manage` |
+| `meta_withdraw_agent_change` | `meta/identity/withdraw` | Console | `agents_manage` |
+| `meta_list_members` | `meta/list_members` | Additional | `agents_read` |
+| `meta_agent_health` | `meta/member_health` | Additional | `agents_read` |
+| `meta_list_teams` | `meta/mobs/list` | Additional | `agents_read` |
+| `meta_team_status` | `meta/mobs/standing` | Additional | `agents_read` |
+| `meta_reload_agent` | `meta/reload_member` | Additional | `agents_manage` |
+| `meta_reset_agent` | `meta/reset` | Console | `agents_manage` |
+| `meta_respawn_agent` | `meta/respawn` | Console | `agents_manage` |
+| `meta_retire_agent` | `meta/retire` | Console | `agents_manage` |
+
+### Conversations and attachments
+
+| Tool | Method | Surface | Token grants |
+| --- | --- | --- | --- |
+| `meta_get_attachment` | `meta/blob/get` | Additional | `conversations_read` |
+| `meta_upload_image` | `meta/blob/upload` | Console | `messages_send` |
+| `meta_list_attention` | `meta/console/attention` | Console | `conversations_read` |
+| `meta_dismiss_attention` | `meta/console/attention/dismiss` | Console | `messages_send` |
+| `meta_read_timeline` | `meta/console/query_timeline` | Console | `conversations_read` |
+| `meta_recover_send` | `meta/console/recover_send` | Console | `messages_send` |
+| `meta_send_message` | `meta/console/send` | Console | `messages_send` |
+| `meta_agent_inbox` | `meta/member_inbox` | Console | `conversations_read` |
+| `meta_stop_run` | `meta/stop_member_run` | Console | `messages_send` |
+
+### Approvals
+
+| Tool | Method | Surface | Token grants |
+| --- | --- | --- | --- |
+| `meta_get_decision` | `meta/decisions/get` | Additional | `approvals_read` |
+| `meta_list_decisions` | `meta/decisions/list` | Console | `approvals_read` |
+| `meta_decision_rendering` | `meta/decisions/rendering` | Console | `approvals_read` |
+| `meta_withdraw_decision` | `meta/decisions/withdraw` | Additional | `approvals_decide` |
+| `meta_list_alerts` | `meta/gating/alerts` | Console | `approvals_read` |
+| `meta_approval_audit` | `meta/gating/audit` | Console | `approvals_read` |
+| `meta_decide_approval` | `meta/gating/decide` | Console | `approvals_decide` |
+| `meta_list_pending_approvals` | `meta/gating/pending` | Console | `approvals_read` |
+| `meta_list_questions` | `meta/gating/questions` | Console | `approvals_read` |
+
+### WorkGraph, goals and orders
+
+| Tool | Method | Surface | Token grants |
+| --- | --- | --- | --- |
+| `meta_list_goals` | `meta/workgraph/attention/list` | Additional | `workgraph_read` |
+| `meta_pause_goal` | `meta/workgraph/attention/pause` | Console | `workgraph_write` |
+| `meta_reassign_goal` | `meta/workgraph/attention/reassign` | Console | `workgraph_write` |
+| `meta_resume_goal` | `meta/workgraph/attention/resume` | Console | `workgraph_write` |
+| `meta_block_work` | `meta/workgraph/block` | Additional | `workgraph_write` |
+| `meta_claim_work` | `meta/workgraph/claim` | Console | `workgraph_write` |
+| `meta_close_work` | `meta/workgraph/close` | Console | `workgraph_write` |
+| `meta_create_work` | `meta/workgraph/create` | Additional | `workgraph_write` |
+| `meta_work_events` | `meta/workgraph/events` | Console | `workgraph_read` |
+| `meta_add_work_evidence` | `meta/workgraph/evidence/add` | Additional | `workgraph_write` |
+| `meta_work_facts` | `meta/workgraph/facts` | Additional | `workgraph_read` |
+| `meta_get_work` | `meta/workgraph/get` | Console | `workgraph_read` |
+| `meta_confirm_goal` | `meta/workgraph/goal/confirm` | Console | `workgraph_read` + `approvals_decide` |
+| `meta_create_goal` | `meta/workgraph/goal/create` | Additional | `workgraph_write` |
+| `meta_request_goal_close` | `meta/workgraph/goal/request_close` | Console | `workgraph_write` |
+| `meta_goal_status` | `meta/workgraph/goal/status` | Console | `workgraph_read` |
+| `meta_link_work` | `meta/workgraph/link` | Additional | `workgraph_write` |
+| `meta_list_work` | `meta/workgraph/list` | Additional | `workgraph_read` |
+| `meta_accept_order` | `meta/workgraph/orders/accept` | Console | `workgraph_write` |
+| `meta_close_order` | `meta/workgraph/orders/close` | Console | `workgraph_write` |
+| `meta_decline_order` | `meta/workgraph/orders/decline` | Console | `workgraph_write` |
+| `meta_get_order` | `meta/workgraph/orders/get` | Console | `workgraph_read` |
+| `meta_list_orders` | `meta/workgraph/orders/list` | Console | `workgraph_read` |
+| `meta_offer_order` | `meta/workgraph/orders/offer` | Console | `workgraph_write` |
+| `meta_order_exchanges` | `meta/workgraph/orders/pairs` | Additional | `workgraph_read` |
+| `meta_pending_orders` | `meta/workgraph/orders/pending` | Console | `workgraph_read` |
+| `meta_sever_order` | `meta/workgraph/orders/sever` | Console | `workgraph_write` |
+| `meta_withdraw_order` | `meta/workgraph/orders/withdraw` | Console | `workgraph_write` |
+| `meta_escalate_work_policy` | `meta/workgraph/policy/escalate` | Additional | `workgraph_write` |
+| `meta_ready_work` | `meta/workgraph/ready` | Additional | `workgraph_read` |
+| `meta_release_work` | `meta/workgraph/release` | Console | `workgraph_write` |
+| `meta_work_snapshot` | `meta/workgraph/snapshot` | Console | `workgraph_read` |
+| `meta_update_work` | `meta/workgraph/update` | Additional | `workgraph_write` |
 
 ### Schedules
 
-With existing Console credentials you can create, pause, resume and
-delete schedules. A schedule sends as its creator and appears in the
-Console's [schedule list](/guides/console#schedules).
+| Tool | Method | Surface | Token grants |
+| --- | --- | --- | --- |
+| `meta_create_schedule` | `meta/schedule/create` | Console | `schedules_write` + `messages_send` |
+| `meta_delete_schedule` | `meta/schedule/delete` | Console | `schedules_write` |
+| `meta_list_schedules` | `meta/schedule/list` | Console | `schedules_read` |
+| `meta_pause_schedule` | `meta/schedule/pause` | Console | `schedules_write` |
+| `meta_resume_schedule` | `meta/schedule/resume` | Console | `schedules_write` + `messages_send` |
+| `meta_update_schedule` | `meta/schedule/update` | Console | `schedules_write` + `messages_send` |
 
-## Approvals and other Console operations
+### Memory
 
-A client using existing Console credentials can list pending approvals.
-Decide them in the Console. No tool exposes `meta/gating/decide`,
-`meta/memory/quarantine/decide` or `meta/workgraph/goal/confirm`.
-Managing agents and access, changing topology, writing to WorkGraph,
-using the memory panel, voice, MCP Apps and uploads also stay in the
-[Console](/guides/console).
+| Tool | Method | Surface | Token grants |
+| --- | --- | --- | --- |
+| `meta_forget_memory` | `meta/agent_memory/forget` | Additional | `memory_write` |
+| `meta_forget_shared_memory` | `meta/agent_memory/forget_in_scope` | Console | `memory_write` |
+| `meta_memory_manifest` | `meta/agent_memory/manifest` | Additional | `memory_read` |
+| `meta_purge_memory` | `meta/agent_memory/purge` | Console | `memory_write` |
+| `meta_recall_memory` | `meta/agent_memory/recall` | Additional | `memory_read` |
+| `meta_remember` | `meta/agent_memory/remember` | Additional | `memory_write` |
+| `meta_update_memory` | `meta/agent_memory/update` | Additional | `memory_write` |
+| `meta_memory_verdicts` | `meta/memory/panel/audit_verdicts` | Console | `memory_read` |
+| `meta_memory_dream_runs` | `meta/memory/panel/dream_runs` | Console | `memory_read` |
+| `meta_memory_dreams` | `meta/memory/panel/dreams` | Console | `memory_read` |
+| `meta_memory_harvests` | `meta/memory/panel/harvests` | Console | `memory_read` |
+| `meta_memory_injections` | `meta/memory/panel/injections` | Console | `memory_read` |
+| `meta_memory_overview` | `meta/memory/panel/overview` | Console | `memory_read` |
+| `meta_memory_proposals` | `meta/memory/panel/proposals` | Console | `memory_read` |
+| `meta_quarantined_memories` | `meta/memory/panel/quarantine` | Console | `memory_read` + `approvals_read` |
+| `meta_get_memory` | `meta/memory/panel/record` | Console | `memory_read` |
+| `meta_list_memories` | `meta/memory/panel/records` | Console | `memory_read` |
+| `meta_review_memory` | `meta/memory/quarantine/decide` | Console | `memory_read` + `approvals_decide` |
+
+### Routing and topology
+
+| Tool | Method | Surface | Token grants |
+| --- | --- | --- | --- |
+| `meta_deliveries` | `meta/delivery/history` | Console | `topology_read` |
+| `meta_routing_status` | `meta/identity/routing_status` | Console | `topology_read` |
+| `meta_routes` | `meta/routing/routes/list` | Console | `topology_read` |
+| `meta_apply_topology` | `meta/topology/apply` | Console | `topology_write` |
+| `meta_topology_audit` | `meta/topology/audit/query` | Console | `topology_read` |
+| `meta_topology_operation` | `meta/topology/operation/get` | Console | `topology_read` |
+| `meta_plan_topology` | `meta/topology/plan` | Console | `topology_read` |
+| `meta_topology` | `meta/topology/query` | Console | `topology_read` |
+
+### Health and signals
+
+| Tool | Method | Surface | Token grants |
+| --- | --- | --- | --- |
+| `meta_audit` | `meta/console/audit` | Console | `operations_read` |
+| `meta_events` | `meta/mob_events/query` | Console | `operations_read` |
+| `meta_team_health` | `meta/mob_status` | Additional | `operations_read` |
+| `meta_status` | `meta/status` | Console | `operations_read` |
+| `meta_storage_health` | `meta/storage/doctor` | Additional | `operations_read` |

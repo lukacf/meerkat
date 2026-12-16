@@ -276,6 +276,15 @@ in a URL alone are refused. On an authenticated Console a request without a
 caller receives `401` with `WWW-Authenticate: Bearer`. See
 [The Console over MCP](/guides/console-mcp#credentials).
 
+Named personal grants are independent of login lifetime and survive
+sign-out. They authorize only `POST /console/mcp`. The same principal's
+current gateway policy, resource permissions and private audiences apply
+on every operation. Store the gateway's session file privately. It contains
+digests and the identity and permission metadata used to restore grants.
+When retiring an identity, revoke its Console sessions even if the upstream
+identity provider has already disabled sign-in. A named grant can have no
+expiration. An older login-bound token still ends with its issuing login.
+
 ### Service identity
 
 Service accounts use the `ServiceIdentity` provider with emails prefixed by `svc:`:
@@ -460,7 +469,8 @@ controller, a console caller revokes only their own sessions: naming
 another principal is refused (`-32030`, `access_denied`) and fences no one.
 On the console route `principal` may be left out, an access admin's
 request included: the request then revokes the caller's own sessions. A
-revocation also stops the console schedules its principal defined before
+revocation invalidates the principal's named MCP tokens, including those
+without an expiration. It also stops the console schedules the principal defined before
 it: their sends are refused from then on (see
 [Console schedules](/api/rpc#console-schedules-console)). The
 principal is matched exactly as the token names it, case included, as the

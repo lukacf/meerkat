@@ -12,8 +12,13 @@
 
 mod recovery;
 pub use recovery::RecoveryError;
+mod snapshots;
+pub use snapshots::{SnapshotCatalog, SnapshotScope};
 mod requirements;
-pub use requirements::{PlanError, ReadIntent, ReadPlan, ReadResolver, valid_member_identity};
+use requirements::Object;
+pub use requirements::{
+    PlanError, ReadIntent, ReadPlan, ReadRequirement, ReadResolver, valid_member_identity,
+};
 
 pub use crate::binding::ServiceAccess;
 use async_trait::async_trait;
@@ -35,6 +40,16 @@ use uuid::Uuid;
 
 const REQUEST: &str = "tools_request";
 const STATUS: &str = "tools_status";
+
+fn valid_tool_name(name: &str) -> bool {
+    !matches!(
+        name,
+        REQUEST | STATUS | TOOL_CATALOG_LOAD_NAME | TOOL_CATALOG_SEARCH_NAME
+    ) && (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+}
 
 /// A trusted host leaf bound to exactly one account, operation and resource.
 ///
@@ -295,15 +310,7 @@ impl EmbeddedConnect {
             let definition = Arc::new(owner.definition());
             let name = definition.name.as_str();
             if !definition.audience.allows_model()
-                || matches!(
-                    name,
-                    REQUEST | STATUS | TOOL_CATALOG_LOAD_NAME | TOOL_CATALOG_SEARCH_NAME
-                )
-                || name.is_empty()
-                || name.len() > 64
-                || !name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+                || !valid_tool_name(name)
                 || names.insert(name.to_owned(), scope.clone()).is_some()
                 || entries.contains_key(&scope)
             {
@@ -509,7 +516,9 @@ impl AgentToolDispatcher for EmbeddedConnect {
         let invalid = |_| ToolError::invalid_arguments(call.name, "invalid request fields");
         let result = match call.name {
             REQUEST => {
-                let scope = call.parse_args::<ServiceAccess>().map_err(invalid)?;
+                let Object(scope) = call
+                    .parse_args::<Object<ServiceAccess>>()
+                    .map_err(invalid)?;
                 let entry = self
                     .entries
                     .get(&scope)
@@ -535,7 +544,7 @@ impl AgentToolDispatcher for EmbeddedConnect {
                 entry.report(proposal.ok_or_else(denied)?)
             }
             STATUS => {
-                let query = call.parse_args::<StatusQuery>().map_err(invalid)?;
+                let Object(query) = call.parse_args::<Object<StatusQuery>>().map_err(invalid)?;
                 let entered = context.enter_reviewed_effect(call, None)?;
                 self.entries
                     .values()

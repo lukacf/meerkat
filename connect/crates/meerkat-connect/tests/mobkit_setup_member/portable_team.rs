@@ -4,12 +4,11 @@
 
 use super::*;
 use meerkat_connect::{
-    embedded::{PendingRead, PreparedRead, ReadIntent, ReadResolver, ReviewDecision},
+    embedded::{Id, PendingRead, ReviewDecision, ServiceAccess, SnapshotCatalog, SnapshotScope},
     meta::ReadPlanHook,
     portable::PortableTeam,
 };
-use meerkat_core::{SessionId, ToolDef, ToolDispatchContext};
-use std::path::Path;
+use std::{num::NonZeroU64, path::Path};
 
 const TEAM: &[u8] = include_bytes!("../fixtures/portable/team.json");
 const PROJECT: &str = "launch-brief";
@@ -18,82 +17,52 @@ const ASK: &str = "Check the launch channel and request the decision document.";
 const AGAIN: &str = "Request the decision document again.";
 const FINISH: &str = "Complete the brief using the approved document.";
 
-#[derive(Clone, Default)]
-struct Account {
-    reads: Arc<Mutex<Vec<&'static str>>>,
-}
-
-impl ReadResolver for Account {
-    fn required(&self, intent: ReadIntent<'_>) -> Option<Arc<dyn PreparedRead>> {
-        assert_eq!(intent.project.as_str(), PROJECT);
-        assert_eq!(intent.member.as_str(), MEMBER);
-        assert_eq!(intent.access.operation.as_str(), "messages.history");
-        assert_eq!(intent.access.resource.as_str(), "launch-channel");
-        assert_eq!(intent.purpose.as_str(), "weekly-summary");
-        Some(Arc::new(Read {
-            account: self.clone(),
-            session: intent.session.clone(),
-            name: "launch_history",
-        }))
-    }
-
-    fn operator_reviewed(&self, intent: ReadIntent<'_>) -> Option<Arc<dyn PreparedRead>> {
-        assert_eq!(intent.project.as_str(), PROJECT);
-        assert_eq!(intent.member.as_str(), MEMBER);
-        assert_eq!(intent.access.operation.as_str(), "documents.read");
-        assert_eq!(intent.access.resource.as_str(), "project-documents");
-        assert_eq!(intent.purpose.as_str(), "decision-context");
-        Some(Arc::new(Read {
-            account: self.clone(),
-            session: intent.session.clone(),
-            name: "launch_decision",
-        }))
-    }
-}
-
-struct Read {
-    account: Account,
-    session: SessionId,
-    name: &'static str,
-}
-
-#[async_trait]
-impl PreparedRead for Read {
-    fn definition(&self) -> ToolDef {
-        ToolDef::new(
-            self.name,
-            "Read this launch record",
-            json!({
-                "type":"object", "properties":{}, "additionalProperties":false
-            }),
+// The destination selects these records independently of the exported team.
+// This single-user host checks that the runtime enforces read-only execution.
+fn destination() -> (SnapshotCatalog, SnapshotScope) {
+    let mut catalog = SnapshotCatalog::default();
+    let scope = |operation: &str, resource: &str, purpose: &str, operator_reviewed| SnapshotScope {
+        project: Id::new(PROJECT).unwrap(),
+        member: Id::new(MEMBER).unwrap(),
+        access: ServiceAccess {
+            operation: Id::new(operation).unwrap(),
+            resource: Id::new(resource).unwrap(),
+        },
+        purpose: Id::new(purpose).unwrap(),
+        operator_reviewed,
+    };
+    catalog
+        .insert(
+            scope(
+                "messages.history",
+                "launch-channel",
+                "weekly-summary",
+                false,
+            ),
+            "launch_history",
+            "Read the launch channel",
+            NonZeroU64::new(3).unwrap(),
+            json!({"message":"See the launch decision."}),
+            |context| context.read_only_execution_required(),
         )
-    }
-
-    fn current_revision(&self) -> Option<u64> {
-        Some(7)
-    }
-
-    fn permits(&self, context: &ToolDispatchContext) -> bool {
-        context.origin_session_id() == Some(&self.session)
-    }
-
-    async fn read(
-        &self,
-        revision: u64,
-        call: ToolCallView<'_>,
-        context: &ToolDispatchContext,
-    ) -> Result<Value, ToolError> {
-        assert!(self.permits(context) && context.read_only_execution_required());
-        assert_eq!(revision, 7);
-        assert_eq!(call.name, self.name);
-        assert_eq!(call.parse_args::<Value>().unwrap(), json!({}));
-        self.account.reads.lock().unwrap().push(self.name);
-        Ok(match call.name {
-            "launch_history" => json!({"message":"See the launch decision."}),
-            "launch_decision" => json!({"day":"Friday"}),
-            _ => unreachable!(),
-        })
-    }
+        .unwrap();
+    let document = scope(
+        "documents.read",
+        "project-documents",
+        "decision-context",
+        true,
+    );
+    catalog
+        .insert(
+            document.clone(),
+            "launch_decision",
+            "Read the launch decision",
+            NonZeroU64::new(7).unwrap(),
+            json!({"day":"Friday"}),
+            |context| context.read_only_execution_required(),
+        )
+        .unwrap();
+    (catalog, document)
 }
 
 struct Model;
@@ -174,7 +143,14 @@ impl LlmClient for Model {
 async fn run_host(directory: &Path, previous: Option<PendingRead>) -> PendingRead {
     let team = PortableTeam::parse(PROJECT, TEAM).unwrap();
     assert!(team.edges.is_empty());
-    let account = Arc::new(Account::default());
+    let (catalog, document) = destination();
+    assert!(
+        team.plan
+            .requirements()
+            .unwrap()
+            .all(|row| catalog.contains(&row))
+    );
+    let account = Arc::new(catalog);
     let observed = Arc::new(Mutex::new(None));
     let seen = observed.clone();
     let hook = ReadPlanHook::new(
@@ -239,9 +215,12 @@ async fn run_host(directory: &Path, previous: Option<PendingRead>) -> PendingRea
         assert!(!leaf.settle_review(&stale, decision));
         assert!(leaf.settle_review(&pending, decision));
         turn(FINISH).await;
-        assert_eq!(*account.reads.lock().unwrap(), ["launch_decision"]);
-    } else {
-        assert_eq!(*account.reads.lock().unwrap(), ["launch_history"]);
+        assert!(account.revoke(&document));
+        assert!(
+            leaf.tools()
+                .iter()
+                .all(|tool| tool.name != "launch_decision")
+        );
     }
     drop(leaf);
     drop(identities);

@@ -112,6 +112,58 @@ old acknowledgment. Durable reviews and recovery remain with the host.
 [Example declaration](../meerkat-toolkit/tests/data/launch-brief.json) ·
 [Host and decision tests](../meerkat-toolkit/tests/embedded_catalog.rs)
 
+### Supply a host-owned record
+
+If the host already has a reviewed excerpt of a document or channel,
+`SnapshotCatalog` implements `ReadResolver` for that data. It accepts only
+zero-argument reads. No path, query, network address or account can be
+selected through a tool call. Supply only the content the member may see.
+
+```rust
+use meerkat_connect::embedded::{Id, ServiceAccess, SnapshotCatalog, SnapshotScope};
+use meerkat_core::ToolDispatchContext;
+use std::num::NonZeroU64;
+
+fn destination(
+    excerpt: serde_json::Value,
+    revision: NonZeroU64,
+    eligible: impl Fn(&ToolDispatchContext) -> bool + Send + Sync + 'static,
+) -> Result<(SnapshotCatalog, SnapshotScope), Box<dyn std::error::Error>> {
+    let mut catalog = SnapshotCatalog::default();
+    let document = SnapshotScope {
+        project: Id::new("launch-brief")?,
+        member: Id::new("researcher:main")?,
+        access: ServiceAccess {
+            operation: Id::new("documents.read")?,
+            resource: Id::new("project-documents")?,
+        },
+        purpose: Id::new("decision-context")?,
+        operator_reviewed: true,
+    };
+    catalog.insert(document.clone(), "launch_decision", "Read the launch decision",
+        revision, excerpt, eligible)?;
+    Ok((catalog, document))
+}
+```
+
+The host supplies the scope from its own policy. Before starting a session,
+iterate `team.plan.requirements()?` and report rows for which
+`catalog.contains(&row)` is false. The example above still lacks the
+startup channel. Register that excerpt separately with `operator_reviewed:
+false` only if the host authorizes startup access. Inventory matching alone
+does not imply readiness. The runtime still checks names, caller eligibility
+and any required operator decision.
+
+Wrap the catalog in an `Arc` and pass a clone to `ReadPlanHook::new`. Keep
+the original handle. Calling `catalog.revoke(&document)` permanently withdraws
+the record from all its sessions. Revocation cannot retract an entered read
+or prior transcript. Fence older builds and use a new catalog with a new
+revision when replacing data or authority. Use a custom `PreparedRead` for
+a live query against a changing service.
+
+The [portable team test](tests/mobkit_setup_member/portable_team.rs) supplies
+both records, restarts Meta, settles a fresh review and withdraws the document.
+
 ### Recover delayed decisions
 
 A host can opt into persistence on a freshly resolved plan. Pass an approved

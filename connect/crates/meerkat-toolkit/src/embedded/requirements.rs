@@ -40,7 +40,7 @@ pub fn valid_member_identity(s: &str) -> bool {
 
 // Serde's default struct decoder accepts positional arrays too. The JSON
 // contract requires objects, including each row, with unique field names.
-struct Object<T>(T);
+pub(super) struct Object<T>(pub(super) T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -49,7 +49,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
             type Value = Object<T>;
 
             fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a requirements object")
+                f.write_str("a JSON object")
             }
 
             fn visit_map<M: serde::de::MapAccess<'de>>(
@@ -101,6 +101,18 @@ fn review<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     } else {
         Err(serde::de::Error::custom("operator review required"))
     }
+}
+
+/// A declared read for host preflight. Inspection leaves live bindings unchecked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReadRequirement<'a> {
+    pub project: &'a Id,
+    pub member: &'a Id,
+    pub access: &'a ServiceAccess,
+    pub purpose: &'a Id,
+    /// True for requests that require operator review, false for startup
+    /// prerequisites. This flag conveys no approval.
+    pub operator_reviewed: bool,
 }
 
 /// The complete scope of a read for the host to match against its own policy.
@@ -234,6 +246,24 @@ impl ReadPlan {
     /// Exact identities with declarations, for matching against a trusted roster.
     pub fn members(&self) -> impl Iterator<Item = &str> {
         self.members.keys().map(Id::as_str)
+    }
+
+    /// Inspect the whole plan before creating sessions, ordered by member,
+    /// operation and resource. Reject any non-read before yielding a row.
+    /// Hosts must still resolve each session with [`Self::for_member`].
+    pub fn requirements(&self) -> Result<impl Iterator<Item = ReadRequirement<'_>>, PlanError> {
+        self.validate_reads()?;
+        Ok(self.members.iter().flat_map(move |(member, rows)| {
+            rows.scopes
+                .iter()
+                .map(move |(access, row)| ReadRequirement {
+                    project: &self.project,
+                    member,
+                    access,
+                    purpose: &row.purpose,
+                    operator_reviewed: row.requestable,
+                })
+        }))
     }
 
     /// Check the entire declaration before starting a read-only team.

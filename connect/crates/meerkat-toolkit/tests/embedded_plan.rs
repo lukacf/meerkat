@@ -6,7 +6,7 @@ use meerkat_core::{
     AgentToolDispatcher, SessionId, ToolCallView, ToolDef, ToolDispatchContext, ToolError,
 };
 use meerkat_toolkit::embedded::{
-    EmbeddedConnect, PlanError, PreparedRead, ReadIntent, ReadPlan, ReadResolver,
+    EmbeddedConnect, PlanError, PreparedRead, ReadIntent, ReadPlan, ReadRequirement, ReadResolver,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -63,6 +63,47 @@ impl ReadResolver for Host {
 
     fn operator_reviewed(&self, _: ReadIntent<'_>) -> Option<Arc<dyn PreparedRead>> {
         panic!("do not resolve another member's requests")
+    }
+}
+
+#[test]
+fn preflight_preserves_exact_scopes_in_member_operation_resource_order() {
+    let mut doc = example();
+    let mut second = doc["needs"][0].clone();
+    second["resource"] = json!("archive");
+    let mut editor = doc["needs"][0].clone();
+    editor["member"] = json!("editor:1");
+    editor["purpose"] = json!("editing");
+    doc["needs"]
+        .as_array_mut()
+        .unwrap()
+        .extend([second, editor]);
+    let plan = parse(&doc).unwrap();
+    let mut scopes = plan.requirements().unwrap();
+    let needs = &doc["needs"];
+    for expected in [&needs[2], &doc["may_request"][0], &needs[1], &needs[0]] {
+        let row: ReadRequirement<'_> = scopes.next().unwrap();
+        assert_eq!(row.project.as_str(), PROJECT);
+        assert_eq!(row.member.as_str(), expected["member"]);
+        assert_eq!(row.access.operation.as_str(), expected["operation"]);
+        assert_eq!(row.access.resource.as_str(), expected["resource"]);
+        assert_eq!(row.purpose.as_str(), expected["purpose"]);
+        assert_eq!(row.operator_reviewed, expected["review"] == "operator");
+    }
+    assert!(scopes.next().is_none());
+}
+
+#[test]
+fn preflight_rejects_a_later_write_before_exposing_any_reads() {
+    for bucket in ["needs", "may_request"] {
+        let mut doc = example();
+        doc[bucket][0]["member"] = json!("writer:1");
+        doc[bucket][0]["effect"] = json!("write");
+        let plan = parse(&doc).unwrap();
+        assert!(matches!(
+            plan.requirements(),
+            Err(PlanError::UnsupportedOperation)
+        ));
     }
 }
 

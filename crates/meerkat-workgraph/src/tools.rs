@@ -32,10 +32,11 @@ pub(crate) use receipt::{Change, MutationAnswer, mutation_answer};
 
 pub use orders::{
     WorkOrderAcceptArgs, WorkOrderCloseArgs, WorkOrderDeclineArgs, WorkOrderGetArgs,
-    WorkOrderListAnswer, WorkOrderOfferArgs, WorkOrderPageResult, WorkOrderPendingArgs,
-    WorkOrderReadResult, WorkOrderRow, WorkOrderRowsResult, WorkOrderSeverArgs,
-    WorkOrderToolContract, WorkOrderToolError, WorkOrderWithdrawArgs, WorkOrderWriteAnswer,
-    handle_work_order_tools_call, work_order_tool_names, work_order_tools_list,
+    WorkOrderListAnswer, WorkOrderMemberAcceptor, WorkOrderOfferArgs, WorkOrderPageResult,
+    WorkOrderPendingArgs, WorkOrderReadResult, WorkOrderRow, WorkOrderRowsResult,
+    WorkOrderSeverArgs, WorkOrderToolContract, WorkOrderToolError, WorkOrderWithdrawArgs,
+    WorkOrderWriteAnswer, handle_work_order_tools_call, work_order_tool_names,
+    work_order_tools_list,
 };
 pub use register::{
     WorkRegisterAnswerArgs, WorkRegisterBindDeciderArgs, WorkRegisterDelegateArgs,

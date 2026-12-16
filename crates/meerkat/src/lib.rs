@@ -589,10 +589,11 @@ pub use meerkat_workgraph::{
 // callable directly by a host that wraps them.
 pub use meerkat_workgraph::{
     WorkOrderAcceptArgs, WorkOrderCloseArgs, WorkOrderDeclineArgs, WorkOrderGetArgs,
-    WorkOrderListAnswer, WorkOrderOfferArgs, WorkOrderPageResult, WorkOrderPendingArgs,
-    WorkOrderReadResult, WorkOrderRow, WorkOrderRowsResult, WorkOrderSeverArgs,
-    WorkOrderToolContract, WorkOrderToolError, WorkOrderWithdrawArgs, WorkOrderWriteAnswer,
-    handle_work_order_tools_call, work_order_tool_names, work_order_tools_list,
+    WorkOrderListAnswer, WorkOrderMemberAcceptor, WorkOrderOfferArgs, WorkOrderPageResult,
+    WorkOrderPendingArgs, WorkOrderReadResult, WorkOrderRow, WorkOrderRowsResult,
+    WorkOrderSeverArgs, WorkOrderToolContract, WorkOrderToolError, WorkOrderWithdrawArgs,
+    WorkOrderWriteAnswer, handle_work_order_tools_call, work_order_tool_names,
+    work_order_tools_list,
 };
 // The agent-facing tools of the responsibility register
 // (`workgraph_register_*`), unstable while the register is built: offered

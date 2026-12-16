@@ -4,6 +4,8 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+## 0.9.26
+
 ### Changed
 
 - With a Meta 0.9.26 gateway, the existing `Meta.builder().console_mcp()`

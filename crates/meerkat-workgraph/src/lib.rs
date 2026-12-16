@@ -283,14 +283,15 @@ pub use tools::{
     WorkGraphHostedToolContract, WorkGraphToolCapability, WorkGraphToolContract,
     WorkGraphToolError, WorkGraphToolErrorCode, WorkGraphToolRefusal, WorkGraphToolSource,
     WorkOrderAcceptArgs, WorkOrderCloseArgs, WorkOrderDeclineArgs, WorkOrderGetArgs,
-    WorkOrderListAnswer, WorkOrderOfferArgs, WorkOrderPageResult, WorkOrderPendingArgs,
-    WorkOrderReadResult, WorkOrderRow, WorkOrderRowsResult, WorkOrderSeverArgs,
-    WorkOrderToolContract, WorkOrderToolError, WorkOrderWithdrawArgs, WorkOrderWriteAnswer,
-    answer_unscoped_workgraph_tools_call, handle_unscoped_workgraph_tools_call,
-    handle_work_order_tools_call, offered_unscoped_workgraph_tools_list,
-    offered_workgraph_tools_list, unscoped_workgraph_tools_list, work_order_tool_names,
-    work_order_tools_list, workgraph_hosted_tool_names, workgraph_platform_capability_manifest,
-    workgraph_tool_names, workgraph_tools_list,
+    WorkOrderListAnswer, WorkOrderMemberAcceptor, WorkOrderOfferArgs, WorkOrderPageResult,
+    WorkOrderPendingArgs, WorkOrderReadResult, WorkOrderRow, WorkOrderRowsResult,
+    WorkOrderSeverArgs, WorkOrderToolContract, WorkOrderToolError, WorkOrderWithdrawArgs,
+    WorkOrderWriteAnswer, answer_unscoped_workgraph_tools_call,
+    handle_unscoped_workgraph_tools_call, handle_work_order_tools_call,
+    offered_unscoped_workgraph_tools_list, offered_workgraph_tools_list,
+    unscoped_workgraph_tools_list, work_order_tool_names, work_order_tools_list,
+    workgraph_hosted_tool_names, workgraph_platform_capability_manifest, workgraph_tool_names,
+    workgraph_tools_list,
 };
 // The register's agent tools (tools/register.rs): UNSTABLE, as the register is.
 pub use tools::{

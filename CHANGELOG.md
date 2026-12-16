@@ -35,6 +35,8 @@ them.
 
 ## [Unreleased]
 
+## [0.9.26] - 2026-12-16
+
 ### Breaking
 
 - **Operation ownership across a runtime reload.** Add an empty
@@ -62,6 +64,12 @@ them.
 
 ### Added
 
+- A mob member can address a work order to a teammate with
+  `{"kind":"member","member":"reviewer-7"}`. The caller’s own mob
+  supplies the scope. Copy the roster’s `agent_identity` if available.
+  A profile can describe several members and never selects one.
+  A refused offer now tells the agent how to check the address without
+  revealing whether the intended recipient exists.
 - WorkGraph operational snapshots show claim expiry, visible dependencies,
   recent evidence and the next eligible work. A live flow task can supply
   a queued or running observation for the current attempt. An operator can
@@ -64085,7 +64093,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.25...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.26...HEAD
+[0.9.26]: https://github.com/lukacf/meerkat/compare/v0.9.25...v0.9.26
 [0.9.25]: https://github.com/lukacf/meerkat/compare/v0.9.24...v0.9.25
 [0.9.24]: https://github.com/lukacf/meerkat/compare/v0.9.23...v0.9.24
 [0.9.23]: https://github.com/lukacf/meerkat/compare/v0.9.22...v0.9.23

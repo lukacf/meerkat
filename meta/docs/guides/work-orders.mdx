@@ -110,31 +110,39 @@ and what is refused, and why, is the same as on this page. Core's
 [work order tools](https://docs.rkat.ai/reference/workgraph-reference#work-order-tools)
 reference has their arguments.
 
-**Address a local offer to the member, not its profile.** For example,
-if `intake` in the `ops` mob uses the `reviewer` profile, pass this
-`acceptor` to `workgraph_order_offer`:
+**Choose a member of your own mob.** For either `assign` or `transfer`,
+pass the recipient in `acceptor` to `workgraph_order_offer`. For example,
+a Meta member can offer a check to the colleague named `ops:reviewer`.
 
 ```json
 {
-  "kind": "local",
-  "key": {
-    "kind": "agent",
-    "id": "mob/ops/agent/intake"
-  }
+  "kind": "assign",
+  "acceptor": {"kind": "member", "member": "ops:reviewer"},
+  "subject": {"proposed": {"title": "Check the March invoices"}},
+  "input_key": "march-invoices-1"
 }
 ```
 
-Use the member name you can see in the roster. A profile can be shared,
-and naming it does not select one of its members. In Meta 0.9.25, a name
-such as `team:alice` works as written. Meta treats a value starting with
-`mk--` as a member ID. If the name itself starts that way, use the actual
-member ID from the roster instead of constructing one.
+Core’s native tool takes the exact member ID from a roster you may read.
+If you have `list_members`, copy `agent_identity`. Meta’s member tools
+also accept the durable `name` shown by `identity_list` when available.
+Both routes use the same name mapping as
+`meta/workgraph/orders/offer`. Meta reads every value starting with
+`mk--` as a literal member ID. If the durable name itself starts that way,
+copy the actual member ID from the roster.
 
-If the tool refuses the offer with `authority_not_live`, **do not offer
-again this turn**. The refusal does not establish an outage or tell you
-whether the recipient exists. Check the address against information you
-are allowed to see. For `authority_not_known`, retry the same request with
-the same `input_key`.
+A role, profile, communications `peer_id` or display slug cannot select
+the recipient. The tool neither looks up profiles nor expands roster
+visibility. The `member` form applies only to offers. List filters keep
+their existing forms. You can still use an explicit `local` owner key,
+or a declared `counterpart` for [new work in another mob](#orders-between-two-mobs).
+
+If the member tool returns `authority_not_live`, no assignment was made.
+The same refusal can concern either party. It does not tell you whether
+the recipient exists or indicate a host outage. Check the
+recipient against the roster you may read. **Do not offer again this
+turn.** For `authority_not_known`, retry the same request with the same
+`input_key`.
 
 The tools are offered where a unified runtime hosts the mob, as a gateway
 does. A mob runtime that an embedding runs on its own, with no unified
@@ -1097,7 +1105,7 @@ that commit and its key in place.
 |---------|---------------|------------|
 | `authority_not_known` | The gateway could not say, at that moment, whether your request stands: a member of the mob was being placed or retired just then, the gateway could not read the seat of the member you named, an apply of the declaration was writing or had not confirmed the seats yet or, on a sever, the mob was being loaded or unloaded. Nothing was written | Send the same request again with the same key. Between two mobs there are more causes: see [When the gateway cannot answer yet](#when-the-gateway-cannot-answer-yet) |
 | `authority_not_live` on a sever | The mob's record does not say that the holder's seat ended. Nothing is ended | A holder that is seated and holds the item is not this case (that sever answers `order_state_mismatch`). Ask whoever runs the host |
-| `authority_not_live` on an offer | The member or person you named cannot be offered work right now. The answer is the same in every case, on purpose: it does not say whether the name is a member's, whether that member is seated, or whether the host has confirmed it | For the member tool, do not offer again this turn. For the host or Console, check the name and retry the same request once: the member's own seat may have changed at the very moment of your offer. If it is still refused, ask whoever runs the host; they read `exchanges/get` |
+| `authority_not_live` on an offer | No assignment was made. The refusal can concern either party. It does not tell you whether the recipient exists or indicate a host outage | Check the recipient against the roster you may read. A member must not offer again this turn. A host or Console caller can retry the same request once with the same `operation_key` if the address is correct. If still refused, ask the host operator to check `exchanges/get` |
 | `private_member_workgraph_target` (code `-32602`) | The member you named is private to a person. Such a member takes no work order | Offer to another member |
 | `old_owner_mismatch` | The offerer does not hold the claim of the item: you, when you offer; the offerer, when you accept | Offering: claim the item first, as the party you offer as. Accepting: the offerer has to hold the item again and offer again |
 | `old_owner_lease_expired` | The offerer's claim on the item had a lease, and it ran out | The offerer claims the item again |

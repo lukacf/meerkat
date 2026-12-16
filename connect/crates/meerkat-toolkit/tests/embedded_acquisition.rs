@@ -124,15 +124,34 @@ async fn agent(
     account: Arc<Account>,
     respond: impl Fn(usize, &[Message], &[Arc<ToolDef>]) -> AssistantBlock + Send + Sync + 'static,
 ) -> DynAgent {
-    let bindings = machine.prepare_bindings(session.clone()).await.unwrap();
-    let connect = EmbeddedConnect::new(session, "history", "launch", account).unwrap();
+    let connect = EmbeddedConnect::new(session.clone(), "history", "launch", account).unwrap();
+    agent_with_tools(
+        factory,
+        machine,
+        session,
+        policy,
+        Arc::new(connect),
+        respond,
+    )
+    .await
+}
+
+async fn agent_with_tools(
+    factory: &AgentFactory,
+    machine: &MeerkatMachine,
+    session: SessionId,
+    policy: ToolAccessPolicy,
+    connect: Arc<EmbeddedConnect>,
+    respond: impl Fn(usize, &[Message], &[Arc<ToolDef>]) -> AssistantBlock + Send + Sync + 'static,
+) -> DynAgent {
+    let bindings = machine.prepare_bindings(session).await.unwrap();
     let build = AgentBuildConfig {
         runtime_build_mode: RuntimeBuildMode::SessionOwned(bindings),
         agent_llm_client_override: Some(Arc::new(Script {
             step: AtomicUsize::new(0),
             respond,
         })),
-        external_tools: Some(Arc::new(connect)),
+        external_tools: Some(connect),
         override_builtins: ToolCategoryOverride::Disable,
         override_shell: ToolCategoryOverride::Disable,
         tool_access_policy: Some(policy),
@@ -356,4 +375,90 @@ async fn a_published_operation_remains_hidden_when_the_session_excludes_it() {
     assert_eq!(run.text, "Filtered");
     check_history_visibility(&reader, ToolCatalogVisibility::Hidden);
     assert_eq!(account.reads.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_reviewed_request_continues_in_the_same_live_agent() {
+    use meerkat_toolkit::embedded::{ReadIntent, ReadResolver, ReviewDecision};
+    struct Registry(Arc<Account>);
+    impl ReadResolver for Registry {
+        fn required(&self, _: ReadIntent<'_>) -> Option<Arc<dyn PreparedRead>> {
+            None
+        }
+
+        fn operator_reviewed(&self, intent: ReadIntent<'_>) -> Option<Arc<dyn PreparedRead>> {
+            assert_eq!(intent.session, &self.0.reader);
+            assert_eq!(intent.purpose.as_str(), "weekly-summary");
+            assert_eq!(intent.access.operation.as_str(), "messages.history");
+            assert_eq!(intent.access.resource.as_str(), "launch-channel");
+            Some(self.0.clone())
+        }
+    }
+
+    let session = SessionId::new();
+    let account = Account::for_reader(&session);
+    let mut plan: Value = serde_json::from_slice(include_bytes!("data/launch-brief.json")).unwrap();
+    let mut scope = plan["needs"][0].take();
+    scope["review"] = json!("operator");
+    plan["needs"] = json!([]);
+    plan["may_request"] = json!([scope]);
+    let tools = Arc::new(
+        EmbeddedConnect::from_requirements(
+            session.clone(),
+            "launch-brief",
+            "researcher:main",
+            &serde_json::to_vec(&plan).unwrap(),
+            &Registry(account.clone()),
+        )
+        .unwrap()
+        .unwrap(),
+    );
+    let temp = tempfile::tempdir().unwrap();
+    let factory = AgentFactory::new(temp.path());
+    let machine = MeerkatMachine::ephemeral();
+    let mut reader = agent_with_tools(
+        &factory,
+        &machine,
+        session.clone(),
+        ToolAccessPolicy::ReadOnly,
+        tools.clone(),
+        |step, messages, tools| {
+            let visible = tools.iter().any(|tool| tool.name == HISTORY);
+            match step {
+                0 => {
+                    assert!(!visible);
+                    call(
+                        "review",
+                        "tools_request",
+                        json!({"operation":"messages.history","resource":"launch-channel"}),
+                    )
+                }
+                1 => {
+                    assert!(!visible);
+                    assert_eq!(success(messages, "review")["status"], "pending_review");
+                    answer("Waiting for review")
+                }
+                2 => {
+                    assert!(visible);
+                    call("approved", HISTORY, json!({"limit":1}))
+                }
+                3 => answer(success(messages, "approved")["message"].as_str().unwrap()),
+                _ => panic!("unexpected model call"),
+            }
+        },
+    )
+    .await;
+    assert_eq!(
+        turn(&mut reader, "Read the launch channel").await.text,
+        "Waiting for review"
+    );
+    assert_eq!(account.reads.load(Ordering::SeqCst), 0);
+    let [pending] = tools.pending_reviews().try_into().unwrap();
+    assert!(pending.run_id.is_some() && pending.round.is_some());
+    assert_eq!(pending.session, session);
+    assert!(tools.settle_review(&pending, ReviewDecision::Approve { revision: 7 }));
+    let result = turn(&mut reader, "Continue").await;
+    assert_eq!(result.session_id, session);
+    assert_eq!(result.text, "Launch on Friday");
+    assert_eq!(account.reads.load(Ordering::SeqCst), 1);
 }

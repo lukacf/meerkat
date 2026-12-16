@@ -27,6 +27,7 @@ from meerkat import (
     MeerkatError,
     WorkActorRecord,
     WorkDecisionGrant,
+    WorkDecisionInterpretation,
     WorkDelegationRead,
     WorkMemberSeat,
     WorkOwnerKey,
@@ -484,6 +485,8 @@ def test_every_part_the_schema_names_is_read() -> None:
     (said,) = pending.answers
     assert (said.role, said.text) == ("consulted", "Tuesday suits the reviewers.")
     assert said.by.party == member_party("reviewer", 1)
+    assert said.interpretation is None
+    assert own.ruling.reason is None
     responsibility = read.responsibility
     assert responsibility.parent == PARENT_RESPONSIBILITY_ID
     assert responsibility.delegated_by is not None
@@ -542,6 +545,86 @@ _PARTICIPANT = ("responsibility", "participants", 0)
 _DECIDER = ("responsibility", "decider")
 _RULING = ("operative", 0, "ruling")
 _ANSWER = ("proposals", 2, "answers", 0)
+_INTERPRETATION = (*_ANSWER, "interpretation")
+_READING = {
+    "quote": "the notes to Tuesday",
+    "strength": "uncertain",
+    "certainty": "low",
+    "duration": "unspecified",
+    "context": "  The reviewers meet on Tuesday.\nNo deadline was given.  ",
+}
+
+
+@pytest.mark.parametrize(
+    "reading",
+    [
+        _READING,
+        dict(_READING, strength="permission", certainty="high", duration="standing"),
+        dict(_READING, strength="request", certainty="medium", duration="once"),
+    ],
+)
+def test_an_interpretation_belongs_to_the_answer_and_decides_nothing(
+    reading: dict[str, Any],
+) -> None:
+    data = altered(fuller_readback(), _INTERPRETATION, reading)
+    snapshot = parse_work_register_readback(data)
+    assert snapshot.proposals
+    proposal = snapshot.proposals[-1]
+    assert proposal.state == "open" and proposal.ruling is None
+    assert proposal.answers
+    (answer,) = proposal.answers
+    assert answer.by.party == member_party("reviewer", 1)
+    assert answer.text == "Tuesday suits the reviewers."
+    assert answer.interpretation == WorkDecisionInterpretation(**reading)
+
+
+def test_decider_reasons_stay_with_their_own_rulings() -> None:
+    data = readback()
+    data["superseded"][0]["ruling"]["reason"] = "  The audit was due Friday.\n"
+    data["operative"][0]["ruling"]["reason"] = "The audit moved to Monday."
+    snapshot = parse_work_register_readback(data)
+    previous = work_ruling_by_id(snapshot, FIRST_RULING_ID)
+    current = work_ruling_by_id(snapshot, SECOND_RULING_ID)
+    assert previous and current
+    assert previous.ruling.reason == "  The audit was due Friday.\n"
+    assert current.ruling.reason == "The audit moved to Monday."
+    assert current.ruling.statement == "Cut on Monday."
+    assert current.ruling.verdict == "approved"
+
+
+@pytest.mark.parametrize("field", _READING)
+def test_an_interpretation_requires_every_field(field: str) -> None:
+    reading = _without(_READING, field)
+    data = altered(fuller_readback(), _INTERPRETATION, reading)
+    with pytest.raises(MeerkatError) as refused:
+        parse_work_register_readback(data)
+    assert refused.value.code == "INVALID_RESPONSE"
+    assert field in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "reading",
+    [
+        "Tuesday",
+        dict(_READING, quote=4),
+        dict(_READING, quote=" "),
+        dict(_READING, quote="Tuesday suits the reviewers."),
+        dict(_READING, context=None),
+        dict(_READING, context="\t "),
+        dict(_READING, strength="approved"),
+        dict(_READING, certainty="sure"),
+        dict(_READING, duration="forever"),
+        dict(_READING, verdict="approved"),
+    ],
+)
+def test_malformed_interpretations_fail_the_read(reading: Any) -> None:
+    data = altered(fuller_readback(), _INTERPRETATION, reading)
+    with pytest.raises(MeerkatError) as refused:
+        parse_work_register_readback(data)
+    assert refused.value.code == "INVALID_RESPONSE"
+    assert "interpretation" in str(refused.value)
+
+
 CLOSED_VALUE_ROWS: list[tuple[str, tuple[Any, ...], str]] = [
     ("reader_role", ("reader_role",), "auditor"),
     ("participant_role", (*_PARTICIPANT, "role"), "observer"),
@@ -651,6 +734,8 @@ def _without(document: dict[str, Any], key: str) -> dict[str, Any]:
         altered(readback(), ("operative", 0, "ruling", "grant"), "grant-release-chair"),
         altered(readback(), ("operative", 0, "ruling", "grant", "source"), "host"),
         altered(readback(), ("operative", 0, "ruling", "exceptions", 0), "none"),
+        altered(readback(), (*_RULING, "reason"), 42),
+        altered(readback(), (*_RULING, "reason"), " \n"),
         altered(readback(), ("proposals", 0, "affects"), [7]),
         altered(readback(), ("proposals", 0, "proposer"), "liaison"),
     ],
@@ -668,6 +753,8 @@ def _without(document: dict[str, Any], key: str) -> dict[str, Any]:
         "text_grant",
         "text_grant_source",
         "text_exception",
+        "numeric_reason",
+        "blank_reason",
         "number_in_affects",
         "text_proposer",
     ],
@@ -813,6 +900,15 @@ def test_the_closed_vocabularies_are_the_schemas() -> None:
         defs["WorkResponsibilityState"]
     )
     assert work_register.WORK_PROPOSAL_STATES == _consts(defs["WorkProposalState"])
+    assert work_register.WORK_DECISION_STRENGTHS == _consts(
+        defs["WorkDecisionStrength"]
+    )
+    assert work_register.WORK_DECISION_CERTAINTIES == _consts(
+        defs["WorkDecisionCertainty"]
+    )
+    assert work_register.WORK_DECISION_DURATIONS == _consts(
+        defs["WorkDecisionDuration"]
+    )
     assert work_register.WORK_RULING_STATES == _consts(defs["WorkRulingState"])
     assert work_register.WORK_VERDICTS == _consts(defs["WorkVerdict"])
     assert work_register.WORK_RULING_STATES == {"operative", "superseded"}

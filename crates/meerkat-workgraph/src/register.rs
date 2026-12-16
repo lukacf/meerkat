@@ -39,9 +39,9 @@
 //!   answers that the party holds a decision grant for that scope, and a
 //!   ruling commits only while the host still gives that answer. A request
 //!   names parties by designation; the commit pins them.
-//! - **Nothing is read from text.** A question, an answer, a statement and
-//!   an exception carry text for a reader; no rule here looks inside it. The
-//!   verdict, the scope, the affected work and the supersession are typed.
+//! - **Participants interpret the words.** The register checks a quotation
+//!   against the proposal and records the participant's reading. It infers
+//!   no meaning or authority from prose. Only the decider rules.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -55,10 +55,10 @@ use crate::WorkGraphError;
 use crate::order::{WorkActorRecord, WorkOrderDesignation, WorkOrderParty};
 use crate::types::{WorkAdmission, WorkAdmissionKey, WorkItemId, WorkNamespace, WorkOwnerKey};
 
-/// Largest question of a proposal and statement of a ruling, in bytes.
+/// Largest proposal question, interpretation quote or ruling statement, in bytes.
 pub const WORK_REGISTER_STATEMENT_MAX_BYTES: usize = 16 * 1024;
 
-/// Largest answer to a proposal and largest exception of a ruling, in bytes.
+/// Largest answer, interpretation context, ruling reason or exception, in bytes.
 pub const WORK_REGISTER_NOTE_MAX_BYTES: usize = 4096;
 
 /// Largest id, grant reference and scope topic, in bytes.
@@ -660,6 +660,108 @@ impl WorkProposalState {
     }
 }
 
+/// How the participant understands the force of the quoted words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WorkDecisionStrength {
+    /// The speaker favors an outcome.
+    Preference,
+    /// The speaker asks for an action.
+    Request,
+    /// The speaker says an action is required.
+    Requirement,
+    /// The speaker says an action is forbidden.
+    Prohibition,
+    /// The speaker allows an action. This reading grants no authority.
+    Permission,
+    /// The force of the words is unclear.
+    Uncertain,
+}
+
+impl WorkDecisionStrength {
+    /// The stable wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Preference => "preference",
+            Self::Request => "request",
+            Self::Requirement => "requirement",
+            Self::Prohibition => "prohibition",
+            Self::Permission => "permission",
+            Self::Uncertain => "uncertain",
+        }
+    }
+}
+
+/// The participant's confidence in this interpretation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WorkDecisionCertainty {
+    /// The participant is confident in this reading.
+    High,
+    /// The participant sees plausible alternatives.
+    Medium,
+    /// The participant has little confidence in this reading.
+    Low,
+}
+
+impl WorkDecisionCertainty {
+    /// The stable wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::High => "high",
+            Self::Medium => "medium",
+            Self::Low => "low",
+        }
+    }
+}
+
+/// How long the participant understands the quoted words to apply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum WorkDecisionDuration {
+    /// For this occasion only.
+    Once,
+    /// For this and future occasions.
+    Standing,
+    /// The duration is unclear or unstated.
+    Unspecified,
+}
+
+impl WorkDecisionDuration {
+    /// The stable wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Once => "once",
+            Self::Standing => "standing",
+            Self::Unspecified => "unspecified",
+        }
+    }
+}
+
+/// A participant's reading of a proposal. The answer records who supplied
+/// this interpretation. It confers no authority and decides nothing.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct WorkDecisionInterpretation {
+    /// The exact words quoted from the proposal's question.
+    pub quote: String,
+    /// How the participant understands those words.
+    pub strength: WorkDecisionStrength,
+    /// How confident the participant is in that reading.
+    pub certainty: WorkDecisionCertainty,
+    /// When the participant thinks the words apply.
+    pub duration: WorkDecisionDuration,
+    /// The circumstances that informed the participant's reading.
+    pub context: String,
+}
+
 /// What a participant said about a proposal. It tells; it decides nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -671,6 +773,9 @@ pub struct WorkProposalAnswer {
     pub role: WorkRegisterRole,
     /// What it said, for a reader.
     pub text: String,
+    /// The participant's interpretation, when supplied with the answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interpretation: Option<WorkDecisionInterpretation>,
     /// When.
     pub at: DateTime<Utc>,
 }
@@ -806,6 +911,9 @@ pub struct WorkRuling {
     pub verdict: WorkVerdict,
     /// The ruling's statement, for a reader.
     pub statement: String,
+    /// Why the decider reached this verdict, in the decider's own words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// What the ruling does not cover.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exceptions: Vec<WorkRulingException>,
@@ -900,6 +1008,8 @@ pub enum WorkRegisterInput {
         proposal: WorkProposalId,
         /// The answer, for a reader.
         text: String,
+        /// The answering participant's reading of the proposal.
+        interpretation: Option<WorkDecisionInterpretation>,
     },
     /// Rule on an open proposal. Only the decider the host bound may, and
     /// only within its scope.
@@ -915,6 +1025,8 @@ pub enum WorkRegisterInput {
         verdict: WorkVerdict,
         /// The ruling's statement, for a reader.
         statement: String,
+        /// Why the decider reached this verdict.
+        reason: Option<String>,
         /// What the ruling does not cover.
         exceptions: Vec<WorkRulingException>,
         /// An operative ruling of this responsibility that this one
@@ -1022,7 +1134,21 @@ impl WorkRegisterInput {
             expected_version,
             proposal,
             text: text.into(),
+            interpretation: None,
         }
+    }
+
+    /// Attach the participant's reading of the proposal to this answer.
+    #[must_use]
+    pub fn with_interpretation(mut self, interpretation: WorkDecisionInterpretation) -> Self {
+        if let Self::Answer {
+            interpretation: reading,
+            ..
+        } = &mut self
+        {
+            *reading = Some(interpretation);
+        }
+        self
     }
 
     /// Rule `verdict` on `proposal` with `statement`.
@@ -1039,9 +1165,23 @@ impl WorkRegisterInput {
             proposal,
             verdict,
             statement: statement.into(),
+            reason: None,
             exceptions: Vec::new(),
             supersedes: None,
         }
+    }
+
+    /// Attach the decider's reason to this ruling.
+    #[must_use]
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        if let Self::Rule {
+            reason: explanation,
+            ..
+        } = &mut self
+        {
+            *explanation = Some(reason.into());
+        }
+        self
     }
 
     /// The same ruling, with `exception`.
@@ -1112,11 +1252,29 @@ impl WorkRegisterInput {
                 }
                 Ok(())
             }
-            Self::Answer { text, .. } => {
-                reader_text("an answer", text, WORK_REGISTER_NOTE_MAX_BYTES)
+            Self::Answer {
+                text,
+                interpretation,
+                ..
+            } => {
+                reader_text("an answer", text, WORK_REGISTER_NOTE_MAX_BYTES)?;
+                if let Some(reading) = interpretation {
+                    reader_text(
+                        "an interpretation's quote",
+                        &reading.quote,
+                        WORK_REGISTER_STATEMENT_MAX_BYTES,
+                    )?;
+                    reader_text(
+                        "an interpretation's context",
+                        &reading.context,
+                        WORK_REGISTER_NOTE_MAX_BYTES,
+                    )?;
+                }
+                Ok(())
             }
             Self::Rule {
                 statement,
+                reason,
                 exceptions,
                 ..
             } => {
@@ -1125,6 +1283,9 @@ impl WorkRegisterInput {
                     statement,
                     WORK_REGISTER_STATEMENT_MAX_BYTES,
                 )?;
+                if let Some(reason) = reason {
+                    reader_text("a ruling's reason", reason, WORK_REGISTER_NOTE_MAX_BYTES)?;
+                }
                 if exceptions.len() > WORK_REGISTER_LIST_MAX {
                     return Err(invalid(format!(
                         "a ruling has at most {WORK_REGISTER_LIST_MAX} exceptions"
@@ -1205,11 +1366,19 @@ impl WorkRegisterInput {
                 expected_version,
                 proposal,
                 text,
+                interpretation,
             } => {
                 parts.push(("responsibility", responsibility.to_string()));
                 parts.push(("version", expected_version.to_string()));
                 parts.push(("proposal", proposal.to_string()));
                 parts.push(("text", text.clone()));
+                if let Some(reading) = interpretation {
+                    parts.push(("quote", reading.quote.clone()));
+                    parts.push(("strength", reading.strength.as_str().to_string()));
+                    parts.push(("certainty", reading.certainty.as_str().to_string()));
+                    parts.push(("duration", reading.duration.as_str().to_string()));
+                    parts.push(("context", reading.context.clone()));
+                }
             }
             Self::Rule {
                 responsibility,
@@ -1217,6 +1386,7 @@ impl WorkRegisterInput {
                 proposal,
                 verdict,
                 statement,
+                reason,
                 exceptions,
                 supersedes,
             } => {
@@ -1225,6 +1395,9 @@ impl WorkRegisterInput {
                 parts.push(("proposal", proposal.to_string()));
                 parts.push(("verdict", verdict.as_str().to_string()));
                 parts.push(("statement", statement.clone()));
+                if let Some(reason) = reason {
+                    parts.push(("reason", reason.clone()));
+                }
                 for exception in exceptions {
                     parts.push((
                         "exception_work",
@@ -1746,6 +1919,88 @@ impl WorkRegisterReadback {
                 .iter()
                 .map(move |exception| (&read.ruling.id, exception))
         })
+    }
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn answer_and_ruling_digests_keep_v1_bytes_and_bind_optional_fields() {
+    let id = WorkResponsibilityId::new("resp_1").unwrap();
+    let proposal = WorkProposalId::new("proposal_1").unwrap();
+    let caller = WorkOrderParty::local(WorkOwnerKey::principal("proposer").unwrap()).unwrap();
+    let digest =
+        |input: &WorkRegisterInput| input.digest("realm-a", &WorkNamespace::default(), &caller);
+    let answer = WorkRegisterInput::answer(id.clone(), 3, proposal.clone(), "I agree.");
+    let rule = WorkRegisterInput::rule(id, 4, proposal, WorkVerdict::Approved, "Check labels.");
+    assert_eq!(
+        digest(&answer),
+        "v1:sha256:456f7c14adfb8022837b94f39f637060316f8b082d9cf546d997fa6a804b7b7f"
+    );
+    assert_eq!(
+        digest(&rule),
+        "v1:sha256:14f40dcd861747ac1612123ad0293a9e9c43c0fcb99958172826ecf9c3d7845a"
+    );
+
+    let mut fields = serde_json::json!({
+        "quote": "Check café labels.",
+        "strength": "request",
+        "certainty": "medium",
+        "duration": "once",
+        "context": "For the Friday release."
+    });
+    let reading = serde_json::from_value::<WorkDecisionInterpretation>(fields.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&reading).unwrap(), fields);
+    fields["verdict"] = "approved".into();
+    assert!(serde_json::from_value::<WorkDecisionInterpretation>(fields).is_err());
+    assert_eq!(
+        digest(&answer.with_interpretation(reading)),
+        "v1:sha256:3b0dd32d4dfe275c9f6ea1af549be592d2fffad3aaee8dd1a2720e367ca45a4d"
+    );
+    assert_eq!(
+        digest(&rule.with_reason("Labels changed.")),
+        "v1:sha256:106807d111592eefc77413d118f1d3072f60237a9a222b7690de3e71c2f461d4"
+    );
+}
+
+#[test]
+fn interpretation_and_reason_require_nonblank_text_within_byte_limits() {
+    let id = WorkResponsibilityId::generated();
+    let proposal = WorkProposalId::generated();
+    let answer = WorkRegisterInput::answer(id.clone(), 3, proposal.clone(), "I agree.");
+    let rule = WorkRegisterInput::rule(id, 4, proposal, WorkVerdict::Approved, "Check labels.");
+    let reading = WorkDecisionInterpretation {
+        quote: "é".repeat(WORK_REGISTER_STATEMENT_MAX_BYTES / 2),
+        strength: WorkDecisionStrength::Uncertain,
+        certainty: WorkDecisionCertainty::Low,
+        duration: WorkDecisionDuration::Unspecified,
+        context: "é".repeat(WORK_REGISTER_NOTE_MAX_BYTES / 2),
+    };
+    let check = |value| answer.clone().with_interpretation(value).validate();
+    assert!(check(reading.clone()).is_ok());
+    assert!(
+        rule.clone()
+            .with_reason(&reading.context)
+            .validate()
+            .is_ok()
+    );
+    for quote in [" \n".to_owned(), format!("{}x", reading.quote)] {
+        assert!(
+            check(WorkDecisionInterpretation {
+                quote,
+                ..reading.clone()
+            })
+            .is_err()
+        );
+    }
+    for context in [" \n".to_owned(), format!("{}x", reading.context)] {
+        assert!(rule.clone().with_reason(&context).validate().is_err());
+        assert!(
+            check(WorkDecisionInterpretation {
+                context,
+                ..reading.clone()
+            })
+            .is_err()
+        );
     }
 }
 

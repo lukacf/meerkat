@@ -3168,8 +3168,8 @@ the host bound nobody, every register tool answers `actor_required`.
 | `workgraph_register_name` | `responsibility_id`, `expected_version`, `participant`, `role` (`consulted` or `informed`), `input_key` |
 | `workgraph_register_bind_decider` | `responsibility_id`, `expected_version`, `decider`, `scope`, `input_key` |
 | `workgraph_register_propose` | `responsibility_id`, `expected_version`, `scope`, `question`, `input_key`; optional `affects` |
-| `workgraph_register_answer` | `responsibility_id`, `expected_version`, `proposal_id`, `text`, `input_key` |
-| `workgraph_register_rule` | `responsibility_id`, `expected_version`, `proposal_id`, `verdict` (`approved` or `rejected`), `statement`, `input_key`; optional `exceptions`, `supersedes` |
+| `workgraph_register_answer` | `responsibility_id`, `expected_version`, `proposal_id`, `text`, `input_key` plus optional `interpretation` |
+| `workgraph_register_rule` | `responsibility_id`, `expected_version`, `proposal_id`, `verdict` (`approved` or `rejected`), `statement`, `input_key` plus optional `reason`, `exceptions`, `supersedes` |
 | `workgraph_register_take_over` | `work_id`, `expected_version`, `input_key` |
 | `workgraph_register_succession` | `work_id` |
 | `workgraph_register_read` | exactly one of `responsibility_id` and `work_id` |
@@ -3289,6 +3289,55 @@ are the server's names for the same reads). No RPC method, REST
 route or SDK wrapper makes a register input, lists responsibilities or
 reads a succession.
 
+### Record an interpretation
+
+The model reads the words of a person or another agent in context and
+decides whether a passage is worth recording. It can supply a structured
+interpretation in the same `workgraph_register_answer` call it uses to
+answer an open proposal. The register does not scan messages or classify
+prose. The host identifies the participant who supplied the reading.
+
+Suppose the proposal contains “For this initiative, send me a summary on
+Fridays.” A participant could send the following arguments.
+
+```json
+{
+  "responsibility_id": "resp_example",
+  "expected_version": 3,
+  "proposal_id": "proposal_example",
+  "input_key": "summary-reading-1",
+  "text": "Send this initiative’s weekly summary on Friday.",
+  "interpretation": {
+    "quote": "For this initiative, send me a summary on Fridays.",
+    "strength": "request",
+    "certainty": "high",
+    "duration": "standing",
+    "context": "The recipient was asking about the weekly project report."
+  }
+}
+```
+
+All five fields are required when `interpretation` is present. The quote
+must be an exact passage in the proposal. That check verifies the words
+only. A proposal can itself be an agent's paraphrase. Use the
+[original message](/reference/workgraph-reference#verify-who-wrote-the-instruction)
+to verify authorship when available.
+
+- `strength` accepts `preference`, `request`, `requirement`, `prohibition`,
+  `permission` or `uncertain`.
+- `certainty` is the participant's confidence in that reading, one of
+  `high`, `medium` or `low`.
+- `duration` accepts `once`, `standing` or `unspecified`. Record conditions
+  and limits in `context`. These fields do not schedule work or change
+  permissions.
+
+An agent who infers “never send updates on other days” owns that inference.
+Silence leaves the answer an answer. Only the bound decider can use
+`workgraph_register_rule` to make a ruling. It can include its own short
+`reason` alongside the verdict and statement. The register records that
+reason with the deciding actor and the grant at the time. A grantor does
+not become the author of an agent's decision.
+
 ### Find rulings for an action in Rust
 
 Read through the register service bound to the authorized party. Supply
@@ -3319,7 +3368,8 @@ separately to inspect Monday's approval. For an inherited ruling, the
 proposal belongs to the parent responsibility and may be absent from this
 readback.
 
-A statement may give a reason. If it doesn't, leave the reason unknown.
+Read `ruling.reason` for the decider's stated rationale. If absent, leave
+the separate rationale unknown and preserve the statement as written.
 The decision alone cannot establish who executed the migration or which
 ruling they relied on. Looking up history grants no permission to act.
 

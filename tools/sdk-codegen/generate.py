@@ -848,6 +848,9 @@ WORKGRAPH_RPC_CONTRACT_ALIAS_TYPES = [
     "WorkResponsibilityState",
     "WorkRulingState",
     "WorkVerdict",
+    "WorkDecisionStrength",
+    "WorkDecisionCertainty",
+    "WorkDecisionDuration",
     # The text ids and the scope the register's records name, so the fields
     # that hold them stay typed. The topic stands before the scope that
     # lists it: a Python alias is evaluated where it is assigned.
@@ -888,6 +891,7 @@ WORKGRAPH_RPC_CONTRACT_HELPER_TYPES = [
     "WorkActorRecord",
     "WorkDeciderBinding",
     "WorkDecisionGrant",
+    "WorkDecisionInterpretation",
     "WorkDelegationRead",
     "WorkEdge",
     "WorkEvidenceRef",
@@ -4072,6 +4076,9 @@ def _work_register_vocabularies(schemas: dict) -> dict[str, list[str]]:
         ("proposal_states", "WorkProposalState"),
         ("ruling_states", "WorkRulingState"),
         ("verdicts", "WorkVerdict"),
+        ("decision_strengths", "WorkDecisionStrength"),
+        ("decision_certainties", "WorkDecisionCertainty"),
+        ("decision_durations", "WorkDecisionDuration"),
     ):
         values = _flat_string_enum_values(defs.get(name))
         if not values:
@@ -5742,6 +5749,9 @@ def generate_typescript_types(schemas: dict, output_dir: Path, *, has_comms: boo
         ("WORK_PROPOSAL_STATES", "proposal_states"),
         ("WORK_RULING_STATES", "ruling_states"),
         ("WORK_VERDICTS", "verdicts"),
+        ("WORK_DECISION_STRENGTHS", "decision_strengths"),
+        ("WORK_DECISION_CERTAINTIES", "decision_certainties"),
+        ("WORK_DECISION_DURATIONS", "decision_durations"),
         ("WORK_REGISTER_REFUSAL_CODES", "refusal_codes"),
     ):
         items = ", ".join(json.dumps(v) for v in work_register_vocabularies[label])

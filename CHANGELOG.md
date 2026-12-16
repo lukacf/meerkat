@@ -47,6 +47,11 @@ them.
   and look up the original decision by ID after a replacement. Rust hosts
   can attach a verified ruling reference to an applied session instruction
   in a model request.
+- Participants can include an exact quote, strength, confidence, duration
+  and context in a structured answer. The deciding agent can record its
+  own reason with a ruling. Python and TypeScript preserve both fields.
+  Back up the store before a downgrade. Older writers may discard the
+  added fields when updating a proposal or replacing a ruling.
 - A Rust host that retains the authenticated original message can bind
   its author and exact revision to a new instruction proposal. Older
   proposals stay unattributed. Older servers can still read the proposal

@@ -16,7 +16,8 @@ A readback is checked on read.
 
 - **Closed.** The reader's role, the role of each participant, proposer and
   answer, the ``state`` of the responsibility, of each proposal and of each
-  ruling, a ruling's ``verdict``, the ``kind`` of every party and the
+  ruling, a ruling's ``verdict``, the strength, certainty and duration of
+  an answer's interpretation, the ``kind`` of every party and the
   ``code`` of a refusal: a value this SDK does not know fails the read
   (``INVALID_RESPONSE``). These say who answers, who decided and what
   stands, so none is ever read as another. The lists are held to their
@@ -26,7 +27,9 @@ A readback is checked on read.
 - **Kept as sent.** The source of a decision grant and where an actor's
   party was bound from are the host's own words: a value this SDK does not
   know is kept, so a newer server never fails a reader over them. Scopes,
-  affected work, statements, exception and answer texts are text.
+  affected work, statements, reasons, exceptions and answer texts are
+  kept verbatim. An interpretation belongs to the answer that supplied
+  it. The SDK never infers one from the text.
 """
 
 from __future__ import annotations
@@ -40,7 +43,11 @@ from .generated.types import (
     WireWorkRegisterRefusal,
     WorkActorRecord,
     WorkDeciderBinding,
+    WorkDecisionCertainty,
+    WorkDecisionDuration,
     WorkDecisionGrant,
+    WorkDecisionInterpretation,
+    WorkDecisionStrength,
     WorkDelegationRead,
     WorkParticipant,
     WorkParticipantRole,
@@ -80,6 +87,10 @@ WORK_PARTICIPANT_ROLES: frozenset[str] = _literal_values(WorkParticipantRole)
 WORK_RESPONSIBILITY_STATES: frozenset[str] = _literal_values(WorkResponsibilityState)
 #: Every state of a proposal, as the server's closed vocabulary.
 WORK_PROPOSAL_STATES: frozenset[str] = _literal_values(WorkProposalState)
+#: The three closed vocabularies of a proposal answer's interpretation.
+WORK_DECISION_STRENGTHS: frozenset[str] = _literal_values(WorkDecisionStrength)
+WORK_DECISION_CERTAINTIES: frozenset[str] = _literal_values(WorkDecisionCertainty)
+WORK_DECISION_DURATIONS: frozenset[str] = _literal_values(WorkDecisionDuration)
 #: Every state of a ruling, as the server's closed vocabulary.
 WORK_RULING_STATES: frozenset[str] = _literal_values(WorkRulingState)
 #: Every verdict of a ruling, as the server's closed vocabulary.
@@ -200,19 +211,58 @@ def _responsibility(value: Any, context: str) -> WorkResponsibility:
     )
 
 
-def _answer(value: Any, context: str) -> WorkProposalAnswer:
+def _nonblank(data: dict[str, Any], key: str, context: str) -> str:
+    value = _string(data, key, context)
+    if not value.strip():
+        raise _invalid(context, f"{key} must not be blank")
+    return value
+
+
+def _interpretation(
+    value: Any, context: str, question: str
+) -> WorkDecisionInterpretation:
+    data = _object(value, context)
+    if data.keys() - {"quote", "strength", "certainty", "duration", "context"}:
+        raise _invalid(context, "unexpected interpretation field")
+    quote = _nonblank(data, "quote", context)
+    if quote not in question:
+        raise _invalid(context, "quote must be an exact passage from the proposal")
+    return WorkDecisionInterpretation(
+        quote=quote,
+        strength=_closed(
+            data.get("strength"), WORK_DECISION_STRENGTHS, "strength", context
+        ),
+        certainty=_closed(
+            data.get("certainty"), WORK_DECISION_CERTAINTIES, "certainty", context
+        ),
+        duration=_closed(
+            data.get("duration"), WORK_DECISION_DURATIONS, "duration", context
+        ),
+        context=_nonblank(data, "context", context),
+    )
+
+
+def _answer(value: Any, context: str, question: str) -> WorkProposalAnswer:
     data = _object(value, context)
     return WorkProposalAnswer(
         by=_actor(data.get("by"), f"{context}.by"),
         role=_closed(data.get("role"), WORK_REGISTER_ROLES, "role", context),
         text=_string(data, "text", context),
         at=_string(data, "at", context),
+        interpretation=(
+            None
+            if data.get("interpretation") is None
+            else _interpretation(
+                data["interpretation"], f"{context}.interpretation", question
+            )
+        ),
     )
 
 
 def _proposal(value: Any, context: str) -> WorkProposal:
     data = _object(value, context)
     answers = _entries(data, "answers", context)
+    question = _string(data, "question", context)
     return WorkProposal(
         id=_string(data, "id", context),
         responsibility=_string(data, "responsibility", context),
@@ -222,14 +272,14 @@ def _proposal(value: Any, context: str) -> WorkProposal:
         ),
         scope=_strings(data, "scope", context),
         affects=_strings(data, "affects", context),
-        question=_string(data, "question", context),
+        question=question,
         state=_closed(data.get("state"), WORK_PROPOSAL_STATES, "state", context),
         created_at=_string(data, "created_at", context),
         answers=(
             None
             if answers is None
             else [
-                _answer(entry, f"{context}.answers[{index}]")
+                _answer(entry, f"{context}.answers[{index}]", question)
                 for index, entry in enumerate(answers)
             ]
         ),
@@ -258,6 +308,9 @@ def _ruling(value: Any, context: str) -> WorkRuling:
         affects=_strings(data, "affects", context),
         verdict=_closed(data.get("verdict"), WORK_VERDICTS, "verdict", context),
         statement=_string(data, "statement", context),
+        reason=(
+            None if data.get("reason") is None else _nonblank(data, "reason", context)
+        ),
         state=_closed(data.get("state"), WORK_RULING_STATES, "state", context),
         ruled_at=_string(data, "ruled_at", context),
         exceptions=(

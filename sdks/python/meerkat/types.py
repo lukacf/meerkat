@@ -867,6 +867,10 @@ from .generated.types import WorkRulingRead as WorkRulingRead  # noqa: E402
 from .generated.types import WorkRulingState as WorkRulingState  # noqa: E402
 from .generated.types import WorkVerdict as WorkVerdict  # noqa: E402
 
+WorkDecisionCertainty = _wire_types.WorkDecisionCertainty
+WorkDecisionDuration = _wire_types.WorkDecisionDuration
+WorkDecisionInterpretation = _wire_types.WorkDecisionInterpretation
+WorkDecisionStrength = _wire_types.WorkDecisionStrength
 WorkRegisterCitation = _wire_types.WorkRegisterCitation
 WorkRegisterCiteParams = _wire_types.WorkRegisterCiteParams
 

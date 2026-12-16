@@ -1,5 +1,8 @@
 //! Released MobKit console composition with synthetic auth/model and an optional paired host.
-//! No Connect runtime, approval owner, live account or provider is constructed.
+//! No live account or provider is required.
+
+#[path = "mobkit_setup_member/embedded.rs"]
+mod embedded;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -1193,6 +1196,16 @@ async fn setup_builder(
     customizer: ConsoleSetupCustomizer,
     model: &str,
 ) -> UnifiedRuntimeBuilder {
+    roster_builder(mob_id, directory, model)
+        .await
+        .agent_customizer(Arc::new(customizer))
+}
+
+async fn roster_builder(
+    mob_id: meerkat_mob::MobId,
+    directory: &std::path::Path,
+    model: &str,
+) -> UnifiedRuntimeBuilder {
     let mut definition = meerkat_mob::MobDefinition::from_toml(&format!(
         r#"
 [mob]
@@ -1247,7 +1260,6 @@ deny=["send_message","reply_to_peer","send_request","send_response"]
         .await
         .unwrap()
         .roster_provider(Arc::new(MutableRosterProvider::new(roster)))
-        .agent_customizer(Arc::new(customizer))
         .access_controller(access)
         .module_config(MetaConfig {
             modules: vec![],

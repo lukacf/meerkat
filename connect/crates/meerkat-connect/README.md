@@ -1,4 +1,71 @@
-# Meerkat Connect native conversation
+# Meerkat Connect
+
+## Embed Connect in a Rust host
+
+From the workspace root, use this dependency for `meerkat_connect::embedded`.
+
+```toml
+[dependencies]
+meerkat-connect = { path = "connect/crates/meerkat-connect", default-features = false }
+```
+
+The host keeps its own session and dispatcher. The library uses Core and the
+Toolkit acquisition types. It builds without the terminal, Meta or Forge.
+Check the embedding dependency graph with
+`./scripts/repo-cargo tree --locked -p meerkat-connect --no-default-features -e normal,build`.
+The crate's development dependencies include native host fixtures for tests.
+
+The default `cli` feature enables the standalone terminal and `setup`. The
+`setup` feature includes the native conversation, Forge support and the Unix
+host adapter. The `console` feature adds the application gateway and also
+enables `setup`.
+
+### Offer an already connected read operation
+
+Implement [PreparedRead](../meerkat-toolkit/src/embedded.rs) on a trusted
+adapter bound to one account, operation and resource. Give the dispatcher
+a small shortlist for one session. The model can see these scope aliases.
+Use Core's existing search and load tools for deferred operations first.
+
+```rust
+use meerkat_connect::embedded::{EmbeddedConnect, PreparedRead, RegistrationError};
+use meerkat_core::{AgentToolDispatcher, SessionId};
+use std::sync::Arc;
+
+fn member_tools(
+    session: SessionId,
+    history: Arc<dyn PreparedRead>,
+) -> Result<Arc<dyn AgentToolDispatcher>, RegistrationError> {
+    let tools = EmbeddedConnect::new(session, "messages.history", "launch", history)?;
+    Ok(Arc::new(tools))
+}
+```
+
+1. Attach the dispatcher to the member's build. For an existing host tool
+   chain use Core's dynamic composite. Reserve the named operation and the
+   two control names in that chain to avoid collisions.
+2. The agent calls `tools_request` with
+   `{"operation":"messages.history","resource":"launch"}`. It gets a
+   request ID, the tool name and `staged`. The same scope and binding
+   revision return the same ID.
+3. At the next catalog poll the dispatcher publishes the named tool.
+   `tools_status` takes `{"request_id":"…"}`. A `published` result describes
+   this dispatcher. Core still applies member filters and policy.
+4. The agent calls the named operation with its business arguments. The
+   host checks the trusted session and policy again. Pin the exact revision
+   at the adapter's read boundary. Invalidate it on revocation, account
+   change or replacement, even if the schema stays identical.
+
+Projection is session-local. Rebuild from current host authority after
+restart. The request never runs a helper, acquires a credential, installs
+software or authorizes a write. For setup requiring an operator or an
+installation, retain the existing setup owner and its durable receipts.
+
+See the [Core session test](../meerkat-toolkit/tests/embedded_acquisition.rs)
+and the [Meta roster test](tests/mobkit_setup_member/embedded.rs) for
+working host composition and scripted model calls.
+
+## Native conversation
 
 This page distinguishes current private source wiring from historical component checks. The standalone product still awaits native and installed-product qualification. Current native composition depends on the selected candidate sources, not merely the older released version numbers in the historical examples below. See the [development status](../../docs/releases/follow-up.md) and [availability](../../docs/site/availability.mdx) for qualification limits.
 

@@ -4217,6 +4217,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "hex",
+ "meerkat",
  "meerkat-authorization",
  "meerkat-authorization-contracts",
  "meerkat-core",

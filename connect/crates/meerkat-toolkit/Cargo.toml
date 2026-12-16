@@ -41,6 +41,7 @@ meerkat-runtime.workspace = true
 rusqlite.workspace = true
 
 [dev-dependencies]
+meerkat.workspace = true
 chrono = "0.4"
 tempfile.workspace = true
 rusqlite.workspace = true

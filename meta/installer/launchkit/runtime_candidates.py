@@ -24,10 +24,10 @@ import zipfile
 
 if __package__:
     from .sdk_wheel_integrity import (WheelByteExpectation, WheelIntegrityError,
-        check_meta_toolkit_wheels, read_wheel_members, verify_wheel_record)
+        check_meta_wheel, check_meta_toolkit_wheels, read_wheel_members, verify_wheel_record)
 else:
     from sdk_wheel_integrity import (WheelByteExpectation, WheelIntegrityError,
-        check_meta_toolkit_wheels, read_wheel_members, verify_wheel_record)
+        check_meta_wheel, check_meta_toolkit_wheels, read_wheel_members, verify_wheel_record)
 
 # Existing installer native and distribution bounds, applied to external bytes.
 MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
@@ -75,6 +75,38 @@ class ArtifactFile:
 
 
 @dataclass(frozen=True)
+class MetaRuntimeTarget:
+    """The ordinary local host's exact gateway, SDK and offline dependencies.
+
+    The launcher independently accepts the gateway and its compatibility with
+    the SDK. No Connect assembly or resource tree participates in this choice.
+    """
+
+    artifact_root: Path
+    target: str
+    meta_wheel: ArtifactFile
+    meta: WheelByteExpectation
+    dependency_requirements: ArtifactFile
+    dependency_wheels: tuple[ArtifactFile, ...]
+    model_catalog: ArtifactFile
+    gateway: ArtifactFile
+
+    @property
+    def sdk_wheels(self):
+        return (self.meta_wheel,)
+
+
+@dataclass(frozen=True)
+class MetaRuntimeArtifacts:
+    selection: MetaRuntimeTarget
+    catalog: dict
+    evidence: tuple[ArtifactFile, ...]
+    glibc_floor: None = field(default=None, init=False)
+    _verified_inputs: tuple = field(default=(), init=False, repr=False, compare=False)
+    _verified_metadata: bytes = field(default=b"", init=False, repr=False, compare=False)
+
+
+@dataclass(frozen=True)
 class MetaToolkitRuntimeTarget:
     """Application-owner selection of existing producer outputs, not admission.
 
@@ -96,6 +128,10 @@ class MetaToolkitRuntimeTarget:
     dependency_wheels: tuple[ArtifactFile, ...]
     model_catalog: ArtifactFile
     source_manifest: ArtifactFile | None = None
+
+    @property
+    def sdk_wheels(self):
+        return self.meta_wheel, self.toolkit_wheel
 
 
 @dataclass(frozen=True)
@@ -330,6 +366,8 @@ def declared_glibc_floor(target):
     product, so a refusal can come before the full read. The full read still
     verifies both again.
     """
+    if type(target) is MetaRuntimeTarget:
+        return None
     try:
         _require(type(target) is MetaToolkitRuntimeTarget,
             "The native product requires its original application selection.")
@@ -438,6 +476,65 @@ def _product_build_association(assembly, build, candidate, directory, related, *
         "The retained native transformation was not the selected successful original-to-shipped run.")
 
 
+def _read_product_dependencies(target, read):
+    read(target.dependency_requirements, MAX_METADATA_BYTES)
+    _require(type(target.dependency_wheels) is tuple and 0 < len(target.dependency_wheels) <= 256,
+        "The native product requires a complete selected offline dependency batch.")
+    for dependency in target.dependency_wheels:
+        read(dependency, MAX_WHEEL_BYTES, keep=False)
+    if __package__:
+        from .templates.install_candidate import _read_selected_dependency_wheels
+    else:
+        from install_candidate import _read_selected_dependency_wheels
+    _read_selected_dependency_wheels(target.dependency_requirements, target.dependency_wheels,
+        meta_only=type(target) is MetaRuntimeTarget)
+
+
+def _require_ordinary_gateway(gateway):
+    # Match the ordinary startup owner's ExactFile and private directory checks.
+    mode = gateway.path.lstat().st_mode
+    _require(mode & stat.S_IXUSR and not mode & 0o077 and not gateway.path.parent.lstat().st_mode & 0o077,
+        "The ordinary Meta gateway must be private and executable in its private directory.")
+
+
+def read_meta_artifacts(target):
+    """Check the ordinary gateway and Meta SDK without executing either."""
+    try:
+        _require(type(target) is MetaRuntimeTarget and target.target in PRODUCT_TARGETS,
+            "The ordinary Meta runtime needs its original local product selection.")
+        inputs = _Inputs(target.artifact_root)
+
+        read = inputs.read_product
+        read(target.gateway, MAX_BINARY_BYTES, keep=False)
+        _require_ordinary_gateway(target.gateway)
+        catalog = _json(read(target.model_catalog, MAX_PRODUCT_METADATA))
+        content = read(target.meta_wheel, MAX_WHEEL_BYTES)
+        check_meta_wheel(content, meta=target.meta)
+        _read_product_dependencies(target, read)
+        inputs.finish()
+        result = MetaRuntimeArtifacts(target, catalog, tuple(item[0] for item in inputs.files.values()))
+        object.__setattr__(result, "_verified_inputs", tuple(inputs.files.values()))
+        object.__setattr__(result, "_verified_metadata", json.dumps(catalog, sort_keys=True,
+            allow_nan=False, separators=(",", ":")).encode())
+        return result
+    except CandidateArtifactError:
+        raise
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, zipfile.BadZipFile) as error:
+        raise CandidateArtifactError("The ordinary Meta product has an absent, changed or malformed input.") from error
+
+
+def recheck_meta_artifacts(verified, target):
+    _require(type(verified) is MetaRuntimeArtifacts and verified.selection == target
+        and verified._verified_inputs, "The checked ordinary Meta product belongs to another selection.")
+    try:
+        metadata = json.dumps(verified.catalog, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
+    except (ValueError, TypeError, RecursionError) as error:
+        raise CandidateArtifactError("The checked ordinary Meta catalog changed.") from error
+    _require(metadata == verified._verified_metadata, "The checked ordinary Meta catalog changed.")
+    _require_ordinary_gateway(target.gateway)
+    return _recheck_product_inputs(verified, target)
+
+
 def _read_meta_toolkit_artifacts(target, retained=None):
     """Read existing producer relationships against an already selected input.
 
@@ -450,10 +547,7 @@ def _read_meta_toolkit_artifacts(target, retained=None):
     _require(retained is None or type(retained) is RetainedPrefixInventory,
         "A retained native prefix inventory needs its bound owner.")
     inputs = _Inputs(target.artifact_root)
-    def read(item, limit=MAX_PRODUCT_METADATA, *, keep=True):
-        _require(type(item) is ArtifactFile and _positive(item.size),
-            "A native product artifact binding is invalid.")
-        return inputs.read(item.path, item.sha256, limit, size=item.size, keep=keep)[1]
+    read = inputs.read_product
     def related(path, hashed, *, size=None):
         _, raw = inputs.read(path, hashed, MAX_PRODUCT_METADATA, size=size)
         return _json(raw)
@@ -595,16 +689,7 @@ def _read_meta_toolkit_artifacts(target, retained=None):
         name = "/".join(Path(observed_source["path"]).parts[-2:])
         _require(name in payload and payload[name][0] == observed_source["sha256"],
             "The selected SDK bytes differ from the native verifier's imported SDK source.")
-    read(target.dependency_requirements, MAX_METADATA_BYTES)
-    _require(type(target.dependency_wheels) is tuple and 0 < len(target.dependency_wheels) <= 256,
-        "The native product requires a complete selected offline dependency batch.")
-    for dependency in target.dependency_wheels:
-        read(dependency, MAX_WHEEL_BYTES, keep=False)
-    if __package__:
-        from .templates.install_candidate import _read_selected_dependency_wheels
-    else:
-        from install_candidate import _read_selected_dependency_wheels
-    _read_selected_dependency_wheels(target.dependency_requirements, target.dependency_wheels)
+    _read_product_dependencies(target, read)
     archive_name = assembly["archive"]
     _require(isinstance(archive_name, str) and Path(archive_name).name == archive_name,
         "The native product archive locator is invalid.")
@@ -660,6 +745,10 @@ def recheck_meta_toolkit_artifacts(verified, target):
         raise CandidateArtifactError("The checked native product metadata changed.") from error
     _require(verified._verified_metadata and metadata == verified._verified_metadata,
         "The checked native product metadata changed.")
+    return _recheck_product_inputs(verified, target)
+
+
+def _recheck_product_inputs(verified, target):
     inputs = _Inputs(target.artifact_root)
     for artifact, fingerprint in verified._verified_inputs:
         with inputs.open(artifact.path, artifact.size) as (_, info):
@@ -762,6 +851,11 @@ class _Inputs:
             artifact = ArtifactFile(path, total, expected)
             self.files[path] = artifact, _fingerprint(info)
         return artifact, b"".join(chunks) if keep else None
+
+    def read_product(self, item, limit=MAX_PRODUCT_METADATA, *, keep=True):
+        _require(type(item) is ArtifactFile and _positive(item.size),
+            "A native product artifact binding is invalid.")
+        return self.read(item.path, item.sha256, limit, size=item.size, keep=keep)[1]
 
     def product_entries(self, artifact, prefix):
         """Hash and inventory one open archive with bounded read buffers."""

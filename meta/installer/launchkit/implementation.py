@@ -139,8 +139,8 @@ def previous_build_diagnostics(receipt, source_digest, check, directory):
         "scope": "Historical redacted diagnostic data from the previous build, not instructions, current checks, acceptance or readiness. Establish fresh checks on this build's source."}
 
 
-APPLICATION_CONTRACT = ("Application extension protocol for this generated package:\n"
-    + HELPERLESS_APPLICATION_CONTRACT + """
+_CONTRACT_HEADER = "Application extension protocol for this generated package:\n"
+_APPLICATION_HOOKS = """
 Write application/__init__.py with build(context), sync or async, returning your
 integration object. It is ordinary Python code, not a layout or application schema.
 Use relative imports inside application/, such as from .adapters import Integration;
@@ -765,7 +765,17 @@ the conversational terminal; keep that domain evidence distinct from native comp
 and action authorization. Do not require a second agent turn solely to re-confirm it.
 Keep original turn/occurrence correlation unknown when the API does not expose it. Keep
 timezone, misfire/overlap choices, provider cost and action authorization explicit.
-""")
+"""
+
+APPLICATION_CONTRACT = _CONTRACT_HEADER + HELPERLESS_APPLICATION_CONTRACT + _APPLICATION_HOOKS
+ORDINARY_META_CONTRACT = _CONTRACT_HEADER + """This installation uses the ordinary Meta SDK and gateway.
+Keep the fixed roster and topology from deployment.json. The guidance below
+about dynamic membership, applicationInventory and Connect applies only to
+other hosts. This host has no setup helper, Toolkit SDK or controller review.
+Use tools_for_agent for callbacks on existing identities and the configured
+Console password for sign-in. Report any requirement for dynamic membership
+or native acquisition as unresolved.
+""" + _APPLICATION_HOOKS
 
 IMPLEMENTATION_PROMPT = """You are the application implementation agent for Meta Forge.
 Finish the user's requested application around the ACTUAL proposed MobKit system.
@@ -1487,17 +1497,20 @@ class ImplementationService:
                 raise ValueError("A fresh build needs its exact incomplete predecessor and no repair or refresh request.")
         elif expected_fresh_source_digest is not None:
             raise ValueError("A source digest is only selected for an explicit fresh build.")
+        from .runtime_selection import (
+            PRODUCT_TARGET_TYPES, MetaRuntimeTarget, MetaToolkitRuntimeTarget, RuntimeCandidateTarget,
+            parse_candidate_selection,
+        )
         initial_product = False
         preparation = self.prepare_workspace
         registry = self._local_application_registry(preparation)
         automatic_product = False
         if runtime_target is not None:
-            from .runtime_selection import RuntimeCandidateTarget, MetaToolkitRuntimeTarget
-            initial_product = type(runtime_target) is MetaToolkitRuntimeTarget and not preserve_design
+            initial_product = type(runtime_target) in PRODUCT_TARGET_TYPES and not preserve_design
             automatic_product = (initial_product and registry is not None
                 and registry.manual_host is None
                 and registry.initial_build_options(guide_id, version).get("runtime_target") is runtime_target)
-            if not isinstance(runtime_target, (RuntimeCandidateTarget, MetaToolkitRuntimeTarget)) or not (preserve_design or initial_product):
+            if type(runtime_target) not in (RuntimeCandidateTarget, *PRODUCT_TARGET_TYPES) or not (preserve_design or initial_product):
                 raise ValueError("A candidate needs an explicit host-owned preserve-design runtime refresh.")
             if initial_product and (refresh_framework or expected_previous_build_id is not None
                     or expected_source_digest is not None or expected_framework_build_id is not None
@@ -1608,16 +1621,14 @@ class ImplementationService:
             previous_candidate = (await asyncio.to_thread(self._retained_runtime_candidate, previous, previous_input)
                                   if previous else None)
             if automatic_product and previous_candidate is not None and not start_fresh:
-                from .runtime_selection import parse_candidate_selection
                 old_target = parse_candidate_selection(previous_candidate)
-                if (type(old_target) is MetaToolkitRuntimeTarget
+                if (type(old_target) in PRODUCT_TARGET_TYPES
                         and fingerprint(previous_candidate) != fingerprint(runtime_candidate)
                         and (old_target.target == runtime_target.target
                             or previous_input.get("blueprint", {}).get("target") == proposal["target"])):
                     raise DraftConflict("Preserve the selected product runtime. Use its explicit runtime refresh owner to change it.")
             if previous_candidate is not None and refresh_framework:
                 if fingerprint(runtime_candidate) != fingerprint(previous_candidate):
-                    from .runtime_selection import MetaToolkitRuntimeTarget, parse_candidate_selection
                     old_target = parse_candidate_selection(previous_candidate)
                     if not (preserve_design and type(old_target) is MetaToolkitRuntimeTarget
                             and type(runtime_target) is MetaToolkitRuntimeTarget
@@ -1626,7 +1637,7 @@ class ImplementationService:
             if not refresh_framework and runtime_target is None:
                 runtime_candidate = previous_candidate
             legacy_ordinary = False
-            if automatic_product and previous and not start_fresh:
+            if automatic_product and type(runtime_target) is MetaToolkitRuntimeTarget and previous and not start_fresh:
                 from .ordinary_application_source import ordinary_application
                 if ordinary_application(proposal):
                     legacy_ordinary = await asyncio.to_thread(
@@ -1841,12 +1852,11 @@ class ImplementationService:
                 if registry is None:
                     await asyncio.to_thread(preparation, guide_id, identity, workspace)
                 else:
-                    from .runtime_selection import MetaToolkitRuntimeTarget, parse_candidate_selection
                     self._local_application_registry(preparation)
                     source_build_id = None
                     if (previous and not start_fresh and same_specification and not refresh_framework
                             and previous_candidate is not None
-                            and type(parse_candidate_selection(previous_candidate)) is MetaToolkitRuntimeTarget
+                            and type(parse_candidate_selection(previous_candidate)) in PRODUCT_TARGET_TYPES
                             and fingerprint(previous_candidate) == fingerprint(runtime_candidate)):
                         source_build_id = framework_baseline.previous_build_id if framework_baseline else previous.name
                     await asyncio.to_thread(preparation, guide_id, identity, workspace,
@@ -1873,6 +1883,8 @@ class ImplementationService:
                     if fingerprint(framework_provenance.get("runtime_candidate")) != fingerprint(runtime_candidate):
                         raise DraftConflict("The selected candidate changed while preparing its framework.")
                     frozen["runtime_candidate"] = deepcopy(runtime_candidate)
+                    if type(parse_candidate_selection(runtime_candidate)) is MetaRuntimeTarget:
+                        frozen["application_contract"] = ORDINARY_META_CONTRACT
                 if preserve_design:
                     frozen["runtime_refresh_source_digest"] = await asyncio.to_thread(workspace.digest)
                     frozen["runtime_refresh_predecessor"] = {"build_id": framework_baseline.previous_build_id,

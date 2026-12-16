@@ -25,9 +25,10 @@ function realSection(file,start,end) {
 const rendered=await build({stdin:{sourcefile:'native-bundle-presentation.jsx',
   resolveDir:fileURLToPath(new URL('.',import.meta.url)),loader:'jsx',contents:`
     import React,{useState,useEffect,useMemo,useRef} from 'react';
+    import {CapabilityRequirements} from './capability-requirements.jsx';
     import {NativeBundleSelection} from './native-bundle-selection.jsx';
     import {toolSummary} from './evolving-plan-state.mjs';
-    import {canResizeClass,classInstanceLimit,resizeClass} from './state.mjs';
+    import {canResizeClass,classHasRequirements,classInstanceLimit,resizeClass} from './state.mjs';
     ${realSection('app.jsx','const paths =','function Modal(')}
     ${realSection('app.jsx','function Avatar(','function messageEntry(')}
     ${realSection('app.jsx','function AllowlistInput(','function ArchitectConversation(')}
@@ -108,7 +109,7 @@ test('mounted class tool details retain exact native selections through an unrel
 test('mounted guided role details disclose bundles without a false empty or read-access summary',async()=>{
   await mounted(async({render,click,document})=>{
     const bp=plan(),c=bp.agent_classes[0],before=structuredClone(c);
-    await render('AgentRow',{agent:c,disabled:false,instanceLimit:10,canDecrease:false});
+    await render('AgentRow',{agent:c,disabled:false,canIncrease:true,canDecrease:false});
     await click(document.querySelector('.ep-tools-toggle'));
     disclosure(document);
     assert.match(document.querySelector('.ep-tool-tags').textContent,/1 native bundle selected/);
@@ -145,5 +146,24 @@ test('mounted identity details disclose actual retained bundles without fabricat
     const old={...selected,tools:{...selected.tools}};delete old.tools.rust_bundles;
     await render('OwnerRelationships',{selected:old,model});
     assert.match(document.body.textContent,/No tools or source access configured/);
+  });
+});
+
+test('the Advanced editor keeps declared member operations separate from native bundles and MCP grants', async () => {
+  await mounted(async ({ render, document }) => {
+    const bp = plan(), c = bp.agent_classes[0];
+    bp.agent_classes.push(agent('setup'));
+    bp.requirements = { 'assistant:main': { needs: [{ role: 'service_connector', operation: 'messages.history',
+      effect: 'read', purpose: 'weekly-summary', resource: 'launch-channel' }] } };
+    const before = structuredClone(bp);
+    await render('Connections', { bp });
+    const review = document.querySelector('.capability-requirements');
+    assert.match(review.textContent, /assistant:main.*messages\.history.*launch-channel/);
+    assert.equal(review.querySelectorAll('button, input').length, 0);
+    assert.equal(document.querySelectorAll('.connection-address').length, 0);
+    await render('ClassInspector', { c, bp });
+    assert.equal(document.querySelector('button[aria-label="More instances"]').disabled, true);
+    assert.equal([...document.querySelectorAll('button')].find(b => b.textContent.trim() === 'Delete class').disabled, true);
+    assert.deepEqual(bp, before);
   });
 });

@@ -12,6 +12,8 @@ import "../../packages/console-components/src/styles/index.css";
 import "./fonts/fonts.css";
 import "./styles.css";
 import { GuidedSetup } from "./guided.jsx";
+import { CapabilityRequirements } from "./capability-requirements.jsx";
+import { changeReadRequirement } from "./capability-requirements.mjs";
 import { NativeBundleSelection } from "./native-bundle-selection.jsx";
 import {
   DEFAULT_MODELS,
@@ -24,6 +26,7 @@ import {
   newClass,
   resizeClass,
   canResizeClass,
+  classHasRequirements,
   classInstanceLimit,
   removeClass,
   removeConnection,
@@ -295,6 +298,7 @@ export function App() {
   const latest = useRef(bp),
     fileInput = useRef(null);
   const advancedOwner = useRef(null), guidedBlueprint = useRef(null);
+  const activeReview = useRef(null), activeImport = useRef(null);
   const startup = useRef({ mounted: false, sequence: 0, pending: null });
   const draftStorage = useRef(null);
   latest.current = bp;
@@ -333,7 +337,7 @@ export function App() {
         catch { throw new Error("The saved draft is not valid JSON. Download a copy to recover it, or explicitly replace this browser's draft."); }
         if (!saved || saved.schema_version !== 2)
           throw new Error("This saved draft uses an unsupported format. Download a copy to recover it, or explicitly replace this browser's draft.");
-        draft = (await request("/api/blueprint/import", { method: "POST", body: saved, timeoutMs: 30000 })).blueprint;
+        draft = (await request("/api/blueprint/import", { method: "POST", jsonSource: raw, timeoutMs: 30000 })).blueprint;
         if (!current()) return;
       }
       if (storage && storage.getItem(DRAFT_KEY) !== raw)
@@ -387,6 +391,7 @@ export function App() {
           setDraftStorageAvailable(true);
         }
       } catch { setDraftStorageAvailable(false); }
+      activeReview.current = null;
       setValidation(null);
     }
   }, [bp]);
@@ -433,6 +438,7 @@ export function App() {
     const next =
       typeof nextOrFn === "function" ? nextOrFn(clone(current)) : nextOrFn;
     if (JSON.stringify(current) === JSON.stringify(next)) return;
+    activeImport.current = null;
     setHistory((h) => [...h.slice(-39), current]);
     setFuture([]);
     setBp(next);
@@ -483,12 +489,14 @@ export function App() {
   }
   function undo() {
     if (!history.length) return;
+    activeImport.current = null;
     setFuture((f) => [latest.current, ...f]);
     setBp(history.at(-1));
     setHistory((h) => h.slice(0, -1));
   }
   function redo() {
     if (!future.length) return;
+    activeImport.current = null;
     setHistory((h) => [...h, latest.current]);
     setBp(future[0]);
     setFuture((f) => f.slice(1));
@@ -530,7 +538,10 @@ export function App() {
     const owner = advancedOwner.current;
     const ownsSelection = () => advancedOwner.current === owner &&
       (typeof isCurrent !== "function" || isCurrent());
-    if (!ownsSelection()) return null;
+    if (!owner || !ownsSelection()) return null;
+    const review = { owner, blueprint: bp };
+    activeReview.current = review;
+    setValidation(null);
     setValidating(true);
     setError("");
     const snapshot = JSON.stringify(bp);
@@ -540,25 +551,33 @@ export function App() {
         body: bp,
       });
       if (!ownsSelection()) return null;
-      if (JSON.stringify(latest.current) !== snapshot)
+      if (activeReview.current !== review || JSON.stringify(latest.current) !== snapshot)
         throw new Error(
           "The blueprint changed during validation. Review the current package again.",
         );
+      review.result = result;
       setValidation(result);
       return result;
     } catch (e) {
       if (ownsSelection()) setError(e.message);
       return null;
     } finally {
-      setValidating(false);
+      if (advancedOwner.current === owner) setValidating(false);
     }
+  }
+  function saveTeam() {
+    const review = activeReview.current;
+    if (!review || review.owner !== advancedOwner.current || review.blueprint !== latest.current ||
+        review.result !== validation || !validation?.portable_team || validating) return;
+    // Keep the exact reviewed UTF-8 bytes, including the final newline.
+    downloadBlob(new Blob([validation.portable_team], { type: "application/json" }), `${bp.project.slug}.team.json`);
   }
   async function download() {
     const owner = advancedOwner.current, selected = bp, snapshot = JSON.stringify(selected);
     const current = () => advancedOwner.current === owner && JSON.stringify(latest.current) === snapshot;
     if (!owner || !current()) return;
     const result = await validate(current);
-    if (!result || !current()) return;
+    if (!result || !current() || result.package_availability?.available === false) return;
     try {
       const response = await fetch("/api/blueprint/package", {
         method: "POST",
@@ -575,22 +594,33 @@ export function App() {
       if (current()) setError(e.message);
     }
   }
-  async function importFile(event) {
+  async function importBlueprint(source, apply, reportError) {
+    const owner = advancedOwner.current, draft = latest.current;
+    if (!owner) return;
+    const ticket = {};
+    activeImport.current = ticket;
+    const current = () => startup.current.mounted && activeImport.current === ticket &&
+      advancedOwner.current === owner && latest.current === draft;
+    try {
+      if (source.size > 500000)
+        throw new Error("Choose a blueprint smaller than 500 KB.");
+      const result = await request("/api/blueprint/import", { method: "POST", jsonSource: source });
+      if (current()) apply(result.blueprint);
+    } catch (e) {
+      if (current()) reportError(e.message);
+    } finally {
+      if (activeImport.current === ticket) activeImport.current = null;
+    }
+  }
+  function importFile(event) {
     const file = event.target.files?.[0];
     event.target.value = "";
     if (!file) return;
-    try {
-      if (file.size > 500000)
-        throw new Error("Choose a blueprint smaller than 500 KB.");
-      const result = await request("/api/blueprint/import", {
-        method: "POST",
-        body: JSON.parse(await file.text()),
-      });
-      update(result.blueprint);
+    setError("");
+    return importBlueprint(file, (next) => {
+      update(next);
       notify("Blueprint imported.");
-    } catch (e) {
-      setError(e.message);
-    }
+    }, setError);
   }
   async function sendArchitect(message) {
     if (!message.trim() || architectBusy) return;
@@ -902,7 +932,17 @@ export function App() {
         </div>
       )}
       {tab === "tools" && (
-        <Connections bp={bp} update={update} setModal={setModal} />
+        <Connections bp={bp} update={update} setModal={setModal}
+          requirementEditor={{
+            edit: (original) => {
+              activeImport.current = null;
+              setModal({ type: "requirement", bp, original });
+            },
+            remove: (original) => update(changeReadRequirement(bp, original, null)),
+            review: () => { goTab("deploy"); validate(); },
+            validating,
+          }}
+        />
       )}
       {tab === "flows" && <Flows bp={bp} update={update} />}
       {tab === "knowledge" && <Knowledge bp={bp} update={update} />}
@@ -915,6 +955,7 @@ export function App() {
           validating={validating}
           validate={validate}
           download={download}
+          saveTeam={saveTeam}
         />
       )}
     </div>
@@ -1035,6 +1076,10 @@ export function App() {
                 blueprint: clone(bp),
               });
               advancedOwner.current = null;
+              activeImport.current = null;
+              activeReview.current = null;
+              setValidating(false);
+              setValidation(null);
               if (guidedBlueprint.current) update(guidedBlueprint.current);
               setMode("guide");
             }}
@@ -1244,12 +1289,16 @@ export function App() {
         {modal?.type === "json" && (
           <JsonModal
             bp={bp}
-            onClose={() => setModal(null)}
-            onApply={(next) => {
+            onEdit={() => { activeImport.current = null; }}
+            onClose={() => {
+              activeImport.current = null;
+              setModal(null);
+            }}
+            onApply={(source, reportError) => importBlueprint(source, (next) => {
               update(next);
               setModal(null);
               notify("Blueprint updated.");
-            }}
+            }, reportError)}
           />
         )}
         {modal?.type === "edges" && (
@@ -1272,6 +1321,17 @@ export function App() {
             bp={bp}
             update={update}
             onClose={() => setModal(null)}
+          />
+        )}
+        {modal?.type === "requirement" && modal.bp === bp && (
+          <RequirementModal
+            bp={bp}
+            original={modal.original}
+            onClose={() => setModal(null)}
+            onApply={(next) => {
+              update(next);
+              setModal(null);
+            }}
           />
         )}
         {modal?.type === "connector" && (
@@ -1683,6 +1743,7 @@ function ClassInspector({
   onDuplicate,
 }) {
   const [subtab, setSubtab] = useState("profile");
+  const hasRequirements = classHasRequirements(bp, c.id);
   const toolChange = (patch) => onChange({ tools: { ...c.tools, ...patch } });
   return (
     <aside className="class-inspector">
@@ -1749,7 +1810,7 @@ function ClassInspector({
                 />
                 <button
                   aria-label="More instances"
-                  disabled={c.instances >= classInstanceLimit(bp, c.id)}
+                  disabled={c.instances >= classInstanceLimit(bp, c.id) || !canResizeClass(bp, c.id, c.instances + 1)}
                   onClick={() => onResize(c.instances + 1)}
                 >
                   +
@@ -1757,12 +1818,17 @@ function ClassInspector({
                 <small>
                   {c.instances === 0
                     ? "Reusable class - no initial identities"
+                    : c.members?.length
+                    ? c.members.length === 1 ? `${c.id}:${c.members[0].key}` : `${c.members.length} named members`
                     : c.instances === 1
                     ? `${c.id}:main`
                     : `${c.id}:1 ... ${c.id}:${c.instances}`}
                 </small>
               </div>
             </Field>
+            {hasRequirements && <p className="notice">
+              Move or remove a member’s capability requirements before changing its identity. Edit reads in Connections and other effects in Source.
+            </p>}
             <div className="field-divider" />
             <Field label="Model provider">
               <select
@@ -1951,7 +2017,7 @@ function ClassInspector({
         <Button
           icon="trash"
           tone="danger"
-          disabled={bp.agent_classes.length === 1}
+          disabled={bp.agent_classes.length === 1 || hasRequirements}
           onClick={onDelete}
         >
           Delete class
@@ -1960,7 +2026,7 @@ function ClassInspector({
     </aside>
   );
 }
-function Connections({ bp, update, setModal }) {
+function Connections({ bp, update, setModal, requirementEditor }) {
   const [query, setQuery] = useState(""),
     [results, setResults] = useState(null),
     [loading, setLoading] = useState(false),
@@ -1992,6 +2058,7 @@ function Connections({ bp, update, setModal }) {
           </Button>
         }
       />
+      <CapabilityRequirements plan={bp} editor={requirementEditor} />
       <div className="registry-search">
         <div>
           <span className="registry-mark">
@@ -2222,6 +2289,62 @@ function safeUrl(url) {
   } catch {
     return false;
   }
+}
+function RequirementModal({ bp, original, onClose, onApply }) {
+  const members = identities(bp);
+  const [error, setError] = useState("");
+  function submit(event) {
+    event.preventDefault();
+    const fields = event.currentTarget.elements;
+    const draft = Object.fromEntries(["member", "group", "operation", "resource", "purpose"]
+      .map((name) => [name, fields.namedItem(name).value]));
+    try {
+      onApply(changeReadRequirement(bp, original, draft));
+    } catch (e) {
+      setError(e.message);
+    }
+  }
+  return (
+    <Modal
+      title={original ? "Edit read requirement" : "Add read requirement"}
+      subtitle="Declare one service read. The host decides whether the member can access it."
+      onClose={onClose}
+    >
+      <form id="read-requirement" className="modal-body requirement-form" onSubmit={submit} onChange={() => setError("")}>
+        <Field label="Team member">
+          <select name="member" required defaultValue={original?.member || (members.length === 1 ? members[0].id : "")}>
+            <option disabled value="">Choose a member</option>
+            {members.map(({ id, name }) => <option key={id} value={id}>{name} ({id})</option>)}
+          </select>
+        </Field>
+        <Field label="When is this needed?">
+          <select name="group" defaultValue={original?.group || "needs"}>
+            <option value="needs">Required at startup</option>
+            <option value="may_request">Request later for operator review</option>
+          </select>
+        </Field>
+        <Field label="Operation" help="Use a dotted service operation with lowercase names.">
+          <input name="operation" required maxLength={192} defaultValue={original?.row.operation}
+            autoCapitalize="none" spellCheck={false} placeholder="messages.history" />
+        </Field>
+        <Field label="Resource" help="Give the resource a logical name. Keep account details and credentials on the host.">
+          <input name="resource" required maxLength={80} defaultValue={original?.row.resource}
+            autoCapitalize="none" spellCheck={false} placeholder="launch-channel" />
+        </Field>
+        <Field label="Purpose" help="Use a short lowercase identifier for the reason for this read.">
+          <input name="purpose" required maxLength={80} defaultValue={original?.row.purpose}
+            autoCapitalize="none" spellCheck={false} placeholder="weekly-summary" />
+        </Field>
+      </form>
+      {error && <p className="notice amber requirement-error" role="alert">{error}</p>}
+      <footer>
+        <Button onClick={onClose}>Cancel</Button>
+        <Button type="submit" form="read-requirement" tone="primary">
+          {original ? "Save changes" : "Add requirement"}
+        </Button>
+      </footer>
+    </Modal>
+  );
 }
 function ConnectorModal({ bp, connection, onClose, onApply }) {
   const [mode, setMode] = useState(connection ? "form" : "paste"),
@@ -2998,16 +3121,24 @@ function Deployment({
   validating,
   validate,
   download,
+  saveTeam,
 }) {
   const [selected, setSelected] = useState("");
+  const unavailable = validation?.package_availability?.available === false;
+  const declared = Object.keys(bp.requirements || {}).length > 0;
+  const portable = validation?.valid === true &&
+    typeof validation.portable_team_sha256 === "string" && /^[a-f0-9]{64}$/.test(validation.portable_team_sha256) &&
+    typeof validation.portable_team === "string" && validation.portable_team.trim().length > 0;
   const files = validation?.files || [],
     chosen = files.find((f) => f.path === selected) || files[0];
   return (
     <div className="section-scroll">
       <SectionHeading
         eyebrow="YOUR SYSTEM, ON YOUR TERMS"
-        title="From blueprint to running team."
-        description="Choose where your system lives. Inspect the exact package, then run the installer on your machine."
+        title={declared ? "Review your team and its requirements." : "From blueprint to running team."}
+        description={declared
+          ? "A compatible host must resolve the declared services before launch. You can save eligible read-only teams as JSON."
+          : "Choose where your system lives. Inspect the exact package, then run the installer on your machine."}
       />
       <div className="deployment-targets">
         {[
@@ -3162,7 +3293,7 @@ function Deployment({
             </>
           )}
         </div>
-        <div className="deployment-summary">
+        {declared ? <CapabilityRequirements plan={bp} /> : <div className="deployment-summary">
           <span className="eyebrow">IN YOUR PACKAGE</span>
           {[
             [
@@ -3198,14 +3329,14 @@ function Deployment({
               </span>
             </div>
           ))}
-        </div>
+        </div>}
       </div>
       <div className="build-bar">
         <div>
-          <strong>Ready to make it real?</strong>
-          <p>
-            Validate the complete blueprint and inspect every generated file.
-          </p>
+          <strong>{declared ? "Review your team definition" : "Ready to make it real?"}</strong>
+          <p>{declared
+            ? "Check whether this plan can be saved for a compatible host."
+            : "Validate the complete blueprint and inspect every generated file."}</p>
         </div>
         <div className="button-row">
           <Button icon="code" disabled={validating} onClick={validate}>
@@ -3214,14 +3345,40 @@ function Deployment({
           <Button
             icon="download"
             tone="primary"
-            disabled={validating}
+            disabled={validating || unavailable || declared}
             onClick={download}
           >
             Download deployment
           </Button>
         </div>
       </div>
-      {validation && (
+      {(unavailable || portable) && (
+        <section className="package-preview">
+          {unavailable && <p className="notice amber" role="status">{validation.package_availability.reason}</p>}
+          {declared && !portable && validation.valid === true && (
+            <p>To save team JSON, use a local Mac or Linux target with fixed members and API key models.
+              Enable Native read-only policy in each class’s Tools tab. Keep only native memory and service reads,
+              with no workflows, setup helper, knowledge service or MCP connections.</p>
+          )}
+          {portable && (
+            <section aria-label="Portable team definition" style={{ marginTop: "1rem" }}>
+              <div className="subheading">
+                <h2>Read-only team definition</h2>
+                <Button icon="download" disabled={validating} onClick={saveTeam}>Save team JSON</Button>
+              </div>
+              <p>Take this team to a compatible host. The JSON contains no installer and grants no access.</p>
+              <p>A person must review the complete file before deployment. Record the approved digest separately
+                and verify the received file against it.</p>
+              <p>SHA-256 <code style={{ overflowWrap: "anywhere" }}>{validation.portable_team_sha256}</code></p>
+              <details>
+                <summary>Inspect {bp.project.slug}.team.json</summary>
+                <pre style={{ maxHeight: "24rem", overflow: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{validation.portable_team}</pre>
+              </details>
+            </section>
+          )}
+        </section>
+      )}
+      {validation && !unavailable && (
         <section className="package-preview">
           <div className="subheading">
             <h2>Deployment package</h2>
@@ -3349,7 +3506,7 @@ function ProjectModal({ bp, onApply, onClose }) {
     </Modal>
   );
 }
-function JsonModal({ bp, onApply, onClose }) {
+function JsonModal({ bp, onApply, onEdit, onClose }) {
   const [raw, setRaw] = useState(JSON.stringify(bp, null, 2)),
     [error, setError] = useState(""),
     [busy, setBusy] = useState(false);
@@ -3357,16 +3514,7 @@ function JsonModal({ bp, onApply, onClose }) {
     setBusy(true);
     setError("");
     try {
-      onApply(
-        (
-          await request("/api/blueprint/import", {
-            method: "POST",
-            body: JSON.parse(raw),
-          })
-        ).blueprint,
-      );
-    } catch (e) {
-      setError(e.message);
+      await onApply(raw, setError);
     } finally {
       setBusy(false);
     }
@@ -3384,7 +3532,10 @@ function JsonModal({ bp, onApply, onClose }) {
           className="json-editor"
           rows={24}
           value={raw}
-          onChange={(e) => setRaw(e.target.value)}
+          onChange={(e) => {
+            onEdit();
+            setRaw(e.target.value);
+          }}
         />
         {error && <div className="notice amber">{error}</div>}
       </div>

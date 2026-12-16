@@ -1,0 +1,41 @@
+{
+  "schema_version": 2,
+  "project": {
+    "slug": "launch-brief",
+    "name": "Launch brief",
+    "description": "Summarize the launch discussion every week."
+  },
+  "agent_classes": [
+    {
+      "id": "researcher",
+      "name": "Researcher",
+      "description": "Prepare the weekly launch brief.",
+      "instructions": "Summarize discussions in the launch channel. Ask for a document only when a decision needs more context.",
+      "tools": {"read_only": true}
+    }
+  ],
+  "topology": {"entrypoint": "researcher:main"},
+  "requirements": {
+    "researcher:main": {
+      "needs": [
+        {
+          "role": "service_connector",
+          "operation": "messages.history",
+          "effect": "read",
+          "resource": "launch-channel",
+          "purpose": "weekly-summary"
+        }
+      ],
+      "may_request": [
+        {
+          "role": "service_connector",
+          "operation": "documents.read",
+          "effect": "read",
+          "resource": "project-documents",
+          "purpose": "decision-context",
+          "review": "operator"
+        }
+      ]
+    }
+  }
+}

@@ -22,30 +22,7 @@ from .connect_installer_caller import (
     CustodyError, ExactFile, NativeInstallerCaller, _Preparation, _json,
     _path, _private_directory, _private_parent, _selection, _write_new,
 )
-
-
-def _sync_directory(path):
-    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-
-
-def _write_bytes(path, content):
-    """Stage original bytes with the existing caller's exclusive file rules."""
-    path = _path(path, fresh=True)
-    _private_parent(path)
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(descriptor, "wb") as stream:
-        os.fchmod(stream.fileno(), 0o600)
-        stream.write(content)
-        stream.flush()
-        os.fsync(stream.fileno())
-    _sync_directory(path.parent)
-    result = ExactFile(path, hashlib.sha256(content).hexdigest())
-    result.read()
-    return result
+from .meta_host_startup import _sync_directory, _write_bytes
 
 
 def application_command_executor(command, *, root: Path, timeout: float):

@@ -16,6 +16,25 @@ that runtime with identity, policy and Console. Forge guides design, authoring
 and packaging. See the [Meta/MobKit documentation](https://docs.rkat.ai/mobkit/introduction)
 for the application layer and its relationship to Core.
 
+### Options for source hosts
+
+- [Run a local team with Meta alone](ORDINARY_META_HOST.md) for a fixed
+  roster that needs no acquisition helper. The host selects its approved
+  Meta SDK, gateway and dependencies. Existing paired archives keep their
+  original requirements.
+- [Declare the operations each member needs](examples/capability-requirements/README.md)
+  to review startup prerequisites separately from later requests. The source
+  compiler can export these declarations. Packaging refuses unresolved ones.
+- [Export a portable read-only team](examples/capability-requirements/portable.md)
+  for an independent Rust Meta host. The JSON contains a definition and
+  service requirements. The destination supplies the adapters and decisions.
+- Inspect source, release inputs and installation evidence offline. From
+  `meta/installer`, run `python3 -B -m launchkit.compatibility` in the Forge
+  Python environment. Use `--help` for optional receipt, installed directory,
+  gateway and adapter paths. This reports recorded identities and local byte
+  comparisons. It cannot establish that a process is running or that a state
+  migration is safe.
+
 **First time here? Start with [the short setup walkthrough](GETTING_STARTED.md)**
 for the path from an idea to a useful installed job, and how to return safely.
 The reference below covers platform prerequisites, advanced configuration and

@@ -929,14 +929,14 @@ class GuideService:
         self._package_artifacts = {}
 
     async def package_availability(self, state):
-        from .runtime_selection import MetaToolkitRuntimeTarget, selected_runtime_artifacts
+        from .runtime_selection import MetaToolkitRuntimeTarget, PRODUCT_TARGET_TYPES, selected_runtime_artifacts
         if not (state.get("proposal") or state.get("blueprint")):
             return None
         provider = self.package_runtime_provider
         target = None if provider is None else await asyncio.to_thread(provider, copy.deepcopy(state))
         if target is None:
             return guide_package_availability(state)
-        if type(target) is not MetaToolkitRuntimeTarget:
+        if type(target) not in PRODUCT_TARGET_TYPES:
             raise ValueError("Package support requires its original selected product runtime.")
         from .runtime_candidates import CandidateArtifactError
         try:
@@ -945,7 +945,8 @@ class GuideService:
             self._package_artifacts[target] = verified
             local_target = {"macos-arm64": "mac", "linux-x86_64": "linux"}[target.target]
             desired = Blueprint.model_validate(state.get("proposal") or state["blueprint"]).target
-            if desired != local_target and not (desired == "gcp" and local_target == "linux"):
+            if desired != local_target and not (type(target) is MetaToolkitRuntimeTarget
+                    and desired == "gcp" and local_target == "linux"):
                 # Unsupported intent must remain readable and editable. The
                 # compiler and Build owner still enforce physical compatibility.
                 result = guide_package_availability(state)

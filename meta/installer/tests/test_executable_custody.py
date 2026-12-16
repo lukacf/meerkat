@@ -4,7 +4,7 @@ import os
 
 import pytest
 
-from launchkit import connect_installer_caller as module
+from launchkit import meta_host_startup as module
 
 
 def selected(tmp_path, content=b"selected gateway bytes\n"):

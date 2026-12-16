@@ -4,10 +4,10 @@ from __future__ import annotations
 import re
 
 from .projects import fingerprint
-from .blueprint import Blueprint
 
 
 def proposal_hash(value):
+    from .blueprint import Blueprint
     # Compiler input is the validated full blueprint, including defaults.
     # Invalid values remain distinct; they never gain a validated receipt here.
     try:

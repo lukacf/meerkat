@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import vm from "node:vm";
 import { toolSummary } from "./evolving-plan-state.mjs";
+import { classHasRequirements } from "./state.mjs";
 
 const require = createRequire(import.meta.url);
 const { transformSync } = require("esbuild");
@@ -16,6 +17,7 @@ assert.ok(start >= 0 && end > start);
 const jsx = transformSync(source.slice(start, end), { loader: "jsx", format: "cjs" }).code;
 const Toggle = () => {}, Field = () => {}, Icon = () => {}, Button = () => {}, AllowlistInput = () => {}, NativeBundleSelection = () => {};
 const ClassInspector = vm.runInNewContext(`${jsx}\nClassInspector`, {
+  classHasRequirements,
   React: { createElement: (type, props, ...children) => ({ type, props: props || {}, children }), Fragment: "fragment" },
   useState: () => ["tools", () => {}], Toggle, Field, Icon, Button, AllowlistInput, NativeBundleSelection,
 });

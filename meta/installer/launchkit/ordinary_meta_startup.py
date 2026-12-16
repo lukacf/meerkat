@@ -14,8 +14,8 @@ import os
 from pathlib import Path
 import stat
 
-from .connect_installer_caller import CustodyError, ExactFile, MAX_INPUT_BYTES, _path
-from .connect_application_startup import (
+from .meta_host_startup import (
+    CustodyError, ExactFile, MAX_INPUT_BYTES, _path,
     _ModelConfiguration, _joined, _model_builder_options, _owned_shutdown, _require_fixed_roster,
     _require_model_builder, _require_model_owner, _require_model_spec,
     _source_checks,
@@ -53,6 +53,7 @@ class OrdinaryMetaStartup:
     the existing owner must join these inputs to its accepted application.
     """
 
+    requires_toolkit = False
     require_tool_policy_source = False
     # Its Console keeps the configured password login. Native Console login
     # enrollment needs a selected Toolkit runtime, which this path never has.

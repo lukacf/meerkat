@@ -12,7 +12,7 @@ import uuid
 from .. import refusal, setup_version
 from ..client import UUID, short
 from ..errors import CliError, step
-from ..render import (json_text, last_guide_message, plan_lines, plan_summary, question_lines, setup_lines,
+from ..render import (document_lines, json_text, last_guide_message, plan_lines, plan_summary, question_lines, setup_lines,
                       setup_name)
 from ..review import approve, organization_document, plan_document, sha256_of
 from .host import state_directory
@@ -775,6 +775,9 @@ async def plan_validate(context):
     summary = preview.get("summary") or {}
     lines = [f"Valid blueprint: {summary.get('classes')} classes, {summary.get('agents')} agents, "
              f"{summary.get('connections')} connections, {summary.get('flows')} flows."]
+    requirements = (preview.get("resolved") or {}).get("requirements")
+    if requirements:
+        lines.extend(document_lines({"requirements": requirements}))
     for check in preview.get("checks") or []:
         lines.append(f"  {check.get('label')}: {check.get('status')} ({check.get('detail')})")
     availability = preview.get("package_availability") or {}

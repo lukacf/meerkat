@@ -11,6 +11,9 @@
 
 pub use meerkat_toolkit::embedded;
 
+#[cfg(all(feature = "mcp-host", not(target_arch = "wasm32")))]
+pub mod on_demand;
+
 #[cfg(all(feature = "console", unix))]
 pub mod application_acquisition;
 #[cfg(all(feature = "console", unix))]

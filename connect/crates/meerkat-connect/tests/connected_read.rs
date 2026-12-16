@@ -1,10 +1,13 @@
-//! A real stdio MCP server is already connected when a scripted agent asks
-//! for one read. Core owns the decision, grant, visibility and dispatch.
-#![cfg(all(unix, feature = "setup"))]
+//! A scripted agent asks for one read from a real stdio MCP server, either
+//! already connected or started on demand after Core issues the grant.
+#![cfg(all(unix, feature = "mcp-host"))]
 
 use async_trait::async_trait;
-use meerkat::{AgentBuildConfig, AgentFactory};
-use meerkat_connect::embedded::{Id, McpRead, McpReadRequests, ServiceAccess};
+use meerkat::{AgentBuildConfig, AgentFactory, DynAgent};
+use meerkat_connect::{
+    embedded::{Id, McpRead, McpReadRequests, ServiceAccess},
+    on_demand::OnDemandRead,
+};
 use meerkat_core::{
     AgentError, AgentLlmClient, AssistantBlock, Config, DynamicToolComposite, LlmStreamResult,
     McpServerConfig, Message, PrincipalKind, PrincipalRef, Provider, RuntimeBuildMode, SessionId,
@@ -22,8 +25,9 @@ use meerkat_core::{
         },
     },
     lifecycle::{RuntimeExecutionKind, run_primitive::ProviderParamsOverride},
+    mcp_config::McpAccountDeclaration,
     tool_grant::{GrantGatedTools, ToolGrantId, ToolGrantSubject, ToolGrantTarget},
-    types::ToolName,
+    types::{ToolCall, ToolName},
 };
 use meerkat_mcp::{
     McpCallContext, McpCallContextError, McpCallContextProvider, McpCallTarget, McpRouter,
@@ -69,10 +73,20 @@ fn launch_read() -> McpRead {
     }
 }
 
-// The peer only serves the launch queue. Record every tools/call before
-// responding so an extra call or a leaked sibling cannot pass unnoticed.
+// Count process starts separately from calls. A server launched before
+// approval would otherwise leave no trace until the first tools/call.
 const PEER: &str = r#"
 import json, sys
+calls, starts, mode = sys.argv[1:]
+with open(starts, 'a') as log:
+    print('started', file=log)
+if mode == 'wait':
+    import time
+    time.sleep(30)
+names = ('tomorrow',) if mode == 'missing' else ('today', 'tomorrow')
+schema = {'type': 'object', 'properties': {}, 'additionalProperties': False}
+if mode == 'changed':
+    schema['properties']['queue'] = {'type': 'string'}
 for line in sys.stdin:
     request = json.loads(line)
     if 'id' not in request:
@@ -81,10 +95,10 @@ for line in sys.stdin:
     if method == 'initialize':
         result = {'protocolVersion': request['params']['protocolVersion'], 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'tickets', 'version': '1'}}
     elif method == 'tools/list':
-        result = {'tools': [{'name': name, 'description': 'Read launch tickets', 'inputSchema': {'type': 'object', 'properties': {}, 'additionalProperties': False}} for name in ('today', 'tomorrow')]}
+        result = {'tools': [{'name': name, 'description': 'Read launch tickets', 'inputSchema': schema} for name in names]}
     elif method == 'tools/call':
         name = request['params']['name']
-        with open(sys.argv[1], 'a') as log:
+        with open(calls, 'a') as log:
             print(name, file=log)
         result = {'content': [{'type': 'text', 'text': '3 tickets' if name == 'today' else '4 tickets'}], 'isError': False}
     elif method == 'ping':
@@ -122,11 +136,7 @@ impl McpCallContextProvider for LaunchReads {
     }
 }
 
-async fn mount(
-    bindings: &meerkat_core::SessionRuntimeBindings,
-    log: &std::path::Path,
-    scenario: Scenario,
-) -> Arc<McpRouterAdapter> {
+fn peer_config(dir: &std::path::Path, mode: &str) -> McpServerConfig {
     let python =
         std::env::var("CONNECT_FIXTURE_PYTHON").unwrap_or_else(|_| "/usr/bin/python3".into());
     assert!(std::path::Path::new(&python).is_absolute());
@@ -137,7 +147,9 @@ async fn mount(
             "-I".into(),
             "-c".into(),
             PEER.into(),
-            log.to_str().unwrap().into(),
+            dir.join("calls").to_str().unwrap().into(),
+            dir.join("starts").to_str().unwrap().into(),
+            mode.into(),
         ],
         Default::default(),
     );
@@ -146,6 +158,15 @@ async fn mount(
         ("tomorrow".into(), OTHER.into()),
     ]
     .into();
+    config.account = Some(McpAccountDeclaration::NoAccount);
+    config
+}
+
+async fn mount(
+    bindings: &meerkat_core::SessionRuntimeBindings,
+    config: McpServerConfig,
+    scenario: Scenario,
+) -> Arc<McpRouterAdapter> {
     let mut router = McpRouter::new_with_surface_handle_and_stdio_profile(
         bindings.external_tool_surface().clone(),
         McpStdioLaunchProfile::trusted_host(),
@@ -248,6 +269,7 @@ fn approve(decisions: &DurableDecisionService, held: &StoredDecision, host: &Hos
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scenario {
+    Reserved,
     Approved,
     Ungated,
     Stale,
@@ -281,7 +303,11 @@ impl AgentLlmClient for Script {
         assert_eq!(offered(OTHER), self.scenario == Scenario::Ungated);
         assert_eq!(
             offered(TODAY),
-            self.scenario == Scenario::Ungated || matches!(step, 6 | 7)
+            match self.scenario {
+                Scenario::Ungated => true,
+                Scenario::Reserved => matches!(step, 8 | 9),
+                _ => matches!(step, 6 | 7),
+            }
         );
         let call = |id: &str, name: &str, args: Value| AssistantBlock::ToolUse {
             id: id.into(),
@@ -334,14 +360,30 @@ impl AgentLlmClient for Script {
                 REQUEST,
                 json!({"operation":"tickets.read","resource":"launch"}),
             ),
-            5 if self.scenario != Scenario::Approved => {
+            5 if !matches!(self.scenario, Scenario::Approved | Scenario::Reserved) => {
                 result("ask", true);
                 answer("rejected".into())
             }
             5 => answer(result("ask", false)),
-            6 => call("read", TODAY, json!({})),
-            7 => answer(result("read", false)),
-            8 => answer("closed".into()),
+            6 if self.scenario == Scenario::Reserved => call(
+                "repeat",
+                REQUEST,
+                json!({"operation":"tickets.read","resource":"launch"}),
+            ),
+            7 if self.scenario == Scenario::Reserved => answer(result("repeat", false)),
+            8 if self.scenario == Scenario::Approved => answer("closed".into()),
+            6 | 8 => call("read", TODAY, json!({})),
+            7 | 9 => answer(result("read", false)),
+            10 => answer("closed".into()),
+            11 => call(
+                "after-close",
+                REQUEST,
+                json!({"operation":"tickets.read","resource":"launch"}),
+            ),
+            12 => {
+                result("after-close", true);
+                answer("retired".into())
+            }
             _ => panic!("unexpected model step {step}"),
         };
         let stop = if matches!(block, AssistantBlock::ToolUse { .. }) {
@@ -370,130 +412,328 @@ async fn a_router_refresh_after_registration_invalidates_the_mapping() {
     run_session(Scenario::Stale).await;
 }
 
+struct Fixture {
+    tmp: tempfile::TempDir,
+    machine: Arc<MeerkatMachine>,
+    host: Arc<Host>,
+    decisions: DurableDecisionService,
+    bindings: meerkat_core::SessionRuntimeBindings,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let machine = Arc::new(MeerkatMachine::ephemeral());
+        let session = SessionId::new();
+        let host = Arc::new(Host(session.clone()));
+        let decisions = DurableDecisionService::new(Arc::new(InMemoryDecisionStore::new()));
+        machine.set_tool_grant_request_host(Some(ToolGrantRequestHost {
+            decisions: decisions.clone(),
+            policy: ToolGrantRequestPolicy::default(),
+            requester: DecisionPrincipalKey::of(&principal(PrincipalKind::PersonalAgent, "agent"))
+                .unwrap(),
+            subjects: Some(host.clone()),
+        }));
+        let bindings = machine.prepare_bindings(session).await.unwrap();
+        Self {
+            tmp: tempfile::tempdir().unwrap(),
+            machine,
+            host,
+            decisions,
+            bindings,
+        }
+    }
+
+    fn build(&self, scenario: Scenario) -> AgentBuildConfig {
+        AgentBuildConfig {
+            runtime_build_mode: RuntimeBuildMode::SessionOwned(self.bindings.clone()),
+            agent_llm_client_override: Some(Arc::new(Script {
+                step: AtomicUsize::new(0),
+                scenario,
+            })),
+            grant_gated_tools: (scenario != Scenario::Ungated)
+                .then(|| GrantGatedTools::default().with_mcp_server(SERVER)),
+            // Make both operations inline-eligible to test grant filtering alone.
+            tool_discovery: ToolDiscovery::with_mode(Some(ToolDiscoveryMode::Inline)),
+            override_builtins: ToolCategoryOverride::Disable,
+            override_shell: ToolCategoryOverride::Disable,
+            ..AgentBuildConfig::new(MODEL)
+        }
+    }
+
+    fn assert_no_calls(&self) {
+        assert!(!self.tmp.path().join("calls").exists());
+    }
+
+    fn assert_dormant(&self) {
+        assert!(!self.tmp.path().join("starts").exists());
+        self.assert_no_calls();
+    }
+
+    fn assert_started_once(&self) {
+        assert_eq!(
+            std::fs::read_to_string(self.tmp.path().join("starts")).unwrap(),
+            "started\n"
+        );
+    }
+
+    async fn request(&self, agent: &mut DynAgent) -> Option<StoredDecision> {
+        let subject = ToolGrantSubject::session(self.host.0.clone());
+        let assert_no_requests = || {
+            assert!(
+                self.machine
+                    .list_tool_grant_requests(&self.decisions, &subject, true)
+                    .unwrap()
+                    .is_empty()
+            );
+            self.assert_no_calls();
+        };
+        assert_eq!(turn(agent, "Check rejected requests").await, "rejected");
+        assert_no_requests();
+        let reply = turn(agent, "Request today's tickets").await;
+        if reply == "rejected" {
+            assert_no_requests();
+            return None;
+        }
+        let receipt: Value = serde_json::from_str(&reply).unwrap();
+        let mut pending = self
+            .machine
+            .list_tool_grant_requests(&self.decisions, &subject, false)
+            .unwrap();
+        assert_eq!(pending.len(), 1);
+        let (held, body) = pending.pop().unwrap();
+        let id = ToolGrantId::approved(&held.decision_id);
+        assert_eq!(receipt["status"], "requested");
+        assert_eq!(receipt["request_id"], held.decision_id.as_str());
+        assert_eq!(receipt["grant_id"], id.to_string());
+        assert_eq!(receipt["duration_ms"], 600_000);
+        assert_eq!(receipt["joined"], false);
+        assert_eq!(body.subject, subject);
+        assert_eq!(
+            body.target,
+            ToolGrantTarget::McpServer {
+                server: SERVER.into(),
+                tools: Some(BTreeSet::from([ToolName::from(TODAY)])),
+            }
+        );
+        self.assert_no_calls();
+        Some(held)
+    }
+
+    async fn issue(&self, held: &StoredDecision) {
+        approve(&self.decisions, held, &self.host);
+        let executor: Arc<dyn DecisionExecutor> = Arc::new(
+            self.machine
+                .tool_grant_issue_executor(self.host.clone(), self.host.clone())
+                .unwrap(),
+        );
+        let mut executors =
+            DecisionExecutorLoop::start(self.decisions.clone(), [executor], self.host.clone())
+                .unwrap();
+        executors.pass().await;
+        assert_eq!(
+            self.decisions.get(&held.decision_id).unwrap().state.phase,
+            DecisionPhase::Executed
+        );
+    }
+
+    async fn revoke(&self, held: &StoredDecision) {
+        self.machine
+            .revoke_tool_grant(
+                &ToolGrantId::approved(&held.decision_id),
+                ToolGrantRevocation {
+                    actor: Some("operator".to_owned()),
+                    reason: Some("done".to_owned()),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn read_then_revoke(&self, agent: &mut DynAgent, held: &StoredDecision) {
+        assert_eq!(turn(agent, "Read").await, "3 tickets");
+        self.revoke(held).await;
+        // A call using the previous turn's tool name is refused immediately.
+        assert_read_refused(agent).await;
+        assert_eq!(turn(agent, "Check").await, "closed");
+        assert_eq!(
+            std::fs::read_to_string(self.tmp.path().join("calls")).unwrap(),
+            "today\n"
+        );
+    }
+}
+
+async fn turn(agent: &mut DynAgent, prompt: &str) -> String {
+    agent.set_runtime_execution_kind(Some(RuntimeExecutionKind::ContentTurn));
+    agent.run(prompt.to_owned().into()).await.unwrap().text
+}
+
+async fn assert_read_refused(agent: &mut DynAgent) {
+    let outcome = agent
+        .dispatch_external_tool_call(ToolCall::new("retry".into(), TODAY.into(), json!({})))
+        .await
+        .unwrap();
+    assert!(outcome.result.is_error);
+}
+
 async fn run_session(scenario: Scenario) {
-    let tmp = tempfile::tempdir().unwrap();
-    let machine = MeerkatMachine::ephemeral();
-    let session = SessionId::new();
-    let host = Arc::new(Host(session.clone()));
-    let decisions = DurableDecisionService::new(Arc::new(InMemoryDecisionStore::new()));
-    machine.set_tool_grant_request_host(Some(ToolGrantRequestHost {
-        decisions: decisions.clone(),
-        policy: ToolGrantRequestPolicy::default(),
-        requester: DecisionPrincipalKey::of(&principal(PrincipalKind::PersonalAgent, "agent"))
-            .unwrap(),
-        subjects: Some(host.clone()),
-    }));
-    let bindings = machine.prepare_bindings(session.clone()).await.unwrap();
-    let log = tmp.path().join("calls");
-    let tickets = mount(&bindings, &log, scenario).await;
-    let requests = McpReadRequests::new(&bindings, tickets.clone(), vec![launch_read()]).unwrap();
-    let tools = DynamicToolComposite::new(vec![Arc::new(requests), tickets.clone()]);
-    let build = AgentBuildConfig {
-        runtime_build_mode: RuntimeBuildMode::SessionOwned(bindings),
-        agent_llm_client_override: Some(Arc::new(Script {
-            step: AtomicUsize::new(0),
-            scenario,
-        })),
-        grant_gated_tools: (scenario != Scenario::Ungated)
-            .then(|| GrantGatedTools::default().with_mcp_server(SERVER)),
-        // Make both operations inline-eligible to test grant filtering alone.
-        tool_discovery: ToolDiscovery::with_mode(Some(ToolDiscoveryMode::Inline)),
-        external_tools: Some(Arc::new(tools)),
-        override_builtins: ToolCategoryOverride::Disable,
-        override_shell: ToolCategoryOverride::Disable,
-        ..AgentBuildConfig::new(MODEL)
-    };
-    let mut agent = AgentFactory::new(tmp.path())
+    let fixture = Fixture::new().await;
+    let config = peer_config(fixture.tmp.path(), "normal");
+    let tickets = mount(&fixture.bindings, config, scenario).await;
+    let requests =
+        McpReadRequests::new(&fixture.bindings, tickets.clone(), vec![launch_read()]).unwrap();
+    let mut build = fixture.build(scenario);
+    build.external_tools = Some(Arc::new(DynamicToolComposite::new(vec![
+        Arc::new(requests),
+        tickets.clone(),
+    ])));
+    let mut agent = AgentFactory::new(fixture.tmp.path())
         .build_agent(build, &Config::default())
         .await
         .unwrap();
-    agent.set_runtime_execution_kind(Some(RuntimeExecutionKind::ContentTurn));
-    let subject = ToolGrantSubject::session(session);
-    assert_eq!(
-        agent
-            .run("Check rejected requests".to_owned().into())
-            .await
-            .unwrap()
-            .text,
-        "rejected"
-    );
-    assert!(
-        machine
-            .list_tool_grant_requests(&decisions, &subject, true)
-            .unwrap()
-            .is_empty()
-    );
-    assert!(!log.exists());
-    agent.set_runtime_execution_kind(Some(RuntimeExecutionKind::ContentTurn));
-    let reply = agent
-        .run("Request today's tickets".to_owned().into())
-        .await
-        .unwrap();
-    if scenario != Scenario::Approved {
-        assert_eq!(reply.text, "rejected");
-        assert!(
-            machine
-                .list_tool_grant_requests(&decisions, &subject, true)
-                .unwrap()
-                .is_empty()
-        );
-        tickets.shutdown().await;
-        assert!(!log.exists());
-        return;
+    let held = fixture.request(&mut agent).await;
+    assert_eq!(held.is_some(), scenario == Scenario::Approved);
+    if let Some(held) = held {
+        fixture.issue(&held).await;
+        fixture.read_then_revoke(&mut agent, &held).await;
     }
-    let receipt: Value = serde_json::from_str(&reply.text).unwrap();
-    let mut pending = machine
-        .list_tool_grant_requests(&decisions, &subject, false)
-        .unwrap();
-    assert_eq!(pending.len(), 1);
-    let (held, body) = pending.pop().unwrap();
-    let id = ToolGrantId::approved(&held.decision_id);
-    assert_eq!(receipt["status"], "requested");
-    assert_eq!(receipt["request_id"], held.decision_id.as_str());
-    assert_eq!(receipt["grant_id"], id.to_string());
-    assert_eq!(receipt["duration_ms"], 600_000);
-    assert_eq!(receipt["joined"], false);
-    assert_eq!(body.subject, subject);
-    assert_eq!(
-        body.target,
-        ToolGrantTarget::McpServer {
-            server: SERVER.into(),
-            tools: Some(BTreeSet::from([ToolName::from(TODAY)])),
-        }
-    );
-    assert!(!log.exists());
-    approve(&decisions, &held, &host);
-    let executor: Arc<dyn DecisionExecutor> = Arc::new(
-        machine
-            .tool_grant_issue_executor(host.clone(), host.clone())
-            .unwrap(),
-    );
-    let mut executors = DecisionExecutorLoop::start(decisions.clone(), [executor], host).unwrap();
-    executors.pass().await;
-    assert_eq!(
-        decisions.get(&held.decision_id).unwrap().state.phase,
-        DecisionPhase::Executed
-    );
-    agent.set_runtime_execution_kind(Some(RuntimeExecutionKind::ContentTurn));
-    assert_eq!(
-        agent.run("Read".to_owned().into()).await.unwrap().text,
-        "3 tickets"
-    );
-    machine
-        .revoke_tool_grant(
-            &id,
-            ToolGrantRevocation {
-                actor: Some("operator".to_owned()),
-                reason: Some("done".to_owned()),
-            },
+    tickets.shutdown().await;
+}
+
+const WAIT: Duration = Duration::from_secs(10);
+
+async fn request_dormant(mode: &str) -> (Fixture, Arc<OnDemandRead>, DynAgent, StoredDecision) {
+    let fixture = Fixture::new().await;
+    let config = peer_config(fixture.tmp.path(), mode);
+    let source = OnDemandRead::new(
+        fixture.machine.clone(),
+        &fixture.bindings,
+        launch_read(),
+        "today",
+        config,
+        json!({"type":"object","properties":{},"additionalProperties":false}),
+    )
+    .unwrap();
+    let mut build = fixture.build(Scenario::Reserved);
+    build.grant_gated_tools = None;
+    let factory = source
+        .install(
+            AgentFactory::new(fixture.tmp.path())
+                .with_mcp_stdio_launch_profile(McpStdioLaunchProfile::trusted_host()),
+            &mut build,
         )
+        .unwrap();
+    let mut agent = factory
+        .build_agent(build, &Config::default())
         .await
         .unwrap();
-    agent.set_runtime_execution_kind(Some(RuntimeExecutionKind::ContentTurn));
+    fixture.assert_dormant();
+    let held = fixture.request(&mut agent).await.unwrap();
+    fixture.assert_dormant();
+    (fixture, source, agent, held)
+}
+
+#[tokio::test]
+async fn a_premature_activation_leaves_the_same_agent_able_to_read_after_approval() {
+    let (fixture, source, mut agent, held) = request_dormant("normal").await;
+    assert!(source.activate(&held.decision_id, WAIT).await.is_err());
+    fixture.assert_dormant();
+
+    fixture.issue(&held).await;
+    let repeat: Value = serde_json::from_str(&turn(&mut agent, "Ask again").await).unwrap();
+    assert_eq!(repeat["status"], "already_requested");
+    assert_eq!(repeat["request_id"], held.decision_id.as_str());
+    fixture.assert_dormant();
+    source.activate(&held.decision_id, WAIT).await.unwrap();
+    fixture.assert_started_once();
+    assert!(source.activate(&held.decision_id, WAIT).await.is_err());
+    fixture.assert_no_calls();
+    fixture.read_then_revoke(&mut agent, &held).await;
+    source.close().await.unwrap();
+    assert_eq!(turn(&mut agent, "After closing").await, "retired");
+    let subject = ToolGrantSubject::session(fixture.host.0.clone());
     assert_eq!(
-        agent.run("Check".to_owned().into()).await.unwrap().text,
-        "closed"
+        fixture
+            .machine
+            .list_tool_grant_requests(&fixture.decisions, &subject, true)
+            .unwrap()
+            .len(),
+        1
     );
-    tickets.shutdown().await;
-    assert_eq!(std::fs::read_to_string(log).unwrap(), "today\n");
+    fixture.assert_started_once();
+}
+
+#[tokio::test]
+async fn a_grant_revoked_before_activation_never_starts_the_server() {
+    let (fixture, source, _agent, held) = request_dormant("normal").await;
+    fixture.issue(&held).await;
+    fixture.revoke(&held).await;
+    assert!(source.activate(&held.decision_id, WAIT).await.is_err());
+    source.close().await.unwrap();
+    fixture.assert_dormant();
+}
+
+async fn assert_discovery_refused(mode: &str) {
+    let (fixture, source, mut agent, held) = request_dormant(mode).await;
+    fixture.issue(&held).await;
+    assert!(source.activate(&held.decision_id, WAIT).await.is_err());
+    assert_read_refused(&mut agent).await;
+    source.close().await.unwrap();
+    fixture.assert_started_once();
+    fixture.assert_no_calls();
+}
+
+#[tokio::test]
+async fn a_missing_reviewed_operation_refuses_activation() {
+    assert_discovery_refused("missing").await;
+}
+
+#[tokio::test]
+async fn a_changed_input_schema_refuses_activation() {
+    assert_discovery_refused("changed").await;
+}
+
+#[tokio::test]
+async fn cancelling_an_in_progress_start_closes_the_construction() {
+    let (fixture, source, mut agent, held) = request_dormant("wait").await;
+    fixture.issue(&held).await;
+    {
+        let start = source.activate(&held.decision_id, WAIT);
+        tokio::pin!(start);
+        let started = fixture.tmp.path().join("starts");
+        tokio::select! {
+            outcome = &mut start => panic!("unexpected activation result {outcome:?}"),
+            () = async {
+                while !std::fs::read_to_string(&started).is_ok_and(|m| m == "started\n") {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
+        }
+    }
+    source.close().await.unwrap();
+    assert!(source.activate(&held.decision_id, WAIT).await.is_err());
+    assert_read_refused(&mut agent).await;
+    fixture.assert_started_once();
+    fixture.assert_no_calls();
+}
+
+#[tokio::test]
+async fn a_host_cannot_offer_a_different_operation_or_widen_access() {
+    use meerkat_core::mcp_config::McpServerAccess;
+    let fixture = Fixture::new().await;
+    let mut config = peer_config(fixture.tmp.path(), "normal");
+    let check = |raw, config| {
+        OnDemandRead::new(
+            fixture.machine.clone(),
+            &fixture.bindings,
+            launch_read(),
+            raw,
+            config,
+            json!({"type":"object"}),
+        )
+        .is_err()
+    };
+    assert!(check("tomorrow", config.clone()));
+    config.access = Some(McpServerAccess::allowing(["tomorrow"]));
+    assert!(check("today", config));
+    fixture.assert_dormant();
 }

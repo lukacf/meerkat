@@ -106,6 +106,62 @@ The [stdio test](tests/connected_read.rs) starts a local fixture, asks for
 one read, approves it through Core, checks the single server call and revokes
 the grant. It also tests an ungated server and a stale router snapshot.
 
+### Start a local read provider on demand
+
+Enable `mcp-host` with default features disabled for a standalone Core
+session that needs one pre-reviewed local program. Connect runs inside
+the host. The only child is the selected stdio provider. Configure
+Core's grant decision host before preparing the session bindings.
+
+Supply the exact executable, raw operation, published name, expected
+input schema and read scope from a trusted host catalog. Review the
+program and its entire input space up front. Keep the executable and its
+dependencies immutable. The tool grant approves use of the named operation.
+It cannot approve installing software, selecting an account or trusting
+a new implementation under an old name.
+
+```rust,ignore
+use meerkat_connect::on_demand::OnDemandRead;
+
+// Use the same machine and bindings as build.runtime_build_mode.
+let provider = OnDemandRead::new(
+    machine.clone(), &bindings, tickets_read, "today", server_config, schema,
+)?;
+let factory = provider.install(fresh_factory, &mut build)?;
+let mut agent = factory.build_agent(build, &config).await?;
+```
+
+Use a dedicated factory with the appropriate stdio isolation policy,
+no other MCP hooks, no other external tools and no configured servers.
+The host supplies an absolute executable path, explicit
+`McpAccountDeclaration::NoAccount`, no connector and no environment
+entries. Existing access restrictions must already allow the operation.
+The helper narrows them and adds the server gate to the build. A governed
+host must use its own native attachment controls.
+
+1. The agent calls `request_connected_read` with only the operation and
+   resource. Core records the decision. Asking again returns the original
+   request ID with `already_requested`. This is a historical receipt.
+2. The operator decides through Core. After its decision executor issues
+   the exact grant, call `provider.activate(&decision_id, timeout).await`
+   **between turns** using the host's decision record. It verifies the
+   grant, starts the provider through the session router, and checks the
+   actual published operation and schema. This never performs a read.
+3. On success, continue the agent. Core applies policy and visibility
+   on the next turn and checks the grant at each named call. Revocation
+   closes access. To stop the provider, call `provider.close().await`
+   before dropping the agent and check the result.
+4. Each construction permits one submission and one startup. If a write
+   is uncertain, look up the original decision. If activation is cancelled,
+   collect the shutdown result with `close()`. Reconcile an unsettled
+   shutdown with the host before any replacement. Retire old decisions
+   and grants before reusing the server identity.
+
+Run the [local provider tests](tests/connected_read.rs) with
+`./scripts/repo-cargo test --locked -p meerkat-connect --no-default-features --features mcp-host --test connected_read`.
+They need Python 3 at `/usr/bin/python3` or an absolute `CONNECT_FIXTURE_PYTHON`.
+The fixture uses an explicitly trusted test host and a scripted model.
+
 ### Resolve a team’s service requirements
 
 For a Rust host that already has a reviewed application, pass its portable

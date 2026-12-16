@@ -287,6 +287,8 @@ export const CONSOLE_PER_MOB_RPC_METHODS = [
   CONSOLE_RPC_METHODS.identityOperation,
   CONSOLE_RPC_METHODS.identityDirectory,
   CONSOLE_RPC_METHODS.identityTools,
+  CONSOLE_RPC_METHODS.identityRoutingStatus,
+  CONSOLE_RPC_METHODS.identityResolvedTools,
   CONSOLE_RPC_METHODS.identityAdopt,
   CONSOLE_RPC_METHODS.identityChangesHold,
   CONSOLE_RPC_METHODS.identityPlan,

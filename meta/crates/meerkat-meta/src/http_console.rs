@@ -3774,6 +3774,38 @@ fn advertise_console_attention(response: &mut Value, attention_methods: &[&str])
     }
 }
 
+/// A roster can be out of date by the time a check, plan or change
+/// arrives. Requiring a loaded team is part of selecting the team, not
+/// an instruction to the identity runtime and not a grant to the caller.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConsoleMobLoad {
+    MayLoad,
+    LoadedOnly,
+}
+
+impl ConsoleMobLoad {
+    fn take(request: &mut JsonRpcRequest) -> Result<Self, JsonRpcError> {
+        match request.method.as_str() {
+            "meta/identity/resolved_tools" | "meta/identity/routing_status" => Ok(Self::LoadedOnly),
+            "meta/identity/get"
+            | "meta/identity/tools"
+            | "meta/identity/plan"
+            | "meta/identity/update" => {
+                match request
+                    .params
+                    .as_object_mut()
+                    .and_then(|params| params.remove("only_if_loaded"))
+                {
+                    Some(Value::Bool(true)) => Ok(Self::LoadedOnly),
+                    None | Some(Value::Bool(false)) => Ok(Self::MayLoad),
+                    Some(_) => Err(malformed_params_error()),
+                }
+            }
+            _ => Ok(Self::MayLoad),
+        }
+    }
+}
+
 /// The mob a console request names (`crate::rpc::mob_addressing`): read
 /// once and taken off the params before anything else reads them, judged
 /// with the request's caller, and checked with the host's mob resolver: an
@@ -3843,6 +3875,7 @@ async fn take_console_request_mob<'caller>(
 ) -> Result<
     (
         crate::rpc::mob_addressing::NamedMob,
+        ConsoleMobLoad,
         std::borrow::Cow<'caller, ConsoleHttpAuthContext>,
     ),
     JsonRpcError,
@@ -3877,7 +3910,11 @@ async fn take_console_request_mob<'caller>(
             "console RPC",
         )
         .await?;
-        return Ok((crate::rpc::mob_addressing::NamedMob::default(), caller));
+        return Ok((
+            crate::rpc::mob_addressing::NamedMob::default(),
+            ConsoleMobLoad::MayLoad,
+            caller,
+        ));
     }
     let caller = if console_method_is_served_per_mob(&request.method)
         && !door.serves_the_launch_mob_alone(&request.method)
@@ -3904,7 +3941,7 @@ async fn take_console_request_mob<'caller>(
         .await?;
         caller
     };
-    Ok((named_mob, caller))
+    Ok((named_mob, ConsoleMobLoad::take(request)?, caller))
 }
 
 /// The console's request door a request came in on.
@@ -4021,6 +4058,8 @@ const CONSOLE_METHODS_SERVED_PER_MOB: &[&str] = &[
     "meta/identity/operation",
     "meta/identity/plan",
     "meta/identity/remove",
+    "meta/identity/resolved_tools",
+    "meta/identity/routing_status",
     "meta/identity/tools",
     "meta/identity/unarchive",
     "meta/identity/update",
@@ -4186,6 +4225,7 @@ async fn console_send_route_mob(
         resolver,
         named_mob,
         "meta/console/send",
+        ConsoleMobLoad::MayLoad,
         caller,
     )
     .await
@@ -4878,7 +4918,9 @@ impl ConsoleRequestMob {
 /// values. It does not resolve for a method of the host
 /// ([`crate::rpc::mob_addressing::console_method_is_host_scoped`]): such a
 /// method reads no value of any mob, and resolving is what loads a mob that
-/// is known and not loaded. A door without a resolver serves the one mob
+/// is known and not loaded. A session observation or a request that
+/// specifies only_if_loaded uses only a team that is already loaded.
+/// A door without a resolver serves the one mob
 /// its state was built over. An id the host does not have is refused as a
 /// door with callers refuses it: by the id the request named and no other.
 async fn console_request_mob(
@@ -4887,14 +4929,19 @@ async fn console_request_mob(
     resolver: Option<&crate::unified_runtime::MobResolver>,
     named_mob: &crate::rpc::mob_addressing::NamedMob,
     method: &str,
+    load: ConsoleMobLoad,
 ) -> Result<ConsoleRequestMob, JsonRpcError> {
     let mut request_mob = match resolver {
         Some(resolver) if !crate::rpc::mob_addressing::console_method_is_host_scoped(method) => {
             let host_default_mob = crate::rpc::mob_addressing::launch_mob_of(resolver).await;
-            let mob = resolver
-                .resolve(named_mob.named())
-                .await
-                .map_err(|error| crate::rpc::mob_addressing::mob_refusal_for_a_caller(&error))?;
+            let mob = match named_mob.named() {
+                Some(id) if load == ConsoleMobLoad::LoadedOnly => resolver
+                    .resolve_if_loaded(id)
+                    .ok_or_else(|| crate::rpc::mob_addressing::mob_not_served(id.as_str()))?,
+                named => resolver.resolve(named).await.map_err(|error| {
+                    crate::rpc::mob_addressing::mob_refusal_for_a_caller(&error)
+                })?,
+            };
             // The door states what its resolver says of the host's other
             // mobs: the dispatch names the methods over the mobs of the
             // host only where a request resolves such a mob.
@@ -4905,6 +4952,12 @@ async fn console_request_mob(
             // a member action is held while it is owed.
             request_mob.served.identity_plane_owed = resolver.identity_plane_standing(&mob)
                 == crate::unified_runtime::IdentityPlaneStanding::Owed;
+            if load == ConsoleMobLoad::LoadedOnly
+                && let Some(held) =
+                    member_action_held_for_an_owed_identity_plane(&request_mob.served)
+            {
+                return Err(held);
+            }
             request_mob
         }
         _ => ConsoleRequestMob::captured(state, runtime),
@@ -4931,9 +4984,11 @@ async fn console_request_mob_of(
     resolver: Option<&crate::unified_runtime::MobResolver>,
     named_mob: &crate::rpc::mob_addressing::NamedMob,
     method: &str,
+    load: ConsoleMobLoad,
     caller: &AccessView,
 ) -> Result<ConsoleRequestMob, JsonRpcError> {
-    let mut request_mob = console_request_mob(state, runtime, resolver, named_mob, method).await?;
+    let mut request_mob =
+        console_request_mob(state, runtime, resolver, named_mob, method, load).await?;
     if console_method_reads_the_hosts_records_of_its_mobs(method) {
         request_mob.served.host_records =
             mobs_of_the_hosts_records_for(resolver, caller, method).await;
@@ -5216,7 +5271,7 @@ async fn console_rpc_answer(
         Ok(mobs) => mobs,
         Err(answer) => return answer,
     };
-    let (named_mob, auth_context) = match take_console_request_mob(
+    let (named_mob, mob_load, auth_context) = match take_console_request_mob(
         state,
         resolver,
         auth_context,
@@ -5408,6 +5463,7 @@ async fn console_rpc_answer(
         resolver,
         &named_mob,
         &request_method,
+        mob_load,
         &auth_context.audience,
     )
     .await
@@ -16219,7 +16275,7 @@ async fn console_rpc_multipart_answer(
         Ok(mobs) => mobs,
         Err(answer) => return answer,
     };
-    let (named_mob, auth_context) = match take_console_request_mob(
+    let (named_mob, mob_load, auth_context) = match take_console_request_mob(
         state,
         resolver,
         auth_context,
@@ -16495,6 +16551,7 @@ async fn console_rpc_multipart_answer(
             resolver,
             &named_mob,
             &parsed_request.method,
+            mob_load,
             &auth_context.audience,
         )
         .await
@@ -20850,6 +20907,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             // This door judges a request's `mob_id`, as the stdio dispatch
             // does. A client checks for this before it sends one.
             feature_capabilities.push(crate::rpc::mob_addressing::MOB_ADDRESSING_FEATURE);
+            feature_capabilities.push("identity_if_loaded");
             // This door serves the methods over the mobs of the host to a
             // caller that may call them: the feature is named with the
             // list of the host's mobs.

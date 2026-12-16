@@ -26280,6 +26280,8 @@ var CONSOLE_PER_MOB_RPC_METHODS = [
   CONSOLE_RPC_METHODS.identityOperation,
   CONSOLE_RPC_METHODS.identityDirectory,
   CONSOLE_RPC_METHODS.identityTools,
+  CONSOLE_RPC_METHODS.identityRoutingStatus,
+  CONSOLE_RPC_METHODS.identityResolvedTools,
   CONSOLE_RPC_METHODS.identityAdopt,
   CONSOLE_RPC_METHODS.identityChangesHold,
   CONSOLE_RPC_METHODS.identityPlan
@@ -63475,6 +63477,8 @@ var CONSOLE_PER_MOB_RPC_METHODS2 = [
   CONSOLE_RPC_METHODS2.identityOperation,
   CONSOLE_RPC_METHODS2.identityDirectory,
   CONSOLE_RPC_METHODS2.identityTools,
+  CONSOLE_RPC_METHODS2.identityRoutingStatus,
+  CONSOLE_RPC_METHODS2.identityResolvedTools,
   CONSOLE_RPC_METHODS2.identityAdopt,
   CONSOLE_RPC_METHODS2.identityChangesHold,
   CONSOLE_RPC_METHODS2.identityPlan
@@ -71633,6 +71637,7 @@ function createHttpConsoleTransport2({
     throw consoleCallerUnknownFailure2();
   };
   const mobs = createConsoleMobAddressing();
+  let identityIfLoaded = false;
   const doorOf = (identity) => {
     const named = identity?.trim();
     return named ? mobs.door(named) : null;
@@ -71658,11 +71663,13 @@ function createHttpConsoleTransport2({
       try {
         answer = await callConsoleRpc2(baseUrl, CONSOLE_RPC_METHODS2.capabilities, {}, timeout2());
       } catch (error48) {
+        identityIfLoaded = false;
         if (isJsonRpcMethodNotFoundError(error48)) mobs.noteFeatures(null);
         throw error48;
       }
       const capabilities = normalizeCapabilities(answer);
       mobs.noteFeatures(capabilities.featureCapabilities);
+      identityIfLoaded = capabilities.featureCapabilities?.includes("identity_if_loaded") === true;
       return capabilities;
     },
     whoami,
@@ -71796,6 +71803,12 @@ function createHttpConsoleTransport2({
         params = { ...params, ...mobIdParam2(doorMob) };
         doorMobId = doorMob;
       }
+      const sessionRead = spec.method === CONSOLE_RPC_METHODS2.identityRoutingStatus || spec.method === CONSOLE_RPC_METHODS2.identityResolvedTools;
+      const loadedOnly = input.automatic && (spec.method === CONSOLE_RPC_METHODS2.identityGet || spec.method === CONSOLE_RPC_METHODS2.identityTools || spec.method === CONSOLE_RPC_METHODS2.identityPlan || spec.method === CONSOLE_RPC_METHODS2.identityUpdate);
+      if (doorMobId && (sessionRead || loadedOnly)) {
+        if (!identityIfLoaded) throw new Error("The gateway cannot check this team without loading it.");
+        if (loadedOnly) params.only_if_loaded = true;
+      }
       if (everyMobHostLists2.has(spec.method) && params[CONSOLE_MOBS_SELECTOR_PARAM2] === void 0) {
         Object.assign(params, mobs.everyMob());
       }
@@ -71809,6 +71822,12 @@ function createHttpConsoleTransport2({
           throw error48;
         }
         result = await callConsoleRpc2(baseUrl, LEGACY_INSPECT_IDENTITY_METHOD, params, timeout2(), input.signal);
+      }
+      if (doorMobId && sessionRead) {
+        const subject = result;
+        if (!subject || subject.identity !== params.identity || subject.mob_id !== void 0 && subject.mob_id !== doorMobId) {
+          throw new Error("The session observation belongs to another member.");
+        }
       }
       return {
         command: input.command,
@@ -121270,7 +121289,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "e30384457f6a".trim() : "";
+  const named = true ? "038c14aa3cc2".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -124536,9 +124555,6 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     );
   }
   async function executeHeadlessCommand(command, target2, params, by) {
-    if ((command === CONSOLE_COMMAND_NAMES2.getRoutingStatus || command === CONSOLE_COMMAND_NAMES2.getResolvedTools) && typeof params?.identity === "string" && memberDoorForRequest(params.identity).mobId !== null) {
-      throw new Error("Session details are unavailable for this team.");
-    }
     const automatic = by?.automatic === true;
     if (automatic) {
       const ofTarget = target2.identity;

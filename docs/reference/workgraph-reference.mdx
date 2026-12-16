@@ -2584,28 +2584,32 @@ of the other WorkGraph tools; a scope other than the graph's own is refused.
 | `workgraph_order_list` | optional `mine` (`acceptor`, `offerer`, `holder`), `acceptor`, `offerer`, `item_id`, `parent_item_id`, `exchange`, `counterpart_order`, `states`, `limit`, `cursor`, `answer` |
 | `workgraph_order_pending` | optional `limit`, `cursor`, `answer` |
 
-**Offer work to a member of your own mob.** For either `assign` or
-`transfer`, give `workgraph_order_offer` the exact member ID from a
-roster you may read. For example, if the ID is `intake`, offer a new check
-with these arguments.
+**Offer work to a member of your own mob.** For `assign` and `transfer`,
+choose the `acceptor` form that matches the source of the address.
+Core supplies the mob from the acting member’s binding.
+
+| Source available to the agent | `acceptor` |
+|---|---|
+| Exact `agent_identity` from the native `list_members` tool | `{"kind":"member_id","member_id":"intake"}` |
+| Durable `name` from Meta’s `identity_list` tool | `{"kind":"identity","identity":"ops:reviewer"}` |
+
+For example, to offer a check to the member whose roster ID is `intake`,
+call `workgraph_order_offer` with these arguments.
 
 ```json
 {
   "kind": "assign",
-  "acceptor": {"kind": "member", "member": "intake"},
+  "acceptor": {"kind": "member_id", "member_id": "intake"},
   "subject": {"proposed": {"title": "Check the March invoices"}},
   "input_key": "march-invoices-1"
 }
 ```
 
-When you have `list_members`, copy the member’s `agent_identity` from
-the visible roster. A communications `peer_id`,
-display slug, role or profile cannot substitute for the member ID.
-The tool performs no profile lookup and reveals no additional roster
-entries. Meta’s member tools also accept durable names using the same
-mapping as Meta RPC. Meta treats a value starting with `mk--` as a
-literal ID. If a durable name starts that way, copy the actual member
-ID from the roster.
+Core uses a `member_id` exactly as written. It encodes an `identity`
+once, even if the name starts with `mk--`. The same text can identify
+different members in the two forms. Copy the value from a roster you
+may read. A profile, role, display slug or communications `peer_id`
+cannot select a recipient. The tool grants no additional roster access.
 
 If the member tool returns `authority_not_live`, the offer created no
 assignment. The same refusal can concern either party. It does not tell
@@ -2614,9 +2618,9 @@ Check the recipient against the roster you may read. **Do not offer
 again this turn.** For `authority_not_known`, retry the same request
 with the same `input_key`.
 
-- The `member` form is only for an offer’s `acceptor`. It cannot be
-  used in `workgraph_order_list` filters. An explicit local owner key
-  remains valid, for example
+- Only an offer’s `acceptor` takes `member_id` or `identity`.
+  These forms cannot be used in `workgraph_order_list` filters.
+  An explicit local owner key remains valid, for example
   `{"kind":"local","key":{"kind":"agent","id":"mob/ops/agent/intake"}}`
   for member ID `intake` in mob `ops`. For new work across a declared
   exchange, use `{"kind":"counterpart","exchange":"desk-to-intake","party_ref":"intake"}`

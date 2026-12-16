@@ -82,10 +82,9 @@
 //! - **The host's answers.** The door installs the answers Core asks about
 //!   the acceptor of a new offer: the member's seat from the mob's roster,
 //!   and how the member stands under the host's exchange declaration.
-//! - **A member by name.** `acceptor: {kind: "member", member}` is lowered
-//!   to the member's owner key of this mob. The door does not look the
-//!   member up: a name no member holds is answered by Core, with its one
-//!   refusal about an acceptor.
+//! - **Addressing a member.** Core maps an exact `member_id` or a durable
+//!   `identity` to the owner key in this door's mob. Only the RPC door
+//!   accepts the `member` shorthand. Core checks the recipient's seat.
 //! - **An agent key that holds a name alone.** Core's local designation
 //!   with an agent key that has no mob before its id names the member of
 //!   this door's mob that the id names: it is written as that member's key
@@ -497,31 +496,50 @@ pub(crate) fn acceptor_by_member_id(
     serde_json::to_value(WorkOrderDesignation::local(key)).ok()
 }
 
-/// Normalize an offer before either the RPC or member tool passes it to Core.
-/// A member designation always names a member of the caller's mob. A local
-/// owner key keeps its own mob where it names one. Neither form looks up a
-/// seat here. Return whether the caller needs to re-encode the offer.
-pub(crate) fn name_the_acceptor_by_member_id(
-    mob: Option<&meerkat_mob::MobId>,
+/// The RPC door's `member` shorthand has the same spelling rules as a
+/// local agent key. It is separate from the two native typed addresses.
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum RpcMemberAcceptor {
+    Member { member: String },
+}
+
+/// A principal offers in the mob of this RPC door. Resolve each address
+/// exactly once before checking the caller's view and the member's privacy.
+/// The member tool has its own actor and never uses this door.
+fn lower_rpc_acceptor(
+    mob: &meerkat_mob::MobId,
     object: &mut Map<String, Value>,
-) -> Result<bool, String> {
+) -> Result<(), JsonRpcError> {
     let Some(acceptor) = object.get_mut("acceptor") else {
-        return Ok(false);
+        return Ok(());
     };
-    if let Some(mob) = mob
-        && let Some(named) = WorkOrderMemberAcceptor::from_acceptor(acceptor)
+    if let Some(named) = WorkOrderMemberAcceptor::from_acceptor(acceptor) {
+        let designation = named.designation(mob.as_str()).map_err(invalid_params)?;
+        *acceptor = to_result_value(&designation);
+    } else if acceptor.is_object()
+        && let Ok(RpcMemberAcceptor::Member { member }) =
+            serde_json::from_value::<RpcMemberAcceptor>(acceptor.clone())
     {
-        let member = crate::member_comms_id::work_order_acceptor_member_id(named.member()?);
-        let key = WorkOwnerKey::mob_agent(mob.as_str(), member.as_ref())
-            .map_err(|error| error.to_string())?;
+        if member.chars().any(char::is_control) {
+            return Err(invalid_params(
+                "acceptor.member must not contain control characters",
+            ));
+        }
+        let member = member.trim();
+        if member.is_empty() || member.contains('/') {
+            return Err(invalid_params(
+                "acceptor.member must be nonempty and contain no slash",
+            ));
+        }
+        let id = crate::member_comms_id::work_order_acceptor_member_id(member);
+        let key = WorkOwnerKey::mob_agent(mob.as_str(), id.as_ref()).map_err(invalid_params)?;
         *acceptor = to_result_value(&WorkOrderDesignation::local(key));
-    } else if let Some(named) = acceptor_by_member_id(mob, acceptor) {
+    } else if let Some(named) = acceptor_by_member_id(Some(mob), acceptor) {
         *acceptor = named;
-    } else {
-        // Leave malformed and unrelated designations for the request parser.
-        return Ok(false);
     }
-    Ok(true)
+    // Other designations and malformed inputs go to the strict request parser.
+    Ok(())
 }
 
 /// Offer to a member the caller may not see as an offer to a name no member
@@ -714,7 +732,7 @@ pub(crate) async fn handle_work_order_method(
             }
             // Before the door's own checks of the acceptor: they read the
             // member the key names, as Core does.
-            name_the_acceptor_by_member_id(Some(&mob_id), &mut object).map_err(invalid_params)?;
+            lower_rpc_acceptor(&mob_id, &mut object)?;
             offer_an_unseen_member_as_nobody(&mob_id, &surface, &mut object);
             refuse_a_private_acceptor(admission, &surface, &object).await?;
             let request: OfferWorkOrderRequest = serde_json::from_value(Value::Object(object))

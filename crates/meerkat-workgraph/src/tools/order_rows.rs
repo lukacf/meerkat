@@ -889,11 +889,12 @@ fn only_offers_advertise_the_same_mob_member_form() {
     let acceptor = &offer["inputSchema"]["properties"]["acceptor"];
     assert_eq!(
         acceptor["properties"]["kind"]["enum"],
-        json!(["member", "local", "counterpart"])
+        json!(["member_id", "identity", "local", "counterpart"])
     );
-    assert_eq!(acceptor["properties"]["member"]["type"], "string");
+    assert_eq!(acceptor["properties"]["member_id"]["type"], "string");
+    assert_eq!(acceptor["properties"]["identity"]["type"], "string");
     assert!(
-        acceptor["properties"]["member"]["description"]
+        acceptor["properties"]["member_id"]["description"]
             .as_str()
             .expect("instructions")
             .contains("agent_identity")
@@ -905,7 +906,8 @@ fn only_offers_advertise_the_same_mob_member_form() {
             filter["properties"]["kind"]["enum"],
             json!(["local", "counterpart"])
         );
-        assert!(filter["properties"].get("member").is_none());
+        assert!(filter["properties"].get("member_id").is_none());
+        assert!(filter["properties"].get("identity").is_none());
     }
 }
 
@@ -1830,22 +1832,30 @@ async fn member_offers_are_scoped_strict_and_replay_as_the_canonical_party() {
     let explicit = transfer_args(&ben, &item, "review");
     let mut args = explicit.clone();
     for invalid in [
-        json!({"kind":"member","member":""}),
-        json!(["member", "mk--ops_ctester"]),
-        json!({"kind":"member","member":"ops:\nreviewer"}),
-        json!({"kind":"member","member":"  "}),
-        json!({"kind":"member","member":"mob/other/agent/ben"}),
-        json!({"kind":"member","member":"ben","mob_id":"other"}),
-        json!({"kind":"member","member":"ben","key":ben}),
-        json!({"kind":"member","profile":"tester"}),
-        json!({"kind":"member","peer_id":"peer"}),
-        json!({"kind":"local","member":"ben","key":ben}),
+        json!({"kind":"member","member":"ben"}),
+        json!({"kind":"identity","identity":"ben","member_id":"ben"}),
+        json!({"kind":"identity","identity":" ben"}),
+        json!({"kind":"identity","identity":"ben/joe"}),
+        json!({"kind":"identity","identity":""}),
+        json!({"kind":"identity","identity":"ops:\nreviewer"}),
+        json!({"kind":"member_id","member_id":"ops:tester"}),
+        json!({"kind":"member_id","member_id":"ben","identity":"ben"}),
+        json!({"kind":"member_id","member_id":""}),
+        json!(["member_id", "mk--ops_ctester"]),
+        json!({"kind":"member_id","member_id":"ops:\nreviewer"}),
+        json!({"kind":"member_id","member_id":"  "}),
+        json!({"kind":"member_id","member_id":"mob/other/agent/ben"}),
+        json!({"kind":"member_id","member_id":"ben","mob_id":"other"}),
+        json!({"kind":"member_id","member_id":"ben","key":ben}),
+        json!({"kind":"member_id","profile":"tester"}),
+        json!({"kind":"member_id","peer_id":"peer"}),
+        json!({"kind":"local","member_id":"ben","key":ben}),
     ] {
         args["acceptor"] = invalid;
         let err = error(&tools, offer, args.clone()).await;
         assert!(err.to_string().contains("invalid_arguments"), "{err:?}");
     }
-    args["acceptor"] = json!({"kind":"member","member":"mk--ops_ctester"});
+    args["acceptor"] = json!({"kind":"member_id","member_id":"mk--ops_ctester"});
     let refused = error(&rig.principal("principal"), offer, args.clone()).await;
     assert!(refused.to_string().contains("invalid_arguments"));
     let unbound = WorkGraphToolSurface::new(rig.unbound()).with_order_tools();
@@ -1854,6 +1864,11 @@ async fn member_offers_are_scoped_strict_and_replay_as_the_canonical_party() {
     assert_eq!(rig.stored_orders().await, 0);
     let recorded = answer(&tools, offer, args).await;
     assert_eq!(recorded["outcome"], "committed");
+    let mut by_identity = explicit.clone();
+    by_identity["acceptor"] = json!({"kind":"identity","identity":"ops:tester"});
+    let also = answer(&tools, offer, by_identity).await;
+    assert_eq!(also["outcome"], "replayed");
+    assert_eq!(also["receipt"], recorded["receipt"]);
     let replay = answer(&tools, offer, explicit).await;
     assert_eq!(replay["outcome"], "replayed");
     assert_eq!(replay["receipt"], recorded["receipt"]);
@@ -1915,7 +1930,7 @@ async fn whatever_is_wrong_with_the_other_party_is_one_answer_byte_for_byte() {
         serde_json::from_str::<Value>(&one).expect("payload"),
         json!({
             "error": "execution_failed",
-            "message": "Tool execution failed: the authority for this order input is not current (code authority_not_live). No offer was recorded. This does not establish a host outage. For a teammate, check the exact member identity against your permitted roster (list_members agent_identity or Meta identity_list name, when available). A profile or peer_id cannot substitute. Do not offer again this turn.",
+            "message": "Tool execution failed: the authority for this order input is not current (code authority_not_live). No offer was recorded. This does not establish a host outage. For a teammate, check the exact member identity against your permitted roster (list_members agent_identity for member_id or Meta identity_list name for identity, when available). A profile or peer_id cannot substitute. Do not offer again this turn.",
             "data": { "refusal": { "code": "authority_not_live" } }
         })
     );

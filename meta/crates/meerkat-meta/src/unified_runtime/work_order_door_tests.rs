@@ -13719,6 +13719,31 @@ async fn a_member_private_to_a_person_offered_by_its_name_is_refused_as_by_its_m
         &by_id,
         "the name is refused as the member id is"
     );
+    for (key, address) in [
+        (
+            "private-id",
+            json!({"kind":"member_id", "member_id":SEATED_AS}),
+        ),
+        ("private-name", json!({"kind":"identity", "identity":NAMED})),
+    ] {
+        let mut params = offer_to(SEATED_AS, &item, key);
+        params["acceptor"] = address.clone();
+        let refused = stdio(&host, OFFER, params).await;
+        assert_eq!(error(&refused), &by_id, "{refused}");
+        let refused = the_member_calls(
+            &host,
+            &model,
+            "liaison",
+            key,
+            "workgraph_order_offer",
+            proposed_work_for(address, key),
+        )
+        .await;
+        assert!(
+            refused.contains("authority_not_live") && refused.contains("is_error: true"),
+            "{refused}"
+        );
+    }
     assert!(
         offered_by_the_host(&host).await.is_empty(),
         "a refused offer writes nothing"
@@ -13910,23 +13935,93 @@ fn proposed_work_for(acceptor: Value, key: &str) -> Value {
     })
 }
 
-#[test]
-fn member_address_is_one_object_and_never_a_profile_or_caller_supplied_mob() {
-    use crate::rpc::work_order_methods::name_the_acceptor_by_member_id;
-    let mob = MobId::from("orders");
+#[tokio::test]
+async fn member_address_is_one_object_and_never_a_profile_or_caller_supplied_mob() {
+    let temp = tempfile::tempdir().expect("a state directory");
+    let (host, _) = host(&temp).await;
+    let item = item_the_host_holds(&host, "a check").await;
     for bad in [
         json!(["member", NAMED]),
         json!({"kind":"member", "member":NAMED, "mob_id":"other"}),
         json!({"kind":"member", "member":NAMED, "profile":"tester"}),
         json!({"kind":"member", "member":"ops:\ntester"}),
         json!({"kind":"member", "member":"mob/other/agent/user"}),
+        json!(["member_id", SEATED_AS]),
+        json!(["identity", NAMED]),
+        json!({"kind":"member_id", "member_id":NAMED}),
+        json!({"kind":"member_id", "member_id":SEATED_AS, "identity":NAMED}),
+        json!({"kind":"identity", "identity":NAMED, "mob_id":"other"}),
+        json!({"kind":"identity", "identity":"ops:\ntester"}),
+        json!({"kind":"identity", "identity":"mob/other/agent/user"}),
     ] {
-        let mut args = proposed_work_for(bad.clone(), "invalid");
-        let lowered =
-            name_the_acceptor_by_member_id(Some(&mob), args.as_object_mut().expect("offer"));
-        assert!(!matches!(lowered, Ok(true)), "{bad}");
-        assert_eq!(args["acceptor"], bad);
-        assert!(serde_json::from_value::<meerkat::WorkOrderOfferArgs>(args).is_err());
+        let mut offer = offer_to(NAMED, &item, "invalid");
+        offer["acceptor"] = bad.clone();
+        let refused = stdio(&host, OFFER, offer).await;
+        assert_eq!(error(&refused)["code"], -32602, "{bad}: {refused}");
+    }
+    assert!(offered_by_the_host(&host).await.is_empty());
+}
+
+/// The roster id of one member is the durable name of another. Give both
+/// the very same text through each entry point and check who can accept.
+#[tokio::test]
+async fn one_text_addresses_distinct_seats_by_member_id_and_identity_on_tool_and_rpc() {
+    let temp = tempfile::tempdir().expect("a state directory");
+    let model = Arc::new(StepCaller::default());
+    let (host, mob) = host_whose_members_call(&temp, &model).await;
+    let first = meerkat_mob::ids::member_id_for_name("team:alice");
+    let second = meerkat_mob::ids::member_id_for_name(&first);
+    assert_eq!(first, "mk--team_calice");
+    assert_eq!(second, "mk--mk--team__calice");
+    for name in ["liaison", first.as_ref(), second.as_ref()] {
+        seated(&host, &mob, name, BTreeMap::new()).await;
+    }
+    let ambiguous = the_member_calls(
+        &host,
+        &model,
+        "liaison",
+        "rpc-only-form",
+        "workgraph_order_offer",
+        proposed_work_for(json!({"kind":"member", "member":first}), "ambiguous"),
+    )
+    .await;
+    assert!(ambiguous.contains("is_error: true"), "{ambiguous}");
+    assert!(orders_of(&host, &mob, "liaison").await.is_empty());
+
+    for (step, address, target, other) in [
+        (
+            "roster",
+            json!({"kind":"member_id", "member_id":first}),
+            first.as_ref(),
+            second.as_ref(),
+        ),
+        (
+            "durable",
+            json!({"kind":"identity", "identity":first}),
+            second.as_ref(),
+            first.as_ref(),
+        ),
+    ] {
+        let other_count = orders_of(&host, &mob, other).await.len();
+        let offered = the_member_calls(
+            &host,
+            &model,
+            "liaison",
+            &format!("{step}-offer"),
+            "workgraph_order_offer",
+            proposed_work_for(address.clone(), step),
+        )
+        .await;
+        assert!(offered.contains("committed"), "{offered}");
+        the_member_takes_its_one_offer(&host, &mob, &model, target, &format!("{step}-tool")).await;
+
+        let item = item_the_host_holds(&host, step).await;
+        let mut params = offer_to(&first, &item, &format!("{step}-rpc"));
+        params["acceptor"] = address;
+        let offered = stdio(&host, OFFER, params).await;
+        assert_eq!(result(&offered)["outcome"], "committed", "{offered}");
+        the_member_takes_its_one_offer(&host, &mob, &model, target, &format!("{step}-rpc")).await;
+        assert_eq!(orders_of(&host, &mob, other).await.len(), other_count);
     }
 }
 
@@ -13945,7 +14040,7 @@ async fn a_member_offers_work_by_member_name_in_its_own_mob_after_a_refusal() {
     for (mob, step) in [(&launch, "launch"), (&vault, "hosted")] {
         seated(&host, mob, "liaison", BTreeMap::new()).await;
         let offer = proposed_work_for(
-            json!({ "kind": "member", "member": name }),
+            json!({ "kind": "identity", "identity": name }),
             "offer-by-member-name",
         );
         let refused = the_member_of_calls(

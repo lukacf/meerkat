@@ -6,19 +6,22 @@ requires_capabilities: [work_graph]
 
 # Work Orders
 
-Work order guidance, version 7. Requires all native WorkGraph tools below.
+Work order guidance, version 7. It applies when your tools include
+all native WorkGraph tools below.
 
 Hand off via `workgraph_order_offer`. Questions need no order.
 An order grants no access.
 
 - For new work offer `kind` `assign` with `subject.proposed` and define done.
   For work you hold offer `kind` `transfer` with `subject.item`.
-- In your own mob set `acceptor` to `{"kind":"member","member":"<member id>"}`.
-  Use the roster ID (`agent_identity` in `list_members` if available).
-  Never guess from a profile, role, `peer_id` or display slug.
-- Or use `kind` `local` with `key` (member key kind `agent`, id
-  `mob/<mob id>/agent/<member id>`) or `kind` `counterpart` with the
-  host's `exchange` and `party_ref`.
+- For your mob's `acceptor`, copy exactly.
+  Use `{"kind":"member_id","member_id":"<member id>"}`
+  from `list_members` `agent_identity`
+  or `{"kind":"identity","identity":"<durable name>"}`
+  from Meta `identity_list` `name`.
+  Never infer from spelling, profile, role or `peer_id`.
+- Or use `kind` `local` with `key` or `kind` `counterpart`
+  with the host's `exchange` and `party_ref`.
 - One `input_key` per input. If interrupted, retry with the same key and
   arguments. Commits never repeat. Only current receipt readers see `replayed`.
 - Offers and closures wake nobody. Group ready notices by party in one
@@ -30,7 +33,7 @@ An order grants no access.
 - Call `workgraph_order_pending` once at turn start for all notices, then
   once per new notice batch. Never poll. For whole offers use
   `{"answer":"full","limit":8}`. Reuse `orders`. Get only missing or stale
-  orders individually. Page with `next_cursor` as `cursor` if needed.
+  orders. Page with `next_cursor` as `cursor` if needed.
 - Use `workgraph_order_accept` or `workgraph_order_decline`. Start work
   only after your acceptance.
 - For `completed` use `workgraph_add_evidence` and pass `evidence_ids`

@@ -80,11 +80,11 @@ pub const WORK_ORDER_GUIDANCE_VERSIONS: &[WorkOrderGuidanceVersion] = &[
         version: 6,
         content_sha256: "sha256:bb146da66d1656dc76a839f6dea44b69884e3b346d66978ee115f918969395ee",
     },
-    // Version 7 names a member of the caller's own mob by exact roster ID
-    // and explains how to handle an offer refused for lack of live authority.
+    // Version 7 distinguishes roster IDs from durable names in the caller's
+    // mob and explains how to handle a refusal for lack of live authority.
     WorkOrderGuidanceVersion {
         version: 7,
-        content_sha256: "sha256:bda94983cc1476ccf49d24d32be4cc1f7b1de28c8351f999ab3a5136264c63a3",
+        content_sha256: "sha256:afb712df9474726eaa93d7c23aa28eeea6e893d612d1ba2f34911d5bce29091e",
     },
 ];
 
@@ -268,7 +268,7 @@ mod tests {
     fn the_text_says_when_it_applies_and_names_the_tools_of_an_ordinary_order() {
         let text = text();
         assert!(
-            text.contains("Requires all native WorkGraph tools below."),
+            text.contains("It applies when your tools include all native WorkGraph tools below."),
             "the text says to whom it applies"
         );
         let named: std::collections::BTreeSet<_> = text
@@ -356,35 +356,47 @@ mod tests {
             "the text names the designation of another team's party"
         );
         assert!(
-            text.contains(
-                "`kind` `local` with `key` (member key kind `agent`, id `mob/<mob id>/agent/<member id>`)"
-            ),
-            "the text says how a member of the own team is named"
+            text.contains("`kind` `local` with `key`"),
+            "the text names an explicit local key"
         );
-        assert_eq!(
-            serde_json::to_value(&member).expect("key"),
-            json!({ "kind": "agent", "id": "mob/mob-1/agent/clerk" }),
-            "a member's owner key has the form the text states"
-        );
+        assert_eq!(offer.acceptor, crate::WorkOrderDesignation::local(member));
     }
 
     #[test]
-    fn the_member_example_uses_the_exact_roster_id_in_the_callers_mob() {
+    fn the_examples_distinguish_a_roster_id_from_an_identical_durable_name() {
         let text = text();
-        let (example, instruction) = text
-            .split_once("In your own mob set `acceptor` to `")
-            .and_then(|(_, tail)| tail.split_once('`'))
-            .expect("a same-mob acceptor example");
-        assert_eq!(example, r#"{"kind":"member","member":"<member id>"}"#);
-        let roster_id = "reviewer-7";
-        let acceptor: crate::WorkOrderMemberAcceptor =
-            serde_json::from_str(&example.replace("<member id>", roster_id))
-                .expect("the native tool accepts the example with a roster ID");
-        assert_eq!(acceptor.member(), Ok(roster_id));
-        assert!(instruction.starts_with(
-            ". Use the roster ID (`agent_identity` in `list_members` if available). \
-             Never guess from a profile, role, `peer_id` or display slug."
-        ));
+        let (roster, rest) = text
+            .split_once("For your mob's `acceptor`, copy exactly. Use `")
+            .and_then(|(_, tail)| tail.split_once("` from `list_members` `agent_identity` or `"))
+            .expect("the member ID example uses the roster");
+        let (identity, _) = rest
+            .split_once("` from Meta `identity_list` `name`. Never infer from spelling, profile, role or `peer_id`.")
+            .expect("the durable name example uses Meta's identity list");
+
+        // The same text can be one member's roster ID and a different
+        // member's durable name. Its source determines which example to use.
+        let value = "mk--team_calice";
+        let designate = |example: &str, placeholder: &str| {
+            let recipient: crate::WorkOrderMemberAcceptor =
+                serde_json::from_str(&example.replace(placeholder, value))
+                    .expect("the example parses as an offer recipient");
+            recipient.designation("mob-1").expect("a local recipient")
+        };
+        let by_id = designate(roster, "<member id>");
+        let by_name = designate(identity, "<durable name>");
+        assert_ne!(by_id, by_name);
+        let local = |id: &str| {
+            crate::WorkOrderDesignation::local(
+                WorkOwnerKey::mob_agent("mob-1", id).expect("a member key"),
+            )
+        };
+        assert_eq!(by_id, local(value));
+        assert_eq!(
+            by_name,
+            local(&meerkat_core::connection::member_id::member_id_for_name(
+                value
+            ))
+        );
     }
 
     #[test]
@@ -490,7 +502,7 @@ mod tests {
         assert_eq!(page.limit, Some(8));
         assert!(page.cursor.is_none());
         assert!(example.1.starts_with(
-            ". Reuse `orders`. Get only missing or stale orders individually. \
+            ". Reuse `orders`. Get only missing or stale orders. \
              Page with `next_cursor` as `cursor` if needed."
         ));
         assert!(text.contains("Reread on `stale_order_version`."));

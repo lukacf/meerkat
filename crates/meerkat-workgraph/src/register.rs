@@ -1675,6 +1675,28 @@ pub struct WorkRegisterReadback {
 }
 
 impl WorkRegisterReadback {
+    /// The operative rulings that explicitly affect `work` and name `topic`,
+    /// in readback order. Each row keeps its exceptions and inheritance.
+    /// A ruling can reject the action. An empty result grants no permission.
+    ///
+    /// This filters a snapshot. Read again through the authorized
+    /// [register service](crate::WorkRegisterService::readback_for_work)
+    /// before relying on it.
+    pub fn operative_for_action(
+        &self,
+        work: &WorkItemId,
+        topic: &WorkDecisionTopic,
+    ) -> impl Iterator<Item = &WorkRulingRead> {
+        self.operative.iter().filter(move |row| {
+            row.ruling.affects.contains(work)
+                && row
+                    .ruling
+                    .scope
+                    .topics()
+                    .any(|candidate| candidate == topic)
+        })
+    }
+
     /// The exceptions of the rulings that stand, each with its ruling.
     pub fn operative_exceptions(
         &self,

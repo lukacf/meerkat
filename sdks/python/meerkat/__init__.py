@@ -72,6 +72,7 @@ from .work_orders import (
 )
 from .work_register import (
     WORK_REGISTER_REFUSAL_CODES,
+    operative_work_rulings,
     parse_work_register_citation,
     parse_work_register_readback,
     parse_work_register_refusal,
@@ -749,6 +750,7 @@ __all__ = [
     "WorkRulingRead",
     "WorkRulingState",
     "WorkVerdict",
+    "operative_work_rulings",
     "parse_work_register_citation",
     "parse_work_register_readback",
     "parse_work_register_refusal",

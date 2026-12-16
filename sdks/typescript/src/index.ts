@@ -522,6 +522,7 @@ export {
   WORK_RESPONSIBILITY_STATES,
   WORK_RULING_STATES,
   WORK_VERDICTS,
+  operativeWorkRulings,
   parseWorkRegisterCitation,
   parseWorkRegisterReadback,
   parseWorkRegisterRefusal,

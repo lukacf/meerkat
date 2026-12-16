@@ -32,6 +32,7 @@ from meerkat import (
     WorkOwnerKey,
     WorkRegisterReadback,
     WorkRulingException,
+    operative_work_rulings,
     parse_work_register_readback,
     parse_work_register_refusal,
     work_register,
@@ -333,6 +334,30 @@ async def test_read_sends_the_one_name_and_reads_the_readback() -> None:
     assert read.proposals[0].answers is None
     # The server left out the empty list.
     assert read.delegated is None
+
+
+def test_action_query_keeps_scope_and_inherited_rejections() -> None:
+    data = fuller_readback()
+    ruling = data["operative"][1]["ruling"]
+    ruling.update(
+        verdict="rejected",
+        affects=[WORK_ID, CHILD_WORK_ID],
+        scope=["release.notes", "release.cut"],
+    )
+    snapshot = parse_work_register_readback(data)
+    assert snapshot.operative
+    assert (
+        operative_work_rulings(snapshot, work_id=WORK_ID, topic="release.cut")
+        == snapshot.operative
+    )
+    assert operative_work_rulings(
+        snapshot, work_id=CHILD_WORK_ID, topic="release.cut"
+    ) == [snapshot.operative[1]]
+    assert not operative_work_rulings(snapshot, work_id=WORK_ID, topic="release")
+    del data["operative"]
+    assert not operative_work_rulings(
+        parse_work_register_readback(data), work_id=WORK_ID, topic="release.cut"
+    )
 
 
 def test_every_part_the_schema_names_is_read() -> None:

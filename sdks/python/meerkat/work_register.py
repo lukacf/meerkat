@@ -370,6 +370,21 @@ def parse_work_register_citation(
     )
 
 
+def operative_work_rulings(
+    snapshot: WorkRegisterReadback, *, work_id: str, topic: str
+) -> list[WorkRulingRead]:
+    """Select operative rulings for one work item and exact decision topic.
+
+    Use a fresh register read. Rows retain their order, origin, verdict and
+    exceptions. This local query gives no permission to act.
+    """
+    return [
+        row
+        for row in snapshot.operative or ()
+        if work_id in row.ruling.affects and topic in row.ruling.scope
+    ]
+
+
 def parse_work_register_readback(value: Any) -> WorkRegisterReadback:
     """Read what a party reads of one responsibility, from its wire form.
 

@@ -330,6 +330,11 @@ a refused call (its `code` is closed: a code the SDK does not know raises
 `INVALID_RESPONSE`). The register is unstable: its names and shapes may
 change in any release.
 
+Use `meerkat.operative_work_rulings(snapshot, work_id=work_id, topic=topic)`
+on a fresh readback to find the [rulings for an action](/reference/workgraph-reference#find-rulings-for-an-action-in-rust).
+This local filter matches both fields exactly and keeps inherited decisions,
+rejections and exceptions in order. An empty result grants no permission.
+
 `cite_workgraph_instruction` rechecks an approved instruction against its
 current source. Pass the named arguments `responsibility_id`, `proposal_id`,
 `ruling_id`, `work_id`, `topic`, `namespace` and `key`. On a host with a

@@ -72,6 +72,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use meerkat_core::lifecycle::TurnRequestContext;
 use meerkat_core::{
     InstructionActiveRef, InstructionEffect, InstructionSlot, InstructionTargetOwner, Session,
     SessionId,
@@ -384,6 +385,28 @@ pub trait WorkInstructionReader: Send + Sync {
     ) -> Option<Arc<dyn WorkInstructionSource + Send>>;
 }
 
+/// The exact decision a host wants to reference in a foreground request.
+/// The session is the intended destination. It never selects the source.
+/// Supply the work and topic of the action being considered, independently
+/// of the proposal the host is checking.
+#[derive(Clone, Copy)]
+pub struct WorkInstructionContextRequest<'a> {
+    /// The session making the model request.
+    pub session: &'a SessionId,
+    /// The operator instruction already in that session.
+    pub slot: &'a InstructionSlot,
+    /// The responsibility under which it was proposed.
+    pub responsibility: &'a WorkResponsibilityId,
+    /// The proposal that recorded the source.
+    pub proposal: &'a WorkProposalId,
+    /// The particular approval the host intends to cite.
+    pub ruling: &'a WorkRulingId,
+    /// The action's work item.
+    pub work: &'a WorkItemId,
+    /// The action's topic.
+    pub topic: &'a crate::WorkDecisionTopic,
+}
+
 /// Original authorship as recorded by the operator instruction itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -455,7 +478,11 @@ pub enum WorkInstructionCitationError {
     /// The session could not validate its target or instruction entries.
     #[error(transparent)]
     InvalidSource(#[from] meerkat_core::InstructionStateError),
-    /// No stored proposal receipt binds these words to this exact source.
+    /// The requested reference cannot be represented within the turn budget.
+    #[error("the operator instruction reference exceeds the request context limit")]
+    ContextTooLarge,
+    /// No stored proposal receipt binds these words to this exact source,
+    /// or the requested destination, work, topic or ruling does not match.
     #[error("the proposal does not attest to this operator instruction")]
     Unrelated,
     /// Silence, answers, a rejection, exceptions or a superseded ruling do
@@ -465,6 +492,43 @@ pub enum WorkInstructionCitationError {
     /// The register refused the input or read, or the store failed.
     #[error(transparent)]
     Register(#[from] WorkRegisterError),
+}
+
+// Write into a fixed slice: a long or heavily escaped identifier must
+// never allocate an unbounded prompt or result in a partial reference.
+fn instruction_reference(
+    value: &impl serde::Serialize,
+) -> Result<TurnRequestContext, WorkInstructionCitationError> {
+    use WorkInstructionCitationError::{ContextTooLarge, Unavailable};
+
+    const LIMIT: usize = 2048;
+    let mut buffer = vec![0; LIMIT];
+    let mut remaining = buffer.as_mut_slice();
+    serde_json::to_writer(&mut remaining, value).map_err(|e| {
+        if e.is_io() {
+            ContextTooLarge
+        } else {
+            Unavailable
+        }
+    })?;
+    let written = LIMIT - remaining.len();
+    buffer.truncate(written);
+    let text = String::from_utf8(buffer).map_err(|_| Unavailable)?;
+    TurnRequestContext::new(text).map_err(|_| Unavailable)
+}
+
+#[test]
+fn instruction_reference_counts_encoded_bytes_and_never_truncates() {
+    // Two quotes around the string and two bytes for every escaped quote.
+    let exact = "\"".repeat(1023);
+    assert_eq!(
+        instruction_reference(&exact).map(|c| c.as_str().len()).ok(),
+        Some(2048)
+    );
+    assert!(matches!(
+        instruction_reference(&format!("{exact}x")),
+        Err(WorkInstructionCitationError::ContextTooLarge)
+    ));
 }
 
 /// Require both the current target and the verified origin-local entry. A
@@ -2317,13 +2381,42 @@ impl WorkRegisterService {
         responsibility: &WorkResponsibilityId,
         proposal: &WorkProposalId,
     ) -> Result<WorkInstructionCitation, WorkInstructionCitationError> {
+        let source = self
+            .open_instruction_source(slot, responsibility, proposal)
+            .await?;
+        self.cite_operator_instruction(source.as_ref(), slot, responsibility, proposal)
+            .await
+    }
+
+    /// Prepare one [request-only reference](Self::operator_instruction_context)
+    /// using the host's [reader](Self::with_instruction_reader). Each call
+    /// reopens the source and keeps its guard through validation. The host
+    /// selects the exact decision and separately authorizes sharing the
+    /// identifiers with the model. Call again for each new turn.
+    pub async fn current_operator_instruction_context(
+        &self,
+        request: &WorkInstructionContextRequest<'_>,
+    ) -> Result<TurnRequestContext, WorkInstructionCitationError> {
+        let source = self
+            .open_instruction_source(request.slot, request.responsibility, request.proposal)
+            .await?;
+        self.operator_instruction_context(source.as_ref(), request)
+            .await
+    }
+
+    async fn open_instruction_source(
+        &self,
+        slot: &InstructionSlot,
+        responsibility: &WorkResponsibilityId,
+        proposal: &WorkProposalId,
+    ) -> Result<Arc<dyn WorkInstructionSource + Send>, WorkInstructionCitationError> {
         let principal = self.instruction_principal()?;
         let (realm, namespace) = self.scope()?;
         let reader = self
             .instruction_reader
             .as_ref()
             .ok_or(WorkInstructionCitationError::Unavailable)?;
-        let source = reader
+        reader
             .open(
                 principal,
                 &realm,
@@ -2333,9 +2426,7 @@ impl WorkRegisterService {
                 slot,
             )
             .await
-            .ok_or(WorkInstructionCitationError::Unavailable)?;
-        self.cite_operator_instruction(source.as_ref(), slot, responsibility, proposal)
-            .await
+            .ok_or(WorkInstructionCitationError::Unavailable)
     }
 
     /// Resolve a proposal on this responsibility for a participating host
@@ -2432,6 +2523,72 @@ impl WorkRegisterService {
             proposal,
             approval,
         })
+    }
+
+    /// Prepare a point-in-time reference for the source session's own turn.
+    /// The host must separately permit sharing these identifiers with its
+    /// model. Put the result in `RuntimeTurnMetadata::request_only_context`
+    /// for that session only. Resolve again on each new or resumed turn and
+    /// before relying on the decision. This grants no permission to act.
+    ///
+    /// The complete JSON reference fits in 2048 UTF-8 bytes or the call
+    /// fails. It never copies instruction bodies, statements or answers into
+    /// the request. A host without a current source cannot use a historical
+    /// readback to reconstruct it.
+    pub async fn operator_instruction_context(
+        &self,
+        source: &dyn WorkInstructionSource,
+        request: &WorkInstructionContextRequest<'_>,
+    ) -> Result<TurnRequestContext, WorkInstructionCitationError> {
+        use WorkInstructionCitationError::Unrelated;
+
+        let citation = self
+            .cite_operator_instruction(
+                source,
+                request.slot,
+                request.responsibility,
+                request.proposal,
+            )
+            .await?;
+        let approval = citation.approval();
+        if citation.session_id() != request.session
+            || &approval.id != request.ruling
+            || approval.affects.as_slice() != std::slice::from_ref(request.work)
+            || !approval.scope.topics().any(|topic| topic == request.topic)
+        {
+            return Err(Unrelated);
+        }
+
+        // Only the operator entry supplies the instruction. In particular,
+        // do not promote either the decider or the proposer to its author.
+        #[derive(serde::Serialize)]
+        struct Reference<'a> {
+            origin: &'static str,
+            original_speaker: &'static str,
+            instruction: &'a InstructionActiveRef,
+            responsibility_id: &'a WorkResponsibilityId,
+            proposal_id: &'a WorkProposalId,
+            ruling_id: &'a WorkRulingId,
+            work_id: &'a WorkItemId,
+            topic: &'a crate::WorkDecisionTopic,
+            verdict_at_read: WorkVerdict,
+            grants_permission: bool,
+        }
+        let reference = Reference {
+            origin: "session_operator_instruction",
+            original_speaker: match citation.original_speaker() {
+                WorkInstructionSpeaker::Unavailable => "unavailable",
+            },
+            instruction: citation.instruction(),
+            responsibility_id: &approval.responsibility,
+            proposal_id: &approval.proposal,
+            ruling_id: &approval.id,
+            work_id: request.work,
+            topic: request.topic,
+            verdict_at_read: approval.verdict,
+            grants_permission: false,
+        };
+        instruction_reference(&reference)
     }
 
     async fn read(

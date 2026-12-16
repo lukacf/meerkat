@@ -30,6 +30,7 @@ import {
   WORK_RESPONSIBILITY_STATES,
   WORK_RULING_STATES,
   WORK_VERDICTS,
+  operativeWorkRulings,
   parseWorkRegisterReadback,
   parseWorkRegisterRefusal,
   workRegisterRefusal,
@@ -295,6 +296,24 @@ describe("the register read", () => {
     );
     // The server left out the empty list.
     assert.equal(byId.delegated, undefined);
+  });
+
+  it("keeps exact scope and inherited rejections in an action query", () => {
+    const data = fullerReadback();
+    Object.assign(data.operative[1].ruling, {
+      verdict: "rejected",
+      affects: [WORK_ID, CHILD_WORK_ID],
+      scope: ["release.notes", "release.cut"],
+    });
+    const snapshot = parseWorkRegisterReadback(data);
+    const action = { work_id: WORK_ID, topic: "release.cut" };
+    assert.deepEqual(operativeWorkRulings(snapshot, action), snapshot.operative);
+    assert.deepEqual(operativeWorkRulings(snapshot, { ...action, work_id: CHILD_WORK_ID }), [
+      snapshot.operative[1],
+    ]);
+    assert.deepEqual(operativeWorkRulings(snapshot, { ...action, topic: "release" }), []);
+    delete data.operative;
+    assert.deepEqual(operativeWorkRulings(parseWorkRegisterReadback(data), action), []);
   });
 
   it("every part the schema names is read", () => {

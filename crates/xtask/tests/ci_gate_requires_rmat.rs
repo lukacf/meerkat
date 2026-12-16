@@ -1903,6 +1903,7 @@ if failure and failure in line:
     let mut deep_source_calls = 0;
     let mut deep_overlay_calls = 0;
     let mut finite_approval_calls = 0;
+    let mut deep_finite_switch_calls = 0;
     let mut declared_calls = 0;
     for group in groups {
         let name = group["group"].as_str().expect("group name");
@@ -2067,6 +2068,11 @@ if failure and failure in line:
             .count();
         assert_eq!(finite_approvals, usize::from(name == "meerkat"));
         finite_approval_calls += finite_approvals;
+        let deep_finite_switches = calls
+            .matches("--lib deep_finite_switch_domain_tlc_controls")
+            .count();
+        assert_eq!(deep_finite_switches, usize::from(name == "meerkat"));
+        deep_finite_switch_calls += deep_finite_switches;
         let declared = calls
             .matches("--lib work_declared_release_tlc_controls")
             .count();
@@ -2098,6 +2104,7 @@ if failure and failure in line:
     assert_eq!(live_token_calls, 1);
     assert_eq!(submit_rejection_calls, 1);
     assert_eq!(finite_approval_calls, 1);
+    assert_eq!(deep_finite_switch_calls, 1);
     assert_eq!(structural_enum_calls, 1);
     assert_eq!(
         (
@@ -2114,8 +2121,9 @@ if failure and failure in line:
     assert_eq!((dead_binding_exports, dead_binding_drivers), (1, 1));
     let all = run("", "", false);
     assert!(all.contains("--all"));
-    assert_eq!(all.matches("nextest run").count(), 24);
+    assert_eq!(all.matches("nextest run").count(), 25);
     for marker in [
+        "--lib deep_finite_switch_domain_tlc_controls",
         "--lib guard_prefix_controls::",
         "--lib guard_permutation_controls::",
         "python verify-exclusivity-guard-prefix.py --suite guard-prefix ",
@@ -2151,6 +2159,7 @@ if failure and failure in line:
     run("meerkat", "image_terminal_tlc_controls", false);
     run("meerkat", "image_admission_tlc_controls", false);
     run("meerkat", "finite_switch_approval_tlc_controls", false);
+    run("meerkat", "deep_finite_switch_domain_tlc_controls", false);
     run("meerkat", "live_token_tlc_controls", false);
     run("meerkat", "run_start_release_tlc_controls", false);
     run("meerkat", "routing_handoff_tlc_controls", false);

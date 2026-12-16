@@ -111,6 +111,7 @@ exports_files(
         "Cargo.toml",
         "MODULE.bazel",
         "Makefile",
+        "artifacts/schemas/events.json",
         "artifacts/schemas/version.json",
         "clippy.toml",
         "docs/api/rpc.mdx",

@@ -112,6 +112,39 @@ function planFor(paths, extra = []) {
   return JSON.parse(result.stdout);
 }
 
+// Schema producers need freshness even when no public surface path changed.
+// The narrower flag must not turn on the other generated-contract ratchets.
+if (section()) {
+  for (const path of [
+    "crates/meerkat-core/src/event.rs",
+    "crates/meerkat-workgraph/src/types.rs",
+    "crates/meerkat-schedule/src/types.rs",
+    "crates/meerkat-capabilities/src/lib.rs",
+    "crates/meerkat-contracts/src/capability/mod.rs",
+  ]) {
+    const plan = planFor([path]);
+    assert.equal(plan.schema_inputs, true, `${path} changes emitted schemas`);
+    assert.equal(plan.generated_contract, false, `${path} does not select surface ratchets`);
+    assert.equal(plan.sdk_host, false, `${path} does not select SDK execution`);
+  }
+  for (const name of ["core", "workgraph", "schedule", "capabilities", "contracts"]) {
+    const path = `crates/meerkat-${name}/Cargo.toml`;
+    assert.equal(planFor([path]).schema_inputs, true, `${path} controls schema dependencies/features`);
+  }
+  for (const path of ["Cargo.toml", "Cargo.lock"]) {
+    assert.equal(planFor([path]).schema_inputs, true, `${path} controls the schema build`);
+  }
+  for (const path of [
+    "crates/meerkat-core/tests/v0_9_3_tool_config_notice_rows.rs",
+    "crates/meerkat-core/tests/fixtures/README.md",
+    "crates/meerkat-session/src/lib.rs",
+    "meta/crates/meerkat-meta/src/lib.rs",
+    "docs/meta/concepts/events.mdx",
+  ]) {
+    assert.equal(planFor([path]).schema_inputs, false, `${path} is not a schema producer`);
+  }
+}
+
 // A unit row's model cap: a partitioned lane's own (`budgetMinutes` in
 // PARTITIONED_UNIT_PACKAGES), every other row's the packing cap.
 const unitRowBudget = (plan, row) =>
@@ -1446,7 +1479,7 @@ if (section()) {
     assert.equal(push.event, "push", label);
     assert.equal(pr.event, "pull_request", label);
     assert.deepEqual(planFor(paths, [...extra, "--event", "workflow_dispatch"]).event, "push", `${label}: a dispatch plans the push lanes`);
-    for (const key of ["mode", "packages", "closure", "test_scope", "unit_deferred", "hook_coverage", "machine_authority", "generated_contract", "bazel_graph"]) {
+    for (const key of ["mode", "packages", "closure", "test_scope", "unit_deferred", "hook_coverage", "machine_authority", "generated_contract", "schema_inputs", "bazel_graph"]) {
       assert.deepEqual(pr[key], push[key], `${label}: ${key} does not depend on the event`);
     }
     // The unit shards do not either; a push runs them on main.
@@ -1964,6 +1997,7 @@ if (section()) {
   assert.deepEqual(ordinary.shards, []);
   for (const flag of [
     "generated_contract",
+    "schema_inputs",
     "machine_authority",
     "machine_posters",
     "governance_gates",
@@ -2006,6 +2040,7 @@ if (section()) {
     "governance_gates",
     "machine_authority",
     "generated_contract",
+    "schema_inputs",
     "bazel_graph",
     "wasm",
   ]) {
@@ -2044,6 +2079,7 @@ if (section()) {
   assert.equal(result.status, 0, result.stderr);
   const plan = JSON.parse(result.stdout);
   assert.equal(plan.mode, "workspace");
+  assert.equal(plan.schema_inputs, true, "an unknown diff requires schema freshness");
   assertLanes(plan, "no base");
 }
 if (section()) {
@@ -2073,6 +2109,7 @@ if (section()) {
     "mode",
     "reason",
     "generated_contract",
+    "schema_inputs",
     "machine_authority",
     "machine_posters",
     "governance_gates",

@@ -1000,8 +1000,36 @@ Gaps can hide calls and instruction changes. A possible stall means an
 observed run was still open after at least five quiet minutes. Missing
 events can produce the same pattern. Duration and token counts appear
 only where measured. Check how many calls and turns contributed to
-each total before comparing intervals. The Console has no price
-measurement for these events. Changes in the numbers cannot establish cause or performance.
+each total before comparing intervals. Changes in the numbers cannot
+establish cause or performance.
+
+**Est. token cost (USD)** estimates the selected agent’s model tokens
+across all visible turns with matching rates and complete counters.
+The count under each estimate shows how many observed turns it covers.
+A missing price stays unavailable. A turn with zero reported usage and
+a matching rate contributes zero. The Console never assigns a percentage
+of the cost to coordination based on its share of calls.
+
+Both intervals use the same reference rates checked on 15 December 2026.
+The estimate needs the exact provider, model, input convention and explicit
+cache read and write counts. Reasoning tokens already count toward output.
+A range shows the short and long write prices when the lifetime is unknown.
+
+- [OpenAI Standard short-context rates](https://developers.openai.com/api/docs/pricing)
+  apply to `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra` and `gpt-6-luna`
+  with up to 272,000 input tokens. Each [cache read or write](https://developers.openai.com/api/docs/guides/prompt-caching)
+  is subtracted from ordinary input before pricing. Writes range from 30
+  minutes to 12 hours.
+- [Anthropic standard rates](https://platform.claude.com/docs/en/about-claude/pricing)
+  apply to `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`,
+  `claude-haiku-5-5`, `claude-opus-4-8` and `claude-sonnet-4-6`.
+  [Cache reads and writes](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+  are separate from ordinary input. Writes range from five minutes to one
+  hour. Haiku 5.5 uses higher rates when all three input components together
+  exceed 100,000 tokens on a single request.
+
+Tool fees, discounts, regional pricing and service tier adjustments are
+excluded. Check the provider’s bill for actual charges.
 
 In a short pane, **Show summary** reveals the totals. If the chart starts
 folded, choose **Agent activity** to open it. Your choice stays in effect

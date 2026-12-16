@@ -79555,9 +79555,7 @@ function interval2(fromMs, untilMs, coverage = "partial") {
     durationCalls: 0,
     tokens: null,
     tokenTurns: 0,
-    // Neither Core's turn_usage nor the Console tool completion carries a measured price.
-    costUsd: null,
-    costTurns: 0
+    estimate: null
   };
 }
 function gap(row) {
@@ -79631,7 +79629,46 @@ function observeTool(call, tool, at) {
     call.duration = call.duration === void 0 || call.duration === tool.duration ? tool.duration : null;
   }
 }
-function completedTurn(row, data) {
+var OPENAI_STANDARD = /* @__PURE__ */ new Map([
+  ["gpt-6.3-astra", { input: 8e3, cached: 400, output: 4e4, shortWrite: 1e4, longWrite: 2e4 }],
+  ["gpt-6.2-sol", { input: 2e3, cached: 100, output: 1e4, shortWrite: 2500, longWrite: 5e3 }],
+  ["gpt-6.1-terra", { input: 1e3, cached: 50, output: 5e3, shortWrite: 1250, longWrite: 2500 }],
+  ["gpt-6-luna", { input: 100, cached: 10, output: 500, shortWrite: 125, longWrite: 250 }]
+]);
+var CLAUDE_STANDARD = /* @__PURE__ */ new Map([
+  ["claude-fable-5-2", { input: 8e3, cached: 200, output: 4e4, shortWrite: 1e4, longWrite: 16e3 }],
+  ["claude-opus-5-5", { input: 4e3, cached: 200, output: 2e4, shortWrite: 5e3, longWrite: 8e3 }],
+  ["claude-sonnet-5-5", { input: 2e3, cached: 100, output: 1e4, shortWrite: 2500, longWrite: 4e3 }],
+  ["claude-haiku-5-5", { input: 100, cached: 10, output: 500, shortWrite: 125, longWrite: 200 }],
+  ["claude-opus-4-8", { input: 5e3, cached: 500, output: 25e3, shortWrite: 6250, longWrite: 1e4 }],
+  ["claude-sonnet-4-6", { input: 3e3, cached: 300, output: 15e3, shortWrite: 3750, longWrite: 6e3 }]
+]);
+var HAIKU_LONG = { input: 500, cached: 50, output: 2500, shortWrite: 625, longWrite: 1e3 };
+function addEstimate(total, usage, accounting) {
+  const { input_tokens: input, output_tokens: output, cache_read_tokens: read2, cache_creation_tokens: write } = usage;
+  if (!count2(input) || !count2(output) || !count2(read2) || !count2(write) || count2(usage.reasoning_tokens) && usage.reasoning_tokens > output) return;
+  const model = text16(accounting.model);
+  const presented = accounting.presented_tokens;
+  let ordinary;
+  let price;
+  if (accounting.provider === "openai" && accounting.convention === "open_ai_input_includes_cached_subset" && accounting.aggregation === "provider_inclusive_input_total") {
+    if (presented !== input || input > 272e3 || read2 + write > input) return;
+    ordinary = input - read2 - write;
+    price = OPENAI_STANDARD.get(model);
+  } else if (accounting.provider === "anthropic" && accounting.convention === "anthropic_disjoint_input_components" && accounting.aggregation === "sum_disjoint_provider_components") {
+    if (presented !== input + read2 + write) return;
+    ordinary = input;
+    price = model === "claude-haiku-5-5" && presented > 1e5 ? HAIKU_LONG : CLAUDE_STANDARD.get(model);
+  } else return;
+  if (!price) return;
+  const base = ordinary * price.input + read2 * price.cached + output * price.output;
+  const high = total.high + base + write * price.longWrite;
+  if (!count2(high)) return;
+  total.low += base + write * price.shortWrite;
+  total.high = high;
+  total.turns++;
+}
+function completedTurn(row, data, cost) {
   row.turns++;
   const usage = object2(data.usage);
   const accounting = object2(usage.accounting);
@@ -79641,6 +79678,7 @@ function completedTurn(row, data) {
   if (!count2(sum)) return;
   row.tokens = sum;
   row.tokenTurns++;
+  addEstimate(cost, usage, accounting);
 }
 function possibleStall(row, open, last) {
   row.possibleStall = row.coverage !== "unavailable" && open.size > 0 && last !== null && row.untilMs - last >= QUIET_MS;
@@ -79719,6 +79757,7 @@ function coordinationTrend(input) {
   const visibleEvents = /* @__PURE__ */ new Set();
   const calls = /* @__PURE__ */ new Map();
   const turns = /* @__PURE__ */ new Set();
+  const costs = new Map([previous3, current].map((row) => [row, { low: 0, high: 0, turns: 0 }]));
   const markers = new Set(input.instructionMarkers);
   const entries = /* @__PURE__ */ new Set();
   const open = /* @__PURE__ */ new Set();
@@ -79752,7 +79791,7 @@ function coordinationTrend(input) {
       const key = JSON.stringify([scope, message || null, message ? null : frame2.id]);
       if (turns.has(key)) continue;
       turns.add(key);
-      completedTurn(row, data);
+      completedTurn(row, data, costs.get(row));
     }
     if (event === "operator_instructions_applied" && Array.isArray(data.changes) && data.changes.some((change) => ["activate", "revoke"].includes(text16(object2(change).change)))) {
       const key = JSON.stringify([scope, data.entry_sequence ?? frame2.id]);
@@ -79796,7 +79835,10 @@ function coordinationTrend(input) {
       at(marker).instructionMarkers.push(marker);
     }
   }
-  for (const row of [previous3, current]) {
+  for (const [row, cost] of costs) {
+    if (cost.turns > 0) {
+      row.estimate = { lowUsd: cost.low / 1e9, highUsd: cost.high / 1e9, turns: cost.turns };
+    }
     row.share = row.total ? row.coordination / row.total : null;
   }
   return result;
@@ -79863,7 +79905,7 @@ function Comparison({ previous: previous3, current }) {
   const intervals = [previous3, current];
   const duration3 = intervals.some((i2) => i2.durationCalls > 0 && i2.durationMs !== null);
   const tokens = intervals.some((i2) => i2.tokenTurns > 0 && i2.tokens !== null);
-  const cost = intervals.some((i2) => i2.costTurns > 0 && i2.costUsd !== null);
+  const cost = intervals.some((i2) => i2.estimate !== null);
   const row = (label2, render) => /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("tr", { children: [
     /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("th", { scope: "row", children: label2 }),
     intervals.map((interval3) => /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("td", { children: render(interval3) }, interval3.fromMs))
@@ -79896,18 +79938,27 @@ function Comparison({ previous: previous3, current }) {
       row("Instruction changes", (interval3) => interval3.instructionMarkers.length ? interval3.instructionMarkers.map((at) => /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("div", { children: clock3(at) }, at)) : interval3.coverage === "unavailable" ? "Unknown" : "None seen"),
       intervals.some((i2) => i2.possibleStall) && row("Possible stall", (interval3) => interval3.possibleStall ? "Uncertain" : "Unknown")
     ] }),
-    (duration3 || tokens || cost) && /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("tbody", { children: [
+    (duration3 || tokens) && /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("tbody", { children: [
       /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("tr", { children: /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("th", { colSpan: 3, scope: "rowgroup", children: "Measured totals" }) }),
       duration3 && row("Tool duration", (i2) => measured(i2.durationMs, i2.durationCalls, i2.total, "call", (n2) => "".concat(n2.toLocaleString(), " ms"))),
-      tokens && row("Tokens", (i2) => measured(i2.tokens, i2.tokenTurns, i2.turns, "turn", (n2) => n2.toLocaleString())),
-      cost && row("Cost (USD)", (i2) => measured(
-        i2.costUsd,
-        i2.costTurns,
-        i2.turns,
-        "turn",
-        (n2) => n2.toLocaleString(void 0, { maximumSignificantDigits: 6 })
-      ))
-    ] })
+      tokens && row("Tokens", (i2) => measured(i2.tokens, i2.tokenTurns, i2.turns, "turn", (n2) => n2.toLocaleString()))
+    ] }),
+    cost && /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("tbody", { children: row("Est. token cost (USD)", (interval3) => {
+      const estimate2 = interval3.estimate;
+      if (!estimate2) return /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("span", { children: "Unavailable" });
+      const { lowUsd, highUsd, turns } = estimate2;
+      const fmt = (n2) => n2.toLocaleString(void 0, { maximumFractionDigits: 9 });
+      return /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)(import_jsx_runtime103.Fragment, { children: [
+        fmt(lowUsd),
+        lowUsd !== highUsd && "\u2013".concat(fmt(highUsd)),
+        " ",
+        /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("small", { children: [
+          turns.toLocaleString(),
+          " of ",
+          plural(interval3.turns, "turn")
+        ] })
+      ] });
+    }) })
   ] });
 }
 function CoordinationTrends({ input, agents, nameOf, initialAgent, range, coverage, onClose }) {
@@ -79976,7 +80027,31 @@ function CoordinationTrends({ input, agents, nameOf, initialAgent, range, covera
             /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("p", { className: "coordination-trends__note", children: "Share counts coordination calls among all observed tool calls. Mixed and unattributed calls stay in the total. With no observed calls, the share is unavailable." }),
             /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("p", { className: "coordination-trends__note", children: [
               "Duration covers timed calls. Tokens include only turns with reported usage.",
-              trend.previous.costUsd === null && trend.current.costUsd === null && " Charge data is unavailable in this view."
+              !trend.previous.estimate && !trend.current.estimate && " Charge data is unavailable in this view."
+            ] }),
+            (trend.previous.estimate || trend.current.estimate) && /* @__PURE__ */ (0, import_jsx_runtime103.jsxs)("p", { className: "coordination-trends__note", children: [
+              "Both intervals use ",
+              /* @__PURE__ */ (0, import_jsx_runtime103.jsx)(
+                "a",
+                {
+                  href: "https://developers.openai.com/api/docs/pricing",
+                  target: "_blank",
+                  rel: "noopener noreferrer",
+                  children: "OpenAI Standard short-context rates"
+                }
+              ),
+              " and",
+              " ",
+              /* @__PURE__ */ (0, import_jsx_runtime103.jsx)(
+                "a",
+                {
+                  href: "https://platform.claude.com/docs/en/about-claude/pricing",
+                  target: "_blank",
+                  rel: "noopener noreferrer",
+                  children: "Anthropic standard rates"
+                }
+              ),
+              " from 15 Dec 2026. Ranges cover cache writes lasting 30 minutes to 12 hours on OpenAI or 5 minutes to 1 hour on Anthropic. Only turns with matching rates and complete counters count. Tool fees and discounts are excluded. Actual charges can differ."
             ] }),
             trend.previous.possibleStall || trend.current.possibleStall ? /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("p", { className: "coordination-trends__note", children: "An open run went quiet. Gaps in activity can look like a stall." }) : null,
             /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("p", { className: "coordination-trends__note", children: "Gaps can hide activity and instruction changes. These observations cannot establish cause or measure performance." })
@@ -122073,7 +122148,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "72f556b6b740".trim() : "";
+  const named = true ? "d610c31b1373".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

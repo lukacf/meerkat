@@ -259,7 +259,7 @@ static TOOLS: LazyLock<Vec<DoorTool>> = LazyLock::new(|| {
             "meta_whoami",
             "meta/console/whoami",
             &[],
-            "Identify the caller and current Console rights.",
+            "Identify the caller and current Console roles. For a named credential, also check token_permissions and token_expires_at (epoch seconds, null for no expiry). Each operation requires both the token permission and Console access.",
             no_arguments(),
         ),
         make(
@@ -894,14 +894,23 @@ impl ServerHandler for ConsoleTools {
             if let Some(page) = page {
                 page.apply(result)?;
             }
-            if tool.method == "meta/console/whoami"
-                && let Access::Scoped(scopes) = &self.access
-            {
-                result["token_permissions"] = json!(scopes);
-            }
         }
         if scoped && !tool.changes {
-            current_caller(&context)?;
+            let current = current_caller(&context)?;
+            if tool.method == "meta/console/whoami"
+                && let Access::Scoped(scopes) = &self.access
+                && let Some(human) = current.auth_context.human.as_ref()
+                && let Some(result) = answer.get_mut("result").and_then(Value::as_object_mut)
+            {
+                // Give clients the public ID used to correlate audit rows
+                // and the same expiry the token owner sees in Console.
+                result.insert("token_id".into(), json!(human.mcp_token_id()));
+                result.insert(
+                    "token_expires_at".into(),
+                    json!(human.expires_at_epoch_seconds()),
+                );
+                result.insert("token_permissions".into(), json!(scopes));
+            }
         }
         Ok(tool_answer(answer))
     }

@@ -256,6 +256,12 @@ activity.
 4. Send `tools/call` with `name` and `arguments`. Clients cannot supply a
    raw RPC method, approval actor, trusted principal or a claim owner.
 
+Call `meta_whoami` to verify the owner. A named credential also returns
+its public `token_id`, `token_permissions` and `token_expires_at` in Unix
+seconds (null for no expiry). Console roles describe the owner. Every call
+still requires the relevant token permissions. Match the ID in Console
+or in the audit log when investigating use or rotating a credential.
+
 Here is a first call after initialization.
 
 ```json

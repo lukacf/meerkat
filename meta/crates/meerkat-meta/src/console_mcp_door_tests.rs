@@ -2309,6 +2309,18 @@ async fn named_tokens_are_independent_durable_and_fenced() -> TestResult {
         second["created_at"].as_u64().map(|n| n + 86400)
     );
     let record = std::fs::read_to_string(fences.path().expect("durable"))?;
+    for (token, created, permission) in [
+        (pat, &first, "agents_read"),
+        (other, &second, "messages_send"),
+    ] {
+        let me = tool_answer(&app, Some(token), "meta_whoami", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(me["token_id"], created["id"]);
+        assert_eq!(me.get("token_expires_at"), created.get("expires_at"));
+        assert_eq!(me["token_permissions"], json!([permission]));
+        assert!(!me.to_string().contains(token));
+    }
     for secret in [pat, other, &login, "mcp-rows"] {
         assert!(!record.contains(secret));
     }

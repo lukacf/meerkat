@@ -41,7 +41,10 @@ fn result_schema(method: &str) -> Value {
             }}},
             "next_cursor":cursor(),"latest_cursor":cursor()
         }),
-        "meta/console/whoami" => json!({"token_permissions":strings()}),
+        "meta/console/whoami" => json!({
+            "actor":object(),"posture":string(),"can_administer":boolean(),"approver_ids":strings(),
+            "token_id":string(),"token_expires_at":number(),"token_permissions":strings()
+        }),
         "meta/console/inspect_identity" => json!({"identity":object(),"peers":strings()}),
         "meta/console/attention/dismiss" => json!({"item_id":string(),"dismissed":boolean()}),
         super::SEND_METHOD | "meta/console/recover_send" => json!({

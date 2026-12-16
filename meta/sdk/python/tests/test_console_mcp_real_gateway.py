@@ -7,8 +7,9 @@ capabilities and answers an MCP client at ``runtime.console_mcp_url`` as
 the caller its Console resolves, and a gateway launched without the option
 has no such path.
 
-No row makes a model call: every tool a row calls is a read, and the one
-agent of the roster is sent nothing.
+The personal credential test reopens the same state after expiry,
+disabling the endpoint, and revocation. No test makes a model call.
+The gateway rejects the attempts to send or change anything.
 
 Run:
     scripts/repo-cargo build -p meerkat-meta --bin rpc_gateway
@@ -28,9 +29,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-import pytest
-
 import meerkat_meta
+import pytest
 from meerkat_meta.builder import Meta
 from meerkat_meta.identity_first_models import DurableAgentSpec
 
@@ -117,7 +117,7 @@ def _sign_in_token(email: str = _PERSON) -> str:
 
 
 @contextlib.asynccontextmanager
-async def started(tmp_path: Path, *, door: bool):
+async def started(tmp_path: Path, *, door: bool, personal: bool = False):
     """The runtime of a gateway on the row's own state whose Console signs
     callers in with the rows' key; ``door`` asks for the Console's MCP
     door."""
@@ -136,6 +136,7 @@ async def started(tmp_path: Path, *, door: bool):
                 "provider": "jwt",
                 "shared_secret": _SIGNING_KEY,
                 "email_allowlist": [_PERSON],
+                **({"accounts": "personal"} if personal else {}),
             }
         )
     )
@@ -162,6 +163,8 @@ def _post(url: str, message: dict, token: str | None) -> tuple[int, dict | None]
     )
     if token is not None:
         request.add_header("Authorization", f"Bearer {token}")
+    if url.endswith("/console/mcp/token"):
+        request.add_header("X-Meerkat-Console", "personal-mcp")
     try:
         with urllib.request.urlopen(request, timeout=20) as response:
             status, raw = response.status, response.read()
@@ -208,6 +211,20 @@ async def _console(runtime, token: str, method: str, params: dict) -> dict:
     assert status == 200 and answer is not None, (method, status, answer)
     assert "error" not in answer, (method, answer)
     return answer["result"]
+
+
+async def _manage(runtime, login: str, scope: str, **action) -> dict:
+    status, body = await asyncio.to_thread(
+        _post,
+        runtime.console_mcp_url + "/token",
+        {"expected_caller_scope": scope, **action},
+        login,
+    )
+    # A successful create contains a one-time credential. Never attach the
+    # response body to an assertion failure.
+    assert status == 200
+    assert body is not None
+    return body
 
 
 def _agents(listing: dict) -> list[str]:
@@ -270,3 +287,77 @@ async def test_a_gateway_launched_without_the_option_has_no_door(tmp_path):
         # The same caller is answered by the Console's own door.
         who = await _console(runtime, token, "meta/console/whoami", {})
         assert who["actor"]["principal"] == _PERSON
+
+
+async def test_named_tokens_follow_gateway_storage_and_permissions(tmp_path):
+    """Reopen the same real gateway state with the endpoint off, then on."""
+    async with started(tmp_path, door=True, personal=True) as runtime:
+        login = _sign_in_token()
+        scope = (await _console(runtime, login, "meta/console/whoami", {}))[
+            "caller_scope"
+        ]
+        before = await _manage(runtime, login, scope, action="list")
+        assert before["durable"] and not before["tokens"]
+        create = {"action": "create", "permissions": ["agents_read"]}
+        grant = await _manage(
+            runtime, login, scope, **create, name="Roster", expiration={"kind": "never"}
+        )
+        secret = grant.pop("token")
+        assert grant["expires_at"] is None
+        me = await _tool(runtime, secret, "meta_whoami", {})
+        assert me["token_permissions"] == ["agents_read"]
+        roster = await _tool(runtime, secret, "meta_list_agents", {"limit": 1})
+        assert len(_agents(roster)) == 1
+        for name in ("meta_decide_approval", "meta_send_message", "meta_create_agents"):
+            status, answer = await _request(
+                runtime.console_mcp_url,
+                secret,
+                "tools/call",
+                {"name": name, "arguments": {}},
+            )
+            assert status == 200
+            assert answer["error"]["data"]["kind"] == "token_scope"
+        # A personal credential is never a Console login.
+        status, _ = await _request(
+            runtime.rust_http_base_url + "/console/rpc",
+            secret,
+            "meta/console/whoami",
+            {},
+        )
+        assert status == 401
+        short = await _manage(
+            runtime,
+            login,
+            scope,
+            **create,
+            name="Brief",
+            expiration={"kind": "duration", "seconds": 2},
+        )
+        temporary = short.pop("token")
+        await _tool(runtime, temporary, "meta_whoami", {})
+        await asyncio.sleep(max(0, short["expires_at"] - time.time()) + 0.1)
+        status, _ = await _request(runtime.console_mcp_url, temporary, "tools/list", {})
+        assert status == 401
+
+    async with started(tmp_path, door=False, personal=True) as runtime:
+        status, _ = await _request(runtime.console_mcp_url, secret, "tools/list", {})
+        assert status == 404
+
+    async with started(tmp_path, door=True, personal=True) as runtime:
+        login = _sign_in_token()
+        scope = (await _console(runtime, login, "meta/console/whoami", {}))[
+            "caller_scope"
+        ]
+        await _tool(runtime, secret, "meta_list_agents", {})
+        inventory = await _manage(runtime, login, scope, action="list")
+        assert {row["name"]: row["status"] for row in inventory["tokens"]} == {
+            "Roster": "active",
+            "Brief": "expired",
+        }
+        await _manage(runtime, login, scope, action="revoke_named", id=grant["id"])
+        status, _ = await _request(runtime.console_mcp_url, secret, "tools/list", {})
+        assert status == 401
+
+    async with started(tmp_path, door=True, personal=True) as runtime:
+        status, _ = await _request(runtime.console_mcp_url, secret, "tools/list", {})
+        assert status == 401

@@ -865,12 +865,11 @@ not confirm, it says that too. If the focus was inside a card that left, it
 moves to the line; when several cards leave at once the list shows one line,
 and the focus moves there whichever card held it. Only a set you answered or
 dismissed here is kept. On the Pending tab it keeps its card, as **Answered**
-or **Dismissed**. In the asking agent's chat its card leaves the place below
-the newest turn, which holds only what still needs you, and one line stays
-after the turn it was answered after ("Answered" or "Dismissed", the set's
-title and its number of questions), so later turns come below it; the line
-opens to the questions with the answers you gave. The line is placed by the
-time the gateway decided. A message you type is first shown with your
+or **Dismissed**. In the asking agent's chat, the card becomes one line
+where you answered or dismissed it. Open the line to review the questions
+and your answers. Later messages and tool calls appear below it, even when
+the agent continues working on the same turn. The Console places the line
+using the gateway's decision time. A message you type is first shown with your
 browser's time: where the browser's clock and the gateway's differ, a message
 sent right after an answer can stand on the other side of the line. The line
 is drawn with its turn: a long chat draws its newest turns and brings older
@@ -933,9 +932,16 @@ An alert the gateway no longer lists leaves the screen with everything of
 it; where its card was, one line stays for about a minute ("This alert is no
 longer listed here."), and says so when the gateway refused your
 acknowledgement because the alert had just been acknowledged, withdrawn or
-timed out. An alert you acknowledged here keeps its card as **Acknowledged**,
-on the Pending tab and in the agent's chat, until the page is reloaded (the
-20 most recent). The console reads the open alerts every 15 seconds while
+timed out.
+
+Once the gateway confirms your acknowledgement, the card in the agent's
+chat becomes an **Acknowledged** line with the agent's name and time.
+New messages and tool calls appear below it. Click the line or press
+**Enter** on it to read the original alert. The **Pending** tab keeps the
+full acknowledged card. Both views keep the 20 most recent acknowledgements
+across agents until you reload the page.
+
+The console reads the open alerts every 15 seconds while
 the page is visible and again after each acknowledgement. A person who may
 not view the raising agent is shown no alert of it and no count. A gateway
 older than alerts (no `meta/gating/alerts`) shows no cards and no error.

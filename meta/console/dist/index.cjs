@@ -35178,6 +35178,16 @@ function useRecordPages(items, describe4, { size, label: label2, testId, placeho
 }
 
 // ../packages/console-components/src/conversation/pending-pages.tsx
+function useReceiptFocus(closedAtMs) {
+  const line = React5.useRef(null);
+  React5.useEffect(() => {
+    const active = typeof document === "undefined" ? null : document.activeElement;
+    if (Date.now() - closedAtMs < 5e3 && (active === null || active === document.body)) {
+      line.current?.focus({ preventScroll: true });
+    }
+  }, []);
+  return line;
+}
 function usePendingFocus() {
   const focus = React5.useRef(null);
   const moving = (event) => {
@@ -35970,9 +35980,9 @@ function AlertList(props) {
   const scope = JSON.stringify([props.view?.snapshot.scopeKey, props.identity]);
   return /* @__PURE__ */ (0, import_jsx_runtime54.jsx)(ScopedAlertList, { ...props }, scope);
 }
-function ScopedAlertList({ view, identity, readOnly = false, className, testId, onContent }) {
+function ScopedAlertList({ view, identity, open = false, readOnly = false, className, testId, onContent }) {
   const snapshot = view?.snapshot;
-  const entries = React7.useMemo(() => snapshot ? alertEntries(snapshot, identity) : [], [snapshot, identity]);
+  const entries = React7.useMemo(() => snapshot ? alertEntries(snapshot, identity).filter((entry) => !open || !entry.closed) : [], [snapshot, identity, open]);
   const page = usePendingPages(entries, snapshot?.notices, alertOf, describeAlert, {
     size: 6,
     label: "alerts",
@@ -36061,7 +36071,23 @@ function ScopedAlertList({ view, identity, readOnly = false, className, testId, 
 function ConversationAlerts({ identity }) {
   const view = useAlertsView();
   if (!view || !identity) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime54.jsx)(AlertList, { view, identity });
+  return /* @__PURE__ */ (0, import_jsx_runtime54.jsx)(AlertList, { view, identity, open: true });
+}
+function AlertReceipt({ alert, closedAtMs, decidedAtMs }) {
+  const agent = agentDisplayName(alert.origin.identity, useAgentDirectory()) || "an agent";
+  const line = useReceiptFocus(closedAtMs);
+  const time6 = decidedAtMs ?? closedAtMs;
+  return /* @__PURE__ */ (0, import_jsx_runtime54.jsxs)("details", { className: "cc-question-set__receipt", "data-outcome": "acknowledged", "data-testid": "alert-receipt:".concat(alert.pendingId), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime54.jsxs)("summary", { ref: line, className: "cc-question-set__receipt-line", title: formatAbsoluteTime(time6), children: [
+      /* @__PURE__ */ (0, import_jsx_runtime54.jsx)("span", { className: "cc-question-set__receipt-state", children: "Acknowledged" }),
+      /* @__PURE__ */ (0, import_jsx_runtime54.jsxs)("span", { className: "cc-question-set__receipt-title", children: [
+        "Alert from ",
+        agent
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime54.jsx)("time", { dateTime: new Date(time6).toISOString(), "aria-label": formatAbsoluteTime(time6), children: formatClockTime(time6) })
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime54.jsx)("p", { className: "cc-alert__text", children: alert.text })
+  ] });
 }
 
 // ../packages/console-components/src/conversation/question-set-card.tsx
@@ -36526,53 +36552,11 @@ function ConversationQuestionSets({ identity }) {
   return /* @__PURE__ */ (0, import_jsx_runtime55.jsx)(QuestionSetList, { view, identity, open: true });
 }
 var NO_RECEIPTS = Object.freeze([]);
-function questionReceiptPlacement(closed, turnStartsMs) {
-  const ordered = [...closed].sort((a2, b2) => a2.closedAtMs - b2.closedAtMs);
-  if (turnStartsMs.length === 0) return { byTurn: [], unplaced: ordered.map((entry) => entry.pendingId) };
-  const starts = [];
-  for (const start2 of turnStartsMs) {
-    const known = typeof start2 === "number" && Number.isFinite(start2);
-    starts.push(known ? start2 : starts.length > 0 ? starts[starts.length - 1] : Number.NEGATIVE_INFINITY);
-  }
-  const byTurn = turnStartsMs.map(() => []);
-  for (const entry of ordered) {
-    const decided = typeof entry.decidedAtMs === "number" && Number.isFinite(entry.decidedAtMs) ? entry.decidedAtMs : void 0;
-    let index3 = 0;
-    for (let turn = 0; turn < starts.length; turn += 1) {
-      if (decided !== void 0 ? starts[turn] < decided : starts[turn] <= entry.closedAtMs) index3 = turn;
-    }
-    byTurn[index3].push(entry.pendingId);
-  }
-  return { byTurn, unplaced: NO_RECEIPTS };
-}
-function useQuestionReceiptPlacement(identity, turnStartsMs) {
-  const snapshot = useQuestionSetsView()?.snapshot;
-  const closed = snapshot?.closed;
-  const decisions = snapshot?.decisions;
-  const previous3 = React8.useRef({ byTurn: [], unplaced: NO_RECEIPTS });
-  return React8.useMemo(() => {
-    const decidedAt = (pendingId) => decisions && Object.prototype.hasOwnProperty.call(decisions, pendingId) ? decisions[pendingId]?.decidedAtMs : void 0;
-    const mine = identity && closed ? closed.filter((entry) => entry.set.origin.identity === identity).map((entry) => ({ pendingId: entry.set.pendingId, closedAtMs: entry.closedAtMs, decidedAtMs: decidedAt(entry.set.pendingId) })) : [];
-    const placed = questionReceiptPlacement(mine, turnStartsMs);
-    const same = (a2, b2) => a2 !== void 0 && a2.length === b2.length && a2.every((id, index3) => id === b2[index3]);
-    const kept = (a2, b2) => b2.length === 0 ? NO_RECEIPTS : same(a2, b2) ? a2 : b2;
-    const next = {
-      byTurn: placed.byTurn.map((ids, index3) => kept(previous3.current.byTurn[index3], ids)),
-      unplaced: kept(previous3.current.unplaced, placed.unplaced)
-    };
-    previous3.current = next;
-    return next;
-  }, [closed, decisions, identity, turnStartsMs]);
-}
 function QuestionSetReceipt({ set: set3, outcome, answers, closedAtMs }) {
   const directory = useAgentDirectory();
   const title = set3.title || "Questions from ".concat(agentDisplayName(set3.origin.identity, directory) || "an agent");
   const count5 = set3.questions.length === 1 ? "1 question" : "".concat(set3.questions.length, " questions");
-  const lineRef = React8.useRef(null);
-  React8.useEffect(() => {
-    const active = typeof document === "undefined" ? null : document.activeElement;
-    if (Date.now() - closedAtMs < ACTED_FOCUS_MS2 && (active === null || active === document.body)) lineRef.current?.focus();
-  }, []);
+  const lineRef = useReceiptFocus(closedAtMs);
   return /* @__PURE__ */ (0, import_jsx_runtime55.jsxs)("details", { className: "cc-question-set__receipt", "data-outcome": outcome, "data-testid": "question-set-receipt:".concat(set3.pendingId), children: [
     /* @__PURE__ */ (0, import_jsx_runtime55.jsxs)("summary", { ref: lineRef, className: "cc-question-set__receipt-line", title: formatAbsoluteTime(closedAtMs), children: [
       /* @__PURE__ */ (0, import_jsx_runtime55.jsx)("span", { className: "cc-question-set__receipt-state", children: outcome === "answered" ? "Answered" : "Dismissed" }),
@@ -36617,8 +36601,88 @@ function pendingApprovalTurns(turns, interactionIds, requests, identity, convers
   }
   return result;
 }
+function useClosedReceipts(identity) {
+  const alerts = useAlertsView()?.snapshot;
+  const questions = useQuestionSetsView()?.snapshot;
+  return React9.useMemo(() => {
+    const receipts = [];
+    if (!identity) return receipts;
+    if (alerts) for (const entry of alerts.closed) {
+      if (entry.alert.origin.identity !== identity) continue;
+      const id = entry.alert.pendingId;
+      const decided = Object.hasOwn(alerts.decisions, id) ? alerts.decisions[id]?.decidedAtMs : void 0;
+      receipts.push({
+        time: decided ?? entry.closedAtMs,
+        local: decided === void 0,
+        line: /* @__PURE__ */ (0, import_jsx_runtime56.jsx)(AlertReceipt, { ...entry, decidedAtMs: decided }, "alert:".concat(alerts.scopeKey, ":").concat(id))
+      });
+    }
+    if (questions) for (const entry of questions.closed) {
+      if (entry.set.origin.identity !== identity) continue;
+      const id = entry.set.pendingId;
+      const decision = Object.hasOwn(questions.decisions, id) ? questions.decisions[id] : void 0;
+      receipts.push({
+        time: decision?.decidedAtMs ?? entry.closedAtMs,
+        local: decision?.decidedAtMs === void 0,
+        line: /* @__PURE__ */ (0, import_jsx_runtime56.jsx)(QuestionSetReceipt, { ...entry, answers: decision?.answers }, "question:".concat(questions.scopeKey, ":").concat(id))
+      });
+    }
+    return receipts.sort((a2, b2) => a2.time - b2.time || Number(a2.local) - Number(b2.local));
+  }, [identity, alerts?.scopeKey, alerts?.closed, alerts?.decisions, questions?.scopeKey, questions?.closed, questions?.decisions]);
+}
+var rowTimes = /* @__PURE__ */ new WeakMap();
+function rowTime(row) {
+  const cached2 = rowTimes.get(row);
+  if (cached2 !== void 0) return cached2;
+  const time6 = Date.parse(row.createdAt ?? "");
+  rowTimes.set(row, time6);
+  return time6;
+}
+function useConversationReceipts(identity, sections, rowsOf) {
+  const receipts = useClosedReceipts(identity);
+  const prior = React9.useRef(null);
+  const placement = React9.useMemo(() => {
+    const bySection = /* @__PURE__ */ new Map();
+    const anchors = new Map(receipts.map((receipt) => [receipt.line.key, null]));
+    let remaining = receipts.length;
+    for (let i2 = sections.length - 1; i2 >= 0 && remaining; i2--) {
+      const section = sections[i2];
+      const rows2 = rowsOf(section);
+      const here = [];
+      for (let j2 = rows2.length - 1; j2 >= 0 && remaining; j2--) {
+        const row = rows2[j2];
+        const time6 = rowTime(row);
+        const rowId = row.scrollRowId ?? row.renderKey ?? row.id;
+        while (remaining) {
+          const receipt = receipts[remaining - 1];
+          if (Number.isFinite(time6)) {
+            if (time6 > receipt.time || time6 === receipt.time && !receipt.local) break;
+          } else {
+            const anchor = prior.current?.anchors.get(receipt.line.key);
+            if (anchor !== void 0 && anchor !== rowId) break;
+          }
+          anchors.set(receipt.line.key, rowId);
+          here.push({ index: j2 + 1, line: receipt.line });
+          remaining--;
+        }
+      }
+      if (i2 === 0) while (remaining) here.push({ index: 0, line: receipts[--remaining].line });
+      if (here.length) {
+        here.reverse();
+        const old = prior.current?.bySection.get(section);
+        const same = old?.length === here.length && old.every((item, k) => item.line === here[k].line && item.index === here[k].index);
+        bySection.set(section, same ? old : here);
+      }
+    }
+    return { bySection, anchors, unplaced: sections.length ? null : receipts.map((receipt) => receipt.line) };
+  }, [receipts, sections, rowsOf]);
+  React9.useLayoutEffect(() => {
+    prior.current = placement;
+  }, [placement]);
+  return placement;
+}
 function ConversationApprovals({ approvalSnapshot, approvalIdentity, onApprovalDecision, conversationId, interactionIds, questionReceiptIds }) {
-  const receipts = /* @__PURE__ */ (0, import_jsx_runtime56.jsx)(ConversationQuestionReceipts, { identity: approvalIdentity, pendingIds: questionReceiptIds });
+  const receipts = questionReceiptIds?.length ? /* @__PURE__ */ (0, import_jsx_runtime56.jsx)(ConversationQuestionReceipts, { identity: approvalIdentity, pendingIds: questionReceiptIds }) : null;
   const questionSets = interactionIds ? receipts : /* @__PURE__ */ (0, import_jsx_runtime56.jsxs)(import_jsx_runtime56.Fragment, { children: [
     receipts,
     /* @__PURE__ */ (0, import_jsx_runtime56.jsx)(ConversationAlerts, { identity: approvalIdentity }),
@@ -36725,6 +36789,18 @@ function ConversationRequests({ snapshot, requests, onDecide }) {
       ] })
     }
   );
+}
+function renderRowsWithReceipts(rows2, receipts, render) {
+  if (!receipts?.length) return render(rows2);
+  const result = [];
+  let start2 = 0;
+  for (const { index: index3, line } of receipts) {
+    if (index3 > start2) result.push(...render(rows2.slice(start2, index3)));
+    result.push(line);
+    start2 = index3;
+  }
+  if (start2 < rows2.length) result.push(...render(rows2.slice(start2)));
+  return result;
 }
 
 // ../packages/console-components/src/conversation/conversation-pane.tsx
@@ -118516,13 +118592,13 @@ function EarlierHistoryDialog({ source, agentLabel, initialQuery, indexPage, onC
 var import_jsx_runtime167 = require("react/jsx-runtime");
 var NO_TURN_IDS = /* @__PURE__ */ new Set();
 var NO_INTERACTIONS = [];
-var NO_TURNS = [];
 function transcriptWindowingDefault() {
   return globalThis.__consoleTranscriptWindowing !== false;
 }
 var ALLOWED_IMAGE_TYPES = /* @__PURE__ */ new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
 var MAX_ATTACHMENTS = 4;
 var MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+var turnMessages = (turn) => turn.messages;
 function phaseLabel(_phase) {
   return "working";
 }
@@ -119408,7 +119484,7 @@ var TranscriptTurn = import_react144.default.memo(function TranscriptTurn2({
   onApprovalDecision,
   conversationId,
   approvalInteractionIds,
-  questionReceiptIds,
+  receipts,
   setSize,
   parkedHeight
 }) {
@@ -119459,14 +119535,14 @@ var TranscriptTurn = import_react144.default.memo(function TranscriptTurn2({
       role: "article",
       tabIndex: -1,
       children: [
-        groupRoutineToolRows(turn.messages, (message) => message.kind === "tool" ? message.blocks : void 0).map((run) => {
-          const rows2 = run.rows.map((m3) => /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)(import_react144.default.Fragment, { children: [
+        renderRowsWithReceipts(turn.messages, receipts, (rows2) => groupRoutineToolRows(rows2, (message) => message.kind === "tool" ? message.blocks : void 0).map((run) => {
+          const rows3 = run.rows.map((m3) => /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)(import_react144.default.Fragment, { children: [
             daySeparator(m3),
             /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(MessageRow, { message: m3, suppressWorked: m3.id === suppressWorkedId, workGraphActions, markdownUrlPolicy })
           ] }, m3.scrollRowId ?? m3.id));
-          return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(import_react144.default.Fragment, { children: run.tools.length >= 2 ? /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(CompletedToolDisclosure, { blocks: run.tools, children: rows2 }) : rows2 }, run.rows[0].scrollRowId ?? run.rows[0].id);
-        }),
-        /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(ConversationRowStateScope, { rowId: "approvals:".concat(turn.id), children: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(ConversationApprovals, { approvalSnapshot, approvalIdentity: identity, onApprovalDecision, conversationId, interactionIds: approvalInteractionIds, questionReceiptIds }) })
+          return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(import_react144.default.Fragment, { children: run.tools.length >= 2 ? /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(CompletedToolDisclosure, { blocks: run.tools, children: rows3 }) : rows3 }, run.rows[0].scrollRowId ?? run.rows[0].id);
+        })),
+        /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(ConversationRowStateScope, { rowId: "approvals:".concat(turn.id), children: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(ConversationApprovals, { approvalSnapshot, approvalIdentity: identity, onApprovalDecision, conversationId, interactionIds: approvalInteractionIds }) })
       ]
     }
   );
@@ -119548,13 +119624,7 @@ var TranscriptView = import_react144.default.memo(function TranscriptView2({
   onTranscriptKeyDown
 }) {
   countRender("TranscriptView");
-  const closed = useQuestionSetsView()?.snapshot?.closed;
-  const receiptTurns = closed?.some((entry) => entry.set.origin.identity === identity) ? turns : NO_TURNS;
-  const turnStartsMs = import_react144.default.useMemo(() => receiptTurns.map((turn) => {
-    const at = Date.parse(turn.messages[0]?.createdAt ?? "");
-    return Number.isFinite(at) ? at : null;
-  }), [receiptTurns]);
-  const questionReceipts = useQuestionReceiptPlacement(identity, turnStartsMs);
+  const receipts = useConversationReceipts(identity, turns, turnMessages);
   const todayKey = transcriptDayKey((/* @__PURE__ */ new Date()).toISOString());
   const dayLabelNow = import_react144.default.useMemo(() => /* @__PURE__ */ new Date(), [todayKey]);
   const setSize = windowStart > 0 || hasOlderHistory ? -1 : turns.length;
@@ -119575,7 +119645,7 @@ var TranscriptView = import_react144.default.memo(function TranscriptView2({
         onApprovalDecision,
         conversationId,
         approvalInteractionIds: approvalInteractions.get(offset) ?? NO_INTERACTIONS,
-        questionReceiptIds: questionReceipts.byTurn[windowStart + offset],
+        receipts: receipts.bySection.get(turn),
         setSize,
         parkedHeight
       },
@@ -119651,7 +119721,8 @@ var TranscriptView = import_react144.default.memo(function TranscriptView2({
           )
         ) : renderTurn(slot.index, slot.kind === "parked" ? slot.height : void 0)),
         /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)("div", { className: "conv__updates", role: "article", "aria-label": "Conversation updates", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(ConversationApprovals, { approvalSnapshot, approvalIdentity: identity, onApprovalDecision, conversationId, questionReceiptIds: questionReceipts.unplaced }),
+          receipts.unplaced,
+          /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(ConversationApprovals, { approvalSnapshot, approvalIdentity: identity, onApprovalDecision, conversationId }),
           liveSpeech && liveSpeech.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
             "div",
             {
@@ -122344,7 +122415,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "9866d18dddbe".trim() : "";
+  const named = true ? "4f1d8c30becc".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

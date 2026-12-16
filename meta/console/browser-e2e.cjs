@@ -263,6 +263,7 @@ function startMockConsoleServer(options = {}) {
   // gateway does once a person answered or dismissed it.
   let privateReplies = options.privateReplies?.slice();
   let openQuestionSets = Array.isArray(options.questionSets) ? [...options.questionSets] : null;
+  let openAlerts = options.alerts;
   const collapseWorkersSection = options.collapseWorkersSection === true;
   const extraSidebarAgents = Array.isArray(options.extraSidebarAgents) ? options.extraSidebarAgents : [];
   // The whole roster, in place of the stock rows above and `extraSidebarAgents`
@@ -602,7 +603,7 @@ function startMockConsoleServer(options = {}) {
                 ...(privateReplies ? ["meta/console/attention", "meta/console/attention/dismiss"] : []),
                 ...(options.heldDecisions ? ["meta/decisions/list", "meta/decisions/rendering"] : []),
                 ...(openQuestionSets ? ["meta/gating/questions"] : []),
-                ...(options.alerts ? ["meta/gating/alerts"] : []),
+                ...(openAlerts ? ["meta/gating/alerts"] : []),
                 ...(options.workGraphSnapshot ? ["meta/workgraph/snapshot", "meta/workgraph/events"] : []),
                 ...(options.schedules ? ["list", "create", "pause", "resume", "update", "delete"].map(name => `meta/schedule/${name}`) : []),
                 ...(topologyControl ? topologyControl.methods || [] : []),
@@ -869,9 +870,18 @@ function startMockConsoleServer(options = {}) {
           }));
           return;
         }
-        if (options.alerts && payload.method === "meta/gating/alerts") {
+        if (openAlerts && payload.method === "meta/gating/alerts") {
           res.writeHead(200, { "content-type": "application/json" });
-          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: { alerts: options.alerts } }));
+          res.end(JSON.stringify({ jsonrpc: "2.0", id: rpcId, result: { alerts: openAlerts } }));
+          return;
+        }
+        if (payload.method === "meta/gating/decide" && openAlerts?.some(alert => alert.pending_id === payload.params?.pending_id)) {
+          openAlerts = openAlerts.filter(alert => alert.pending_id !== payload.params.pending_id);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            jsonrpc: "2.0", id: rpcId,
+            result: { pending_id: payload.params.pending_id, kind: "alert", outcome: "acknowledged", decided_at_ms: Date.now() },
+          }));
           return;
         }
         if (openQuestionSets && payload.method === "meta/gating/questions") {

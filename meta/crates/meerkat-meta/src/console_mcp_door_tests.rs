@@ -2473,8 +2473,8 @@ async fn expiry_is_explicit_and_never_is_not_a_sentinel() {
     let never = create_personal(&app, &login, &["agents_read"], json!({"kind":"never"})).await;
     assert_eq!(custom["expires_at"], at);
     let check = |value: &Value| {
-        grants
-            .resolve(&console, value["token"].as_str().expect("issued"))
+        console
+            .resolve_mcp_caller(&grants, value["token"].as_str().expect("issued"))
             .expect("valid")
             .0
             .verification
@@ -2859,6 +2859,74 @@ fn scoped_pages_bound_both_an_agents_links_and_the_inbox_of_a_busy_receiver() {
     }
     assert!(args["cursor"].is_null());
     assert!(seen.into_iter().eq(0..808));
+}
+
+#[tokio::test]
+async fn scoped_storage_health_uses_only_the_gateway_state_directory() -> TestResult {
+    use crate::storage_health::{BlobDurability, ResolvedStorageSummary};
+
+    const TOOL: &str = "meta_storage_health";
+    for (mob_id, declared) in [("mcp-storage-root", true), ("mcp-no-storage-root", false)] {
+        let (temp, spec) = super::console_side_chat_tests::persistent_console_spec(mob_id, "", "")?;
+        let root = temp.path().join("state");
+        assert!(root.is_dir());
+        let mut summary = ResolvedStorageSummary::new(BlobDurability::DeclaredEphemeral, None);
+        if declared {
+            summary = summary.with_state_dir(&root);
+        }
+        let runtime = Box::pin(crate::MobRuntime::bootstrap(
+            spec.with_resolved_storage(summary),
+        ))
+        .await?;
+        let app = with_the_door(ConsoleJsonState {
+            runtime: Some(runtime.clone()),
+            ..state()
+        });
+        let grant = create_personal(
+            &app,
+            &person_token(),
+            &["operations_read"],
+            json!({"kind":"never"}),
+        )
+        .await;
+        let token = Some(grant["token"].as_str().expect("issued credential"));
+        let names = listed_names(&app, token).await;
+        assert!(names.iter().any(|name| name == "meta_status"), "{names:?}");
+        assert_eq!(names.iter().any(|name| name == TOOL), declared, "{names:?}");
+
+        let (arguments, reason) = if declared {
+            let result = tool_answer(&app, token, TOOL, json!({}))
+                .await
+                .expect("gateway storage diagnosis");
+            assert_eq!(result["state_dir"], json!(root));
+            assert!(result["storage"].is_object(), "{result}");
+            assert!(result["diagnosis"]["findings"].is_array(), "{result}");
+            assert!(result["diagnosis"]["inventory"].is_array(), "{result}");
+
+            // A caller cannot redirect the doctor to a different, existing directory.
+            (json!({"state_dir":temp.path()}), "Unexpected argument")
+        } else {
+            // A direct call cannot bypass the omission from discovery.
+            (json!({}), "persistent state directory")
+        };
+        let answer = door_answer(
+            &app,
+            token,
+            "tools/call",
+            json!({"name":TOOL, "arguments":arguments}),
+        )
+        .await;
+        assert_eq!(answer["error"]["code"], -32602, "{answer}");
+        assert!(
+            answer["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains(reason),
+            "{answer}"
+        );
+        runtime.handle().shutdown().await?;
+    }
+    Ok(())
 }
 
 #[test]

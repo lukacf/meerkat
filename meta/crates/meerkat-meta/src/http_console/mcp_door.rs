@@ -551,7 +551,7 @@ fn caller_of(
     if let Some(token) = super::header_bearer_token(headers)
         && token.starts_with(super::mcp_tokens::PREFIX)
     {
-        return grants.resolve(state, &token);
+        return state.resolve_mcp_caller(grants, &token);
     }
     Some((
         super::console_write_auth_context(state, headers, uri)?,
@@ -600,6 +600,7 @@ pub(super) async fn route(
     State(state): State<ConsoleJsonState>,
     resolver: Option<axum::Extension<crate::unified_runtime::MobResolver>>,
     voice: Option<axum::Extension<crate::console_voice::ConsoleVoiceController>>,
+    axum::Extension(storage): axum::Extension<GatewayStorageRoot>,
     axum::Extension(grants): axum::Extension<super::mcp_tokens::Grants>,
     request: Request,
 ) -> Response {
@@ -660,8 +661,9 @@ pub(super) async fn route(
             "Invalid X-Meerkat-MCP-Areas. Use a comma-separated selection of agents, conversations, workgraph, approvals, schedules, memory, topology, operations or access.").into_response();
     };
     let tools = ConsoleTools {
-        areas,
         state,
+        areas,
+        storage,
         access,
     };
     let protocol = StreamableHttpService::new(
@@ -713,24 +715,21 @@ pub(super) fn advertise(response: &mut Value, personal: bool) {
     }
 }
 
+/// The host supplies this path at router construction. A client may
+/// neither select another path nor fall back to a local default.
+#[derive(Clone)]
+pub(super) struct GatewayStorageRoot(pub(super) Option<String>);
+
 /// The door's tools over one Console.
 #[derive(Clone)]
 struct ConsoleTools {
-    areas: areas::Areas,
     state: ConsoleJsonState,
+    areas: areas::Areas,
+    storage: GatewayStorageRoot,
     access: Access,
 }
 
 impl ConsoleTools {
-    /// The doctor diagnoses the gateway's own stores. No client chooses a
-    /// filesystem path, including on an externally composed Console.
-    fn storage_root(&self) -> Option<String> {
-        let root = self.state.runtime.as_ref()?.resolved_storage()?.state_dir?;
-        root.to_str()
-            .filter(|s| !s.trim().is_empty())
-            .map(str::to_owned)
-    }
-
     /// Discovery uses the gateway's actual capabilities. Access may change
     /// between pages. A cursor names the next tool, never an authority.
     async fn listed(&self, caller: DoorCaller) -> Result<Vec<&'static DoorTool>, ErrorData> {
@@ -762,7 +761,7 @@ impl ConsoleTools {
             .filter(|tool| self.areas.allows(tool) && self.access.allows(tool))
             .filter(|tool| !tool.changes || !self.state.decisions.console.read_only)
             .filter(|tool| methods.as_ref().is_none_or(|set| set.contains(tool.method)))
-            .filter(|tool| tool.method != "meta/storage/doctor" || self.storage_root().is_some())
+            .filter(|tool| tool.method != "meta/storage/doctor" || self.storage.0.is_some())
             .collect())
     }
 
@@ -902,7 +901,7 @@ impl ServerHandler for ConsoleTools {
             arguments = tool.validate(arguments)?;
             self.access.check_fields(tool.method, &arguments)?;
             if tool.method == "meta/storage/doctor" {
-                let root = self.storage_root().ok_or_else(|| {
+                let root = self.storage.0.clone().ok_or_else(|| {
                     ErrorData::invalid_params(
                         "Storage diagnostics require a gateway with a persistent state directory. Use meta_status for runtime health.",
                         None,

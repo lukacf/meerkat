@@ -5534,8 +5534,9 @@ async fn scoped_mcp_answers_and_acknowledges_only_visible_reviewed_subjects() {
         .expect("filtered alerts");
     assert_eq!(alerts["total"], 0);
     let decided = "meta_decide_approval";
+    let answers = json!([text("q1", "Wednesday"), choice("q2", "x")]);
     let mut answer = json!({
-        "pending_id":ask, "decision":"approve", "answers":[text("q1","Wednesday"),choice("q2","x")],
+        "pending_id":ask, "decision":"approve", "answers":answers,
         "presented_digest":alert.descriptor.subject_digest.to_string()
     });
     let hidden = tool_answer(&console.app, limited, decided, answer.clone())
@@ -5572,7 +5573,27 @@ async fn scoped_mcp_answers_and_acknowledges_only_visible_reviewed_subjects() {
             .await
             .is_err()
     );
+    // The MCP call records the answer. This Console starts its executor
+    // explicitly to deliver the reviewed answers to the asking member.
+    assert_eq!(console.row(&ask).state.phase, DecisionPhase::Approved);
+    let told = Arc::new(Told::default());
+    let driver = console.drive(&told);
+    until("the reviewed answer has a delivery receipt", || {
+        console.row(&ask).notice_receipt.is_some()
+    })
+    .await;
+    driver.shutdown().await;
     assert_eq!(console.row(&ask).state.phase, DecisionPhase::Executed);
+    let notices = told.all();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(notices[0].decision_id.as_str(), ask);
+    assert_eq!(notices[0].asker, ASKER);
+    assert_eq!(notices[0].result.outcome, AskUserOutcome::Answered);
+    assert_eq!(
+        serde_json::to_value(&notices[0].result.answers).unwrap(),
+        answers
+    );
+
     let dismissed = tool_answer(
         &console.app,
         limited,

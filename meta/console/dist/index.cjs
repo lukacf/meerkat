@@ -110534,7 +110534,9 @@ function TokenRow({ token, sameName, now: now3, onRevoke, onReplace }) {
   const status = token.status !== "revoked" && ended ? "expired" : token.status;
   const revocable = status === "active" || status === "restricted";
   const label2 = status === "revoked" && token.revoked_at ? "Revoked " + when(token.revoked_at) : expires(token.expires_at, now3);
-  return /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("li", { children: /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("details", { className: "mcp-token mcp-details", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("li", { children: /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("details", { className: "mcp-token mcp-details", onToggle: ({ currentTarget }) => {
+    if (currentTarget.open) currentTarget.scrollIntoView?.({ block: "nearest" });
+  }, children: [
     /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("summary", { children: [
       /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(Icon, { name: "i-chevron" }),
       /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("span", { className: "mcp-token__info", children: [
@@ -110786,7 +110788,7 @@ function McpAccessDialog({ owner, endpoint, user, onClose }) {
         }
       },
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("header", { className: "mcp-heading", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("div", { className: "mcp-heading", children: [
           /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("span", { className: "mcp-heading__sign", children: /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(Icon, { name: page.kind === "created" ? "i-check" : "i-terminal" }) }),
           /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("div", { children: [
             /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("h2", { id: titleId, tabIndex: -1, children: title }),
@@ -110877,7 +110879,7 @@ function McpAccessDialog({ owner, endpoint, user, onClose }) {
           error48,
           page.kind === "list" ? /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(Button, { size: "sm", onClick: refresh, children: "Retry" }) : /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(Button, { size: "sm", onClick: () => showTokens(), children: "Check tokens" })
         ] }),
-        !notice && page.kind !== "list" && /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("footer", { className: "mcp-footer", children: page.kind === "new" ? /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)(import_jsx_runtime156.Fragment, { children: [
+        !notice && page.kind !== "list" && /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("div", { className: "mcp-footer", children: page.kind === "new" ? /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)(import_jsx_runtime156.Fragment, { children: [
           /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(Button, { onClick: () => go({ kind: "list" }), children: "Cancel" }),
           /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(Button, { variant: "primary", disabled: !valid2, onClick: () => go({ kind: "review", draft: page.draft }), children: "Review access" })
         ] }) : page.kind === "review" ? /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)(import_jsx_runtime156.Fragment, { children: [
@@ -121034,7 +121036,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "cd474d2731b0".trim() : "";
+  const named = true ? "8b05c4bd4f1a".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

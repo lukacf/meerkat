@@ -74,6 +74,8 @@ async function setup(page) {
 async function capture(page, name) {
   await page.evaluate(() => document.fonts.ready);
   const dialog = page.locator("dialog.mcp-access");
+  assert.equal(await dialog.getByRole("banner").count(), 0, "dialog keeps the page's landmarks separate");
+  assert.equal(await dialog.getByRole("contentinfo").count(), 0);
   const invalid = await dialog.evaluate(el => {
     const box = el.getBoundingClientRect();
     const outside = box.left < 0 || box.top < 0 || box.right > innerWidth || box.bottom > innerHeight;
@@ -159,6 +161,28 @@ test("personal MCP access on desktop and a phone, including real clipboard and k
     await button("Revoke token").click();
     await page.getByText("Token revoked.").waitFor();
     assert.equal(tokens[0].status, "revoked");
+    // At the per-person limit, exercise the last credential with long
+    // unbroken labels, real ID lengths and keyboard-only expansion.
+    const last = "x".repeat(80);
+    for (let i = 1; i < 32; ++i) {
+      tokens.push({ ...tokens[0], id: crypto.randomUUID(), name: i === 31 ? last : "Observer " + i,
+        status: "active", revoked_at: null });
+    }
+    await button("Refresh tokens").click();
+    const summary = page.locator("dialog.mcp-access summary").filter({ hasText: last });
+    await summary.focus();
+    await page.keyboard.press("Enter");
+    const metadata = page.getByText(tokens[31].id, { exact: true });
+    await metadata.waitFor();
+    await page.waitForFunction(() => {
+      const body = document.querySelector("dialog.mcp-access .mcp-body");
+      const id = body.querySelector("details.mcp-token[open] .mcp-meta code");
+      return id && id.getBoundingClientRect().bottom <= body.getBoundingClientRect().bottom;
+    });
+    assert.ok(await summary.evaluate(el => el === document.activeElement));
+    await capture(page, "mcp-small-list");
+    await page.keyboard.press("Escape");
+    assert.ok(await page.getByTestId("identity-chip").evaluate(el => el.contains(document.activeElement)));
   } finally {
     await browser.close();
   }

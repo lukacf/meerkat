@@ -75,7 +75,11 @@ function TokenRow({ token, sameName, now, onRevoke, onReplace }: {
   const label = status === "revoked" && token.revoked_at ? "Revoked " + when(token.revoked_at) : expires(token.expires_at, now);
   return (
     <li>
-      <details className="mcp-token mcp-details">
+      <details className="mcp-token mcp-details" onToggle={({ currentTarget }) => {
+        // A summary at the bottom of the list can expand entirely below
+        // the viewport. Keep keyboard focus on it and show the metadata.
+        if (currentTarget.open) currentTarget.scrollIntoView?.({ block: "nearest" });
+      }}>
         <summary>
           <Icon name="i-chevron" />
           <span className="mcp-token__info">
@@ -302,14 +306,14 @@ export function McpAccessDialog({ owner, endpoint, user, onClose }: Props) {
         event.stopPropagation();
         if (event.key === "Escape" && !event.nativeEvent.isComposing) { event.preventDefault(); onClose(); }
       }}>
-      <header className="mcp-heading">
+      <div className="mcp-heading">
         <span className="mcp-heading__sign"><Icon name={page.kind === "created" ? "i-check" : "i-terminal"} /></span>
         <div>
           <h2 id={titleId} tabIndex={-1}>{title}</h2>
           <p>{page.kind === "list" ? user : "Personal MCP access"}</p>
         </div>
         <IconButton ref={close} label="Close MCP access" glyph="close" onClick={onClose} />
-      </header>
+      </div>
       <div className="mcp-body" ref={body}>
         <CopyStatus>
         {notice ? <p className="mcp-caution">{notice}</p> : page.kind === "list" ? (
@@ -382,7 +386,7 @@ export function McpAccessDialog({ owner, endpoint, user, onClose }: Props) {
           <Button size="sm" onClick={() => showTokens()}>Check tokens</Button>}
       </div>}
       {!notice && page.kind !== "list" && (
-        <footer className="mcp-footer">
+        <div className="mcp-footer">
           {page.kind === "new" ? <>
             <Button onClick={() => go({ kind: "list" })}>Cancel</Button>
             <Button variant="primary" disabled={!valid} onClick={() => go({ kind: "review", draft: page.draft })}>Review access</Button>
@@ -396,7 +400,7 @@ export function McpAccessDialog({ owner, endpoint, user, onClose }: Props) {
             {page.replacing && <Button onClick={() => askRevoke(page.replacing!)}>Revoke old token</Button>}
             <Button variant="primary" onClick={() => showTokens()}>Done</Button>
           </> : null}
-        </footer>
+        </div>
       )}
     </dialog>
   );

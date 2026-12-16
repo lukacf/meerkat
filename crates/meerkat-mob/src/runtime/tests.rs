@@ -77,6 +77,8 @@ mod readiness_bound_rows;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod released_member_wake;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
+mod reload_after_recovery_rows;
+#[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod remote_turn_and_unreadable_record_restart;
 #[cfg(all(feature = "runtime-adapter", not(target_arch = "wasm32")))]
 mod respawn_abandonment_replay_rows;
@@ -101008,6 +101010,9 @@ fn summarize_mob_runtime_error(error: &MobError) -> String {
         MobError::MemberAdmissionBacklogFull { .. } => "member_admission_backlog_full".to_string(),
         MobError::ActorCommandTimedOut { .. } => "actor_command_timed_out".to_string(),
         MobError::MemberReloadRefused { .. } => "member_reload_refused".to_string(),
+        MobError::MemberReloadOperationNotKept { refusal, .. } => {
+            format!("member_reload_operation_not_kept:{}", refusal.as_str())
+        }
         MobError::MemberReloadRepairBlocked { .. } => "member_reload_repair_blocked".to_string(),
         MobError::HeldProvisionUnsupported { .. } => "held_provision_unsupported".to_string(),
         MobError::RespawnPredecessorRestrictionsUnavailable { .. } => {

@@ -3979,6 +3979,10 @@ runtime_internal_inputs!(
         // run cursor that it discarded while the cursor's run was marked
         // resumable. No caller can ask for it.
         RecordRecoveryDiscardedCursorInput,
+        // The reload of a registration records, on the operations registry
+        // of the registration it replaces, an operation that the
+        // registration in its place does not hold. No caller can ask for it.
+        RecordOperationLeftAtOwnerReload,
     ]
 );
 

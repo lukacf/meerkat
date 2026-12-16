@@ -60659,6 +60659,11 @@ fn summarize_runtime_parity_driver_error(error: &RuntimeDriverError) -> String {
             "recovery_repair_blocked:{}:{reason}",
             evidence_digest.as_deref().unwrap_or("none")
         ),
+        RuntimeDriverError::ReloadOperationNotKept {
+            session_id,
+            operation_id,
+            refusal,
+        } => format!("reload_operation_not_kept:{session_id}:{operation_id}:{refusal:?}"),
         RuntimeDriverError::UnregisterFinalizationOutcomeUnknown { reason } => {
             format!("unregister_finalization_outcome_unknown:{reason}")
         }

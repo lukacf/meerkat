@@ -235,6 +235,84 @@ struct PersistedCompletionFeedRetention {
     dropped_count: u64,
 }
 
+/// Why a reload cannot keep the operation it was asked to keep
+/// ([`crate::RuntimeDriverError::ReloadOperationNotKept`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ReloadOperationRefusal {
+    /// The operation has ended: the stored row, or the record the replaced
+    /// registration handed over, holds it past its running state.
+    Ended,
+    /// What stands under the operation's id is of another kind or source
+    /// than the reload was asked to keep.
+    AnotherKindOrSource,
+    /// The operation's spec belongs to a different owner session.
+    AnotherOwner,
+    /// The stored row carries another epoch than the registration the
+    /// reload replaces: another registration began it.
+    AnotherEpoch,
+}
+
+impl std::fmt::Display for ReloadOperationRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Ended => "the operation has ended",
+            Self::AnotherKindOrSource => "what stands under its id is of another kind or source",
+            Self::AnotherOwner => "the operation belongs to another owner session",
+            Self::AnotherEpoch => {
+                "the stored row is of another epoch than the registration the reload replaces"
+            }
+        })
+    }
+}
+
+impl ReloadOperationRefusal {
+    /// The refusal's token for structured data: `ended`,
+    /// `another_kind_or_source`, `another_owner` or `another_epoch`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ended => "ended",
+            Self::AnotherKindOrSource => "another_kind_or_source",
+            Self::AnotherOwner => "another_owner",
+            Self::AnotherEpoch => "another_epoch",
+        }
+    }
+}
+
+/// Why a registry was not recovered with the operation a reload was asked
+/// to keep.
+#[derive(Debug)]
+pub(crate) enum OperationRetentionError {
+    /// The reload cannot keep the operation. Nothing was recovered.
+    Refused {
+        operation_id: OperationId,
+        refusal: ReloadOperationRefusal,
+    },
+    /// The recovery itself failed.
+    Lifecycle(OpsLifecycleError),
+}
+
+impl std::fmt::Display for OperationRetentionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused {
+                operation_id,
+                refusal,
+            } => write!(f, "cannot keep operation {operation_id}: {refusal}"),
+            Self::Lifecycle(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+/// What a recovery answers when the operation it was asked to keep is not
+/// held where it must be: by the stored row, or by the sealed snapshot the
+/// replaced registration handed over.
+fn preservation_request_matched_nothing(operation_id: &OperationId) -> OpsLifecycleError {
+    OpsLifecycleError::Internal(format!(
+        "ReloadRequired preservation request did not match exact durable operation {operation_id}"
+    ))
+}
+
 /// Which operations a stored snapshot holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StoredForm {
@@ -2727,6 +2805,36 @@ impl std::ops::DerefMut for StateWrite<'_> {
     }
 }
 
+/// Holds the sealed registry's write lock until the replacement is published.
+/// An aborted start or a rejected transition restores the entire prior set
+/// before a holder can read any of the staged records.
+#[must_use]
+pub(crate) struct PendingOwnerReloadRecords<'a> {
+    state: StateWrite<'a>,
+    previous: Option<mm_dsl::MeerkatMachineAuthoritySnapshot>,
+    left: Vec<OperationId>,
+}
+
+impl PendingOwnerReloadRecords<'_> {
+    pub(crate) fn commit(mut self) {
+        self.previous = None;
+        if !self.left.is_empty() {
+            tracing::info!(
+                operations = ?self.left,
+                "a reload left operations behind: the registration it put in place does not hold them"
+            );
+        }
+    }
+}
+
+impl Drop for PendingOwnerReloadRecords<'_> {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take() {
+            self.state.restore_authority(previous);
+        }
+    }
+}
+
 /// The ledgers of job end delivery installed on a registry, one per record
 /// scope, in the order their scopes were first installed: handles to the
 /// owners of the durable job records, not facts of this registry. The facts
@@ -3198,6 +3306,64 @@ impl RuntimeOpsLifecycleRegistry {
         self.seal_owner_for_reload_required_discard()
     }
 
+    /// Stage, on this registry, the operations that the reload of its
+    /// owner's registration leaves behind: each operation that has not ended
+    /// here and that `successor`, the registry of the registration the
+    /// reload puts in this one's place, does not hold.
+    ///
+    /// The reload's worker calls this where it publishes the successor,
+    /// under the same hold of the sessions, so whoever can read the
+    /// successor's registration can read the record
+    /// ([`OpsLifecycleRegistry::operation_left_at_owner_reload`]). This
+    /// registry is sealed by then. The record is no change of an operation:
+    /// it ends none, and nothing stores it. Which operations have not ended
+    /// is the machine's word (`ClassifyOperationTerminality`), and the
+    /// machine takes the record only for an operation it holds not ended
+    /// and keeps the set (`op_left_at_owner_reload`).
+    ///
+    /// An operation the successor holds, running or ended, is not recorded:
+    /// it stands there, and its holder follows the successor.
+    pub(crate) fn prepare_operations_left_at_owner_reload(
+        &self,
+        successor: &RuntimeOpsLifecycleRegistry,
+    ) -> Result<PendingOwnerReloadRecords<'_>, OpsLifecycleError> {
+        let held_by_successor = successor.read_state()?.operation_ids()?;
+        let state = self.write_state()?;
+        let left: Vec<OperationId> = state
+            .owner_termination_targets()?
+            .into_iter()
+            .map(|(id, _status)| id)
+            .filter(|id| !held_by_successor.contains(id))
+            .collect();
+        let mut pending = PendingOwnerReloadRecords {
+            previous: (!left.is_empty()).then(|| state.dsl.0.snapshot()),
+            state,
+            left,
+        };
+        for id in &pending.left {
+            pending.state.dsl_apply(
+                mm_dsl::MeerkatMachineInput::RecordOperationLeftAtOwnerReload {
+                    operation_id: mm_dsl::OperationId::from_domain(id).0,
+                },
+                "RecordOperationLeftAtOwnerReload",
+            )?;
+        }
+        Ok(pending)
+    }
+
+    /// Test-support entry to the record a reload leaves on the registry of
+    /// the registration it replaces, for consumers that must observe a
+    /// registry whose operation was left without driving a full reload.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn record_operations_left_at_owner_reload_for_test(
+        &self,
+        successor: &RuntimeOpsLifecycleRegistry,
+    ) -> Result<(), OpsLifecycleError> {
+        self.prepare_operations_left_at_owner_reload(successor)?
+            .commit();
+        Ok(())
+    }
+
     /// Open persistence for a registry reconstructed from durable authority
     /// by a mechanical registration: an exact ReloadRequired cold
     /// replacement, an archive's recovery, a predecessor settlement. No
@@ -3239,11 +3405,106 @@ impl RuntimeOpsLifecycleRegistry {
     /// replacement. Ordinary cold startup continues to apply the generated
     /// discard classification. The explicit expectation must match the exact
     /// persisted identity, kind, and source before the record is retained.
+    ///
+    /// `snapshot` is the stored operations row. Without `handed` it is the
+    /// sealed snapshot of the registration the reload replaces, which that
+    /// registration wrote, and the operation is kept as the row holds it.
+    ///
+    /// `handed` is that sealed snapshot when it was not stored: the store
+    /// refuses the replaced registration's handle, so nothing of it is
+    /// written. The kept operation then crosses as the replaced registration
+    /// held it: its record there is taken onto the stored row, in place of
+    /// the row's own when the row holds the operation too (a row written
+    /// while the operation was provisioning does not take a started
+    /// operation back). Nothing else of the handed snapshot is recovered.
+    /// What the store holds stands against it: the record is taken only onto
+    /// a row of the replaced registration's own epoch, never over an end the
+    /// row holds, and never over another operation under its id.
+    ///
+    /// Check the owner session, kind, source and live status in both
+    /// records before replacing either. A mismatch or a different stored
+    /// epoch yields a typed [`ReloadOperationRefusal`]. An operation the
+    /// replaced registration does not hold matches nothing, whether its
+    /// snapshot was stored or handed over.
     pub(crate) fn from_recovered_preserving_operation(
-        snapshot: PersistedOpsSnapshot,
+        mut snapshot: PersistedOpsSnapshot,
+        owner_session_id: &SessionId,
         preservation: &meerkat_core::OperationRetentionRequest,
-    ) -> Result<Self, OpsLifecycleError> {
+        handed: Option<&PersistedOpsSnapshot>,
+    ) -> Result<Self, OperationRetentionError> {
+        let operation_id = preservation.operation_id();
+        let refused = |refusal| OperationRetentionError::Refused {
+            operation_id: operation_id.clone(),
+            refusal,
+        };
+        // Whether the reload can keep `record`: it is the operation asked
+        // for, and it has not ended.
+        // Check both copies before the handoff overwrites the durable
+        // spec. The canonical operation carries kind and source, but only
+        // the spec identifies the session that owns it.
+        let keepable = |record: &OperationCanonicalState, spec: &OperationSpec| {
+            if &spec.owner_session_id != owner_session_id {
+                return Err(refused(ReloadOperationRefusal::AnotherOwner));
+            }
+            if &spec.id != operation_id {
+                return Err(OperationRetentionError::Lifecycle(
+                    preservation_request_matched_nothing(operation_id),
+                ));
+            }
+            if spec.kind != record.kind
+                || spec.operation_source != record.operation_source
+                || record.kind != preservation.expected_kind()
+                || record.operation_source.as_ref() != Some(preservation.expected_source())
+            {
+                return Err(refused(ReloadOperationRefusal::AnotherKindOrSource));
+            }
+            if !matches!(
+                record.status,
+                OperationStatus::Provisioning | OperationStatus::Running
+            ) || record.terminal_outcome.is_some()
+                || record.completion_sequence.is_some()
+            {
+                return Err(refused(ReloadOperationRefusal::Ended));
+            }
+            Ok(())
+        };
+        if let Some(handed) = handed
+            && snapshot.epoch_id != handed.epoch_id
+        {
+            return Err(refused(ReloadOperationRefusal::AnotherEpoch));
+        }
+        match (
+            snapshot.authority_state.operations.get(operation_id),
+            snapshot.operation_specs.get(operation_id),
+        ) {
+            (Some(stored), Some(spec)) => keepable(stored, spec)?,
+            (None, None) => {}
+            _ => {
+                return Err(OperationRetentionError::Lifecycle(
+                    preservation_request_matched_nothing(operation_id),
+                ));
+            }
+        }
+        if let Some(handed) = handed {
+            let (Some(state), Some(spec)) = (
+                handed.authority_state.operations.get(operation_id),
+                handed.operation_specs.get(operation_id),
+            ) else {
+                return Err(OperationRetentionError::Lifecycle(
+                    preservation_request_matched_nothing(operation_id),
+                ));
+            };
+            keepable(state, spec)?;
+            snapshot
+                .authority_state
+                .operations
+                .insert(operation_id.clone(), state.clone());
+            snapshot
+                .operation_specs
+                .insert(operation_id.clone(), spec.clone());
+        }
         Self::from_recovered_with_preservation(snapshot, Some(preservation))
+            .map_err(OperationRetentionError::Lifecycle)
     }
 
     fn from_recovered_with_preservation(
@@ -3277,10 +3538,9 @@ impl RuntimeOpsLifecycleRegistry {
                         && op.completion_sequence.is_none()
                 });
             if !exact_match {
-                return Err(OpsLifecycleError::Internal(format!(
-                    "ReloadRequired preservation request did not match exact durable operation {}",
-                    expected.operation_id()
-                )));
+                return Err(preservation_request_matched_nothing(
+                    expected.operation_id(),
+                ));
             }
         }
         let mut shell = ShellState::new(max_completed, max_concurrent);
@@ -4578,6 +4838,16 @@ impl OpsLifecycleRegistry for RuntimeOpsLifecycleRegistry {
         } else {
             OpsOwnerAdmission::Open
         })
+    }
+
+    fn operation_left_at_owner_reload(&self, id: &OperationId) -> Result<bool, OpsLifecycleError> {
+        let state = self.read_state()?;
+        Ok(state
+            .dsl
+            .0
+            .state()
+            .op_left_at_owner_reload
+            .contains(&mm_dsl::OperationId::from_domain(id).0))
     }
 
     fn cancel_operation(
@@ -10504,7 +10774,7 @@ mod tests {
             .register_operation(OperationSpec {
                 id: operation_id.clone(),
                 kind: OperationKind::BackgroundToolOp,
-                owner_session_id,
+                owner_session_id: owner_session_id.clone(),
                 display_name: "reload-required exact operation".into(),
                 source_label: "reload_required_exact".into(),
                 operation_source: Some(source.clone()),
@@ -10527,7 +10797,9 @@ mod tests {
         );
         let recovered = RuntimeOpsLifecycleRegistry::from_recovered_preserving_operation(
             snapshot.clone(),
+            &owner_session_id,
             &exact,
+            None,
         )
         .expect("exact operation preservation reconstructs generated authority");
         assert_eq!(
@@ -10539,12 +10811,43 @@ mod tests {
             OperationStatus::Running
         );
 
+        // An operation the row does not hold, with no record handed over.
+        let mut foreign = snapshot.clone();
+        foreign
+            .operation_specs
+            .get_mut(&operation_id)
+            .unwrap()
+            .owner_session_id = SessionId::new();
+        for (stored, handed) in [(&foreign, &snapshot), (&snapshot, &foreign)] {
+            let error = RuntimeOpsLifecycleRegistry::from_recovered_preserving_operation(
+                stored.clone(),
+                &owner_session_id,
+                &exact,
+                Some(handed),
+            )
+            .expect_err("the operation owner must agree before the handoff");
+            assert!(
+                matches!(error, OperationRetentionError::Refused { refusal, .. }
+                if refusal.as_str() == "another_owner")
+            );
+        }
+
+        let not_held = meerkat_core::OperationRetentionRequest::new(
+            OperationId::new(),
+            OperationKind::BackgroundToolOp,
+            source.clone(),
+        );
+        let error = RuntimeOpsLifecycleRegistry::from_recovered_preserving_operation(
+            snapshot.clone(),
+            &owner_session_id,
+            &not_held,
+            None,
+        )
+        .expect_err("an operation the row does not hold must fail closed");
+        assert!(error.to_string().contains("did not match"));
+
+        // The row holds the id under another kind, or another source: typed.
         for mismatch in [
-            meerkat_core::OperationRetentionRequest::new(
-                OperationId::new(),
-                OperationKind::BackgroundToolOp,
-                source.clone(),
-            ),
             meerkat_core::OperationRetentionRequest::new(
                 operation_id.clone(),
                 OperationKind::DetachedJobWait,
@@ -10558,10 +10861,21 @@ mod tests {
         ] {
             let error = RuntimeOpsLifecycleRegistry::from_recovered_preserving_operation(
                 snapshot.clone(),
+                &owner_session_id,
                 &mismatch,
+                None,
             )
             .expect_err("mismatched preservation authority must fail closed");
-            assert!(error.to_string().contains("did not match"));
+            assert!(
+                matches!(
+                    error,
+                    OperationRetentionError::Refused {
+                        refusal: ReloadOperationRefusal::AnotherKindOrSource,
+                        ..
+                    }
+                ),
+                "a kept operation under another kind or source is refused, typed: {error}"
+            );
         }
     }
 

@@ -1068,6 +1068,14 @@ lists every read and the re-base rule.
   refuses to materialize it; the REST and MCP servers build a session on
   the same path. A Rust host reloads such a registration itself, with
   `MeerkatMachine::recover_or_discard_reload_required_registration_if_current`.
+  A mob asks the reload to keep the member's operation. The replacement
+  checks that the operation is still live and has the requested operation ID,
+  owner session, kind and source. It reads through its own handle. Once
+  your store refuses the old handle, the old registration writes nothing.
+  If the operation ended or the stored row belongs to another epoch, a
+  retirement, destroy or shutdown can retry without that operation. This
+  requires a refusal naming the exact session and operation. An owner,
+  kind or source mismatch stops the teardown.
   A session whose unregister had already begun in the store when its
   registration degraded is refused in this process either way.
 - **Conflicted scope.** If your store ends up holding two batches at one

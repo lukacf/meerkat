@@ -207,6 +207,9 @@ impl OpsLifecycleRegistry for PausedRegistry {
     fn owner_admission(&self) -> Result<OpsOwnerAdmission, OpsLifecycleError> {
         self.inner.owner_admission()
     }
+    fn operation_left_at_owner_reload(&self, id: &OperationId) -> Result<bool, OpsLifecycleError> {
+        self.inner.operation_left_at_owner_reload(id)
+    }
     fn request_retire(&self, id: &OperationId) -> Result<(), OpsLifecycleError> {
         self.retirement_refused(id)?;
         self.inner.request_retire(id)

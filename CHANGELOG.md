@@ -35,6 +35,31 @@ them.
 
 ## [Unreleased]
 
+### Breaking
+
+- **Operation ownership across a runtime reload.** Add an empty
+  `op_left_at_owner_reload` set to literals of `MeerkatMachineState`
+  (in `meerkat_machine_schema::catalog::dsl::meerkat_machine` and
+  `meerkat_runtime::meerkat_machine::dsl`) and the kernel's
+  `generated::meerkat::State`. Hosts that serialize the kernel state
+  themselves must add the field to older snapshots before decoding them.
+  Meerkat keeps this record in memory. The store and wire formats are
+  unchanged. Update exhaustive matches for the following additions.
+  - `MeerkatMachineInput`, `MeerkatMachineInputVariant`,
+    `MeerkatMachineRuntimeInternalInput` and the kernel's `Input` and
+    `InputKind` gain `RecordOperationLeftAtOwnerReload`.
+  - The kernel's `TransitionId` gains
+    `RecordOperationLeftAtOwnerReloadIdle`,
+    `RecordOperationLeftAtOwnerReloadAttached`,
+    `RecordOperationLeftAtOwnerReloadRunning`,
+    `RecordOperationLeftAtOwnerReloadRetired` and
+    `RecordOperationLeftAtOwnerReloadStopped`. Existing discriminants
+    keep their values.
+
+  Wrappers around a runtime registry should forward the new provided
+  `meerkat_core::ops_lifecycle::OpsLifecycleRegistry::operation_left_at_owner_reload`
+  method. Other implementations default to `false`.
+
 ### Added
 
 - WorkGraph operational snapshots show claim expiry, visible dependencies,
@@ -78,6 +103,23 @@ them.
   downgrade. Older writers may discard new wait notes when rewriting an
   item. Older tools may flag the receipt domain as unknown. Changing
   software versions leaves committed links and cancellations in place.
+
+- After the host store reconciles an outstanding write under a newer
+  fence, an explicit owner reload can keep a live member's operation.
+  The replacement reads the stored operations row through its own handle.
+  The previous registration never writes through a stale handle. The
+  operation ID, owning session, kind, source and epoch must match and the
+  operation must still be live. A mismatch leaves the registration in
+  place. `RuntimeDriverError::ReloadOperationNotKept` gives the
+  `ReloadOperationRefusal` reason. `MobHandle::reload_member_registration`
+  reports `MobError::MemberReloadOperationNotKept` with `retryable: false`
+  and the existing error code and failure class.
+- Retirement, shutdown and destroy may retry without the captured
+  operation only when the refusal names that session and operation and
+  says it ended or belongs to another epoch. A delayed cleanup checks
+  the registration it observed before it acts. The old registry records
+  operations left behind so another cleanup attempt can finish without
+  retiring a replacement operation.
 
 ### Fixed
 

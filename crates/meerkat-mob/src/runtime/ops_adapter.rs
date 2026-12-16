@@ -629,6 +629,15 @@ pub(crate) enum ReloadRequiredSessionBindingCapture {
     /// The binding exists but owns no operation record yet, so there is no
     /// operation identity to pin across a reload discard.
     OperationFree,
+    /// The binding exists, and the operation it holds not ended was left at
+    /// a reload: the reload of the member's registration replaced the
+    /// registration whose registry the binding names, and the registry of
+    /// the registration in its place does not hold the operation. The
+    /// registry the binding names says so
+    /// ([`OpsLifecycleRegistry::operation_left_at_owner_reload`]). Nothing
+    /// continues the operation, so there is nothing to pin across a discard
+    /// and nothing to rebind; the member's retirement clears the binding.
+    OperationLeftAtReload,
 }
 
 /// Prepared exact registry handoff for one stable session binding
@@ -966,8 +975,11 @@ impl MobOpsAdapter {
     /// Bind `child_session_id`'s operation owner to `registry`. An identical
     /// unclaimed generic binding is an exact retry. A binding whose
     /// registration the runtime unregistered is stale and is replaced (see
-    /// [`Self::is_unregistered_session_binding`]). Any other binding is
-    /// refused as a different incarnation.
+    /// [`Self::is_unregistered_session_binding`]), and so is the member's
+    /// own binding whose operation was left at a reload
+    /// ([`Self::is_session_binding_left_at_reload`]): nothing continues
+    /// what it named, and nothing rebinds or retires it. Any other binding
+    /// is refused as a different incarnation.
     pub(crate) fn bind_session_registry(
         &self,
         child_session_id: SessionId,
@@ -1003,21 +1015,27 @@ impl MobOpsAdapter {
             if exact_retry {
                 return Ok(None);
             }
-            if !Self::is_unregistered_session_binding(existing, &child_session_id) {
+            if Self::is_unregistered_session_binding(existing, &child_session_id) {
+                tracing::info!(
+                    session_id = %child_session_id,
+                    "replacing the operation binding of a session whose runtime registration was unregistered"
+                );
+                #[cfg(test)]
+                record_unregistered_session_binding_replacement_for_test(
+                    &child_session_id,
+                    &existing.registry,
+                    &registry,
+                );
+            } else if Self::is_session_binding_left_at_reload(&member_key, existing)? {
+                tracing::info!(
+                    session_id = %child_session_id,
+                    "replacing the operation binding of a session whose operation was left at a reload"
+                );
+            } else {
                 return Err(Self::different_session_binding_incarnation(
                     &child_session_id,
                 ));
             }
-            tracing::info!(
-                session_id = %child_session_id,
-                "replacing the operation binding of a session whose runtime registration was unregistered"
-            );
-            #[cfg(test)]
-            record_unregistered_session_binding_replacement_for_test(
-                &child_session_id,
-                &existing.registry,
-                &registry,
-            );
         }
         let binding = Self::new_generic_session_binding(
             child_session_id,
@@ -1142,7 +1160,10 @@ impl MobOpsAdapter {
     ///
     /// A `Sealed` registry is not stale here. A durability-reload discard
     /// seals the registry of a registration that stays, and the reload
-    /// moves this exact binding to its cold successor by exact compare. The
+    /// moves this exact binding to its cold successor by exact compare. A
+    /// binding whose operation the reload left behind is stale for a reason
+    /// of its own, which the ordinary bind asks beside this
+    /// ([`Self::is_session_binding_left_at_reload`]). The
     /// runtime also seals the registry of a registration it removes without
     /// an unregister (a predecessor settlement's own, an archive's
     /// recovered one); this check does not ask which of them sealed it. An
@@ -1213,6 +1234,79 @@ impl MobOpsAdapter {
             })
     }
 
+    /// Whether `binding` is the member's own unclaimed generic session
+    /// binding: the adapter-generic shape under the session's own owner
+    /// context, with no provision claim in flight. Its registry is the
+    /// registry of the session's own runtime registration, the one a reload
+    /// of the session replaces. A binding under another session's owner
+    /// context names that session's registry.
+    fn is_own_unclaimed_generic_session_binding(
+        member_key: &MemberOpsKey,
+        binding: &MemberOpsBinding,
+    ) -> bool {
+        member_key
+            .child_session_id()
+            .is_some_and(|child_session_id| {
+                Self::is_unclaimed_generic_session_binding(binding, &child_session_id)
+                    && binding.owner_bridge_session_id == child_session_id
+            })
+    }
+
+    /// Whether `operation_id`, an operation `binding` holds, was left at a
+    /// reload of the member's own registration.
+    ///
+    /// The registry the binding names answers
+    /// ([`OpsLifecycleRegistry::operation_left_at_owner_reload`]). The
+    /// runtime records there each operation that had not ended when a
+    /// reload replaced the registration and that the registration in its
+    /// place does not hold, before that registration can be read. The mob
+    /// writes nothing of this and keeps no copy: there is one record, the
+    /// registry's.
+    ///
+    /// Asked only for the member's own unclaimed generic session binding
+    /// ([`Self::is_own_unclaimed_generic_session_binding`]). A binding
+    /// under another session's owner context names that session's registry,
+    /// whose reload is not the member's; a placed or pinned binding and one
+    /// with a provision claim in flight keep their own paths. For each of
+    /// those the answer is `false`, and the caller goes on as it did.
+    fn operation_left_at_reload(
+        member_key: &MemberOpsKey,
+        binding: &MemberOpsBinding,
+        operation_id: &OperationId,
+    ) -> Result<bool, MobError> {
+        if !Self::is_own_unclaimed_generic_session_binding(member_key, binding) {
+            return Ok(false);
+        }
+        binding
+            .registry
+            .operation_left_at_owner_reload(operation_id)
+            .map_err(|error| MobError::Internal(error.to_string()))
+    }
+
+    /// Whether `existing` is the member's own unclaimed generic session
+    /// binding whose one operation that has not ended was left at a reload
+    /// ([`Self::operation_left_at_reload`]). Nothing continues what such a
+    /// binding names: its registry is the replaced registration's, and
+    /// nothing rebinds or retires the operation. It is stale as an
+    /// unregistered binding is.
+    ///
+    /// The ordinary bind asks this under the bindings' lock, as it asks an
+    /// unregistered binding's owner admission. Both are reads of a registry,
+    /// and a registry lets its state go while a store writes.
+    fn is_session_binding_left_at_reload(
+        member_key: &MemberOpsKey,
+        existing: &MemberOpsBinding,
+    ) -> Result<bool, MobError> {
+        if !Self::is_own_unclaimed_generic_session_binding(member_key, existing) {
+            return Ok(false);
+        }
+        let snapshots = Self::matching_operations_for_binding(member_key, existing)?;
+        match Self::active_operation_ids(&snapshots).as_slice() {
+            [operation_id] => Self::operation_left_at_reload(member_key, existing, operation_id),
+            _ => Ok(false),
+        }
+    }
+
     /// The binding of `child_session_id` and the operation its registry
     /// holds for it, for a recovery that will rebind or retire exactly what
     /// it saw here.
@@ -1223,6 +1317,10 @@ impl MobOpsAdapter {
     /// thing the actor waits for. A binding replaced after the copy is found
     /// by the users of the witness, which compare the binding's incarnation
     /// under the bindings' lock before they act and fail closed.
+    ///
+    /// The member's own binding whose operation was left at a reload
+    /// ([`Self::operation_left_at_reload`]) answers its typed case and no
+    /// witness: there is nothing of it to rebind or to retire.
     pub(crate) fn capture_reload_required_session_binding_witness(
         &self,
         child_session_id: &SessionId,
@@ -1251,6 +1349,9 @@ impl MobOpsAdapter {
                 )));
             }
         };
+        if Self::operation_left_at_reload(&member_key, &binding, &operation_id)? {
+            return Ok(ReloadRequiredSessionBindingCapture::OperationLeftAtReload);
+        }
         let generic_session_child = binding.is_generic_session_child(child_session_id);
         Ok(ReloadRequiredSessionBindingCapture::Witnessed(
             ReloadRequiredSessionOpsBindingWitness {
@@ -4110,6 +4211,19 @@ impl MobOpsAdapter {
                 )));
             }
         };
+        if Self::operation_left_at_reload(&member_key, &binding, &operation_id)? {
+            // The reload of the member's registration left its operation:
+            // the registry the binding names is the replaced registration's
+            // and takes no change, and the registration in its place does
+            // not hold the operation. There is nothing to retire.
+            // Retirement still owns release of the adapter-local binding,
+            // which goes while it is still the binding read above.
+            return self.remove_binding_as_copied(&member_key, &binding, || {
+                format!(
+                    "operation-registry binding for member '{member_key:?}' changed while its retirement let go of an operation left at a reload"
+                )
+            });
+        }
         let registry = binding.registry;
         match registry.request_retire(&operation_id) {
             Ok(()) => {}
@@ -4317,6 +4431,12 @@ impl MobOpsAdapter {
     /// already reached its stable terminal classification. In both cases an
     /// absent binding is the exact retry state produced after the prior ops
     /// retirement succeeded and cleared its binding.
+    ///
+    /// A binding that is present with an operation left at a reload
+    /// ([`Self::operation_left_at_reload`]) is the third named case:
+    /// [`Self::mark_member_retired`] clears it and retires nothing, because
+    /// nothing continues the operation. That widens nothing for a missing
+    /// binding.
     pub(crate) async fn mark_member_retired_after_disposal(
         &self,
         member_ref: &MemberRef,
@@ -5035,6 +5155,12 @@ mod tests {
         }
         fn owner_admission(&self) -> Result<OpsOwnerAdmission, OpsLifecycleError> {
             self.inner.owner_admission()
+        }
+        fn operation_left_at_owner_reload(
+            &self,
+            id: &OperationId,
+        ) -> Result<bool, OpsLifecycleError> {
+            self.inner.operation_left_at_owner_reload(id)
         }
         fn request_retire(&self, id: &OperationId) -> Result<(), OpsLifecycleError> {
             self.inner.request_retire(id)
@@ -8238,5 +8364,375 @@ mod tests {
             )
             .expect("cleared reservation admits a new exact attempt");
         assert_ne!(replacement, first_id);
+    }
+
+    /// A member's own session binding with its operation running, and the
+    /// reload witness of it.
+    async fn own_binding_with_its_reload_witness(
+        adapter: &MobOpsAdapter,
+        registry: &Arc<RuntimeOpsLifecycleRegistry>,
+    ) -> (SessionId, ReloadRequiredSessionOpsBindingWitness) {
+        let session_id = SessionId::new();
+        adapter
+            .bind_session_registry(
+                session_id.clone(),
+                session_id.clone(),
+                Arc::clone(registry) as Arc<dyn OpsLifecycleRegistry>,
+            )
+            .expect("bind the member's own registry");
+        adapter
+            .mark_member_provisioned(&session_id, "mob/member/left-at-reload")
+            .await
+            .expect("the member's operation runs");
+        let ReloadRequiredSessionBindingCapture::Witnessed(witness) = adapter
+            .capture_reload_required_session_binding_witness(&session_id)
+            .expect("capture the reload witness")
+        else {
+            panic!("expected a pinned reload witness for the bound operation");
+        };
+        (session_id, witness)
+    }
+
+    /// What a reload makes of `registry` when the registration it puts in
+    /// its place holds none of its operations: the registry sealed, and
+    /// each operation that had not ended recorded as left.
+    fn a_reload_leaves_the_operations_of(registry: &RuntimeOpsLifecycleRegistry) {
+        registry
+            .seal_owner_for_reload_required_discard_for_test()
+            .expect("the reload seals the registry it replaces");
+        registry
+            .record_operations_left_at_owner_reload_for_test(&RuntimeOpsLifecycleRegistry::new())
+            .expect("the reload records the operations it leaves");
+    }
+
+    /// Whether the capture of `session_id`'s binding answers the typed case
+    /// of an operation left at a reload.
+    fn captured_as_left_at_reload(adapter: &MobOpsAdapter, session_id: &SessionId) -> bool {
+        matches!(
+            adapter
+                .capture_reload_required_session_binding_witness(session_id)
+                .expect("capture the binding"),
+            ReloadRequiredSessionBindingCapture::OperationLeftAtReload
+        )
+    }
+
+    /// The capture answers its typed case once the registry the binding
+    /// names records the operation as left at a reload, and not before: a
+    /// sealed registry alone is the registry of a reload that may keep the
+    /// operation. The three functions that act on a witnessed binding each
+    /// refuse such a binding by the text they already had, and change
+    /// nothing: the binding stays as it was, on the registry it named.
+    #[tokio::test]
+    async fn the_capture_answers_an_operation_the_registry_records_as_left_at_a_reload() {
+        let adapter = MobOpsAdapter::new();
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let (session_id, witness) = own_binding_with_its_reload_witness(&adapter, &registry).await;
+
+        registry
+            .seal_owner_for_reload_required_discard_for_test()
+            .expect("the reload seals the registry it replaces");
+        assert!(
+            !captured_as_left_at_reload(&adapter, &session_id),
+            "a sealed registry alone made the capture answer an operation left at a reload"
+        );
+        a_reload_leaves_the_operations_of(&registry);
+        assert!(
+            captured_as_left_at_reload(&adapter, &session_id),
+            "the capture does not answer the registry's record of an operation left at a reload"
+        );
+
+        // The rebind misses the operation in the successor; the exact
+        // retirement is refused by the seal; the receipt's clear finds the
+        // operation not ended.
+        let registry_dyn = Arc::clone(&registry) as Arc<dyn OpsLifecycleRegistry>;
+        let successor =
+            Arc::new(RuntimeOpsLifecycleRegistry::new()) as Arc<dyn OpsLifecycleRegistry>;
+        let rebind = adapter
+            .prepare_session_registry_rebind_after_reload_discard(&session_id, &witness, successor)
+            .err()
+            .expect("the rebind refuses a binding whose operation the successor does not hold");
+        assert!(
+            rebind
+                .to_string()
+                .contains("does not preserve the exact recovered operation identity"),
+            "{rebind}"
+        );
+        let retirement = adapter
+            .mark_recovered_session_binding_retired_exact(&session_id, &witness, &registry_dyn)
+            .expect_err("the exact retirement is refused by the seal");
+        assert!(
+            retirement
+                .to_string()
+                .contains("operation owner is retired"),
+            "{retirement}"
+        );
+        let clear = adapter
+            .clear_recovered_session_binding_retired_receipt_exact(
+                &session_id,
+                &witness,
+                &registry_dyn,
+            )
+            .expect_err("the receipt's clear refuses an operation that has not ended");
+        assert!(
+            clear
+                .to_string()
+                .contains("is not an exact terminal operation"),
+            "{clear}"
+        );
+        assert_eq!(
+            registry
+                .snapshot(witness.operation_id())
+                .expect("the registry answers")
+                .expect("the registry still holds the operation")
+                .status,
+            OperationStatus::Running,
+            "a refused call changed the operation in the registry the binding names"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &adapter
+                    .binding_registry_for_test(&session_id)
+                    .expect("the binding stays"),
+                &registry_dyn
+            ),
+            "the binding moved to another registry"
+        );
+        assert!(
+            captured_as_left_at_reload(&adapter, &session_id),
+            "a refused call changed what the capture answers"
+        );
+    }
+
+    /// The typed case is the member's own unclaimed generic binding's alone.
+    /// A binding with a provision claim in flight and a binding under
+    /// another session's owner context keep their witness, whatever the
+    /// registry they name records.
+    #[tokio::test]
+    async fn no_other_binding_is_captured_as_left_at_a_reload() {
+        let adapter = MobOpsAdapter::new();
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let (session_id, _witness) = own_binding_with_its_reload_witness(&adapter, &registry).await;
+        let prepared = adapter
+            .prepare_member_provision_operation(&session_id, "mob/member/left-at-reload")
+            .await
+            .expect("claim the exact operation");
+        a_reload_leaves_the_operations_of(&registry);
+        assert!(
+            !captured_as_left_at_reload(&adapter, &session_id),
+            "a claimed binding was captured as left at a reload"
+        );
+        drop(prepared);
+        assert!(
+            captured_as_left_at_reload(&adapter, &session_id),
+            "the same binding without its claim is not captured as left at a reload"
+        );
+
+        let (child, _owner, owner_registry, operation_id) =
+            published_owner_context_binding(&adapter).await;
+        a_reload_leaves_the_operations_of(&owner_registry);
+        assert!(
+            owner_registry
+                .operation_left_at_owner_reload(&operation_id)
+                .expect("the owner's registry answers"),
+            "the row's premise: the owner's registry records the member's operation as left"
+        );
+        assert!(
+            !captured_as_left_at_reload(&adapter, &child),
+            "a binding under another session's owner context was captured as left at a reload"
+        );
+    }
+
+    /// The member's retirement clears a binding whose operation was left at
+    /// a reload and retires nothing: on the first drive, with the verdict of
+    /// a fresh archive. A missing binding stays refused for a fresh archive.
+    #[tokio::test]
+    async fn a_retirement_clears_a_binding_whose_operation_was_left_at_a_reload() {
+        use crate::runtime::provisioner::MemberSessionDisposalVerdict;
+        let adapter = MobOpsAdapter::new();
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let (session_id, witness) = own_binding_with_its_reload_witness(&adapter, &registry).await;
+        let operation_id = witness.operation_id().clone();
+        let member_ref = MemberRef::from_bridge_session_id(session_id.clone());
+
+        // Sealed and not recorded as left, the registry refuses the
+        // retirement of its operation: the binding stays.
+        registry
+            .seal_owner_for_reload_required_discard_for_test()
+            .expect("the reload seals the registry it replaces");
+        let refused = adapter
+            .mark_member_retired_after_disposal(&member_ref, MemberSessionDisposalVerdict::Archived)
+            .await
+            .expect_err("a sealed registry refuses the retirement of an operation it still holds");
+        assert!(
+            refused.to_string().contains("operation owner is retired"),
+            "{refused}"
+        );
+        assert!(
+            adapter.has_session_binding_for_test(&session_id),
+            "a refused retirement removed the binding"
+        );
+
+        a_reload_leaves_the_operations_of(&registry);
+        adapter
+            .mark_member_retired_after_disposal(&member_ref, MemberSessionDisposalVerdict::Archived)
+            .await
+            .expect("the retirement's ops half passes on its first drive");
+        assert!(
+            !adapter.has_session_binding_for_test(&session_id),
+            "the retirement left the binding"
+        );
+        assert_eq!(
+            registry
+                .snapshot(&operation_id)
+                .expect("the registry answers")
+                .expect("the registry still holds the operation")
+                .status,
+            OperationStatus::Running,
+            "the retirement retired an operation in the registry the binding named"
+        );
+
+        let missing = adapter
+            .mark_member_retired_after_disposal(&member_ref, MemberSessionDisposalVerdict::Archived)
+            .await
+            .expect_err("a missing binding stays refused for a fresh archive");
+        assert!(
+            missing
+                .to_string()
+                .contains("missing generated owner operation binding"),
+            "{missing}"
+        );
+        adapter
+            .mark_member_retired_after_disposal(
+                &member_ref,
+                MemberSessionDisposalVerdict::AlreadyArchived,
+            )
+            .await
+            .expect("a missing binding is the retry state of an archive that already held");
+    }
+
+    /// A revival supersedes a binding whose operation was left at a reload,
+    /// as it supersedes any binding of the member's own: the member lives
+    /// again on a binding of the new registration.
+    #[tokio::test]
+    async fn a_revival_supersedes_a_binding_whose_operation_was_left_at_a_reload() {
+        let adapter = MobOpsAdapter::new();
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let (session_id, _witness) = own_binding_with_its_reload_witness(&adapter, &registry).await;
+        a_reload_leaves_the_operations_of(&registry);
+
+        let observed = adapter.capture_session_binding_witness(&session_id);
+        let generated =
+            Arc::new(RuntimeOpsLifecycleRegistry::new()) as Arc<dyn OpsLifecycleRegistry>;
+        let revived = adapter
+            .bind_session_registry_for_revival(
+                session_id.clone(),
+                observed.as_ref(),
+                session_id.clone(),
+                Arc::clone(&generated),
+            )
+            .expect("the revival binds the member again");
+        assert!(
+            matches!(revived, RevivedSessionOpsBinding::Generated),
+            "the revival did not install the generated binding"
+        );
+        assert!(
+            Arc::ptr_eq(
+                &adapter
+                    .binding_registry_for_test(&session_id)
+                    .expect("the revived member is bound"),
+                &generated
+            ),
+            "the revived member's binding does not name the new registration's registry"
+        );
+        assert!(
+            !captured_as_left_at_reload(&adapter, &session_id),
+            "the superseding binding is captured as left at a reload"
+        );
+    }
+
+    /// The ordinary bind replaces a binding whose operation was left at a
+    /// reload, as it replaces one whose registration was unregistered:
+    /// nothing continues what the binding named. While the registry does
+    /// not record the operation as left, sealed or not, the same binding is
+    /// another incarnation and is refused.
+    #[tokio::test]
+    async fn an_ordinary_bind_replaces_a_binding_whose_operation_was_left_at_a_reload() {
+        let adapter = MobOpsAdapter::new();
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let (session_id, _witness) = own_binding_with_its_reload_witness(&adapter, &registry).await;
+        let next = Arc::new(RuntimeOpsLifecycleRegistry::new()) as Arc<dyn OpsLifecycleRegistry>;
+
+        let refused = adapter
+            .bind_session_registry(session_id.clone(), session_id.clone(), Arc::clone(&next))
+            .expect_err("a binding that still names its operation is another incarnation");
+        assert!(
+            refused.to_string().contains("different operation-registry"),
+            "{refused}"
+        );
+        registry
+            .seal_owner_for_reload_required_discard_for_test()
+            .expect("the reload seals the registry it replaces");
+        let sealed = adapter
+            .bind_session_registry(session_id.clone(), session_id.clone(), Arc::clone(&next))
+            .expect_err("a sealed registry alone does not make the binding stale");
+        assert!(
+            sealed.to_string().contains("different operation-registry"),
+            "{sealed}"
+        );
+
+        a_reload_leaves_the_operations_of(&registry);
+        adapter
+            .bind_session_registry(session_id.clone(), session_id.clone(), Arc::clone(&next))
+            .expect("the ordinary bind replaces a binding whose operation was left");
+        assert!(
+            Arc::ptr_eq(
+                &adapter
+                    .binding_registry_for_test(&session_id)
+                    .expect("the member is bound"),
+                &next
+            ),
+            "the member's binding does not name the registry it was bound to"
+        );
+        assert!(
+            !captured_as_left_at_reload(&adapter, &session_id),
+            "the replacing binding is captured as left at a reload"
+        );
+    }
+
+    /// The ordinary bind refuses a binding whose operation has ended, as it
+    /// did: no operation of it was left at a reload, because none of its
+    /// operations was running when the reload wrote its record. The sealed
+    /// registry and its record change nothing of that, and the binding stays
+    /// as it was.
+    #[tokio::test]
+    async fn an_ordinary_bind_refuses_a_binding_whose_operation_has_ended() {
+        let adapter = MobOpsAdapter::new();
+        let registry = Arc::new(RuntimeOpsLifecycleRegistry::new());
+        let (session_id, witness) = own_binding_with_its_reload_witness(&adapter, &registry).await;
+        let next = Arc::new(RuntimeOpsLifecycleRegistry::new()) as Arc<dyn OpsLifecycleRegistry>;
+        registry
+            .cancel_operation(
+                witness.operation_id(),
+                Some("the member's operation ends".to_string()),
+            )
+            .expect("the member's operation ends");
+        a_reload_leaves_the_operations_of(&registry);
+
+        let refused = adapter
+            .bind_session_registry(session_id.clone(), session_id.clone(), Arc::clone(&next))
+            .expect_err("a binding that holds no running operation is another incarnation");
+        assert!(
+            refused.to_string().contains("different operation-registry"),
+            "{refused}"
+        );
+        assert!(
+            !Arc::ptr_eq(
+                &adapter
+                    .binding_registry_for_test(&session_id)
+                    .expect("the member is bound"),
+                &next
+            ),
+            "the refused bind replaced the member's binding"
+        );
     }
 }

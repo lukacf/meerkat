@@ -15435,6 +15435,7 @@ pub struct State {
     pub peer_send_last_states_b: std::collections::BTreeMap<PeerCorrelationId, PeerSendState>,
     pub peer_sends_recording_b: bool,
     pub recovery_discarded_cursor_inputs: std::collections::BTreeSet<String>,
+    pub op_left_at_owner_reload: std::collections::BTreeSet<String>,
 }
 impl std::fmt::Debug for State {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -17123,6 +17124,7 @@ impl std::fmt::Debug for State {
                 "recovery_discarded_cursor_inputs",
                 &self.recovery_discarded_cursor_inputs,
             )
+            .field("op_left_at_owner_reload", &self.op_left_at_owner_reload)
             .finish()
     }
 }
@@ -20235,6 +20237,10 @@ pub mod inputs {
         pub run_id: RunId,
         pub input_id: String,
     }
+    #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    pub struct RecordOperationLeftAtOwnerReload {
+        pub operation_id: String,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -20718,6 +20724,7 @@ pub enum Input {
     PeerSendRecorded(inputs::PeerSendRecorded),
     PeerSendStateObserved(inputs::PeerSendStateObserved),
     RecordRecoveryDiscardedCursorInput(inputs::RecordRecoveryDiscardedCursorInput),
+    RecordOperationLeftAtOwnerReload(inputs::RecordOperationLeftAtOwnerReload),
 }
 impl Input {
     pub fn kind(&self) -> InputKind {
@@ -21381,6 +21388,9 @@ impl Input {
             Self::RecordRecoveryDiscardedCursorInput(_) => {
                 InputKind::RecordRecoveryDiscardedCursorInput
             }
+            Self::RecordOperationLeftAtOwnerReload(_) => {
+                InputKind::RecordOperationLeftAtOwnerReload
+            }
         }
     }
 }
@@ -21851,6 +21861,7 @@ pub enum InputKind {
     PeerSendRecorded,
     PeerSendStateObserved,
     RecordRecoveryDiscardedCursorInput,
+    RecordOperationLeftAtOwnerReload,
 }
 
 pub mod signals {
@@ -28061,6 +28072,11 @@ pub enum TransitionId {
     ObserveLiveProviderTurnStartedOverHeldTurnIdle,
     ObserveLiveProviderTurnStartedOverHeldTurnAttached,
     ObserveLiveProviderTurnStartedOverHeldTurnRunning,
+    RecordOperationLeftAtOwnerReloadIdle,
+    RecordOperationLeftAtOwnerReloadAttached,
+    RecordOperationLeftAtOwnerReloadRunning,
+    RecordOperationLeftAtOwnerReloadRetired,
+    RecordOperationLeftAtOwnerReloadStopped,
 }
 #[allow(non_camel_case_types)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -28653,5 +28669,6 @@ pub fn initial_state() -> State {
         peer_send_last_states_b: Default::default(),
         peer_sends_recording_b: false,
         recovery_discarded_cursor_inputs: Default::default(),
+        op_left_at_owner_reload: Default::default(),
     }
 }

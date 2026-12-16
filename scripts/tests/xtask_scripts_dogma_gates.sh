@@ -432,6 +432,8 @@ trap 'rm -rf "$tlc_env_tmp"' EXIT
 # and with --mutants each seeded defect's property or invariant violated.
 # peer_send_record_audit.sh requires its nineteen witnesses reported
 # violated, and with --mutants each seeded defect's property or invariant.
+# owner_reload_audit.sh requires all 130 operation and marker combinations.
+# Each seeded change must produce its own diagnostic and TLC exit status.
 # recovery_discarded_cursor_audit.sh requires its eleven witnesses reported
 # violated, and with --mutants each seeded defect's action property.
 # mob_operator_grant_audit.sh requires each of its seven reachability
@@ -658,6 +660,27 @@ printf '%s\n' \
   'esac' \
   'printf "%s\n" "$JAVA_TOOL_OPTIONS" > "$TLC_JAVA_OPTIONS_CAPTURE"' \
   'printf "%s\n" "$JDK_JAVA_OPTIONS" > "$TLC_JDK_JAVA_OPTIONS_CAPTURE"' \
+  'case "$*" in *"owner_reload_audit.tla")' \
+  '  case "${PWD##*/}" in' \
+  '    absent|completed|skip_retiring|skip_provisioning|skip_running|repeated|swapped_phases)' \
+  '      echo "Error: Invariant AuditExactGuard is violated."; exit 12 ;;' \
+  '    overwrite_peer|silently_skip|misattribute|change_phase)' \
+  '      echo "Error: Action property AuditExactUpdate is violated."; exit 13 ;;' \
+  '    meerkat_machine) ;;' \
+  '    *) echo "unexpected owner reload control in $PWD" >&2; exit 1 ;;' \
+  '  esac' \
+  '  for phase in Idle Attached Running Retired Stopped; do' \
+  '    for state in Absent Provisioning Running Retiring Completed Failed Aborted Cancelled Retired Terminated; do' \
+  '      case "$state" in Provisioning|Running|Retiring) bits="FALSE TRUE" ;; *) bits=FALSE ;; esac' \
+  '      for a in $bits; do' \
+  '        for b in FALSE TRUE; do' \
+  '          echo "<<\"RELOAD\", \"$phase\", \"$state\", $a, $b>>"' \
+  '        done' \
+  '      done' \
+  '    done' \
+  '  done' \
+  '  echo "Model checking completed. No error has been found."; exit 0 ;;' \
+  'esac' \
   'case "$*" in *"/attention_turn_start_audit.tla")' \
   '  cfg=""; prev=""' \
   '  for arg in "$@"; do if [ "$prev" = "-config" ]; then cfg="$arg"; fi; prev="$arg"; done' \

@@ -797,6 +797,19 @@ if run_part audits-ax; then
   TLC_WORKERS="${tlc_workers}" "${recovery_discarded_cursor_audit}" "${RECOVERY_DISCARDED_CURSOR_AUDIT_MAX_STEPS:-7}" --mutants
 fi
 
+# The owner reload audit walks two operations through five phases, covering
+# all 130 reachable status and marker combinations. It checks each arm and
+# the whole state after each record. Ten steps reach the last combination.
+owner_reload_audit="${workspace_root}/specs/machines/meerkat_machine/owner_reload_audit.sh"
+if [[ ! -x "${owner_reload_audit}" ]]; then
+  echo "error: owner reload audit runner is missing from workspace runfiles: ${owner_reload_audit}" >&2
+  exit 1
+fi
+if run_part audits-ax; then
+  echo "running bounded owner reload TLC audit"
+  TLC_WORKERS="${tlc_workers}" "${owner_reload_audit}" "${OWNER_RELOAD_AUDIT_MAX_STEPS:-10}" --mutants
+fi
+
 mob_operator_grant_audit="${workspace_root}/specs/machines/meerkat_machine/mob_operator_grant_audit.sh"
 if [[ ! -x "${mob_operator_grant_audit}" ]]; then
   echo "error: mob operator grant audit runner is missing from workspace runfiles: ${mob_operator_grant_audit}" >&2
@@ -2532,8 +2545,9 @@ run_machine_verify() {
 # forty TLC runs, 315 s locally with 8 TLC workers on a loaded host.
 # It has not run on a hosted runner. An estimate, not a measurement: about
 # 350-580 s at 1.1-1.85x; the shard's first hosted run replaces the estimate;
-# audits-ax = the recovery discarded cursor audit with --mutants, alone:
-# twenty TLC runs, 179 s locally at bound 7 with 8 TLC workers on a loaded
+# audits-ax = the recovery discarded cursor and owner reload audits, both
+# with --mutants. The latter adds twelve TLC runs (87 s locally at bound
+# 10 with one worker). The cursor audit took twenty TLC runs, 179 s locally at bound 7 with 8 TLC workers on a loaded
 # host. It has not run on a hosted runner. An estimate from one local run,
 # not a measurement: about 200-330 s at 1.1-1.85x; the shard's first hosted
 # run replaces the estimate;

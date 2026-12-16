@@ -5377,6 +5377,21 @@ macro_rules! meerkat_catalog_machine_dsl {
             // whose executor answers that the session is unavailable) is
             // such a later registration: this one is torn down with the keep.
             recovery_discarded_cursor_inputs: Set<String>,
+            // The operations that the reload of this registry's owner
+            // registration left behind (RecordOperationLeftAtOwnerReload).
+            // A reload replaces a session's registration with one recovered
+            // from the stored row. An operation that had not ended here and
+            // that the registry of the registration in its place does not
+            // hold is left: this registry is sealed and takes no change of
+            // an operation, and the successor never had it, so nothing
+            // continues it and nothing ends it. Whoever kept this registry
+            // (a mob keeps the registry its member's operation was bound
+            // to) reads the record and lets the operation go. Applied by
+            // the operations registry to its own instance, as the other
+            // per-operation facts are. Live only: never stored, never sent,
+            // and gone with the registry. Never cleared: a replaced
+            // registry is read, never continued.
+            op_left_at_owner_reload: Set<String>,
         }
 
         init(Initializing) {
@@ -5909,6 +5924,7 @@ macro_rules! meerkat_catalog_machine_dsl {
             peer_send_last_states_b = EmptyMap,
             peer_sends_recording_b = false,
             recovery_discarded_cursor_inputs = EmptySet,
+            op_left_at_owner_reload = EmptySet,
         }
 
         terminal [Destroyed]
@@ -8395,6 +8411,13 @@ macro_rules! meerkat_catalog_machine_dsl {
             // (`run_id`) names. The machine records it
             // (`recovery_discarded_cursor_inputs`) for the recovery drive.
             RecordRecoveryDiscardedCursorInput { run_id: RunId, input_id: String },
+            // The reload of the owner's registration put in its place a
+            // registration whose registry does not hold `operation_id`, an
+            // operation that had not ended in this one. Applied by the
+            // reload's worker to the replaced registration's registry,
+            // where it publishes the successor. The machine records it
+            // (`op_left_at_owner_reload`).
+            RecordOperationLeftAtOwnerReload { operation_id: String },
         }
 
         surface_only [
@@ -48356,6 +48379,27 @@ macro_rules! meerkat_catalog_machine_dsl {
             guard "input_not_tracked" { !self.input_phases.contains_key(input_id) }
             update {
                 self.recovery_discarded_cursor_inputs.insert(input_id);
+            }
+            to Idle
+        }
+
+        // An operation that the reload of its owner's registration left
+        // behind. Which operations the successor's registry holds is the
+        // shell's to read; the machine takes the record only for an
+        // operation it holds not ended, so an ended operation and one this
+        // registry never held are never recorded. Recording an operation
+        // already recorded changes nothing. The record is live only and
+        // never cleared (see `op_left_at_owner_reload`).
+        transition RecordOperationLeftAtOwnerReload {
+            per_phase [Idle, Attached, Running, Retired, Stopped]
+            on input RecordOperationLeftAtOwnerReload { operation_id }
+            guard "operation_not_ended" {
+                self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Provisioning)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Running)
+                || self.op_statuses.get_copied(operation_id) == Some(OperationStatus::Retiring)
+            }
+            update {
+                self.op_left_at_owner_reload.insert(operation_id);
             }
             to Idle
         }

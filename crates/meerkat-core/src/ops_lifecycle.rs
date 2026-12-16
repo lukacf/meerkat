@@ -812,6 +812,30 @@ pub trait OpsLifecycleRegistry: Send + Sync {
     fn owner_admission(&self) -> Result<OpsOwnerAdmission, OpsLifecycleError> {
         Err(OpsLifecycleError::Unsupported("owner_admission".into()))
     }
+    /// Whether the reload of this registry's owner registration left the
+    /// operation behind.
+    ///
+    /// A reload replaces a session's registration with one recovered from
+    /// the stored row. An operation that had not ended in the replaced
+    /// registration's registry, and that the registry of the registration
+    /// in its place does not hold, was left: the replaced registry is
+    /// sealed ([`OpsOwnerAdmission::Sealed`]) and takes no change of it, and
+    /// its successor never had it, so nothing continues it and nothing ends
+    /// it. The replaced registry answers `true` for such an operation from
+    /// the moment the registration in its place can be read. A holder that
+    /// kept the registry reads here that the operation went with the
+    /// registration, and lets it go.
+    ///
+    /// `false` for an operation the successor holds, running or ended: it
+    /// stands there, and its holder follows the successor. `false` too for
+    /// an operation that had ended here, and for one this registry never
+    /// held.
+    ///
+    /// The default answers `false`: a registry that records no reload has
+    /// left nothing.
+    fn operation_left_at_owner_reload(&self, _id: &OperationId) -> Result<bool, OpsLifecycleError> {
+        Ok(false)
+    }
     fn request_retire(&self, id: &OperationId) -> Result<(), OpsLifecycleError>;
     fn mark_retired(&self, id: &OperationId) -> Result<(), OpsLifecycleError>;
     fn snapshot(

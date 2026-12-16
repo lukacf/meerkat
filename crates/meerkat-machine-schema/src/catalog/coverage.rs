@@ -615,6 +615,19 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                     ]),
                 ),
                 machine_anchor(
+                    "meerkat_operation_left_at_owner_reload_record",
+                    "MeerkatMachine",
+                    "crates/meerkat-runtime/src/ops_lifecycle.rs",
+                    "the record, on the operations registry of a registration its session's reload replaces, of each operation that has not ended there and that the registry of the registration in its place does not hold, taken where the reload's worker publishes that registration (RuntimeOpsLifecycleRegistry::record_operations_left_at_owner_reload)",
+                    CoverageClaims::none().transitions(&[
+                        "RecordOperationLeftAtOwnerReloadIdle",
+                        "RecordOperationLeftAtOwnerReloadAttached",
+                        "RecordOperationLeftAtOwnerReloadRunning",
+                        "RecordOperationLeftAtOwnerReloadRetired",
+                        "RecordOperationLeftAtOwnerReloadStopped",
+                    ]),
+                ),
+                machine_anchor(
                     "meerkat_recovered_operation_a_job_record_tells",
                     "MeerkatMachine",
                     "crates/meerkat-runtime/src/ops_lifecycle.rs",

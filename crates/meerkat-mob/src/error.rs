@@ -1308,6 +1308,32 @@ pub enum MobError {
         reason: String,
     },
 
+    /// `MobHandle::reload_member_registration` could not keep the member's
+    /// own operation across the reload, and no repeat of the call can: the
+    /// runtime answered `RuntimeDriverError::ReloadOperationNotKept` with
+    /// `refusal` for `operation_id`. The member's registration was not
+    /// replaced and still waits for a reload. Unlike
+    /// [`MobError::MemberReloadRefused`], which a later call can clear, this
+    /// refusal answers the same however often it is asked:
+    /// [`Self::structured_data`] carries
+    /// `{"kind": "mob_member_reload_operation_not_kept", "retryable": false}`
+    /// with the session, the operation and the refusal's token. A member
+    /// whose operation has ended, or whose stored operations row is another
+    /// registration's, is taken away by its retirement, or by a destroy or
+    /// a shutdown of its mob: each reloads the registration without the
+    /// operation and goes on.
+    ///
+    /// It has no wire code of its own and its class is
+    /// [`MobFailureClass::Internal`]: every surface answers it with the code
+    /// and status it gave the internal error this refusal used to be, plus
+    /// that data.
+    #[error("member session {session_id} reload cannot keep operation {operation_id}: {refusal}")]
+    MemberReloadOperationNotKept {
+        session_id: meerkat_core::types::SessionId,
+        operation_id: meerkat_core::ops_lifecycle::OperationId,
+        refusal: meerkat_runtime::ReloadOperationRefusal,
+    },
+
     /// A member was asked to be held before its publication where holding
     /// is not supported: by this provisioner, or for this provision (only a
     /// fresh runtime-backed member whose host selects its registration is
@@ -3628,6 +3654,19 @@ impl MobError {
                 "authority_retained": true,
                 "live_shell_discarded": false,
             })),
+            Self::MemberReloadOperationNotKept {
+                session_id,
+                operation_id,
+                refusal,
+            } => Some(serde_json::json!({
+                "kind": "mob_member_reload_operation_not_kept",
+                "session_id": session_id.to_string(),
+                "operation_id": operation_id.to_string(),
+                "refusal": refusal.as_str(),
+                "retryable": false,
+                "authority_retained": true,
+                "live_shell_discarded": false,
+            })),
             Self::MemberReloadRepairBlocked {
                 session_id,
                 reason,
@@ -4069,6 +4108,9 @@ impl MobError {
             // consumer that maps the class (a schedule's failed delivery)
             // keeps recording it as one.
             | Self::MemberOperationOwnerEnded
+            // The reload verb answered this refusal as an internal error,
+            // and a consumer that maps the class keeps recording it as one.
+            | Self::MemberReloadOperationNotKept { .. }
             | Self::WorkInputCompletionUnavailable { .. }
             | Self::ExternalMemberCleanupUncertain { .. }
             // The reply this was carried the internal class, and a consumer
@@ -5425,6 +5467,11 @@ mod tests {
                 session_id: meerkat_core::types::SessionId::new(),
                 reason: "durable authority unreadable".to_string(),
             },
+            MobError::MemberReloadOperationNotKept {
+                session_id: meerkat_core::types::SessionId::new(),
+                operation_id: meerkat_core::ops_lifecycle::OperationId::new(),
+                refusal: meerkat_runtime::ReloadOperationRefusal::Ended,
+            },
             MobError::MemberReloadRepairBlocked {
                 session_id: meerkat_core::types::SessionId::new(),
                 reason: "commit outcome not reported".to_string(),
@@ -6329,6 +6376,79 @@ mod tests {
         assert_eq!(
             MobError::MemberOperationOwnerEnded.failure_class(),
             MobError::Internal("operation owner is retired".to_string()).failure_class()
+        );
+    }
+
+    /// The reload verb's refusal for an operation it cannot keep stands
+    /// apart from the reload refusal a later call can clear: its data says
+    /// that a repeat does not help and names the session, the operation and
+    /// which refusal the runtime met. It has no wire code and no detail
+    /// envelope, as the internal error it used to be had none, and it keeps
+    /// that error's failure class.
+    #[test]
+    fn a_reload_that_cannot_keep_its_operation_says_never_and_answers_as_the_internal_error_did() {
+        use meerkat_runtime::ReloadOperationRefusal;
+        let session_id = meerkat_core::types::SessionId::new();
+        let operation_id = meerkat_core::ops_lifecycle::OperationId::new();
+        for (met, token) in [
+            (ReloadOperationRefusal::Ended, "ended"),
+            (
+                ReloadOperationRefusal::AnotherKindOrSource,
+                "another_kind_or_source",
+            ),
+            (ReloadOperationRefusal::AnotherOwner, "another_owner"),
+            (ReloadOperationRefusal::AnotherEpoch, "another_epoch"),
+        ] {
+            let refusal = MobError::MemberReloadOperationNotKept {
+                session_id: session_id.clone(),
+                operation_id: operation_id.clone(),
+                refusal: met,
+            };
+            assert_eq!(
+                refusal.structured_data(),
+                Some(serde_json::json!({
+                    "kind": "mob_member_reload_operation_not_kept",
+                    "session_id": session_id.to_string(),
+                    "operation_id": operation_id.to_string(),
+                    "refusal": token,
+                    "retryable": false,
+                    "authority_retained": true,
+                    "live_shell_discarded": false,
+                })),
+                "{met:?}"
+            );
+            assert!(!refusal.says_retryable(), "{met:?}");
+            assert_eq!(
+                refusal.to_string(),
+                format!(
+                    "member session {session_id} reload cannot keep operation {operation_id}: {met}"
+                ),
+                "{met:?}"
+            );
+
+            let before = MobError::Internal(format!(
+                "durability-reload disposal failed for {session_id}: {met}"
+            ));
+            assert!(refusal.wire_detail().is_none() && before.wire_detail().is_none());
+            assert_eq!(refusal.wire_error_code(), None, "{met:?}");
+            assert_eq!(refusal.wire_error_code(), before.wire_error_code());
+            assert_eq!(
+                refusal.failure_class(),
+                MobFailureClass::Internal,
+                "{met:?}"
+            );
+            assert_eq!(refusal.failure_class(), before.failure_class());
+            assert!(refusal.bridge_rejection_cause().is_none());
+            assert!(!refusal.is_missing_target());
+        }
+
+        let clears_later = MobError::MemberReloadRefused {
+            session_id,
+            reason: "durable session authority is not readable".to_string(),
+        };
+        assert!(
+            clears_later.says_retryable(),
+            "the reload refusal a later call can clear keeps saying so"
         );
     }
 }

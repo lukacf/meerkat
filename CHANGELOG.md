@@ -35,7 +35,7 @@ them.
 
 ## [Unreleased]
 
-## [0.9.25] - 2026-12-15
+## [0.9.25] - 2026-12-16
 
 ### Breaking
 
@@ -131,6 +131,10 @@ them.
   which a restart over that store already relies on not happening.
 
 ### Changed
+
+- Work order guidance now shows agents how to review pending offers in
+  batches and group notices for the same recipient. Each offer keeps its
+  own acceptance and completion record.
 
 - Delayed cleanup after a session reload now unregisters only the original
   registration. It leaves the replacement in place even when both have

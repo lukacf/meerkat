@@ -398,6 +398,38 @@ async def test_named_tokens_follow_gateway_storage_and_permissions(tmp_path):
         assert status == 401
 
 
+async def test_diagnostics_use_only_the_gateways_own_state_directory(tmp_path):
+    async with started(tmp_path, door=True, personal=True) as runtime:
+        login = _sign_in_token()
+        scope = (await _console(runtime, login, "meta/console/whoami", {}))[
+            "caller_scope"
+        ]
+        grant = await _manage(
+            runtime,
+            login,
+            scope,
+            action="create",
+            name="Storage operator",
+            expiration={"kind": "duration", "seconds": 300},
+            permissions=["operations_read"],
+        )
+        token = grant.pop("token")
+        name = "meta_storage_health"
+        status, answer = await _request(
+            runtime.console_mcp_url,
+            token,
+            "tools/call",
+            {"name": name, "arguments": {"state_dir": str(tmp_path)}},
+        )
+        assert status == 200 and answer and answer["error"]["code"] == -32602
+        report = await _tool(runtime, token, name, {"limit": 1})
+        assert Path(report["state_dir"]).samefile(tmp_path / "state")
+        assert "slots" in report["storage"]
+        diagnosis = report["diagnosis"]
+        assert len(diagnosis["findings"]) + len(diagnosis["inventory"]) == 1
+        assert report["total"] >= 1
+
+
 async def test_token_audit_correlates_management_and_usage_without_secrets(tmp_path):
     async with started(tmp_path, door=True, personal=True) as runtime:
         login = _sign_in_token()

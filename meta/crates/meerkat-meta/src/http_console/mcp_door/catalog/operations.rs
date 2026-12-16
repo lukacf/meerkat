@@ -69,7 +69,7 @@ pub(super) fn tools() -> Vec<DoorTool> {
             "meta_storage_health",
             "meta/storage/doctor",
             &[OperationsRead],
-            "Inspect storage health and reported issues.",
+            "Diagnose the gateway's own storage. Requires runtime administration access. Page through findings first, then inventory.",
             json!({}),
             &[],
         ),

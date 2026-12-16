@@ -720,6 +720,15 @@ struct ConsoleTools {
 }
 
 impl ConsoleTools {
+    /// The doctor diagnoses the gateway's own stores. No client chooses a
+    /// filesystem path, including on an externally composed Console.
+    fn storage_root(&self) -> Option<String> {
+        let root = self.state.runtime.as_ref()?.resolved_storage()?.state_dir?;
+        root.to_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned)
+    }
+
     /// Discovery uses the gateway's actual capabilities. Access may change
     /// between pages. A cursor names the next tool, never an authority.
     async fn listed(&self, caller: DoorCaller) -> Result<Vec<&'static DoorTool>, ErrorData> {
@@ -751,6 +760,7 @@ impl ConsoleTools {
             .filter(|tool| self.areas.allows(tool) && self.access.allows(tool))
             .filter(|tool| !tool.changes || !self.state.decisions.console.read_only)
             .filter(|tool| methods.as_ref().is_none_or(|set| set.contains(tool.method)))
+            .filter(|tool| tool.method != "meta/storage/doctor" || self.storage_root().is_some())
             .collect())
     }
 
@@ -889,6 +899,15 @@ impl ServerHandler for ConsoleTools {
         if scoped {
             arguments = tool.validate(arguments)?;
             self.access.check_fields(tool.method, &arguments)?;
+            if tool.method == "meta/storage/doctor" {
+                let root = self.storage_root().ok_or_else(|| {
+                    ErrorData::invalid_params(
+                        "Storage diagnostics require a gateway with a persistent state directory. Use meta_status for runtime health.",
+                        None,
+                    )
+                })?;
+                arguments.insert("state_dir".into(), Value::String(root));
+            }
         }
         let delivery_metadata_only = self
             .access

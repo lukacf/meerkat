@@ -382,6 +382,12 @@ payloads, set `include_payload` to true. This also requires
 `conversations_read` and `approvals_read` because a delivery may include
 an approval prompt.
 
+On a host that records its own persistent state directory,
+`meta_storage_health` checks that directory under the Console's runtime
+administration rules. Clients cannot supply a path. Page through
+`diagnosis.findings` and then `diagnosis.inventory` using one shared
+`limit` and `next_cursor`. Use `meta_status` for routine health checks.
+
 To add a long-term agent, read `meta_agent_directory` and use
 `meta_plan_agent_change` with a `request_id` for the preview and
 `change: "create"`. Send `meta_create_agents` with a new, stable

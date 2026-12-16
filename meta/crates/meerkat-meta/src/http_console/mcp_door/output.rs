@@ -43,6 +43,12 @@ fn result_schema(method: &str) -> Value {
         } else if field == "peers" {
             properties["identity"] = object();
             properties[field] = strings();
+        } else if field == "diagnosis" {
+            properties["state_dir"] = string();
+            properties["storage"] = json!({"type":["object","null"]});
+            properties[field] = json!({"type":"object","properties":{
+                "findings":list(),"inventory":list()
+            }});
         } else if field == "queued" {
             let part = json!({"type":"object","properties":{
                 "state":string(),"cause":string(),"value":list()
@@ -124,7 +130,6 @@ fn result_schema(method: &str) -> Value {
             "revision":number(),"subject":cursor(),"groups":strings(),"is_admin":boolean(),"can_administer":boolean()}),
         "meta/access/preview" => json!({"subject":cursor(),"action":string(),"identity":cursor(),
             "allowed":boolean(),"groups":strings(),"is_admin":boolean()}),
-        "meta/storage/doctor" => json!({"state_dir":string(),"diagnosis":object()}),
         "meta/status" => {
             json!({"running":{"type":"boolean"},"storage":object(),"loaded_modules":{"type":"array"}})
         }

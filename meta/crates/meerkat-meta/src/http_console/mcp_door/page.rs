@@ -105,6 +105,7 @@ pub(super) fn list_field(method: &str) -> Option<&'static str> {
         ROSTER => Some("identities"),
         "meta/console/inspect_identity" => Some("peers"),
         "meta/member_inbox" => Some("queued"),
+        "meta/storage/doctor" => Some("diagnosis"),
         TOPOLOGY => Some("nodes"),
         "meta/agent_memory/manifest" => Some("records"),
         "meta/mobs/list" => Some("mobs"),
@@ -347,7 +348,16 @@ impl Page {
             rows.drain(..self.offset.saturating_sub(total).min(count));
             total += count;
         };
-        if self.field == "queued" {
+        if self.field == "diagnosis" {
+            let diagnosis = result.get_mut("diagnosis").ok_or_else(unexpected)?;
+            for part in ["findings", "inventory"] {
+                let rows = diagnosis
+                    .get_mut(part)
+                    .and_then(Value::as_array_mut)
+                    .ok_or_else(unexpected)?;
+                select(rows);
+            }
+        } else if self.field == "queued" {
             // An unread inbox part has no value. Preserve its state and
             // cause, even when every readable row is on a different page.
             for part in ["running", "waiting", "queued", "delivered", "ended"] {

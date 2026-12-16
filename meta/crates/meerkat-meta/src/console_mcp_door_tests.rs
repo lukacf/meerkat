@@ -2860,6 +2860,38 @@ fn scoped_pages_bound_both_an_agents_links_and_the_inbox_of_a_busy_receiver() {
 }
 
 #[test]
+fn scoped_storage_findings_and_inventory_share_the_limit() {
+    let report = json!({
+        "storage":{"slots":[]},
+        "diagnosis":{"findings":[{"code":"one"}],"inventory":[{"realm":"two"},{"realm":"three"}]}
+    });
+    let args = json!({"limit":2});
+    let first = mcp_door::test_page(
+        "meta/storage/doctor",
+        report.clone(),
+        args.as_object().unwrap().clone(),
+    )
+    .unwrap();
+    assert_eq!(first["total"], 3);
+    assert_eq!(
+        first["diagnosis"]["findings"],
+        report["diagnosis"]["findings"]
+    );
+    assert_eq!(first["diagnosis"]["inventory"], json!([{"realm":"two"}]));
+    let next = json!({"cursor":first["next_cursor"],"limit":2});
+    let last = mcp_door::test_page(
+        "meta/storage/doctor",
+        report,
+        next.as_object().unwrap().clone(),
+    )
+    .unwrap();
+    assert_eq!(last["diagnosis"]["findings"], json!([]));
+    assert_eq!(last["diagnosis"]["inventory"], json!([{"realm":"three"}]));
+    assert_eq!(last["storage"]["slots"], json!([]));
+    assert!(last["next_cursor"].is_null());
+}
+
+#[test]
 fn scoped_search_pages_a_peak_population_after_visibility() {
     let rows = json!({"identities":(0..550).rev().map(|n|json!({
         "identity":format!("worker-{n:03}"), "addressable":n%2 == 0,

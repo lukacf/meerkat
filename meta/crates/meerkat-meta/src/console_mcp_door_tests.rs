@@ -2573,10 +2573,14 @@ fn scoped_inventory_has_valid_schemas_and_no_ambient_writes() {
                 "{name}: {required}"
             );
         }
-        for schema in [
-            tool.input_schema.as_ref(),
-            tool.output_schema.as_deref().expect("output schema"),
-        ] {
+        let output = tool.output_schema.as_deref().expect("output schema");
+        assert!(
+            output["properties"]["result"]["properties"]
+                .as_object()
+                .is_some_and(|fields| !fields.is_empty()),
+            "{name} needs a structured result projection"
+        );
+        for schema in [tool.input_schema.as_ref(), output] {
             assert!(
                 jsonschema::Validator::new(&Value::Object(schema.clone())).is_ok(),
                 "{name}"

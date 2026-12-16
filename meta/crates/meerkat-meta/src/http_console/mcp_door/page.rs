@@ -1,8 +1,6 @@
 //! Native RPC cursors pass through untouched. The few Console reads that
 //! return whole lists are sliced *after* visibility filtering, so totals
 //! and search results never count a row hidden from this caller.
-use std::sync::Arc;
-
 use rmcp::ErrorData;
 use rmcp::model::{JsonObject, ListToolsResult};
 use serde_json::{Value, json};
@@ -78,7 +76,7 @@ pub(super) fn tools(
     Ok(result)
 }
 
-fn list_field(method: &str) -> Option<&'static str> {
+pub(super) fn list_field(method: &str) -> Option<&'static str> {
     match method {
         ROSTER => Some("identities"),
         TOPOLOGY => Some("nodes"),
@@ -139,111 +137,6 @@ pub(super) fn describe(method: &str, properties: &mut Value) {
     if method == ROSTER {
         properties["addressable"] = json!({"type":"boolean"});
     }
-}
-
-// These are projections of the public, stable fields, deliberately open
-// to additional details from the domain. Lists and continuation fields
-// tell clients how to page without teaching them the Console RPC wire.
-fn result_schema(method: &str) -> Value {
-    let list = || json!({"type":"array","items":{"type":"object"}});
-    let string = || json!({"type":"string"});
-    let cursor = || json!({"type":["string","null"]});
-    let number = || json!({"type":["integer","null"]});
-    let object = || json!({"type":"object"});
-    if let Some(field) = list_field(method) {
-        let mut properties = json!({
-            (field):list(),"next_cursor":cursor(),"total":{"type":"integer"}
-        });
-        if field == "schedules" {
-            properties["other_schedules"] = list();
-        } else if field == "nodes" {
-            properties["edges"] = list();
-            properties["revision"] = json!({"type":"integer"});
-            properties["policy"] = object();
-        }
-        return json!({"type":"object","properties":properties,"required":[field]});
-    }
-    let properties = match method {
-        "meta/console/query_timeline" => json!({
-            "frames":{"type":"array","items":{"type":"object","properties":{
-                "kind":string(),"cursor":string(),"interaction_id":cursor(),"payload":{}
-            }}},
-            "next_cursor":cursor(),"latest_cursor":cursor()
-        }),
-        "meta/console/whoami" => json!({"token_permissions":{"type":"array","items":string()}}),
-        super::SEND_METHOD => json!({"interaction_id":string(),"identity":string()}),
-        "meta/identity/directory" => json!({"profiles":list(),"peers":list(),"next":cursor()}),
-        "meta/identity/list" => json!({"agents":list(),"next":cursor()}),
-        "meta/identity/get" => {
-            json!({"name":string(),"display_name":cursor(),"spec_digest":string(),"profile":string()})
-        }
-        "meta/status" => {
-            json!({"running":{"type":"boolean"},"storage":object(),"loaded_modules":{"type":"array"}})
-        }
-        "meta/blob/upload" => {
-            json!({"media_type":string(),"blob_id":string(),"content_block":object()})
-        }
-        "meta/blob/get" => json!({"data":string(),"next_offset":number()}),
-        "meta/decisions/list" => {
-            json!({"decisions":list(),"statuses":list(),"next_after":cursor()})
-        }
-        "meta/decisions/rendering" => json!({"rendering":string()}),
-        "meta/schedule/create"
-        | "meta/schedule/update"
-        | "meta/schedule/resume"
-        | "meta/schedule/pause"
-        | "meta/schedule/delete" => {
-            json!({"schedule_id":string(),"revision":number(),"phase":string()})
-        }
-        "meta/delivery/history" => json!({"deliveries":list()}),
-        "meta/gating/audit" => json!({"entries":list(),"next_cursor":cursor()}),
-        "meta/gating/decide" => json!({"outcome":string(),"next_pending_id":cursor()}),
-        "meta/console/audit" => {
-            json!({"records":list(),"next_after_seq":number(),"has_more":{"type":"boolean"}})
-        }
-        "meta/workgraph/list" | "meta/workgraph/snapshot" | "meta/workgraph/ready" => json!({
-            "items":list(),"edges":list(),"attention":list(),"total_items":number(),"truncated":{"type":"boolean"},
-            "next_cursor":cursor(),"anchor_event_seq":number(),"changed_since_anchor":{"type":"boolean"}
-        }),
-        "meta/workgraph/events" | "meta/mob_events/query" => {
-            json!({"events":list(),"next_after_seq":number()})
-        }
-        "meta/workgraph/orders/list" | "meta/workgraph/orders/pending" => {
-            json!({"orders":list(),"next_cursor":cursor()})
-        }
-        "meta/memory/panel/records" | "meta/memory/panel/quarantine" => {
-            json!({"records":list(),"next_cursor":cursor()})
-        }
-        "meta/agent_memory/recall" => json!({"records":list()}),
-        "meta/agent_memory/remember" => json!({"memory_id":string(),"record_id":cursor()}),
-        "meta/memory/panel/record" => {
-            json!({"realm":string(),"record":object(),"chain":list(),"injections":list()})
-        }
-        "meta/memory/panel/overview" => json!({"realms":{"type":"array"},"floors":object()}),
-        "meta/memory/panel/dreams" | "meta/memory/panel/dream_runs" => json!({"runs":list()}),
-        "meta/memory/panel/audit_verdicts" => json!({"verdicts":list()}),
-        "meta/memory/panel/proposals" => json!({"proposals":list()}),
-        "meta/memory/panel/injections" => json!({"injections":list()}),
-        "meta/memory/panel/harvests" => json!({"harvests":list()}),
-        _ if method.starts_with("meta/workgraph/") => json!({"item":object()}),
-        _ => return json!({"description":format!("Console result for {method}.")}),
-    };
-    json!({"type":"object","properties":properties})
-}
-
-pub(super) fn output_schema(method: &str) -> Arc<JsonObject> {
-    let result = result_schema(method);
-    let mut schema = JsonObject::new();
-    schema.insert("type".to_string(), json!("object"));
-    schema.insert("properties".to_string(), json!({
-        "result":result,
-        "error":{"type":"object","properties":{"code":{"type":"integer"},"message":{"type":"string"},"data":{}},"required":["code","message"]}
-    }));
-    schema.insert(
-        "oneOf".to_string(),
-        json!([{"required":["result"]},{"required":["error"]}]),
-    );
-    Arc::new(schema)
 }
 
 pub(super) struct Page {

@@ -21,6 +21,7 @@
 mod areas;
 mod attachments;
 mod catalog;
+mod output;
 mod page;
 
 #[cfg(test)]
@@ -358,7 +359,7 @@ impl DoorTool {
         // tool and fail closed if a domain ever supplies an invalid schema.
         let validator = jsonschema::Validator::new(&Value::Object(schema.clone())).ok();
         let mut descriptor = Tool::new(name, description, schema)
-            .with_raw_output_schema(page::output_schema(method));
+            .with_raw_output_schema(output::output_schema(method));
         if !changes {
             descriptor = descriptor.with_annotations(ToolAnnotations::new().read_only(true));
         } else if method == SEND_METHOD {

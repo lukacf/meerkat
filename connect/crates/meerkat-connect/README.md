@@ -29,50 +29,49 @@ the same dispatcher chain. It exposes `list_integration_recipes` and
 public inventory. They cannot inspect private accounts, install anything
 or promise a member access. Offer this inventory only to members who need it.
 
-### Offer an already connected read operation
+### Install a scoped read in a session
 
-Implement [PreparedRead](../meerkat-toolkit/src/embedded.rs) on a trusted
-adapter bound to one account, operation and resource. Give the dispatcher
-a small shortlist for one session. The model can see these scope aliases.
-Use Core's existing search and load tools for deferred operations first.
+Use a `PreparedRead` when the host can already supply one operation on one
+resource. Its adapter owns the account, live binding revision, caller checks
+and final data access. Pin the revision again at the point of use.
 
 ```rust
 use meerkat_connect::embedded::{EmbeddedConnect, PreparedRead, RegistrationError};
-use meerkat_core::{AgentToolDispatcher, SessionId};
+use meerkat_core::{SessionId, service::SessionBuildOptions};
 use std::sync::Arc;
 
-fn member_tools(
+fn install_history(
     session: SessionId,
+    build: &mut SessionBuildOptions,
     history: Arc<dyn PreparedRead>,
-) -> Result<Arc<dyn AgentToolDispatcher>, RegistrationError> {
-    let tools = EmbeddedConnect::new(session, "messages.history", "launch", history)?;
-    Ok(Arc::new(tools))
+) -> Result<(), RegistrationError> {
+    EmbeddedConnect::new(session, "messages.history", "launch", history)?.install(build)
 }
 ```
 
-1. Attach the dispatcher to the member's build. For an existing host tool
-   chain use Core's dynamic composite. Reserve the named operation and the
-   two control names in that chain to avoid collisions.
-2. The agent calls `tools_request` with
-   `{"operation":"messages.history","resource":"launch"}`. It gets a
-   request ID, the tool name and `staged`. The same scope and binding
-   revision return the same ID.
-3. At the next catalog poll the dispatcher publishes the named tool.
-   `tools_status` takes `{"request_id":"…"}`. A `published` result describes
-   this dispatcher. Core still applies member filters and policy.
-4. The agent calls the named operation with its business arguments. The
-   host checks the trusted session and policy again. Pin the exact revision
-   at the adapter's read boundary. Invalidate it on revocation, account
-   change or replacement, even if the schema stays identical.
+This is a required read. Use a read plan below for optional access.
+Install once per session build before Core composes the catalog. The
+adapter supplies a stable name and schema. A changed or withdrawn revision
+closes that binding even if the model saw the old tool in its prompt.
+Reserve distinct tool names across the host, including other dispatchers.
+Keep each granted name bound to one account, resource, operation and purpose
+for as long as any session, decision or grant can refer to it.
 
-Projection is session-local. Rebuild from current host authority after
-restart. The request never runs a helper, acquires a credential, installs
-software or authorizes a write. For setup requiring an operator or an
-installation, retain the existing setup owner and its durable receipts.
+### Who decides what
 
-See the [Core session test](../meerkat-toolkit/tests/embedded_acquisition.rs)
-and the [Meta roster test](tests/mobkit_setup_member/embedded.rs) for
-working host composition and scripted model calls.
+| Fact | Owner |
+| --- | --- |
+| Requested team, member and service requirements | Forge's portable declaration |
+| Deployed roster, member and session | Meta's runtime |
+| Scoped operation, tool definition and live data binding | Destination adapter |
+| Catalog visibility, held decisions, grants, expiry, revocation and call admission | Core |
+| Configured MCP startup and transport | Core factory and MCP router |
+| Selected artifact bytes and generation | Destination team selector |
+
+Connect maps declared operations to trusted adapters and passes gated names
+to Core in the same build. A selected artifact, recovered transcript or
+available provider never serves as approval. An operator can withdraw a
+record at the provider independently of revoking a grant in Core.
 
 ### Ask for a read on an existing MCP connection
 
@@ -80,7 +79,7 @@ If Core already makes the tool available, use it directly, including through
 deferred discovery. When the host has mounted a provider but gates the
 server, it can offer `request_connected_read` to a session allowed to submit
 durable decisions. A request writes a proposal. A strictly read-only team
-can still use the session-local proposals described above.
+needs the host to handle requests outside its read-only turn.
 
 1. Choose a provider operation whose **entire input space** is confined to
    the intended account and resource. Only the host can mark it read-only.
@@ -106,59 +105,30 @@ The [stdio test](tests/connected_read.rs) starts a local fixture, asks for
 one read, approves it through Core, checks the single server call and revokes
 the grant. It also tests an ungated server and a stale router snapshot.
 
-### Start a local read provider on demand
+### Request a configured server before it starts
 
-Enable `mcp-host` with default features disabled for a standalone Core
-session that needs one pre-reviewed local program. Connect runs inside
-the host. The only child is the selected stdio provider. Configure
-Core's grant decision host before preparing the session bindings.
+For a stable operation the host has already reviewed and configured,
+use `McpReadRequests::configured(&bindings, reads)?`. Configure the same
+server on the build and gate it with `GrantGatedTools::with_mcp_server`.
+The host must know the operation and its entire argument scope before
+making this mapping. Never use this constructor to bypass a failed check
+of a live catalog.
 
-Supply the exact executable, raw operation, published name, expected
-input schema and read scope from a trusted host catalog. Review the
-program and its entire input space up front. Keep the executable and its
-dependencies immutable. The tool grant approves use of the named operation.
-It cannot approve installing software, selecting an account or trusting
-a new implementation under an old name.
+Connect translates the chosen operation and resource to Core's
+`ToolGrantTarget::McpServer` with one published tool name. The ordinary
+`request_tool_grant` tool accepts names and families. A bare name would lose
+the server constraint. The scoped request uses Core's same
+`SessionToolGrants::request_grant` and returns its decision phase and IDs.
+Core decides whether to join a pending request.
 
-```rust,ignore
-use meerkat_connect::on_demand::OnDemandRead;
-
-// Use the same machine and bindings as build.runtime_build_mode.
-let provider = OnDemandRead::new(
-    machine.clone(), &bindings, tickets_read, "today", server_config, schema,
-)?;
-let factory = provider.install(fresh_factory, &mut build)?;
-let mut agent = factory.build_agent(build, &config).await?;
-```
-
-Use a dedicated factory with the appropriate stdio isolation policy,
-no other MCP hooks, no other external tools and no configured servers.
-The host supplies an absolute executable path, explicit
-`McpAccountDeclaration::NoAccount`, no connector and no environment
-entries. Existing access restrictions must already allow the operation.
-The helper narrows them and adds the server gate to the build. A governed
-host must use its own native attachment controls.
-
-1. The agent calls `request_connected_read` with only the operation and
-   resource. Core records the decision. Asking again returns the original
-   request ID with `already_requested`. This is a historical receipt.
-2. The operator decides through Core. After its decision executor issues
-   the exact grant, call `provider.activate(&decision_id, timeout).await`
-   **between turns** using the host's decision record. It verifies the
-   grant, starts the provider through the session router, and checks the
-   actual published operation and schema. This never performs a read.
-3. On success, continue the agent. Core applies policy and visibility
-   on the next turn and checks the grant at each named call. Revocation
-   closes access. To stop the provider, call `provider.close().await`
-   before dropping the agent and check the result.
-4. Each construction permits one submission and one startup. If a write
-   is uncertain, look up the original decision. If activation is cancelled,
-   collect the shutdown result with `close()`. Reconcile an unsettled
-   shutdown with the host before any replacement. Retire old decisions
-   and grants before reusing the server identity.
+A configured server left unattached at build time starts under a live grant
+at the **next build**. For an already attached server, Core can update
+access at a turn boundary. Connect never starts a process or changes a live
+attachment. A host using governed live attachments keeps its own existing
+attachment path.
 
 Run the [local provider tests](tests/connected_read.rs) with
-`./scripts/repo-cargo test --locked -p meerkat-connect --no-default-features --features mcp-host --test connected_read`.
+`./scripts/repo-cargo test --locked -p meerkat-connect --no-default-features --features setup --test connected_read`.
 They need Python 3 at `/usr/bin/python3` or an absolute `CONNECT_FIXTURE_PYTHON`.
 The fixture uses an explicitly trusted test host and a scripted model.
 
@@ -180,25 +150,15 @@ This resolver supports reads only.
 - For `needs`, return a live approved adapter from `required`. Its named
   tool is available from the first catalog, subject to Core filters.
 - For `may_request`, supply an eligible adapter from `operator_reviewed`.
-  The member gets a `pending_review` ID on request. Keep the dispatcher in
-  an `Arc` so the host can read `pending_reviews()` without consuming them.
-- Route each pending request to the application’s review owner. Correlate
-  the ID with the original session, requester, operation, resource, purpose
-  and run. An absent requester means the host must establish eligibility
-  by its own policy. The request carries no approval.
-- After the owner records a decision, call `settle_review` with the original
-  item and `ReviewDecision::Deny` or `ReviewDecision::Approve { revision }`.
-  Use the actual adapter generation. A false result leaves the current
-  state unchanged. A successful approval stages visibility for the next
-  catalog poll. A denial remains terminal for this scope in this dispatcher.
+  Install the result with `reads.install(build)?` just as for required reads.
+  The install extends Core's `grant_gated_tools` with the optional tool names.
+  Configure Core's grant host for any session that accepts requests.
+  When permitted by policy, a member uses Core's `request_tool_grant` by
+  name. On a strictly read-only turn the operator can use the host's
+  grant surface. The named tool stays gated until a live grant covers it.
 
-By default the request list is local to this dispatcher. No separate worker or
-automatic wake is installed. The application must arrange the next turn.
-A rebuild discards pending projections and the new dispatcher rejects an
-old acknowledgment. Durable reviews and recovery remain with the host.
-
-[Example declaration](../meerkat-toolkit/tests/data/launch-brief.json) ·
-[Host and decision tests](../meerkat-toolkit/tests/embedded_catalog.rs)
+On resume, resolve the same plan again. Core recovers decisions and grants.
+Connect stores no local proposal journal or approval result.
 
 ### Supply a host-owned record
 
@@ -250,30 +210,7 @@ revision when replacing data or authority. Use a custom `PreparedRead` for
 a live query against a changing service.
 
 The [portable team test](tests/mobkit_setup_member/portable_team.rs) supplies
-both records, restarts Meta, settles a fresh review and withdraws the document.
-
-### Recover delayed decisions
-
-A host can opt into persistence on a freshly resolved plan. Pass an approved
-`Arc<dyn ToolkitStore>`, realm and stable generation UUID to
-`leaf.with_review_store(store, realm, generation).await`. On restart reopen
-the same store with `SqliteStore::open_existing`, rebuild the leaf from
-current policy and use the same generation. Fence earlier builds and rotate
-the generation when the deployment, session incarnation, principal, policy
-or account changes. Use a new generation to replace a settled request.
-
-With this option `tools_request` writes a proposal before returning an ID.
-Core classifies it as mutating, so a read-only profile cannot use that path.
-The business operation and status query remain reads. The host verifies
-the operator's decision and calls
-`leaf.settle_persisted_review(&pending, decision).await`. Concurrent
-decisions compete for a single commit. Reopen and reconcile an uncertain
-write before taking any further action. The stored receipt never starts an
-operation or schedules a turn. An approved adapter must still match the
-recorded revision and pass a fresh catalog poll and live authority checks.
-
-See the [SQLite recovery tests](../meerkat-toolkit/tests/embedded_recovery.rs)
-for approval races and recovery after closing all handles.
+both records and checks that a restart cannot grant optional access.
 
 ### Run a portable team on Meta
 
@@ -286,7 +223,7 @@ exported by Forge. No Python process participates in the running team.
    This includes instructions, provider and model choices. Load the same
    artifact on restart. Project name matching alone cannot validate it.
 2. Parse the original bytes for the approved project. Supply destination
-   adapters and a review observer for teams declaring reads. A team without
+   adapters for teams declaring reads. A team without
    reads can use `team.into_meta_builder(None)?`.
 3. Complete the returned Meta builder with the host's model provider,
    continuity and module configuration. Send the first message to the
@@ -296,14 +233,14 @@ exported by Forge. No Python process participates in the running team.
 use meerkat_connect::portable::{PortableTeam, host::HostReads};
 
 let team = PortableTeam::parse("launch-brief", approved_bytes)?;
-let reads = HostReads::new(resolver, observe);
+let reads = HostReads::new(resolver);
 let (builder, entrypoint) = team.into_meta_builder(Some(reads))?;
 ```
 
 The builder installs a fixed roster, symmetric peer links and the session
 hook. Keep those settings in place. The hook checks the runtime-assigned
 member, profile and realm at each build. A missing required operation stops
-that member's build. The observer gets a weak reference to each dispatcher.
+that member's build.
 Hosts composing their own hook chain can install `ReadPlanHook` directly.
 
 The [two-member test](tests/mobkit_setup_member/paired.rs) starts the
@@ -314,9 +251,8 @@ calendar. Each sees only its own read tool.
 The [portable team test](tests/mobkit_setup_member/portable_team.rs) runs
 the single-member [example](tests/fixtures/portable/team.json) twice with
 Meta continuity and a scripted provider. Its strictly read-only profile
-uses session-local proposals. A restored member must request a fresh review.
-For hosts whose member policy allows persistent proposal writes, see the
-[durable hook test](tests/mobkit_setup_member/read_plan.rs).
+can read required data on both boots. Core refuses the optional read
+without a grant, including when the member guesses its name.
 
 ### Select a version and recover it after restart
 

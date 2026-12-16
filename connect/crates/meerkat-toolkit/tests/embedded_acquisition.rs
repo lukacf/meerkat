@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use async_trait::async_trait;
 use meerkat::{AgentBuildConfig, AgentFactory, DynAgent};
 use meerkat_core::lifecycle::{RuntimeExecutionKind, run_primitive::ProviderParamsOverride};
+use meerkat_core::service::SessionBuildOptions;
 use meerkat_core::{
     AgentError, AgentLlmClient, AssistantBlock, Config, LlmStreamResult, Message, Provider,
     RunResult, RuntimeBuildMode, SessionId, StopReason, ToolAccessConstraint, ToolAccessPolicy,
@@ -125,25 +126,17 @@ async fn agent(
     respond: impl Fn(usize, &[Message], &[Arc<ToolDef>]) -> AssistantBlock + Send + Sync + 'static,
 ) -> DynAgent {
     let connect = EmbeddedConnect::new(session.clone(), "history", "launch", account).unwrap();
-    agent_with_tools(
-        factory,
-        machine,
-        session,
-        policy,
-        Arc::new(connect),
-        respond,
-    )
-    .await
-}
-
-async fn agent_with_tools(
-    factory: &AgentFactory,
-    machine: &MeerkatMachine,
-    session: SessionId,
-    policy: ToolAccessPolicy,
-    connect: Arc<EmbeddedConnect>,
-    respond: impl Fn(usize, &[Message], &[Arc<ToolDef>]) -> AssistantBlock + Send + Sync + 'static,
-) -> DynAgent {
+    let mut options = SessionBuildOptions::default();
+    connect.install(&mut options).unwrap();
+    assert!(
+        options
+            .host_tools
+            .as_ref()
+            .unwrap()
+            .tool_catalog_capabilities()
+            .exact_catalog
+    );
+    assert!(options.grant_gated_tools.is_none());
     let bindings = machine.prepare_bindings(session).await.unwrap();
     let build = AgentBuildConfig {
         runtime_build_mode: RuntimeBuildMode::SessionOwned(bindings),
@@ -151,7 +144,8 @@ async fn agent_with_tools(
             step: AtomicUsize::new(0),
             respond,
         })),
-        external_tools: Some(connect),
+        host_tools: options.host_tools,
+        grant_gated_tools: options.grant_gated_tools,
         override_builtins: ToolCategoryOverride::Disable,
         override_shell: ToolCategoryOverride::Disable,
         tool_access_policy: Some(policy),
@@ -179,14 +173,6 @@ fn call(id: &str, name: &str, args: Value) -> AssistantBlock {
     }
 }
 
-fn request() -> AssistantBlock {
-    call(
-        "acquire",
-        "tools_request",
-        json!({"operation": "history", "resource": "launch"}),
-    )
-}
-
 fn answer(text: &str) -> AssistantBlock {
     AssistantBlock::Text {
         text: text.into(),
@@ -212,7 +198,6 @@ fn success(messages: &[Message], id: &str) -> Value {
 
 fn check_history_visibility(agent: &DynAgent, expected: ToolCatalogVisibility) {
     let catalog = agent.tool_catalog_view().unwrap();
-    assert!(catalog.exact_catalog);
     let entry = catalog
         .entries
         .iter()
@@ -239,33 +224,24 @@ async fn a_preconnected_read_is_scoped_to_one_session_and_rechecked_at_dispatch(
             let history = tools.iter().find(|tool| tool.name == HISTORY);
             match step {
                 0 => {
-                    assert!(tools.iter().any(|tool| tool.name == "tools_request"));
-                    assert!(history.is_none());
-                    request()
-                }
-                1 => {
-                    let receipt = success(messages, "acquire");
-                    assert_eq!(receipt["status"], "staged");
-                    assert_eq!(receipt["tool"], HISTORY);
-                    assert!(receipt["request_id"].is_string());
                     assert_eq!(
                         history.unwrap().input_schema,
                         owner.definition().input_schema
                     );
                     call("read", HISTORY, json!({"limit": 1}))
                 }
-                2 => {
+                1 => {
                     let data = success(messages, "read");
                     answer(data["message"].as_str().unwrap())
                 }
-                3 => {
+                2 => {
                     // Revoke *after* the next prompt was formed, while its advertised
                     // schema is still available to the model.
                     assert!(history.is_some());
                     owner.revoked.store(true, Ordering::SeqCst);
                     call("stale", HISTORY, json!({"limit": 1}))
                 }
-                4 => {
+                3 => {
                     assert!(result(messages, "stale").is_error);
                     assert!(history.is_none());
                     answer("Revoked")
@@ -279,36 +255,23 @@ async fn a_preconnected_read_is_scoped_to_one_session_and_rechecked_at_dispatch(
     let run = turn(&mut reader, "When do we launch?").await;
     assert_eq!(run.session_id, account.reader);
     assert_eq!(run.text, "Launch on Friday");
-    assert_eq!((run.turns, run.tool_calls), (3, 2));
+    assert_eq!((run.turns, run.tool_calls), (2, 1));
     assert_eq!(account.reads.load(Ordering::SeqCst), 1);
     check_history_visibility(&reader, ToolCatalogVisibility::Visible);
 
-    // Even a sibling that knows both the request ID and the name cannot
-    // inspect the reader's projection or execute the operation.
-    let receipt = success(reader.session().messages(), "acquire");
+    // Offering the same definition to another session does not authorize
+    // the new caller against the account's live policy.
     let mut sibling = agent(
         &factory,
         &machine,
         SessionId::new(),
         ToolAccessPolicy::ReadOnly,
         account.clone(),
-        move |step, messages, tools| {
-            assert!(!tools.iter().any(|tool| tool.name == HISTORY));
+        |step, messages, tools| {
+            assert!(tools.iter().any(|tool| tool.name == HISTORY));
             match step {
-                0 => call(
-                    "inspect",
-                    "tools_status",
-                    json!({"request_id": receipt["request_id"]}),
-                ),
+                0 => call("guess", HISTORY, json!({"limit": 1})),
                 1 => {
-                    assert!(result(messages, "inspect").is_error);
-                    request()
-                }
-                2 => {
-                    assert!(result(messages, "acquire").is_error);
-                    call("guess", HISTORY, json!({"limit": 1}))
-                }
-                3 => {
                     assert!(result(messages, "guess").is_error);
                     answer("Denied")
                 }
@@ -328,7 +291,7 @@ async fn a_preconnected_read_is_scoped_to_one_session_and_rechecked_at_dispatch(
 }
 
 #[tokio::test]
-async fn a_published_operation_remains_hidden_when_the_session_excludes_it() {
+async fn a_required_operation_remains_hidden_when_the_session_excludes_it() {
     let temp = tempfile::tempdir().unwrap();
     let factory = AgentFactory::new(temp.path());
     let machine = MeerkatMachine::ephemeral();
@@ -346,23 +309,8 @@ async fn a_published_operation_remains_hidden_when_the_session_excludes_it() {
         |step, messages, tools| {
             assert!(!tools.iter().any(|tool| tool.name == HISTORY));
             match step {
-                0 => request(),
+                0 => call("filtered", HISTORY, json!({"limit": 1})),
                 1 => {
-                    let receipt = success(messages, "acquire");
-                    assert_eq!(receipt["status"], "staged");
-                    call(
-                        "inspect",
-                        "tools_status",
-                        json!({"request_id": receipt["request_id"]}),
-                    )
-                }
-                2 => {
-                    // The dispatcher reports publication only. The host's
-                    // final model-facing filter still governs the name.
-                    assert_eq!(success(messages, "inspect")["status"], "published");
-                    call("filtered", HISTORY, json!({"limit": 1}))
-                }
-                3 => {
                     assert!(result(messages, "filtered").is_error);
                     answer("Filtered")
                 }
@@ -375,90 +323,4 @@ async fn a_published_operation_remains_hidden_when_the_session_excludes_it() {
     assert_eq!(run.text, "Filtered");
     check_history_visibility(&reader, ToolCatalogVisibility::Hidden);
     assert_eq!(account.reads.load(Ordering::SeqCst), 0);
-}
-
-#[tokio::test]
-async fn a_reviewed_request_continues_in_the_same_live_agent() {
-    use meerkat_toolkit::embedded::{ReadIntent, ReadResolver, ReviewDecision};
-    struct Registry(Arc<Account>);
-    impl ReadResolver for Registry {
-        fn required(&self, _: ReadIntent<'_>) -> Option<Arc<dyn PreparedRead>> {
-            None
-        }
-
-        fn operator_reviewed(&self, intent: ReadIntent<'_>) -> Option<Arc<dyn PreparedRead>> {
-            assert_eq!(intent.session, &self.0.reader);
-            assert_eq!(intent.purpose.as_str(), "weekly-summary");
-            assert_eq!(intent.access.operation.as_str(), "messages.history");
-            assert_eq!(intent.access.resource.as_str(), "launch-channel");
-            Some(self.0.clone())
-        }
-    }
-
-    let session = SessionId::new();
-    let account = Account::for_reader(&session);
-    let mut plan: Value = serde_json::from_slice(include_bytes!("data/launch-brief.json")).unwrap();
-    let mut scope = plan["needs"][0].take();
-    scope["review"] = json!("operator");
-    plan["needs"] = json!([]);
-    plan["may_request"] = json!([scope]);
-    let tools = Arc::new(
-        EmbeddedConnect::from_requirements(
-            session.clone(),
-            "launch-brief",
-            "researcher:main",
-            &serde_json::to_vec(&plan).unwrap(),
-            &Registry(account.clone()),
-        )
-        .unwrap()
-        .unwrap(),
-    );
-    let temp = tempfile::tempdir().unwrap();
-    let factory = AgentFactory::new(temp.path());
-    let machine = MeerkatMachine::ephemeral();
-    let mut reader = agent_with_tools(
-        &factory,
-        &machine,
-        session.clone(),
-        ToolAccessPolicy::ReadOnly,
-        tools.clone(),
-        |step, messages, tools| {
-            let visible = tools.iter().any(|tool| tool.name == HISTORY);
-            match step {
-                0 => {
-                    assert!(!visible);
-                    call(
-                        "review",
-                        "tools_request",
-                        json!({"operation":"messages.history","resource":"launch-channel"}),
-                    )
-                }
-                1 => {
-                    assert!(!visible);
-                    assert_eq!(success(messages, "review")["status"], "pending_review");
-                    answer("Waiting for review")
-                }
-                2 => {
-                    assert!(visible);
-                    call("approved", HISTORY, json!({"limit":1}))
-                }
-                3 => answer(success(messages, "approved")["message"].as_str().unwrap()),
-                _ => panic!("unexpected model call"),
-            }
-        },
-    )
-    .await;
-    assert_eq!(
-        turn(&mut reader, "Read the launch channel").await.text,
-        "Waiting for review"
-    );
-    assert_eq!(account.reads.load(Ordering::SeqCst), 0);
-    let [pending] = tools.pending_reviews().try_into().unwrap();
-    assert!(pending.run_id.is_some() && pending.round.is_some());
-    assert_eq!(pending.session, session);
-    assert!(tools.settle_review(&pending, ReviewDecision::Approve { revision: 7 }));
-    let result = turn(&mut reader, "Continue").await;
-    assert_eq!(result.session_id, session);
-    assert_eq!(result.text, "Launch on Friday");
-    assert_eq!(account.reads.load(Ordering::SeqCst), 1);
 }

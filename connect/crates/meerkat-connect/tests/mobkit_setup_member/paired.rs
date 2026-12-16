@@ -115,7 +115,7 @@ async fn paired_team_wires_peers_without_sharing_their_reads() {
     let team =
         PortableTeam::parse(PROJECT, include_bytes!("../fixtures/portable/paired.json")).unwrap();
     let model = Arc::new(Model::default());
-    let reads = HostReads::new(Arc::new(destination()), |_, _, _| {});
+    let reads = HostReads::new(Arc::new(destination()));
     let (builder, entry) = team.into_meta_builder(Some(reads)).unwrap();
     assert_eq!(entry.as_str(), RESEARCH);
     let directory = tempfile::tempdir().unwrap();

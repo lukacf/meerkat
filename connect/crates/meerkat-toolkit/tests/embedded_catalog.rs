@@ -3,10 +3,12 @@
 use async_trait::async_trait;
 use meerkat_core::{
     AgentToolDispatcher, SessionId, ToolCallView, ToolCatalogCapabilities, ToolCatalogEntry,
-    ToolDef, ToolDispatchContext, ToolDispatchOutcome, ToolError, ToolGatewayBuilder,
-    ToolProvenance, ToolSourceKind,
+    ToolDef, ToolDispatchContext, ToolDispatchOutcome, ToolError, ToolProvenance, ToolSourceKind,
+    service::SessionBuildOptions, tool_grant::GrantGatedTools,
 };
-use meerkat_toolkit::embedded::{EmbeddedConnect, PreparedRead, ReviewDecision};
+use meerkat_toolkit::embedded::{
+    EmbeddedConnect, Id, PreparedRead, RegistrationError, ServiceAccess,
+};
 use serde_json::{Value, json, value::RawValue};
 use std::sync::{
     Arc,
@@ -54,8 +56,8 @@ fn refuses_ambiguous_and_reserved_names() {
     for name in [
         "",
         "a b",
-        "tools_request",
-        "tools_status",
+        "request_tool_grant",
+        "request_connected_read",
         "tool_catalog_load",
         "tool_catalog_search",
     ] {
@@ -64,53 +66,77 @@ fn refuses_ambiguous_and_reserved_names() {
     }
 }
 
+#[test]
+fn registering_a_shortlist_requires_distinct_names_scopes_and_live_bindings() {
+    let read = |resource: &str, name: &'static str, revision| {
+        let access = ServiceAccess {
+            operation: Id::new("messages.history").unwrap(),
+            resource: Id::new(resource).unwrap(),
+        };
+        let adapter: Arc<dyn PreparedRead> = Arc::new(Source(name, AtomicU64::new(revision)));
+        (access, adapter)
+    };
+    let bind = |second| {
+        EmbeddedConnect::from_operations(
+            SessionId::new(),
+            [read("launch", "launch_history", 1), second],
+        )
+    };
+    assert!(matches!(
+        bind(read("archive", "archive_history", 0)),
+        Err(RegistrationError::UnavailableRead)
+    ));
+    for ambiguous in [
+        read("archive", "launch_history", 2),
+        read("launch", "archive_history", 2),
+    ] {
+        assert!(matches!(
+            bind(ambiguous),
+            Err(RegistrationError::InvalidCatalog)
+        ));
+    }
+    let build = install(bind(read("archive", "archive_history", 2)).unwrap());
+    assert!(build.grant_gated_tools.is_none());
+    let tools = build.host_tools.unwrap();
+    assert_eq!(tools.execution_binding_epoch("launch_history"), 1);
+    assert_eq!(tools.execution_binding_epoch("archive_history"), 2);
+}
+
+fn install(connect: EmbeddedConnect) -> SessionBuildOptions {
+    let mut build = SessionBuildOptions::default();
+    connect.install(&mut build).unwrap();
+    build
+}
+
 #[tokio::test]
-async fn only_a_new_request_after_rotation_publishes_the_new_revision() {
+async fn only_a_fresh_binding_can_use_a_rotated_account() {
     let session = SessionId::new();
     let owner = Arc::new(Source("history", 1.into()));
-    let leaf = EmbeddedConnect::new(session.clone(), "read", "launch", owner.clone()).unwrap();
-    let context = ToolDispatchContext::default().with_runtime_identity(session, None);
-    let scope =
-        RawValue::from_string(json!({"operation":"read","resource":"launch"}).to_string()).unwrap();
-    let request = call("tools_request", &scope);
+    let bind = || EmbeddedConnect::new(session.clone(), "read", "launch", owner.clone());
+    let context = ToolDispatchContext::default().with_runtime_identity(session.clone(), None);
+    let build = install(bind().unwrap());
+    assert!(build.grant_gated_tools.is_none());
+    let leaf = build.host_tools.unwrap();
     let read = call("history", RawValue::NULL);
-    assert!(leaf.dispatch(request).await.is_err());
-    for invalid in [
-        json!({"operation":"read","resource":"other"}),
-        json!({"operation":"read","resource":"launch","approved":true}),
-    ] {
-        let args = RawValue::from_string(invalid.to_string()).unwrap();
-        assert!(
-            leaf.dispatch_with_context(call("tools_request", &args), &context)
-                .await
-                .is_err()
-        );
-    }
-    let acquire = || async {
-        let outcome = leaf.dispatch_with_context(request, &context).await.unwrap();
-        serde_json::from_str::<Value>(&outcome.result.text_content()).unwrap()
-    };
-    let (first, retry) = tokio::join!(acquire(), acquire());
-    assert_eq!(first, retry);
-    assert_eq!(first["status"], "staged");
-    assert!(leaf.dispatch_with_context(read, &context).await.is_err());
-    leaf.poll_external_updates().await;
+    assert!(leaf.dispatch(read).await.is_err());
     assert_eq!(leaf.execution_binding_epoch("history"), 1);
-    assert_eq!(acquire().await["request_id"], first["request_id"]);
     assert!(leaf.dispatch_with_context(read, &context).await.is_ok());
-    owner.1.store(2, Ordering::SeqCst);
+    owner.1.store(0, Ordering::SeqCst);
+    assert!(matches!(bind(), Err(RegistrationError::UnavailableRead)));
+    assert!(leaf.tools().is_empty());
     assert!(leaf.dispatch_with_context(read, &context).await.is_err());
-    let old = RawValue::from_string(json!({"request_id":first["request_id"]}).to_string()).unwrap();
-    assert!(
-        leaf.dispatch_with_context(call("tools_status", &old), &context)
-            .await
-            .is_err()
-    );
-    let second = acquire().await;
-    assert_ne!(first["request_id"], second["request_id"]);
-    assert_eq!(second["status"], "staged");
+    owner.1.store(2, Ordering::SeqCst);
     leaf.poll_external_updates().await;
-    assert_eq!(leaf.execution_binding_epoch("history"), 2);
+    assert!(leaf.tools().is_empty());
+    assert!(leaf.dispatch_with_context(read, &context).await.is_err());
+    assert_eq!(leaf.execution_binding_epoch("history"), 0);
+    let fresh = install(bind().unwrap()).host_tools.unwrap();
+    assert_eq!(fresh.execution_binding_epoch("history"), 2);
+    let result = fresh.dispatch_with_context(read, &context).await.unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&result.result.text_content()).unwrap(),
+        json!({"revision":2})
+    );
 }
 
 struct Deferred;
@@ -142,14 +168,16 @@ impl AgentToolDispatcher for Deferred {
 fn composing_connect_preserves_a_siblings_deferred_tools() {
     let owner = Arc::new(Source("history", 1.into()));
     let leaf = EmbeddedConnect::new(SessionId::new(), "read", "launch", owner).unwrap();
-    let gateway = ToolGatewayBuilder::new()
-        .add_dispatcher(Arc::new(Deferred))
-        .add_dispatcher(Arc::new(leaf))
-        .build()
-        .unwrap();
+    let mut build = SessionBuildOptions {
+        host_tools: Some(Arc::new(Deferred)),
+        ..Default::default()
+    };
+    leaf.install(&mut build).unwrap();
+    let gateway = build.host_tools.unwrap();
     let catalog = gateway.tool_catalog_capabilities();
     assert!(catalog.exact_catalog && catalog.may_require_catalog_control_plane);
     let combined = gateway.tool_catalog();
+    assert!(combined.iter().any(|entry| entry.tool.name == "history"));
     assert_eq!(
         combined
             .iter()
@@ -166,7 +194,7 @@ const PLAN: &[u8] = include_bytes!("data/launch-brief.json");
 const MEMBER: &str = "researcher:main";
 
 struct Host {
-    approved: Arc<Source>,
+    document: Arc<Source>,
 }
 
 impl meerkat_toolkit::embedded::ReadResolver for Host {
@@ -195,7 +223,7 @@ impl meerkat_toolkit::embedded::ReadResolver for Host {
             && intent.access.resource.as_str() == "project-documents"
             && intent.purpose.as_str() == "decision-context"
         {
-            Some(self.approved.clone())
+            Some(self.document.clone())
         } else {
             None
         }
@@ -203,95 +231,31 @@ impl meerkat_toolkit::embedded::ReadResolver for Host {
 }
 
 #[tokio::test]
-async fn host_projects_needs_but_requires_operator_authority_for_later_reads() {
+async fn only_the_reviewed_operation_is_added_to_the_core_gate() {
     let session = SessionId::new();
     let host = Host {
-        approved: Arc::new(Source("project_document", 0.into())),
+        document: Arc::new(Source("project_document", 5.into())),
     };
-    let leaf =
+    let connect =
         EmbeddedConnect::from_requirements(session.clone(), "launch-brief", MEMBER, PLAN, &host)
             .unwrap()
             .unwrap();
+    let build = install(connect);
+    assert_eq!(
+        build.grant_gated_tools,
+        Some(GrantGatedTools::default().with_tool("project_document"))
+    );
+    let leaf = build.host_tools.unwrap();
+    let mut names = leaf
+        .tools()
+        .iter()
+        .map(|tool| tool.name.to_string())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, ["channel_history", "project_document"]);
     let context = ToolDispatchContext::default().with_runtime_identity(session, None);
-    let visible = |name: &str| leaf.tools().iter().any(|def| def.name.as_str() == name);
-    assert!(visible("channel_history"));
-    assert!(!visible("project_document"));
     let read = call("channel_history", RawValue::NULL);
     assert!(leaf.dispatch_with_context(read, &context).await.is_ok());
-    let scope = RawValue::from_string(
-        json!({"operation":"documents.read","resource":"project-documents"}).to_string(),
-    )
-    .unwrap();
-    let request = call("tools_request", &scope);
-    let issue = || async {
-        let result = leaf.dispatch_with_context(request, &context).await.unwrap();
-        serde_json::from_str::<Value>(&result.result.text_content()).unwrap()
-    };
-    let response = issue().await;
-    assert_eq!(response["status"], "pending_review");
-    assert!(response.get("tool").is_none());
-    assert_eq!(response, issue().await);
-    let [pending] = leaf.pending_reviews().try_into().unwrap();
-    let principal = meerkat_core::PrincipalRef::in_domain(
-        meerkat_core::PrincipalKind::Human,
-        "another",
-        meerkat_core::TrustDomainId::new("oidc-issuer:https://issuer.example").unwrap(),
-    )
-    .unwrap();
-    let other = context
-        .clone()
-        .with_requester(Some(meerkat_core::TurnRequester::direct(principal)));
-    assert!(leaf.dispatch_with_context(request, &other).await.is_err());
-    assert_eq!(pending.purpose.as_str(), "decision-context");
-    assert_eq!(response["request_id"], pending.request_id.to_string());
-    let args = RawValue::from_string(json!({"request_id":pending.request_id}).to_string()).unwrap();
-    let status = || async {
-        let result = leaf
-            .dispatch_with_context(call("tools_status", &args), &context)
-            .await
-            .unwrap();
-        serde_json::from_str::<Value>(&result.result.text_content()).unwrap()
-    };
-    assert_eq!(status().await, response);
-    assert!(
-        leaf.dispatch_with_context(call("tools_status", &args), &other)
-            .await
-            .is_err()
-    );
-    assert!(!leaf.settle_review(&pending, ReviewDecision::Approve { revision: 5 }));
-    host.approved.1.store(5, Ordering::SeqCst);
-    leaf.poll_external_updates().await;
-    assert_eq!(issue().await, response);
-    assert!(!visible("project_document"));
-    let mut wrong = pending.clone();
-    wrong.session = SessionId::new();
-    assert!(!leaf.settle_review(&wrong, ReviewDecision::Deny));
-    assert!(!leaf.settle_review(&pending, ReviewDecision::Approve { revision: 4 }));
-    assert!(leaf.settle_review(&pending, ReviewDecision::Approve { revision: 5 }));
-    assert!(!leaf.settle_review(&pending, ReviewDecision::Deny));
-    assert!(leaf.pending_reviews().is_empty());
-    assert_eq!(status().await["status"], "staged");
-    assert!(!visible("project_document"));
-    leaf.poll_external_updates().await;
-    assert!(visible("project_document"));
-    assert_eq!(status().await["status"], "published");
-    let document = call("project_document", RawValue::NULL);
-    assert!(leaf.dispatch_with_context(document, &other).await.is_err());
-    assert!(leaf.dispatch_with_context(document, &context).await.is_ok());
-    host.approved.1.store(0, Ordering::SeqCst);
-    let replacement = issue().await;
-    assert_eq!(replacement["status"], "pending_review");
-    assert_ne!(replacement["request_id"], response["request_id"]);
-    let [next] = leaf.pending_reviews().try_into().unwrap();
-    host.approved.1.store(6, Ordering::SeqCst);
-    assert!(!leaf.settle_review(&pending, ReviewDecision::Approve { revision: 6 }));
-    assert!(leaf.settle_review(&next, ReviewDecision::Deny));
-    assert_eq!(issue().await["status"], "denied");
-    assert!(!leaf.settle_review(&next, ReviewDecision::Approve { revision: 6 }));
-    leaf.poll_external_updates().await;
-    assert!(!visible("project_document"));
-    host.approved.1.store(0, Ordering::SeqCst);
-    assert!(!visible("project_document"));
     assert!(
         EmbeddedConnect::from_requirements(
             SessionId::new(),
@@ -306,9 +270,44 @@ async fn host_projects_needs_but_requires_operator_authority_for_later_reads() {
 }
 
 #[test]
+fn a_name_collision_neither_replaces_the_existing_tool_nor_changes_its_gate() {
+    let host = Host {
+        document: Arc::new(Source("external", 5.into())),
+    };
+    for is_host_tool in [true, false] {
+        let existing: Arc<dyn AgentToolDispatcher> = Arc::new(Deferred);
+        let gate = GrantGatedTools::default().with_family("shell");
+        let mut build = SessionBuildOptions {
+            host_tools: is_host_tool.then(|| existing.clone()),
+            external_tools: (!is_host_tool).then(|| existing.clone()),
+            grant_gated_tools: Some(gate.clone()),
+            ..Default::default()
+        };
+        let connect = EmbeddedConnect::from_requirements(
+            SessionId::new(),
+            "launch-brief",
+            MEMBER,
+            PLAN,
+            &host,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            connect.install(&mut build),
+            Err(RegistrationError::InvalidCatalog)
+        ));
+        assert_eq!(build.grant_gated_tools, Some(gate));
+        assert_eq!(build.host_tools.is_some(), is_host_tool);
+        assert_eq!(build.external_tools.is_some(), !is_host_tool);
+        let unchanged = build.host_tools.or(build.external_tools).unwrap();
+        assert!(Arc::ptr_eq(&unchanged, &existing));
+    }
+}
+
+#[test]
 fn the_document_cannot_change_the_approved_service_contract() {
     let host = Host {
-        approved: Arc::new(Source("project_document", 2.into())),
+        document: Arc::new(Source("project_document", 2.into())),
     };
     let build = |bytes: &[u8]| {
         EmbeddedConnect::from_requirements(SessionId::new(), "launch-brief", MEMBER, bytes, &host)
@@ -332,9 +331,12 @@ fn the_document_cannot_change_the_approved_service_contract() {
     }
     let mut needs_only: Value = serde_json::from_slice(PLAN).unwrap();
     needs_only["may_request"] = json!([]);
-    let leaf = build(&serde_json::to_vec(&needs_only).unwrap())
+    let connect = build(&serde_json::to_vec(&needs_only).unwrap())
         .unwrap()
         .unwrap();
+    let options = install(connect);
+    assert!(options.grant_gated_tools.is_none());
+    let leaf = options.host_tools.unwrap();
     assert_eq!(leaf.tools().len(), 1);
     assert_eq!(leaf.tools()[0].name, "channel_history");
 }

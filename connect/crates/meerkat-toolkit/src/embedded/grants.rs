@@ -9,7 +9,6 @@ use super::{
 use meerkat_core::{
     SessionRuntimeBindings, ToolCatalogCapabilities, ToolCatalogDeferredEligibility,
     ToolCatalogEntry, ToolPlaneClass, ToolSourceKind,
-    approval::decision::{DecisionId, DecisionPhase},
     tool_grant::{
         REQUEST_TOOL_GRANT_TOOL, SessionToolGrants, ToolGrantAgentRequest,
         ToolGrantAgentRequestRefusal, ToolGrantTarget,
@@ -17,14 +16,7 @@ use meerkat_core::{
     tool_scope::GeneratedToolVisibilityOwner,
     types::ToolName,
 };
-use std::{
-    collections::BTreeSet,
-    sync::{
-        OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
-    time::Duration,
-};
+use std::{collections::BTreeSet, time::Duration};
 
 pub(super) const NAME: &str = "request_connected_read";
 
@@ -53,18 +45,7 @@ enum Route {
         definition: Box<ToolCatalogEntry>,
         epoch: u64,
     },
-    // An explicit reservation from the host. Never selected as a fallback
-    // after a failed catalog lookup.
-    Reserved {
-        current: Arc<dyn Fn() -> bool + Send + Sync>,
-        submitted: AtomicBool,
-        decision: OnceLock<DecisionId>,
-    },
-}
-
-enum Source {
-    Connected(Arc<dyn AgentToolDispatcher>),
-    Reserved(Arc<dyn Fn() -> bool + Send + Sync>),
+    Configured,
 }
 
 impl McpRead {
@@ -115,7 +96,7 @@ impl Binding {
                 definition,
                 epoch,
             } => (catalog, definition, epoch),
-            Route::Reserved { current, .. } => return current(),
+            Route::Configured => return true,
         };
         self.read.resolve(catalog.as_ref()).is_some_and(|entry| {
             let def = &entry.tool;
@@ -153,7 +134,7 @@ impl McpReadRequests {
         let grants = runtime
             .tool_grants()
             .ok_or(RegistrationError::MissingGrantHost)?;
-        Self::bind(runtime, grants.clone(), Source::Connected(catalog), reads)
+        Self::bind(runtime, grants.clone(), Some(catalog), reads)
     }
 
     /// Use the same trusted member binding and live incarnation as the build.
@@ -169,44 +150,28 @@ impl McpReadRequests {
             .tool_grants()
             .and_then(|g| g.for_member(member, incarnation))
             .ok_or(RegistrationError::MissingGrantHost)?;
-        Self::bind(runtime, grants, Source::Connected(catalog), reads)
+        Self::bind(runtime, grants, Some(catalog), reads)
     }
 
-    /// For a standalone host that has reserved an exclusive, grant-gated
-    /// server identity for one reviewed operation before the server starts.
-    /// The host must enforce that mapping through startup and every call.
-    /// Check the current construction through a local, nonblocking predicate.
-    /// At most one submission per reservation. Reconcile a missing receipt
-    /// with the decision owner before rebuilding, never retry an uncertain write.
-    pub fn for_reserved_server(
+    /// Map trusted, preconfigured server operations for a standalone
+    /// session. The host supplies stable names and enforces the declared
+    /// read scope at the provider. Use only when no live catalog is needed
+    /// to establish that mapping, never to retry failed connected validation.
+    /// The factory owns startup under the grant at the next build.
+    pub fn configured(
         runtime: &SessionRuntimeBindings,
-        read: McpRead,
-        current: impl Fn() -> bool + Send + Sync + 'static,
+        reads: Vec<McpRead>,
     ) -> Result<Self, RegistrationError> {
         let grants = runtime
             .tool_grants()
             .ok_or(RegistrationError::MissingGrantHost)?;
-        Self::bind(
-            runtime,
-            grants.clone(),
-            Source::Reserved(Arc::new(current)),
-            vec![read],
-        )
-    }
-
-    /// Correlate a host decision with the reservation request on this
-    /// build. This observation conveys no authority to attach or call.
-    pub fn requested_reservation(&self, decision: &DecisionId) -> bool {
-        self.bindings.values().any(|b| {
-            matches!(&b.route, Route::Reserved {decision: id, ..}
-            if id.get() == Some(decision))
-        })
+        Self::bind(runtime, grants.clone(), None, reads)
     }
 
     fn bind(
         runtime: &SessionRuntimeBindings,
         grants: Arc<dyn SessionToolGrants>,
-        source: Source,
+        source: Option<Arc<dyn AgentToolDispatcher>>,
         reads: Vec<McpRead>,
     ) -> Result<Self, RegistrationError> {
         let invalid = RegistrationError::InvalidCatalog;
@@ -227,7 +192,7 @@ impl McpReadRequests {
                 return Err(invalid);
             }
             let route = match &source {
-                Source::Connected(catalog) => {
+                Some(catalog) => {
                     let epoch = catalog.execution_binding_epoch(&read.tool);
                     let definition = read
                         .resolve(catalog.as_ref())
@@ -238,14 +203,10 @@ impl McpReadRequests {
                         epoch,
                     }
                 }
-                Source::Reserved(current) => Route::Reserved {
-                    current: current.clone(),
-                    submitted: AtomicBool::new(false),
-                    decision: OnceLock::new(),
-                },
+                None => Route::Configured,
             };
             let binding = Binding { read, route };
-            if matches!(&binding.route, Route::Connected { .. }) && !binding.current() {
+            if !binding.current() {
                 return Err(RegistrationError::UnavailableRead);
             }
             bindings.insert(binding.read.access.clone(), binding);
@@ -339,26 +300,6 @@ impl AgentToolDispatcher for McpReadRequests {
         let target = read.target();
         let reason = read.reason();
         let _entered = context.enter_reviewed_effect(call, None)?;
-        if let Route::Reserved {
-            submitted,
-            decision,
-            ..
-        } = &binding.route
-            && submitted.swap(true, Ordering::AcqRel)
-        {
-            let id = decision.get().ok_or_else(|| {
-                ToolError::execution_failed("Check the original request with the host.")
-            })?;
-            return Ok(ToolResult::new(
-                call.id.to_owned(),
-                json!({
-                    "status":"already_requested", "request_id":id.as_str(), "tool":read.tool
-                })
-                .to_string(),
-                false,
-            )
-            .into());
-        }
         let receipt = self
             .grants
             .request_grant(ToolGrantAgentRequest {
@@ -374,22 +315,12 @@ impl AgentToolDispatcher for McpReadRequests {
                 | ToolGrantAgentRequestRefusal::Invalid(_) => denied(),
                 _ => ToolError::execution_failed("Could not confirm request. Check with the host."),
             })?;
-        if let Route::Reserved { decision, .. } = &binding.route {
-            decision
-                .set(receipt.decision_id.clone())
-                .map_err(|_| denied())?;
-        }
-        // Executed is a historical decision. Expiry and revocation still
-        // apply, and only Core can surface the tool in the current catalog.
-        let status = match receipt.phase {
-            DecisionPhase::Open | DecisionPhase::Approved => "requested",
-            DecisionPhase::Executed => "issued",
-            _ => "declined",
-        };
+        // A receipt describes the decision only. Core rechecks the
+        // actual grant and the final catalog independently at call time.
         Ok(ToolResult::new(
             call.id.to_owned(),
             json!({
-                "status":status, "phase":receipt.phase.as_str(), "deadline_at_ms":receipt.deadline_at_ms, "request_id":receipt.decision_id.as_str(),
+                "phase":receipt.phase.as_str(), "deadline_at_ms":receipt.deadline_at_ms, "request_id":receipt.decision_id.as_str(),
                 "grant_id":receipt.grant_id.to_string(), "duration_ms":receipt.duration_ms,
                 "joined":receipt.joined, "tool":read.tool,
             })

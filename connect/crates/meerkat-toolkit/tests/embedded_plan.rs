@@ -3,10 +3,11 @@
 
 use async_trait::async_trait;
 use meerkat_core::{
-    AgentToolDispatcher, SessionId, ToolCallView, ToolDef, ToolDispatchContext, ToolError,
+    SessionId, ToolCallView, ToolDef, ToolDispatchContext, ToolError, service::SessionBuildOptions,
 };
 use meerkat_toolkit::embedded::{
     EmbeddedConnect, PlanError, PreparedRead, ReadIntent, ReadPlan, ReadRequirement, ReadResolver,
+    RegistrationError,
 };
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -132,11 +133,17 @@ fn a_shared_plan_resolves_only_one_member_and_rebinds_each_session() {
         ));
         let result = bind(MEMBER);
         if let Some(expected) = revision {
-            let leaf = result.unwrap().unwrap();
+            let mut build = SessionBuildOptions::default();
+            result.unwrap().unwrap().install(&mut build).unwrap();
+            assert!(build.grant_gated_tools.is_none());
+            let leaf = build.host_tools.unwrap();
             assert_eq!(leaf.tools().len(), 1);
             assert_eq!(leaf.execution_binding_epoch("history"), expected);
         } else {
-            assert!(matches!(result, Err(PlanError::Unresolved)));
+            assert!(matches!(
+                result,
+                Err(PlanError::Registration(RegistrationError::UnavailableRead))
+            ));
         }
     }
 }

@@ -8,10 +8,12 @@ use std::{
     },
 };
 
-use meerkat_core::{AgentToolDispatcher, SessionId, ToolCallView, ToolDispatchContext, ToolError};
+use meerkat_core::{
+    AgentToolDispatcher, SessionId, ToolCallView, ToolDispatchContext, ToolError,
+    service::SessionBuildOptions, tool_grant::GrantGatedTools,
+};
 use meerkat_toolkit::embedded::{
-    EmbeddedConnect, Id, PlanError, ReadPlan, RegistrationError, ReviewDecision, SnapshotCatalog,
-    SnapshotScope,
+    Id, PlanError, ReadPlan, RegistrationError, SnapshotCatalog, SnapshotScope,
 };
 use serde_json::{Value, json};
 
@@ -47,28 +49,33 @@ fn register(
     )
 }
 
-fn bind(plan: &ReadPlan, catalog: &SnapshotCatalog) -> (EmbeddedConnect, ToolDispatchContext) {
+fn bind_required(
+    plan: &ReadPlan,
+    catalog: &SnapshotCatalog,
+) -> (Arc<dyn AgentToolDispatcher>, ToolDispatchContext) {
     let session = SessionId::new();
-    let leaf = plan
-        .for_member(session.clone(), MEMBER, catalog)
+    let mut build = SessionBuildOptions::default();
+    plan.for_member(session.clone(), MEMBER, catalog)
         .unwrap()
+        .unwrap()
+        .install(&mut build)
         .unwrap();
+    assert!(build.grant_gated_tools.is_none());
     (
-        leaf,
+        build.host_tools.unwrap(),
         ToolDispatchContext::default().with_runtime_identity(session, None),
     )
 }
 
 async fn call(
-    leaf: &EmbeddedConnect,
+    leaf: &dyn AgentToolDispatcher,
     context: &ToolDispatchContext,
-    name: &str,
     args: Value,
 ) -> Result<Value, ToolError> {
     let args = serde_json::value::to_raw_value(&args).unwrap();
     let call = ToolCallView {
-        id: name,
-        name,
+        id: "read",
+        name: "snapshot",
         args: &args,
     };
     let outcome = leaf.dispatch_with_context(call, context).await?;
@@ -109,7 +116,7 @@ async fn startup_snapshot_rejects_replacement_and_accepts_only_an_empty_object()
     let mut catalog = SnapshotCatalog::default();
     register(&mut catalog, scope.clone(), |_| true).unwrap();
     assert!(register(&mut catalog, scope, |_| false).is_err());
-    let (leaf, context) = bind(&plan, &catalog);
+    let (leaf, context) = bind_required(&plan, &catalog);
     for args in [
         json!(null),
         json!([]),
@@ -119,19 +126,19 @@ async fn startup_snapshot_rejects_replacement_and_accepts_only_an_empty_object()
         json!({"resource":"other"}),
     ] {
         assert!(matches!(
-            call(&leaf, &context, "snapshot", args).await,
+            call(leaf.as_ref(), &context, args).await,
             Err(ToolError::InvalidArguments { .. })
         ));
     }
     assert_eq!(
-        call(&leaf, &context, "snapshot", json!({})).await.unwrap(),
+        call(leaf.as_ref(), &context, json!({})).await.unwrap(),
         json!({"launch":"Friday"})
     );
 }
 
 #[tokio::test]
-async fn review_is_session_local_and_live_policy_and_revocation_still_apply() {
-    let (plan, scope) = fixture(true);
+async fn required_snapshots_check_the_session_live_policy_and_revocation_on_every_call() {
+    let (plan, scope) = fixture(false);
     let row = plan.requirements().unwrap().next().unwrap();
     let mut catalog = SnapshotCatalog::default();
     let allowed = Arc::new(AtomicBool::new(false));
@@ -141,51 +148,15 @@ async fn review_is_session_local_and_live_policy_and_revocation_still_apply() {
     })
     .unwrap();
     assert!(catalog.contains(&row));
-    let (leaf, context) = bind(&plan, &catalog);
-    let (sibling, other) = bind(&plan, &catalog);
-    let request = || call(&leaf, &context, "tools_request", json!(scope.access));
-    let read = || call(&leaf, &context, "snapshot", json!({}));
-    assert!(request().await.is_err());
-    assert!(leaf.pending_reviews().is_empty());
-    allowed.store(true, Ordering::SeqCst);
-    assert!(
-        call(
-            &leaf,
-            &context,
-            "tools_request",
-            json!([scope.access.operation, scope.access.resource])
-        )
-        .await
-        .is_err()
-    );
-    assert!(leaf.pending_reviews().is_empty());
-    assert_eq!(request().await.unwrap()["status"], "pending_review");
-    let [pending] = leaf.pending_reviews().try_into().unwrap();
-    assert!(
-        call(&leaf, &context, "tools_status", json!([pending.request_id]))
-            .await
-            .is_err()
-    );
-    assert_eq!(
-        call(
-            &leaf,
-            &context,
-            "tools_status",
-            json!({"request_id": pending.request_id})
-        )
-        .await
-        .unwrap()["status"],
-        "pending_review"
-    );
-    let approve = ReviewDecision::Approve { revision: 7 };
-    assert!(!sibling.settle_review(&pending, approve));
-    assert!(leaf.settle_review(&pending, approve));
+    let (leaf, context) = bind_required(&plan, &catalog);
+    let (sibling, other) = bind_required(&plan, &catalog);
+    let read = || call(leaf.as_ref(), &context, json!({}));
     assert!(read().await.is_err());
-    leaf.poll_external_updates().await;
-    sibling.poll_external_updates().await;
+    allowed.store(true, Ordering::SeqCst);
     assert_eq!(read().await.unwrap(), json!({"launch":"Friday"}));
-    assert!(call(&leaf, &other, "snapshot", json!({})).await.is_err());
-    assert!(call(&sibling, &other, "snapshot", json!({})).await.is_err());
+    assert!(call(leaf.as_ref(), &other, json!({})).await.is_err());
+    assert!(call(sibling.as_ref(), &context, json!({})).await.is_err());
+    assert!(call(sibling.as_ref(), &other, json!({})).await.is_ok());
 
     allowed.store(false, Ordering::SeqCst);
     assert!(read().await.is_err());
@@ -194,11 +165,38 @@ async fn review_is_session_local_and_live_policy_and_revocation_still_apply() {
     assert!(catalog.revoke(&scope));
     assert!(!catalog.contains(&row));
     assert!(matches!(read().await, Err(ToolError::AccessDenied { .. })));
-    assert!(request().await.is_err());
+    assert!(call(sibling.as_ref(), &other, json!({})).await.is_err());
     assert_eq!(leaf.execution_binding_epoch("snapshot"), 0);
     assert!(matches!(
         plan.for_member(SessionId::new(), MEMBER, &catalog),
         Err(PlanError::Unresolved)
     ));
     assert!(register(&mut catalog, scope, |_| true).is_err());
+}
+
+#[test]
+fn reviewed_snapshots_install_the_native_gate_in_each_session() {
+    let (plan, scope) = fixture(true);
+    let mut catalog = SnapshotCatalog::default();
+    register(&mut catalog, scope.clone(), |_| true).unwrap();
+    for _ in 0..2 {
+        let mut build = SessionBuildOptions::default();
+        plan.for_member(SessionId::new(), MEMBER, &catalog)
+            .unwrap()
+            .unwrap()
+            .install(&mut build)
+            .unwrap();
+        assert_eq!(
+            build.grant_gated_tools,
+            Some(GrantGatedTools::default().with_tool("snapshot"))
+        );
+        let tools = build.host_tools.unwrap();
+        assert_eq!(tools.tools().len(), 1);
+        assert_eq!(tools.tools()[0].name, "snapshot");
+    }
+    assert!(catalog.revoke(&scope));
+    assert!(matches!(
+        plan.for_member(SessionId::new(), MEMBER, &catalog),
+        Err(PlanError::Unresolved)
+    ));
 }

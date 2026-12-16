@@ -1,28 +1,28 @@
 //! Run the exported team unchanged on two fresh Meta hosts over one state
-//! directory. The read-only profile permits in-memory proposals. Session
-//! history survives a restart, but those proposals must be made again.
+//! directory. The resumed session retains its history and needs a Core
+//! grant to read the optional document on either host.
 
 use super::*;
 use meerkat_connect::{
-    embedded::{Id, PendingRead, ReviewDecision, ServiceAccess, SnapshotCatalog, SnapshotScope},
-    meta::ReadPlanHook,
+    embedded::{Id, ServiceAccess, SnapshotCatalog, SnapshotScope},
     portable::{
         PortableTeam,
+        host::HostReads,
         selection::{ContentDigest, TeamSelector},
     },
 };
-use std::{num::NonZeroU64, path::Path};
+use meerkat_core::{SessionId, TOOL_GRANT_REQUIRED_CODE};
+use std::{num::NonZeroU64, path::Path, sync::atomic::AtomicBool};
 
 const TEAM: &[u8] = include_bytes!("../fixtures/portable/team.json");
 const PROJECT: &str = "launch-brief";
 const MEMBER: &str = "researcher:main";
-const ASK: &str = "Check the launch channel and request the decision document.";
-const AGAIN: &str = "Request the decision document again.";
-const FINISH: &str = "Complete the brief using the approved document.";
+const ASK: &str = "Check the launch channel and decision document.";
+const AGAIN: &str = "Check the channel and document again.";
 
 // The destination selects these records independently of the exported team.
 // This single-user host checks that the runtime enforces read-only execution.
-fn destination() -> (SnapshotCatalog, SnapshotScope) {
+fn destination() -> SnapshotCatalog {
     let mut catalog = SnapshotCatalog::default();
     let scope = |operation: &str, resource: &str, purpose: &str, operator_reviewed| SnapshotScope {
         project: Id::new(PROJECT).unwrap(),
@@ -57,7 +57,7 @@ fn destination() -> (SnapshotCatalog, SnapshotScope) {
     );
     catalog
         .insert(
-            document.clone(),
+            document,
             "launch_decision",
             "Read the launch decision",
             NonZeroU64::new(7).unwrap(),
@@ -65,10 +65,13 @@ fn destination() -> (SnapshotCatalog, SnapshotScope) {
             |context| context.read_only_execution_required(),
         )
         .unwrap();
-    (catalog, document)
+    catalog
 }
 
-struct Model;
+#[derive(Default)]
+struct Model {
+    observed_refusal: AtomicBool,
+}
 
 #[async_trait]
 impl LlmClient for Model {
@@ -87,51 +90,47 @@ impl LlmClient for Model {
             })
             .unwrap();
         let offered = |name: &str| request.tools.iter().any(|tool| tool.name == name);
+        assert!(offered("launch_history"));
+        assert!(!offered("launch_decision"));
+        assert!(!offered("tools_request") && !offered("tools_status"));
         let result = |id: &str| {
             request.messages.iter().find_map(|msg| match msg {
                 Message::ToolResults { results, .. } => {
-                    results.iter().find(|r| r.tool_use_id == id).map(|r| {
-                        assert!(!r.is_error, "{r:?}");
-                        serde_json::from_str::<Value>(&r.text_content()).unwrap()
-                    })
+                    results.iter().find(|r| r.tool_use_id == id)
                 }
                 _ => None,
             })
         };
-        assert!(offered("launch_history") && offered("tools_request"));
-        assert_eq!(offered("launch_decision"), prompt.contains(FINISH));
-        if prompt.contains(ASK) && result("history").is_none() {
-            return response_events(request, Some(("history", "launch_history", json!({}))), "");
-        }
-        // The second host still sees the result of the first host's read.
-        assert_eq!(
-            result("history").unwrap()["message"],
-            "See the launch decision."
-        );
-        if prompt.contains(FINISH) {
-            if let Some(doc) = result("document") {
-                assert_eq!(doc["day"], "Friday");
-                return response_events(request, None, "Launch is Friday.");
-            }
-            return response_events(
-                request,
-                Some(("document", "launch_decision", json!({}))),
-                "",
+        let check_history = |record: &ToolResult| {
+            assert!(!record.is_error);
+            assert_eq!(
+                serde_json::from_str::<Value>(&record.text_content()).unwrap()["message"],
+                "See the launch decision."
             );
-        }
-        let id = if prompt.contains(AGAIN) {
-            assert_eq!(result("first").unwrap()["status"], "pending_review");
-            "second"
+        };
+        let (history, decision) = if prompt.contains(AGAIN) {
+            // This result came from the first host. Use fresh call IDs to
+            // ensure that the resumed host also performs both dispatches.
+            check_history(result("history").unwrap());
+            ("history-again", "decision-again")
         } else {
             assert!(prompt.contains(ASK));
-            "first"
+            ("history", "decision")
         };
-        if let Some(receipt) = result(id) {
-            assert_eq!(receipt["status"], "pending_review");
-            return response_events(request, None, "Waiting for review.");
-        }
-        let args = json!({"operation":"documents.read","resource":"project-documents"});
-        response_events(request, Some((id, "tools_request", args)), "")
+        let Some(record) = result(history) else {
+            return response_events(request, Some((history, "launch_history", json!({}))), "");
+        };
+        check_history(record);
+        // Even a model that guesses the hidden name must hit Core's gate.
+        let Some(refusal) = result(decision) else {
+            return response_events(request, Some((decision, "launch_decision", json!({}))), "");
+        };
+        assert!(refusal.is_error);
+        let error: Value = serde_json::from_str(&refusal.text_content()).unwrap();
+        assert_eq!(error["error"], "policy_denied");
+        assert_eq!(error["data"]["code"], TOOL_GRANT_REQUIRED_CODE);
+        self.observed_refusal.store(true, Ordering::Relaxed);
+        response_events(request, None, "The decision document requires a grant.")
     }
 
     fn provider(&self) -> Provider {
@@ -143,8 +142,8 @@ impl LlmClient for Model {
     }
 }
 
-async fn run_host(directory: &Path, previous: Option<PendingRead>) -> PendingRead {
-    let (catalog, document) = destination();
+async fn run_host(directory: &Path, previous: Option<&SessionId>) -> SessionId {
+    let catalog = destination();
     let store = toolkit_store::SqliteStore::open(directory.join("selection.sqlite")).unwrap();
     let selector = TeamSelector::new(&store, "demo", PROJECT).unwrap();
     // Supplied by the destination's review, independently of the incoming bytes.
@@ -166,29 +165,15 @@ async fn run_host(directory: &Path, previous: Option<PendingRead>) -> PendingRea
     }
     // First boot and restart both revalidate the selected bytes and current bindings.
     let (_, team) = selector.recover(1, &digest, TEAM, ready).await.unwrap();
-    let account = Arc::new(catalog);
-    let observed = Arc::new(Mutex::new(None));
-    let seen = observed.clone();
-    let hook = ReadPlanHook::new(
-        team.definition.id.clone(),
-        &team.roster,
-        team.plan,
-        account.clone(),
-        move |identity, session, handle| {
-            assert_eq!(identity.as_str(), MEMBER);
-            *seen.lock().unwrap() = Some((session.clone(), handle));
-        },
-    )
-    .unwrap();
-    let builder = UnifiedRuntime::builder()
-        .definition(team.definition)
+    let reads = HostReads::new(Arc::new(catalog));
+    let (builder, entry) = team.into_meta_builder(Some(reads)).unwrap();
+    let model = Arc::new(Model::default());
+    let builder = builder
         .persistent_state(directory)
         .continuity_from_state_dir(directory)
         .await
         .unwrap()
-        .roster_provider(Arc::new(MutableRosterProvider::new(team.roster)))
-        .session_hook(Arc::new(hook))
-        .default_llm_client(Arc::new(Model))
+        .default_llm_client(model.clone())
         .module_config(MetaConfig {
             modules: vec![],
             discovery: DiscoverySpec {
@@ -204,41 +189,22 @@ async fn run_host(directory: &Path, previous: Option<PendingRead>) -> PendingRea
     let identities = runtime.identity_runtime().unwrap();
     let (status, timed_out) = identities.wait_identity_bootstrap_terminal(BOUND).await;
     assert!(!timed_out && status.ready, "{status:?}");
-    let entry = team.entrypoint;
-    let turn = async |text: &str| {
-        let input = meerkat_core::ContentInput::Text(text.to_owned());
-        timeout(
-            BOUND,
-            Box::pin(identities.send_awaiting_commit(&entry, &input)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+    let session = identities.status(&entry).await.unwrap().session_id.unwrap();
+    let prompt = if let Some(first) = previous {
+        assert_eq!(&session, first);
+        AGAIN
+    } else {
+        ASK
     };
-    turn(if previous.is_some() { AGAIN } else { ASK }).await;
-    let (session, handle) = observed.lock().unwrap().clone().unwrap();
-    assert_eq!(
-        identities.status(&entry).await.unwrap().session_id.as_ref(),
-        Some(&session)
-    );
-    let leaf = handle.upgrade().unwrap();
-    let [pending]: [_; 1] = leaf.pending_reviews().try_into().unwrap();
-    assert_eq!(pending.session, session);
-    if let Some(stale) = previous {
-        assert_eq!(pending.session, stale.session);
-        assert_ne!(pending.request_id, stale.request_id);
-        let decision = ReviewDecision::Approve { revision: 7 };
-        assert!(!leaf.settle_review(&stale, decision));
-        assert!(leaf.settle_review(&pending, decision));
-        turn(FINISH).await;
-        assert!(account.revoke(&document));
-        assert!(
-            leaf.tools()
-                .iter()
-                .all(|tool| tool.name != "launch_decision")
-        );
-    }
-    drop(leaf);
+    let input = meerkat_core::ContentInput::Text(prompt.to_owned());
+    timeout(
+        BOUND,
+        Box::pin(identities.send_awaiting_commit(&entry, &input)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(model.observed_refusal.load(Ordering::Relaxed));
     drop(identities);
     assert!(
         timeout(BOUND, Box::pin(runtime.shutdown()))
@@ -246,12 +212,12 @@ async fn run_host(directory: &Path, previous: Option<PendingRead>) -> PendingRea
             .unwrap()
             .cleanup_completed()
     );
-    pending
+    session
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn portable_team_resumes_the_same_member_and_requires_fresh_review() {
+async fn portable_team_resumes_the_same_member_with_optional_reads_still_gated() {
     let directory = tempfile::tempdir().unwrap();
     let first = Box::pin(run_host(directory.path(), None)).await;
-    Box::pin(run_host(directory.path(), Some(first))).await;
+    Box::pin(run_host(directory.path(), Some(&first))).await;
 }

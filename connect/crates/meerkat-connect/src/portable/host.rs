@@ -3,11 +3,10 @@
 
 use super::PortableTeam;
 use crate::{
-    embedded::{EmbeddedConnect, ReadResolver},
+    embedded::ReadResolver,
     meta::{ReadPlanHook, ReadPlanHookError},
 };
 use async_trait::async_trait;
-use meerkat_core::SessionId;
 use meerkat_mobkit::{
     UnifiedRuntime, UnifiedRuntimeBuilder,
     identity_first::{
@@ -15,31 +14,17 @@ use meerkat_mobkit::{
         TopologyProvider,
     },
 };
-use std::{
-    collections::BTreeSet,
-    sync::{Arc, Weak},
-};
+use std::{collections::BTreeSet, sync::Arc};
 
-type Observer = dyn Fn(&AgentIdentity, &SessionId, Weak<EmbeddedConnect>) + Send + Sync;
-
-/// Destination-owned adapters and per-session review observer. Read-only
-/// portable teams use session-local proposals, including after a restart.
+/// Destination-owned adapters. Core gates each optional read with a scoped
+/// tool grant, including when Meta rebuilds the member after a restart.
 pub struct HostReads {
     resolver: Arc<dyn ReadResolver + Send + Sync>,
-    observe: Box<Observer>,
 }
 
 impl HostReads {
-    /// See [`ReadPlanHook::new`] for the lifetime of the observer's weak
-    /// handle. For a team with only required reads, pass `|_, _, _| {}`.
-    pub fn new(
-        resolver: Arc<dyn ReadResolver + Send + Sync>,
-        observe: impl Fn(&AgentIdentity, &SessionId, Weak<EmbeddedConnect>) + Send + Sync + 'static,
-    ) -> Self {
-        Self {
-            resolver,
-            observe: Box::new(observe),
-        }
+    pub fn new(resolver: Arc<dyn ReadResolver + Send + Sync>) -> Self {
+        Self { resolver }
     }
 }
 
@@ -103,7 +88,6 @@ impl PortableTeam {
                 &self.roster,
                 self.plan,
                 reads.resolver,
-                reads.observe,
             )?;
             builder = builder.session_hook(Arc::new(hook));
         }

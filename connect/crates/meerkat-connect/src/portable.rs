@@ -306,7 +306,7 @@ mod tests {
         }
 
         fn operator_reviewed(&self, _: ReadIntent<'_>) -> Option<Arc<dyn PreparedRead>> {
-            panic!("import and hook construction must not open reviews")
+            panic!("import and hook construction must not resolve optional reads")
         }
     }
 
@@ -329,7 +329,6 @@ mod tests {
             &team.roster,
             team.plan,
             Arc::new(NoResolution),
-            |_, _, _| {},
         )
         .unwrap();
     }

@@ -52,7 +52,7 @@ impl Record {
 }
 
 /// A read resolver for a destination holding immutable snapshots. The same
-/// record can serve multiple sessions. Each has its own publication and review.
+/// record can serve multiple sessions. Core owns each session's grants.
 #[derive(Default)]
 pub struct SnapshotCatalog {
     records: BTreeMap<SnapshotScope, Arc<Record>>,
@@ -62,7 +62,7 @@ impl SnapshotCatalog {
     /// Register one already scoped record. Use a new catalog and a fresh
     /// revision for replacement, including after restart. The local caller
     /// check must be fast, side-effect free and valid for this revision.
-    /// Revoke explicitly when a grant changes or expires.
+    /// Withdraw the record when the host can no longer supply it.
     pub fn insert(
         &mut self,
         scope: SnapshotScope,

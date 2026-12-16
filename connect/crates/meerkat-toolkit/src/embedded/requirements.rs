@@ -132,10 +132,8 @@ pub trait ReadResolver {
     /// A current startup prerequisite. Missing bindings stop the build.
     fn required(&self, intent: ReadIntent<'_>) -> Option<Arc<dyn PreparedRead>>;
 
-    /// Supply a leaf whose `permits` checks requester eligibility both for a
-    /// proposal and for a read. A proposal needs no binding yet. At approval
-    /// the host must supply a current revision and invalidate it when approval
-    /// expires or is withdrawn. Missing review support stops the build.
+    /// Supply a scoped provider for a name Core will hold back until
+    /// granted. Its data revision identifies the binding, never approval.
     fn operator_reviewed(&self, intent: ReadIntent<'_>) -> Option<Arc<dyn PreparedRead>>;
 }
 
@@ -307,21 +305,15 @@ impl ReadPlan {
                 access,
                 purpose: &row.purpose,
             };
-            let (owner, exposure) = if row.requestable {
-                let owner = resolver
-                    .operator_reviewed(intent)
-                    .ok_or(PlanError::Unresolved)?;
-                (owner, super::Exposure::Review(row.purpose.clone()))
+            let owner = if row.requestable {
+                resolver.operator_reviewed(intent)
             } else {
-                let owner = resolver.required(intent).ok_or(PlanError::Unresolved)?;
-                let revision = owner.current_revision().ok_or(PlanError::Unresolved)?;
-                (owner, super::Exposure::Required(revision))
-            };
-            operations.push((access.clone(), owner, exposure));
+                resolver.required(intent)
+            }
+            .ok_or(PlanError::Unresolved)?;
+            operations.push((access.clone(), owner, row.requestable));
         }
-        let mut leaf = EmbeddedConnect::register(session, operations)?;
-        leaf.plan_identity = Some((self.project.clone(), member));
-        Ok(Some(leaf))
+        Ok(Some(EmbeddedConnect::register(session, operations)?))
     }
 }
 

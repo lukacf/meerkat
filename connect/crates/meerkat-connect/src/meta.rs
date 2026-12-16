@@ -3,12 +3,13 @@
 //!
 //! Use the same trusted roster snapshot for the hook and Meta. Reconstruct
 //! the hook when deploying a different roster or declaration. The host still
-//! owns account access, operator decisions and live revision checks.
+//! owns account access and live revision checks. Core enforces scoped tool
+//! grants for optional reads on both fresh and resumed sessions.
 
-use crate::embedded::{EmbeddedConnect, PlanError, ReadPlan, ReadResolver, ToolkitStore};
+use crate::embedded::{PlanError, ReadPlan, ReadResolver};
 use async_trait::async_trait;
 use meerkat_core::{
-    DynamicToolComposite, RealmId, SessionId, mob_realm_id,
+    RealmId, mob_realm_id,
     service::{CreateSessionRequest, SessionError},
 };
 use meerkat_mob::{MobId, ProfileName};
@@ -17,10 +18,7 @@ use meerkat_mobkit::{
     identity_first::{AgentIdentity, DurableAgentSpec},
     member_comms_id::roster_member_id_for_identity,
 };
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Weak},
-};
+use std::{collections::BTreeMap, sync::Arc};
 
 /// A declaration must select an unambiguous subset of the host's roster.
 #[derive(Debug, thiserror::Error)]
@@ -35,8 +33,6 @@ pub enum ReadPlanHookError {
     UnknownMember,
 }
 
-type Observer = dyn Fn(&AgentIdentity, &SessionId, Weak<EmbeddedConnect>) + Send + Sync;
-
 /// Resolves fresh, session-local adapters on every build of a declared
 /// member, including a resume. Other members keep their existing tools.
 pub struct ReadPlanHook {
@@ -45,24 +41,16 @@ pub struct ReadPlanHook {
     members: BTreeMap<String, (AgentIdentity, ProfileName)>,
     plan: ReadPlan,
     resolver: Arc<dyn ReadResolver + Send + Sync>,
-    observe: Box<Observer>,
-    reviews: Option<(Arc<dyn ToolkitStore>, uuid::Uuid)>,
 }
 
 impl ReadPlanHook {
-    /// `observe` runs synchronously after resolution and before the build
-    /// finishes. Keep the weak handle for the host's review service. Upgrade
-    /// it only while inspecting pending reviews or settling a decision for
-    /// that exact build. A rebuild can reuse a session ID, so retain the
-    /// originating handle with each proposal. A failed build or a closed
-    /// session can leave the handle expired. For required reads alone the
-    /// host may pass `|_, _, _| {}`.
+    /// Bind read declarations to the destination's trusted roster. The
+    /// resolver supplies adapters only when a selected member is built.
     pub fn new(
         mob_id: MobId,
         roster: &[DurableAgentSpec],
         plan: ReadPlan,
         resolver: Arc<dyn ReadResolver + Send + Sync>,
-        observe: impl Fn(&AgentIdentity, &SessionId, Weak<EmbeddedConnect>) + Send + Sync + 'static,
     ) -> Result<Self, ReadPlanHookError> {
         plan.validate_reads()?;
         let realm = mob_realm_id(mob_id.as_str()).map_err(|_| ReadPlanHookError::InvalidMob)?;
@@ -90,23 +78,7 @@ impl ReadPlanHook {
             members,
             plan,
             resolver,
-            observe: Box::new(observe),
-            reviews: None,
         })
-    }
-
-    /// Restore proposals in the same realm on each member build, including
-    /// resume. The host must supply a stable, fenced deployment generation.
-    /// See [`EmbeddedConnect::with_review_store`] for rotation requirements.
-    /// Use [`EmbeddedConnect::settle_persisted_review`] with the observer.
-    #[must_use]
-    pub fn with_review_store(
-        mut self,
-        store: Arc<dyn ToolkitStore>,
-        generation: uuid::Uuid,
-    ) -> Self {
-        self.reviews = Some((store, generation));
-        self
     }
 }
 
@@ -157,20 +129,8 @@ impl SessionHook for ReadPlanHook {
             .for_member(session.clone(), identity.as_str(), self.resolver.as_ref())
             .map_err(|err| SessionError::Unsupported(err.to_string()))?
             .ok_or_else(|| SessionError::Unsupported("missing member read requirements".into()))?;
-        let dispatcher = if let Some((store, generation)) = &self.reviews {
-            dispatcher
-                .with_review_store(store.clone(), self.realm.as_str(), *generation)
-                .await
-                .map_err(|err| SessionError::Unsupported(err.to_string()))?
-        } else {
-            dispatcher
-        };
-        let connect = Arc::new(dispatcher);
-        (self.observe)(identity, session, Arc::downgrade(&connect));
-        build.host_tools = Some(match build.host_tools.take() {
-            Some(existing) => Arc::new(DynamicToolComposite::new(vec![existing, connect])),
-            None => connect,
-        });
-        Ok(())
+        dispatcher
+            .install(build)
+            .map_err(|err| SessionError::Unsupported(err.to_string()))
     }
 }

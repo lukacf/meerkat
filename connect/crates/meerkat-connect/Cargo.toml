@@ -39,21 +39,22 @@ meta-host = [
     "dep:thiserror",
     "dep:uuid",
 ]
-mcp-host = ["dep:meerkat", "dep:meerkat-mcp", "dep:meerkat-runtime", "dep:tokio", "dep:thiserror"]
 setup = [
-    "mcp-host",
     "dep:cookie",
     "dep:dbus-secret-service",
     "dep:futures-util",
     "dep:keyring",
+    "dep:meerkat",
     "dep:meerkat-anthropic",
     "dep:meerkat-auth-core",
     "dep:meerkat-authorization",
     "dep:meerkat-authorization-contracts",
     "dep:meerkat-gemini",
     "dep:meerkat-llm-core",
+    "dep:meerkat-mcp",
     "dep:meerkat-models",
     "dep:meerkat-openai",
+    "dep:meerkat-runtime",
     "dep:meerkat-session",
     "dep:meerkat-store",
     "dep:nix",
@@ -62,6 +63,8 @@ setup = [
     "dep:serde",
     "dep:sha2",
     "dep:tempfile",
+    "dep:thiserror",
+    "dep:tokio",
     "dep:toolkit-mobkit",
     "dep:uuid",
 ]
@@ -116,7 +119,6 @@ toolkit-mobkit = { path = "../toolkit-mobkit", features = ["native-host"], optio
 toolkit-mobkit = { path = "../toolkit-mobkit", features = ["test-support"] }
 
 [dev-dependencies]
-tempfile.workspace = true
 # Canonical definitions for mandatory mob comms in the fresh SDK fixture.
 meerkat-comms = { workspace = true }
 # Native definitions for the fresh SDK host's expected surface, not a capture.

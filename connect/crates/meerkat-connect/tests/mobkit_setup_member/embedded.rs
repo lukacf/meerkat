@@ -3,9 +3,7 @@
 
 use super::*;
 use meerkat_connect::embedded::{EmbeddedConnect, PreparedRead};
-use meerkat_core::{
-    DynamicToolComposite, MobMemberBinding, SessionId, ToolDef, ToolDispatchContext,
-};
+use meerkat_core::{MobMemberBinding, SessionId, ToolDef, ToolDispatchContext};
 
 const MOB: &str = "connect-embedded";
 const HISTORY: &str = "launch_history";
@@ -28,7 +26,6 @@ impl SessionHook for MemberTools {
             return Ok(());
         }
         // Meta supplies the session carrier for both a fresh member and a restore.
-        // A new build starts with no projected reads.
         let session = build
             .resume_session
             .as_ref()
@@ -41,13 +38,9 @@ impl SessionHook for MemberTools {
         };
         let connect = EmbeddedConnect::new(session, "history", "launch", Arc::new(reader))
             .map_err(|err| SessionError::Unsupported(err.to_string()))?;
-        build.host_tools = Some(match build.host_tools.take() {
-            Some(existing) => {
-                Arc::new(DynamicToolComposite::new(vec![existing, Arc::new(connect)]))
-            }
-            None => Arc::new(connect),
-        });
-        Ok(())
+        connect
+            .install(build)
+            .map_err(|err| SessionError::Unsupported(err.to_string()))
     }
 }
 
@@ -130,18 +123,8 @@ impl LlmClient for Model {
             })
         };
         assert!(offered("ask_user"), "Meta stock tools still compose");
-        assert_eq!(offered("tools_request"), !prompt.contains(BORROW));
-        assert_eq!(offered("tools_status"), !prompt.contains(BORROW));
+        assert!(!offered("tools_request") && !offered("tools_status"));
         if prompt.contains(READ) {
-            let Some(staged) = result("request") else {
-                assert!(!offered(HISTORY));
-                let args = json!({"operation":"history","resource":"launch"});
-                return response_events(request, Some(("request", "tools_request", args)), "");
-            };
-            assert_eq!(
-                serde_json::from_str::<Value>(&staged.text_content()).unwrap()["status"],
-                "staged"
-            );
             assert!(offered(HISTORY));
             if let Some(read) = result("read") {
                 assert!(!read.is_error);
@@ -154,7 +137,9 @@ impl LlmClient for Model {
             return response_events(request, Some(("read", HISTORY, json!({}))), "");
         }
         assert!(prompt.contains(BORROW) || prompt.contains(RETRY));
-        assert!(!offered(HISTORY));
+        if prompt.contains(BORROW) {
+            assert!(!offered(HISTORY));
+        }
         if let Some(refusal) = result("denied") {
             assert!(refusal.is_error);
             return response_events(request, None, UNKNOWN_TOOL_ANSWER);
@@ -227,7 +212,7 @@ async fn embedded_read_follows_one_member_and_live_revocation() {
             assert!(accepted.get("error").is_none(), "{accepted}");
             completed(events, answer).await;
         };
-    turn(SETUP, READ, "acquire", &mut events, "Friday").await;
+    turn(SETUP, READ, "read", &mut events, "Friday").await;
     turn(OTHER, BORROW, "borrow", &mut other, UNKNOWN_TOOL_ANSWER).await;
     account.lock().unwrap().revoked = true;
     turn(SETUP, RETRY, "retry", &mut events, UNKNOWN_TOOL_ANSWER).await;

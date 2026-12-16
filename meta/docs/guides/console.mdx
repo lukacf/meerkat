@@ -1627,23 +1627,36 @@ answers the same state again and writes nothing twice (the reference states
 the limits:
 [Requests, operations and retries](/api/rpc#requests-operations-and-retries)).
 
-#### Change instructions for several agents
+#### Change settings for several agents
 
-1. In **Roster**, choose **Team instructions**. Select the agents you can
-   edit. Enter the replacement instructions. This replaces every existing
-   instruction section on each selected agent with the one text you enter.
-2. Choose **Preview changes**. Review each agent's current instructions
-   and the gateway's verdict. A preview writes nothing. Agents whose
-   instructions already match need no change.
-3. Check each replacement you want to submit, then choose **Apply reviewed**.
-   Each submission names the record you saw. The gateway judges each one
-   separately. Some may succeed while others need approval or a new preview.
-   Closing stops unsent changes. It cannot cancel a request already sent.
+1. In **Roster**, open **Team settings**. Select the agents you can edit.
+   Leave fields blank to keep each agent’s existing settings. New
+   instructions replace all its sections with one. To remove an agent
+   from its display group, choose **Clear the display group**. A replacement
+   context must be a JSON object. It replaces the whole saved context.
+   An existing session keeps the context it was built with.
+2. Choose **Preview changes**. Compare each member’s existing values with
+   the proposed changes and check the gateway verdict. The preview
+   writes nothing. A matching value is left out of that member’s request.
+   If a change of profile or runtime mode would replace the member’s setup,
+   **Deferred** applies to its entire update. Nothing for that member is
+   queued or submitted. Remove those fields and preview again to send just
+   the other changes.
+3. Check each update you want to submit and choose **Apply reviewed**.
+   Each request names the record you saw. The gateway judges each one
+   separately. Some may succeed while others need approval or a fresh
+   preview. Closing stops unsent changes. It cannot cancel a request
+   already sent. If the answer is lost, check its request ID before
+   deciding what to do next.
 4. Choose **Verify again** to read the results without resubmitting.
-   Compare the saved revision, session and open work. A change of session
-   or work calls for a fresh look. Work is **Unknown** where the Console
-   has no complete working set for that team. These are separate reads.
-   Other work can change between them.
+   **Saved settings verified** means the exact record revision, digest and
+   requested values matched on a fresh read. Compare the session and open
+   work. A change of session or work calls for a fresh look. Work is
+   **Unknown** where the Console has no complete working set for that team.
+   These are separate reads. Other work can change between them.
+5. Where the gateway confirms the session, choose **Check model and tools**
+   for that member. Inspect the effective model, overrides, pending switch
+   and callable tools separately from its saved settings.
 
 **Saved** confirms the record. **Effective** confirms that this session uses
 the corresponding instruction revision. **Pending** can mean the record

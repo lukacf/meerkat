@@ -172,6 +172,51 @@ describe("a console on a gateway that hosts a second root", () => {
     expect(document.body.innerHTML).not.toContain("newcomer");
   }, 20_000);
 
+  it("previews, applies and verifies settings for one hosted reviewer without touching its launch namesake", async () => {
+    const gateway = createTwoRootGateway({ agentRecords: true, sessionObservations: true });
+    window.localStorage.setItem('meta-console-dock-state:["","console-storage:v1:two-root"]', JSON.stringify({
+      tabs: [{ id: "tab-1", presetId: "single", layout: { kind: "panel", panelId: "panel-1" } }],
+      panels: [{ id: "panel-1", mode: "console", target: { id: "roster", kind: "roster", title: "Roster" } }],
+      activeTabId: "tab-1",
+      focusedPanelId: "panel-1",
+    }));
+    vi.stubGlobal("fetch", gateway.fetch);
+    render(<ConsoleApp baseUrl="" />);
+    await screen.findByTestId("roster-panel", undefined, { timeout: 5_000 });
+    const identity = "support/reviewer";
+    const updates = () => gateway.calls("meta/identity/update");
+    const reads = () => gateway.calls("meta/identity/get").filter(call => call.params?.mob_id === "support");
+    fireEvent.click(await screen.findByTestId("roster-team-instructions"));
+    fireEvent.click(await screen.findByTestId(`team-member:${identity}`));
+    fireEvent.change(screen.getByLabelText("Display group"), { target: { value: "Night shift" } });
+    fireEvent.change(screen.getByLabelText("Replacement context (JSON)"), { target: { value: '{"batch":7}' } });
+    fireEvent.click(screen.getByText("Preview changes"));
+    const review = within(await screen.findByTestId(`team-review:${identity}`));
+    const reviewed = await screen.findByTestId(`team-reviewed:${identity}`);
+    expect(review.getByText("Night shift")).toBeTruthy();
+    expect(updates()).toHaveLength(0);
+    expect(gateway.calls("meta/identity/plan")).toHaveLength(1);
+    expect(gateway.calls("meta/identity/plan")[0].params).toMatchObject({ mob_id: "support", only_if_loaded: true });
+    fireEvent.click(reviewed);
+    fireEvent.click(screen.getByRole("button", { name: /Apply reviewed/ }));
+    await review.findByText("Saved settings verified");
+    expect(updates()).toHaveLength(1);
+    expect(updates()[0].params).toMatchObject({
+      mob_id: "support", only_if_loaded: true, name: "reviewer",
+      set: { presentation_group: "Night shift", context: { batch: 7 } },
+    });
+    // The records supplied by this gateway have no effective revision for
+    // this session. A saved value alone cannot verify the running member.
+    expect(review.getByText("Model and tools · Unknown")).toBeTruthy();
+    const before = reads().length;
+    expect(before).toBeGreaterThan(1);
+    fireEvent.click(screen.getByText("Verify again"));
+    await waitFor(() => expect(reads().length).toBeGreaterThan(before));
+    for (const call of reads()) expect(call.params?.only_if_loaded).toBe(true);
+    await review.findByText("Saved settings verified");
+    expect(updates()).toHaveLength(1);
+  }, 20_000);
+
   it.each([false, true])("checks only the named hosted reviewer's session (agent records offered %s)", async agentRecords => {
     const identity = "support/reviewer";
     window.localStorage.setItem('meta-console-dock-state:["","console-storage:v1:two-root"]', JSON.stringify({

@@ -660,7 +660,7 @@ export function RosterPanel({
     <DetailDrawer
       testId="roster-team-drawer"
       className="roster__drawer"
-      title="Team instructions"
+      title="Team settings"
       subtitle="Review each agent before applying changes"
       onClose={() => setForm(null)}
       closeTestId="roster-team-close"
@@ -700,7 +700,7 @@ export function RosterPanel({
               <Button size="sm" aria-expanded={form === "team"}
                 onClick={() => { setAgentChange(null); setForm("team"); }}
                 data-testid="roster-team-instructions">
-                Team instructions
+                Team settings
               </Button>
             ) : null}
             {identityChanges?.flags.canCreate ? (

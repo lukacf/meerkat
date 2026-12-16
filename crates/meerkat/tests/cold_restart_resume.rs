@@ -258,6 +258,7 @@ mod tests {
             FactoryAgentBuilder, PersistentSessionService, Session, build_service, materialize,
             run_prompt, stand_down,
         };
+        use meerkat::WorkInstructionValidity;
         use meerkat_core::service::SessionServiceInstructionExt;
         use meerkat_core::{
             InstructionActiveRef, InstructionContentDigest, InstructionEffect, InstructionKey,
@@ -436,6 +437,7 @@ mod tests {
             share: Option<WorkOwnerKey>,
             read: Option<(WorkOwnerKey, WorkProposalId)>,
             message: Option<WorkInstructionOrigin>,
+            validity: WorkInstructionValidity,
         }
 
         // The archive authorizes one reader and proposal independently of
@@ -530,6 +532,19 @@ mod tests {
                     && request.session_id == &message.session_id
                     && request.instruction == &message.instruction)
                     .then(|| message.clone())
+            }
+
+            fn citation_validity(
+                &self,
+                request: &WorkInstructionOriginRequest<'_>,
+            ) -> WorkInstructionValidity {
+                // This host sets an external deadline or withdrawal only
+                // for the exact revision whose original it still holds.
+                if self.owner.validity != WorkInstructionValidity::Current {
+                    assert!(request.proposal.is_some());
+                    assert!(self.original_message(request).is_some());
+                }
+                self.owner.validity
             }
         }
 
@@ -844,6 +859,7 @@ mod tests {
                     share: None,
                     read: None,
                     message,
+                    validity: WorkInstructionValidity::Current,
                 };
                 let version = bound.responsibility_version;
                 // Register participation alone does not authorize sharing. The same
@@ -1109,6 +1125,46 @@ mod tests {
             // Neither the session nor the approval changed. An earlier
             // successful citation must not outlive the host's evidence.
             if let Some(mut changed) = original {
+                // The same reader must recheck the host on each request,
+                // even with unchanged words, applied revision and approval.
+                host.owner.lock().unwrap().validity =
+                    WorkInstructionValidity::Until("2000-01-01T00:00:00Z".parse().unwrap());
+                assert!(matches!(
+                    bound_reader
+                        .current_operator_instruction_context(&request)
+                        .await,
+                    Err(CitationError::Expired)
+                ));
+                host.owner.lock().unwrap().validity = WorkInstructionValidity::Withdrawn;
+                assert!(matches!(
+                    bound_reader
+                        .current_operator_instruction_context(&request)
+                        .await,
+                    Err(CitationError::Withdrawn)
+                ));
+                let retained = host.owner.lock().unwrap().message.clone();
+                let archive = Archive {
+                    reader: reader.owner_key().unwrap(),
+                    responsibility: &owner.responsibility,
+                    proposal: &proposal,
+                    message: retained.as_ref(),
+                };
+                assert_eq!(
+                    reviewer
+                        .historical_instruction_origin(&archive, &owner.responsibility, &proposal)
+                        .await
+                        .unwrap(),
+                    changed
+                );
+                host.owner.lock().unwrap().validity = WorkInstructionValidity::Current;
+                assert_eq!(
+                    bound_reader
+                        .current_operator_instruction_context(&request)
+                        .await
+                        .unwrap(),
+                    context
+                );
+
                 changed.message_revision = "edit-3".into();
                 for evidence in [Some(changed), None] {
                     host.owner.lock().unwrap().message = evidence;

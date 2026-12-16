@@ -431,6 +431,22 @@ pub trait WorkInstructionHistory: Sync {
     ) -> Option<WorkInstructionOrigin>;
 }
 
+/// A host's current assessment of an exact instruction revision for
+/// citation. This concerns the source only. It cannot change a ruling,
+/// modify a session or confer permission to act.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WorkInstructionValidity {
+    /// The source owner confirms the entry with no additional time limit.
+    Current,
+    /// The source owner supplied an exclusive UTC deadline.
+    Until(DateTime<Utc>),
+    /// The owner explicitly withdrew this revision.
+    Withdrawn,
+    /// The owner cannot establish validity or disclose it to this reader.
+    Unavailable,
+}
+
 /// The host's source for one session. Bind this to the session owner and
 /// the current authenticated request, never to a caller-supplied document.
 /// A register role is not session access. The owner must enforce its own
@@ -463,6 +479,20 @@ pub trait WorkInstructionSource: Sync {
         proposal: &WorkProposalId,
         slot: &InstructionSlot,
     ) -> Option<&Session>;
+
+    /// Check the owner's current validity record after the session,
+    /// approval and source commitment have been verified. The default
+    /// relies on the current entry supplied by [Self::for_citation].
+    /// Hosts with deadlines or external withdrawals must consult their
+    /// own record on each read, including after restart. Return
+    /// [WorkInstructionValidity::Unavailable] if that record is missing.
+    /// Never derive validity from an interpretation or the message text.
+    fn citation_validity(
+        &self,
+        _request: &WorkInstructionOriginRequest<'_>,
+    ) -> WorkInstructionValidity {
+        WorkInstructionValidity::Current
+    }
 
     /// Supply a verified original only from a binding the host recorded
     /// for this exact instruction revision. Independently authorize use
@@ -541,6 +571,7 @@ pub struct WorkInstructionCitation {
     instruction: InstructionActiveRef,
     proposal: WorkProposal,
     approval: WorkRuling,
+    expires_at: Option<DateTime<Utc>>,
 }
 
 impl WorkInstructionCitation {
@@ -552,6 +583,12 @@ impl WorkInstructionCitation {
     /// The slot, revision, digest and byte count verified against that entry.
     pub fn instruction(&self) -> &InstructionActiveRef {
         &self.instruction
+    }
+
+    /// The exclusive deadline the source owner supplied at read time.
+    /// None gives no assurance about future validity.
+    pub fn expires_at(&self) -> Option<DateTime<Utc>> {
+        self.expires_at
     }
 
     /// The exact instruction, not the decider's statement or an interpretation.
@@ -593,6 +630,12 @@ pub enum WorkInstructionCitationError {
     /// No applied, session-owned instruction matches the recorded target.
     #[error("the operator instruction is not available for citation")]
     Unavailable,
+    /// The register clock reached the source owner's exclusive deadline.
+    #[error("the operator instruction has expired")]
+    Expired,
+    /// The owner explicitly withdrew the verified revision.
+    #[error("the operator instruction was withdrawn")]
+    Withdrawn,
     /// The session could not validate its target or instruction entries.
     #[error(transparent)]
     InvalidSource(#[from] meerkat_core::InstructionStateError),
@@ -2720,7 +2763,8 @@ impl WorkRegisterService {
             .instruction_proposal(responsibility, proposal_id)
             .await?;
         // The source owner answers for the current reader, never the
-        // recorded proposer or decider. No further register reads follow.
+        // recorded proposer or decider. Only a time-limited source
+        // requires a further clock read under this guard.
         let (realm, namespace) = self.scope()?;
         let session = source
             .for_citation(
@@ -2745,20 +2789,21 @@ impl WorkRegisterService {
                 Some((session.id(), &instruction, origin)),
             )
         };
+        let request = WorkInstructionOriginRequest {
+            principal,
+            realm_id: &realm,
+            namespace: &namespace,
+            responsibility,
+            proposal: Some(proposal_id),
+            session_id: session.id(),
+            instruction: &instruction,
+        };
         let origin = if recorded.request_digest == digest(None) {
             None
         } else {
-            let origin = WorkInstructionOriginRequest {
-                principal,
-                realm_id: &realm,
-                namespace: &namespace,
-                responsibility,
-                proposal: Some(proposal_id),
-                session_id: session.id(),
-                instruction: &instruction,
-            }
-            .resolve(source, &proposal.question)?
-            .ok_or(Unrelated)?;
+            let origin = request
+                .resolve(source, &proposal.question)?
+                .ok_or(Unrelated)?;
             if recorded.request_digest != digest(Some(&origin)) {
                 return Err(Unrelated);
             }
@@ -2781,12 +2826,31 @@ impl WorkRegisterService {
         {
             return Err(NotApproved);
         }
+        let expires_at = match source.citation_validity(&request) {
+            WorkInstructionValidity::Current => None,
+            WorkInstructionValidity::Unavailable => return Err(Unavailable),
+            WorkInstructionValidity::Withdrawn => {
+                return Err(WorkInstructionCitationError::Withdrawn);
+            }
+            WorkInstructionValidity::Until(deadline) => {
+                let now = self
+                    .store
+                    .register_time_utc()
+                    .await
+                    .map_err(WorkRegisterError::from)?;
+                if now >= deadline {
+                    return Err(WorkInstructionCitationError::Expired);
+                }
+                Some(deadline)
+            }
+        };
         Ok((
             WorkInstructionCitation {
                 session_id: session.id().clone(),
                 instruction,
                 proposal,
                 approval,
+                expires_at,
             },
             origin,
         ))
@@ -2839,6 +2903,8 @@ impl WorkRegisterService {
             work_id: &'a WorkItemId,
             topic: &'a crate::WorkDecisionTopic,
             verdict_at_read: WorkVerdict,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            expires_at: Option<DateTime<Utc>>,
             grants_permission: bool,
         }
         let reference = Reference {
@@ -2853,6 +2919,7 @@ impl WorkRegisterService {
             work_id: request.work,
             topic: request.topic,
             verdict_at_read: approval.verdict,
+            expires_at: citation.expires_at(),
             grants_permission: false,
         };
         instruction_reference(&reference)

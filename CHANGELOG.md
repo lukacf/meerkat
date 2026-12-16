@@ -52,6 +52,10 @@ them.
   own reason with a ruling. Python and TypeScript preserve both fields.
   Back up the store before a downgrade. Older writers may discard the
   added fields when updating a proposal or replacing a ruling.
+- Rust hosts can check an instruction’s deadline or withdrawal when
+  rebuilding a model reference after restart. An expired source cannot
+  supply a fresh citation. Historical records remain available to
+  authorized readers.
 - Rust hosts can cite an approval when launching a WorkGraph Flow.
   An authorized reader can trace that attempt to the original decision,
   its author and stated reason even after another decision replaces it.

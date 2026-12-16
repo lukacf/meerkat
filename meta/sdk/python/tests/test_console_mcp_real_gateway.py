@@ -798,6 +798,26 @@ async def test_order_actions_and_token_ownership_stay_with_the_signed_in_party(
             runtime, offerer, "meta_get_order", {"order_id": first["order_id"]}
         )
         why = {"code": "unspecified", "note": "No further action"}
+        # An active holder still has the seat. Neither party can use sever
+        # as a substitute for the holder's own close.
+        sever = {
+            **first,
+            "expected_version": order["version"],
+            "operation_key": "sever",
+            "reason": why,
+        }
+        for actor, kind in (
+            (offerer, "order_state_mismatch"),
+            (acceptor, "not_offerer"),
+        ):
+            refused = await _through_the_door(
+                runtime,
+                actor,
+                "tools/call",
+                {"name": "meta_sever_order", "arguments": sever},
+            )
+            assert refused["isError"]
+            assert refused["structuredContent"]["error"]["data"]["kind"] == kind
         closed = await act(
             "meta_close_order",
             {
@@ -857,6 +877,19 @@ async def test_named_memory_tokens_project_the_real_optional_store(tmp_path):
             assert status == 200 and answer["error"]["data"]["kind"] == "token_scope"
         detail = await _tool(runtime, reader, "meta_get_memory", key)
         assert detail["record"]["body"] == note["body"]
+        overview = await _tool(runtime, reader, "meta_memory_overview", {})
+        assert "scopes" in overview
+        for panel, field in (
+            ("dreams", "runs"),
+            ("dream_runs", "runs"),
+            ("verdicts", "verdicts"),
+            ("proposals", "proposals"),
+            ("injections", "injections"),
+            ("harvests", "harvests"),
+        ):
+            data = await _tool(runtime, reader, "meta_memory_" + panel, {"limit": 1})
+            assert isinstance(data[field], list) and len(data[field]) <= 1
+
         recalled = await _tool(
             runtime,
             reader,

@@ -155,6 +155,9 @@ export interface TwoRootGatewayOptions {
    * names no mob is the launch mob's, whatever else it carries.
    */
   agentRecords?: boolean;
+  /** Session reads served for an already loaded member, even without an agent record. */
+  sessionObservations?: boolean;
+  identityIfLoaded?: boolean;
   /** Answer the experience with no `mobs` member at all, as a gateway does for an empty list: the caller may address no mob beside the launch mob's own. */
   listNoMobs?: boolean;
   /** More members of the experience document: what a pane needs to be offered (access, memory, workgraph). */
@@ -282,6 +285,8 @@ export function createTwoRootGateway(initial: TwoRootGatewayOptions = {}): TwoRo
     hostedWorkOrderReadsLost: false,
     modulesHeld: false,
     agentRecords: false,
+    sessionObservations: false,
+    identityIfLoaded: true,
     hostedSchedulesNeverSent: false,
     hostQuestionSets: [],
     hostPendingApprovals: [],
@@ -436,6 +441,21 @@ export function createTwoRootGateway(initial: TwoRootGatewayOptions = {}): TwoRo
       if (mobId === HOSTED_MOB && hostedLoaded()) return answer({ mob_id: mobId, standing: "busy" });
       return answer({ mob_id: mobId, standing: "unknown" });
     }
+    if (options.sessionObservations && (request.method === "meta/identity/routing_status" || request.method === "meta/identity/resolved_tools")) {
+      const member = memberOf(mobId, params.identity);
+      if (!member || (member.door === HOSTED_MOB && !hostedLoaded())) return refuse(-32602, "no such member");
+      const subject = { identity: member.name, session_id: member.rowKey + "-session" };
+      const team = member.door ?? "launch";
+      return answer(request.method === "meta/identity/routing_status" ? {
+        ...subject, baseline_model: team + "-base", effective_model: team + "-active",
+        active_turn_override: { target_model: team + "-turn" },
+        active_operation_override: { target_model: team + "-active" },
+        pending_switch_turn: { target_model: team + "-next", phase: { phase: "pending_for_boundary" } },
+      } : { ...subject, tools_source: "live", tools: [team + "-search"] });
+    }
+    if (options.identityIfLoaded && params.only_if_loaded === true && mobId === HOSTED_MOB && !hostedLoaded()) {
+      return refuse(-32602, "no such team");
+    }
     // Serving a request that names a mob loads the mob: whatever the request
     // is, a mob that was asleep is awake after it.
     // A mob that is unavailable cannot be loaded: a request that names it is
@@ -455,7 +475,7 @@ export function createTwoRootGateway(initial: TwoRootGatewayOptions = {}): TwoRo
       if (named !== null && !(named === HOSTED_MOB && hostedLoaded())) {
         return refuse(-32602, `the mob ${named} is not served here`, { kind: "foreign_mob_target", mob_id: named });
       }
-      const { mob_id: _mob, expected_caller_scope: _scope, ...own } = params;
+      const { mob_id: _mob, expected_caller_scope: _scope, only_if_loaded: _loaded, ...own } = params;
       const answered = (named ? families.hosted : families.launch).handle(request.method, own);
       if (!answered) return answer({});
       if (answered.lost) return json({ error: "lost" }, 504);
@@ -562,8 +582,13 @@ export function createTwoRootGateway(initial: TwoRootGatewayOptions = {}): TwoRo
           methods: options.methods ?? [
             "meta/console/send", "meta/console/query_timeline", "meta/console/whoami", "meta/console/inspect_identity", "meta/schedule/list",
             ...(families ? [...families.launch.methods, "meta/decisions/list"] : []),
+            ...(options.sessionObservations ? ["meta/identity/routing_status", "meta/identity/resolved_tools"] : []),
           ],
-          feature_capabilities: [...(options.addressing ? ["mob_addressing"] : []), ...options.features],
+          feature_capabilities: [
+            ...(options.addressing ? ["mob_addressing"] : []),
+            ...(options.identityIfLoaded && options.addressing ? ["identity_if_loaded"] : []),
+            ...options.features,
+          ],
         });
       case "meta/console/query_timeline": {
         const everyMob = everyMobOf(params.mobs);
@@ -600,7 +625,8 @@ export function createTwoRootGateway(initial: TwoRootGatewayOptions = {}): TwoRo
         // `planner` of the launch mob are each wired to their own mob's
         // `reviewer`.
         const peers = member.name === "triage" || member.name === "planner" ? ["reviewer"] : [];
-        return answer({ identity: { identity: member.name, state: "active", addressability: "addressable" }, peers });
+        const continuity = options.sessionObservations ? { session_id: member.rowKey + "-session" } : {};
+        return answer({ identity: { identity: member.name, state: "active", addressability: "addressable", ...continuity }, peers });
       }
       case "meta/fork_member": {
         if (!memberOf(mobId, params.source_member_id)) {

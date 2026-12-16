@@ -175,6 +175,60 @@ describe.each(COPIES)("a command sent for the row a person acted on, through %s"
   const run = (transport: MetaConsoleTransport, command: string, params: Record<string, unknown>, about: string, more: Record<string, unknown> = {}) =>
     transport.executeCommand!({ command, target: roster, params, about, ...more } as never);
 
+  it.each([
+    [CONSOLE_COMMAND_NAMES.getRoutingStatus, "meta/identity/routing_status"],
+    [CONSOLE_COMMAND_NAMES.getResolvedTools, "meta/identity/resolved_tools"],
+  ] as const)("reads %s only from the loaded member's team", async (command, method) => {
+    const gateway = createTwoRootGateway({ sessionObservations: true });
+    const transport = await connected(gateway, create);
+    for (const [identity, mob_id] of [["reviewer", undefined], ["support/reviewer", HOSTED_MOB]] as const) {
+      const answer = await transport.executeCommand!({
+        command, target: inspectTarget(identity), params: { identity }, automatic: true,
+      });
+      expect(named(last(gateway.calls(method)))).toEqual({ mob_id, identity: "reviewer" });
+      expect(answer.result).toMatchObject({ identity, session_id: identity + "-session" });
+    }
+    const asleep = createTwoRootGateway({ sessionObservations: true, hostedState: "dormant" });
+    const stale = await connected(asleep, create);
+    await expect(run(stale, command, { identity: "support/reviewer" }, "support/reviewer", { automatic: true }))
+      .rejects.toMatchObject({ kind: "console-mob-not-loaded" });
+    expect(asleep.requests).toEqual([]);
+  });
+
+  it.each([
+    [CONSOLE_COMMAND_NAMES.getAgentRecord, "meta/identity/get"],
+    [CONSOLE_COMMAND_NAMES.getAgentTools, "meta/identity/tools"],
+    [CONSOLE_COMMAND_NAMES.planAgentChange, "meta/identity/plan"],
+    [CONSOLE_COMMAND_NAMES.updateAgent, "meta/identity/update"],
+  ] as const)("leaves a team that slept after the roster read asleep for %s", async (command, method) => {
+    const gateway = createTwoRootGateway({ agentRecords: true });
+    const transport = await connected(gateway, create);
+    gateway.set({ hostedState: "dormant" });
+    const name = "support/reviewer";
+    const params = { name, ...(command === CONSOLE_COMMAND_NAMES.planAgentChange ? { change: "update" } : {}) };
+    await expect(run(transport, command, params, name, { automatic: true })).rejects.toThrow();
+    expect(gateway.calls(method)).toHaveLength(1);
+    expect(gateway.calls(method)[0].params).toMatchObject({ name: "reviewer", mob_id: HOSTED_MOB, only_if_loaded: true });
+    expect(gateway.wakes()).toBe(0);
+  });
+
+  it("holds hosted checks and edits locally on an older gateway and still serves launch members", async () => {
+    const gateway = createTwoRootGateway({ agentRecords: true, sessionObservations: true, identityIfLoaded: false });
+    const transport = await connected(gateway, create);
+    const name = "support/reviewer";
+    for (const [command, params] of [
+      [CONSOLE_COMMAND_NAMES.getAgentRecord, { name }],
+      [CONSOLE_COMMAND_NAMES.getRoutingStatus, { identity: name }],
+      [CONSOLE_COMMAND_NAMES.getResolvedTools, { identity: name }],
+      [CONSOLE_COMMAND_NAMES.updateAgent, { name }],
+    ] as const) {
+      await expect(run(transport, command, params, name, { automatic: true })).rejects.toThrow(/without loading/);
+    }
+    expect(gateway.requests).toEqual([]);
+    await run(transport, CONSOLE_COMMAND_NAMES.getAgentRecord, { name: "reviewer" }, "reviewer", { automatic: true });
+    expect(gateway.calls("meta/identity/get")[0].params).not.toHaveProperty("only_if_loaded");
+  });
+
   it("goes to that row's door with the bare name an answer gave, and with the console's key for the row alike", async () => {
     const gateway = createTwoRootGateway();
     const transport = await connected(gateway, create);

@@ -20743,6 +20743,28 @@ impl MobActor {
         Ok(completed)
     }
 
+    fn observes_live_task(&self, run_id: &RunId, row: &crate::MobRun) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            // No native JoinHandle status proof.
+            let _ = (run_id, row);
+            false
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            matches!(row.status, MobRunStatus::Pending | MobRunStatus::Running)
+                && row.run_id == *run_id
+                && self
+                    .run_tasks
+                    .get(run_id)
+                    .is_some_and(|task| !task.is_finished())
+                && self
+                    .run_cancel_tokens
+                    .get(run_id)
+                    .is_some_and(|(token, flow)| !token.is_cancelled() && *flow == row.flow_id)
+        }
+    }
+
     async fn flow_tracker_alignment_violation(&self) -> Option<String> {
         let snapshot = self.flow_tracker_snapshot().await;
         let run_task_ids = snapshot.run_task_ids;
@@ -33806,12 +33828,19 @@ impl MobActor {
                     let result = self.handle_cancel_flow(run_id).await;
                     let _ = reply_tx.send(result);
                 }
-                MobCommand::FlowStatus { run_id, reply_tx } => {
+                MobCommand::FlowStatus { run_id, live_only, reply_tx } => {
                     let result = self
                         .run_store
                         .get_run(&run_id)
                         .await
                         .map_err(MobError::from);
+                    // After admission, corroborate the durable state with
+                    // the exact actor task. This changes no lifecycle fact.
+                    let result = if live_only {
+                        result.map(|run| run.filter(|row| self.observes_live_task(&run_id, row)))
+                    } else {
+                        result
+                    };
                     let _ = reply_tx.send(result);
                 }
                 MobCommand::CommitFlowRunCommand {

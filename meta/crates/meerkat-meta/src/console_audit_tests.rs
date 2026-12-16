@@ -955,6 +955,7 @@ async fn the_audit_read_names_a_side_chat_creator_only_to_that_person_and_enforc
         issuer: Some("https://trusted.meta.localhost".to_string()),
         subject: Some("oidc-sub-7".to_string()),
         assurance: None,
+        mcp_token_id: None,
         login_scope_digest: Some("sha256:00".to_string()),
     };
     for (method, params) in [

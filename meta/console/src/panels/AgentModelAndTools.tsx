@@ -64,7 +64,7 @@ interface Observation {
   families?: AgentTools | null;
 }
 
-function SessionCheck({ api, session }: { api: AgentObservationApi; session: AgentSession }) {
+export function SessionCheck({ api, session }: { api: AgentObservationApi; session: AgentSession }) {
   const [seen, setSeen] = React.useState<Observation | null>(null);
   const busy = seen !== null && (seen.models === undefined || seen.record === undefined
     || seen.tools === undefined || seen.families === undefined);

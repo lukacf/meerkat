@@ -107151,6 +107151,27 @@
           "failed"
         ],
         "type": "string"
+      },
+      "WorkWaitNote": {
+        "additionalProperties": false,
+        "description": "Operator instructions retained with an item. Neither field changes\neligibility, proves progress or schedules an automatic wake.",
+        "properties": {
+          "reason": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "resume_when": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "resume_when"
+        ],
+        "type": "object"
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -107252,6 +107273,17 @@
       },
       "title": {
         "type": "string"
+      },
+      "wait_note": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkWaitNote"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Informational instructions for a wait, independent of readiness."
       }
     },
     "required": [
@@ -121240,6 +121272,27 @@
           "failed"
         ],
         "type": "string"
+      },
+      "WorkWaitNote": {
+        "additionalProperties": false,
+        "description": "Operator instructions retained with an item. Neither field changes\neligibility, proves progress or schedules an automatic wake.",
+        "properties": {
+          "reason": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "resume_when": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "resume_when"
+        ],
+        "type": "object"
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -121359,6 +121412,17 @@
       },
       "title": {
         "type": "string"
+      },
+      "wait_note": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkWaitNote"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Informational instructions for a wait, independent of readiness."
       }
     },
     "required": [
@@ -162437,6 +162501,27 @@
           "failed"
         ],
         "type": "string"
+      },
+      "WorkWaitNote": {
+        "additionalProperties": false,
+        "description": "Operator instructions retained with an item. Neither field changes\neligibility, proves progress or schedules an automatic wake.",
+        "properties": {
+          "reason": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "resume_when": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "resume_when"
+        ],
+        "type": "object"
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -162556,6 +162641,17 @@
       },
       "title": {
         "type": "string"
+      },
+      "wait_note": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkWaitNote"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Informational instructions for a wait, independent of readiness."
       }
     },
     "required": [
@@ -180132,6 +180228,62 @@
           "high"
         ],
         "type": "string"
+      },
+      "WorkWaitNote": {
+        "additionalProperties": false,
+        "description": "Operator instructions retained with an item. Neither field changes\neligibility, proves progress or schedules an automatic wake.",
+        "properties": {
+          "reason": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "resume_when": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "resume_when"
+        ],
+        "type": "object"
+      },
+      "WorkWaitNoteUpdate": {
+        "description": "An explicit note change. Omitting the field preserves the prior note.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "set",
+                "type": "string"
+              },
+              "value": {
+                "$ref": "#/$defs/WorkWaitNote"
+              }
+            },
+            "required": [
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "clear",
+                "type": "string"
+              }
+            },
+            "required": [
+              "op"
+            ],
+            "type": "object"
+          }
+        ]
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -180236,6 +180388,17 @@
           "string",
           "null"
         ]
+      },
+      "wait_note": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkWaitNoteUpdate"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Informational instructions for a wait, independent of readiness."
       }
     },
     "required": [
@@ -240469,6 +240632,17 @@
           "updated_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "wait_note": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkWaitNote"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Informational instructions for a wait, independent of readiness."
           }
         },
         "required": [
@@ -240512,6 +240686,27 @@
           "label"
         ],
         "type": "string"
+      },
+      "WorkWaitNote": {
+        "additionalProperties": false,
+        "description": "Operator instructions retained with an item. Neither field changes\neligibility, proves progress or schedules an automatic wake.",
+        "properties": {
+          "reason": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "resume_when": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "resume_when"
+        ],
+        "type": "object"
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -241419,6 +241614,17 @@
           "updated_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "wait_note": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkWaitNote"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Informational instructions for a wait, independent of readiness."
           }
         },
         "required": [
@@ -241435,6 +241641,27 @@
           "revision",
           "created_at",
           "updated_at"
+        ],
+        "type": "object"
+      },
+      "WorkWaitNote": {
+        "additionalProperties": false,
+        "description": "Operator instructions retained with an item. Neither field changes\neligibility, proves progress or schedules an automatic wake.",
+        "properties": {
+          "reason": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "resume_when": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "resume_when"
         ],
         "type": "object"
       }
@@ -243605,6 +243832,17 @@
           "updated_at": {
             "format": "date-time",
             "type": "string"
+          },
+          "wait_note": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkWaitNote"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Informational instructions for a wait, independent of readiness."
           }
         },
         "required": [
@@ -243648,6 +243886,27 @@
           "label"
         ],
         "type": "string"
+      },
+      "WorkWaitNote": {
+        "additionalProperties": false,
+        "description": "Operator instructions retained with an item. Neither field changes\neligibility, proves progress or schedules an automatic wake.",
+        "properties": {
+          "reason": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "resume_when": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "resume_when"
+        ],
+        "type": "object"
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -244222,6 +244481,29 @@
     "type": "object"
   },
   "WorkItemTargets": {
+    "$defs": {
+      "WorkWaitNote": {
+        "additionalProperties": false,
+        "description": "Operator instructions retained with an item. Neither field changes\neligibility, proves progress or schedules an automatic wake.",
+        "properties": {
+          "reason": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "resume_when": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "resume_when"
+        ],
+        "type": "object"
+      }
+    },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "description": "The targets a work item carries beside its released members.\n\nA target is item data only: it does not gate readiness, a claim or a\nclose, and no machine holds it.",
     "properties": {
@@ -244232,6 +244514,17 @@
           "string",
           "null"
         ]
+      },
+      "wait_note": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkWaitNote"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Informational instructions for a wait, independent of readiness."
       }
     },
     "title": "WorkItemTargets",
@@ -244274,6 +244567,62 @@
             "type": "object"
           }
         ]
+      },
+      "WorkWaitNote": {
+        "additionalProperties": false,
+        "description": "Operator instructions retained with an item. Neither field changes\neligibility, proves progress or schedules an automatic wake.",
+        "properties": {
+          "reason": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "resume_when": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "resume_when"
+        ],
+        "type": "object"
+      },
+      "WorkWaitNoteUpdate": {
+        "description": "An explicit note change. Omitting the field preserves the prior note.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "set",
+                "type": "string"
+              },
+              "value": {
+                "$ref": "#/$defs/WorkWaitNote"
+              }
+            },
+            "required": [
+              "op",
+              "value"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "op": {
+                "const": "clear",
+                "type": "string"
+              }
+            },
+            "required": [
+              "op"
+            ],
+            "type": "object"
+          }
+        ]
       }
     },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -244289,12 +244638,46 @@
           }
         ],
         "description": "Absent/null keeps the target; an explicit operation sets or clears it."
+      },
+      "wait_note": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkWaitNoteUpdate"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Informational instructions for a wait, independent of readiness."
       }
     },
     "title": "WorkItemTargetsUpdate",
     "type": "object"
   },
   "WorkItemView": {
+    "$defs": {
+      "WorkWaitNote": {
+        "additionalProperties": false,
+        "description": "Operator instructions retained with an item. Neither field changes\neligibility, proves progress or schedules an automatic wake.",
+        "properties": {
+          "reason": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "resume_when": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "resume_when"
+        ],
+        "type": "object"
+      }
+    },
     "$schema": "https://json-schema.org/draft/2020-12/schema",
     "description": "A work item with its targets: what a surface answers with, and what a\nreader of a target asks for. On the wire it is one object: the released\nitem members and, beside them, each target that is set.",
     "properties": {
@@ -244737,6 +245120,17 @@
       "updated_at": {
         "format": "date-time",
         "type": "string"
+      },
+      "wait_note": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/WorkWaitNote"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "description": "Informational instructions for a wait, independent of readiness."
       }
     },
     "required": [
@@ -247928,6 +248322,13 @@
             "$ref": "#/$defs/WorkProposalId",
             "description": "The proposal it answers."
           },
+          "reason": {
+            "description": "Why the decider reached this verdict, in the decider's own words.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "responsibility": {
             "$ref": "#/$defs/WorkResponsibilityId",
             "description": "The responsibility it was made on."
@@ -248458,6 +248859,46 @@
         ],
         "type": "object"
       },
+      "WorkDecisionCertainty": {
+        "description": "The participant's confidence in this interpretation.",
+        "oneOf": [
+          {
+            "const": "high",
+            "description": "The participant is confident in this reading.",
+            "type": "string"
+          },
+          {
+            "const": "medium",
+            "description": "The participant sees plausible alternatives.",
+            "type": "string"
+          },
+          {
+            "const": "low",
+            "description": "The participant has little confidence in this reading.",
+            "type": "string"
+          }
+        ]
+      },
+      "WorkDecisionDuration": {
+        "description": "How long the participant understands the quoted words to apply.",
+        "oneOf": [
+          {
+            "const": "once",
+            "description": "For this occasion only.",
+            "type": "string"
+          },
+          {
+            "const": "standing",
+            "description": "For this and future occasions.",
+            "type": "string"
+          },
+          {
+            "const": "unspecified",
+            "description": "The duration is unclear or unstated.",
+            "type": "string"
+          }
+        ]
+      },
       "WorkDecisionGrant": {
         "description": "The grant a decision right rests on, with its source. Only a host\nanswer produces one ([`WorkDecisionGrantAnswer::Granted`]); no request\ncarries it.",
         "properties": {
@@ -248476,12 +248917,81 @@
         ],
         "type": "object"
       },
+      "WorkDecisionInterpretation": {
+        "additionalProperties": false,
+        "description": "A participant's reading of a proposal. The answer records who supplied\nthis interpretation. It confers no authority and decides nothing.",
+        "properties": {
+          "certainty": {
+            "$ref": "#/$defs/WorkDecisionCertainty",
+            "description": "How confident the participant is in that reading."
+          },
+          "context": {
+            "description": "The circumstances that informed the participant's reading.",
+            "type": "string"
+          },
+          "duration": {
+            "$ref": "#/$defs/WorkDecisionDuration",
+            "description": "When the participant thinks the words apply."
+          },
+          "quote": {
+            "description": "The exact words quoted from the proposal's question.",
+            "type": "string"
+          },
+          "strength": {
+            "$ref": "#/$defs/WorkDecisionStrength",
+            "description": "How the participant understands those words."
+          }
+        },
+        "required": [
+          "quote",
+          "strength",
+          "certainty",
+          "duration",
+          "context"
+        ],
+        "type": "object"
+      },
       "WorkDecisionScope": {
         "description": "What a decision may be about: a set of topics.\n\nA decider is bound with a scope and a proposal states one; the decider\nmay rule on a proposal only where its bound scope covers the proposal's,\nwhich is set inclusion and nothing else.",
         "items": {
           "$ref": "#/$defs/WorkDecisionTopic"
         },
         "type": "array"
+      },
+      "WorkDecisionStrength": {
+        "description": "How the participant understands the force of the quoted words.",
+        "oneOf": [
+          {
+            "const": "preference",
+            "description": "The speaker favors an outcome.",
+            "type": "string"
+          },
+          {
+            "const": "request",
+            "description": "The speaker asks for an action.",
+            "type": "string"
+          },
+          {
+            "const": "requirement",
+            "description": "The speaker says an action is required.",
+            "type": "string"
+          },
+          {
+            "const": "prohibition",
+            "description": "The speaker says an action is forbidden.",
+            "type": "string"
+          },
+          {
+            "const": "permission",
+            "description": "The speaker allows an action. This reading grants no authority.",
+            "type": "string"
+          },
+          {
+            "const": "uncertain",
+            "description": "The force of the words is unclear.",
+            "type": "string"
+          }
+        ]
       },
       "WorkDecisionTopic": {
         "description": "One topic a decision can be about, as the host names it. Core\ncompares topics for equality and never reads a meaning from one.",
@@ -248794,6 +249304,17 @@
             "$ref": "#/$defs/WorkActorRecord",
             "description": "Who answered."
           },
+          "interpretation": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkDecisionInterpretation"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The participant's interpretation, when supplied with the answer."
+          },
           "role": {
             "$ref": "#/$defs/WorkRegisterRole",
             "description": "The role it answered in."
@@ -249034,6 +249555,13 @@
             "$ref": "#/$defs/WorkProposalId",
             "description": "The proposal it answers."
           },
+          "reason": {
+            "description": "Why the decider reached this verdict, in the decider's own words.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "responsibility": {
             "$ref": "#/$defs/WorkResponsibilityId",
             "description": "The responsibility it was made on."
@@ -249261,6 +249789,89 @@
       }
     ],
     "title": "WorkWaitEndedBy"
+  },
+  "WorkWaitNote": {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "additionalProperties": false,
+    "description": "Operator instructions retained with an item. Neither field changes\neligibility, proves progress or schedules an automatic wake.",
+    "properties": {
+      "reason": {
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
+      },
+      "resume_when": {
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "reason",
+      "resume_when"
+    ],
+    "title": "WorkWaitNote",
+    "type": "object"
+  },
+  "WorkWaitNoteUpdate": {
+    "$defs": {
+      "WorkWaitNote": {
+        "additionalProperties": false,
+        "description": "Operator instructions retained with an item. Neither field changes\neligibility, proves progress or schedules an automatic wake.",
+        "properties": {
+          "reason": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "resume_when": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "resume_when"
+        ],
+        "type": "object"
+      }
+    },
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "description": "An explicit note change. Omitting the field preserves the prior note.",
+    "oneOf": [
+      {
+        "additionalProperties": false,
+        "properties": {
+          "op": {
+            "const": "set",
+            "type": "string"
+          },
+          "value": {
+            "$ref": "#/$defs/WorkWaitNote"
+          }
+        },
+        "required": [
+          "op",
+          "value"
+        ],
+        "type": "object"
+      },
+      {
+        "additionalProperties": false,
+        "properties": {
+          "op": {
+            "const": "clear",
+            "type": "string"
+          }
+        },
+        "required": [
+          "op"
+        ],
+        "type": "object"
+      }
+    ],
+    "title": "WorkWaitNoteUpdate"
   },
   "WorkWaitOn": {
     "$schema": "https://json-schema.org/draft/2020-12/schema",

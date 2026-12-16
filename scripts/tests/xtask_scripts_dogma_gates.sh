@@ -742,6 +742,7 @@ printf '%s\n' \
   'echo "Error: Invariant AuditNeverDeliversRowAfterFailedSummary is violated."' \
   'echo "Error: Invariant AuditResultFollowsSummary is violated."' \
   'echo "Error: Invariant AuditNeverBatchAuthorized is violated."' \
+  'echo "Error: Invariant AuditTextChatPairNeverDelivered is violated."' \
   'echo "Error: Invariant AuditNeverBatchDelivered is violated."' \
   'echo "Error: Invariant AuditNeverBatchRejected is violated."' \
   'echo "Error: Invariant AuditNeverRedeliveredAfterReject is violated."' \

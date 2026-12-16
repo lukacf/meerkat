@@ -1246,6 +1246,7 @@ impl AccessController {
             // console's request authentication states that its console
             // identifies nobody ([`AccessView::on_console`]).
             console_identifies_people: true,
+            withhold_quarantine_evidence: false,
             // Closed for an agent the cache does not know: the
             // console's routes prime the cache on their own request.
             unknown_agents: UnknownAgent::Closed,
@@ -2412,6 +2413,10 @@ pub struct AccessView {
     /// ([`Self::on_console`]): a fact about the console, the same for every
     /// caller of it. True until a console states that it identifies nobody.
     console_identifies_people: bool,
+    /// A delegated reader can be narrower than the principal. Quarantine
+    /// evidence appears on ordinary reads too (records, history and runs).
+    /// Keep this restriction even for admins and with access rules off.
+    withhold_quarantine_evidence: bool,
     /// The private-owner key this caller owns private agents under
     /// ([`super::PRIVATE_TO_LABEL`]); `None` for a caller who owns none.
     private_owner_key: Option<String>,
@@ -2459,6 +2464,15 @@ impl AccessView {
     pub(crate) fn on_console(mut self, identifies_people: bool) -> Self {
         self.console_identifies_people = identifies_people || self.principal.subject.is_some();
         self
+    }
+
+    pub(crate) fn without_quarantine_evidence(mut self) -> Self {
+        self.withhold_quarantine_evidence = true;
+        self
+    }
+
+    pub(crate) fn withholds_quarantine_evidence(&self) -> bool {
+        self.withhold_quarantine_evidence
     }
 
     /// This principal's view of the agents of the mob `mob_id` (the host's
@@ -4279,6 +4293,7 @@ impl AccessView {
             refreshed = refreshed.in_nested_mob(nested);
         }
         refreshed.unknown_agents = self.unknown_agents;
+        refreshed.withhold_quarantine_evidence = self.withhold_quarantine_evidence;
         refreshed
     }
 }

@@ -56,7 +56,7 @@ replace_exact_line "SPECIFICATION Spec" "SPECIFICATION AuditSpec" "${audit_cfg}"
 replace_exact_line "  SessionIdValues = {}" '  SessionIdValues = {"sessionid_1"}' "${audit_cfg}"
 replace_exact_line "  AgentRuntimeIdValues = {}" '  AgentRuntimeIdValues = {"runtime_1"}' "${audit_cfg}"
 replace_exact_line "  SessionLlmIdentityValues <- SessionLlmIdentityValuesCi" '  SessionLlmIdentityValues <- AuditIdentityValues' "${audit_cfg}"
-replace_exact_line "  StringValues = {}" '  StringValues = {"", "channel_a", "profile_1", "pending_a", "owner_1", "ready_1", "activation_a", "lease_1", "digest_s", "append_boot", "append_2", "append_3", "append_4", "digest_2", "digest_3", "digest_4", "commit_2", "commit_3", "commit_4", "obs_1", "obs_2"}' "${audit_cfg}"
+replace_exact_line "  StringValues = {}" '  StringValues = {"", "channel_a", "profile_1", "pending_a", "owner_1", "ready_1", "activation_a", "lease_1", "digest_s", "append_boot", "append_2", "append_3", "append_4", "digest_2", "digest_3", "digest_4", "commit_2", "commit_3", "commit_4", "obs_1", "obs_2", "interaction_1", "interaction_2", "turn_1", "turn_2"}' "${audit_cfg}"
 replace_exact_line "INVARIANTS" "PROPERTIES
   AuditPendingRunCoversOnlyHeardSpeechReplays
   AuditPendingRunSkipsNoQueuedRow
@@ -127,6 +127,27 @@ for goal in \
   fi
 done
 
+# The seeded S98 branch also tries mixed sources, split commits and a
+# premature send. Keep the range, cursor and generated safety checks.
+pair_cfg="${work_dir}/text-chat.cfg"
+cp "${audit_cfg}" "${pair_cfg}"
+replace_exact_line "SPECIFICATION AuditSpec" "SPECIFICATION AuditTextChatPairSpec" "${pair_cfg}"
+replace_exact_line "  AuditPendingRunCoversOnlyHeardSpeechReplays" "  AuditTextChatPairSafe" "${pair_cfg}"
+run_tlc text-chat "${pair_cfg}"
+if [[ "${tlc_status}" != "0" ]] \
+  || ! grep -q "Model checking completed. No error has been found." "${work_dir}/text-chat.log"; then
+  cat "${work_dir}/text-chat.log" >&2
+  echo "error: text-chat pair safety run failed (tlc exit ${tlc_status})" >&2
+  exit 1
+fi
+printf 'INVARIANT AuditTextChatPairNeverDelivered\n' >> "${pair_cfg}"
+run_tlc text-chat-witness "${pair_cfg}"
+if ! grep -q "AuditTextChatPairNeverDelivered is violated" "${work_dir}/text-chat-witness.log"; then
+  cat "${work_dir}/text-chat-witness.log" >&2
+  echo "error: text-chat pair did not settle during the next user turn" >&2
+  exit 1
+fi
+
 if [[ "${run_mutants}" == "true" ]]; then
   # usage: mutate <name> <property> <arms> <old> <new>: copy the specs,
   # replace the <old> anchor in each named Attached arm, and require the safety
@@ -182,4 +203,4 @@ PY
   mutate enqueue_into_inflight_batch live_context_outbox_is_above_every_seed EnqueueLiveContextRowAttached \
     'line:live_context_pending_next_cursor_by_append' 'TRUE'
 fi
-echo "live-context causal-tail batch audit passed at model_step_count <= ${max_steps} (4 goals reached)"
+echo "live-context causal-tail batch audit passed at model_step_count <= ${max_steps} (5 goals reached)"

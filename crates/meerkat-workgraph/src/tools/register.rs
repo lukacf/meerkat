@@ -44,9 +44,9 @@ use super::{
 };
 use crate::order::WorkOrderDesignation;
 use crate::register::{
-    WorkDecisionScope, WorkParticipantRole, WorkProposalId, WorkRegisterError, WorkRegisterInput,
-    WorkRegisterRefusal, WorkRegisterRequest, WorkResponsibilityId, WorkRulingException,
-    WorkRulingId, WorkVerdict,
+    WorkDecisionInterpretation, WorkDecisionScope, WorkParticipantRole, WorkProposalId,
+    WorkRegisterError, WorkRegisterInput, WorkRegisterRefusal, WorkRegisterRequest,
+    WorkResponsibilityId, WorkRulingException, WorkRulingId, WorkVerdict,
 };
 use crate::register_service::WorkRegisterService;
 use crate::types::{WorkAdmissionKey, WorkItemId};
@@ -104,10 +104,10 @@ impl WorkRegisterToolContract {
                 "Put a question to the decider of a responsibility you take part in. `scope` names the topics the decision is about; `affects` names the work a ruling on it affects (the responsibility's own work when left out; otherwise that work or work delegated under it). Pass the responsibility's `version` as `expected_version` and an `input_key` you choose for this one input. Answers the outcome with its receipt; `answer: \"full\"` adds `readback`, the responsibility as you read it after the write."
             }
             Self::Answer => {
-                "Answer an open proposal of a responsibility you take part in. An answer tells the decider something; it decides nothing. Pass the responsibility's `version` as `expected_version` and an `input_key` you choose for this one input. Answers the outcome with its receipt; `answer: \"full\"` adds `readback`, the responsibility as you read it after the write."
+                "Answer an open proposal as a participant. Put your reading in `text`. To interpret a passage, supply `interpretation` with an exact quote from the proposal and your judgment of its force, certainty and duration in context. The register checks the quote and leaves meaning to you. An answer grants no authority and makes no decision. Pass the responsibility's version as `expected_version`. Reuse `input_key` only to retry the same input. Set `answer` to \"full\" for your readback alongside the receipt."
             }
             Self::Rule => {
-                "Rule on an open proposal. Only the decider the host bound for the responsibility can, and only on a proposal within the scope it is bound for; everybody else is refused `not_the_decider`. `exceptions` state what the ruling does not cover (each optionally about one affected work item). `supersedes` names an operative ruling of this responsibility that this one replaces: the proposal must cover that ruling's scope and affected work, and the replaced ruling stays in the register, marked superseded. The ruling records the grant the host answers now; `authority_not_live` means the host no longer gives it. Pass the responsibility's `version` as `expected_version` and an `input_key` you choose for this one input. Answers the outcome with its receipt; `answer: \"full\"` adds `readback`, the responsibility as you read it after the write."
+                "Approve or reject an open proposal as its host-bound decider. State the ruling in `statement` and give your own brief `reason` for this decision when available. Each exception may name one affected work item. To replace an operative ruling, set `supersedes` to its ID. The proposal must cover its scope and affected work. The host checks your grant at commit. Pass the responsibility's version as `expected_version`. Reuse `input_key` only to retry the same input. Set `answer` to \"full\" for your readback alongside the receipt."
             }
             Self::TakeOver => {
                 "Take over the responsibility that stands for a work item, as the member the host seated on it after the earlier responsible party. You become the responsible party and the earlier one is kept as your predecessor. Read `version` with workgraph_register_succession first and pass it as `expected_version`. A caller the host did not seat on it is refused `not_the_successor`, whether or not a responsibility stands for the work; a name shared with the earlier party gives no right. While the host cannot read its own record, a caller that takes no part is answered `authority_not_known` where a responsibility stands: make the same call again. Answers the outcome with its receipt; `answer: \"full\"` adds `readback`, the responsibility as you read it after the write."
@@ -174,8 +174,9 @@ impl WorkRegisterToolContract {
                     ("proposal_id", proposal_id_schema()),
                     (
                         "text",
-                        json!({ "type": "string", "description": "The answer, for a reader." }),
+                        json!({ "type": "string", "description": "Your answer or reading of the proposal." }),
                     ),
+                    ("interpretation", interpretation_schema()),
                 ],
                 &["proposal_id", "text"],
             ),
@@ -189,6 +190,10 @@ impl WorkRegisterToolContract {
                     (
                         "statement",
                         json!({ "type": "string", "description": "The ruling, for a reader." }),
+                    ),
+                    (
+                        "reason",
+                        json!({ "type": "string", "description": "Why you made this decision, in your own words." }),
                     ),
                     (
                         "exceptions",
@@ -479,8 +484,15 @@ pub struct WorkRegisterAnswerArgs {
     pub expected_version: u64,
     /// The proposal.
     pub proposal_id: WorkProposalId,
-    /// The answer, for a reader.
+    /// The participant's answer or reading of the proposal.
     pub text: String,
+    /// The passage and the participant's judgment about its meaning.
+    #[serde(
+        default,
+        deserialize_with = "interpretation_arg",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub interpretation: Option<WorkDecisionInterpretation>,
     /// The caller's key for this one input.
     pub input_key: WorkAdmissionKey,
     /// What the call answers with; the receipt where not stated.
@@ -504,6 +516,13 @@ pub struct WorkRegisterRuleArgs {
     pub verdict: WorkVerdict,
     /// The ruling's statement, for a reader.
     pub statement: String,
+    /// The decider's own reason at the time of the ruling.
+    #[serde(
+        default,
+        deserialize_with = "reason_arg",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reason: Option<String>,
     /// What the ruling does not cover.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exceptions: Vec<WorkRegisterExceptionArg>,
@@ -515,6 +534,29 @@ pub struct WorkRegisterRuleArgs {
     /// What the call answers with; the receipt where not stated.
     #[serde(default, skip_serializing_if = "WorkRegisterWriteAnswer::is_receipt")]
     pub answer: WorkRegisterWriteAnswer,
+}
+
+// Serde also accepts positional structs and object-shaped unit variants.
+// The tool advertises only a named object of strings. Omission is allowed,
+// but an explicit null must not silently discard a reading or reason.
+fn interpretation_arg<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<WorkDecisionInterpretation>, D::Error> {
+    let fields = serde_json::Map::<String, Value>::deserialize(deserializer)?;
+    if fields.values().any(|value| !value.is_string()) {
+        return Err(serde::de::Error::custom(
+            "interpretation fields must be strings",
+        ));
+    }
+    serde_json::from_value(Value::Object(fields))
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
+fn reason_arg<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 /// One exception of a ruling, as a tool states it.
@@ -691,16 +733,16 @@ pub async fn handle_work_register_tools_call(
         }
         WorkRegisterToolContract::Answer => {
             let args: WorkRegisterAnswerArgs = parse(arguments)?;
-            (
-                WorkRegisterInput::answer(
-                    args.responsibility_id,
-                    args.expected_version,
-                    args.proposal_id,
-                    args.text,
-                ),
-                args.input_key,
-                args.answer,
-            )
+            let mut answer = WorkRegisterInput::answer(
+                args.responsibility_id,
+                args.expected_version,
+                args.proposal_id,
+                args.text,
+            );
+            if let Some(interpretation) = args.interpretation {
+                answer = answer.with_interpretation(interpretation);
+            }
+            (answer, args.input_key, args.answer)
         }
         WorkRegisterToolContract::Rule => {
             let args: WorkRegisterRuleArgs = parse(arguments)?;
@@ -711,6 +753,9 @@ pub async fn handle_work_register_tools_call(
                 args.verdict,
                 args.statement,
             );
+            if let Some(reason) = args.reason {
+                rule = rule.with_reason(reason);
+            }
             for exception in args.exceptions {
                 rule = rule.with_exception(exception.into());
             }
@@ -804,6 +849,40 @@ fn scope_schema() -> Value {
         "type": "array",
         "description": "The topics of the decision, as the host names them (for example `release.cut`). At least one.",
         "items": { "type": "string" }
+    })
+}
+
+fn interpretation_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Your interpretation of one passage in the proposal.",
+        "properties": {
+            "quote": {
+                "type": "string",
+                "description": "An exact, contiguous passage from the proposal's question."
+            },
+            "strength": {
+                "type": "string",
+                "enum": ["preference", "request", "requirement", "prohibition", "permission", "uncertain"],
+                "description": "How you understand the force of these words."
+            },
+            "certainty": {
+                "type": "string",
+                "enum": ["high", "medium", "low"],
+                "description": "Your confidence in this reading."
+            },
+            "duration": {
+                "type": "string",
+                "enum": ["once", "standing", "unspecified"],
+                "description": "How long the passage applies. Use unspecified when unclear."
+            },
+            "context": {
+                "type": "string",
+                "description": "Explain the circumstances, scope, exceptions and any uncertainty."
+            }
+        },
+        "required": ["quote", "strength", "certainty", "duration", "context"],
+        "additionalProperties": false
     })
 }
 

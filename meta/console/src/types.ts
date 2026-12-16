@@ -892,7 +892,23 @@ export interface WorkGraphWireCompletionPolicy {
   threshold?: number;
 }
 
+export interface WorkGraphOperational {
+  work_ref?: { realm_id?: string; namespace?: string; item_id?: string };
+  revision?: number;
+  state?: "ready" | "queued" | "executing" | "waiting" | "deferred" | "terminal" | "unknown";
+  claim?: "unclaimed" | "leased" | "expired" | "indefinite";
+  ready?: boolean;
+  waiting_on?: Array<{ kind?: string; item_id?: string; at?: string }>;
+  running?: { mob_id?: string; flow_id?: string; run_id?: string; observed_at?: string };
+  queued?: { mob_id?: string; flow_id?: string; run_id?: string; observed_at?: string };
+  dispositions?: unknown[];
+  display_holder?: WorkGraphWireOwnerKey;
+  progress_at?: string;
+  stale?: boolean;
+}
+
 export interface WorkGraphWireItem {
+  operational?: WorkGraphOperational;
   id?: string;
   realm_id?: string;
   namespace?: string;
@@ -909,6 +925,7 @@ export interface WorkGraphWireItem {
   due_at?: string;
   /** Informational finish-by target; never a readiness gate. */
   finish_by?: string;
+  wait_note?: { reason: string; resume_when: string };
   not_before?: string;
   snoozed_until?: string;
   completion_policy?: WorkGraphWireCompletionPolicy;
@@ -925,6 +942,8 @@ export interface WorkGraphWireItem {
 }
 
 export interface WorkGraphWireEdge {
+  realm_id?: string;
+  namespace?: string;
   kind?: string;
   from_id?: string;
   to_id?: string;
@@ -944,6 +963,8 @@ export interface WorkGraphWireBinding {
 }
 
 export interface WorkGraphWireEvent {
+  realm_id?: string;
+  namespace?: string;
   seq?: number;
   item_id?: string;
   kind?: string;
@@ -953,6 +974,9 @@ export interface WorkGraphWireEvent {
 
 /// `meta/workgraph/snapshot` result (WorkGraphSnapshot verbatim).
 export interface WorkGraphSnapshotResult {
+  operational?: boolean;
+  supports_disposition?: boolean;
+  supports_wait_note?: boolean;
   realm_id?: string;
   namespace?: string;
   all_namespaces?: boolean;

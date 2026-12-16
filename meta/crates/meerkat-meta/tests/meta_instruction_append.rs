@@ -4677,6 +4677,107 @@ async fn an_update_through_the_identity_methods_says_when_it_applies_and_reaches
     rig.shutdown().await;
 }
 
+/// Exercise the Console's combined, digest-bound change against the real
+/// identity family while a model request is in flight.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_team_configuration_change_keeps_the_session_and_the_run_in_flight() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut rig = boot_with_identity_methods(temp.path(), &["Keep ALPHA records."]).await;
+    rig.turn(CREATED, "FIRST-TURN").await;
+    let before = rig.transcript(CREATED).await;
+    let session = rig
+        .mob()
+        .resolve_bridge_session_id(&Rig::member(CREATED))
+        .await
+        .unwrap();
+    let held = rig
+        .rpc(
+            "meta/send",
+            json!({"identity": CREATED, "content": format!("{HOLD} the held run")}),
+        )
+        .await;
+    assert!(held["error"].is_null(), "{held:#}");
+    assert!(rig.asked(HOLD).await);
+
+    let read = rig.rpc("meta/identity/get", json!({"name": CREATED})).await;
+    let digest = &read["result"]["spec_digest"];
+    assert!(digest.is_string(), "{read:#}");
+    let set = json!({
+        "presentation_group": "Night shift",
+        "context": {"batch": 7},
+        "instructions": ["Keep BETA records."],
+    });
+    let plan = rig
+        .rpc(
+            "meta/identity/plan",
+            json!({
+                "change": "update", "request_id": "preview-1", "name": CREATED,
+                "expected_spec_digest": digest, "set": set,
+            }),
+        )
+        .await;
+    assert_eq!(plan["result"]["outcome"], "allow", "{plan:#}");
+    let previewed = rig.rpc("meta/identity/get", json!({"name": CREATED})).await;
+    assert_eq!(&previewed["result"]["spec_digest"], digest, "{previewed:#}");
+    assert!(
+        rig.record(CREATED).await.is_none(),
+        "a preview wrote instructions"
+    );
+
+    let applied = rig
+        .rpc(
+            "meta/identity/update",
+            json!({
+                "request_id": "apply-1", "name": CREATED,
+                "expected_spec_digest": digest, "set": set,
+            }),
+        )
+        .await;
+    assert_eq!(applied["result"]["outcome"], "done", "{applied:#}");
+    assert_eq!(
+        applied["result"]["agents"][0]["instructions"]["kind"], "applies_at_next_run",
+        "{applied:#}"
+    );
+    let saved = rig.rpc("meta/identity/get", json!({"name": CREATED})).await;
+    for field in ["presentation_group", "context", "instructions"] {
+        assert_eq!(saved["result"][field], set[field], "{field} in {saved:#}");
+    }
+    let current = &saved["result"]["spec_digest"];
+    assert_ne!(current, digest);
+    assert_eq!(&applied["result"]["agents"][0]["spec_digest"], current);
+
+    let stale = rig
+        .rpc(
+            "meta/identity/update",
+            json!({
+                "request_id": "apply-stale", "name": CREATED,
+                "expected_spec_digest": digest, "set": {"context": {"batch": 8}},
+            }),
+        )
+        .await;
+    assert_eq!(stale["error"]["data"]["kind"], "stale_spec", "{stale:#}");
+    assert_eq!(&stale["error"]["data"]["current_digest"], current);
+    rig.release.send_replace(true);
+    rig.settled(CREATED, HOLD).await;
+    assert!(entries(&rig.request_messages(HOLD)).is_empty());
+    rig.recorded(CREATED).await;
+    rig.turn(CREATED, "NEXT-TURN").await;
+    let appended = entries(&rig.request_messages("NEXT-TURN"));
+    assert_eq!(appended.len(), 1);
+    assert!(carries(&appended[0], &["Keep BETA records."]));
+    assert_eq!(
+        rig.mob()
+            .resolve_bridge_session_id(&Rig::member(CREATED))
+            .await
+            .unwrap(),
+        session
+    );
+    assert_eq!(rig.transcript(CREATED).await[..before.len()], before);
+    let verified = rig.rpc("meta/identity/get", json!({"name": CREATED})).await;
+    assert_eq!(&verified["result"]["spec_digest"], current);
+    rig.shutdown().await;
+}
+
 /// A removal of an agent through the launch's identity methods revokes the
 /// agent's instruction record, with no step from the host.
 #[tokio::test(flavor = "multi_thread")]

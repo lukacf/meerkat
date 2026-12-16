@@ -35,6 +35,56 @@ const api = (over: Partial<WorkOrdersApi> = {}): WorkOrdersApi => ({
 });
 
 describe("handoffs alongside Work orders", () => {
+  it("keeps a message-only handoff conditional when idle, including on an empty order list", async () => {
+    const door = api({ read: async () => ({ orders: [] }) });
+    const view = render(<WorkOrdersPanel api={door} handoffs={{ ...context, graph: undefined }} />);
+    const unconfirmed = await screen.findByTestId("handoff-unconfirmed");
+    expect(unconfirmed.textContent).toContain("If you intended a handoff");
+    expect(unconfirmed.textContent).toContain("A message or parent link alone");
+    expect(screen.getByTestId("handoff-standing").textContent).toContain("0 accepted");
+    expect(screen.queryByTestId("handoff-review")).toBeNull();
+    view.rerender(<WorkOrdersPanel api={door} handoffs={{ ...context, standing: { mob_id: "desk", standing: "unknown" } }} />);
+    expect(screen.queryByTestId("handoff-unconfirmed")).toBeNull();
+    expect(door.send).not.toHaveBeenCalled();
+  });
+
+  it("flags visible open child work without treating the parent or a claim as a confirmed handoff", async () => {
+    const door = api();
+    const graph = { ...context.graph!, items: [
+      ...context.graph!.items, { ...scope, id: "child", title: "Review", status: "open" },
+    ], edges: [{ ...scope, kind: "parent", from_id: "child", to_id: "item" }] };
+    const view = render(<WorkOrdersPanel api={door} handoffs={{ ...context, graph }} />);
+    expect((await screen.findByTestId("handoff-unconfirmed")).textContent).toContain("1 parent with open child");
+    expect(screen.getByTestId("handoff-standing").textContent).toContain("1 accepted");
+    view.rerender(<WorkOrdersPanel api={door} handoffs={{ ...context, graph: { ...graph, unreadableItemIds: ["child"] } }} />);
+    expect(screen.queryByTestId("handoff-unconfirmed")).toBeNull();
+    expect(door.send).not.toHaveBeenCalled();
+  });
+
+  it("keeps acceptance visible alongside current queued or running work and drops the observation with access", async () => {
+    const door = api();
+    const flow = { mob_id: "desk", flow_id: "review", run_id: "attempt", observed_at: "2030-12-31T12:00:02Z" };
+    const panel = (queued: boolean, denied = false) => <WorkOrdersPanel api={door} handoffs={{ ...context, graph: {
+      ...context.graph!, denied, edges: [], items: [{ ...context.graph!.items[0],
+        claim: { owner: { key }, claimed_at: "2030-12-31T11:59:00Z" },
+        operational: { work_ref: { ...scope, item_id: "item" }, revision: 4, claim: "indefinite",
+          waiting_on: [], ready: false, ...(queued ? { state: "queued", queued: flow } : { state: "executing", running: flow }) },
+      }],
+    } }} />;
+    const view = render(panel(true));
+    const row = await screen.findByTestId("work-order:offerer:one");
+    expect(row.textContent).toContain("Queued");
+    fireEvent.click(row);
+    expect(screen.getByTestId("handoff-detail").textContent).toContain("Queued · desk / review / attempt");
+    view.rerender(panel(false));
+    expect(row.textContent).toContain("Running");
+    expect(screen.getByTestId("handoff-detail").textContent).toContain("Recorded");
+    view.rerender(panel(false, true));
+    expect(row.textContent).toContain("Activity unknown");
+    expect(screen.getByTestId("handoff-detail").textContent).not.toContain("attempt");
+    expect(door.send).not.toHaveBeenCalled();
+  });
+
   it("reads only standing on entry, checks the ledger on request and refreshes both afterward", async () => {
     const door = api();
     const readStanding = vi.fn(async () => context.standing);

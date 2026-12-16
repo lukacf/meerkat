@@ -1991,6 +1991,20 @@ describe("WorkGraph parsers", () => {
     assert.deepEqual(released, parseWorkItem({ ...claimedItem, due_at: timestamp }));
   });
 
+  it("a view reads both parts of a wait note without changing readiness", () => {
+    const note = { reason: "Await input", resume_when: "The reviewer attaches it" };
+    const answer = { ...claimedItem, wait_note: note };
+    const view = parseWorkItemView(answer);
+    assert.deepEqual(view.wait_note, note);
+    assert.equal(view.snoozed_until, claimedItem.snoozed_until);
+    assert.equal(parseWorkItemView(claimedItem).wait_note, undefined);
+    assert.equal(parseWorkItemView({ ...claimedItem, wait_note: null }).wait_note, undefined);
+    assert.deepEqual(parseWorkItem(answer), parseWorkItem(claimedItem));
+    for (const invalid of [42, {}, { reason: "Waiting" }, { ...note, resume_when: 42 }]) {
+      assert.throws(() => parseWorkItemView({ ...claimedItem, wait_note: invalid }));
+    }
+  });
+
   it("the released item reader reads an answer that carries finish_by and loses nothing else", () => {
     // `WorkItem` is the type of the last release: it has no finish_by. A
     // client that reads an answer of this release through it reads past the

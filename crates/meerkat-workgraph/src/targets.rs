@@ -20,6 +20,61 @@ use crate::types::{
     WorkItemId, WorkNamespace,
 };
 
+/// Operator instructions retained with an item. Neither field changes
+/// eligibility, proves progress or schedules an automatic wake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+#[non_exhaustive]
+pub struct WorkWaitNote {
+    #[serde(deserialize_with = "note_text")]
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 512)))]
+    reason: String,
+    #[serde(deserialize_with = "note_text")]
+    #[cfg_attr(feature = "schema", schemars(length(min = 1, max = 512)))]
+    resume_when: String,
+}
+
+fn validate_note(value: &str) -> Result<String, &'static str> {
+    let value = value.trim();
+    if value.is_empty() || value.chars().count() > 512 || value.contains('\0') {
+        return Err("wait note fields require 1 to 512 characters of text");
+    }
+    Ok(value.to_owned())
+}
+
+fn note_text<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    validate_note(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+}
+
+impl WorkWaitNote {
+    pub fn new(reason: &str, resume_when: &str) -> Result<Self, crate::WorkGraphError> {
+        let text = |s| validate_note(s).map_err(|e| crate::WorkGraphError::InvalidInput(e.into()));
+        Ok(Self {
+            reason: text(reason)?,
+            resume_when: text(resume_when)?,
+        })
+    }
+
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
+
+    pub fn resume_when(&self) -> &str {
+        &self.resume_when
+    }
+}
+
+/// An explicit note change. Omitting the field preserves the prior note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+#[non_exhaustive]
+pub enum WorkWaitNoteUpdate {
+    Set { value: WorkWaitNote },
+    Clear {},
+}
+
 /// The targets a work item carries beside its released members.
 ///
 /// A target is item data only: it does not gate readiness, a claim or a
@@ -31,6 +86,9 @@ pub struct WorkItemTargets {
     /// Nonoperative finish-by target; it does not gate readiness or claims.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_by: Option<DateTime<Utc>>,
+    /// Informational instructions for a wait, independent of readiness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_note: Option<WorkWaitNote>,
 }
 
 impl WorkItemTargets {
@@ -44,12 +102,13 @@ impl WorkItemTargets {
     pub fn with_finish_by(finish_by: DateTime<Utc>) -> Self {
         Self {
             finish_by: Some(finish_by),
+            ..Self::default()
         }
     }
 
     /// Whether no target is set.
     pub fn is_none(&self) -> bool {
-        self.finish_by.is_none()
+        self.finish_by.is_none() && self.wait_note.is_none()
     }
 }
 
@@ -99,6 +158,9 @@ pub struct WorkItemTargetsUpdate {
     /// Absent/null keeps the target; an explicit operation sets or clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_by: Option<WorkFinishByUpdate>,
+    /// Informational instructions for a wait, independent of readiness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_note: Option<WorkWaitNoteUpdate>,
 }
 
 impl WorkItemTargetsUpdate {
@@ -111,12 +173,13 @@ impl WorkItemTargetsUpdate {
     pub fn with_finish_by(update: WorkFinishByUpdate) -> Self {
         Self {
             finish_by: Some(update),
+            ..Self::default()
         }
     }
 
     /// Whether every target is kept.
     pub fn is_keep(&self) -> bool {
-        self.finish_by.is_none()
+        self.finish_by.is_none() && self.wait_note.is_none()
     }
 
     /// The targets an item has after this update, given the ones it had.
@@ -126,6 +189,11 @@ impl WorkItemTargetsUpdate {
             None => {}
             Some(WorkFinishByUpdate::Set(value)) => next.finish_by = Some(*value),
             Some(WorkFinishByUpdate::Clear) => next.finish_by = None,
+        }
+        match &self.wait_note {
+            None => {}
+            Some(WorkWaitNoteUpdate::Set { value }) => next.wait_note = Some(value.clone()),
+            Some(WorkWaitNoteUpdate::Clear {}) => next.wait_note = None,
         }
         next
     }

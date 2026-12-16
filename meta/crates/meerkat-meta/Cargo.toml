@@ -161,6 +161,7 @@ serde = { version = "1", features = ["derive"] }
 # Meerkat Core's exact pin, and Cargo.lock holds the version.
 serde-saphyr = { version = "2.0.0", default-features = false, features = ["deserialize"] }
 serde_json = "1.0.157"
+jsonschema = { workspace = true }
 uuid = { version = "1", features = ["v5"] }
 schemars = "1.2.1"
 toml = "0.8"

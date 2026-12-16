@@ -219,11 +219,11 @@ describe("question sets in the Console", () => {
   });
 });
 
-// An answered set in the asking agent's chat: the chat's active area (below
-// the newest turn) holds what still needs the person, and what was answered
-// stays with the turn it was answered after.
-describe("an answered question set in the agent's chat", () => {
+// The chat's active area holds only what still needs the person.
+describe("questions and alerts in the agent's chat", () => {
   const other = "identity:release-reviewer";
+  const alertId = `decision:${"c".repeat(64)}`;
+  const alertText = "The release needs a scope decider.\nWork can continue.";
   const row = (id: string, label: string) => ({
     identity: id, member_id: id, agent_id: id, label, kind: "member", state: "running", addressable: true,
     affordances: { can_send_message: true }, model_capabilities: { image_input: false },
@@ -235,9 +235,10 @@ describe("an answered question set in the agent's chat", () => {
   /** A gateway with two agents, one earlier turn of the asking agent, one
    * open set of it, and a stream the row writes a later turn to. Its clock
    * (the turns' times and the decision's) is `aheadMs` ahead of the page's. */
-  function chatGateway(aheadMs = 0, moreSets: readonly unknown[] = []) {
+  function chatGateway(aheadMs = 0, moreSets: readonly unknown[] = [], withAlert = false) {
     const clock = () => Date.now() + aheadMs;
     let sets: unknown[] = [questionSet(), ...moreSets];
+    let alerts = withAlert ? [{ pending_id: alertId, origin: { identity }, text: alertText, subject_digest: DIGEST }] : [];
     const decided: Array<Record<string, unknown>> = [];
     const decidedAt: number[] = [];
     const frames: Array<Record<string, unknown>> = [...turn("turn-1", clock() - 600_000, "Plan the release.", "One thing first: which region?")];
@@ -250,7 +251,7 @@ describe("an answered question set in the agent's chat", () => {
         activity_feed: { filter_presets: [], active_preset_id: "all" },
       }) as never,
       loadModules: async () => ({ modules: [] }) as never,
-      capabilities: async () => ({ version: "test", methods: ["meta/console/send", "meta/console/timeline", "meta/gating/pending", "meta/gating/decide", "meta/gating/audit", "meta/gating/questions"] }) as never,
+      capabilities: async () => ({ version: "test", methods: ["meta/console/send", "meta/console/timeline", "meta/gating/pending", "meta/gating/decide", "meta/gating/audit", "meta/gating/questions", "meta/gating/alerts"] }) as never,
       whoami: async () => person,
       queryTimeline: async (input) => ({
         frames: frames.filter((frame) => !input.identity || frame.identity === input.identity) as never,
@@ -265,11 +266,16 @@ describe("an answered question set in the agent's chat", () => {
         if (input.command === "listGatingPending") return { command: input.command, accepted: true, result: { pending: [] } } as never;
         if (input.command === "listGatingAudit") return { command: input.command, accepted: true, result: { entries: [] } } as never;
         if (input.command === "listQuestionSets") return { command: input.command, accepted: true, result: { question_sets: sets } } as never;
+        if (input.command === "listAlerts") return { command: input.command, accepted: true, result: { alerts } } as never;
         if (input.command === "decideGating") {
           const params = { ...(input.params as Record<string, unknown>) };
           decided.push(params);
-          sets = [];
           decidedAt.push(clock());
+          if (params.pending_id === alertId) {
+            alerts = [];
+            return { command: input.command, accepted: true, result: { pending_id: alertId, kind: "alert", outcome: "acknowledged", decided_at_ms: decidedAt.at(-1) } } as never;
+          }
+          sets = [];
           return { command: input.command, accepted: true, result: { pending_id: params.pending_id, kind: "question_set", outcome: "answered", decided_at_ms: decidedAt[decidedAt.length - 1] } } as never;
         }
         return { command: input.command, accepted: true, result: {} } as never;
@@ -282,6 +288,11 @@ describe("an answered question set in the agent's chat", () => {
     };
     return {
       fake, decided, clock,
+      tool(name: string, timestampMs: number) {
+        const frame = { id: name, event: "tool_call_requested", identity, interactionId: "turn-1", timestampMs, data: { id: name, name, args: {} } };
+        frames.push(frame);
+        for (const listener of listeners) listener(frame as never);
+      },
       /** The gateway no longer lists this set (it was resolved elsewhere). */
       drop(pendingId: string) { sets = sets.filter((set) => (set as { pending_id: string }).pending_id !== pendingId); },
       /** The gateway's own time of each decision it answered. */
@@ -309,6 +320,39 @@ describe("an answered question set in the agent's chat", () => {
     await act(async () => { gatewayOf.later("turn-2", "Go on with Europe.", "Europe goes first."); });
     return screen.findByTestId(`chat-turn:${identity}:1`);
   };
+
+  it("leaves an acknowledged alert in place as tools and later turns arrive, without closing an open question", async () => {
+    const gatewayOf = chatGateway(600_000, [], true);
+    render(<ConsoleApp baseUrl="" transport={gatewayOf.fake} />);
+    const first = await chat();
+    const button = await screen.findByTestId(`alert-acknowledge:${alertId}`);
+    act(() => button.focus());
+    fireEvent.click(button);
+    await screen.findByText("Acknowledged");
+    await act(async () => { gatewayOf.tool("workgraph_list", gatewayOf.decidedAt[0]); });
+    const tool = await screen.findByText("workgraph_list");
+    const second = await laterTurn(gatewayOf);
+    expect(first.contains(screen.getByText("Acknowledged"))).toBe(true);
+    const receipt = screen.getByTestId(`alert-receipt:${alertId}`);
+    expect(receipt.compareDocumentPosition(tool) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(receipt.compareDocumentPosition(second) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(receipt.textContent).toContain(alertText);
+    expect(receipt.querySelector("button")).toBeNull();
+    expect(screen.queryByTestId(`alert:${alertId}`)).toBeNull();
+    expect(cards()).toHaveLength(1);
+    expect(second.compareDocumentPosition(cards()[0]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(gatewayOf.decided).toEqual([{ pending_id: alertId, decision: "approve", presented_digest: DIGEST }]);
+  });
+
+  it("leaves an answered question above tools that arrive without a new user turn", async () => {
+    const gatewayOf = chatGateway();
+    render(<ConsoleApp baseUrl="" transport={gatewayOf.fake} />);
+    sendAnswers(await answerInChat());
+    await waitFor(() => expect(receipts()).toHaveLength(1));
+    await act(async () => { gatewayOf.tool("workgraph_register_read", gatewayOf.decidedAt[0] + 1_000); });
+    const tool = await screen.findByText("workgraph_register_read");
+    expect(receipts()[0].compareDocumentPosition(tool) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
 
   it("sends a set's answers once", async () => {
     const gatewayOf = chatGateway();
@@ -499,7 +543,7 @@ describe("an answered question set in the agent's chat", () => {
     expect((await screen.findByTestId("question-set-notice")).textContent).toBe("This question is no longer listed here.");
     // The first set is answered with the focus in its card.
     const sendButton = within(card).getByRole("button", { name: "Send answers" });
-    sendButton.focus();
+    act(() => sendButton.focus());
     fireEvent.click(sendButton);
     await waitFor(() => expect(receipts().length).toBe(1));
     await act(async () => { await new Promise((resolve) => window.setTimeout(resolve, 30)); });

@@ -4856,6 +4856,7 @@ A row:
 | `actor.principal` | `string` | The caller's principal; absent for `anonymous` |
 | `actor.issuer`, `actor.subject` | `string` | A person's verified OIDC issuer and `sub` |
 | `actor.assurance` | `string` | `person_authenticated` or `service_credential`; absent otherwise |
+| `actor.mcp_token_id` | `string` | Public ID of a named personal MCP grant when it was used for the operation. The bearer is never an audit field. |
 | `actor.login_scope_digest` | `string` | A person's login, as `sha256:` and the lowercase hex SHA-256 of the token's signed `sid`, else of the token's unpadded base64url SHA-256 digest (the form a gating decision record keeps); never the token |
 | `method` | `string` | The console method, or `/console/mcp-apps/call-tool` for an MCP app tool call |
 | `target` | `object` | The identifiers among the params (the member a change targets: `identity`, `member_id`, `agent_id`, `agent_identity`; an upserted access rule's `rule_id`; `realm`, `role`, `principal`, `name`, `decision`, `action`, `operation`, `enabled`, `expected_revision`; the known target ids `id`, `run_id`, `flow_id`, `session_id`, `resume_session_id`, `source_member_id`, `from_member_id`, `local_member_id`, `remote_member_id`, `remote_mob_id`, `remote_peer_id`, `mob_id`, `schedule_id`, `memory_id`, `pending_id`, `approver_id`, `operation_id`, `binding_id`, `subscription_id`, `source_id`, `batch_id`, `blob_id` and `decision_id`; and the other `id` and `*_id` fields; a checked access edit's inside its `checked_v1` envelope), or a tool call's `identity` and `tool`; never content such as messages, memory bodies, labels or configurations |
@@ -8289,6 +8290,35 @@ value says nothing of audiences answers every caller as before.
 - `close` without `status` records `completed`. Pass `status` explicitly when
   the outcome is anything else.
 
+### Operational snapshots and group receipts
+
+Snapshots with `operational: true` add an `operational` object to each
+item. Match `work_ref` and `revision` before using its `state`, `claim`,
+`ready` and `waiting_on`. Optional fields include `queued` or `running` (mob, flow,
+run IDs and `observed_at`), `display_holder`, `progress_at` and `stale`.
+An absent observation leaves activity unknown. Use the item's original
+claim for any write. A display grouping grants no rights.
+
+For grouped changes check `supports_disposition` and the Console's mutation
+capability. The caller needs both WorkGraph view and manage access.
+Submit 1 to 32 source pins in `items`. Each pin contains `id` and
+`expected_revision`. Supply another pin in `retained` for `consolidate`
+(related links) or `supersede` (replacement links and cancellation).
+Omit it for `cancel`. Give a single-line reason up to 512 UTF-8 bytes.
+Choose a fresh `key` for each decision. Repeat the exact request with
+that key after a lost response. Access and resulting revisions are
+checked again. The receipt includes the resulting source revisions.
+
+When a snapshot reports `supports_wait_note: true`, a create or manual
+block can include a `wait_note` object with `reason` and `resume_when`.
+Each string must contain 1–512 Unicode scalar values after trimming.
+The note follows the item's audience. On update, pass
+`{"op":"set","value":{"reason":"Waiting for review","resume_when":"Review attached"}}`
+as `wait_note` or use `{"op":"clear"}`. Omitting the field leaves it alone.
+An optional `snoozed_until` timestamp on the same update defers readiness
+in that revision. A manual block has no automatic return to open.
+Neither clearing the note nor reaching the time clears a block.
+
 ### Read methods (ABAC `workgraph.view`)
 
 | Method | Params | Result |
@@ -8315,12 +8345,13 @@ The paging rules are Meerkat's (`docs/api/rpc.mdx`, `workgraph/list`).
 
 | Method | Params | Result |
 |--------|--------|--------|
-| `meta/workgraph/create` | `{title, description?, priority?, completion_policy?, labels?, due_at?, finish_by?, not_before?, snoozed_until?, external_refs?, evidence_refs?, status?, namespace?}`; `status` is `open` or `blocked`; `finish_by` is an RFC 3339 timestamp, a target that gates nothing | `{item}` |
-| `meta/workgraph/update` | `{id, expected_revision, title?, description?, priority?, labels?, due_at?, finish_by?, not_before?, snoozed_until?, namespace?}`; `finish_by` is `{op: "set", value}` with an RFC 3339 timestamp or `{op: "clear"}`, and an omitted or null `finish_by` keeps the target | `{item}` |
+| `meta/workgraph/create` | `{title, description?, priority?, completion_policy?, labels?, due_at?, finish_by?, not_before?, snoozed_until?, wait_note?, external_refs?, evidence_refs?, status?, namespace?}`; `status` is `open` or `blocked`; `finish_by` is an RFC 3339 timestamp, a target that gates nothing | `{item}` |
+| `meta/workgraph/update` | `{id, expected_revision, title?, description?, priority?, labels?, due_at?, finish_by?, not_before?, snoozed_until?, wait_note?, namespace?}`; `finish_by` is `{op: "set", value}` with an RFC 3339 timestamp or `{op: "clear"}`, and an omitted or null `finish_by` keeps the target | `{item}` |
 | `meta/workgraph/claim` | `{id, expected_revision, owner: {kind, id, display_name?}, lease_seconds?, namespace?}`; the nested `{key: {kind, id}}` owner form is also accepted, and results always use it. On the console (`POST /console/rpc`) the claim is owned by its caller, owner `{kind: "principal", id}` of the caller's access principal: `owner` may be left out, one that names anyone else or carries `display_name` is refused `-32602`, and an open console's caller without a token is refused `-32057` `person_authentication_required` | `{item}` |
 | `meta/workgraph/release` | `{id, expected_revision, namespace?}`; on the console the claim's owner releases it, and so does an access admin: an admin's release of someone else's claim is a break-glass release, whose Released event in the work graph's events records the admin and the released claim under `break_glass`. Anyone else is refused `-32030` `access_denied`, an open console's caller without a token `-32057` `person_authentication_required`. The release is bound to `expected_revision`, and the console reads the caller's grants again after its item read. The stdio gateway releases any claim | `{item}` |
+| `meta/workgraph/dispose` | Signed-in Console only. `{key, action, items, retained?, reason, namespace?}` | Atomic receipt with `realm_id`, `namespace`, `actor`, `at`, `key`, `action`, `reason`, `items` and any `retained` pin |
 | `meta/workgraph/close` | `{id, expected_revision, status?, namespace?}`; `status` is `completed` (default), `cancelled`, or `failed` | `{item}` |
-| `meta/workgraph/block` | `{id, expected_revision, namespace?}`; blocker edges are `link` with kind `blocks` | `{item}` |
+| `meta/workgraph/block` | `{id, expected_revision, namespace?, wait_note?}`; blocker edges are `link` with kind `blocks` | `{item}` |
 | `meta/workgraph/link` | `{kind, from_id, to_id, namespace?}`; `kind` is `blocks`, `parent`, `related`, `supersedes`, or `derived_from` | `{edge: WorkEdge}` |
 | `meta/workgraph/evidence/add` | `{id, expected_revision, evidence: {kind, id, label?, summary?, withdraws?}, namespace?}`; `evidence` is an object, not a string; `withdraws` lists the ids of earlier evidence on the item that the new ref withdraws (nothing is removed; a withdrawal of an unknown id, of the ref's own id, of another withdrawal, or of confirmation or execution evidence is refused `-32602`) | `{item}` |
 | `meta/workgraph/policy/escalate` | `{binding_id, id, expected_revision, completion_policy, namespace?}`; the authority witness is fetched server-side from `binding_id`, `authority_projection` is rejected | `{item}` |
@@ -12263,9 +12294,54 @@ on `rpc_gateway`, the `console_mcp` init param on `meta_gateway`) also serves
 the Console's operations as MCP tools at `POST /console/mcp`, and then lists
 `console_mcp` in `meta/capabilities.feature_capabilities`, on the stdio
 surface and on the Console route. A gateway that does not list it has no
-route at that path. Each tool is one of the Console methods on this page,
-answered for the caller the Console takes the request for, and no tool
-decides an approval. See [The Console over MCP](/guides/console-mcp).
+route at that path. Named credentials on an authenticated writable Console
+with `console_mcp_personal` and `console_mcp_scoped` can delegate operations
+including the Console's approval flows. Each tool maps to one Console
+operation. See [the tool inventory](/guides/console-mcp#tool-inventory) for
+the required permissions, [the protocol](/guides/console-mcp#the-protocol)
+for transport details and [approval examples](/guides/console-mcp#approvals-and-other-console-operations)
+for the evidence that must accompany a decision.
+
+### Personal token management
+
+`POST /console/mcp/token` accepts a JSON body from a verified Console
+login. The request must include `X-Meerkat-Console: personal-mcp` and
+`expected_caller_scope` from `meta/console/whoami`. Use the same-origin
+browser session or the signed-in person's bearer. A personal MCP token
+itself cannot authenticate to this endpoint. Keep these responses out
+of HTTP logs and caches. Responses use `Cache-Control: no-store`.
+
+```json
+{
+  "action": "create",
+  "expected_caller_scope": "<caller_scope>",
+  "name": "Review desk",
+  "expiration": { "kind": "duration", "seconds": 3600 },
+  "permissions": ["agents_read", "approvals_read"]
+}
+```
+
+| Action | Additional fields | Result |
+| --- | --- | --- |
+| `create` | `name` (1–80 characters after trimming), a nonempty `permissions` array of [scope names](/guides/console-mcp#what-the-client-can-do) and `expiration` | `id`, the one-time `token`, `created_at` and `expires_at` |
+| `list` | None | `durable`, `legacy_expires_at` and the caller's `tokens` with `id`, `name`, `permissions`, `created_at`, `expires_at`, `last_used_at`, `revoked_at` and `status` of `active`, `restricted`, `expired` or `revoked` |
+| `revoke_named` | `id` of one of this person's credentials | `id` and `revoked_at`. Replaying a revocation preserves the original timestamp while the record is retained. |
+| `issue`, `status`, `revoke` | None | Original login-bound credential contract. Only `issue` returns its value. |
+
+All timestamps here are Unix seconds. `expiration` accepts
+`{"kind":"duration","seconds":3600}`, `{"kind":"at","epoch_seconds":...}`
+or `{"kind":"never"}`. A finite deadline must be between one second and
+366 days in the future. `expires_at: null` on a named grant means it has
+no deadline. A null last use means no observed authentication since this
+instance started. Only the issuer and subject that created the token can
+list or revoke it. An administrator can use `meta/console/revoke_sessions`
+to invalidate all of a principal's credentials.
+
+A malformed request or unknown scope returns `400`. A stale caller scope
+returns `409`, an invalid name or expiration `422` and capacity exhaustion
+`429`. If a create response is lost, check the list before trying again and
+revoke any credential whose value you did not receive.
+
 
 ## Mob announcements (optional)
 

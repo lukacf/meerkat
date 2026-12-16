@@ -136,7 +136,7 @@ memory-evals: ## Validate memory calibration profiles/fixtures + gate mock-lane 
 # it names. Pre-building costs nothing on a warm tree and makes the 600s
 # measure the eval. A build failure still fails this target, with a compiler
 # error instead of a misattributed timeout.
-	$(CARGO) build --quiet --bins
+	$(CARGO) build --quiet -p meerkat-meta --bin distiller-eval --bin steward-eval --bin hygienist-eval
 	@scripts/memory-evals --check
 	@scripts/memory-evals --stage distiller --mode mock
 	@scripts/memory-evals --stage steward --mode mock

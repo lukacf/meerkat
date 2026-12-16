@@ -239,6 +239,16 @@ mod counted_by_the_rows {
 
 #[async_trait]
 impl WorkGraphStore for SqliteWorkGraphStore {
+    async fn work_disposition(
+        &self,
+        operation: crate::WorkDispositionOperation,
+    ) -> Result<(Vec<crate::WorkDispositionReceipt>, Vec<WorkItem>), WorkGraphError> {
+        hand_over(self, move |store| {
+            answered(store.work_disposition(operation))
+        })
+        .await
+    }
+
     fn kind(&self) -> WorkGraphStoreKind {
         OnThisThread(self).kind()
     }
@@ -686,6 +696,17 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         let binding_id = binding_id.clone();
         hand_over(self, move |store| {
             answered(store.get_execution_binding(&realm_id, &namespace, &binding_id))
+        })
+        .await
+    }
+
+    async fn execution_bind_event(
+        &self,
+        binding: &WorkExecutionBinding,
+    ) -> Result<Option<WorkGraphEvent>, WorkGraphError> {
+        let binding = binding.clone();
+        hand_over(self, move |store| {
+            answered(store.execution_bind_event(&binding))
         })
         .await
     }

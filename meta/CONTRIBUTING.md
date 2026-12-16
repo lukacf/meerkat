@@ -50,6 +50,40 @@ required hosted-CI gate. See the monorepo's
 [`.github/workflows/meta-ci.yml`](../.github/workflows/meta-ci.yml) for the
 console, voice, TypeScript, and other required hosted checks.
 
+### Console MCP acceptance
+
+Run the following from the monorepo root. The browser test exercises
+the built Console against controlled responses and can save screenshots.
+The gateway test uses the same UI to issue a personal credential, then
+runs the official TypeScript MCP client against an isolated Rust fixture.
+It checks discovery, image transfers, escalation, question sets, alert
+acknowledgments, live access changes, agent and WorkGraph changes, goal
+confirmation, work orders, revocation and a full process restart without
+calling a provider. The default browser shards
+include both scenarios in the `mcp` family. The Python SDK's production
+gateway tests cover schedules and optional memory storage, which this
+library-mode fixture does not mount.
+
+```bash
+./scripts/repo-cargo build --locked -p meerkat-meta --example console_acceptance_fixture
+META_BROWSER_EVIDENCE=/tmp/console-mcp npm --prefix meta/console run test:mcp-access
+META_EXAMPLE_BIN_DIR=/absolute/path/to/debug/examples npm --prefix meta/console run e2e:mcp
+```
+
+Set `META_EXAMPLE_BIN_DIR` to the build's examples directory, or leave
+it unset to let the fixture runner build the example. Set
+`PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH` to use an installed Chromium.
+For a larger offline test, set `META_MCP_SCALE=1` to create 2,001
+work items and page through them with the SDK. With the same setting,
+`sdk/python/tests/test_console_mcp_real_gateway.py` provisions a 550-agent
+roster for its pagination test. It normally uses 130 agents. Set
+`META_GATEWAY_BIN` to the built `rpc_gateway` for that suite.
+For an optional live conversation, set `META_MCP_LIVE=1`,
+`META_FIXTURE_MODEL` and the matching provider credential in the environment.
+This path makes billable calls for startup and one short turn. It omits
+the administrative changes. Keep tracing and HTTP body recording off when
+handling the one-time token.
+
 ## Branch Conventions
 
 - `main` — stable, PRs merge here

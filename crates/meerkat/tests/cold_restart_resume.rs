@@ -438,6 +438,36 @@ mod tests {
             message: Option<WorkInstructionOrigin>,
         }
 
+        // The archive authorizes one reader and proposal independently of
+        // the current session. It cannot supply a live citation.
+        struct Archive<'a> {
+            reader: &'a WorkOwnerKey,
+            responsibility: &'a WorkResponsibilityId,
+            proposal: &'a WorkProposalId,
+            message: Option<&'a WorkInstructionOrigin>,
+        }
+
+        impl meerkat::WorkInstructionHistory for Archive<'_> {
+            fn original_for_history(
+                &self,
+                principal: &WorkOwnerKey,
+                realm: &str,
+                namespace: &WorkNamespace,
+                responsibility: &WorkResponsibilityId,
+                proposal: &WorkProposalId,
+            ) -> Option<WorkInstructionOrigin> {
+                if principal != self.reader
+                    || realm != REALM
+                    || namespace != &WorkNamespace::default()
+                    || responsibility != self.responsibility
+                    || proposal != self.proposal
+                {
+                    return None;
+                }
+                self.message.cloned()
+            }
+        }
+
         struct Current {
             owner: Owner,
             document: Session,
@@ -1211,6 +1241,69 @@ mod tests {
                 owner.cite(&service, &reviewer, replacement).await,
                 Err(CitationError::Unavailable)
             ));
+            if let Some(message) = &owner.message {
+                let responsibility = &owner.responsibility;
+                let mut archive = Archive {
+                    reader: reader.owner_key().unwrap(),
+                    responsibility,
+                    proposal: &proposal,
+                    message: Some(message),
+                };
+                let history = reviewer
+                    .historical_instruction_origin(&archive, responsibility, &proposal)
+                    .await
+                    .unwrap();
+                assert_eq!(&history, message);
+                assert_eq!(history.words, WORDS);
+                assert_eq!(history.instruction.revision.get(), 1);
+                // Even the proposer needs the archive's permission.
+                assert!(matches!(
+                    writer
+                        .historical_instruction_origin(&archive, responsibility, &proposal)
+                        .await,
+                    Err(CitationError::Unavailable)
+                ));
+
+                let mut edited = message.clone();
+                edited.message_revision = "edit-3".into();
+                archive.message = Some(&edited);
+                assert!(matches!(
+                    reviewer
+                        .historical_instruction_origin(&archive, responsibility, &proposal)
+                        .await,
+                    Err(CitationError::Unrelated)
+                ));
+                archive.message = None;
+                assert!(matches!(
+                    reviewer
+                        .historical_instruction_origin(&archive, responsibility, &proposal)
+                        .await,
+                    Err(CitationError::Unavailable)
+                ));
+
+                // The replacement was admitted without an origin. Matching
+                // its words and revision later cannot add an author.
+                let later = WorkInstructionOrigin {
+                    instruction: cited.instruction().clone(),
+                    words: cited.words().into(),
+                    ..message.clone()
+                };
+                archive.proposal = replacement;
+                archive.message = Some(&later);
+                assert!(matches!(
+                    reviewer
+                        .historical_instruction_origin(&archive, responsibility, replacement)
+                        .await,
+                    Err(CitationError::Unrelated)
+                ));
+
+                // Allow the live source read too. Withdrawal still defeats it.
+                owner.read = Some((reader.owner_key().unwrap().clone(), proposal.clone()));
+                assert!(matches!(
+                    owner.cite(&service, &reviewer, &proposal).await,
+                    Err(CitationError::Unavailable)
+                ));
+            }
             stand_down(&service, &machine).await;
         }
     }

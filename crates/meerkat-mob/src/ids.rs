@@ -293,9 +293,20 @@ impl AgentIdentity {
 // ---------------------------------------------------------------------------
 
 pub(crate) use meerkat_core::connection::member_id::decode_member_id;
-pub use meerkat_core::connection::member_id::{
-    ENCODED_MEMBER_ID_MARKER, member_id_for_name, name_for_member_id,
-};
+/// The roster codec reserves this marker for encoded member IDs.
+pub const ENCODED_MEMBER_ID_MARKER: &str =
+    meerkat_core::connection::member_id::ENCODED_MEMBER_ID_MARKER;
+
+/// Encode a name when seating a member. See
+/// [the shared roster encoding](meerkat_core::connection::member_id::member_id_for_name).
+pub fn member_id_for_name(name: &str) -> std::borrow::Cow<'_, str> {
+    meerkat_core::connection::member_id::member_id_for_name(name)
+}
+
+/// Recover a member name from its roster ID using the same codec.
+pub fn name_for_member_id(member_id: &str) -> std::borrow::Cow<'_, str> {
+    meerkat_core::connection::member_id::name_for_member_id(member_id)
+}
 
 /// Monotonically increasing generation counter for a mob member.
 ///

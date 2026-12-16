@@ -2438,7 +2438,22 @@ fn console_json_router_with_state(state: ConsoleJsonState) -> Router {
     // beside the Console's own and inside the same check of the host a
     // request names: a `POST`, as the Console's request door is.
     let router = if mcp_door::mounted(&state) {
-        router.route("/console/mcp", post(mcp_door::route))
+        // Storage diagnostics describe this gateway's own stores. Resolve
+        // the host path here, before any request selects a mob.
+        let root = state
+            .runtime
+            .as_ref()
+            .and_then(MobRuntime::resolved_storage)
+            .and_then(|storage| storage.state_dir)
+            .and_then(|dir| {
+                dir.to_str()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_owned)
+            });
+        router.route(
+            "/console/mcp",
+            post(mcp_door::route).layer(axum::Extension(mcp_door::GatewayStorageRoot(root))),
+        )
     } else {
         router
     };

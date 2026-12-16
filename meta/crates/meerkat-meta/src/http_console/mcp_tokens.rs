@@ -142,32 +142,32 @@ fn epoch_seconds(now: SystemTime) -> Result<u64, StatusCode> {
         .as_secs())
 }
 
-impl Grants {
-    pub(super) fn resolve(
+impl ConsoleJsonState {
+    pub(super) fn resolve_mcp_caller(
         &self,
-        state: &ConsoleJsonState,
+        grants: &Grants,
         token: &str,
     ) -> Option<(ConsoleHttpAuthContext, Access)> {
-        if !available(state) {
+        if !available(self) {
             return None;
         }
         let digest: [u8; 32] = Sha256::digest(token.as_bytes()).into();
         let now = SystemTime::now();
         let key = digest_key(&digest);
-        let (caller, access) = if let Some(grant) = state
+        let (caller, access) = if let Some(grant) = self
             .session_fences
             .read_mcp_grants(|entries| entries.get(&key).cloned())
         {
             let caller = ResolvedConsoleCaller::scoped_mcp(
-                &state.decisions,
-                &state.session_fences,
+                &self.decisions,
+                &self.session_fences,
                 &grant,
                 key,
                 digest,
             )?;
-            if let Ok(mut used) = self.used.lock() {
+            if let Ok(mut used) = grants.used.lock() {
                 if used.len() >= LIMIT && !used.contains_key(&grant.id) {
-                    state.session_fences.read_mcp_grants(|entries| {
+                    self.session_fences.read_mcp_grants(|entries| {
                         let current: BTreeSet<_> =
                             entries.values().map(|g| g.id.as_str()).collect();
                         used.retain(|id, _| current.contains(id.as_str()));
@@ -177,21 +177,23 @@ impl Grants {
             }
             (caller, Access::Scoped(grant.permissions))
         } else {
-            let caller = self.legacy.lock().ok()?.get(&digest)?.caller.clone();
+            let caller = grants.legacy.lock().ok()?.get(&digest)?.caller.clone();
             caller.verification.current_at(now)?;
             (caller, Access::Legacy)
         };
-        let mut context = super::console_caller_auth_context(caller, state.access.as_ref());
+        let mut context = super::console_caller_auth_context(caller, self.access.as_ref());
         // The memory panel's projection also controls history, aggregates
         // and cross-runtime reads. Keep one visibility rule for all of them.
         if matches!(&access, Access::Scoped(scopes) if !scopes.contains(&Permission::ApprovalsRead))
         {
             context.audience = context.audience.without_quarantine_evidence();
-            context.access_view = state.access.as_ref().map(|_| context.audience.clone());
+            context.access_view = self.access.as_ref().map(|_| context.audience.clone());
         }
         Some((context, access))
     }
+}
 
+impl Grants {
     fn legacy(&self, caller: ResolvedConsoleCaller, owner: String, action: Action) -> Answer {
         let now = SystemTime::now();
         let second = epoch_seconds(now)?;

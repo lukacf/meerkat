@@ -227,10 +227,20 @@ pub use rest_contract::{
     WorkGraphRestRoute, workgraph_rest_path_catalog, workgraph_rest_request_response_schema,
     workgraph_rest_response_schema,
 };
+pub use service::disposition::{
+    WorkDispositionAction, WorkDispositionPin, WorkDispositionReceipt, WorkDispositionRequest,
+    WorkDispositionResult,
+};
+pub use service::operational::{
+    WorkClaimState, WorkOperationalPage, WorkOperationalRow, WorkOperationalState,
+    WorkRunObservation, WorkRuntimeObservation, WorkRuntimeReader, WorkWaitReason,
+};
 pub use service::{
     AttentionTargetRealmResolver, AttentionTurnResolvedNotice, WorkExecutionBridge,
     WorkGraphCommitNotice, WorkGraphCommitObserver, WorkGraphCommitOrigin, WorkGraphService,
 };
+#[doc(hidden)]
+pub use store::disposition::WorkDispositionOperation;
 pub use store::{
     AttentionBindingCreator, AttentionItemWriteMark, AttentionLedgerHostStart,
     AttentionLedgerHostStartOutcome, AttentionMarkedWriteError, AttentionTurnsClosed,
@@ -255,7 +265,8 @@ pub use surface::wire_workgraph_tools;
 pub use targets::{
     CreateWorkItemWithTargets, GoalCreateWithTargets, PublicGoalCreateWithTargets,
     UpdateWorkItemWithTargets, WorkFinishByUpdate, WorkGoalView, WorkGraphItemViewsResponse,
-    WorkGraphSnapshotView, WorkItemTargets, WorkItemTargetsUpdate, WorkItemView,
+    WorkGraphSnapshotView, WorkItemTargets, WorkItemTargetsUpdate, WorkItemView, WorkWaitNote,
+    WorkWaitNoteUpdate,
 };
 pub use tool_surface::{
     AttentionProjectionCurrency, WORKGRAPH_ATTENTION_DISPATCH_CONTEXT_KEY, WorkGraphToolSurface,

@@ -6022,6 +6022,7 @@ item members and, beside them, each target that is set."""
     owner: Optional[WorkItemOwner] = None
     snoozed_until: Optional[str] = None
     terminal_at: Optional[str] = None
+    wait_note: Optional[WorkWaitNote] = None
 
     @classmethod
     def from_wire(cls, value: Any) -> "WorkItemView":
@@ -6054,6 +6055,26 @@ item members and, beside them, each target that is set."""
             terminal_at=(_expect_wire_str(data['terminal_at'], 'WorkItemView.terminal_at') if data.get('terminal_at') is not None else None),
             title=_expect_wire_str(_require_wire_field(data, 'title', 'WorkItemView'), 'WorkItemView.title'),
             updated_at=_expect_wire_str(_require_wire_field(data, 'updated_at', 'WorkItemView'), 'WorkItemView.updated_at'),
+            wait_note=(WorkWaitNote.from_wire(data['wait_note']) if data.get('wait_note') is not None else None),
+        )
+
+
+@dataclass
+class WorkWaitNote:
+    """Operator instructions retained with an item. Neither field changes
+eligibility, proves progress or schedules an automatic wake."""
+    reason: str
+    resume_when: str
+
+    @classmethod
+    def from_wire(cls, value: Any) -> "WorkWaitNote":
+        """Fail-closed wire parser (K21): raises MeerkatError
+        (INVALID_RESPONSE) on missing or mistyped fields.
+        """
+        data = _expect_wire_object(value, 'WorkWaitNote')
+        return cls(
+            reason=_expect_wire_str(_require_wire_field(data, 'reason', 'WorkWaitNote'), 'WorkWaitNote.reason'),
+            resume_when=_expect_wire_str(_require_wire_field(data, 'resume_when', 'WorkWaitNote'), 'WorkWaitNote.resume_when'),
         )
 
 

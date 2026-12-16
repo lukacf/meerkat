@@ -274,6 +274,27 @@ runtime default to `null` (above). A `disabled` override persisted by an
 earlier Meta, when `idle_retire_secs: null` meant disable, still loads and
 still keeps its member.
 
+### WorkGraph leases and progress reviews
+
+In the host file selected by `meerkat_config_path`, both settings are
+optional whole seconds in the range 1 through 31,536,000. The following
+example gives new ordinary claims a one-hour lease and asks the operator
+to review work after thirty minutes without new evidence.
+
+```toml
+[tools]
+workgraph_default_claim_lease_seconds = 3600
+workgraph_stale_after_seconds = 1800
+```
+
+Apply host settings at launch. Omitting the lease setting preserves
+the previous behavior. Explicit deadlines, existing claims and agreed
+work-order terms keep their own durations. Omitting the review setting
+disables the evidence-age signal. A review flag changes no claim.
+The time starts at the claim and advances with visible retained evidence.
+Lease changes, heartbeats and edits to metadata do not show progress.
+When evidence needed to judge progress is missing, the result is unknown.
+
 ### Model fallback
 
 Automatic model fallback is **off by default**. An enabled policy requires an

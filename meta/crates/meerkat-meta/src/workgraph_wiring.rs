@@ -168,7 +168,7 @@ pub fn hold_attention_continuity_witness(
 }
 
 /// [`open_workgraph_service_reporting`] for a host that holds what its
-/// configuration file states about the attention weighing ledger.
+/// configuration file states about the attention weighing ledger and claims.
 ///
 /// This is the one place a gateway takes up the host's two statements about
 /// the attention weighing ledger: the opt-in
@@ -176,8 +176,8 @@ pub fn hold_attention_continuity_witness(
 /// [`AttentionLedgerOptIn::from_host_keys`]) and the directory of the
 /// continuity witness (`[tools] workgraph_attention_continuity_witness_dir`,
 /// placed for this state directory by
-/// [`attention_continuity_witness_place`]). `attention` is the two keys as
-/// the host configuration file states them
+/// [`attention_continuity_witness_place`]). `attention` carries these keys
+/// and any claim intervals the host configuration file states
 /// ([`crate::gateway_composition::load_gateway_host_workgraph_attention`],
 /// or the native realm's documents): the typed configuration the gateway's
 /// agents are built from does not carry them. The store is opened as for
@@ -207,7 +207,8 @@ pub fn open_workgraph_service_for_host(
 
 /// Put what the host states about the attention weighing ledger on a
 /// WorkGraph service, whatever store the service was built over: the opt-in
-/// and the place of the continuity witness the host named.
+/// and the place of the continuity witness the host named. Apply any
+/// default claim lease and staleness threshold independently of the ledger.
 ///
 /// One rule for every WorkGraph service of a Meta host: the host's
 /// statement goes with the service, and the STORE answers what it keeps at
@@ -263,7 +264,9 @@ pub fn with_host_workgraph_attention(
     };
     let host = AttentionLedgerHost::new(AttentionLedgerOptIn::from_host_keys(attention))
         .with_continuity_witness_place(witness_place);
-    service.with_attention_ledger_host(host)
+    service
+        .with_operational_host_keys(attention)
+        .with_attention_ledger_host(host)
 }
 
 /// The WorkGraph steps of a runtime's start, in their one order, before any
@@ -478,7 +481,7 @@ impl WorkGraphStores {
         scoped_workgraph_service(Arc::clone(&self.graph), mob_id)
     }
 
-    /// Scope this graph to the mob with the launch's own attention settings.
+    /// Scope this graph to the mob with the launch's attention and claim settings.
     /// The register store stays paired with exactly this graph.
     #[must_use]
     pub fn service_for_host(
@@ -1767,6 +1770,97 @@ mod tests {
     /// file.
     fn host_attention(host_config: &str) -> meerkat::WorkGraphAttentionHostKeys {
         meerkat::WorkGraphAttentionHostKeys::from_toml_str(host_config).expect("host config")
+    }
+
+    #[tokio::test]
+    async fn host_workgraph_intervals_reach_memory_sqlite_and_rescoped_services() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[tools]\nworkgraph_default_claim_lease_seconds = 180\nworkgraph_stale_after_seconds = 60\n",
+        )
+        .expect("host file");
+        crate::gateway_composition::load_gateway_host_config(&path).expect("agent config");
+        let keys = crate::gateway_composition::load_gateway_host_workgraph_attention(&path)
+            .expect("host keys");
+        for service in [
+            WorkGraphStores::ephemeral().service_for_host("team", None, &keys),
+            open_workgraph_service_for_host(dir.path(), "team", &keys).expect("durable"),
+        ] {
+            let scoped = meerkat_mob::mob_scoped_workgraph_service(
+                &service,
+                &meerkat_mob::MobId::from("another"),
+            )
+            .expect("mob realm")
+            .expect("scoped service");
+            assert_eq!(scoped.default_claim_lease_seconds(), Some(180));
+            assert_eq!(scoped.work_staleness_seconds(), Some(60));
+            assert_eq!(
+                scoped.attention_ledger_opt_in(),
+                AttentionLedgerOptIn::OptedOut
+            );
+            let item = scoped
+                .create(CreateWorkItemRequest {
+                    title: "claim me".to_string(),
+                    ..Default::default()
+                })
+                .await
+                .expect("create");
+            let claimed = scoped
+                .claim(meerkat::ClaimWorkItemRequest {
+                    id: item.id,
+                    expected_revision: item.revision,
+                    realm_id: None,
+                    namespace: None,
+                    owner: meerkat::WorkOwner::new(
+                        meerkat::WorkOwnerKey::principal("holder").expect("owner"),
+                    ),
+                    lease_seconds: None,
+                    lease_expires_at: None,
+                })
+                .await
+                .expect("claim");
+            let claim = claimed.claim.expect("claim");
+            let expiry = claim.lease_expires_at.expect("expiry");
+            assert_eq!((expiry - claim.claimed_at).num_seconds(), 180);
+            let page = scoped
+                .operational_page(Default::default(), None)
+                .await
+                .expect("read");
+            assert_eq!(page.rows.first().expect("row").stale, Some(false));
+        }
+        let reopened = open_workgraph_service_reporting(dir.path(), "another").expect("reopen");
+        assert_eq!(reopened.default_claim_lease_seconds(), None);
+        assert_eq!(reopened.work_staleness_seconds(), None);
+        let page = reopened
+            .operational_page(Default::default(), None)
+            .await
+            .expect("read after restart");
+        assert_eq!(page.rows.first().expect("row").stale, None);
+        let item = page.snapshot.items.first().expect("previous claim");
+        assert!(
+            item.claim
+                .as_ref()
+                .expect("claim")
+                .lease_expires_at
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn host_workgraph_intervals_are_checked_before_opening_the_store() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("config.toml");
+        for key in [
+            "workgraph_default_claim_lease_seconds",
+            "workgraph_stale_after_seconds",
+        ] {
+            std::fs::write(&path, format!("[tools]\n{key} = 0\n")).expect("host file");
+            let err = crate::gateway_composition::load_gateway_host_workgraph_attention(&path)
+                .expect_err("zero interval");
+            assert!(err.to_string().contains(key), "{err}");
+        }
     }
 
     /// The objects of the store file that belong to the attention weighing

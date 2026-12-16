@@ -9,13 +9,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- **Today → Coordination** shows per-agent token cost estimates, the
-  reference rates and the number of turns priced in each interval.
+- The WorkGraph queue shows current work, waits, expiry and recent progress.
+  Operators can record what they need and when to resume, defer an open
+  item until a chosen time and review related changes together.
+- Work orders distinguish acceptance from an observed queue or run.
+  An idle team with only a message or parent item can check whether
+  anyone actually accepted the assignment. Missing observations leave
+  the start unconfirmed.
+
 - In **Agent Details**, check a loaded hosted team member’s model, overrides,
   pending model switch and visible tools. The Console matches the team and
   session even when two teams use the same member name.
+- **Today → Coordination** shows per-agent token cost estimates, the
+  reference rates and the number of turns priced in each interval.
 
-## [0.9.25] - 2026-12-15
+## [0.9.25] - 2026-12-16
 
 ### Breaking
 
@@ -51,6 +59,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   still edit the `group` label, which a host may use in access rules.
 
 ### Fixed
+
+- Updating the tools of an adopted identity through the native host could
+  overflow a worker stack in debug builds. The RPC dispatcher now builds
+  large send futures in a separate frame.
 
 - On Windows, a Meta runtime can now start with a valid persistent state
   directory, save its topology and reopen the same mob after a clean shutdown.

@@ -1050,9 +1050,9 @@ function clearNow() {
 function Timer() {
   this._call = this._time = this._next = null;
 }
-function timer2(callback, delay, time5) {
+function timer2(callback, delay, time6) {
   var t = new Timer();
-  t.restart(callback, delay, time5);
+  t.restart(callback, delay, time6);
   return t;
 }
 function timerFlush() {
@@ -1081,10 +1081,10 @@ function poke() {
   if (delay > pokeDelay) clockSkew -= delay, clockLast = now3;
 }
 function nap() {
-  var t0, t1 = taskHead, t2, time5 = Infinity;
+  var t0, t1 = taskHead, t2, time6 = Infinity;
   while (t1) {
     if (t1._call) {
-      if (time5 > t1._time) time5 = t1._time;
+      if (time6 > t1._time) time6 = t1._time;
       t0 = t1, t1 = t1._next;
     } else {
       t2 = t1._next, t1._next = null;
@@ -1092,14 +1092,14 @@ function nap() {
     }
   }
   taskTail = t0;
-  sleep(time5);
+  sleep(time6);
 }
-function sleep(time5) {
+function sleep(time6) {
   if (frame) return;
   if (timeout) timeout = clearTimeout(timeout);
-  var delay = time5 - clockNow;
+  var delay = time6 - clockNow;
   if (delay > 24) {
-    if (time5 < Infinity) timeout = setTimeout(wake, time5 - clock.now() - clockSkew);
+    if (time6 < Infinity) timeout = setTimeout(wake, time6 - clock.now() - clockSkew);
     if (interval) interval = clearInterval(interval);
   } else {
     if (!interval) clockLast = clock.now(), interval = setInterval(poke, pokeDelay);
@@ -1122,16 +1122,16 @@ var init_timer = __esm({
     };
     Timer.prototype = timer2.prototype = {
       constructor: Timer,
-      restart: function(callback, delay, time5) {
+      restart: function(callback, delay, time6) {
         if (typeof callback !== "function") throw new TypeError("callback is not a function");
-        time5 = (time5 == null ? now() : +time5) + (delay == null ? 0 : +delay);
+        time6 = (time6 == null ? now() : +time6) + (delay == null ? 0 : +delay);
         if (!this._next && taskTail !== this) {
           if (taskTail) taskTail._next = this;
           else taskHead = this;
           taskTail = this;
         }
         this._call = callback;
-        this._time = time5;
+        this._time = time6;
         sleep();
       },
       stop: function() {
@@ -3184,13 +3184,13 @@ function time(args) {
   return new RegExp("^".concat(timeSource(args), "$"));
 }
 function datetime(args) {
-  const time5 = timeSource({ precision: args.precision });
+  const time6 = timeSource({ precision: args.precision });
   const opts = ["Z"];
   if (args.local)
     opts.push("");
   if (args.offset)
     opts.push("([+-](?:[01]\\d|2[0-3]):[0-5]\\d)");
-  const timeRegex = "".concat(time5, "(?:").concat(opts.join("|"), ")");
+  const timeRegex = "".concat(time6, "(?:").concat(opts.join("|"), ")");
   return new RegExp("^".concat(dateSource, "T(?:").concat(timeRegex, ")$"));
 }
 var string = (params) => {
@@ -22185,8 +22185,8 @@ function normalizePeerSteeringPrompt(text21) {
   if (connectedMatch && (/\bUse your Meta peer tools only\b/i.test(source) || legacyTrustedPeerInstruction)) {
     const peerLabel = normalizeConversationDisplayLabel(connectedMatch[1]) || connectedMatch[1].trim();
     if (legacyTrustedPeerInstruction) {
-      const action2 = /\bplease reply\b/i.test(source) ? "Requested a peer reply from ".concat(peerLabel, ".") : "Sent a peer message to ".concat(peerLabel, ".");
-      return ["Connected to ".concat(peerLabel, "."), action2].join("\n");
+      const action3 = /\bplease reply\b/i.test(source) ? "Requested a peer reply from ".concat(peerLabel, ".") : "Sent a peer message to ".concat(peerLabel, ".");
+      return ["Connected to ".concat(peerLabel, "."), action3].join("\n");
     }
     if (/\bCall peers, then send\b.*\bsend_request\b/i.test(source) || /\bask it to send_response\b/i.test(source)) {
       return ["Connected to ".concat(peerLabel, "."), "Requested a peer response from ".concat(peerLabel, ".")].join("\n");
@@ -22195,8 +22195,8 @@ function normalizePeerSteeringPrompt(text21) {
       return source;
     }
     const requestedAcknowledgement = /\bPlease reply with acknowledgement\b/i.test(source);
-    const action = requestedAcknowledgement ? "Requested an acknowledgement from ".concat(peerLabel, ".") : "Sent a peer message to ".concat(peerLabel, ".");
-    return ["Connected to ".concat(peerLabel, "."), action].join("\n");
+    const action2 = requestedAcknowledgement ? "Requested an acknowledgement from ".concat(peerLabel, ".") : "Sent a peer message to ".concat(peerLabel, ".");
+    return ["Connected to ".concat(peerLabel, "."), action2].join("\n");
   }
   if (legacyTrustedPeerInstruction) {
     return /\bplease reply\b/i.test(source) ? "Requested a peer reply." : "Sent a peer message.";
@@ -23107,11 +23107,11 @@ function describeConversationEntrySource(entry, options = {}) {
 }
 function transcriptDayKey(iso) {
   if (!iso) return null;
-  const date6 = new Date(iso);
-  if (Number.isNaN(date6.getTime())) return null;
-  const y4 = date6.getFullYear();
-  const m3 = String(date6.getMonth() + 1).padStart(2, "0");
-  const d2 = String(date6.getDate()).padStart(2, "0");
+  const date7 = new Date(iso);
+  if (Number.isNaN(date7.getTime())) return null;
+  const y4 = date7.getFullYear();
+  const m3 = String(date7.getMonth() + 1).padStart(2, "0");
+  const d2 = String(date7.getDate()).padStart(2, "0");
   return "".concat(y4, "-").concat(m3, "-").concat(d2);
 }
 function transcriptDayLabel(dayKey, now3 = /* @__PURE__ */ new Date()) {
@@ -23134,9 +23134,9 @@ function formatDayKey(dayKey) {
   if (sink) sink.DayLabelFormats = (sink.DayLabelFormats ?? 0) + 1;
   const [y4, m3, d2] = dayKey.split("-").map((part2) => Number.parseInt(part2, 10));
   if (!y4 || !m3 || !d2) return dayKey;
-  const date6 = new Date(y4, m3 - 1, d2, 12);
-  const weekday = date6.toLocaleDateString("en-GB", { weekday: "long" });
-  const month = date6.toLocaleDateString("en-GB", { month: "long" });
+  const date7 = new Date(y4, m3 - 1, d2, 12);
+  const weekday = date7.toLocaleDateString("en-GB", { weekday: "long" });
+  const month = date7.toLocaleDateString("en-GB", { month: "long" });
   return "".concat(weekday, ", ").concat(d2, " ").concat(month, " ").concat(y4);
 }
 
@@ -23172,10 +23172,10 @@ function topologyOperationFor(management, edge) {
   }
   return null;
 }
-function topologyMutationIntent(management, action, edge, origin) {
+function topologyMutationIntent(management, action2, edge, origin) {
   if (management.policy.mode !== "editable") return null;
-  const globalCapability = management.policy.capabilities[action];
-  const pairCapability = topologyAffordanceFor(management, edge)?.actions[action];
+  const globalCapability = management.policy.capabilities[action2];
+  const pairCapability = topologyAffordanceFor(management, edge)?.actions[action2];
   if (!topologyCapabilityAllowsRequest(globalCapability)) return null;
   if (!topologyCapabilityAllowsRequest(pairCapability)) return null;
   if (topologyOperationIsPending(topologyOperationFor(management, edge))) return null;
@@ -23193,7 +23193,7 @@ function topologyMutationIntent(management, action, edge, origin) {
   }
   const expectedAuthorityRevisions = edgeAuthorityRevisions || fallbackAuthorityRevisions;
   const intent = {
-    action,
+    action: action2,
     edge: canonicalTopologyEdge(edge),
     expectedRevision: affordance?.expectedRevision ?? management.revision,
     origin
@@ -23886,34 +23886,34 @@ function applyConsoleDockPreset(state, options) {
     focusedPanelId: presetState.focusedPanelId
   };
 }
-function applyConsoleDockAction(state, action, options) {
-  switch (action.type) {
+function applyConsoleDockAction(state, action2, options) {
+  switch (action2.type) {
     case "create_tab":
-      return createConsoleDockTab(state, options, { blank: action.blank });
+      return createConsoleDockTab(state, options, { blank: action2.blank });
     case "select_tab":
-      return action.tabId ? selectConsoleDockTab(state, action.tabId) : state;
+      return action2.tabId ? selectConsoleDockTab(state, action2.tabId) : state;
     case "close_tab":
-      return action.tabId ? closeConsoleDockTab(state, action.tabId, options) : state;
+      return action2.tabId ? closeConsoleDockTab(state, action2.tabId, options) : state;
     case "focus_panel":
-      return action.panelId ? focusConsoleDockPanel(state, action.panelId) : state;
+      return action2.panelId ? focusConsoleDockPanel(state, action2.panelId) : state;
     case "set_panel_target":
-      return action.panelId ? setConsoleDockPanelTarget(state, action.panelId, action.target || null) : state;
+      return action2.panelId ? setConsoleDockPanelTarget(state, action2.panelId, action2.target || null) : state;
     case "set_panel_mode":
-      return action.panelId && action.mode ? setConsoleDockPanelMode(state, action.panelId, action.mode) : state;
+      return action2.panelId && action2.mode ? setConsoleDockPanelMode(state, action2.panelId, action2.mode) : state;
     case "open_target":
-      return action.target ? openConsoleDockTarget(state, action.target, {
+      return action2.target ? openConsoleDockTarget(state, action2.target, {
         ...options,
-        intent: action.intent
+        intent: action2.intent
       }) : state;
     case "resize_split":
-      return action.splitId && typeof action.ratio === "number" ? resizeConsoleDockSplit(state, action.splitId, action.ratio) : state;
+      return action2.splitId && typeof action2.ratio === "number" ? resizeConsoleDockSplit(state, action2.splitId, action2.ratio) : state;
     case "split_panel":
-      return action.panelId && action.direction ? splitConsoleDockPanel(state, action.panelId, action.direction, options) : state;
+      return action2.panelId && action2.direction ? splitConsoleDockPanel(state, action2.panelId, action2.direction, options) : state;
     case "close_panel":
-      return action.panelId ? closeConsoleDockPanel(state, action.panelId) : state;
+      return action2.panelId ? closeConsoleDockPanel(state, action2.panelId) : state;
     case "apply_preset":
-      return action.presetId ? applyConsoleDockPreset(state, {
-        presetId: action.presetId,
+      return action2.presetId ? applyConsoleDockPreset(state, {
+        presetId: action2.presetId,
         createPanelState: options.createPanelState,
         createSplitId: options.createSplitId,
         suggestTargets: options.suggestTargets
@@ -23985,8 +23985,8 @@ function buildConsoleDockViewState(state, options = {}) {
 function normalizeMeta(meta3) {
   return (meta3 || []).filter((entry) => Boolean(entry?.label));
 }
-function normalizeActions(actions) {
-  return (actions || []).filter((action) => Boolean(action?.id && action?.label));
+function normalizeActions(actions2) {
+  return (actions2 || []).filter((action2) => Boolean(action2?.id && action2?.label));
 }
 function collectNavigationNodeIds(nodes) {
   const ids = [];
@@ -24639,14 +24639,14 @@ function mcpAppEntryFromFrame(frame2, entryId, identity) {
   const sessionId = typeof data?.session_id === "string" ? data.session_id.trim() : "";
   const toolCallId = typeof data?.tool_call_id === "string" ? data.tool_call_id.trim() : "";
   if (!memberIdentity || !sessionId || !toolCallId || frame2.sessionId && frame2.sessionId !== sessionId) return null;
-  const date6 = typeof frame2.timestampMs === "number" ? new Date(frame2.timestampMs) : null;
+  const date7 = typeof frame2.timestampMs === "number" ? new Date(frame2.timestampMs) : null;
   return {
     kind: "message",
     id: entryId,
     variant: "plain",
     renderKey: JSON.stringify(["mcp-app", frame2.runtimeKey || "", memberIdentity, sessionId, toolCallId]),
     identity: { ...identity, id: memberIdentity },
-    createdAt: date6 && Number.isFinite(date6.getTime()) ? date6.toISOString() : void 0,
+    createdAt: date7 && Number.isFinite(date7.getTime()) ? date7.toISOString() : void 0,
     interactionId: frame2.interactionId?.trim() || void 0,
     runId: frame2.runId?.trim() || void 0,
     mcpApp: { sessionId, toolCallId },
@@ -25115,8 +25115,8 @@ function reconcileAssistantHistoryPositions(frames) {
     const key = scope(frame2), assistant = assistants.get(key);
     const cursor = assistantMessageCursorSequence(frame2.cursor);
     if (!assistant || assistant.conflict || cursor === void 0 || cursor > assistant.observedThrough) return true;
-    const observation = historyPosition(frame2, images.get(key));
-    return observation === void 0 || observation.position !== void 0;
+    const observation2 = historyPosition(frame2, images.get(key));
+    return observation2 === void 0 || observation2.position !== void 0;
   });
 }
 function positionFromCursor(sessionId, sourceCursor) {
@@ -25185,13 +25185,13 @@ function orderBySource(nodes) {
     const key = toolCounterpartKey(node2) ?? userCounterpartKey(node2);
     if (!node2.position && key && node2.frame.sourceKind === "console_event") node2.position = canonicalCounterparts.get(key);
   }
-  const scopes2 = /* @__PURE__ */ new Map();
+  const scopes3 = /* @__PURE__ */ new Map();
   const sequenceScopes = /* @__PURE__ */ new Map();
   nodes.forEach((node2, index3) => {
     if (node2.scope) {
-      const indices2 = scopes2.get(node2.scope) ?? [];
+      const indices2 = scopes3.get(node2.scope) ?? [];
       indices2.push(index3);
-      scopes2.set(node2.scope, indices2);
+      scopes3.set(node2.scope, indices2);
     }
     if (node2.sequenceScope && node2.sequence !== void 0) {
       const indices2 = sequenceScopes.get(node2.sequenceScope) ?? [];
@@ -25207,7 +25207,7 @@ function orderBySource(nodes) {
     incoming[to]++;
   };
   const liveFirst = (a2, b2) => Number(nodes[a2].frame.sourceKind === "session_history") - Number(nodes[b2].frame.sourceKind === "session_history") || a2 - b2;
-  for (const indices2 of scopes2.values()) {
+  for (const indices2 of scopes3.values()) {
     const positioned = indices2.filter((index3) => nodes[index3].position).sort((a2, b2) => comparePosition(nodes[a2].position, nodes[b2].position) || liveFirst(a2, b2));
     for (let index3 = 1; index3 < positioned.length; index3++) connect(positioned[index3 - 1], positioned[index3]);
   }
@@ -26135,6 +26135,8 @@ var CONSOLE_RPC_METHODS = {
   workgraphClaim: "meta/workgraph/claim",
   workgraphRelease: "meta/workgraph/release",
   workgraphClose: "meta/workgraph/close",
+  workgraphDispose: "meta/workgraph/dispose",
+  workgraphUpdate: "meta/workgraph/update",
   workgraphGoalConfirm: "meta/workgraph/goal/confirm",
   workgraphGoalRequestClose: "meta/workgraph/goal/request_close",
   workgraphAttentionPause: "meta/workgraph/attention/pause",
@@ -26245,6 +26247,8 @@ var CONSOLE_PER_MOB_RPC_METHODS = [
   CONSOLE_RPC_METHODS.workgraphClaim,
   CONSOLE_RPC_METHODS.workgraphRelease,
   CONSOLE_RPC_METHODS.workgraphClose,
+  CONSOLE_RPC_METHODS.workgraphDispose,
+  CONSOLE_RPC_METHODS.workgraphUpdate,
   CONSOLE_RPC_METHODS.workgraphGoalConfirm,
   CONSOLE_RPC_METHODS.workgraphGoalRequestClose,
   CONSOLE_RPC_METHODS.workgraphAttentionPause,
@@ -27721,6 +27725,8 @@ var CONSOLE_COMMAND_NAMES = {
   workgraphClaim: "workgraphClaim",
   workgraphRelease: "workgraphRelease",
   workgraphClose: "workgraphClose",
+  workgraphDispose: "workgraphDispose",
+  workgraphUpdate: "workgraphUpdate",
   workgraphGoalConfirm: "workgraphGoalConfirm",
   workgraphGoalRequestClose: "workgraphGoalRequestClose",
   workgraphAttentionPause: "workgraphAttentionPause",
@@ -28023,6 +28029,14 @@ var CONSOLE_COMMAND_SPECS = {
     method: CONSOLE_RPC_METHODS.workgraphRelease,
     targetKinds: /* @__PURE__ */ new Set(["meta/workgraph"])
   },
+  [CONSOLE_COMMAND_NAMES.workgraphUpdate]: {
+    method: CONSOLE_RPC_METHODS.workgraphUpdate,
+    targetKinds: /* @__PURE__ */ new Set(["meta/workgraph"])
+  },
+  [CONSOLE_COMMAND_NAMES.workgraphDispose]: {
+    method: CONSOLE_RPC_METHODS.workgraphDispose,
+    targetKinds: /* @__PURE__ */ new Set(["meta/workgraph"])
+  },
   [CONSOLE_COMMAND_NAMES.workgraphClose]: {
     method: CONSOLE_RPC_METHODS.workgraphClose,
     targetKinds: /* @__PURE__ */ new Set(["meta/workgraph"])
@@ -28273,7 +28287,7 @@ function normalizePendingApproval(value) {
   const record15 = raw.origin && typeof raw.origin === "object" ? raw.origin : void 0;
   const identity = text3(record15?.identity);
   const supported = Array.isArray(raw.supported_actions) ? raw.supported_actions : null;
-  const actions = supported ? APPROVAL_ACTIONS.filter((action) => supported.includes(action)) : APPROVAL_ACTIONS;
+  const actions2 = supported ? APPROVAL_ACTIONS.filter((action2) => supported.includes(action2)) : APPROVAL_ACTIONS;
   return {
     pendingId,
     actionId: text3(raw.action_id) || "Unknown action scope",
@@ -28288,7 +28302,7 @@ function normalizePendingApproval(value) {
     approvalRouteId: text3(raw.approval_route_id),
     approvalDeliveryId: text3(raw.approval_delivery_id),
     status: raw.status === "expired" ? "expired" : raw.status === "settled" ? "settled" : "pending",
-    actions,
+    actions: actions2,
     createdAtMs: millis(raw.created_at_ms),
     deadlineAtMs: millis(raw.deadline_at_ms),
     ...identity ? { origin: {
@@ -28373,11 +28387,11 @@ function recordedDecisions(value) {
   for (const entry of entries) {
     const record15 = entry && typeof entry === "object" ? entry : null;
     const pendingId = text3(record15?.pending_id);
-    const action = typeof record15?.event_type === "string" ? DECIDED_EVENTS[record15.event_type] : void 0;
-    if (!pendingId || !action || found.has(pendingId)) continue;
+    const action2 = typeof record15?.event_type === "string" ? DECIDED_EVENTS[record15.event_type] : void 0;
+    if (!pendingId || !action2 || found.has(pendingId)) continue;
     const detail = record15?.detail && typeof record15.detail === "object" ? record15.detail : {};
-    const by = action === "expired" || action === "withdrawn" ? void 0 : text3(detail.deciding_principal) || text3(detail.approver_id);
-    found.set(pendingId, { action, ...by ? { by } : {} });
+    const by = action2 === "expired" || action2 === "withdrawn" ? void 0 : text3(detail.deciding_principal) || text3(detail.approver_id);
+    found.set(pendingId, { action: action2, ...by ? { by } : {} });
   }
   return found;
 }
@@ -28515,26 +28529,26 @@ function createPendingApprovalResource(input) {
       };
     },
     refresh: () => refresh(true),
-    decide(pendingId, action) {
+    decide(pendingId, action2) {
       if (disposed) return Promise.resolve();
       const existing = decisionJobs.get(pendingId);
       if (existing) return existing;
       const request = snapshot.requests.find((candidate) => candidate.pendingId === pendingId);
-      if (snapshot.readOnly || denied || snapshot.status !== "ready" || !request || request.status !== "pending" || !request.actions.includes(action)) {
+      if (snapshot.readOnly || denied || snapshot.status !== "ready" || !request || request.status !== "pending" || !request.actions.includes(action2)) {
         return Promise.resolve();
       }
       const previousDecision = snapshot.decisions[pendingId];
       ++decisionGeneration;
-      setDecision(pendingId, { phase: "submitting", action });
+      setDecision(pendingId, { phase: "submitting", action: action2 });
       const job = (async () => {
         try {
-          const value = await Promise.resolve().then(() => input.decide(pendingId, action, lifetime.signal));
+          const value = await Promise.resolve().then(() => input.decide(pendingId, action2, lifetime.signal));
           if (disposed || denied) return;
           const result = normalizeGatingActionResult(value);
-          if (!result || result.pending_id !== pendingId || result.action_id !== request.actionId || result.decision !== action || action === "approve" && result.outcome !== "allowed" || action === "reject" && result.outcome !== "safe_draft" || action === "escalate" && (result.outcome !== "pending_approval" || !result.next_pending_id || result.next_pending_id === pendingId)) {
+          if (!result || result.pending_id !== pendingId || result.action_id !== request.actionId || result.decision !== action2 || action2 === "approve" && result.outcome !== "allowed" || action2 === "reject" && result.outcome !== "safe_draft" || action2 === "escalate" && (result.outcome !== "pending_approval" || !result.next_pending_id || result.next_pending_id === pendingId)) {
             throw new Error("Decision outcome is unconfirmed; refreshing approval state");
           }
-          setDecision(pendingId, { phase: "settled", action, result });
+          setDecision(pendingId, { phase: "settled", action: action2, result });
           publish({ requests: snapshot.requests.filter((candidate) => candidate.pendingId !== pendingId) });
         } catch (error48) {
           if (disposed || denied) return;
@@ -28543,7 +28557,7 @@ function createPendingApprovalResource(input) {
             publish({ readOnly: true });
             setDecision(pendingId, previousDecision?.phase === "failed" ? previousDecision : {
               phase: "unavailable",
-              action,
+              action: action2,
               error: "Approval decisions are unavailable with current access"
             });
           } else if (isDenied(error48) || capability?.method === CONSOLE_RPC_METHODS.gatingDecide) {
@@ -28552,7 +28566,7 @@ function createPendingApprovalResource(input) {
             lifetime.abort();
           } else {
             const refusal = approvalRefusal(error48);
-            setDecision(pendingId, refusal ? { phase: "refused", action, refusal, error: refusal.words } : { phase: "failed", action, error: errorText(error48) });
+            setDecision(pendingId, refusal ? { phase: "refused", action: action2, refusal, error: refusal.words } : { phase: "failed", action: action2, error: errorText(error48) });
           }
         } finally {
           ++decisionGeneration;
@@ -28996,25 +29010,25 @@ function createQuestionSetResource(input) {
       notices: slot === void 0 ? snapshot.notices : [{ slot, kind, atMs: env2.now() }, ...snapshot.notices].slice(0, NOTICE_LIMIT)
     });
   };
-  const decide = (pendingId, action, answers) => {
+  const decide = (pendingId, action2, answers) => {
     if (disposed) return Promise.resolve();
     const existing = decisionJobs.get(pendingId);
     if (existing) return existing;
     const set3 = snapshot.sets.find((candidate) => candidate.pendingId === pendingId);
-    if (snapshot.readOnly || denied || snapshot.status !== "ready" || !set3 || unsettled.has(pendingId) || !questionSetShownWhole(set3) || action === "answer" && (!answers || !questionSetAnswersSendable(set3, answers))) {
+    if (snapshot.readOnly || denied || snapshot.status !== "ready" || !set3 || unsettled.has(pendingId) || !questionSetShownWhole(set3) || action2 === "answer" && (!answers || !questionSetAnswersSendable(set3, answers))) {
       return Promise.resolve();
     }
     const previous3 = own(snapshot.decisions, pendingId);
-    const sent = action === "answer" ? { answers } : {};
+    const sent = action2 === "answer" ? { answers } : {};
     ++decisionGeneration;
     ++deciding;
-    setDecision(pendingId, { phase: "submitting", action, ...sent });
+    setDecision(pendingId, { phase: "submitting", action: action2, ...sent });
     const job = (async () => {
       try {
-        const params = action === "answer" ? questionSetAnswerParams(set3, answers) : questionSetDismissParams(set3);
+        const params = action2 === "answer" ? questionSetAnswerParams(set3, answers) : questionSetDismissParams(set3);
         const result = record8(await Promise.resolve().then(() => input.decide(params, lifetime.signal)));
         if (disposed || denied) return;
-        const outcome = action === "answer" ? "answered" : "dismissed";
+        const outcome = action2 === "answer" ? "answered" : "dismissed";
         if (!result || result.pending_id !== pendingId || result.kind !== "question_set" || result.outcome !== outcome) {
           throw new Error("The outcome is unconfirmed; refreshing the question sets");
         }
@@ -29024,7 +29038,7 @@ function createQuestionSetResource(input) {
         publish({
           sets: open,
           closed,
-          ...keptFor(open, closed, { ...snapshot.decisions, [pendingId]: { phase: outcome, action, ...sent, ...decidedAtMs !== void 0 ? { decidedAtMs } : {} } })
+          ...keptFor(open, closed, { ...snapshot.decisions, [pendingId]: { phase: outcome, action: action2, ...sent, ...decidedAtMs !== void 0 ? { decidedAtMs } : {} } })
         });
       } catch (error48) {
         if (disposed || denied) return;
@@ -29035,11 +29049,11 @@ function createQuestionSetResource(input) {
           publish(access());
           setDecision(pendingId, previous3?.phase === "failed" ? previous3 : {
             phase: "unavailable",
-            action,
+            action: action2,
             error: "Answers are unavailable with current access"
           });
         } else if (!refusal) {
-          unsettled.set(pendingId, { phase: "failed", action, ...sent, error: errorText2(error48) });
+          unsettled.set(pendingId, { phase: "failed", action: action2, ...sent, error: errorText2(error48) });
         } else if (refusal.kind === "not_open" || refusal.kind === "expired") {
           const timedOut = refusal.kind === "not_open" && set3.deadlineAtMs !== void 0 && env2.now() >= set3.deadlineAtMs;
           remove(pendingId, timedOut ? "expired" : refusal.kind);
@@ -29050,9 +29064,9 @@ function createQuestionSetResource(input) {
           else if (refusal.kind === "approver_unauthenticated") hold = { reason: "sign_in", reads: 1 };
           if (hold) publish(access());
           if (refusal.kind === "field_invalid") decisionJobs.delete(pendingId);
-          setDecision(pendingId, { phase: "refused", action, ...sent, refusal, error: refusal.words });
+          setDecision(pendingId, { phase: "refused", action: action2, ...sent, refusal, error: refusal.words });
         } else {
-          unsettled.set(pendingId, { phase: "refused", action, ...sent, refusal, error: refusal.words });
+          unsettled.set(pendingId, { phase: "refused", action: action2, ...sent, refusal, error: refusal.words });
         }
       } finally {
         ++decisionGeneration;
@@ -30451,9 +30465,9 @@ function formatLocalDay(value) {
   if (typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
   const ms = toEpochMs(value);
   if (ms === null) return "";
-  const date6 = new Date(ms);
+  const date7 = new Date(ms);
   const pad4 = (part2) => String(part2).padStart(2, "0");
-  return "".concat(date6.getFullYear(), "-").concat(pad4(date6.getMonth() + 1), "-").concat(pad4(date6.getDate()));
+  return "".concat(date7.getFullYear(), "-").concat(pad4(date7.getMonth() + 1), "-").concat(pad4(date7.getDate()));
 }
 function isPastTime(value, now3 = Date.now()) {
   const ms = toEpochMs(value);
@@ -30462,9 +30476,9 @@ function isPastTime(value, now3 = Date.now()) {
 function formatClockTime(value) {
   const ms = toEpochMs(value);
   if (ms === null) return "";
-  const date6 = new Date(ms);
+  const date7 = new Date(ms);
   const pad4 = (part2) => String(part2).padStart(2, "0");
-  return "".concat(pad4(date6.getHours()), ":").concat(pad4(date6.getMinutes()));
+  return "".concat(pad4(date7.getHours()), ":").concat(pad4(date7.getMinutes()));
 }
 function formatDuration(ms) {
   if (ms == null || !Number.isFinite(ms) || ms < 0) return "";
@@ -30584,8 +30598,8 @@ function normalizeStatusWord(value) {
 function statusTone(value) {
   return TONE_BY_WORD.get(normalizeStatusWord(value)) ?? "neutral";
 }
-function priorityTone(priority) {
-  const word2 = normalizeStatusWord(priority);
+function priorityTone(priority2) {
+  const word2 = normalizeStatusWord(priority2);
   if (word2 === "high" || word2 === "urgent" || word2 === "critical") return "crit";
   if (word2 === "low") return "neutral";
   return null;
@@ -31181,7 +31195,7 @@ function ListRow({
   title,
   subtitle,
   meta: meta3,
-  actions,
+  actions: actions2,
   onActivate,
   selected,
   dense,
@@ -31203,13 +31217,13 @@ function ListRow({
     selected && "is-selected",
     className
   );
-  const split = Boolean(onActivate && (actions || children));
+  const split = Boolean(onActivate && (actions2 || children));
   const partIds = split ? { sub: "".concat(partId, "-sub"), meta: "".concat(partId, "-meta"), extra: "".concat(partId, "-extra") } : { sub: void 0, meta: void 0, extra: void 0 };
   const titleNode = /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "cc-row__title", title: titleAttr, children: title });
   const leadNode = lead ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "cc-row__lead", children: lead }) : null;
   const subNode = subtitle ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "cc-row__sub", id: partIds.sub, children: subtitle }) : null;
   const metaNode = meta3 ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "cc-row__meta", id: partIds.meta, children: meta3 }) : null;
-  const actionsNode = actions ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "cc-row__actions", onClick: (event) => event.stopPropagation(), onKeyDown: (event) => event.stopPropagation(), children: actions }) : null;
+  const actionsNode = actions2 ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("span", { className: "cc-row__actions", onClick: (event) => event.stopPropagation(), onKeyDown: (event) => event.stopPropagation(), children: actions2 }) : null;
   const extraNode = children ? /* @__PURE__ */ (0, import_jsx_runtime18.jsx)("div", { className: "cc-row__extra", id: partIds.extra, children }) : null;
   const common = {
     className: classes,
@@ -32166,7 +32180,7 @@ function PanelHeader({
   title,
   subtitle,
   lead,
-  actions,
+  actions: actions2,
   scope,
   summary,
   summaryScope,
@@ -32187,7 +32201,7 @@ function PanelHeader({
   const hasSummary = facts.length > 0 || Boolean(freshness && (freshness.updating || freshness.at !== void 0));
   const v2 = Boolean(scope || summary || freshness || view || tools || menu || refreshing !== void 0);
   const heading3 = /* @__PURE__ */ (0, import_jsx_runtime25.jsx)(Heading, { className: "cc-panel-head__title", children: title });
-  const hasRight = Boolean(actions || view || tools || menu);
+  const hasRight = Boolean(actions2 || view || tools || menu);
   return /* @__PURE__ */ (0, import_jsx_runtime25.jsxs)(
     "header",
     {
@@ -32221,7 +32235,7 @@ function PanelHeader({
               className: "cc-panel-head__view"
             }
           ) : null,
-          actions,
+          actions2,
           tools ? /* @__PURE__ */ (0, import_jsx_runtime25.jsx)("span", { className: "cc-panel-head__tools cc-reveal", children: tools }) : null,
           menu ? /* @__PURE__ */ (0, import_jsx_runtime25.jsx)(
             OverflowMenu,
@@ -32444,7 +32458,7 @@ function StatusRow({
 function SectionHeader({
   label: label2,
   count: count5,
-  action,
+  action: action2,
   as = "h3",
   id,
   className,
@@ -32459,13 +32473,13 @@ function SectionHeader({
         /* @__PURE__ */ (0, import_jsx_runtime25.jsx)(Count, { value: count5 })
       ] }) : null
     ] }),
-    action ? /* @__PURE__ */ (0, import_jsx_runtime25.jsx)("div", { className: "cc-section-head__action", children: action }) : null
+    action2 ? /* @__PURE__ */ (0, import_jsx_runtime25.jsx)("div", { className: "cc-section-head__action", children: action2 }) : null
   ] });
 }
 function PanelSection({
   label: label2,
   count: count5,
-  action,
+  action: action2,
   headerAs,
   padded,
   className,
@@ -32473,7 +32487,7 @@ function PanelSection({
   children
 }) {
   return /* @__PURE__ */ (0, import_jsx_runtime25.jsxs)("section", { className: cx("cc-section", className), "data-testid": testId, children: [
-    label2 ? /* @__PURE__ */ (0, import_jsx_runtime25.jsx)(SectionHeader, { label: label2, count: count5, action, as: headerAs }) : null,
+    label2 ? /* @__PURE__ */ (0, import_jsx_runtime25.jsx)(SectionHeader, { label: label2, count: count5, action: action2, as: headerAs }) : null,
     /* @__PURE__ */ (0, import_jsx_runtime25.jsx)("div", { className: cx("cc-section__content", padded && "cc-section__content--padded"), children })
   ] });
 }
@@ -33099,8 +33113,8 @@ function EntityCard({
   trend,
   figures,
   relations,
-  time: time5,
-  actions,
+  time: time6,
+  actions: actions2,
   technical,
   selected,
   live,
@@ -33148,7 +33162,7 @@ function EntityCard({
     }
   ) : null;
   const figuresNode = figures?.length ? /* @__PURE__ */ (0, import_jsx_runtime33.jsx)("span", { className: "cc-entity__figures", children: figures.map((figure, index3) => /* @__PURE__ */ (0, import_jsx_runtime33.jsx)("span", { className: "cc-entity__figure", children: figure }, index3)) }) : null;
-  const actionsNode = actions ? /* @__PURE__ */ (0, import_jsx_runtime33.jsx)("span", { className: "cc-entity__actions cc-reveal", children: actions }) : null;
+  const actionsNode = actions2 ? /* @__PURE__ */ (0, import_jsx_runtime33.jsx)("span", { className: "cc-entity__actions cc-reveal", children: actions2 }) : null;
   const classes = cx(
     "cc-entity",
     row ? "cc-entity--row" : "cc-entity--card",
@@ -33169,7 +33183,7 @@ function EntityCard({
       figuresNode,
       trendNode,
       status ? /* @__PURE__ */ (0, import_jsx_runtime33.jsx)("span", { className: "cc-entity__status", children: status }) : null,
-      time5 ? /* @__PURE__ */ (0, import_jsx_runtime33.jsx)("span", { className: "cc-entity__time", children: time5 }) : null,
+      time6 ? /* @__PURE__ */ (0, import_jsx_runtime33.jsx)("span", { className: "cc-entity__time", children: time6 }) : null,
       actionsNode
     ] });
   }
@@ -33186,10 +33200,10 @@ function EntityCard({
       nowNode,
       actionsNode
     ] }) : nowNode,
-    trendNode || figuresNode || time5 ? /* @__PURE__ */ (0, import_jsx_runtime33.jsxs)("div", { className: "cc-entity__facts", children: [
+    trendNode || figuresNode || time6 ? /* @__PURE__ */ (0, import_jsx_runtime33.jsxs)("div", { className: "cc-entity__facts", children: [
       trendNode,
       figuresNode,
-      time5 ? /* @__PURE__ */ (0, import_jsx_runtime33.jsx)("span", { className: "cc-entity__time", children: time5 }) : null
+      time6 ? /* @__PURE__ */ (0, import_jsx_runtime33.jsx)("span", { className: "cc-entity__time", children: time6 }) : null
     ] }) : null,
     relations ? /* @__PURE__ */ (0, import_jsx_runtime33.jsx)("div", { className: "cc-entity__relations", children: relations }) : null,
     technical ? /* @__PURE__ */ (0, import_jsx_runtime33.jsx)(TechnicalDetails, { items: technical, className: "cc-entity__tech" }) : null
@@ -33453,7 +33467,7 @@ function EmptyState({
   illustration,
   title,
   body,
-  action,
+  action: action2,
   details,
   inline,
   className,
@@ -33472,7 +33486,7 @@ function EmptyState({
         mark2,
         /* @__PURE__ */ (0, import_jsx_runtime38.jsx)("p", { className: "cc-panel-empty__title", children: title }),
         body ? /* @__PURE__ */ (0, import_jsx_runtime38.jsx)("p", { className: "cc-panel-empty__body", children: body }) : null,
-        action ? /* @__PURE__ */ (0, import_jsx_runtime38.jsx)("div", { className: "cc-panel-empty__action", children: action }) : null,
+        action2 ? /* @__PURE__ */ (0, import_jsx_runtime38.jsx)("div", { className: "cc-panel-empty__action", children: action2 }) : null,
         details ? /* @__PURE__ */ (0, import_jsx_runtime38.jsx)(TechnicalDetails, { items: details, className: "cc-panel-empty__details" }) : null
       ]
     }
@@ -33548,7 +33562,7 @@ var NOTICE_GLYPH = {
 };
 function Notice({
   tone = "neutral",
-  action,
+  action: action2,
   flush,
   className,
   testId,
@@ -33561,7 +33575,7 @@ function Notice({
       /* @__PURE__ */ (0, import_jsx_runtime38.jsx)("span", { className: "cc-notice__icon cc-notice__icon--mark", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime38.jsx)(StatusMark, { tone: "live" }) })
     ) : /* @__PURE__ */ (0, import_jsx_runtime38.jsx)(KitGlyph, { name: NOTICE_GLYPH[tone], className: "cc-notice__icon" }),
     /* @__PURE__ */ (0, import_jsx_runtime38.jsx)("div", { className: "cc-notice__text", children }),
-    action ? /* @__PURE__ */ (0, import_jsx_runtime38.jsx)("div", { className: "cc-notice__action", children: action }) : null
+    action2 ? /* @__PURE__ */ (0, import_jsx_runtime38.jsx)("div", { className: "cc-notice__action", children: action2 }) : null
   ] });
 }
 
@@ -33807,7 +33821,7 @@ function DetailDrawer({
   closeTestId,
   onOpenInPane,
   openInPaneLabel = "Open in pane",
-  actions,
+  actions: actions2,
   technical,
   headingLevel = 3,
   titleClassName,
@@ -33892,7 +33906,7 @@ function DetailDrawer({
         ] }),
         /* @__PURE__ */ (0, import_jsx_runtime40.jsxs)("div", { className: "cc-drawer__body", children: [
           children,
-          actions ? /* @__PURE__ */ (0, import_jsx_runtime40.jsx)("div", { className: "cc-drawer__actions", children: actions }) : null,
+          actions2 ? /* @__PURE__ */ (0, import_jsx_runtime40.jsx)("div", { className: "cc-drawer__actions", children: actions2 }) : null,
           technical ? /* @__PURE__ */ (0, import_jsx_runtime40.jsx)(TechnicalDetails, { items: technical, className: "cc-drawer__tech" }) : null
         ] })
       ]
@@ -33902,7 +33916,7 @@ function DetailDrawer({
 function DrawerSection({
   label: label2,
   count: count5,
-  action,
+  action: action2,
   className,
   testId,
   children
@@ -33916,7 +33930,7 @@ function DrawerSection({
           /* @__PURE__ */ (0, import_jsx_runtime40.jsx)(Count, { value: count5 })
         ] }) : null
       ] }),
-      action ? /* @__PURE__ */ (0, import_jsx_runtime40.jsx)("span", { className: "cc-drawer__section-action", children: action }) : null
+      action2 ? /* @__PURE__ */ (0, import_jsx_runtime40.jsx)("span", { className: "cc-drawer__section-action", children: action2 }) : null
     ] }),
     children
   ] });
@@ -34312,18 +34326,18 @@ function niceTimeStep(span2, count5 = 5) {
 var pad = (n2) => String(n2).padStart(2, "0");
 var WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 function formatTimeTick(t, format2) {
-  const date6 = new Date(t);
-  if (format2 === "hour") return pad(date6.getHours());
-  if (format2 === "day") return "".concat(WEEKDAYS[date6.getDay()], " ").concat(date6.getDate());
-  return "".concat(pad(date6.getHours()), ":").concat(pad(date6.getMinutes()));
+  const date7 = new Date(t);
+  if (format2 === "hour") return pad(date7.getHours());
+  if (format2 === "day") return "".concat(WEEKDAYS[date7.getDay()], " ").concat(date7.getDate());
+  return "".concat(pad(date7.getHours()), ":").concat(pad(date7.getMinutes()));
 }
 function alignUp(t, step2) {
-  const date6 = new Date(t);
+  const date7 = new Date(t);
   if (step2 >= DAY3) {
-    const midnight = new Date(date6.getFullYear(), date6.getMonth(), date6.getDate()).getTime();
-    return midnight >= t ? midnight : new Date(date6.getFullYear(), date6.getMonth(), date6.getDate() + 1).getTime();
+    const midnight = new Date(date7.getFullYear(), date7.getMonth(), date7.getDate()).getTime();
+    return midnight >= t ? midnight : new Date(date7.getFullYear(), date7.getMonth(), date7.getDate() + 1).getTime();
   }
-  const dayStart = new Date(date6.getFullYear(), date6.getMonth(), date6.getDate()).getTime();
+  const dayStart = new Date(date7.getFullYear(), date7.getMonth(), date7.getDate()).getTime();
   const k = Math.ceil((t - dayStart) / step2);
   return dayStart + k * step2;
 }
@@ -34334,10 +34348,10 @@ function timeTicks(start2, end, options = {}) {
   const format2 = auto ? step2 >= DAY3 ? "day" : "clock" : options.format;
   const ticks = [];
   for (let t = alignUp(start2, step2); t <= end && ticks.length < 500; ) {
-    const date6 = new Date(t);
-    const major = date6.getHours() === 0 && date6.getMinutes() === 0;
+    const date7 = new Date(t);
+    const major = date7.getHours() === 0 && date7.getMinutes() === 0;
     ticks.push({ t, label: formatTimeTick(t, auto && major ? "day" : format2), major });
-    t = step2 >= DAY3 ? new Date(date6.getFullYear(), date6.getMonth(), date6.getDate() + Math.round(step2 / DAY3)).getTime() : t + step2;
+    t = step2 >= DAY3 ? new Date(date7.getFullYear(), date7.getMonth(), date7.getDate() + Math.round(step2 / DAY3)).getTime() : t + step2;
   }
   return ticks;
 }
@@ -34384,8 +34398,8 @@ function brushRange(scale, xa, xb) {
 function formatTimeRange(range) {
   const same = new Date(range.start).toDateString() === new Date(range.end).toDateString();
   const clock4 = (ms) => {
-    const time5 = formatTimeTick(ms, "clock");
-    return range.end - range.start < MINUTE3 ? "".concat(time5, ":").concat(pad(new Date(ms).getSeconds())) : time5;
+    const time6 = formatTimeTick(ms, "clock");
+    return range.end - range.start < MINUTE3 ? "".concat(time6, ":").concat(pad(new Date(ms).getSeconds())) : time6;
   };
   const from = clock4(range.start);
   const to = clock4(range.end);
@@ -35124,7 +35138,7 @@ function filterWords(items, query, describe4) {
     return words3.every((word2) => label2.includes(word2));
   });
 }
-function useRecordPages(items, describe4, { size, label: label2, testId, placeholder, searchable, action, keepVisible }) {
+function useRecordPages(items, describe4, { size, label: label2, testId, placeholder, searchable: searchable2, action: action2, keepVisible }) {
   const [query, setQuery] = import_react31.default.useState("");
   const [page, setPage] = import_react31.default.useState(0);
   const section = import_react31.default.useRef(null);
@@ -35147,7 +35161,7 @@ function useRecordPages(items, describe4, { size, label: label2, testId, placeho
       if (offset < 0) scroller.scrollTop += offset;
     }
   };
-  const filters = searchable || items.length > Math.min(8, size) || query ? /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)(
+  const filters = searchable2 || items.length > Math.min(8, size) || query ? /* @__PURE__ */ (0, import_jsx_runtime51.jsxs)(
     FilterBar,
     {
       className: "record-pages__filters",
@@ -35155,10 +35169,10 @@ function useRecordPages(items, describe4, { size, label: label2, testId, placeho
       search: { label: "Search ".concat(label2), placeholder, value: query, onChange: (value) => change(0, value), testId },
       children: [
         range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(RangePager, { range, label: label2, onChange: change }) : /* @__PURE__ */ (0, import_jsx_runtime51.jsx)("span", { className: "record-pages__count", role: "status", children: query ? plural(matches.length, "match", "matches") : "".concat(matches.length, " ").concat(label2) }),
-        action
+        action2
       ]
     }
-  ) : action ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(Toolbar, { children: action }) : null;
+  ) : action2 ? /* @__PURE__ */ (0, import_jsx_runtime51.jsx)(Toolbar, { children: action2 }) : null;
   const visible = import_react31.default.useMemo(() => matches.slice(range.start, range.end), [matches, range.start, range.end]);
   return { section, filters, range, reveal, matches, visible, query, goToPage: setPage };
 }
@@ -35589,22 +35603,22 @@ function ApprovalCard({ onReview, request, resourceStatus, decision, readOnly = 
             },
             link3.sourceId
           )) }) : pending && !waitingFor ? /* @__PURE__ */ (0, import_jsx_runtime53.jsxs)("div", { className: "cc-approval__actions", children: [
-            shownActions.map((action) => {
-              const noRoute = action === "escalate" && noEscalationRoute;
+            shownActions.map((action2) => {
+              const noRoute = action2 === "escalate" && noEscalationRoute;
               return /* @__PURE__ */ (0, import_jsx_runtime53.jsx)(
                 Button,
                 {
-                  variant: variants[action],
+                  variant: variants[action2],
                   disabled: readOnly || stale || submitting || noRoute,
                   title: noRoute ? "No escalation route" : void 0,
-                  "data-action": action,
-                  "data-testid": "gating-action:".concat(request.pendingId, ":").concat(action),
+                  "data-action": action2,
+                  "data-testid": "gating-action:".concat(request.pendingId, ":").concat(action2),
                   onClick: () => {
-                    void onDecide(request.pendingId, action);
+                    void onDecide(request.pendingId, action2);
                   },
-                  children: labels[action]
+                  children: labels[action2]
                 },
-                action
+                action2
               );
             }),
             noEscalationRoute ? /* @__PURE__ */ (0, import_jsx_runtime53.jsx)("span", { className: "cc-approval__hint", "data-testid": "gating-no-escalation:".concat(request.pendingId), children: "No escalation route" }) : null
@@ -36071,18 +36085,18 @@ var STATE_WORDS3 = {
   // left the browser.
   refused: { text: "Not accepted", tone: "crit" }
 };
-function stateSentence2(state, agent, action, deadlineAtMs, readFailed, blocked) {
+function stateSentence2(state, agent, action2, deadlineAtMs, readFailed, blocked) {
   switch (state) {
     case "pending":
       return "Pick one choice per question, then send. Your answers go to ".concat(agent, ", which continues with them; a question you leave out reaches it as unanswered.") + (deadlineAtMs !== void 0 ? " If nobody answers by ".concat(formatAbsoluteTime(deadlineAtMs), ", ").concat(agent, " is told that the questions timed out.") : "");
     case "submitting":
-      return action === "dismiss" ? "Telling ".concat(agent, " that no answer is coming.") : "Sending your answers to ".concat(agent, ".");
+      return action2 === "dismiss" ? "Telling ".concat(agent, " that no answer is coming.") : "Sending your answers to ".concat(agent, ".");
     case "stale":
       return readFailed ? "The Console could not read the questions again just now, so this card may be out of date. It keeps trying".concat(blocked === null ? "; you can answer once it has read them" : "", ".") : "The Console has not read the questions for a while, so this card may be out of date. It is reading them again".concat(blocked === null ? "; you can answer once it has" : "", ".");
     case "failed": {
-      const what = action === "dismiss" ? "The Console could not confirm that the dismissal arrived." : "The Console could not confirm that your answer arrived.";
+      const what = action2 === "dismiss" ? "The Console could not confirm that the dismissal arrived." : "The Console could not confirm that your answer arrived.";
       if (blocked !== null) return "".concat(what, " ").concat(blocked);
-      return "".concat(what, " If this question is still listed after the next refresh, ").concat(action === "dismiss" ? "dismiss it again" : "send your answer again", ".");
+      return "".concat(what, " If this question is still listed after the next refresh, ").concat(action2 === "dismiss" ? "dismiss it again" : "send your answer again", ".");
     }
     case "answered":
       return "Your answers were sent to ".concat(agent, ", which continues with them.");
@@ -38810,11 +38824,11 @@ function addChildren(props, children) {
     }
   }
 }
-function productionCreate(_2, jsx165, jsxs148) {
+function productionCreate(_2, jsx168, jsxs151) {
   return create2;
   function create2(_3, type, props, key) {
     const isStaticChildren = Array.isArray(props.children);
-    const fn = isStaticChildren ? jsxs148 : jsx165;
+    const fn = isStaticChildren ? jsxs151 : jsx168;
     return key ? fn(type, props, key) : fn(type, props);
   }
 }
@@ -53132,10 +53146,10 @@ function itemStatusLabel(status) {
 }
 function formatClock(iso) {
   if (!iso) return "";
-  const date6 = new Date(iso);
-  if (Number.isNaN(date6.getTime())) return "";
-  const hh = String(date6.getHours()).padStart(2, "0");
-  const mm = String(date6.getMinutes()).padStart(2, "0");
+  const date7 = new Date(iso);
+  if (Number.isNaN(date7.getTime())) return "";
+  const hh = String(date7.getHours()).padStart(2, "0");
+  const mm = String(date7.getMinutes()).padStart(2, "0");
   return "".concat(hh, ":").concat(mm);
 }
 function itemRowHasDetail(row) {
@@ -53145,10 +53159,10 @@ function itemRowHasDetail(row) {
 }
 function ItemRow({
   row,
-  actions
+  actions: actions2
 }) {
   const [expanded, setExpandedState] = (0, import_react41.useState)(() => expandedWorkGraphItems.has(row.itemId));
-  const onReadItem = actions?.onReadItem;
+  const onReadItem = actions2?.onReadItem;
   const setExpanded = (update) => {
     setExpandedState((value) => {
       const next = update(value);
@@ -53174,8 +53188,8 @@ function ItemRow({
     onReadItem({ itemId: row.itemId, revision: row.revision });
   }, [expanded, detailOwed, onReadItem, row.itemId, row.revision]);
   const terminal = row.status === "completed" || row.status === "cancelled" || row.status === "failed";
-  const canClaim = Boolean(actions?.onClaim) && row.status === "open" && !row.ownerLabel;
-  const canClose = Boolean(actions?.onClose) && !terminal && row.status !== "blocked";
+  const canClaim = Boolean(actions2?.onClaim) && row.status === "open" && !row.ownerLabel;
+  const canClose = Boolean(actions2?.onClose) && !terminal && row.status !== "blocked";
   const dueDay = formatLocalDay(row.dueAt);
   const finishDay = formatLocalDay(row.finishBy);
   const finishPassed = !terminal && isPastTime(row.finishBy);
@@ -53221,7 +53235,7 @@ function ItemRow({
               "data-testid": "workgraph-action:".concat(row.itemId, ":claim"),
               onClick: (event) => {
                 event.stopPropagation();
-                actions?.onClaim?.({ itemId: row.itemId, revision: row.revision });
+                actions2?.onClaim?.({ itemId: row.itemId, revision: row.revision });
               },
               children: "Claim"
             }
@@ -53235,7 +53249,7 @@ function ItemRow({
               "data-testid": "workgraph-action:".concat(row.itemId, ":close"),
               onClick: (event) => {
                 event.stopPropagation();
-                actions?.onClose?.({ itemId: row.itemId, revision: row.revision });
+                actions2?.onClose?.({ itemId: row.itemId, revision: row.revision });
               },
               children: "Done"
             }
@@ -53291,50 +53305,50 @@ function attentionIsActive(row) {
 function AttentionRow({
   row,
   goalRevision,
-  actions
+  actions: actions2
 }) {
   const bindingInput = { bindingId: row.bindingId, revision: row.revision };
   const goalInput = { bindingId: row.bindingId, revision: goalRevision };
   const live = attentionIsActive(row) || attentionIsPaused(row);
   const buttons = [];
-  if (actions?.onAttentionPause && attentionIsActive(row)) {
+  if (actions2?.onAttentionPause && attentionIsActive(row)) {
     buttons.push({
       key: "pause",
       label: "Pause",
       title: "Pause this attention binding",
-      onClick: () => actions.onAttentionPause?.(bindingInput)
+      onClick: () => actions2.onAttentionPause?.(bindingInput)
     });
   }
-  if (actions?.onAttentionResume && attentionIsPaused(row)) {
+  if (actions2?.onAttentionResume && attentionIsPaused(row)) {
     buttons.push({
       key: "resume",
       label: "Resume",
       title: "Resume this attention binding",
-      onClick: () => actions.onAttentionResume?.(bindingInput)
+      onClick: () => actions2.onAttentionResume?.(bindingInput)
     });
   }
-  if (actions?.onGoalConfirm && live) {
+  if (actions2?.onGoalConfirm && live) {
     buttons.push({
       key: "confirm",
       label: "Confirm",
       title: "Confirm goal completion",
-      onClick: () => actions.onGoalConfirm?.(goalInput)
+      onClick: () => actions2.onGoalConfirm?.(goalInput)
     });
   }
-  if (actions?.onGoalRequestClose && live) {
+  if (actions2?.onGoalRequestClose && live) {
     buttons.push({
       key: "request-close",
       label: "Request close",
       title: "Request goal closure",
-      onClick: () => actions.onGoalRequestClose?.(goalInput)
+      onClick: () => actions2.onGoalRequestClose?.(goalInput)
     });
   }
-  if (actions?.onAttentionReassign && live && row.mode === "coordinate") {
+  if (actions2?.onAttentionReassign && live && row.mode === "coordinate") {
     buttons.push({
       key: "reassign",
       label: "Reassign",
       title: "Reassign this attention binding",
-      onClick: () => actions.onAttentionReassign?.(bindingInput)
+      onClick: () => actions2.onAttentionReassign?.(bindingInput)
     });
   }
   return /* @__PURE__ */ (0, import_jsx_runtime68.jsxs)(
@@ -53395,7 +53409,7 @@ function WorkGraphEventLine({
 function WorkGraphCard({
   entry,
   Icon: Icon2,
-  actions = null
+  actions: actions2 = null
 }) {
   const uiStateKey = entry.uiStateKey || entry.id;
   const [collapsed, setCollapsedState] = (0, import_react41.useState)(() => collapsedWorkGraphCards.has(uiStateKey));
@@ -53475,7 +53489,7 @@ function WorkGraphCard({
           ) : null
         ] }),
         !collapsed && entry.items.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime68.jsxs)("ul", { className: "cc-work-graph__items", children: [
-          entry.items.map((row) => /* @__PURE__ */ (0, import_jsx_runtime68.jsx)(ItemRow, { row, actions }, row.itemId)),
+          entry.items.map((row) => /* @__PURE__ */ (0, import_jsx_runtime68.jsx)(ItemRow, { row, actions: actions2 }, row.itemId)),
           typeof entry.itemOverflowCount === "number" && entry.itemOverflowCount > 0 ? /* @__PURE__ */ (0, import_jsx_runtime68.jsxs)(
             "li",
             {
@@ -53494,7 +53508,7 @@ function WorkGraphCard({
           {
             row,
             goalRevision: goalRevisionFor(row),
-            actions
+            actions: actions2
           },
           row.bindingId
         )) }) : null,
@@ -53546,17 +53560,17 @@ function OperationFeedbackView({ feedback, createdAt }) {
 }
 function formatEntryTime(iso) {
   if (!iso) return null;
-  const date6 = new Date(iso);
-  if (Number.isNaN(date6.getTime())) return null;
+  const date7 = new Date(iso);
+  if (Number.isNaN(date7.getTime())) return null;
   const pad4 = (value) => String(value).padStart(2, "0");
-  const short = "".concat(pad4(date6.getHours()), ":").concat(pad4(date6.getMinutes()));
-  const full = "".concat(date6.getFullYear(), "-").concat(pad4(date6.getMonth() + 1), "-").concat(pad4(date6.getDate()), " ").concat(short, ":").concat(pad4(date6.getSeconds()));
+  const short = "".concat(pad4(date7.getHours()), ":").concat(pad4(date7.getMinutes()));
+  const full = "".concat(date7.getFullYear(), "-").concat(pad4(date7.getMonth() + 1), "-").concat(pad4(date7.getDate()), " ").concat(short, ":").concat(pad4(date7.getSeconds()));
   return { short, full };
 }
 function EntryTime({ iso }) {
-  const time5 = formatEntryTime(iso);
-  if (!time5) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime69.jsx)("time", { className: "cc-message__time", dateTime: iso, title: time5.full, children: time5.short });
+  const time6 = formatEntryTime(iso);
+  if (!time6) return null;
+  return /* @__PURE__ */ (0, import_jsx_runtime69.jsx)("time", { className: "cc-message__time", dateTime: iso, title: time6.full, children: time6.short });
 }
 
 // ../packages/console-components/src/conversation/conversation-message-group.tsx
@@ -53629,8 +53643,8 @@ function useConsoleDockController({
     () => state.panels.find((panel) => panel.id === state.focusedPanelId) || null,
     [state.focusedPanelId, state.panels]
   );
-  function dispatch2(action) {
-    setState((current) => applyConsoleDockAction(current, action, {
+  function dispatch2(action2) {
+    setState((current) => applyConsoleDockAction(current, action2, {
       createPanelState: (args) => {
         const nextState = createPanelState(args);
         return {
@@ -53703,21 +53717,21 @@ function preferredAction(state, receipt, hostPreference) {
   if (state === "degraded" || state === "conflict") return "reconnect";
   return state === "connected" ? "disconnect" : "connect";
 }
-function capabilityReason(management, action, edge) {
+function capabilityReason(management, action2, edge) {
   if (management.policy.mode === "disabled") {
     return management.policy.reason || "Connection management is disabled.";
   }
   if (management.policy.mode === "read_only") {
     return management.policy.reason || "Connection management is read-only.";
   }
-  const globalCapability = management.policy.capabilities[action];
+  const globalCapability = management.policy.capabilities[action2];
   if (!topologyCapabilityAllowsRequest(globalCapability)) {
-    return globalCapability.reason || "".concat(action, " is not permitted.");
+    return globalCapability.reason || "".concat(action2, " is not permitted.");
   }
-  const pairCapability = topologyAffordanceFor(management, edge)?.actions[action];
-  if (!pairCapability) return "".concat(action, " is not available for this endpoint pair.");
+  const pairCapability = topologyAffordanceFor(management, edge)?.actions[action2];
+  if (!pairCapability) return "".concat(action2, " is not available for this endpoint pair.");
   if (!topologyCapabilityAllowsRequest(pairCapability)) {
-    return pairCapability.reason || "".concat(action, " is not permitted for this endpoint pair.");
+    return pairCapability.reason || "".concat(action2, " is not permitted for this endpoint pair.");
   }
   return null;
 }
@@ -53786,17 +53800,17 @@ function directConnectionDetail(state, receipt, actionState) {
 }
 function buildActionState(management, source, target2, edge, state, receipt, hasMutationHandler, hasRetryHandler, binaryLabels) {
   const affordance = topologyAffordanceFor(management, edge);
-  const action = preferredAction(state, receipt, affordance?.preferredAction);
-  const pairCapability = affordance?.actions[action];
-  const globalCapability = management.policy.capabilities[action];
+  const action2 = preferredAction(state, receipt, affordance?.preferredAction);
+  const pairCapability = affordance?.actions[action2];
+  const globalCapability = management.policy.capabilities[action2];
   const approvalRequired = pairCapability?.state === "approval_required" || globalCapability.state === "approval_required";
   const retryReceipt = receipt?.retryable && ["failed", "partial", "conflict", "denied"].includes(receipt.status) ? receipt : null;
   const pending = topologyOperationIsPending(receipt);
-  let reason = capabilityReason(management, action, edge);
+  let reason = capabilityReason(management, action2, edge);
   if (!reason && retryReceipt && !hasRetryHandler) reason = "The host did not provide a retry handler.";
   if (!reason && !retryReceipt && !hasMutationHandler) reason = "The host did not provide a mutation handler.";
   if (pending) reason = receipt?.message || operationStatus(receipt) || "Operation pending.";
-  let label2 = action === "disconnect" ? "Disconnect" : action === "reconnect" ? "Reconnect" : "Connect";
+  let label2 = action2 === "disconnect" ? "Disconnect" : action2 === "reconnect" ? "Reconnect" : "Connect";
   if (retryReceipt?.retryMode === "resolve_ambiguous") label2 = "Resolve";
   else if (retryReceipt?.retryMode === "revision_rebase") label2 = "Rebase";
   else if (retryReceipt) label2 = "Retry";
@@ -53804,19 +53818,19 @@ function buildActionState(management, source, target2, edge, state, receipt, has
   else if (approvalRequired) label2 = "Request approval";
   else if (reason) label2 = reason.toLocaleLowerCase().includes("denied") ? "Denied" : label2;
   if (binaryLabels) {
-    label2 = action === "disconnect" ? "Disconnect" : "Connect";
+    label2 = action2 === "disconnect" ? "Disconnect" : "Connect";
   }
   return {
-    action,
+    action: action2,
     label: label2,
-    ariaLabel: "".concat(label2, " ").concat(target2.presentation.label, " ").concat(action === "disconnect" ? "from" : "to", " ").concat(source.presentation.label),
+    ariaLabel: "".concat(label2, " ").concat(target2.presentation.label, " ").concat(action2 === "disconnect" ? "from" : "to", " ").concat(source.presentation.label),
     disabled: Boolean(reason),
     reason,
     approvalRequired,
     retryReceipt
   };
 }
-function boundedActionReason(management, action, hasHandler) {
+function boundedActionReason(management, action2, hasHandler) {
   if (management.policy.mode !== "editable") {
     return management.policy.reason || "Connection management is not editable.";
   }
@@ -53824,22 +53838,22 @@ function boundedActionReason(management, action, hasHandler) {
   if (!topologyCapabilityAllowsRequest(globalBulk)) {
     return globalBulk?.reason || "Bulk topology changes are not enabled.";
   }
-  if (!topologyCapabilityAllowsRequest(action.capability)) {
-    return action.capability.reason || "This bulk action is not permitted.";
+  if (!topologyCapabilityAllowsRequest(action2.capability)) {
+    return action2.capability.reason || "This bulk action is not permitted.";
   }
-  if (!Number.isFinite(action.maxOperations) || action.maxOperations < 1) {
+  if (!Number.isFinite(action2.maxOperations) || action2.maxOperations < 1) {
     return "This bulk action has no finite operation limit.";
   }
   const policyLimit = management.policy.maxBatchSize;
   if (!Number.isFinite(policyLimit) || Number(policyLimit) < 1) {
     return "The topology policy has no finite batch limit.";
   }
-  if (action.operationCount < 1) return "This bulk action has no operations.";
-  if (action.operationCount > action.maxOperations || action.operationCount > Number(policyLimit)) {
-    return "This action exceeds the ".concat(Math.min(action.maxOperations, Number(policyLimit)), "-operation limit.");
+  if (action2.operationCount < 1) return "This bulk action has no operations.";
+  if (action2.operationCount > action2.maxOperations || action2.operationCount > Number(policyLimit)) {
+    return "This action exceeds the ".concat(Math.min(action2.maxOperations, Number(policyLimit)), "-operation limit.");
   }
-  if (topologyOperationIsPending(action.receipt)) {
-    return action.receipt?.message || operationStatus(action.receipt || null) || "Operation pending.";
+  if (topologyOperationIsPending(action2.receipt)) {
+    return action2.receipt?.message || operationStatus(action2.receipt || null) || "Operation pending.";
   }
   if (!hasHandler) return "The host did not provide a bulk-action handler.";
   return null;
@@ -53913,22 +53927,22 @@ function ConnectionPicker({
         ] })
       ] }),
       allowSourceChange ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("button", { className: "topo-edit__quiet-btn", type: "button", onClick: () => selectSource(null), children: "Change" }) : null,
-      bulkActions.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("div", { className: "topo-edit__bulk-actions", "data-testid": "connection-picker-bulk-actions", children: bulkActions.map((action) => {
-        const reason = boundedActionReason(management, action, Boolean(onRequestBulkAction));
+      bulkActions.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("div", { className: "topo-edit__bulk-actions", "data-testid": "connection-picker-bulk-actions", children: bulkActions.map((action2) => {
+        const reason = boundedActionReason(management, action2, Boolean(onRequestBulkAction));
         return /* @__PURE__ */ (0, import_jsx_runtime79.jsxs)(
           "button",
           {
             type: "button",
             disabled: Boolean(reason),
-            title: reason || action.description || void 0,
-            onClick: () => void onRequestBulkAction?.(action),
+            title: reason || action2.description || void 0,
+            onClick: () => void onRequestBulkAction?.(action2),
             children: [
-              action.label,
+              action2.label,
               " ",
-              /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("span", { children: action.operationCount })
+              /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("span", { children: action2.operationCount })
             ]
           },
-          action.id
+          action2.id
         );
       }) }) : null
     ] }) : /* @__PURE__ */ (0, import_jsx_runtime79.jsx)("div", { className: "topo-edit__notice", role: "status", children: interactionMode === "direct" ? "Pick an endpoint below to see its connections." : "Pick an endpoint below to inspect its connections." }),
@@ -55087,7 +55101,7 @@ function ClusterBrowser({ index: index3, children, selection, onSelect }) {
   const { start: start2, end } = range;
   const backLabel = pathDepth === 2 ? "Connections" : "All groups";
   const inspect = map4 && pinned && pinned !== group;
-  const action = inspect ? "Inspect group" : map4 ? "Browse groups" : "Full map";
+  const action2 = inspect ? "Inspect group" : map4 ? "Browse groups" : "Full map";
   const switcher = /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(
     Button,
     {
@@ -55095,8 +55109,8 @@ function ClusterBrowser({ index: index3, children, selection, onSelect }) {
       icon: /* @__PURE__ */ (0, import_jsx_runtime81.jsx)(KitGlyph, { name: map4 ? "list" : "clusters" }),
       collapsible: true,
       className: "topo-groups__switch",
-      title: action,
-      "aria-label": action,
+      title: action2,
+      "aria-label": action2,
       onClick: () => {
         if (!map4) mapOrigin.current = content3.current?.scrollTop ?? 0;
         if (inspect) {
@@ -55110,7 +55124,7 @@ function ClusterBrowser({ index: index3, children, selection, onSelect }) {
         setShowMap(!map4);
       },
       "data-testid": "topology-group-switch",
-      children: action
+      children: action2
     }
   );
   const label2 = results.kind === "links" ? "Search links" : results.kind === "members" ? "Search members" : group ? "Search connected groups" : "Search groups or agents";
@@ -59291,7 +59305,7 @@ var GraphView = import_react57.default.forwardRef(function GraphView2(props, ref
   const edgeLabelTestId = (edge) => resolveTestId(testIds.edgeLabel, edge, prefixed("edge-label:".concat(edge.id)));
   const frameTestId = (frame2) => resolveTestId(testIds.frame, frame2, prefixed("frame:".concat(frame2.id)));
   const laneTestId = (lane) => resolveTestId(testIds.lane, lane, prefixed("lane:".concat(lane.id)));
-  const zoomTestId = (action) => testIds.zoom ? testIds.zoom(action) : prefixed("zoom:".concat(action));
+  const zoomTestId = (action2) => testIds.zoom ? testIds.zoom(action2) : prefixed("zoom:".concat(action2));
   const legendItemTestId = (key) => testIds.legendItem ? testIds.legendItem(key) : prefixed("legend:".concat(key));
   const rootRect = () => rootRef.current?.getBoundingClientRect() ?? { left: 0, top: 0, width: size.width, height: size.height };
   const zoomBy = import_react57.default.useCallback((factor) => {
@@ -59433,12 +59447,12 @@ var GraphView = import_react57.default.forwardRef(function GraphView2(props, ref
     focusNode,
     viewport: () => viewportRef.current
   }), [doFit, fitAll, fitTo, zoomBy, reveal, focusNode]);
-  const onZoom = (action) => {
-    if (action === "in") zoomBy(ZOOM.buttonStep);
-    else if (action === "out") zoomBy(1 / ZOOM.buttonStep);
-    else if (action === "reset") setViewport((current) => zoomTo(current, 1, size.width / 2, size.height / 2), true);
-    else if (action === "fit") fitMap();
-    else if (action === "minimap") {
+  const onZoom = (action2) => {
+    if (action2 === "in") zoomBy(ZOOM.buttonStep);
+    else if (action2 === "out") zoomBy(1 / ZOOM.buttonStep);
+    else if (action2 === "reset") setViewport((current) => zoomTo(current, 1, size.width / 2, size.height / 2), true);
+    else if (action2 === "fit") fitMap();
+    else if (action2 === "minimap") {
       setMinimapHidden((hidden) => {
         writeMinimapHidden(panel, !hidden);
         return !hidden;
@@ -61850,11 +61864,11 @@ function connectionRows(graph, agent, window2, management, canMutate) {
     const comms = row.edges.find((edge) => (edge.relation === "wired" || edge.relation === "cross") && edge.endpoints);
     if (!comms?.endpoints || comms.state === "pending") continue;
     const affordance = topologyAffordanceFor(management, comms.endpoints);
-    const action = comms.state === "declared" ? affordance?.preferredAction === "reconnect" || comms.suppressed ? "reconnect" : "connect" : "disconnect";
-    if (action && topologyMutationIntent(management, action, comms.endpoints, "graph")) {
+    const action2 = comms.state === "declared" ? affordance?.preferredAction === "reconnect" || comms.suppressed ? "reconnect" : "connect" : "disconnect";
+    if (action2 && topologyMutationIntent(management, action2, comms.endpoints, "graph")) {
       row.action = {
-        action,
-        label: action === "disconnect" ? "Disconnect" : action === "reconnect" ? "Reconnect" : "Connect",
+        action: action2,
+        label: action2 === "disconnect" ? "Disconnect" : action2 === "reconnect" ? "Reconnect" : "Connect",
         edge: comms.endpoints
       };
     }
@@ -62000,8 +62014,8 @@ function EdgeDrawer(props) {
     if (edge.relation === "cross") facts.push("The other end is in another team");
   }
   const comms = (edge.relation === "wired" || edge.relation === "cross") && edge.endpoints ? edge.endpoints : null;
-  const action = comms && edge.state !== "pending" ? edge.state === "declared" ? edge.suppressed ? "reconnect" : "connect" : "disconnect" : null;
-  const intentAvailable = Boolean(management && comms && action && onRequestMutation && topologyMutationIntent(management, action, comms, "graph"));
+  const action2 = comms && edge.state !== "pending" ? edge.state === "declared" ? edge.suppressed ? "reconnect" : "connect" : "disconnect" : null;
+  const intentAvailable = Boolean(management && comms && action2 && onRequestMutation && topologyMutationIntent(management, action2, comms, "graph"));
   return /* @__PURE__ */ (0, import_jsx_runtime89.jsxs)(
     DetailDrawer,
     {
@@ -62014,11 +62028,11 @@ function EdgeDrawer(props) {
         {
           size: "sm",
           onClick: () => {
-            const intent = management && comms && action ? topologyMutationIntent(management, action, comms, "graph") : null;
+            const intent = management && comms && action2 ? topologyMutationIntent(management, action2, comms, "graph") : null;
             if (intent) void onRequestMutation?.(intent);
           },
           "data-testid": "topology-drawer-edge-action",
-          children: action === "disconnect" ? "Disconnect" : action === "reconnect" ? "Reconnect" : "Connect"
+          children: action2 === "disconnect" ? "Disconnect" : action2 === "reconnect" ? "Reconnect" : "Connect"
         }
       ) : void 0,
       children: [
@@ -62482,8 +62496,8 @@ function TopologyPanel({
     if (!management || management.policy.mode !== "editable" || !onRequestMutation) return false;
     const connected = new Set(connectedPairs.map((edge) => topologyEdgeKey(edge)));
     return management.affordances.some((affordance) => {
-      const action = connected.has(topologyEdgeKey(affordance.edge)) ? "disconnect" : affordance.state === "disconnected" ? "connect" : affordance.preferredAction || null;
-      return action !== null && topologyMutationIntent(management, action, affordance.edge, "graph") !== null;
+      const action2 = connected.has(topologyEdgeKey(affordance.edge)) ? "disconnect" : affordance.state === "disconnected" ? "connect" : affordance.preferredAction || null;
+      return action2 !== null && topologyMutationIntent(management, action2, affordance.edge, "graph") !== null;
     });
   }, [connectedPairs, management, onRequestMutation]);
   const canConnectFrom = import_react61.default.useCallback((agent) => Boolean(
@@ -63012,11 +63026,11 @@ function useModalDialog(initialFocus) {
 
 // ../packages/console-components/src/conversation/context-chips.tsx
 var import_jsx_runtime95 = require("react/jsx-runtime");
-function QuoteActionIcon({ action }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("svg", { viewBox: "0 0 20 20", width: "14", height: "14", fill: "none", stroke: "currentColor", strokeWidth: "1.5", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", children: action === "edit" ? /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)(import_jsx_runtime95.Fragment, { children: [
+function QuoteActionIcon({ action: action2 }) {
+  return /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("svg", { viewBox: "0 0 20 20", width: "14", height: "14", fill: "none", stroke: "currentColor", strokeWidth: "1.5", strokeLinecap: "round", strokeLinejoin: "round", "aria-hidden": "true", children: action2 === "edit" ? /* @__PURE__ */ (0, import_jsx_runtime95.jsxs)(import_jsx_runtime95.Fragment, { children: [
     /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m12.8 3.2 4 4-9 9-5 1 1-5z" }),
     /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m10.8 5.2 4 4" })
-  ] }) : action === "remove" ? /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m5 5 10 10M15 5 5 15" }) : action === "up" ? /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M10 16V4m-5 5 5-5 5 5" }) : /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M10 4v12m-5-5 5 5 5-5" }) });
+  ] }) : action2 === "remove" ? /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "m5 5 10 10M15 5 5 15" }) : action2 === "up" ? /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M10 16V4m-5 5 5-5 5 5" }) : /* @__PURE__ */ (0, import_jsx_runtime95.jsx)("path", { d: "M10 4v12m-5-5 5 5 5-5" }) });
 }
 function QuoteEditor({ record: record15, records, onEdit, onClose, onEditSession }) {
   const titleId = (0, import_react64.useId)();
@@ -63316,6 +63330,8 @@ var CONSOLE_RPC_METHODS2 = {
   workgraphClaim: "meta/workgraph/claim",
   workgraphRelease: "meta/workgraph/release",
   workgraphClose: "meta/workgraph/close",
+  workgraphDispose: "meta/workgraph/dispose",
+  workgraphUpdate: "meta/workgraph/update",
   workgraphGoalConfirm: "meta/workgraph/goal/confirm",
   workgraphGoalRequestClose: "meta/workgraph/goal/request_close",
   workgraphAttentionPause: "meta/workgraph/attention/pause",
@@ -63428,6 +63444,8 @@ var CONSOLE_PER_MOB_RPC_METHODS2 = [
   CONSOLE_RPC_METHODS2.workgraphClaim,
   CONSOLE_RPC_METHODS2.workgraphRelease,
   CONSOLE_RPC_METHODS2.workgraphClose,
+  CONSOLE_RPC_METHODS2.workgraphDispose,
+  CONSOLE_RPC_METHODS2.workgraphUpdate,
   CONSOLE_RPC_METHODS2.workgraphGoalConfirm,
   CONSOLE_RPC_METHODS2.workgraphGoalRequestClose,
   CONSOLE_RPC_METHODS2.workgraphAttentionPause,
@@ -63919,12 +63937,12 @@ async function withConsoleSendStorageLock(key, update) {
 // src/lib/workgraph-time.ts
 function formatWorkGraphTimestamp(value, options = {}) {
   if (!value) return "";
-  const date6 = new Date(value);
-  if (!Number.isFinite(date6.getTime())) return "";
+  const date7 = new Date(value);
+  if (!Number.isFinite(date7.getTime())) return "";
   const pad4 = (part2) => String(part2).padStart(2, "0");
-  const day = options.date ? "".concat(date6.getFullYear(), "-").concat(pad4(date6.getMonth() + 1), "-").concat(pad4(date6.getDate()), " ") : "";
-  const clock4 = "".concat(pad4(date6.getHours()), ":").concat(pad4(date6.getMinutes()));
-  return "".concat(day).concat(clock4).concat(options.seconds ? ":".concat(pad4(date6.getSeconds())) : "");
+  const day = options.date ? "".concat(date7.getFullYear(), "-").concat(pad4(date7.getMonth() + 1), "-").concat(pad4(date7.getDate()), " ") : "";
+  const clock4 = "".concat(pad4(date7.getHours()), ":").concat(pad4(date7.getMinutes()));
+  return "".concat(day).concat(clock4).concat(options.seconds ? ":".concat(pad4(date7.getSeconds())) : "");
 }
 
 // src/lib/workgraph-layout.ts
@@ -64424,7 +64442,7 @@ function workGraphBlockedFoot(model) {
   return "waiting on ".concat(plural(blockers.size, "item"));
 }
 function workGraphCardMeta(entry, model, options) {
-  const priority = entry.item.priority === "high" || entry.item.priority === "low" ? humanizeEnum(entry.item.priority) : "";
+  const priority2 = entry.item.priority === "high" || entry.item.priority === "low" ? humanizeEnum(entry.item.priority) : "";
   const blockedBy = entry.unresolvedBlockerIds.length > 0 && !isWorkGraphTerminal(entry.status) ? workGraphBlockedByText(entry.unresolvedBlockerIds.map((id) => model.items.get(id)?.title ?? "an item outside this view")) : entry.waitsUnseen ? WORKGRAPH_WAITS_UNSEEN_TEXT : "";
   const owner = workGraphItemOwner(entry.item, options.directory);
   let who;
@@ -64435,7 +64453,7 @@ function workGraphCardMeta(entry, model, options) {
   else who = isWorkGraphTerminal(entry.status) ? workGraphStatusWord(entry.status) : "Unassigned";
   const under = options.under === void 0 ? entry.breadcrumb : options.under;
   return joinMeta(
-    priority,
+    priority2,
     blockedBy,
     entry.ready && entry.status === "in_progress" ? "Ready to reclaim" : "",
     who,
@@ -64850,10 +64868,10 @@ function workGraphBindingStatusLabel(binding) {
 var DAY_MS2 = 24 * 60 * 60 * 1e3;
 function workGraphNearMoment(ms, now3) {
   const clock4 = formatClockTime(ms);
-  const date6 = new Date(ms);
-  if (date6.toDateString() === new Date(now3).toDateString()) return clock4;
+  const date7 = new Date(ms);
+  if (date7.toDateString() === new Date(now3).toDateString()) return clock4;
   if (Math.abs(ms - now3) < 6 * DAY_MS2) {
-    return "".concat(date6.toLocaleDateString(void 0, { weekday: "short" }), " ").concat(clock4);
+    return "".concat(date7.toLocaleDateString(void 0, { weekday: "short" }), " ").concat(clock4);
   }
   return "".concat(formatShortDate(ms, now3), ", ").concat(clock4);
 }
@@ -65586,10 +65604,10 @@ function describeMemoryTimelineEvent2(event, data) {
     }
     case "memory.quarantine.release_blocked": {
       const verdict = memoryString(data, "verdict");
-      const action = verdict === "promote_pending_gate" ? "promotion" : verdict || "release";
+      const action2 = verdict === "promote_pending_gate" ? "promotion" : verdict || "release";
       const record15 = memoryString(data, "record_id");
       const cls = memoryString(data, "class");
-      return "Quarantine ".concat(action, " blocked").concat(record15 ? " for ".concat(record15) : "").concat(cls ? " \xB7 matches secret pattern ".concat(cls) : "");
+      return "Quarantine ".concat(action2, " blocked").concat(record15 ? " for ".concat(record15) : "").concat(cls ? " \xB7 matches secret pattern ".concat(cls) : "");
     }
     case "memory.conflict.signal": {
       const entity = memoryString(data, "entity");
@@ -65891,9 +65909,9 @@ function parseToolArguments(frame2) {
   const record15 = frame2.data && typeof frame2.data === "object" ? frame2.data : null;
   if (frame2.event === "server_tool_content") {
     const content3 = record15?.content && typeof record15.content === "object" ? record15.content : null;
-    const action = content3?.action && typeof content3.action === "object" ? content3.action : null;
-    const queries = Array.isArray(action?.queries) ? action.queries.filter((query2) => typeof query2 === "string" && query2.trim().length > 0) : [];
-    const query = queries.length > 0 ? queries.join("\n") : content3?.query ?? content3?.input ?? action?.query;
+    const action2 = content3?.action && typeof content3.action === "object" ? content3.action : null;
+    const queries = Array.isArray(action2?.queries) ? action2.queries.filter((query2) => typeof query2 === "string" && query2.trim().length > 0) : [];
+    const query = queries.length > 0 ? queries.join("\n") : content3?.query ?? content3?.input ?? action2?.query;
     return typeof query === "string" && query.trim() ? query.trim() : "";
   }
   if (typeof record15?.arguments === "string" && record15.arguments.trim()) {
@@ -68792,10 +68810,10 @@ function completedRunTimings(frames) {
     const key = runOwnerKey(frame2);
     if (!key) continue;
     const timing2 = timings.get(key) || { invalid: false };
-    const time5 = frame2.timestampMs;
+    const time6 = frame2.timestampMs;
     const field = started ? "start" : "end";
-    if (typeof time5 !== "number" || !Number.isFinite(time5) || !Number.isFinite(new Date(time5).getTime()) || timing2[field] !== void 0 && timing2[field] !== time5) timing2.invalid = true;
-    else timing2[field] = time5;
+    if (typeof time6 !== "number" || !Number.isFinite(time6) || !Number.isFinite(new Date(time6).getTime()) || timing2[field] !== void 0 && timing2[field] !== time6) timing2.invalid = true;
+    else timing2[field] = time6;
     timings.set(key, timing2);
   }
   return { timings, framesById };
@@ -68933,11 +68951,11 @@ function extendTimelineDerivation(previous3, agent, frames, options) {
         }
         noteInteractionStart(interactionStartMs, frame2);
       }
-      const time5 = frame2.timestampMs;
+      const time6 = frame2.timestampMs;
       const candidate = { frame: frame2, index: 1 };
       for (let k = sorted.length - 1; k >= 0; k--) {
         const prior = sorted[k];
-        if (transcriptFrameTime(interactionStartMs, prior) < time5) break;
+        if (transcriptFrameTime(interactionStartMs, prior) < time6) break;
         if (compare({ frame: prior, index: 0 }, candidate) >= 0) return null;
       }
       for (let k = 0; k < j2; k++) {
@@ -69726,7 +69744,7 @@ function framesAfterIdleWatermark(frames, watermark) {
 }
 
 // src/ConsoleApp.tsx
-var import_react146 = __toESM(require("react"));
+var import_react149 = __toESM(require("react"));
 
 // src/lib/panel-runtime.ts
 var SHARED_CONSOLE_RUNTIME_ID = "console-aggregator";
@@ -71162,6 +71180,8 @@ var CONSOLE_COMMAND_NAMES2 = {
   workgraphClaim: "workgraphClaim",
   workgraphRelease: "workgraphRelease",
   workgraphClose: "workgraphClose",
+  workgraphDispose: "workgraphDispose",
+  workgraphUpdate: "workgraphUpdate",
   workgraphGoalConfirm: "workgraphGoalConfirm",
   workgraphGoalRequestClose: "workgraphGoalRequestClose",
   workgraphAttentionPause: "workgraphAttentionPause",
@@ -71464,6 +71484,14 @@ var CONSOLE_COMMAND_SPECS2 = {
   },
   [CONSOLE_COMMAND_NAMES2.workgraphRelease]: {
     method: CONSOLE_RPC_METHODS2.workgraphRelease,
+    targetKinds: /* @__PURE__ */ new Set(["meta/workgraph"])
+  },
+  [CONSOLE_COMMAND_NAMES2.workgraphUpdate]: {
+    method: CONSOLE_RPC_METHODS2.workgraphUpdate,
+    targetKinds: /* @__PURE__ */ new Set(["meta/workgraph"])
+  },
+  [CONSOLE_COMMAND_NAMES2.workgraphDispose]: {
+    method: CONSOLE_RPC_METHODS2.workgraphDispose,
     targetKinds: /* @__PURE__ */ new Set(["meta/workgraph"])
   },
   [CONSOLE_COMMAND_NAMES2.workgraphClose]: {
@@ -72514,6 +72542,8 @@ async function snapshotWindow(read2, params, maxPages, previous3, canRestart = t
   if (resume && moved) return restart();
   const result = {
     ...first,
+    supports_disposition: pages.every((page) => page.supports_disposition === true),
+    supports_wait_note: pages.every((page) => page.supports_wait_note === true),
     captured_at: last.captured_at ?? first.captured_at,
     event_high_water_mark: last.event_high_water_mark ?? first.event_high_water_mark,
     items: pages.flatMap((page) => page.items ?? []),
@@ -72539,6 +72569,9 @@ function workingSetFrom({ result: live, more, moved }, limit) {
   const items = live?.items ?? [];
   const truncated = cutOf(live, limit);
   return {
+    operational: live?.operational,
+    supportsDisposition: live?.supports_disposition,
+    supportsWaitNote: live?.supports_wait_note,
     items,
     edges: live?.edges ?? [],
     attention: live?.attention ?? [],
@@ -72563,6 +72596,9 @@ async function ledgerFrom(all2, read2, limit, maxPages) {
   const truncated = cutOf(first, limit);
   const total = typeof first?.total_items === "number" ? first.total_items : null;
   const base = {
+    operational: first?.operational,
+    supportsDisposition: first?.supports_disposition,
+    supportsWaitNote: first?.supports_wait_note,
     capturedAt: first?.captured_at ?? null,
     eventHighWaterMark: first?.event_high_water_mark,
     scope: { realm_id: first?.realm_id, namespace: first?.namespace, all_namespaces: first?.all_namespaces },
@@ -72614,6 +72650,8 @@ async function ledgerFrom(all2, read2, limit, maxPages) {
   const readyItemIds = firstReady || liveReady ? [...(firstReady ?? []).filter((id) => !liveIds.has(id)), ...liveReady ?? []] : null;
   return {
     ...base,
+    supportsDisposition: base.supportsDisposition === true && live.supports_disposition === true,
+    supportsWaitNote: base.supportsWaitNote === true && live.supports_wait_note === true,
     items: joined,
     edges: [...edges.values()],
     attention: [...attention2.values()],
@@ -73114,11 +73152,11 @@ function canonicalEdge(from, to) {
 function mutationCapability(allowed, reason, permission) {
   return allowed ? { state: "allowed", permission } : { state: "denied", reason, permission };
 }
-function endpointAllows(node2, action) {
+function endpointAllows(node2, action2) {
   const affordances = node2.affordances;
   if (!affordances) return false;
-  if (action === "connect") return affordances.can_connect === true;
-  if (action === "disconnect") return affordances.can_disconnect === true;
+  if (action2 === "connect") return affordances.can_connect === true;
+  if (action2 === "disconnect") return affordances.can_disconnect === true;
   return affordances.can_reconnect === true;
 }
 function pairAllowsCrossAuthority(fromNode, toNode, query) {
@@ -73238,12 +73276,12 @@ function normalizeConsoleTopologyQuery(value, options = {}) {
   const mode = managementMode(query, options.capabilities, options.consoleReadOnly === true);
   const globalAllowed = mode === "editable";
   const reason = modeReason(mode);
-  const globalCapabilities = Object.fromEntries(MUTATION_KINDS.map((action) => [
-    action,
+  const globalCapabilities = Object.fromEntries(MUTATION_KINDS.map((action2) => [
+    action2,
     mutationCapability(
       globalAllowed,
-      reason || "".concat(action, " is not permitted by the runtime."),
-      "topology.".concat(action)
+      reason || "".concat(action2, " is not permitted by the runtime."),
+      "topology.".concat(action2)
     )
   ]));
   const pairs = /* @__PURE__ */ new Map();
@@ -73274,19 +73312,19 @@ function normalizeConsoleTopologyQuery(value, options = {}) {
       toNode,
       query
     );
-    const actions = Object.fromEntries(MUTATION_KINDS.map((action) => {
-      const allowed = globalAllowed && crossAuthorityAllowed && endpointAllows(fromNode, action) && endpointAllows(toNode, action);
-      return [action, mutationCapability(
+    const actions2 = Object.fromEntries(MUTATION_KINDS.map((action2) => {
+      const allowed = globalAllowed && crossAuthorityAllowed && endpointAllows(fromNode, action2) && endpointAllows(toNode, action2);
+      return [action2, mutationCapability(
         allowed,
-        reason || (!crossAuthorityAllowed ? "Permission denied: cross-authority topology changes require explicit bilateral access." : "Permission denied: ".concat(action, " requires access to both endpoints.")),
-        "topology.".concat(action)
+        reason || (!crossAuthorityAllowed ? "Permission denied: cross-authority topology changes require explicit bilateral access." : "Permission denied: ".concat(action2, " requires access to both endpoints.")),
+        "topology.".concat(action2)
       )];
     }));
     return [{
       edge: { from, to },
       state: connectionState(edge),
       preferredAction: preferredAction2(edge),
-      actions,
+      actions: actions2,
       message: edge?.suppressed ? "Disconnected by operator. Reconnect restores the declared relationship." : edge?.desired && !edge.actual ? "The desired connection is not currently active." : null
     }];
   });
@@ -73386,15 +73424,15 @@ function normalizeEdgeResult(value) {
   if (!isRecord2(value) || !isRecord2(value.edge)) return null;
   const a2 = parseEndpoint(value.edge.a);
   const b2 = parseEndpoint(value.edge.b);
-  const action = value.action;
-  if (!a2 || !b2 || !MUTATION_KINDS.includes(action)) return null;
+  const action2 = value.action;
+  if (!a2 || !b2 || !MUTATION_KINDS.includes(action2)) return null;
   const status = value.status === "applied" || value.status === "noop" ? "succeeded" : "failed";
   return {
     edge: canonicalEdge(
       consoleTopologyEndpointKey(a2),
       consoleTopologyEndpointKey(b2)
     ),
-    action,
+    action: action2,
     status,
     message: stringValue3(value.error)
   };
@@ -73723,18 +73761,18 @@ function normalizeTopologyLineage(mobEventsResponse) {
   return Array.from(byChild.values());
 }
 function normalizeTopologyMemoryScopes(overview) {
-  const scopes2 = [];
+  const scopes3 = [];
   for (const raw of list4(overview, "scopes")) {
     if (!isRecord3(raw) || text14(raw.scope_kind) !== "identity") continue;
     const identity = text14(raw.scope_key);
     if (!identity) continue;
-    scopes2.push({
+    scopes3.push({
       identity,
       records: finite(raw.active) ?? 0,
       quarantined: finite(raw.quarantined) ?? 0
     });
   }
-  return scopes2;
+  return scopes3;
 }
 function topologyRoutesAccessFromError(error48) {
   const rpcError = isRecord3(error48) && isRecord3(error48.rpcError) ? error48.rpcError : null;
@@ -74454,9 +74492,9 @@ function describeWeekdays(weekdays) {
   return weekdays.map((day) => WEEKDAY_NAMES[day]).join(", ");
 }
 function formatScheduleTime(iso) {
-  const date6 = new Date(iso);
-  if (Number.isNaN(date6.getTime())) return iso;
-  return date6.toLocaleString(void 0, { dateStyle: "medium", timeStyle: "short" });
+  const date7 = new Date(iso);
+  if (Number.isNaN(date7.getTime())) return iso;
+  return date7.toLocaleString(void 0, { dateStyle: "medium", timeStyle: "short" });
 }
 function describeScheduleTrigger(trigger, format2 = formatScheduleTime) {
   if (!trigger) return "A timing this console cannot show";
@@ -74510,8 +74548,8 @@ var UNIT_SECONDS = {
   hours: 3600,
   days: 86400
 };
-function localDateTimeInput(date6) {
-  return "".concat(String(date6.getFullYear()).padStart(4, "0"), "-").concat(twoDigits(date6.getMonth() + 1), "-").concat(twoDigits(date6.getDate())) + "T".concat(twoDigits(date6.getHours()), ":").concat(twoDigits(date6.getMinutes()));
+function localDateTimeInput(date7) {
+  return "".concat(String(date7.getFullYear()).padStart(4, "0"), "-").concat(twoDigits(date7.getMonth() + 1), "-").concat(twoDigits(date7.getDate())) + "T".concat(twoDigits(date7.getHours()), ":").concat(twoDigits(date7.getMinutes()));
 }
 function viewerTimeZone() {
   try {
@@ -74568,8 +74606,8 @@ function scheduleDraftFromSchedule(schedule, now3, timezone) {
 function parseLocalDateTime(value) {
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2})?$/.test(value.trim())) return null;
   const input = value.trim();
-  const date6 = new Date(input);
-  return localDateTimeInput(date6) === input.slice(0, 16) ? date6 : null;
+  const date7 = new Date(input);
+  return localDateTimeInput(date7) === input.slice(0, 16) ? date7 : null;
 }
 function scheduleDraftTrigger(draft, now3) {
   if (draft.timing === "once") {
@@ -74597,10 +74635,10 @@ function scheduleDraftTrigger(draft, now3) {
     return { trigger: { type: "interval", start_at_utc: start2.toISOString(), every_seconds: seconds } };
   }
   if (draft.timing === "daily") {
-    const time5 = /^(\d{1,2}):(\d{2})$/.exec(draft.time.trim());
-    const hour = time5 ? Number(time5[1]) : Number.NaN;
-    const minute = time5 ? Number(time5[2]) : Number.NaN;
-    if (!time5 || hour > 23 || minute > 59) return { field: "time", error: "Pick the time of day to send at." };
+    const time6 = /^(\d{1,2}):(\d{2})$/.exec(draft.time.trim());
+    const hour = time6 ? Number(time6[1]) : Number.NaN;
+    const minute = time6 ? Number(time6[2]) : Number.NaN;
+    if (!time6 || hour > 23 || minute > 59) return { field: "time", error: "Pick the time of day to send at." };
     const timezone = draft.timezone.trim();
     if (!timezone) return { field: "timezone", error: "Name the time zone, for example UTC or Europe/Paris." };
     const weekdays = [...new Set(draft.weekdays)].filter((day) => day >= 0 && day <= 6).sort((left, right) => left - right);
@@ -76048,8 +76086,8 @@ function classifySystemNotice(frame2, data, who, directory) {
 }
 function classifyApproval(data, who) {
   const decision = normalizeStatusWord(textValue(data.decision));
-  const action = textValue(data.action_id) ? humanizeEnum(textValue(data.action_id)) : "";
-  const snippet = action || snippetOf(textValue(data.reason));
+  const action2 = textValue(data.action_id) ? humanizeEnum(textValue(data.action_id)) : "";
+  const snippet = action2 || snippetOf(textValue(data.reason));
   if (decision === "requested" || decision === "pending") {
     return { family: "approval", tone: "warn", title: "Approval requested", verb: "asked for approval", segments: [who, " asked for approval"], snippet };
   }
@@ -78468,8 +78506,8 @@ function activityBoundary(entries, atMs, afterTies) {
   let hi = entries.length;
   while (lo < hi) {
     const mid = lo + hi >>> 1;
-    const time5 = entries[mid].atMs;
-    if (time5 > atMs || afterTies && time5 === atMs) lo = mid + 1;
+    const time6 = entries[mid].atMs;
+    if (time6 > atMs || afterTies && time6 === atMs) lo = mid + 1;
     else hi = mid;
   }
   return lo;
@@ -78866,8 +78904,8 @@ var SPAN_WORDS = {
   cancelled: "stopped"
 };
 function clock2(atMs) {
-  const date6 = new Date(atMs);
-  return "".concat(String(date6.getHours()).padStart(2, "0"), ":").concat(String(date6.getMinutes()).padStart(2, "0"));
+  const date7 = new Date(atMs);
+  return "".concat(String(date7.getHours()).padStart(2, "0"), ":").concat(String(date7.getMinutes()).padStart(2, "0"));
 }
 function ticksIn(times, start2, end, previous3) {
   if (!times?.length) return previous3?.length === 0 ? previous3 : [];
@@ -79541,7 +79579,7 @@ function coordinationTrend(input) {
     previous3.coverage = current.coverage = "unavailable";
     return result;
   }
-  const at = (time5) => time5 < splitMs ? previous3 : current;
+  const at = (time6) => time6 < splitMs ? previous3 : current;
   const byFrame = /* @__PURE__ */ new Map();
   const visible = [];
   let runtime;
@@ -79606,24 +79644,24 @@ function coordinationTrend(input) {
   let last = null;
   let passedSplit = false;
   for (const { frame: frame2, data, scope, run, alias, tools } of ordered) {
-    const time5 = frame2.timestampMs;
-    if (!passedSplit && time5 >= splitMs) {
+    const time6 = frame2.timestampMs;
+    if (!passedSplit && time6 >= splitMs) {
       possibleStall(previous3, open, last);
       passedSplit = true;
     }
-    const row = at(time5);
+    const row = at(time6);
     const { event } = frame2;
     for (const { tool, callKey } of tools) {
       const owner = run || byTool.get(callKey);
-      if (time5 >= fromMs && (!callKey || owner === null)) gap(row);
+      if (time6 >= fromMs && (!callKey || owner === null)) gap(row);
       if (owner !== null && (callKey || event === "tool_call_requested")) {
         const key = JSON.stringify([callKey, owner, callKey ? null : frame2.id]);
         const call = calls.get(key) ?? {};
-        observeTool(call, tool, time5);
+        observeTool(call, tool, time6);
         calls.set(key, call);
       }
     }
-    if (time5 < fromMs) continue;
+    if (time6 < fromMs) continue;
     if (STREAM_GAPS.has(event)) {
       gap(row);
       continue;
@@ -79637,7 +79675,7 @@ function coordinationTrend(input) {
     }
     if (event === "operator_instructions_applied" && Array.isArray(data.changes) && data.changes.some((change) => ["activate", "revoke"].includes(text16(object2(change).change)))) {
       const key = JSON.stringify([scope, data.entry_sequence ?? frame2.id]);
-      if (!entries.has(key)) markers.add(time5);
+      if (!entries.has(key)) markers.add(time6);
       entries.add(key);
     }
     const classified = classifyFrame(frame2);
@@ -79649,7 +79687,7 @@ function coordinationTrend(input) {
       row.events++;
     }
     if (!classified.internal || tools.length || MODEL_ACTIVITY.has(event) || RUN_START.has(event) || RUN_END.has(event)) {
-      row.lastActivityMs = last = time5;
+      row.lastActivityMs = last = time6;
     }
     if (run || alias) {
       const linked = run || byInteraction.get(alias);
@@ -79661,9 +79699,9 @@ function coordinationTrend(input) {
   if (!passedSplit) possibleStall(previous3, open, last);
   possibleStall(current, open, last);
   for (const call of calls.values()) {
-    const time5 = call.start ?? call.end;
-    if (time5 === void 0 || time5 < fromMs) continue;
-    const row = at(time5);
+    const time6 = call.start ?? call.end;
+    if (time6 === void 0 || time6 < fromMs) continue;
+    const row = at(time6);
     if (call.start === void 0) gap(row);
     row.total++;
     row[call.kind ?? "unattributed"]++;
@@ -79711,8 +79749,8 @@ function rosterChoices(agents, nameOf) {
     detail: duplicates.has(label2) ? key : void 0
   })).sort((a2, b2) => compareDisplayNames(a2.label, b2.label) || compareDisplayNames(a2.key, b2.key));
 }
-function clock3(time5) {
-  return /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("time", { dateTime: new Date(time5).toISOString(), title: formatAbsoluteTime(time5), children: formatClockTime(time5) });
+function clock3(time6) {
+  return /* @__PURE__ */ (0, import_jsx_runtime103.jsx)("time", { dateTime: new Date(time6).toISOString(), title: formatAbsoluteTime(time6), children: formatClockTime(time6) });
 }
 function Share({ interval: interval3 }) {
   const { coordination, total, share } = interval3;
@@ -79812,9 +79850,9 @@ function CoordinationTrends({ input, agents, nameOf, initialAgent, range, covera
   const untilMs = range.end + 1;
   const midpoint = fromMs + Math.floor((untilMs - fromMs) / 2);
   const splitMs = marker !== null && marker > fromMs && marker < untilMs ? marker : midpoint;
-  const observation = selected && fromMs < splitMs ? input(selected.key, { fromMs, splitMs, untilMs }) : null;
-  const trend = observation && selected ? coordinationTrend({ ...observation, identity: selected.key, fromMs, splitMs, untilMs }) : null;
-  const markers = trend ? [.../* @__PURE__ */ new Set([...trend.previous.instructionMarkers, ...trend.current.instructionMarkers])].filter((time5) => time5 > fromMs && time5 < untilMs).sort((a2, b2) => a2 - b2) : [];
+  const observation2 = selected && fromMs < splitMs ? input(selected.key, { fromMs, splitMs, untilMs }) : null;
+  const trend = observation2 && selected ? coordinationTrend({ ...observation2, identity: selected.key, fromMs, splitMs, untilMs }) : null;
+  const markers = trend ? [.../* @__PURE__ */ new Set([...trend.previous.instructionMarkers, ...trend.current.instructionMarkers])].filter((time6) => time6 > fromMs && time6 < untilMs).sort((a2, b2) => a2 - b2) : [];
   const lostMarker = marker !== null && !markers.includes(marker);
   const state = selected ? coverage?.states.get(selected.key) : void 0;
   const hint = coverage && !state ? "History not checked" : historyHint(state);
@@ -79860,7 +79898,7 @@ function CoordinationTrends({ input, agents, nameOf, initialAgent, range, covera
               options: [
                 { value: "", label: "Midpoint \xB7 ".concat(formatClockTime(midpoint)) },
                 ...lostMarker ? [{ value: "lost", label: "Marker unavailable", disabled: true }] : [],
-                ...markers.map((time5) => ({ value: String(time5), label: "Instruction change \xB7 ".concat(formatAbsoluteTime(time5)) }))
+                ...markers.map((time6) => ({ value: String(time6), label: "Instruction change \xB7 ".concat(formatAbsoluteTime(time6)) }))
               ]
             }
           ),
@@ -80575,7 +80613,7 @@ var TimelinePanel = import_react77.default.memo(function TimelinePanel2({
     const { row, depth } = item;
     const selected = selection?.kind === "row" && selection.key === row.key;
     const markTone = severityMarkTone(row);
-    const time5 = row.kind === "turn" ? row.startMs : row.atMs;
+    const time6 = row.kind === "turn" ? row.startMs : row.atMs;
     let main2;
     let meta3 = null;
     let actorKey = null;
@@ -80629,7 +80667,7 @@ var TimelinePanel = import_react77.default.memo(function TimelinePanel2({
         "data-severity": row.severity,
         role: "listitem",
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime104.jsx)("time", { className: "today__time", dateTime: new Date(time5).toISOString(), title: formatAbsoluteTime(time5), children: formatClockTime(time5) }),
+          /* @__PURE__ */ (0, import_jsx_runtime104.jsx)("time", { className: "today__time", dateTime: new Date(time6).toISOString(), title: formatAbsoluteTime(time6), children: formatClockTime(time6) }),
           /* @__PURE__ */ (0, import_jsx_runtime104.jsx)("span", { className: "today__rail", children: /* @__PURE__ */ (0, import_jsx_runtime104.jsx)(StatusMark, { tone: markTone, label: row.severity === "crit" ? "Failed" : row.severity === "warn" ? "Needs attention" : void 0 }) }),
           /* @__PURE__ */ (0, import_jsx_runtime104.jsxs)("span", { className: "today__content", children: [
             /* @__PURE__ */ (0, import_jsx_runtime104.jsxs)("span", { className: "today__lead", children: [
@@ -81000,7 +81038,7 @@ function TodayDrawer({
 }) {
   const actor = row?.actor ?? span2?.agent ?? null;
   const health = agent ? agentHealth(agent, { openRun: live }) : null;
-  const actions = actor ? /* @__PURE__ */ (0, import_jsx_runtime104.jsxs)(import_jsx_runtime104.Fragment, { children: [
+  const actions2 = actor ? /* @__PURE__ */ (0, import_jsx_runtime104.jsxs)(import_jsx_runtime104.Fragment, { children: [
     onOpenChat ? /* @__PURE__ */ (0, import_jsx_runtime104.jsxs)(Button, { variant: "primary", size: "sm", onClick: () => onOpenChat(actor), children: [
       /* @__PURE__ */ (0, import_jsx_runtime104.jsx)(KitGlyph, { name: "chat" }),
       "Open chat"
@@ -81026,7 +81064,7 @@ function TodayDrawer({
           health && health.kind !== "healthy" && health.kind !== "working" ? health.word : null
         ]),
         onClose,
-        actions,
+        actions: actions2,
         technical: [
           { label: "Interaction", value: turn?.interactionId ?? span2?.interactionId },
           { label: "Run", value: turn?.outcome?.runId ?? turn?.entries.find((entry) => entry.runId)?.runId ?? span2?.runId },
@@ -81067,7 +81105,7 @@ function TodayDrawer({
         status: health ? /* @__PURE__ */ (0, import_jsx_runtime104.jsx)(StatusPill, { tone: health.tone === "live" ? "live" : health.tone, children: health.word }) : void 0,
         subtitle: joinWords2(["".concat(formatClockTime(fold.startMs), "-").concat(formatClockTime(fold.atMs)), foldFacts(fold, nameOf).join(" \xB7 ")]),
         onClose,
-        actions,
+        actions: actions2,
         testId: "timeline-drawer",
         children: /* @__PURE__ */ (0, import_jsx_runtime104.jsx)(DrawerSection, { label: "Events", count: entries.length, children: /* @__PURE__ */ (0, import_jsx_runtime104.jsx)("ol", { className: "today__drawer-list", children: entries.slice().reverse().map((entry) => /* @__PURE__ */ (0, import_jsx_runtime104.jsxs)("li", { className: "today__drawer-item", children: [
           /* @__PURE__ */ (0, import_jsx_runtime104.jsx)("time", { className: "today__time", dateTime: new Date(entry.atMs).toISOString(), children: formatClockTime(entry.atMs) }),
@@ -81095,7 +81133,7 @@ function TodayDrawer({
         onClose,
         actions: /* @__PURE__ */ (0, import_jsx_runtime104.jsxs)(import_jsx_runtime104.Fragment, { children: [
           pendingId && onOpenApproval ? /* @__PURE__ */ (0, import_jsx_runtime104.jsx)(Button, { variant: "primary", size: "sm", onClick: () => onOpenApproval(pendingId), children: "Review" }) : null,
-          actions
+          actions2
         ] }),
         technical: [
           { label: "Event", value: entry.frame.event, plain: true },
@@ -81270,9 +81308,9 @@ function decidedSince(events, since) {
   return counts;
 }
 function startOfDay(now3) {
-  const date6 = new Date(now3);
-  date6.setHours(0, 0, 0, 0);
-  return date6.getTime();
+  const date7 = new Date(now3);
+  date7.setHours(0, 0, 0, 0);
+  return date7.getTime();
 }
 function riskMix(rows2) {
   const tierByAction = /* @__PURE__ */ new Map();
@@ -81291,10 +81329,10 @@ function riskMix(rows2) {
 function inboxTiming(approvals, questions, alerts) {
   let oldest = null;
   let next = null;
-  function consider({ createdAtMs, deadlineAtMs }, action) {
+  function consider({ createdAtMs, deadlineAtMs }, action2) {
     if (createdAtMs !== void 0 && (oldest === null || createdAtMs < oldest)) oldest = createdAtMs;
     if (deadlineAtMs !== void 0 && (next === null || deadlineAtMs < next.deadlineAtMs)) {
-      next = { deadlineAtMs, action };
+      next = { deadlineAtMs, action: action2 };
     }
   }
   for (const approval of approvals) consider(approval, approval.action);
@@ -81871,7 +81909,7 @@ function GatingRecordRow({
   kind,
   expanded,
   onToggle,
-  actions,
+  actions: actions2,
   titles
 }) {
   const directory = useAgentDirectory();
@@ -81899,7 +81937,7 @@ function GatingRecordRow({
           waited !== null ? /* @__PURE__ */ (0, import_jsx_runtime107.jsx)("span", { className: "gitem__waited", children: "Waiting ".concat(formatDuration(waited)) }) : null,
           recordedAt !== null ? /* @__PURE__ */ (0, import_jsx_runtime107.jsx)(RelativeTime, { value: recordedAt }) : null
         ] }),
-        actions,
+        actions: actions2,
         onActivate: onToggle,
         ariaExpanded: expanded
       }
@@ -82219,7 +82257,7 @@ function GatingInboxPanel({
   const titleMemory = import_react80.default.useRef(/* @__PURE__ */ new Map());
   const titles = import_react80.default.useMemo(() => {
     const read2 = actionTitles(auditEntries, resource?.requests ?? []);
-    for (const [action, title] of read2) titleMemory.current.set(action, title);
+    for (const [action2, title] of read2) titleMemory.current.set(action2, title);
     return new Map(titleMemory.current);
   }, [auditEntries, resource?.requests]);
   const decisions = import_react80.default.useMemo(() => decisionEvents(auditEntries, titles), [auditEntries, titles]);
@@ -82774,17 +82812,17 @@ var FAMILY_WORDS = {
   audit: "audit",
   extension: "extension"
 };
-function accessActionLabel(action) {
-  if (action === "*") return "All actions";
-  if (action.endsWith(".*")) {
-    const prefix = action.slice(0, -2);
+function accessActionLabel(action2) {
+  if (action2 === "*") return "All actions";
+  if (action2.endsWith(".*")) {
+    const prefix = action2.slice(0, -2);
     const words3 = FAMILY_WORDS[prefix];
     return words3 ? "All ".concat(words3, " actions") : "All ".concat(prefix, " actions");
   }
-  return ACCESS_ACTION_WORDS[action] ?? action;
+  return ACCESS_ACTION_WORDS[action2] ?? action2;
 }
-function isAccessActionPattern(action) {
-  return action === "*" || action.endsWith(".*");
+function isAccessActionPattern(action2) {
+  return action2 === "*" || action2.endsWith(".*");
 }
 var TOOLS_ASSIGN_ACTION = "agent.tools.assign";
 var TOOL_HAND_BACK_ACTION = "agent.tool_grants.manage";
@@ -82800,8 +82838,8 @@ function toolsAssignEntryTool(entry) {
 function toolNameShown(tool) {
   return tool === tool.trim() ? tool : JSON.stringify(tool);
 }
-function isKnownAccessAction(action) {
-  return isAccessActionPattern(action) || Object.prototype.hasOwnProperty.call(ACCESS_ACTION_WORDS, action);
+function isKnownAccessAction(action2) {
+  return isAccessActionPattern(action2) || Object.prototype.hasOwnProperty.call(ACCESS_ACTION_WORDS, action2);
 }
 
 // src/panels/access-model.ts
@@ -82859,8 +82897,8 @@ var ACCESS_FAMILIES = [
 function familiesFor(catalog) {
   const known = new Set(ACCESS_FAMILIES.flatMap((family) => family.actions));
   const listed2 = new Set(catalog);
-  const families = ACCESS_FAMILIES.map((family) => ({ ...family, actions: family.actions.filter((action) => listed2.has(action)) })).filter((family) => family.actions.length > 0);
-  const other = catalog.filter((action) => !known.has(action));
+  const families = ACCESS_FAMILIES.map((family) => ({ ...family, actions: family.actions.filter((action2) => listed2.has(action2)) })).filter((family) => family.actions.length > 0);
+  const other = catalog.filter((action2) => !known.has(action2));
   if (other.length) families.push({ id: "other", label: "Other", actions: other });
   return families;
 }
@@ -82871,9 +82909,9 @@ function ruleUnits(rule) {
 function ruleNamesToolsAssign(rule) {
   return rule.actions.some((pattern) => actionPatternMatches(pattern, TOOLS_ASSIGN_ACTION));
 }
-function ruleMatchesAction(rule, action) {
-  if (rule.actions.some((pattern) => actionPatternMatches(pattern, action))) return true;
-  return action === TOOLS_ASSIGN_ACTION && ruleUnits(rule).length > 0;
+function ruleMatchesAction(rule, action2) {
+  if (rule.actions.some((pattern) => actionPatternMatches(pattern, action2))) return true;
+  return action2 === TOOLS_ASSIGN_ACTION && ruleUnits(rule).length > 0;
 }
 function rulePermissions(rule) {
   const permissions = [];
@@ -82884,19 +82922,19 @@ function rulePermissions(rule) {
   }
   return permissions;
 }
-function allowGivesNothing(rule, action) {
-  return action === TOOLS_ASSIGN_ACTION && rule.effect !== "deny" && ruleUnits(rule).length === 0;
+function allowGivesNothing(rule, action2) {
+  return action2 === TOOLS_ASSIGN_ACTION && rule.effect !== "deny" && ruleUnits(rule).length === 0;
 }
-function actionPatternMatches(pattern, action) {
-  if (pattern === "*" || pattern === action) return true;
+function actionPatternMatches(pattern, action2) {
+  if (pattern === "*" || pattern === action2) return true;
   if (!pattern.endsWith(".*")) return false;
   const prefix = pattern.slice(0, -2);
-  return action.startsWith("".concat(prefix, "."));
+  return action2.startsWith("".concat(prefix, "."));
 }
 function actionPatternIsKnown(pattern, catalog) {
   if (pattern === "*") return true;
   if (toolsAssignEntryTool(pattern) !== null) return catalog.includes(TOOLS_ASSIGN_ACTION);
-  if (pattern.endsWith(".*")) return catalog.some((action) => actionPatternMatches(pattern, action));
+  if (pattern.endsWith(".*")) return catalog.some((action2) => actionPatternMatches(pattern, action2));
   return catalog.includes(pattern);
 }
 function hasResourceSelector(rule) {
@@ -82923,42 +82961,42 @@ function ruleApplies(rule, principal) {
   if (principal.subject && subjects.includes(principal.subject)) return true;
   return groups.some((group) => principal.groups.includes(group));
 }
-function actionVerdict(rules, principal, action) {
-  if (principal.kind === "admins") return { action, state: "all" };
-  const matching2 = rules.filter((rule) => ruleApplies(rule, principal) && ruleMatchesAction(rule, action));
-  if (action === TOOLS_ASSIGN_ACTION) return assignVerdict(matching2);
+function actionVerdict(rules, principal, action2) {
+  if (principal.kind === "admins") return { action: action2, state: "all" };
+  const matching2 = rules.filter((rule) => ruleApplies(rule, principal) && ruleMatchesAction(rule, action2));
+  if (action2 === TOOLS_ASSIGN_ACTION) return assignVerdict(matching2);
   const denies = matching2.filter((rule) => rule.effect === "deny");
   const allows = matching2.filter((rule) => rule.effect !== "deny");
   const wholeDeny = denies.find((rule) => !hasResourceSelector(rule));
-  if (wholeDeny) return { action, state: "denied", rule: wholeDeny };
+  if (wholeDeny) return { action: action2, state: "denied", rule: wholeDeny };
   const wholeAllow = allows.find((rule) => !hasResourceSelector(rule));
-  if (wholeAllow) return denies.length ? { action, state: "some", rule: wholeAllow, except: denies } : { action, state: "all", rule: wholeAllow };
-  if (allows.length) return { action, state: "some", rule: allows[0], except: denies.length ? denies : void 0 };
-  return { action, state: "none" };
+  if (wholeAllow) return denies.length ? { action: action2, state: "some", rule: wholeAllow, except: denies } : { action: action2, state: "all", rule: wholeAllow };
+  if (allows.length) return { action: action2, state: "some", rule: allows[0], except: denies.length ? denies : void 0 };
+  return { action: action2, state: "none" };
 }
 function assignVerdict(matching2) {
-  const action = TOOLS_ASSIGN_ACTION;
+  const action2 = TOOLS_ASSIGN_ACTION;
   const denies = matching2.filter((rule2) => rule2.effect === "deny");
-  const allows = matching2.filter((rule2) => rule2.effect !== "deny" && !allowGivesNothing(rule2, action));
+  const allows = matching2.filter((rule2) => rule2.effect !== "deny" && !allowGivesNothing(rule2, action2));
   const wholeDeny = denies.find((rule2) => !hasResourceSelector(rule2) && ruleNamesToolsAssign(rule2));
-  if (wholeDeny) return { action, state: "denied", rule: wholeDeny };
+  if (wholeDeny) return { action: action2, state: "denied", rule: wholeDeny };
   const deniedEverywhere = new Set(denies.filter((rule2) => !hasResourceSelector(rule2)).flatMap(ruleUnits));
   const units = [...new Set(allows.flatMap(ruleUnits))].filter((unit) => !deniedEverywhere.has(unit)).sort();
   if (units.length === 0) {
     const deny = denies.find((rule2) => !hasResourceSelector(rule2));
-    return allows.length && deny ? { action, state: "denied", rule: deny } : { action, state: "none" };
+    return allows.length && deny ? { action: action2, state: "denied", rule: deny } : { action: action2, state: "none" };
   }
   const rule = allows.find((allow) => !hasResourceSelector(allow)) ?? allows[0];
-  return { action, state: "some", rule, units, ...denies.length ? { except: denies } : {} };
+  return { action: action2, state: "some", rule, units, ...denies.length ? { except: denies } : {} };
 }
 function cellVerdict(rules, principal, family) {
-  const actions = family.actions.map((action) => actionVerdict(rules, principal, action));
-  const states2 = new Set(actions.map((verdict) => verdict.state));
+  const actions2 = family.actions.map((action2) => actionVerdict(rules, principal, action2));
+  const states2 = new Set(actions2.map((verdict) => verdict.state));
   let state;
-  if (actions.length && actions.every((verdict) => verdict.state === "all")) state = "all";
-  else if (actions.every((verdict) => verdict.state === "none" || verdict.state === "denied")) state = states2.has("denied") ? "denied" : "none";
+  if (actions2.length && actions2.every((verdict) => verdict.state === "all")) state = "all";
+  else if (actions2.every((verdict) => verdict.state === "none" || verdict.state === "denied")) state = states2.has("denied") ? "denied" : "none";
   else state = "some";
-  return { state, actions };
+  return { state, actions: actions2 };
 }
 function matrixRows(config2) {
   const groups = Object.entries(config2.groups ?? {});
@@ -83023,27 +83061,27 @@ function denyCoversScope(deny, allow) {
   const labels2 = (rule) => Object.entries(rule.match_labels ?? {}).map(([key, value]) => "".concat(key, "=").concat(value));
   return covers(deny.agents, allow.agents) && covers(deny.roles, allow.roles) && covers(labels2(deny), labels2(allow));
 }
-function denyTakes(deny, allow, action) {
-  if (action !== TOOLS_ASSIGN_ACTION) return true;
+function denyTakes(deny, allow, action2) {
+  if (action2 !== TOOLS_ASSIGN_ACTION) return true;
   if (ruleNamesToolsAssign(deny)) return true;
   const denied = ruleUnits(deny);
   return ruleUnits(allow).every((unit) => denied.includes(unit));
 }
 function ruleActions(rule, catalog) {
-  return catalog.filter((action) => ruleMatchesAction(rule, action) && !allowGivesNothing(rule, action));
+  return catalog.filter((action2) => ruleMatchesAction(rule, action2) && !allowGivesNothing(rule, action2));
 }
 function ruleCoverage(rule, rules, catalog) {
   const own9 = ruleActions(rule, catalog);
   if (rule.effect === "deny") {
-    const overrides = rules.filter((other) => other.id !== rule.id && other.effect !== "deny" && denyCoversScope(rule, other)).map((other) => ({ rule: other, actions: ruleActions(other, catalog).filter((action) => own9.includes(action) && denyTakes(rule, other, action)) })).filter((overlap) => overlap.actions.length > 0);
+    const overrides = rules.filter((other) => other.id !== rule.id && other.effect !== "deny" && denyCoversScope(rule, other)).map((other) => ({ rule: other, actions: ruleActions(other, catalog).filter((action2) => own9.includes(action2) && denyTakes(rule, other, action2)) })).filter((overlap) => overlap.actions.length > 0);
     return { shadowed: false, deniedBy: [], overrides };
   }
   const deniedBy = rules.filter((other) => other.id !== rule.id && other.effect === "deny" && denyCoversScope(other, rule)).map((other) => {
     const denied2 = ruleActions(other, catalog);
-    return { rule: other, actions: own9.filter((action) => denied2.includes(action) && denyTakes(other, rule, action)) };
+    return { rule: other, actions: own9.filter((action2) => denied2.includes(action2) && denyTakes(other, rule, action2)) };
   }).filter((overlap) => overlap.actions.length > 0);
   const denied = new Set(deniedBy.flatMap((overlap) => overlap.actions));
-  return { shadowed: own9.length > 0 && own9.every((action) => denied.has(action)), deniedBy, overrides: [] };
+  return { shadowed: own9.length > 0 && own9.every((action2) => denied.has(action2)), deniedBy, overrides: [] };
 }
 function accessApprovers(config2) {
   const raw = config2?.approvers;
@@ -83247,19 +83285,19 @@ function draftFromRule(rule) {
 }
 function draftActions(draft) {
   const entries = [...new Set(parseListInput(draft.units))].map(toolsAssignEntry);
-  const actions = [];
+  const actions2 = [];
   let placed = entries.length === 0;
-  for (const action of draft.actions) {
-    if (toolsAssignEntryTool(action) !== null) continue;
-    if (action === TOOLS_ASSIGN_ACTION && entries.length) {
-      if (!placed) actions.push(...entries);
+  for (const action2 of draft.actions) {
+    if (toolsAssignEntryTool(action2) !== null) continue;
+    if (action2 === TOOLS_ASSIGN_ACTION && entries.length) {
+      if (!placed) actions2.push(...entries);
       placed = true;
       continue;
     }
-    actions.push(action);
+    actions2.push(action2);
   }
-  if (!placed) actions.push(...entries);
-  return actions;
+  if (!placed) actions2.push(...entries);
+  return actions2;
 }
 function ruleFromDraft(draft) {
   const rule = {
@@ -83332,7 +83370,7 @@ function RuleCoverageLine({ rule, rules, catalog }) {
   const related = coverage.deniedBy.length ? coverage.deniedBy : coverage.overrides;
   const range = pageRange(related.length, 6, page ?? 0);
   const names = (overlap) => '"'.concat(ruleTitle(overlap.rule), '"');
-  const actions = (list5) => {
+  const actions2 = (list5) => {
     const words3 = list5.slice(0, 3).map(accessActionLabel);
     return list5.length > 3 ? "".concat(words3.join(", "), " and ").concat(list5.length - 3, " more") : words3.join(", ");
   };
@@ -83354,7 +83392,7 @@ function RuleCoverageLine({ rule, rules, catalog }) {
           overlap.actions.length > 3 ? /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)("details", { children: [
             /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("summary", { children: plural(overlap.actions.length, "permission") }),
             overlap.actions.map(accessActionLabel).join(", ")
-          ] }) : " \xB7 " + actions(overlap.actions)
+          ] }) : " \xB7 " + actions2(overlap.actions)
         ] }, overlap.rule.id)) })
       ] }) : null
     ] });
@@ -83364,11 +83402,11 @@ function RuleCoverageLine({ rule, rules, catalog }) {
     text21 = "Shadowed by deny rule ".concat(coverage.deniedBy.map(names).join(" and "), ": it grants nothing.");
   } else if (coverage.deniedBy.length) {
     tone = "warn";
-    text21 = coverage.deniedBy.map((overlap) => "".concat(actions(overlap.actions), " denied by ").concat(names(overlap))).join("; ");
+    text21 = coverage.deniedBy.map((overlap) => "".concat(actions2(overlap.actions), " denied by ").concat(names(overlap))).join("; ");
     text21 = "Partly overridden: ".concat(text21, ".");
   } else if (coverage.overrides.length) {
     tone = "info";
-    text21 = "Overrides ".concat(coverage.overrides.map((overlap) => "".concat(names(overlap), " for ").concat(actions(overlap.actions))).join("; "), ".");
+    text21 = "Overrides ".concat(coverage.overrides.map((overlap) => "".concat(names(overlap), " for ").concat(actions2(overlap.actions))).join("; "), ".");
   } else {
     return null;
   }
@@ -83381,7 +83419,7 @@ function RuleCard({
   rule,
   rules,
   catalog,
-  actions,
+  actions: actions2,
   query
 }) {
   const directory = useAgentDirectory();
@@ -83424,7 +83462,7 @@ function RuleCard({
         ]
       }
     ),
-    actions ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("div", { className: "access-panel__rule-actions", children: actions }) : null
+    actions2 ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("div", { className: "access-panel__rule-actions", children: actions2 }) : null
   ] });
 }
 var CELL_WORDS = {
@@ -83456,10 +83494,10 @@ function actionWords(verdict) {
       return verdict.action === TOOLS_ASSIGN_ACTION ? "No rule lists a tool to add" : "No rule allows it";
   }
 }
-function partialWords(actions) {
-  const partial2 = actions.filter((action) => action.state === "some");
-  const someAgents = partial2.some((action) => !action.units);
-  const someTools = partial2.some((action) => action.units);
+function partialWords(actions2) {
+  const partial2 = actions2.filter((action2) => action2.state === "some");
+  const someAgents = partial2.some((action2) => !action2.units);
+  const someTools = partial2.some((action2) => action2.units);
   return "".concat(someAgents ? ", some on some agents only" : "").concat(someTools ? ", adding only the tools the rules list" : "");
 }
 var TOOLS_ASSIGN_NOT_CHECKED = "Not checked per tool";
@@ -83568,7 +83606,7 @@ var AccessMatrix = import_react84.default.memo(function AccessMatrix2({
               families.map((family, columnIndex) => {
                 const verdict = cells[index3][columnIndex];
                 const key = "".concat(row.id, ":").concat(family.id);
-                const words3 = verdict.state === "some" ? "".concat(CELL_WORDS.some, ": ").concat(verdict.actions.filter((action) => action.state === "all" || action.state === "some").length, " of ").concat(verdict.actions.length, " permissions").concat(partialWords(verdict.actions)) : CELL_WORDS[verdict.state];
+                const words3 = verdict.state === "some" ? "".concat(CELL_WORDS.some, ": ").concat(verdict.actions.filter((action2) => action2.state === "all" || action2.state === "some").length, " of ").concat(verdict.actions.length, " permissions").concat(partialWords(verdict.actions)) : CELL_WORDS[verdict.state];
                 const label2 = "".concat(row.kind === "group" ? "".concat(row.label, " group") : row.label, ", ").concat(family.label, ": ").concat(words3);
                 return /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("td", { role: "gridcell", className: "access-matrix__cell", "data-state": verdict.state, "aria-selected": selected === key, children: /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(
                   "button",
@@ -83664,7 +83702,7 @@ function AccessCheckDrawer({
   const rules = import_react84.default.useMemo(() => effectiveRules(config2.rules ?? []), [config2.rules]);
   const verdict = cellVerdict(rules, row, family);
   const as = checkSubject(row, config2);
-  const firstNamedAgent = verdict.actions.find((action) => action.state === "some")?.rule?.agents?.find((agent) => agent !== "*") ?? "";
+  const firstNamedAgent = verdict.actions.find((action2) => action2.state === "some")?.rule?.agents?.find((agent) => agent !== "*") ?? "";
   const [identity, setIdentity] = import_react84.default.useState(firstNamedAgent && agents.some((agent) => agent.identity === firstNamedAgent) ? firstNamedAgent : "");
   const preview3 = import_react84.default.useRef(onPreview);
   import_react84.default.useLayoutEffect(() => {
@@ -83683,14 +83721,14 @@ function AccessCheckDrawer({
     if (!request || !current) return;
     last.current = request;
     setResponse(null);
-    const results = await Promise.all(request.actions.map(async (action) => {
-      if (action === TOOLS_ASSIGN_ACTION) return { action, notChecked: true };
+    const results = await Promise.all(request.actions.map(async (action2) => {
+      if (action2 === TOOLS_ASSIGN_ACTION) return { action: action2, notChecked: true };
       try {
-        const result = await preview3.current(request.subject, action, request.identity);
-        if (result?.allowed === true || result?.allowed === false) return { action, allowed: result.allowed, reason: result.reason };
-        return { action, error: true };
+        const result = await preview3.current(request.subject, action2, request.identity);
+        if (result?.allowed === true || result?.allowed === false) return { action: action2, allowed: result.allowed, reason: result.reason };
+        return { action: action2, error: true };
       } catch {
-        return { action, error: true };
+        return { action: action2, error: true };
       }
     }));
     if (last.current === request) setResponse({ request, answers: results });
@@ -83701,7 +83739,7 @@ function AccessCheckDrawer({
   import_react84.default.useEffect(() => () => {
     last.current = null;
   }, []);
-  const computedAllows = (action) => identity ? action.state === "all" || action.state === "some" && Boolean(action.rule?.agents?.includes(identity) || action.rule?.agents?.includes("*")) : action.state === "all";
+  const computedAllows = (action2) => identity ? action2.state === "all" || action2.state === "some" && Boolean(action2.rule?.agents?.includes(identity) || action2.rule?.agents?.includes("*")) : action2.state === "all";
   const differs = answers?.some((answer, index3) => answer.allowed !== void 0 && verdict.actions[index3]?.state !== "some" && answer.allowed !== computedAllows(verdict.actions[index3]));
   const rowName = row.kind === "group" ? "".concat(row.label, " group") : row.label;
   return /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)(
@@ -83752,23 +83790,23 @@ function AccessCheckDrawer({
           }
         ),
         /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)(DrawerSection, { label: "Permissions", count: verdict.actions.length, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("ul", { className: "access-check__list", "data-testid": "access-check-answers", "aria-busy": checking, children: verdict.actions.map((action, index3) => {
+          /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("ul", { className: "access-check__list", "data-testid": "access-check-answers", "aria-busy": checking, children: verdict.actions.map((action2, index3) => {
             const answer = answers?.[index3];
             const tone = !answer || answer.notChecked ? "neutral" : answer.error ? "warn" : answer.allowed ? "ok" : "crit";
             return /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)(
               "li",
               {
                 className: "access-check__item",
-                "data-state": action.state,
-                "data-testid": "access-check-answer:".concat(action.action),
+                "data-state": action2.state,
+                "data-testid": "access-check-answer:".concat(action2.action),
                 "data-allowed": answer?.allowed === void 0 ? void 0 : String(answer.allowed),
                 "data-checked": answer?.notChecked ? "false" : void 0,
                 children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(CellMark, { state: action.state }),
+                  /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(CellMark, { state: action2.state }),
                   /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)("span", { className: "access-check__main", children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { className: "access-check__action", title: action.action, children: accessActionLabel(action.action) }),
-                    /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { className: "access-check__why", children: actionWords(action) }),
-                    answer?.reason && !answer.error && answer.allowed !== computedAllows(action) ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { className: "access-check__why access-check__why--runtime", children: "The runtime says: ".concat(answer.reason) }) : null
+                    /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { className: "access-check__action", title: action2.action, children: accessActionLabel(action2.action) }),
+                    /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { className: "access-check__why", children: actionWords(action2) }),
+                    answer?.reason && !answer.error && answer.allowed !== computedAllows(action2) ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { className: "access-check__why access-check__why--runtime", children: "The runtime says: ".concat(answer.reason) }) : null
                   ] }),
                   as ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("span", { className: "access-check__answer", "data-tone": tone, title: answer?.notChecked ? TOOLS_ASSIGN_NOT_CHECKED_WHY : answer && !answer.error ? "Checked with the runtime just now" : void 0, children: !answer ? checking ? "Checking" : "Not checked" : answer.notChecked ? TOOLS_ASSIGN_NOT_CHECKED : answer.error ? "No answer" : /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)(import_jsx_runtime111.Fragment, { children: [
                     /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(StatusMark, { tone }),
@@ -83780,7 +83818,7 @@ function AccessCheckDrawer({
                   ] }) }) : null
                 ]
               },
-              action.action
+              action2.action
             );
           }) }),
           as ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("p", { className: "access-check__note", children: "Observation only, not permission for a later action." }) : null
@@ -83841,7 +83879,7 @@ function AccessPanel({
   const previewSubjectInput = import_react84.default.useRef(null);
   const inspectFocusPending = import_react84.default.useRef(false);
   const actionsLabelId = import_react84.default.useId();
-  const actions = status?.actions ?? [];
+  const actions2 = status?.actions ?? [];
   const [saving, setSaving] = import_react84.default.useState(false);
   const [confirmation, setConfirmation] = import_react84.default.useState(null);
   const [saveFailure, setSaveFailure] = import_react84.default.useState(null);
@@ -83852,8 +83890,8 @@ function AccessPanel({
   const previewVersion = import_react84.default.useRef(0);
   const mayView = status?.available === true && status.can_administer === true;
   const current = mayView && !loading && !error48 && Boolean(config2);
-  const actionCatalogKey = JSON.stringify(actions);
-  const families = import_react84.default.useMemo(() => familiesFor(actions), [actionCatalogKey]);
+  const actionCatalogKey = JSON.stringify(actions2);
+  const families = import_react84.default.useMemo(() => familiesFor(actions2), [actionCatalogKey]);
   const rows2 = import_react84.default.useMemo(() => mayView && config2 ? matrixRows(config2) : [], [mayView, config2]);
   const checkedRow = checkId && rows2.find((row) => row.id === checkId.row);
   const checkedFamily = checkId && families.find((family) => family.id === checkId.family);
@@ -83905,7 +83943,7 @@ function AccessPanel({
     setPreviewPending(false);
   }, [previewScope]);
   import_react84.default.useEffect(() => {
-    setPreviewAction((value) => actions.includes(value) ? value : actions[0] ?? "");
+    setPreviewAction((value) => actions2.includes(value) ? value : actions2[0] ?? "");
   }, [actionCatalogKey]);
   import_react84.default.useEffect(() => () => {
     previewVersion.current += 1;
@@ -83956,7 +83994,7 @@ function AccessPanel({
       focusEditor.current = "access-rule-id";
       setRuleBase(captureBase());
       setEditingRuleId(null);
-      setRuleDraft({ ...emptyRuleDraft(), actions: actions.slice(0, 1) });
+      setRuleDraft({ ...emptyRuleDraft(), actions: actions2.slice(0, 1) });
     }, children: "New rule" }) : null
   });
   if (confirmation && (!canEdit || editScope !== scope || status?.revision !== confirmation.base.revision || status?.owner_instance !== confirmation.base.owner_instance)) {
@@ -83978,14 +84016,14 @@ function AccessPanel({
     if (!canReview || !config2) return null;
     return { owner_instance: status.owner_instance, revision: status.revision, config: structuredClone(config2) };
   }
-  async function mutate(edit, base, action, done = () => {
+  async function mutate(edit, base, action2, done = () => {
   }) {
     if (!canEdit || !base) return;
     const requestedScope = scope;
     setSaving(true);
     setSaveFailure(null);
     try {
-      const result = await action(base);
+      const result = await action2(base);
       if (requestedScope !== mutationScope.current) return;
       if (result && typeof result === "object") setSaveFailure({ ...result, edit });
       else if (result !== false) done();
@@ -84044,7 +84082,7 @@ function AccessPanel({
   }
   async function runPreview() {
     const subject = previewSubject.trim();
-    if (!current || !subject || !agentListed || !actions.includes(previewAction) || previewPending) return;
+    if (!current || !subject || !agentListed || !actions2.includes(previewAction) || previewPending) return;
     const version2 = ++previewVersion.current;
     const requestedScope = previewScope;
     setPreviewPending(true);
@@ -84160,12 +84198,12 @@ function AccessPanel({
       groupBase ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(Button, { variant: "ghost", onClick: closeGroupEditor, disabled: !canEdit, children: "Cancel" }) : null
     ] })
   ] });
-  const extraActions = ruleDraft ? ruleDraft.actions.filter((action) => !actions.includes(action)) : [];
-  const unknownActions = extraActions.filter((action) => !actionPatternIsKnown(action, actions));
-  const withoutAction = (draft, action) => ({
+  const extraActions = ruleDraft ? ruleDraft.actions.filter((action2) => !actions2.includes(action2)) : [];
+  const unknownActions = extraActions.filter((action2) => !actionPatternIsKnown(action2, actions2));
+  const withoutAction = (draft, action2) => ({
     ...draft,
-    actions: draft.actions.filter((candidate) => candidate !== action),
-    ...action === TOOLS_ASSIGN_ACTION ? { units: "" } : {}
+    actions: draft.actions.filter((candidate) => candidate !== action2),
+    ...action2 === TOOLS_ASSIGN_ACTION ? { units: "" } : {}
   });
   const newRuleIdTaken = ruleDraft !== null && editingRuleId === null && ruleIdIsTaken(ruleDraft.id, rules, ruleBase?.config.rules);
   const ruleEditor = ruleDraft ? /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)("div", { className: "access-panel__rule access-panel__rule--editor", "data-testid": "access-rule-editor", children: [
@@ -84236,30 +84274,30 @@ function AccessPanel({
     /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("p", { className: "access-panel__form-note", children: "With no groups and no people or services, the rule covers everyone." }),
     /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(SectionHeader, { as: "h4", id: actionsLabelId, label: "What", className: "access-panel__form-head" }),
     /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)("div", { className: "access-panel__actions", role: "group", "aria-labelledby": actionsLabelId, children: [
-      extraActions.map((action) => {
-        const unknown2 = !actionPatternIsKnown(action, actions);
+      extraActions.map((action2) => {
+        const unknown2 = !actionPatternIsKnown(action2, actions2);
         return /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)(
           "button",
           {
             type: "button",
             className: cx("access-panel__action", "is-active", "access-panel__action--extra", unknown2 && "is-unknown"),
             "aria-pressed": true,
-            "aria-label": "Remove ".concat(accessActionLabel(action)),
+            "aria-label": "Remove ".concat(accessActionLabel(action2)),
             "data-selected": "true",
-            "data-testid": "access-rule-action:".concat(action),
-            title: unknown2 ? "".concat(action, ": this runtime does not list it") : action,
-            onClick: () => setRuleDraft(withoutAction(ruleDraft, action)),
+            "data-testid": "access-rule-action:".concat(action2),
+            title: unknown2 ? "".concat(action2, ": this runtime does not list it") : action2,
+            onClick: () => setRuleDraft(withoutAction(ruleDraft, action2)),
             children: [
               unknown2 ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(StatusMark, { tone: "warn" }) : null,
-              isAccessActionPattern(action) || !unknown2 ? accessActionLabel(action) : action,
+              isAccessActionPattern(action2) || !unknown2 ? accessActionLabel(action2) : action2,
               /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(KitGlyph, { name: "close", className: "access-panel__action-remove" })
             ]
           },
-          action
+          action2
         );
       }),
-      actions.map((action) => {
-        const selected = ruleDraft.actions.includes(action);
+      actions2.map((action2) => {
+        const selected = ruleDraft.actions.includes(action2);
         return /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)(
           "button",
           {
@@ -84267,15 +84305,15 @@ function AccessPanel({
             className: cx("access-panel__action", selected && "is-active"),
             "aria-pressed": selected,
             "data-selected": selected ? "true" : "false",
-            "data-testid": "access-rule-action:".concat(action),
-            title: action,
-            onClick: () => setRuleDraft(selected ? withoutAction(ruleDraft, action) : { ...ruleDraft, actions: [...ruleDraft.actions, action] }),
+            "data-testid": "access-rule-action:".concat(action2),
+            title: action2,
+            onClick: () => setRuleDraft(selected ? withoutAction(ruleDraft, action2) : { ...ruleDraft, actions: [...ruleDraft.actions, action2] }),
             children: [
               selected ? /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(KitGlyph, { name: "check", className: "access-panel__action-mark" }) : null,
-              accessActionLabel(action)
+              accessActionLabel(action2)
             ]
           },
-          action
+          action2
         );
       })
     ] }),
@@ -84318,7 +84356,7 @@ function AccessPanel({
       )
     ] }),
     /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("p", { className: "access-panel__form-note", children: "Leave agents, roles and labels empty to cover every agent." }),
-    actions.includes(TOOLS_ASSIGN_ACTION) && ruleNamesToolsAssign(ruleDraft) || ruleDraft.units.trim() ? /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)(import_jsx_runtime111.Fragment, { children: [
+    actions2.includes(TOOLS_ASSIGN_ACTION) && ruleNamesToolsAssign(ruleDraft) || ruleDraft.units.trim() ? /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)(import_jsx_runtime111.Fragment, { children: [
       /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(SectionHeader, { as: "h4", label: "Tools", className: "access-panel__form-head" }),
       /* @__PURE__ */ (0, import_jsx_runtime111.jsx)("div", { className: "access-panel__form", children: /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(
         TextField,
@@ -84491,7 +84529,7 @@ function AccessPanel({
               rule,
               rules,
               query: ruleList.query,
-              catalog: actions,
+              catalog: actions2,
               actions: canEdit && !ruleDraft ? /* @__PURE__ */ (0, import_jsx_runtime111.jsxs)(import_jsx_runtime111.Fragment, { children: [
                 /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(
                   Button,
@@ -84545,7 +84583,7 @@ function AccessPanel({
               testId: "access-preview-action",
               value: previewAction,
               onChange: (value) => setPreviewAction(value),
-              options: actions.map((action) => ({ value: action, label: accessActionLabel(action) }))
+              options: actions2.map((action2) => ({ value: action2, label: accessActionLabel(action2) }))
             }
           ),
           /* @__PURE__ */ (0, import_jsx_runtime111.jsx)(
@@ -84563,7 +84601,7 @@ function AccessPanel({
           {
             variant: "primary",
             "data-testid": "access-preview-run",
-            disabled: !current || !previewSubject.trim() || !agentListed || !actions.includes(previewAction) || previewPending,
+            disabled: !current || !previewSubject.trim() || !agentListed || !actions2.includes(previewAction) || previewPending,
             onClick: () => void runPreview(),
             children: "Evaluate"
           }
@@ -85595,11 +85633,11 @@ function filterForOverviewScope(scope) {
   }
   return {};
 }
-function quarantinedCount(loaded2, scopes2) {
-  return Math.max(loaded2, scopes2?.reduce((sum, scope) => sum + (scope.quarantined ?? 0), 0) ?? 0);
+function quarantinedCount(loaded2, scopes3) {
+  return Math.max(loaded2, scopes3?.reduce((sum, scope) => sum + (scope.quarantined ?? 0), 0) ?? 0);
 }
-function visibleOverviewScopes(scopes2, denied) {
-  return scopes2.filter((scope) => {
+function visibleOverviewScopes(scopes3, denied) {
+  return scopes3.filter((scope) => {
     if (scope.scope_kind === "operator" && denied.operatorScopeDenied) return false;
     if (scope.scope_kind === "mob" && denied.mobScopeDenied) return false;
     return true;
@@ -85613,7 +85651,7 @@ function visibleForScopeKinds(items, denied) {
     return true;
   });
 }
-function sortOverviewScopes(scopes2) {
+function sortOverviewScopes(scopes3) {
   const rank2 = (kind) => {
     switch (kind) {
       case "identity":
@@ -85628,14 +85666,14 @@ function sortOverviewScopes(scopes2) {
         return 4;
     }
   };
-  return [...scopes2].sort((a2, b2) => {
+  return [...scopes3].sort((a2, b2) => {
     const delta = rank2(a2.scope_kind) - rank2(b2.scope_kind);
     if (delta !== 0) return delta;
     return compareDisplayNames(overviewScopeLabel(a2), overviewScopeLabel(b2));
   });
 }
-function storeFloorVerdict(scopes2) {
-  const pressured = scopes2.filter((scope) => scope.floor_pressure === true);
+function storeFloorVerdict(scopes3) {
+  const pressured = scopes3.filter((scope) => scope.floor_pressure === true);
   return { status: pressured.length > 0 ? "pressure" : "ok", pressured };
 }
 function annotateInjectionDups(entries) {
@@ -85718,9 +85756,9 @@ function evidenceExcerptLines(entries, range, maxLines = 30) {
   }
   return lines;
 }
-function identityOptions(records, scopes2) {
+function identityOptions(records, scopes3) {
   const identities = /* @__PURE__ */ new Set();
-  for (const scope of scopes2 ?? []) {
+  for (const scope of scopes3 ?? []) {
     if (scope.scope_kind === "identity" && scope.scope_key) identities.add(scope.scope_key);
   }
   for (const record15 of records) {
@@ -85728,10 +85766,10 @@ function identityOptions(records, scopes2) {
   }
   return Array.from(identities).sort((a2, b2) => a2.localeCompare(b2));
 }
-function knowledgeComposition(records, identity, scopes2) {
+function knowledgeComposition(records, identity, scopes3) {
   const counts = { identity: 0, mob: 0, operator: 0, realm: 0 };
-  if (scopes2) {
-    for (const { scope_kind: kind, scope_key: key, active } of scopes2) {
+  if (scopes3) {
+    for (const { scope_kind: kind, scope_key: key, active } of scopes3) {
       if (kind === "identity" && key === identity) counts.identity += active ?? 0;
       if (kind === "mob" || kind === "operator" || kind === "realm") counts[kind] += active ?? 0;
     }
@@ -86042,14 +86080,14 @@ function injectionsPerHour(injections, now3, hours2 = 24) {
   return binCounts2(injections.map((entry) => entry.at_ms), now3, hours2, HOUR_MS);
 }
 function localDayKey(at) {
-  const date6 = new Date(at);
+  const date7 = new Date(at);
   const pad4 = (part2) => String(part2).padStart(2, "0");
-  return "".concat(date6.getFullYear(), "-").concat(pad4(date6.getMonth() + 1), "-").concat(pad4(date6.getDate()));
+  return "".concat(date7.getFullYear(), "-").concat(pad4(date7.getMonth() + 1), "-").concat(pad4(date7.getDate()));
 }
 function startOfLocalDay2(at) {
-  const date6 = new Date(at);
-  date6.setHours(0, 0, 0, 0);
-  return date6.getTime();
+  const date7 = new Date(at);
+  date7.setHours(0, 0, 0, 0);
+  return date7.getTime();
 }
 function dayHeading(at, now3) {
   const today = startOfLocalDay2(now3);
@@ -86058,11 +86096,11 @@ function dayHeading(at, now3) {
   const day = startOfLocalDay2(at);
   if (day === today) return "Today";
   if (day === yesterday.getTime()) return "Yesterday";
-  const date6 = new Date(at);
-  const sameYear2 = date6.getFullYear() === new Date(now3).getFullYear();
-  const weekday = date6.toLocaleDateString("en-GB", { weekday: "short" });
-  const dayMonth = date6.toLocaleDateString("en-GB", { day: "numeric", month: "short" });
-  return sameYear2 ? "".concat(weekday, " ").concat(dayMonth) : "".concat(weekday, " ").concat(dayMonth, " ").concat(date6.getFullYear());
+  const date7 = new Date(at);
+  const sameYear2 = date7.getFullYear() === new Date(now3).getFullYear();
+  const weekday = date7.toLocaleDateString("en-GB", { weekday: "short" });
+  const dayMonth = date7.toLocaleDateString("en-GB", { day: "numeric", month: "short" });
+  return sameYear2 ? "".concat(weekday, " ").concat(dayMonth) : "".concat(weekday, " ").concat(dayMonth, " ").concat(date7.getFullYear());
 }
 function recordsByDay(records, now3) {
   const groups = [];
@@ -86124,9 +86162,9 @@ function kindClusters(records) {
     };
   });
 }
-function storeTotals(scopes2) {
+function storeTotals(scopes3) {
   const totals = { active: 0, quarantined: 0, superseded: 0, tombstoned: 0, total: 0, bytes: 0, nearLimit: 0, team: 0 };
-  for (const scope of scopes2) {
+  for (const scope of scopes3) {
     totals.active += scope.active ?? 0;
     totals.quarantined += scope.quarantined ?? 0;
     totals.superseded += scope.superseded ?? 0;
@@ -86765,7 +86803,7 @@ function QuarantineDecisionBlock({
   ] });
 }
 function RecordRemovalBlock({
-  action,
+  action: action2,
   title,
   onConfirm
 }) {
@@ -86785,30 +86823,30 @@ function RecordRemovalBlock({
       setPending(false);
     }
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)("section", { className: "memory-review", "data-testid": "memory-record-".concat(action), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("p", { className: "memory-review__note", children: REMOVAL_NOTE[action] }),
+  return /* @__PURE__ */ (0, import_jsx_runtime114.jsxs)("section", { className: "memory-review", "data-testid": "memory-record-".concat(action2), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("p", { className: "memory-review__note", children: REMOVAL_NOTE[action2] }),
     /* @__PURE__ */ (0, import_jsx_runtime114.jsx)("div", { className: "cc-btn-row memory-review__actions", children: /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
       Button,
       {
         variant: "danger",
-        "data-testid": "memory-record-".concat(action, "-start"),
+        "data-testid": "memory-record-".concat(action2, "-start"),
         disabled: pending,
         onClick: () => setConfirming(true),
-        children: pending ? "Working\u2026" : action === "remove" ? "Remove" : "Purge content"
+        children: pending ? "Working\u2026" : action2 === "remove" ? "Remove" : "Purge content"
       }
     ) }),
     confirming ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(
       ConfirmAction,
       {
-        testId: "memory-record-".concat(action),
-        applyTestId: "memory-record-".concat(action, "-confirm"),
-        title: action === "remove" ? "Remove from shared memory" : "Purge for good",
-        description: "\u201C".concat(title || "Untitled record", "\u201D \u2014 ").concat(REMOVAL_NOTE[action]),
+        testId: "memory-record-".concat(action2),
+        applyTestId: "memory-record-".concat(action2, "-confirm"),
+        title: action2 === "remove" ? "Remove from shared memory" : "Purge for good",
+        description: "\u201C".concat(title || "Untitled record", "\u201D \u2014 ").concat(REMOVAL_NOTE[action2]),
         onCancel: () => setConfirming(false),
         onConfirm: () => void run()
       }
     ) : null,
-    failure2 ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(Notice, { tone: "crit", testId: "memory-record-".concat(action, "-error"), children: failure2 }) : null
+    failure2 ? /* @__PURE__ */ (0, import_jsx_runtime114.jsx)(Notice, { tone: "crit", testId: "memory-record-".concat(action2, "-error"), children: failure2 }) : null
   ] });
 }
 function StoryStep({
@@ -89241,13 +89279,13 @@ function RecordsTab(props) {
   }, [appending, flatRecords, pageSize, changePage]);
   import_react96.default.useLayoutEffect(() => {
     if (!retryFocus.current || appending || pageLoading) return;
-    const action = retryFocus.current;
+    const action2 = retryFocus.current;
     retryFocus.current = null;
     if (document.activeElement !== document.body) return;
-    if (action === "replace" && !pageProblem && focusRecord()) return;
-    if (action === "append" && !pageProblem) return;
+    if (action2 === "replace" && !pageProblem && focusRecord()) return;
+    if (action2 === "append" && !pageProblem) return;
     const target2 = root4.current?.querySelector(
-      pageProblem ? action === "replace" ? '[data-testid="memory-retry-filter"]' : '[data-testid="memory-load-more"]' : ".memory-refine input"
+      pageProblem ? action2 === "replace" ? '[data-testid="memory-retry-filter"]' : '[data-testid="memory-load-more"]' : ".memory-refine input"
     );
     target2?.focus({ preventScroll: true });
     target2?.scrollIntoView?.({ block: "nearest" });
@@ -90538,8 +90576,8 @@ function agentKey(agent) {
   return (agent.identity || agent.member_id || agent.agent_id || "").trim();
 }
 function localDayStart(nowMs) {
-  const date6 = new Date(nowMs);
-  return new Date(date6.getFullYear(), date6.getMonth(), date6.getDate()).getTime();
+  const date7 = new Date(nowMs);
+  return new Date(date7.getFullYear(), date7.getMonth(), date7.getDate()).getTime();
 }
 var EMPTY_COUNTS = { turnsStarted: 0, turnsFinished: 0, failures: 0, toolCalls: 0, messagesSent: 0, events: 0 };
 function hourCeiling(nowMs) {
@@ -90573,8 +90611,8 @@ function countWords2(count5, singular, pluralWord = "".concat(singular, "s")) {
 }
 var pad2 = (value) => String(value).padStart(2, "0");
 function hourLabel(ms) {
-  const date6 = new Date(ms);
-  return "".concat(pad2(date6.getHours()), ":").concat(pad2(date6.getMinutes()));
+  const date7 = new Date(ms);
+  return "".concat(pad2(date7.getHours()), ":").concat(pad2(date7.getMinutes()));
 }
 function seriesWords(values, endMs, unit, unitPlural = "".concat(unit, "s")) {
   const total = values.reduce((sum, value) => sum + (Number.isFinite(value) ? value : 0), 0);
@@ -90708,8 +90746,8 @@ function useMeasuredWidth2() {
 // src/panels/LifecycleConfirm.tsx
 var import_react101 = __toESM(require("react"));
 var import_jsx_runtime128 = require("react/jsx-runtime");
-function lifecycleConfirmWords(action, name2) {
-  if (action === "retire") {
+function lifecycleConfirmWords(action2, name2) {
+  if (action2 === "retire") {
     return {
       question: "Retire ".concat(name2, "?"),
       consequence: "It stops and leaves the team. Its open work stops with it."
@@ -90776,7 +90814,7 @@ function useConfirmDialog(onCancel, locked = false) {
   return { rootRef, cancelRef, onKeyDown };
 }
 function LifecycleConfirm({
-  action,
+  action: action2,
   name: name2,
   actionLabel: actionLabel2,
   onConfirm,
@@ -90787,7 +90825,7 @@ function LifecycleConfirm({
   confirmTestId,
   cancelTestId
 }) {
-  const words3 = lifecycleConfirmWords(action, name2);
+  const words3 = lifecycleConfirmWords(action2, name2);
   const { rootRef, cancelRef, onKeyDown } = useConfirmDialog(onCancel);
   const questionId = import_react101.default.useId();
   const consequenceId = import_react101.default.useId();
@@ -90800,7 +90838,7 @@ function LifecycleConfirm({
       "aria-labelledby": questionId,
       "aria-describedby": consequenceId,
       className: cx("lifecycle-confirm", className),
-      "data-action": action,
+      "data-action": action2,
       "data-testid": testId,
       onKeyDown,
       children: [
@@ -90818,7 +90856,7 @@ function LifecycleConfirm({
               disabled: busy,
               "data-testid": confirmTestId,
               onClick: onConfirm,
-              children: actionLabel2 || (action === "retire" ? "Retire" : "Reset")
+              children: actionLabel2 || (action2 === "retire" ? "Retire" : "Reset")
             }
           ),
           /* @__PURE__ */ (0, import_jsx_runtime128.jsx)(Button, { ref: cancelRef, size: "sm", "data-testid": cancelTestId, onClick: onCancel, children: "Cancel" })
@@ -91262,13 +91300,13 @@ function entryNamed(section, name2) {
   }
   return void 0;
 }
-function entryAnswerAllows(section, entry, action) {
+function entryAnswerAllows(section, entry, action2) {
   if (entry.stored === "not_known") return false;
   if (section.tools.accessConfigured === "no") return false;
-  return action === "hand_back" ? entry.handBack.allowed : entry.add.allowed;
+  return action2 === "hand_back" ? entry.handBack.allowed : entry.add.allowed;
 }
-function entryAllows(section, entry, action) {
-  return editable(section) && entryAnswerAllows(section, entry, action);
+function entryAllows(section, entry, action2) {
+  return editable(section) && entryAnswerAllows(section, entry, action2);
 }
 function toolAddedIn(draft, entry) {
   return addedTools(draft).includes(entry.name);
@@ -91350,17 +91388,17 @@ function entryStoredWords(section, entry) {
   if (entry.stored === "none") return "Not added for this agent.";
   return "Whether it is added for this agent is not known.";
 }
-function entryVerdictShown(section, action, entry) {
-  const verdict = action === "add" ? entry.add : entry.handBack;
-  const lead = action === "add" ? "Add" : "Hand back";
-  if (!verdict.allowed && verdict.reason === "access_denied") return { action, allowed: false, sentence: "".concat(lead, ": not allowed. ").concat(toolEntryAccessDeniedWords(section)), reason: verdict.reason };
-  if (!verdict.allowed && verdict.reason) return { action, allowed: false, sentence: "".concat(lead, ": not allowed. ").concat(toolEntryReasonWords(verdict.reason)), reason: verdict.reason };
-  if (action === "hand_back" && entry.stored === "none") return { action, allowed: false, sentence: "Hand back: nothing is added to hand back." };
+function entryVerdictShown(section, action2, entry) {
+  const verdict = action2 === "add" ? entry.add : entry.handBack;
+  const lead = action2 === "add" ? "Add" : "Hand back";
+  if (!verdict.allowed && verdict.reason === "access_denied") return { action: action2, allowed: false, sentence: "".concat(lead, ": not allowed. ").concat(toolEntryAccessDeniedWords(section)), reason: verdict.reason };
+  if (!verdict.allowed && verdict.reason) return { action: action2, allowed: false, sentence: "".concat(lead, ": not allowed. ").concat(toolEntryReasonWords(verdict.reason)), reason: verdict.reason };
+  if (action2 === "hand_back" && entry.stored === "none") return { action: action2, allowed: false, sentence: "Hand back: nothing is added to hand back." };
   if (verdict.allowed && section.tools.accessConfigured === "no") {
-    return { action, allowed: false, sentence: "".concat(lead, ": not allowed. ").concat(TOOLS_NOBODY_CAN_ADD) };
+    return { action: action2, allowed: false, sentence: "".concat(lead, ": not allowed. ").concat(TOOLS_NOBODY_CAN_ADD) };
   }
-  if (verdict.allowed) return { action, allowed: true, sentence: "".concat(lead, ": allowed.") };
-  return { action, allowed: false, sentence: "".concat(lead, ": not allowed.") };
+  if (verdict.allowed) return { action: action2, allowed: true, sentence: "".concat(lead, ": allowed.") };
+  return { action: action2, allowed: false, sentence: "".concat(lead, ": not allowed.") };
 }
 function toolEntryShown(section, draft, entry) {
   const agent = hasAgent(section);
@@ -91937,8 +91975,8 @@ var FAMILY_REFUSAL_WORDS = {
 var TOOLS_ACCESS_ACTIONS = ["agent.tool_grants.manage", "agent.tools.assign"];
 function toolsAccessRefused(refusal) {
   if (refusal.kind !== "access_denied") return false;
-  const action = (refusal.data ?? {}).action;
-  return TOOLS_ACCESS_ACTIONS.includes(action) || typeof action === "string" && toolsAssignEntryTool(action) !== null;
+  const action2 = (refusal.data ?? {}).action;
+  return TOOLS_ACCESS_ACTIONS.includes(action2) || typeof action2 === "string" && toolsAssignEntryTool(action2) !== null;
 }
 function toolsReadOutdatedBy(refusal) {
   return refusal.kind === "access_denied" || toolsChangeNotHeld(refusal);
@@ -94217,7 +94255,7 @@ function NewAgentForm({ api, onClose }) {
   };
   const open = keepsForm(sender2.result);
   const canSubmit = open && api.flags.canCreate && Boolean(directory) && complete2 && !sender2.busy;
-  const submit = async (action = "create") => {
+  const submit = async (action2 = "create") => {
     if (!canSubmit) return;
     clearPreview();
     setErrors({});
@@ -94232,7 +94270,7 @@ function NewAgentForm({ api, onClose }) {
     }
     const carried = tools.kind === "member";
     const request = createAgentsRequest(draft, carried ? tools.value : void 0);
-    if (action === "preview") {
+    if (action2 === "preview") {
       const version2 = previewVersion.current;
       setPreview("loading");
       const answer2 = await api.plan("create", request);
@@ -96084,9 +96122,9 @@ function RosterDrawer({
     [activity2.endMs]
   );
   const busiest = heatRows[0].values.reduce((best, value, index3, values) => value > values[best] ? index3 : best, 0);
-  const confirm = (action) => {
+  const confirm = (action2) => {
     setConfirming(null);
-    onLifecycle(identity, action === "retire" ? "meta/retire" : "meta/reset");
+    onLifecycle(identity, action2 === "retire" ? "meta/retire" : "meta/reset");
   };
   return /* @__PURE__ */ (0, import_jsx_runtime133.jsxs)(
     DetailDrawer,
@@ -96842,11 +96880,11 @@ function CommandBlock({ command, testId, label: label2 }) {
     /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(CopyButton, { text: command, label: "Copy the ".concat(label2, " command"), className: "agent-details__command-copy" })
   ] });
 }
-function Part({ label: label2, action, testId, children }) {
+function Part({ label: label2, action: action2, testId, children }) {
   return /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("div", { className: "agent-details__part", "data-testid": testId, children: [
     /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)("div", { className: "agent-details__part-head", children: [
       /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("span", { className: "agent-details__part-label", children: label2 }),
-      action ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("span", { className: "agent-details__part-action", children: action }) : null
+      action2 ? /* @__PURE__ */ (0, import_jsx_runtime135.jsx)("span", { className: "agent-details__part-action", children: action2 }) : null
     ] }),
     children
   ] });
@@ -96884,7 +96922,7 @@ function AgentDetailsPanel({
   inspect,
   agent,
   stateLabel,
-  actions,
+  actions: actions2,
   onOpenChat,
   openChatLabel = "Open chat",
   onRefresh,
@@ -96957,14 +96995,14 @@ function AgentDetailsPanel({
   const roleGroup = [roleWords2, distinctAgentGroup(roleWords2, humanizeEnum(displayAgentGroup(agent) || ""))].filter(Boolean).join(" \xB7 ");
   const sideChatOf = agent?.side_chat_of || agent?.labels?.side_chat_of;
   const menuItems = [];
-  if (actions.respawn) {
-    menuItems.push({ kind: "item", id: "respawn", label: actions.respawn.label, onSelect: actions.respawn.onClick, testId: "inspect-action:".concat(identity, ":respawn") });
+  if (actions2.respawn) {
+    menuItems.push({ kind: "item", id: "respawn", label: actions2.respawn.label, onSelect: actions2.respawn.onClick, testId: "inspect-action:".concat(identity, ":respawn") });
   }
-  if (actions.reset) {
-    menuItems.push({ kind: "item", id: "reset", label: "".concat(actions.reset.label, "\u2026"), textValue: actions.reset.label, onSelect: () => setConfirming("reset"), testId: "inspect-action:".concat(identity, ":reset") });
+  if (actions2.reset) {
+    menuItems.push({ kind: "item", id: "reset", label: "".concat(actions2.reset.label, "\u2026"), textValue: actions2.reset.label, onSelect: () => setConfirming("reset"), testId: "inspect-action:".concat(identity, ":reset") });
   }
-  if (actions.retire) {
-    menuItems.push({ kind: "item", id: "retire", label: "".concat(actions.retire.label, "\u2026"), textValue: actions.retire.label, destructive: true, onSelect: () => setConfirming("retire"), testId: "inspect-action:".concat(identity, ":retire") });
+  if (actions2.retire) {
+    menuItems.push({ kind: "item", id: "retire", label: "".concat(actions2.retire.label, "\u2026"), textValue: actions2.retire.label, destructive: true, onSelect: () => setConfirming("retire"), testId: "inspect-action:".concat(identity, ":retire") });
   }
   if (menuItems.length) menuItems.push({ kind: "separator", id: "lifecycle" });
   const sessionReads = observationApi ?? identityChanges?.api;
@@ -97000,7 +97038,7 @@ function AgentDetailsPanel({
   );
   const toolNames = recentToolNames(view);
   const reachable = typeof view?.peer_reachable_count === "number" ? view.peer_reachable_count : null;
-  const confirmAction = confirming ? actions[confirming] : void 0;
+  const confirmAction = confirming ? actions2[confirming] : void 0;
   return /* @__PURE__ */ (0, import_jsx_runtime135.jsxs)(PanelShell, { className: "agent-details", testId: "inspect-panel:".concat(identity), showTechnicalIds: showIds, children: [
     /* @__PURE__ */ (0, import_jsx_runtime135.jsx)(
       PanelHeader,
@@ -98011,14 +98049,14 @@ function zonedFields(at, timeZone) {
   return fieldsOf(at + zoneOffsetMs(formatter, at));
 }
 function fieldsOf(local) {
-  const date6 = new Date(local);
+  const date7 = new Date(local);
   return {
-    year: date6.getUTCFullYear(),
-    month: date6.getUTCMonth() + 1,
-    day: date6.getUTCDate(),
-    hour: date6.getUTCHours(),
-    minute: date6.getUTCMinutes(),
-    weekday: date6.getUTCDay()
+    year: date7.getUTCFullYear(),
+    month: date7.getUTCMonth() + 1,
+    day: date7.getUTCDate(),
+    hour: date7.getUTCHours(),
+    minute: date7.getUTCMinutes(),
+    weekday: date7.getUTCDay()
   };
 }
 function fieldMatcher(field) {
@@ -98148,8 +98186,8 @@ function scheduleRunBars(plans, now3) {
   return values;
 }
 function localDayStart2(at) {
-  const date6 = new Date(at);
-  return new Date(date6.getFullYear(), date6.getMonth(), date6.getDate()).getTime();
+  const date7 = new Date(at);
+  return new Date(date7.getFullYear(), date7.getMonth(), date7.getDate()).getTime();
 }
 var WEEKDAYS2 = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 function createScheduleWeek(now3, days = 7) {
@@ -98189,7 +98227,7 @@ function createScheduleWeek(now3, days = 7) {
     return counts;
   }
   return (plans) => {
-    const rows2 = dates.map((date6) => ({ ...date6, hours: new Array(24).fill(0) }));
+    const rows2 = dates.map((date7) => ({ ...date7, hours: new Array(24).fill(0) }));
     const active = plans.filter((plan) => plan.schedule.phase === "active");
     for (const plan of active) {
       const counts = countsFor(plan);
@@ -98220,8 +98258,8 @@ function formatRunTime(at, schedule) {
     const fields = zonedFields(at, trigger.timezone);
     if (fields) return "".concat(WEEKDAYS2[fields.weekday], " ").concat(pad3(fields.hour), ":").concat(pad3(fields.minute), " ").concat(trigger.timezone);
   }
-  const date6 = new Date(at);
-  return "".concat(WEEKDAYS2[date6.getDay()], " ").concat(pad3(date6.getHours()), ":").concat(pad3(date6.getMinutes()));
+  const date7 = new Date(at);
+  return "".concat(WEEKDAYS2[date7.getDay()], " ").concat(pad3(date7.getHours()), ":").concat(pad3(date7.getMinutes()));
 }
 function shortIntervalWords(everySeconds) {
   if (everySeconds % 86400 === 0) {
@@ -99545,7 +99583,7 @@ var LIST_CONCURRENCY = 4;
 function scheduleReadPool() {
   let active = 0;
   const waiting = [];
-  return (read2, priority) => new Promise((resolve, reject) => {
+  return (read2, priority2) => new Promise((resolve, reject) => {
     const start2 = () => {
       active += 1;
       void read2().then(resolve, reject).finally(() => {
@@ -99554,7 +99592,7 @@ function scheduleReadPool() {
       });
     };
     if (active < LIST_CONCURRENCY) start2();
-    else if (priority) waiting.unshift(start2);
+    else if (priority2) waiting.unshift(start2);
     else waiting.push(start2);
   });
 }
@@ -100240,7 +100278,7 @@ function SchedulesPanel({
     const working = busy !== null;
     const sender2 = schedule.senderHidden ? null : describeScheduleSender(schedule.sender, senderLabelOf(schedule.identity));
     const pauseReason = describeSchedulePause(schedule);
-    const actions = editing.canChange ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "schedules__actions", children: [
+    const actions2 = editing.canChange ? /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)("span", { className: "schedules__actions", children: [
       confirmingDelete !== key && /* @__PURE__ */ (0, import_jsx_runtime140.jsxs)(import_jsx_runtime140.Fragment, { children: [
         /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Button, { size: "sm", variant: "ghost", "aria-label": "Edit ".concat(name2), "data-testid": "schedules-edit:".concat(id), disabled: working, onClick: () => openEdit(schedule), children: "Edit" }),
         isPaused ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(
@@ -100285,7 +100323,7 @@ function SchedulesPanel({
         ] }),
         status: /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(StatusPill, { tone: isPaused ? "warn" : "ok", variant: "quiet", testId: "schedules-phase:".concat(id), children: describeSchedulePhase(schedule.phase) }),
         time: plan.next !== null ? /* @__PURE__ */ (0, import_jsx_runtime140.jsx)(Countdown, { to: plan.next, now: now3 ? nowMs : void 0, testId: "schedules-next:".concat(id) }) : isPaused ? void 0 : /* @__PURE__ */ (0, import_jsx_runtime140.jsx)("span", { className: "schedules__no-run", children: "No run planned" }),
-        actions,
+        actions: actions2,
         selected: selectedKey === key,
         onActivate: () => openDetail(schedule),
         activateLabel: "".concat(name2, ", ").concat(scheduleKindWords(plan.kind).toLowerCase(), ", ").concat(describeSchedulePhase(schedule.phase).toLowerCase())
@@ -100613,14 +100651,14 @@ function trendFrames(identity, bounds, agents, live, history, shared2) {
   for (const source of [live, history]) {
     for (const frame2 of source) {
       if (frame2.identity !== identity || frame2.mobId && frame2.mobId !== members[0].mob_id) continue;
-      const time5 = frame2.timestampMs;
-      if (time5 !== void 0 && time5 >= bounds.untilMs) continue;
+      const time6 = frame2.timestampMs;
+      if (time6 !== void 0 && time6 >= bounds.untilMs) continue;
       if (frame2.runtimeKey) {
         if (runtime && frame2.runtimeKey !== runtime) return null;
         runtime = frame2.runtimeKey;
       }
-      if (time5 !== void 0 && time5 >= bounds.fromMs) {
-        if (time5 < bounds.splitMs) previous3 = true;
+      if (time6 !== void 0 && time6 >= bounds.fromMs) {
+        if (time6 < bounds.splitMs) previous3 = true;
         else current = true;
       }
       frames.push(frame2);
@@ -100993,7 +101031,7 @@ function severOffered(order2) {
 }
 function workOrderActions(order2, side, door) {
   if (!doorWrites(door)) return [];
-  return admitted(order2, side).map((action) => action === "sever" ? severOffered(order2) : { action, label: ACTION_LABELS[action] });
+  return admitted(order2, side).map((action2) => action2 === "sever" ? severOffered(order2) : { action: action2, label: ACTION_LABELS[action2] });
 }
 function workOrderNoActionWords(order2, side, door) {
   return admitted(order2, side).length > 0 ? doorClosedWords(door) : null;
@@ -101018,14 +101056,14 @@ function closeDraftProblem(draft) {
   }
   return null;
 }
-function workOrderActionRequest(action, order2, side, door, key, input = {}) {
-  if (!workOrderActions(order2, side, door).some((offered) => offered.action === action)) return { ok: false, why: NOT_OFFERED2 };
+function workOrderActionRequest(action2, order2, side, door, key, input = {}) {
+  if (!workOrderActions(order2, side, door).some((offered) => offered.action === action2)) return { ok: false, why: NOT_OFFERED2 };
   let more = {};
-  if (action === "decline") {
+  if (action2 === "decline") {
     const note = input.note?.trim();
     more = { reason: { code: "unspecified", ...note ? { note } : {} } };
   }
-  if (action === "close") {
+  if (action2 === "close") {
     const draft = input.close;
     const problem = draft ? closeDraftProblem(draft) : "Choose how the work ended.";
     if (!draft || problem) return { ok: false, why: problem ?? NOT_OFFERED2 };
@@ -101042,7 +101080,7 @@ function workOrderOperatorDoor(door) {
 }
 function workOrderOperatorActions(order2, door) {
   if (!workOrderOperatorDoor(door)) return [];
-  return admitted(order2, "offerer").filter((action) => action === "sever").map(() => severOffered(order2));
+  return admitted(order2, "offerer").filter((action2) => action2 === "sever").map(() => severOffered(order2));
 }
 var OPERATOR_NOTHING_TO_END = "Nothing can be ended for this work order as it reads: only an accepted work order whose holder is gone is ended here.";
 function workOrderOperatorSeverRequest(order2, door, key) {
@@ -101320,13 +101358,13 @@ function memberOfKey(ownerId) {
   const member = match[1].split("/").filter(Boolean).pop();
   return member || void 0;
 }
-function workOrderPartyName(party, titleOf) {
-  if (party.kind === "counterpart") return "Another team";
-  if (party.kind !== "local") return "Not known";
-  const title = titleOf(party.ownerId)?.trim();
+function workOrderPartyName(party2, titleOf) {
+  if (party2.kind === "counterpart") return "Another team";
+  if (party2.kind !== "local") return "Not known";
+  const title = titleOf(party2.ownerId)?.trim();
   if (title) return title;
-  if (party.ownerKind === PRINCIPAL) return party.ownerId === HOST_PRINCIPAL ? "The host" : party.ownerId;
-  const member = memberOfKey(party.ownerId);
+  if (party2.ownerKind === PRINCIPAL) return party2.ownerId === HOST_PRINCIPAL ? "The host" : party2.ownerId;
+  const member = memberOfKey(party2.ownerId);
   return (member ? agentDisplayName(member) : "") || PARTY_WITHOUT_A_TITLE;
 }
 function workOrderTaken(read2) {
@@ -101447,6 +101485,253 @@ function workOrderLastChangeMs(order2) {
   return order2.terminalAtMs ?? order2.updatedAtMs ?? order2.createdAtMs;
 }
 
+// src/lib/workgraph-queue.ts
+var QUEUE_SCOPES = {
+  current: "Current",
+  ready: "Ready",
+  queued: "Queued",
+  active: "Executing",
+  held: "Held claims",
+  waiting: "Waiting",
+  stale: "Stale",
+  indefinite: "No expiry",
+  backlog: "Backlog",
+  release: "Release",
+  history: "History"
+};
+var QUEUE_HINTS = {
+  current: "Unfinished items. Ready work comes first, then claims to check, waiting work and held items.",
+  ready: "The snapshot reports these items ready to claim or reclaim.",
+  queued: "Bound flow tasks observed pending. Message queues are separate.",
+  active: "Bound runs observed executing at the indicated time. The holder may be different from the executor.",
+  held: "Claims still in force at the snapshot, including those without an expiry.",
+  waiting: "Items marked blocked, waiting on visible work or deferred to a later time.",
+  stale: "Expired leases and claims flagged for review by the runtime\u2019s progress policy.",
+  indefinite: "Claims with no expiry. Review whether the holder still needs each claim.",
+  backlog: "Open items without a claim, including work that must wait.",
+  release: "Unfinished items labelled release or release: followed by a name.",
+  history: "Completed, failed and cancelled items, most recently ended first."
+};
+var time4 = (stamp2) => typeof stamp2 === "string" ? Date.parse(stamp2) : NaN;
+var valid2 = (text21) => typeof text21 === "string" && !!text21.trim();
+var scopeMatches = (a2, b2) => valid2(a2.realm_id) && valid2(a2.namespace) && a2.realm_id === b2.realm_id && a2.namespace === b2.namespace;
+var date6 = (at) => formatWorkGraphTimestamp(new Date(at).toISOString(), { date: true, seconds: true });
+function party(owner, item) {
+  const key = owner?.key;
+  if (!key?.id || !valid2(key.id) || !key.kind || !valid2(key.kind)) return;
+  const name2 = workGraphItemOwner({ owner })?.name || "Unknown";
+  const scope = scopeMatches(item, item) ? [item.realm_id, item.namespace] : [null, item.id];
+  return { key: JSON.stringify([...scope, key.kind, key.id]), name: "".concat(name2, " (").concat(key.kind, ")") };
+}
+function leaseOf(item, holder, at) {
+  if (!item.claim) return "none";
+  const start2 = time4(item.claim.claimed_at);
+  if (!holder || !Number.isFinite(start2) || start2 > at) return "unknown";
+  if (item.claim.lease_expires_at === void 0) return "indefinite";
+  const end = time4(item.claim.lease_expires_at);
+  if (!Number.isFinite(end) || end < start2) return "unknown";
+  return end <= at ? "expired" : "held";
+}
+function observation(item, lease) {
+  const op = item.operational;
+  if (!op?.work_ref || !scopeMatches(item, op.work_ref) || op.work_ref.item_id !== item.id || !Number.isSafeInteger(item.revision) || item.revision < 1 || item.revision !== op.revision || !Array.isArray(op.waiting_on) || typeof op.ready !== "boolean") return;
+  const expected = lease === "none" ? "unclaimed" : lease === "held" ? "leased" : lease;
+  if (lease === "unknown" || expected !== op.claim) return;
+  return op;
+}
+function scopedWorkState(item, items, at) {
+  return projectedState(observation(item, leaseOf(item, party(item.claim?.owner, item), at)), item, items, at);
+}
+function projectedState(op, item, items, at) {
+  const unknown2 = { state: "Unknown", reason: item.claim ? "Ask the holder for a progress update." : "Refresh to check readiness." };
+  if (!op) return unknown2;
+  if (op.state === "executing" || op.state === "queued") {
+    if (op.running && op.queued) return unknown2;
+    const run = op.state === "queued" ? op.queued : op.running;
+    if (!run || !valid2(run.mob_id) || !valid2(run.run_id) || !valid2(run.flow_id) || !Number.isFinite(time4(run.observed_at)) || time4(run.observed_at) < time4(item.created_at)) return unknown2;
+    if (op.state === "queued") return {
+      state: "Queued",
+      reason: "Flow ".concat(run.flow_id, " observed pending \xB7 ").concat(date6(time4(run.observed_at))),
+      queued: run
+    };
+    return { state: "Executing", reason: "Flow ".concat(run.flow_id, " observed running \xB7 ").concat(date6(time4(run.observed_at))), run };
+  }
+  if (op.queued || op.running) return unknown2;
+  if (op.ready && op.state === "ready") return {
+    state: "Ready",
+    reason: op.claim === "expired" ? "Lease expired. Ready to reclaim." : "Ready to claim."
+  };
+  if (op.state !== "waiting" && op.state !== "deferred") return unknown2;
+  const reasons = /* @__PURE__ */ new Set();
+  for (const wait of op.waiting_on ?? []) {
+    switch (wait?.kind) {
+      case "blocked":
+        reasons.add("Marked blocked. Review the blocker before resuming.");
+        break;
+      case "child_join":
+        reasons.add("Review required child outcomes.");
+        break;
+      case "unresolved_blocker": {
+        const blocker = wait.item_id && items.get(wait.item_id);
+        reasons.add(blocker && scopeMatches(item, blocker) ? "Needs ".concat(blocker.title || "a prerequisite", " \xB7 ").concat(workGraphStatusWord(blocker.status)) : "Unresolved prerequisite");
+        break;
+      }
+      case "due_at":
+      case "not_before":
+      case "snoozed_until":
+        if (time4(wait.at) > at) reasons.add((wait.kind === "snoozed_until" ? "Snoozed until " : "Recheck after ") + date6(time4(wait.at)));
+        break;
+    }
+  }
+  return {
+    state: op.state === "waiting" ? "Waiting" : "Deferred",
+    reason: [...reasons].join(" \xB7 ") || "Reason unavailable. Refresh to check readiness."
+  };
+}
+function evidenceTimes(events, items, at) {
+  const times = /* @__PURE__ */ new Map();
+  for (const event of events) {
+    if (event?.kind !== "evidence_added" || !event.item_id) continue;
+    const item = items.get(event.item_id);
+    const when = time4(event.at);
+    const before = event.payload?.item;
+    if (!item || !before || before.id !== item.id || !scopeMatches(item, before) || !scopeMatches(item, event) || !Number.isFinite(when) || when > at || when < time4(item.created_at) || when > time4(item.updated_at) || !Number.isSafeInteger(before.revision) || !Number.isSafeInteger(item.revision) || before.revision < 1 || before.revision > item.revision) continue;
+    const refs = before.evidence_refs;
+    if (!Array.isArray(refs) || !refs.length || !Array.isArray(item.evidence_refs)) continue;
+    const added = refs[refs.length - 1];
+    const present4 = item.evidence_refs[refs.length - 1];
+    if (present4 && valid2(added?.id) && valid2(added?.kind) && added.id === present4.id && added.kind === present4.kind) {
+      times.set(event.item_id, Math.max(when, times.get(event.item_id) ?? -Infinity));
+    }
+  }
+  return times;
+}
+function disposition(item, lease, dependency, ready, at) {
+  const status = item.status;
+  if (status && isWorkGraphTerminal(status)) {
+    return { state: workGraphStatusWord(status), reason: Number.isFinite(time4(item.terminal_at)) ? "Ended " + date6(time4(item.terminal_at)) : "End time unknown" };
+  }
+  const unknown2 = { state: "Unknown", reason: "Check this item in a fresh snapshot." };
+  if (status !== "open" && status !== "in_progress" && status !== "blocked") return unknown2;
+  if (dependency) return { state: "Waiting", reason: dependency };
+  if (status === "blocked") return { state: "Waiting", reason: "Marked blocked. No unresolved prerequisite is visible." };
+  const gates = [item.due_at, item.not_before, item.snoozed_until].filter((v) => v !== void 0).map(time4);
+  if (gates.some((t) => !Number.isFinite(t))) return unknown2;
+  const earliest = Math.max(...gates);
+  if (earliest > at) return { state: "Deferred", reason: "Check readiness again after " + date6(earliest) };
+  if (lease === "unknown" || status === "open" && lease !== "none") return unknown2;
+  if (status === "in_progress") {
+    if (lease === "none") return { state: "Unknown", reason: "Marked in progress but no claim is visible." };
+    if (lease !== "expired") return ready ? unknown2 : { state: "Held", reason: "Confirm progress with the holder." };
+  }
+  if (ready === void 0) return { state: "Unknown", reason: "Readiness unavailable. Refresh to check." };
+  if (ready) return lease === "expired" ? { state: "Ready", reason: "Lease expired. Ready to reclaim." } : { state: "Ready", reason: "Ready to claim." };
+  return { state: "Unknown", reason: "The runtime did not report this ready. Reason unknown." };
+}
+function workQueue(data) {
+  const at = time4(data.capturedAt ?? void 0);
+  if (data.denied || data.unavailable || data.moved || data.error || !Number.isFinite(at)) return null;
+  const items = /* @__PURE__ */ new Map();
+  const excluded = /* @__PURE__ */ new Set([...data.outsideSnapshotIds ?? [], ...data.unreadableItemIds ?? []]);
+  let incomplete = false;
+  for (const item of data.items) {
+    const id = item?.id;
+    if (!id || !valid2(id)) {
+      incomplete = true;
+      continue;
+    }
+    if (excluded.has(id)) continue;
+    if (items.has(id)) {
+      items.delete(id);
+      excluded.add(id);
+      incomplete = true;
+    } else items.set(id, item);
+  }
+  const dependencies = /* @__PURE__ */ new Map();
+  for (const edge of data.edges) {
+    if (edge?.kind !== "blocks" && edge?.kind !== "parent" || !edge.from_id || !edge.to_id || edge.from_id === edge.to_id) continue;
+    const blocked = items.get(edge.to_id);
+    const blocker = items.get(edge.from_id);
+    if (!blocked || !blocker || !scopeMatches(blocker, blocked) || !scopeMatches(edge, blocked) || dependencies.has(edge.to_id)) continue;
+    if (edge.kind === "parent") {
+      if (["open", "blocked", "in_progress"].includes(blocker.status ?? "")) {
+        dependencies.set(edge.to_id, "Unfinished child \xB7 ".concat(blocker.title || "Untitled work item"));
+      }
+    } else if (["open", "blocked", "in_progress", "failed", "cancelled"].includes(blocker.status ?? "")) {
+      dependencies.set(edge.to_id, "Needs ".concat(blocker.title || "a prerequisite", " \xB7 ").concat(workGraphStatusWord(blocker.status)));
+    }
+  }
+  const evidence = evidenceTimes(!data.activity || data.activity.state === "read" ? data.events : [], items, at);
+  const readiness = Array.isArray(data.readyItemIds) ? new Set(data.readyItemIds) : void 0;
+  const rows2 = [];
+  const names = /* @__PURE__ */ new Map();
+  const originalNames = /* @__PURE__ */ new Map();
+  for (const [id, item] of items) {
+    const terminal = isWorkGraphTerminal(item.status ?? "");
+    const originalHolder = party(item.claim?.owner, item);
+    const lease = leaseOf(item, originalHolder, at);
+    const op = observation(item, lease);
+    const alias = item.claim?.owner?.key?.kind === "session" && op?.display_holder?.kind === "agent" ? party({ key: op.display_holder }, item) : void 0;
+    const holder = alias ?? originalHolder;
+    const assigned = party(item.owner, item);
+    if (originalHolder) originalNames.set(originalHolder.key, originalHolder.name);
+    const info = terminal || !data.operational && !item.operational ? disposition(item, lease, dependencies.get(id), readiness?.has(id), at) : projectedState(op, item, items, at);
+    const progress = time4(op?.progress_at);
+    const since = time4(item.claim ? item.claim.claimed_at : item.created_at);
+    const progressAt = progress >= since && progress <= at ? progress : void 0;
+    const stale = typeof op?.stale === "boolean" ? op.stale : void 0;
+    const scopes3 = terminal ? ["history"] : ["current"];
+    if (!terminal) {
+      if (info.state === "Ready") scopes3.push("ready");
+      if (info.state === "Waiting" || info.state === "Deferred") scopes3.push("waiting");
+      if (lease === "expired" || stale) scopes3.push("stale");
+      if (lease === "indefinite") scopes3.push("indefinite");
+      if (lease === "held" || lease === "indefinite") scopes3.push("held");
+      if (info.state === "Executing") scopes3.push("active");
+      if (info.state === "Queued") scopes3.push("queued");
+      if (item.status === "open" && lease === "none") scopes3.push("backlog");
+      if (item.labels?.some((label2) => label2 === "release" || /^release:\S/.test(label2))) scopes3.push("release");
+    }
+    rows2.push({
+      id,
+      title: item.title || "Untitled work item",
+      item,
+      holder,
+      assigned,
+      lease,
+      ...info,
+      scopes: scopes3,
+      evidenceAt: evidence.get(id),
+      progressAt,
+      stale,
+      originalHolder
+    });
+  }
+  for (const row of rows2) for (const person of [row.holder, row.assigned]) {
+    if (!person) continue;
+    person.name = originalNames.get(person.key) ?? person.name;
+    const keys2 = names.get(person.name) ?? /* @__PURE__ */ new Map();
+    if (!keys2.has(person.key)) keys2.set(person.key, keys2.size + 1);
+    names.set(person.name, keys2);
+  }
+  for (const row of rows2) for (const person of [row.holder, row.assigned]) {
+    if (!person) continue;
+    const keys2 = names.get(person.name);
+    if (keys2.size > 1) person.name += " \xB7 ".concat(keys2.get(person.key));
+  }
+  return { rows: rows2, incomplete };
+}
+var priority = (row) => row.item.priority === "high" ? 0 : row.item.priority === "low" ? 2 : 1;
+var legacyEvidence = (row) => row.item.operational ? -Infinity : row.evidenceAt ?? -Infinity;
+var action = (row) => row.state === "Ready" ? 0 : row.scopes.includes("stale") ? 1 : row.state === "Waiting" ? 2 : row.state === "Deferred" ? 3 : 4;
+function queueOrder(a2, b2) {
+  if (a2.scopes[0] === "history" && b2.scopes[0] === "history") {
+    const ended = (row) => Number.isFinite(time4(row.item.terminal_at)) ? time4(row.item.terminal_at) : -Infinity;
+    return ended(b2) - ended(a2) || a2.id.localeCompare(b2.id);
+  }
+  return action(a2) - action(b2) || priority(a2) - priority(b2) || (b2.progressAt ?? -Infinity) - (a2.progressAt ?? -Infinity) || legacyEvidence(b2) - legacyEvidence(a2) || time4(a2.item.created_at) - time4(b2.item.created_at) || a2.id.localeCompare(b2.id);
+}
+
 // src/lib/handoff-standing.ts
 function object4(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
@@ -101502,6 +101787,7 @@ function ledger({ graph, checkWork, workRead }) {
     const to = edge?.to_id;
     if (!from || !to || from === to || !items.has(from) || !items.has(to)) continue;
     if (edge.kind !== "blocks" && edge.kind !== "parent") continue;
+    if (edge.realm_id !== void 0 && edge.realm_id !== items.get(to)?.realm_id || edge.namespace !== void 0 && edge.namespace !== items.get(to)?.namespace) continue;
     const links = edges.get(to) ?? /* @__PURE__ */ new Map();
     if (edge.kind === "blocks" || !links.has(from)) {
       links.set(from, edge.kind === "blocks" ? "Prerequisite" : "Child");
@@ -101579,6 +101865,14 @@ function describe3(listed2, graph, memberTitle) {
     const expected = mark2 === "accepted" ? order2.acceptor : mark2 === "offered" ? order2.offerer : null;
     if (expected?.kind === "local" && (expected.ownerKind !== key.kind || expected.ownerId !== key.id)) {
       row.note = "The snapshot shows a different holder. Refresh before acting.";
+    } else if (mark2 === "accepted" && expected?.kind === "local") {
+      const observed = scopedWorkState(item, graph.items, graph.capturedAt);
+      const flow3 = observed.run ?? observed.queued;
+      if (flow3 && Date.parse(flow3.observed_at) >= Math.max(Date.parse(claim.claimed_at ?? ""), order2.updatedAtMs ?? 0)) {
+        row.activity = observed.run ? "Running" : "Queued";
+        row.observation = "".concat(flow3.mob_id, " / ").concat(flow3.flow_id, " / ").concat(flow3.run_id, " \xB7 ").concat(flow3.observed_at);
+      }
+      if (observed.state === "Waiting" || observed.state === "Deferred") row.waiting = observed.reason;
     }
   }
   if (mark2 === "offered" && revision2 !== subject.itemRevision) {
@@ -101591,7 +101885,21 @@ function describe3(listed2, graph, memberTitle) {
 function handoffReport(orders, context, memberTitle) {
   const graph = ledger(context);
   const rows2 = new Map(orders.map((listed2) => [listed2.order.id, describe3(listed2, graph, memberTitle)]));
-  return { rows: rows2, coverage: graph.coverage, capturedAt: graph.capturedAt };
+  const linked = new Set(orders.flatMap(({ order: order2 }) => {
+    if (order2.subject.kind !== "item" || order2.acceptor.kind === "counterpart") return [];
+    const item = graph.items.get(order2.subject.itemId);
+    return item && sameScope2(item, order2) ? [order2.subject.itemId] : [];
+  }));
+  const parents = /* @__PURE__ */ new Set();
+  for (const [id, edges] of graph.edges) {
+    const parent = graph.items.get(id);
+    if (!parent?.namespace || !parent.realm_id || !["open", "in_progress", "blocked"].includes(parent.status ?? "")) continue;
+    for (const [childId, relation] of edges) {
+      const child = graph.items.get(childId);
+      if (relation === "Child" && child?.namespace === parent.namespace && child.realm_id === parent.realm_id && ["open", "in_progress", "blocked"].includes(child.status ?? "") && !linked.has(childId)) parents.add(id);
+    }
+  }
+  return { rows: rows2, coverage: graph.coverage, capturedAt: graph.capturedAt, unconfirmedParents: parents.size };
 }
 
 // src/panels/HandoffStanding.tsx
@@ -101604,7 +101912,7 @@ function HandoffStanding({ context, report, orders, partial: partial2, scope, re
   ].filter(Boolean);
   let waiting = 0, accepted = 0, stale = 0, blocked = 0, unknown2 = 0;
   let unresolvedPrerequisites = false;
-  const priority = [], other = [];
+  const priority2 = [], other = [];
   for (const { order: order2 } of orders) {
     const row = report.rows.get(order2.id);
     const mark2 = workOrderMark(order2);
@@ -101615,11 +101923,12 @@ function HandoffStanding({ context, report, orders, partial: partial2, scope, re
     if (mark2 !== "offered" && mark2 !== "accepted") continue;
     if (row?.blocked) blocked++;
     if (row?.dependencies?.some((dependency) => dependency.unresolved)) unresolvedPrerequisites = true;
-    if (mark2 === "offered" || row?.blocked) priority.push(order2.id);
+    if (mark2 === "offered" || row?.blocked) priority2.push(order2.id);
     else other.push(order2.id);
   }
-  const review = team.standing === "idle" && scope !== "unavailable" && !refreshing ? [...priority, ...other] : [];
+  const review = team.standing === "idle" && scope !== "unavailable" && !refreshing ? [...priority2, ...other] : [];
   const index3 = selected === null ? -1 : review.indexOf(selected);
+  const unconfirmed = team.standing === "idle" && scope !== "unavailable" && !refreshing && (report.unconfirmedParents > 0 || orders.length === 0);
   const next = review.length ? review[(index3 + 1) % review.length] : void 0;
   const facts = [
     "".concat(waiting, " awaiting acceptance"),
@@ -101634,6 +101943,11 @@ function HandoffStanding({ context, report, orders, partial: partial2, scope, re
       team.standing
     ] }),
     /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("span", { className: "work-orders__note", children: [
+      unconfirmed ? /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("strong", { className: "work-orders__text", "data-testid": "handoff-unconfirmed", children: [
+        report.unconfirmedParents ? "".concat(plural(report.unconfirmedParents, "parent"), " with open child work and no linked order shown for that child. ") : null,
+        "If you intended a handoff, no confirmation is visible here. A message or parent link alone cannot confirm acceptance or a start. Check for an accepted order and a current run.",
+        " "
+      ] }) : null,
       review.length ? /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("strong", { className: "work-orders__text", "data-testid": "handoff-idle-warning", children: [
         "Unresolved handoffs. ",
         waiting ? "Review unanswered offers. " : "",
@@ -101670,7 +101984,7 @@ function HandoffStanding({ context, report, orders, partial: partial2, scope, re
 }
 function HandoffFlag({ row }) {
   if (row.stale) return null;
-  const flag = row.blocked ? "Work blocked" : row.outcome || (row.item && row.note ? "Check item" : null);
+  const flag = row.outcome || row.activity || (row.blocked ? "Work blocked" : row.waiting ? "Waiting" : row.item && row.note ? "Check item" : row.acceptance === "Recorded" ? "Activity unknown" : null);
   return flag ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(StatusPill, { variant: "quiet", tone: row.blocked || row.note ? "warn" : "neutral", children: flag }) : null;
 }
 function HandoffDetail({ row, capturedAt }) {
@@ -101691,7 +102005,8 @@ function HandoffDetail({ row, capturedAt }) {
         unresolved ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(StatusPill, { tone: "warn", variant: "quiet", children: "Unresolved prerequisite" }) : null
       ] }, index3)) }) : "None shown" },
       row.item && capturedAt !== void 0 ? { label: "Snapshot", value: formatAbsoluteTime(capturedAt) } : null,
-      { label: "Runs or queue for this order", value: "Unknown" }
+      row.waiting ? { label: "Waiting", value: row.waiting } : null,
+      { label: "Runs or queue for this order", value: row.activity ? "".concat(row.activity, " \xB7 ").concat(row.observation) : "Unknown" }
     ] }),
     row.note ? /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("p", { className: "work-orders__text", children: row.note }) : null,
     /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("p", { className: "work-orders__note", children: "Only an acceptance records agreement. Delivery and team activity do not show whether this work started." })
@@ -101807,8 +102122,8 @@ var OWN_LISTS = [
 ];
 var OPERATOR_LISTS = [...OWN_LISTS, { key: "all", asked: { list: "all" } }];
 var GROUP_TONE = { waiting: "warn", held: "ok", ended: void 0 };
-function ownerOf(party) {
-  return party.kind === "local" ? party.ownerId : void 0;
+function ownerOf(party2) {
+  return party2.kind === "local" ? party2.ownerId : void 0;
 }
 function placeOf(order2, viewer) {
   return "".concat(viewer, ":").concat(order2.id);
@@ -102035,16 +102350,16 @@ function WorkOrdersPanel({
     setSaid((before) => ({ ...before, [at]: { tone: TONE2[words3.tone] ?? "neutral", text: words3.text } }));
     reload();
   };
-  const act = (order2, side, action, input = {}) => {
+  const act = (order2, side, action2, input = {}) => {
     const at = placeOf(order2, side);
-    const actId = "".concat(at, ":").concat(action);
-    const request = workOrderActionRequest(action, order2, side, api.door, keyOf2(actId), input);
+    const actId = "".concat(at, ":").concat(action2);
+    const request = workOrderActionRequest(action2, order2, side, api.door, keyOf2(actId), input);
     if (request.ok === false) {
       setSaid((before) => ({ ...before, [at]: { tone: "warn", text: request.why } }));
       return;
     }
     setOpened(null);
-    void send(at, actId, action, request.params, order2.id);
+    void send(at, actId, action2, request.params, order2.id);
   };
   const endAsOperator = (order2) => {
     const at = placeOf(order2, "operator");
@@ -102179,27 +102494,27 @@ function WorkOrdersPanel({
     const closeProblem = closeDraftProblem(close);
     const severStep = offered.find((entry) => entry.action === "sever")?.confirm;
     return /* @__PURE__ */ (0, import_jsx_runtime143.jsxs)("div", { className: "work-orders__actions", "data-testid": "work-order-actions:".concat(at), children: [
-      offered.length ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("div", { className: "cc-btn-row", children: offered.map(({ action, label: label2 }) => /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
+      offered.length ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("div", { className: "cc-btn-row", children: offered.map(({ action: action2, label: label2 }) => /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
         Button,
         {
           size: "sm",
-          variant: action === "accept" ? "primary" : "default",
+          variant: action2 === "accept" ? "primary" : "default",
           disabled: locked || Boolean(openHere),
-          "aria-expanded": action === "accept" || action === "withdraw" ? void 0 : openHere === action,
-          "data-testid": "work-order-action:".concat(at, ":").concat(action),
+          "aria-expanded": action2 === "accept" || action2 === "withdraw" ? void 0 : openHere === action2,
+          "data-testid": "work-order-action:".concat(at, ":").concat(action2),
           onClick: (event) => {
-            if (action === "decline" || action === "close" || action === "sever") {
+            if (action2 === "decline" || action2 === "close" || action2 === "sever") {
               setNote("");
               setClose({ outcome: "completed", evidence: "" });
               stepTrigger.current = event.currentTarget;
-              setOpened({ at, action, version: order2.version });
-            } else sendAction(action);
+              setOpened({ at, action: action2, version: order2.version });
+            } else sendAction(action2);
           },
           children: label2
         },
-        action
+        action2
       )) }) : words3.none ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-no-action:".concat(at), children: words3.none }) : null,
-      offered.filter((entry) => entry.hint).map(({ action, hint }) => /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-action-hint:".concat(at, ":").concat(action), children: hint }, action)),
+      offered.filter((entry) => entry.hint).map(({ action: action2, hint }) => /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-action-hint:".concat(at, ":").concat(action2), children: hint }, action2)),
       words3.withheld.map((line, index3) => /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("p", { className: "work-orders__note", "data-testid": "work-order-withheld:".concat(at), children: line }, index3)),
       changed && opened ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
         Notice,
@@ -102258,7 +102573,7 @@ function WorkOrdersPanel({
         placeOf(order2, side),
         workOrderActions(order2, side, api.door),
         { none: workOrderNoActionWords(order2, side, api.door), withheld: workOrderWithheldWords(order2, side, api.door) },
-        (action, input) => act(order2, side, action, input)
+        (action2, input) => act(order2, side, action2, input)
       ));
     }
     const offered = workOrderOperatorActions(order2, api.door);
@@ -102277,7 +102592,7 @@ function WorkOrdersPanel({
     const handoff = report?.rows.get(order2.id);
     const result = order2.closure?.result;
     const work = order2.subject.kind === "proposed" ? order2.subject.description : order2.subject.kind === "item" ? description ?? void 0 : void 0;
-    const actions = actionsOf(listed2).filter(Boolean);
+    const actions2 = actionsOf(listed2).filter(Boolean);
     const technical = [
       { label: "Work order", value: order2.id },
       order2.subject.kind === "item" ? { label: "Item", value: order2.subject.itemId } : null,
@@ -102296,7 +102611,7 @@ function WorkOrdersPanel({
         onClose: () => select(null),
         testId: "work-order-detail:".concat(order2.id),
         closeTestId: "work-order-detail-close",
-        actions: actions.length ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("div", { className: "work-orders__blocks", children: actions }) : void 0,
+        actions: actions2.length ? /* @__PURE__ */ (0, import_jsx_runtime143.jsx)("div", { className: "work-orders__blocks", children: actions2 }) : void 0,
         technical,
         children: [
           /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(DrawerSection, { label: "Who", testId: "work-order-detail-who", children: /* @__PURE__ */ (0, import_jsx_runtime143.jsx)(
@@ -102771,7 +103086,7 @@ function topologyLineage(result) {
 }
 
 // src/panels/WorkGraphPanel.tsx
-var import_react125 = __toESM(require("react"));
+var import_react128 = __toESM(require("react"));
 
 // src/lib/workgraph-projection.ts
 function sameValue(a2, b2, depth = 0) {
@@ -102958,11 +103273,11 @@ function filterWork(model, filter, options, rows2) {
     const passesStatus = !narrowsStatus || statusFilter.some((chip) => chipMatches(chip, entry));
     const passesHolder = holderFilter.size === 0 || holderFilter.has(holder.id);
     const passesLabel = labelFilter.size === 0 || labels2.some((label2) => labelFilter.has(label2));
-    const priority = entry.item.priority || "medium";
+    const priority2 = entry.item.priority || "medium";
     if (passesStatus && passesHolder && passesLabel) {
-      priorityCounts.set(priority, (priorityCounts.get(priority) ?? 0) + 1);
+      priorityCounts.set(priority2, (priorityCounts.get(priority2) ?? 0) + 1);
     }
-    if (filter.priorities.length && !filter.priorities.includes(priority)) continue;
+    if (filter.priorities.length && !filter.priorities.includes(priority2)) continue;
     if (passesHolder && passesLabel) {
       for (const chip of offered) {
         if (chipMatches(chip, entry)) statusCounts.set(chip, (statusCounts.get(chip) ?? 0) + 1);
@@ -103465,7 +103780,7 @@ var CARD_ORDERS = {
   title: "Title A\u2013Z"
 };
 var CARD_SIZES = { 25: "Compact", 50: "Standard", 100: "Detailed" };
-var time4 = (stamp) => stamp ? Date.parse(stamp) : NaN;
+var time5 = (stamp2) => stamp2 ? Date.parse(stamp2) : NaN;
 function workCardRows(model, visible, context, directory) {
   const rows2 = [];
   for (const id of visible) {
@@ -103480,8 +103795,8 @@ function workCardRows(model, visible, context, directory) {
         if (dependent && !isWorkGraphTerminal(dependent.status)) blocking++;
       }
     }
-    const created = time4(item.created_at);
-    const updated = time4(item.updated_at);
+    const created = time5(item.created_at);
+    const updated = time5(item.updated_at);
     rows2.push({
       key: id,
       entry,
@@ -103512,18 +103827,18 @@ function orderWorkCards(rows2, order2) {
       case "newest":
         return byTime(a2.created, b2.created, true);
     }
-    const priority = a2.priority - b2.priority;
+    const priority2 = a2.priority - b2.priority;
     const blocking = b2.blocking - a2.blocking;
     if (order2 === "blocking" && blocking) return blocking;
-    if (order2 === "priority" && priority) return priority;
-    return workStateRank(a2.state) - workStateRank(b2.state) || blocking || priority || byTime(a2.created, b2.created);
+    if (order2 === "priority" && priority2) return priority2;
+    return workStateRank(a2.state) - workStateRank(b2.state) || blocking || priority2 || byTime(a2.created, b2.created);
   });
 }
 function groupWorkCards(model, rows2, by, order2 = "size") {
   const groups = /* @__PURE__ */ new Map();
   if (by === "none") return [];
   for (const row of rows2) {
-    const { entry, holder, state, priority } = row;
+    const { entry, holder, state, priority: priority2 } = row;
     let id;
     let name2;
     let rank2 = 0;
@@ -103544,9 +103859,9 @@ function groupWorkCards(model, rows2, by, order2 = "size") {
         rank2 = workStateRank(state);
         break;
       case "priority":
-        id = ["high", "medium", "low"][priority];
-        name2 = ["High", "Medium", "Low"][priority];
-        rank2 = priority;
+        id = ["high", "medium", "low"][priority2];
+        name2 = ["High", "Medium", "Low"][priority2];
+        rank2 = priority2;
         break;
     }
     let group = groups.get(id);
@@ -103816,10 +104131,10 @@ var Task = import_react120.default.memo(function Task2({ row, size, model, now: 
   const label2 = state === "other" ? workGraphStatusWord(entry.status) : workStateLabel(state);
   const goal = entry.goalId && !entry.isGoal ? model.items.get(entry.goalId)?.title : void 0;
   const updated = order2 === "updated" && Number.isFinite(Date.parse(item.updated_at ?? ""));
-  const stamp = updated ? item.updated_at : item.created_at;
-  const age = workGraphAge(stamp, now3);
+  const stamp2 = updated ? item.updated_at : item.created_at;
+  const age = workGraphAge(stamp2, now3);
   const waits = isWorkGraphTerminal(entry.status) ? 0 : entry.unresolvedBlockerIds.length;
-  const priority = item.priority && (item.priority !== "medium" || order2 === "priority") ? humanizeEnum(item.priority) : null;
+  const priority2 = item.priority && (item.priority !== "medium" || order2 === "priority") ? humanizeEnum(item.priority) : null;
   const labels2 = item.labels ?? [];
   return /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)(import_jsx_runtime145.Fragment, { children: [
     /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "work-cards__title", children: [
@@ -103833,8 +104148,8 @@ var Task = import_react120.default.memo(function Task2({ row, size, model, now: 
       ] }),
       /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "work-cards__meta", children: [
         /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "work-cards__owner", title: holder.name, children: /* @__PURE__ */ (0, import_jsx_runtime145.jsx)(NumberedName, { children: holder.name }) }),
-        priority ? /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "work-cards__priority", children: [
-          priority,
+        priority2 ? /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "work-cards__priority", children: [
+          priority2,
           " priority"
         ] }) : null,
         blocking ? /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "work-cards__impact", children: [
@@ -103852,7 +104167,7 @@ var Task = import_react120.default.memo(function Task2({ row, size, model, now: 
         size !== 100 && !goal && labels2[0] && /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "work-cards__tag", children: labels2[0] })
       ] })
     ] }),
-    age && /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("time", { className: "work-cards__age", dateTime: stamp, title: "".concat(updated ? "Updated" : "Created", " ").concat(stamp), children: age }),
+    age && /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("time", { className: "work-cards__age", dateTime: stamp2, title: "".concat(updated ? "Updated" : "Created", " ").concat(stamp2), children: age }),
     size === 100 && item.description && /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { className: "work-cards__description", children: item.description }),
     size === 100 && labels2.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime145.jsxs)("span", { className: "work-cards__labels", children: [
       labels2.slice(0, 4).map((text21, index3) => /* @__PURE__ */ (0, import_jsx_runtime145.jsx)("span", { children: text21 }, index3)),
@@ -105483,8 +105798,8 @@ function ItemLinkRow({ entry, meta: meta3, onSelect }) {
 }
 function linkMeta(entry, directory) {
   const owner = workGraphItemOwner(entry.item, directory);
-  const priority = entry.item.priority === "high" || entry.item.priority === "low" ? humanizeEnum(entry.item.priority) : "";
-  return joinMeta(owner?.name ?? (isWorkGraphTerminal(entry.status) ? "" : "Unassigned"), priority, workGraphStatusWord(entry.status));
+  const priority2 = entry.item.priority === "high" || entry.item.priority === "low" ? humanizeEnum(entry.item.priority) : "";
+  return joinMeta(owner?.name ?? (isWorkGraphTerminal(entry.status) ? "" : "Unassigned"), priority2, workGraphStatusWord(entry.status));
 }
 function WorkGraphLinks2({ ids, model, label: label2, testId, onSelect }) {
   const directory = useAgentDirectory();
@@ -105579,12 +105894,12 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity: activity2, i
   const status = entry?.status ?? "open";
   const titleOf = (id) => model.items.get(id)?.title;
   const owner = item ? workGraphItemOwner(item, directory) : null;
-  const priority = priorityTone(item?.priority);
+  const priority2 = priorityTone(item?.priority);
   const frame2 = entry?.frameId ? model.frames.find((candidate) => candidate.id === entry.frameId) : void 0;
   const goal = entry && (entry.isGoal || entry.isNestedGoal) ? model.frames.find((candidate) => candidate.id === entry.id) : void 0;
   const subtitle = goal ? "Goal \xB7 ".concat(workGraphProgressText(goal.progress, model.historyComplete)) : frame2 ? frame2.label : entry?.isGoal ? "Goal" : void 0;
   const select = onFollow ?? (onSelect ? (id) => onSelect(id) : void 0);
-  const actions = item && canManage ? workGraphItemActions(item, itemId2, canManage, handlers2, { variant: "default", release: true }) : null;
+  const actions2 = item && canManage ? workGraphItemActions(item, itemId2, canManage, handlers2, { variant: "default", release: true }) : null;
   const blockers = entry?.blockerIds ?? [];
   const dependents = entry?.dependentIds.filter((id) => model.items.has(id)) ?? [];
   const ownerValue = owner ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(WorkGraphPerson, { person: owner, avatar: 18 }) : status === "completed" ? doneBy.get(itemId2) ? "Done by ".concat(doneBy.get(itemId2)) : "Done" : isWorkGraphTerminal(status) ? workGraphStatusWord(status) : "Unassigned";
@@ -105602,7 +105917,7 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity: activity2, i
       autoFocus,
       children: [
         /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("div", { className: "workgraph-drawer__facts", children: [
-          priority ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Chip, { tone: priority, variant: "outline", children: humanizeEnum(item?.priority) }) : null,
+          priority2 ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Chip, { tone: priority2, variant: "outline", children: humanizeEnum(item?.priority) }) : null,
           entry?.ready && !isWorkGraphTerminal(status) ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Chip, { tone: "ok", mark: true, children: status === "in_progress" ? "Ready to reclaim" : "Ready" }) : null,
           entry?.critical ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(Chip, { tone: "live", variant: "quiet", children: "On the critical path" }) : null,
           item?.created_at ? /* @__PURE__ */ (0, import_jsx_runtime148.jsxs)("span", { className: "workgraph-drawer__created", children: [
@@ -105683,7 +105998,7 @@ function WorkItemDrawer({ model, itemId: itemId2, events, activity: activity2, i
         ) }),
         /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(DrawerSection, { label: "Evidence", count: item?.evidence_refs?.length || void 0, children: item?.evidence_refs?.length ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(WorkGraphEvidence, { records: item.evidence_refs }) : /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("p", { className: "workgraph-drawer__empty", children: "None yet" }) }),
         /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(DrawerSection, { label: "Activity", children: /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(ItemActivity, { events, activity: activity2, itemId: itemId2, titleOf }) }),
-        actions ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("div", { className: "cc-drawer__actions workgraph-drawer__actions", children: actions }) : null,
+        actions2 ? /* @__PURE__ */ (0, import_jsx_runtime148.jsx)("div", { className: "cc-drawer__actions workgraph-drawer__actions", children: actions2 }) : null,
         /* @__PURE__ */ (0, import_jsx_runtime148.jsx)(ItemDetails, { itemId: itemId2, item, bindings: entry?.bindings ?? [] })
       ]
     },
@@ -106500,8 +106815,673 @@ function useMapPosition(main, active, drawer) {
   };
 }
 
-// src/panels/WorkGraphPanel.tsx
+// src/panels/WorkGraphQueue.tsx
+var import_react127 = __toESM(require("react"));
+
+// src/lib/workgraph-disposition.ts
+function selectWork(row) {
+  const { revision: revision2, realm_id: realm, namespace, status } = row.item;
+  if (!realm?.trim() || !namespace?.trim() || !Number.isSafeInteger(revision2) || revision2 < 1 || !["open", "in_progress", "blocked"].includes(status ?? "")) return;
+  return { realm, namespace, id: row.id, expected_revision: revision2 };
+}
+function sameScope3(a2, b2) {
+  return a2.realm === b2.realm && a2.namespace === b2.namespace;
+}
+function groupPreview(selection, action2, retain, reason) {
+  const why = reason.trim();
+  if (!why || new TextEncoder().encode(why).length > 512 || /[\p{Cc}\u2028\u2029]/u.test(why)) return;
+  const distinct = new Set(selection.map((s) => s.id));
+  if (!selection.length || distinct.size !== selection.length || selection.some((s) => !sameScope3(s, selection[0]))) return;
+  const pins = selection.map(({ id, expected_revision }) => ({ id, expected_revision }));
+  const retained = action2 === "cancel" ? void 0 : pins.find((s) => s.id === retain);
+  if (action2 !== "cancel" && !retained) return;
+  const items = pins.filter((s) => s !== retained);
+  if (!items.length || items.length > 32) return;
+  return () => ({
+    namespace: selection[0].namespace,
+    key: createConsoleId("group"),
+    action: action2,
+    items,
+    ...retained ? { retained } : {},
+    reason: why
+  });
+}
+var nonblank = (value) => typeof value === "string" && !!value.trim();
+var validPin = (pin) => !!pin && nonblank(pin.id) && Number.isSafeInteger(pin.expected_revision) && pin.expected_revision > 0;
+function readReceipt(value, realm, namespace, principal) {
+  const r3 = value;
+  if (!r3 || !nonblank(realm) || !nonblank(namespace) || !nonblank(principal) || r3.realm_id !== realm || r3.namespace !== namespace || r3.actor?.kind !== "principal" || r3.actor.id !== principal || !nonblank(r3.key) || !nonblank(r3.reason) || typeof r3.at !== "string" || !Number.isFinite(Date.parse(r3.at)) || !["cancel", "supersede", "consolidate"].includes(r3.action) || !Array.isArray(r3.items) || !r3.items.length || r3.items.length > 32 || (r3.action === "cancel" ? r3.retained !== void 0 : !validPin(r3.retained))) return;
+  const ids = new Set(r3.retained ? [r3.retained.id] : []);
+  for (const item of r3.items) {
+    if (!validPin(item) || ids.has(item.id) || !Number.isSafeInteger(item.revision) || item.revision !== item.expected_revision + (r3.action === "consolidate" ? 0 : 1)) return;
+    ids.add(item.id);
+  }
+  return r3;
+}
+function dispositionConfirmed(answer, request, realm, principal) {
+  const reply = readReceipt(answer, realm, request.namespace, principal);
+  return !!reply && reply.key === request.key && reply.action === request.action && reply.reason === request.reason && reply.retained?.id === request.retained?.id && reply.retained?.expected_revision === request.retained?.expected_revision && reply.items.length === request.items.length && request.items.every((pin, i2) => reply.items[i2].id === pin.id && reply.items[i2].expected_revision === pin.expected_revision);
+}
+function groupHistory(rows2, principal, capturedAt, withheld = []) {
+  const seen = /* @__PURE__ */ new Map();
+  const byItem = /* @__PURE__ */ new Map();
+  const at = Date.parse(capturedAt ?? "");
+  if (!principal || !Number.isFinite(at)) return { byItem, recent: [] };
+  const hidden = new Set(withheld);
+  for (const { item, id } of rows2) {
+    const op = item.operational;
+    if (!item.realm_id || !item.namespace || !Array.isArray(op?.dispositions) || !Number.isSafeInteger(item.revision) || op.revision !== item.revision || op.work_ref?.item_id !== id || op.work_ref.realm_id !== item.realm_id || op.work_ref.namespace !== item.namespace) continue;
+    for (const value of op.dispositions.slice(0, 8)) {
+      const receipt = readReceipt(value, item.realm_id, item.namespace, principal);
+      if (!receipt || Date.parse(receipt.at) > at || receipt.items.some((pin) => hidden.has(pin.id)) || receipt.retained && hidden.has(receipt.retained.id)) continue;
+      const revision2 = receipt.retained?.id === id ? receipt.retained.expected_revision : receipt.items.find((pin) => pin.id === id)?.revision;
+      if (revision2 === void 0 || revision2 > item.revision) continue;
+      const key = JSON.stringify([item.realm_id, item.namespace, receipt.key]);
+      const history = byItem.get(id) ?? [];
+      if (history.some((r3) => r3.key === receipt.key)) continue;
+      history.push(receipt);
+      byItem.set(id, history);
+      seen.set(key, receipt);
+    }
+  }
+  const recent = [...seen.values()].sort((a2, b2) => Date.parse(b2.at) - Date.parse(a2.at));
+  return { byItem, recent };
+}
+
+// src/panels/WorkGraphDisposition.tsx
+var import_react125 = __toESM(require("react"));
 var import_jsx_runtime149 = require("react/jsx-runtime");
+var actions = {
+  consolidate: "Link sources to the retained item. Keep all statuses.",
+  supersede: "Cancel the sources and link their replacement. Keep the retained item.",
+  cancel: "Cancel all selected items without a replacement."
+};
+function WorkGraphDisposition({ api, rows: rows2, busy, onRefresh, children }) {
+  const [open, setOpen] = import_react125.default.useState(false);
+  const [selection, setSelection] = import_react125.default.useState([]);
+  const [action2, setAction] = import_react125.default.useState("consolidate");
+  const [retain, setRetain] = import_react125.default.useState("");
+  const [reason, setReason] = import_react125.default.useState("");
+  const [phase2, setPhase] = import_react125.default.useState("edit");
+  const [request, setRequest] = import_react125.default.useState();
+  const pending = import_react125.default.useRef(false);
+  const byId = new Map(rows2.map((row) => [row.id, row]));
+  const chosen = selection.map((s) => {
+    const row = byId.get(s.id);
+    const now3 = row && selectWork(row);
+    return now3 && sameScope3(s, now3) && now3.expected_revision === s.expected_revision ? row : void 0;
+  });
+  const stale = chosen.some((row) => !row);
+  const changedScope = selection.some((s) => {
+    const now3 = byId.get(s.id)?.item;
+    return now3 && (s.namespace !== now3.namespace || s.realm !== now3.realm_id);
+  });
+  const preview3 = !stale && !busy && groupPreview(selection, action2, retain, reason);
+  function reset() {
+    setOpen(false);
+    setSelection([]);
+    setAction("consolidate");
+    setRetain("");
+    setReason("");
+    setPhase("edit");
+    setRequest(void 0);
+  }
+  async function submit() {
+    if (!request || pending.current || busy || changedScope || phase2 !== "review" && phase2 !== "unknown" || phase2 === "review" && stale) return;
+    pending.current = true;
+    setPhase("sending");
+    try {
+      const reply = await api.send(request);
+      setPhase(dispositionConfirmed(reply, request, selection[0].realm, api.principal) ? "confirmed" : "unknown");
+    } catch (err) {
+      const code4 = jsonRpcErrorCode(err);
+      setPhase(code4 === WORKGRAPH_CONFLICT_CODE ? "conflict" : code4 === null ? "unknown" : "refused");
+    } finally {
+      pending.current = false;
+    }
+  }
+  const control = (row) => {
+    const pin = selectWork(row);
+    const checked = selection.some((s) => s.id === row.id);
+    return /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+      "input",
+      {
+        type: "checkbox",
+        "aria-label": "Select " + row.title,
+        checked,
+        disabled: !checked && (!pin || selection.length >= 33 || !!selection.length && !sameScope3(pin, selection[0])),
+        onChange: () => {
+          if (checked) {
+            setSelection(selection.filter((s) => s.id !== row.id));
+            if (retain === row.id) setRetain("");
+          } else if (pin) setSelection([...selection, pin]);
+        }
+      }
+    );
+  };
+  const editing = phase2 === "edit";
+  return /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(import_jsx_runtime149.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("div", { className: "work-queue__group", children: !open ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(Button, { size: "sm", onClick: () => setOpen(true), children: "Group actions" }) : /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(import_jsx_runtime149.Fragment, { children: [
+      editing ? /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(import_jsx_runtime149.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+          SelectField,
+          {
+            label: "Action",
+            value: action2,
+            onChange: (value) => setAction(value),
+            options: [
+              { value: "consolidate", label: "Consolidate" },
+              { value: "supersede", label: "Supersede" },
+              { value: "cancel", label: "Cancel items" }
+            ]
+          }
+        ),
+        action2 !== "cancel" ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+          SelectField,
+          {
+            label: "Retain",
+            value: retain,
+            onChange: setRetain,
+            options: [{ value: "", label: "Choose from selection" }, ...selection.map((s, i2) => ({ value: s.id, label: chosen[i2] ? chosen[i2].title + " \xB7 " + s.id : "Unavailable" }))]
+          }
+        ) : null,
+        /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("label", { children: [
+          "Reason ",
+          /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("input", { value: reason, onChange: (e) => setReason(e.target.value) })
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+          Button,
+          {
+            size: "sm",
+            disabled: !preview3,
+            onClick: () => {
+              if (preview3) {
+                setRequest(preview3());
+                setPhase("review");
+              }
+            },
+            children: "Review group"
+          }
+        ),
+        /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("p", { children: [
+          plural(selection.length, "item"),
+          " selected. Choose 1\u201332 sources in one namespace and enter a reason of up to 512 bytes."
+        ] })
+      ] }) : /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(import_jsx_runtime149.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("strong", { children: [
+          "Review \xB7 ",
+          plural(request.items.length, "source")
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("p", { children: [
+          "Reason \xB7 ",
+          request.reason
+        ] }),
+        /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("p", { children: [
+          "Request key \xB7 ",
+          /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("code", { children: request.key })
+        ] }),
+        !stale ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("ul", { children: selection.map((s, i2) => /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("li", { children: [
+          request?.retained?.id === s.id ? "Retain" : "Source",
+          " \xB7 ",
+          chosen[i2].title,
+          " \xB7 ",
+          s.id,
+          " \xB7 revision ",
+          s.expected_revision
+        ] }, s.id)) }) : null
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("p", { children: [
+        actions[action2],
+        " History and evidence remain available under existing access rules."
+      ] }),
+      stale && (editing || phase2 === "review") ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("p", { role: "alert", children: "Selection changed or became unavailable. Start a fresh review." }) : null,
+      phase2 === "review" ? /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(import_jsx_runtime149.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(Button, { size: "sm", disabled: busy || stale, onClick: submit, children: "Apply reviewed group" }),
+        /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(Button, { size: "sm", onClick: () => {
+          setRequest(void 0);
+          setPhase("edit");
+        }, children: "Edit selection" })
+      ] }) : null,
+      phase2 === "sending" ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("p", { role: "status", children: "Applying reviewed group\u2026" }) : null,
+      phase2 === "unknown" ? /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(import_jsx_runtime149.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("p", { role: "alert", children: "Outcome unknown. Replay uses the original key and revisions. Later changes may prevent receipt recovery." }),
+        /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(Button, { size: "sm", disabled: busy || changedScope, onClick: submit, children: "Replay same request" })
+      ] }) : null,
+      phase2 === "conflict" ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("p", { role: "alert", children: "Revision conflict. Refresh and review the new revisions." }) : null,
+      phase2 === "refused" ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("p", { role: "alert", children: "Group refused. Check access, dependencies, claims and running work before reviewing again." }) : null,
+      phase2 === "confirmed" ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("p", { role: "status", children: "Group confirmed by receipt. Refresh for the latest status." }) : null,
+      phase2 !== "sending" ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+        Button,
+        {
+          size: "sm",
+          variant: "ghost",
+          onClick: () => {
+            reset();
+            if (!editing && phase2 !== "review") onRefresh();
+          },
+          children: editing || phase2 === "review" ? "Discard group" : "Close and refresh"
+        }
+      ) : null
+    ] }) }),
+    children(open && editing ? control : void 0)
+  ] });
+}
+
+// src/panels/WorkGraphWait.tsx
+var import_react126 = __toESM(require("react"));
+var import_jsx_runtime150 = require("react/jsx-runtime");
+var validText = (text21) => typeof text21 === "string" && !!text21.trim() && !text21.includes("\0") && Array.from(text21.trim()).length <= 512;
+function waitNote(note) {
+  return note && validText(note.reason) && validText(note.resume_when) ? note : void 0;
+}
+function confirmed(answer, realm, change) {
+  const row = answer?.item;
+  if (!row || row.realm_id !== realm || row.id !== change.id || row.namespace !== change.namespace || row.revision !== change.expected_revision + 1 || !Number.isSafeInteger(row.revision) || change.snoozed_until && Date.parse(row.snoozed_until ?? "") !== Date.parse(change.snoozed_until)) return false;
+  return change.wait_note.op === "clear" ? row.wait_note === void 0 : row.wait_note?.reason === change.wait_note.value.reason && row.wait_note?.resume_when === change.wait_note.value.resume_when;
+}
+function WorkGraphWait({ row, update, refresh, busy }) {
+  const pin = selectWork(row);
+  const note = waitNote(row.item.wait_note);
+  const [editing, setEditing] = import_react126.default.useState(false);
+  const [why, setWhy] = import_react126.default.useState(note?.reason ?? "");
+  const [resume, setResume] = import_react126.default.useState(note?.resume_when ?? "");
+  const [until, setUntil] = import_react126.default.useState("");
+  const [outcome, setOutcome] = import_react126.default.useState("");
+  const sent = import_react126.default.useRef(false);
+  if (!pin || row.item.wait_note !== void 0 && !note) return null;
+  if (!editing) return /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(Button, { size: "sm", onClick: () => setEditing(true), children: note ? "Edit wait note" : "Add wait note" });
+  const value = { reason: why.trim(), resume_when: resume.trim() };
+  const changed = value.reason !== note?.reason || value.resume_when !== note?.resume_when;
+  const maySnooze = row.item.status === "open" && !row.item.claim && !row.run && !row.queued;
+  const validTime = () => !until || maySnooze && Date.parse(until) > Date.now();
+  const ready = validText(why) && validText(resume) && (changed || !!until);
+  async function save(clear) {
+    if (!pin || busy || sent.current || (clear ? !note || !!until : !ready || !validTime())) return;
+    const change = {
+      id: row.id,
+      namespace: pin.namespace,
+      expected_revision: pin.expected_revision,
+      wait_note: clear ? { op: "clear" } : { op: "set", value },
+      ...until ? { snoozed_until: new Date(until).toISOString() } : {}
+    };
+    sent.current = true;
+    setOutcome("Saving\u2026");
+    try {
+      const answer = await update(change);
+      setOutcome(confirmed(answer, pin.realm, change) ? "Saved. Refreshing work." : "Change unconfirmed. Check the refreshed item.");
+    } catch (error48) {
+      setOutcome(jsonRpcErrorCode(error48) === WORKGRAPH_CONFLICT_CODE ? "Revision conflict. Review the latest item." : "Change unconfirmed. Check access and the refreshed item.");
+    } finally {
+      refresh();
+    }
+  }
+  return /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("div", { className: "work-queue__wait", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("p", { children: [
+      "Operator note \xB7 revision ",
+      pin.expected_revision,
+      ". A note cannot block, release or wake work. Both fields require 1\u2013512 characters."
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("label", { children: [
+      "Wait reason ",
+      /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("textarea", { disabled: !!outcome, value: why, onChange: (e) => setWhy(e.target.value) })
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("label", { children: [
+      "Resume when ",
+      /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("textarea", { disabled: !!outcome, value: resume, onChange: (e) => setResume(e.target.value) })
+    ] }),
+    maySnooze ? /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("label", { children: [
+      "Defer until (optional, local time) ",
+      /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
+        "input",
+        {
+          disabled: !!outcome,
+          type: "datetime-local",
+          value: until,
+          onChange: (e) => setUntil(e.target.value)
+        }
+      )
+    ] }) : null,
+    row.item.snoozed_until ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("p", { children: "Leaving the time blank preserves the existing deferral, including when clearing this note." }) : null,
+    until && !validTime() ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("p", { role: "alert", children: "Choose a future date and time." }) : null,
+    outcome ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("p", { role: "status", children: outcome }) : /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)(import_jsx_runtime150.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(Button, { size: "sm", disabled: busy || !ready || !validTime(), onClick: () => void save(false), children: until ? "Save note and defer" : "Save wait note" }),
+      note ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(Button, { size: "sm", disabled: busy || !!until, onClick: () => void save(true), children: "Clear wait note" }) : null
+    ] }),
+    outcome !== "Saving\u2026" ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(Button, { size: "sm", variant: "ghost", onClick: () => {
+      setWhy(note?.reason ?? "");
+      setResume(note?.resume_when ?? "");
+      setUntil("");
+      setEditing(false);
+      setOutcome("");
+      sent.current = false;
+    }, children: outcome ? "Close" : "Discard" }) : null
+  ] });
+}
+
+// src/panels/WorkGraphQueue.tsx
+var import_jsx_runtime151 = require("react/jsx-runtime");
+var scopes2 = Object.keys(QUEUE_SCOPES);
+var stamp = (value) => formatWorkGraphTimestamp(value, { date: true, seconds: true });
+function claimText(row) {
+  const name2 = row.holder?.name ?? "Unknown";
+  switch (row.lease) {
+    case "expired":
+      return "Expired \xB7 former holder ".concat(name2);
+    case "indefinite":
+      return "".concat(name2, " \xB7 no expiry");
+    case "held":
+      return "".concat(name2, " \xB7 expires ").concat(stamp(row.item.claim?.lease_expires_at));
+    case "unknown":
+      return "Claim unknown";
+    default:
+      return "No claim shown";
+  }
+}
+function searchable(row) {
+  const note = waitNote(row.item.wait_note);
+  return [
+    row.title,
+    row.id,
+    row.state,
+    row.reason,
+    claimText(row),
+    row.item.claim?.owner?.key?.id,
+    note?.reason,
+    note?.resume_when,
+    row.originalHolder !== row.holder ? row.item.operational?.display_holder?.id : void 0,
+    row.assigned?.name,
+    row.item.priority,
+    ...row.item.labels ?? []
+  ].join(" ");
+}
+function GroupHistory({ receipts, itemId: itemId2 }) {
+  if (!receipts?.length) return null;
+  const actions2 = { consolidate: "Consolidation", supersede: "Supersession", cancel: "Cancellation" };
+  return /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("section", { className: "work-queue__history", "data-testid": "workgraph-group-history", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("strong", { children: "Your recent group actions" }),
+    " \xB7 Historical receipts from the loaded snapshot",
+    receipts.map((receipt) => /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("details", { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("summary", { children: [
+        actions2[receipt.action],
+        " \xB7 ",
+        stamp(receipt.at),
+        itemId2 ? receipt.retained?.id === itemId2 ? " \xB7 Retained item" : " \xB7 Source item" : null,
+        " \xB7 ",
+        receipt.reason
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { children: [
+        "Namespace \xB7 ",
+        receipt.namespace,
+        " \xB7 Request key \xB7 ",
+        receipt.key
+      ] }),
+      receipt.retained ? /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { children: [
+        "Retained \xB7 ",
+        receipt.retained.id,
+        " \xB7 revision ",
+        receipt.retained.expected_revision
+      ] }) : null,
+      receipt.items.map((pin) => /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { children: [
+        "Source \xB7 ",
+        pin.id,
+        " \xB7 ",
+        receipt.action === "consolidate" ? "linked at revision ".concat(pin.revision) : "cancelled \xB7 revision ".concat(pin.expected_revision, " \u2192 ").concat(pin.revision)
+      ] }, pin.id))
+    ] }, JSON.stringify([receipt.realm_id, receipt.namespace, receipt.key])))
+  ] });
+}
+function QueueItem({ row, receipts, editor }) {
+  const { item, state, lease } = row;
+  const note = waitNote(item.wait_note);
+  const tone = state === "Ready" || state === "Completed" ? "ok" : state === "Failed" ? "crit" : state === "Waiting" || state === "Unknown" || lease === "expired" ? "warn" : "neutral";
+  return /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("details", { className: "work-queue__item", "data-testid": "workgraph-queue-item:".concat(row.id), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("summary", { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { className: "work-queue__title", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("strong", { children: row.title }),
+        /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { children: row.reason }),
+        note && row.scopes.includes("waiting") ? /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { children: [
+          "Operator note \xB7 ",
+          note.reason,
+          " \xB7 Resume when ",
+          note.resume_when
+        ] }) : null
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(StatusPill, { tone, children: state }),
+        " ",
+        item.priority ? humanizeEnum(item.priority) : "Priority unknown"
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { children: [
+        claimText(row),
+        " ",
+        row.stale ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(StatusPill, { tone: "warn", children: "Stale" }) : null
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { children: row.progressAt === void 0 ? /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(import_jsx_runtime151.Fragment, { children: [
+        "Evidence \xB7 ",
+        row.evidenceAt === void 0 ? "Time unknown" : formatAbsoluteTime(row.evidenceAt)
+      ] }) : /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(import_jsx_runtime151.Fragment, { children: [
+        "Progress \xB7 ",
+        formatAbsoluteTime(row.progressAt)
+      ] }) })
+    ] }),
+    /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "work-queue__detail", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { children: [
+        "Recorded status \xB7 ",
+        item.status ? humanizeEnum(item.status) : "Unknown"
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { children: [
+        "Assigned owner \xB7 ",
+        row.assigned?.name ?? "None shown"
+      ] }),
+      item.claim ? /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { children: [
+        "Claimed \xB7 ",
+        stamp(item.claim.claimed_at) || "Unknown"
+      ] }) : null,
+      item.claim?.lease_expires_at ? /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { children: [
+        "Lease end \xB7 ",
+        stamp(item.claim.lease_expires_at) || "Unknown"
+      ] }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { children: [
+        "Item \xB7 ",
+        row.id,
+        " \xB7 revision ",
+        item.revision ?? "unknown"
+      ] }),
+      row.originalHolder ? /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { children: [
+        "Claim key \xB7 ",
+        item.claim?.owner?.key?.kind,
+        " \xB7 ",
+        item.claim?.owner?.key?.id
+      ] }) : null,
+      row.originalHolder !== row.holder ? /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { children: [
+        "Verified member \xB7 ",
+        item.operational?.display_holder?.id
+      ] }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { children: [
+        "Execution \xB7 ",
+        row.run ? "".concat(row.run.mob_id, " / ").concat(row.run.flow_id, " / ").concat(row.run.run_id) : "Unknown"
+      ] }),
+      row.queued ? /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { children: [
+        "Queued flow \xB7 ",
+        row.queued.mob_id,
+        " / ",
+        row.queued.flow_id,
+        " / ",
+        row.queued.run_id
+      ] }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { children: [
+        "Substantive progress \xB7 ",
+        row.progressAt === void 0 ? "Unknown" : formatAbsoluteTime(row.progressAt)
+      ] }),
+      item.claim ? /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { children: [
+        "Staleness \xB7 ",
+        row.stale === void 0 ? "Unknown" : row.stale ? "Review overdue" : "Within policy"
+      ] }) : null,
+      item.evidence_refs?.length ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { children: plural(item.evidence_refs.length, "visible evidence reference") }) : null,
+      item.labels?.length ? /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("span", { children: [
+        "Labels \xB7 ",
+        item.labels.join(", ")
+      ] }) : null,
+      item.description ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("p", { children: item.description }) : null,
+      note ? /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("p", { children: [
+        "Operator wait note \xB7 ",
+        note.reason,
+        "\n",
+        "Resume when \xB7 ",
+        note.resume_when,
+        "\n",
+        "Guidance only. No automatic wake."
+      ] }) : null,
+      editor,
+      /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(GroupHistory, { receipts, itemId: row.id })
+    ] })
+  ] });
+}
+function QueueList({ rows: rows2, scope, control, history, editor }) {
+  const [priority2, setPriority] = import_react127.default.useState("");
+  const [holder, setHolder] = import_react127.default.useState("");
+  const holders = /* @__PURE__ */ new Map();
+  for (const row of rows2) if (row.scopes.includes(scope) && row.holder) holders.set(row.holder.key, row.holder.name);
+  if (holder && !holders.has(holder)) holders.set(holder, "Unavailable");
+  const list5 = import_react127.default.useMemo(() => rows2.filter((row) => row.scopes.includes(scope) && (!holder || row.holder?.key === holder) && (!priority2 || row.item.priority === priority2)).sort(queueOrder), [rows2, priority2, holder, scope]);
+  const pages = useRecordPages(list5, searchable, {
+    label: list5.length === 1 ? "queue item" : "queue items",
+    size: 30,
+    searchable: true,
+    placeholder: "Find work, holder or label",
+    testId: "workgraph-queue-search",
+    action: /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(import_jsx_runtime151.Fragment, { children: [
+      holders.size ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+        SelectField,
+        {
+          label: "Holder",
+          value: holder,
+          options: [{ value: "", label: "All holders" }, ...Array.from(holders, ([value, label2]) => ({ value, label: label2 }))],
+          onChange: (value) => {
+            setHolder(value);
+            pages.goToPage(0);
+          }
+        }
+      ) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+        SelectField,
+        {
+          label: "Priority",
+          value: priority2,
+          testId: "workgraph-queue-priority",
+          options: [{ value: "", label: "All priorities" }, ...["high", "medium", "low"].map((value) => ({ value, label: humanizeEnum(value) }))],
+          onChange: (value) => {
+            setPriority(value);
+            pages.goToPage(0);
+          }
+        }
+      )
+    ] })
+  });
+  return /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { ref: pages.section, children: [
+    pages.filters,
+    pages.visible.map((row) => /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "work-queue__row", children: [
+      control?.(row),
+      /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(QueueItem, { row, receipts: history.get(row.id), editor: editor?.(row) })
+    ] }, row.id)),
+    !pages.visible.length ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("p", { className: "work-queue__note", role: "status", children: "No matching items in the loaded snapshot." }) : null
+  ] });
+}
+function WorkGraphQueue({ data, scope, onScope, onReadActivity, disposition: disposition2, onRefresh, observer, updateWait }) {
+  const result = import_react127.default.useMemo(() => workQueue(data), [data]);
+  if (!result) return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("p", { className: "work-queue__note", role: "status", children: "Queue unavailable. Refresh the snapshot before comparing claims." });
+  const counts = /* @__PURE__ */ new Map();
+  for (const row of result.rows) for (const key of row.scopes) counts.set(key, (counts.get(key) ?? 0) + 1);
+  const missingHistory = data.finishedHeld === false;
+  const held = result.rows.filter((row) => row.scopes.includes("held"));
+  const next = result.rows.filter((row) => row.scopes.includes("ready")).sort(queueOrder)[0];
+  const holders = new Set(held.map((row) => row.holder?.key));
+  const keys2 = new Set(held.map((row) => row.originalHolder?.key));
+  const history = groupHistory(
+    result.rows,
+    data.supportsDisposition === true ? observer : void 0,
+    data.capturedAt,
+    data.unreadableItemIds
+  );
+  const editor = updateWait && ((row) => /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+    WorkGraphWait,
+    {
+      row,
+      update: updateWait,
+      refresh: onRefresh,
+      busy: !!data.refreshing || !!data.readingMore
+    },
+    JSON.stringify([observer, row.item.realm_id, row.item.namespace, row.id, row.item.revision])
+  ));
+  const list5 = (control) => /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(QueueList, { rows: result.rows, scope, control, history: history.byItem, editor }, scope);
+  return /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("section", { className: "work-queue", "aria-label": "Work queue", "data-testid": "workgraph-queue", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("div", { role: "group", "aria-label": "Queue scope", className: "work-queue__scopes", children: scopes2.map((key) => {
+      const count5 = key === "history" && missingHistory ? data.finishedCounts?.total : counts.get(key) ?? 0;
+      return /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(
+        Button,
+        {
+          size: "sm",
+          variant: key === scope ? "default" : "ghost",
+          "data-testid": "workgraph-queue:".concat(key),
+          title: QUEUE_HINTS[key],
+          "aria-pressed": key === scope,
+          onClick: () => onScope(key),
+          children: [
+            QUEUE_SCOPES[key],
+            " ",
+            count5 !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("span", { className: "cc-count", children: count5.toLocaleString() }) : null
+          ]
+        },
+        key
+      );
+    }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { className: "work-queue__note", role: "status", children: [
+      (scope === "current" || scope === "ready") && next ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("p", { children: /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("strong", { children: [
+        "Next ready in this snapshot \xB7 ",
+        next.title
+      ] }) }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("strong", { children: QUEUE_HINTS[scope] }),
+      " ",
+      scope !== "history" ? "Higher priority and recent progress come first within each state. " : "",
+      "Only observed runs count as executing. Evidence times cover the activity window.",
+      held.length ? /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("strong", { children: [
+        " ",
+        plural(holders.size, "holder"),
+        " across ",
+        plural(keys2.size, "claim key"),
+        "."
+      ] }) : null,
+      result.incomplete || data.truncated || data.liveComplete === false ? " Counts cover only loaded, identifiable items." : null,
+      data.activity?.state === "failed" ? " Activity unavailable." : data.activity?.cut ? " Activity incomplete." : null,
+      onReadActivity ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+        Button,
+        {
+          size: "sm",
+          variant: "ghost",
+          "data-testid": "workgraph-queue-activity",
+          disabled: data.activity?.state === "reading",
+          onClick: onReadActivity,
+          children: data.activity?.state === "reading" ? "Reading activity\u2026" : "Read recent activity"
+        }
+      ) : null
+    ] }),
+    scope === "history" ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(GroupHistory, { receipts: history.recent }) : null,
+    scope === "history" && missingHistory ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("p", { className: "work-queue__note", role: "status", children: "Finished rows are not loaded yet." }) : disposition2 && scope !== "history" ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(
+      WorkGraphDisposition,
+      {
+        api: disposition2,
+        rows: result.rows,
+        busy: !!data.refreshing || !!data.readingMore,
+        onRefresh,
+        children: list5
+      },
+      disposition2.principal
+    ) : list5()
+  ] });
+}
+
+// src/panels/WorkGraphPanel.tsx
+var import_jsx_runtime152 = require("react/jsx-runtime");
 var workGraphViewModeMemory = null;
 var workGraphCardMemory = DEFAULT_CARD_OPTIONS;
 var workGraphCriticalPathMemory = null;
@@ -106596,10 +107576,10 @@ function workGraphOutlinePages(groups) {
   }
   return pages;
 }
-function PriorityChip({ priority, className }) {
-  const tone = priorityTone(priority);
+function PriorityChip({ priority: priority2, className }) {
+  const tone = priorityTone(priority2);
   if (!tone) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(Chip, { tone, outline: tone === "crit", className, children: humanizeEnum(priority) });
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(Chip, { tone, outline: tone === "crit", className, children: humanizeEnum(priority2) });
 }
 var MAX_INDENT_DEPTH = 8;
 function ItemRow2({
@@ -106621,9 +107601,9 @@ function ItemRow2({
   const { item, itemId: itemId2, depth } = row;
   const status = item.status || "open";
   const owner = workGraphItemOwner(item, directory);
-  const actions = context ? null : workGraphItemActions(item, itemId2, canManage, handlers2);
+  const actions2 = context ? null : workGraphItemActions(item, itemId2, canManage, handlers2);
   const age = workGraphAge(item.created_at, Math.floor(now3 / 6e4) * 6e4);
-  return /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
     ListRow,
     {
       dense: true,
@@ -106636,18 +107616,18 @@ function ItemRow2({
       },
       onActivate: onOpen ? () => onOpen(itemId2) : void 0,
       selected,
-      lead: /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(StatusSquare, { status, size: 12 }),
+      lead: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(StatusSquare, { status, size: 12 }),
       title: item.title || "Untitled work item",
       titleAttr: item.description || item.title || void 0,
       subtitle: isWorkGraphTerminal(status) ? void 0 : ready && status === "in_progress" ? "Lease expired \xB7 Ready to reclaim" : blockers?.length ? workGraphBlockedByText(blockers) : waitsUnseen ? WORKGRAPH_WAITS_UNSEEN_TEXT : void 0,
-      meta: /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(import_jsx_runtime149.Fragment, { children: [
-        /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "workgraph-row__status", children: workGraphStatusWord(status) }),
-        /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(PriorityChip, { priority: item.priority, className: "workgraph-row__priority" }),
-        owner ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(WorkGraphPerson, { person: owner, avatar: 18, className: "workgraph-row__owner" }) : isWorkGraphTerminal(status) ? null : /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "workgraph-row__owner workgraph-row__unassigned", children: "Unassigned" }),
-        age ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "workgraph-row__age", title: item.created_at ? "Created ".concat(formatAbsoluteTime(item.created_at)) : void 0, children: age }) : null
+      meta: /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(import_jsx_runtime152.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "workgraph-row__status", children: workGraphStatusWord(status) }),
+        /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(PriorityChip, { priority: item.priority, className: "workgraph-row__priority" }),
+        owner ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(WorkGraphPerson, { person: owner, avatar: 18, className: "workgraph-row__owner" }) : isWorkGraphTerminal(status) ? null : /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "workgraph-row__owner workgraph-row__unassigned", children: "Unassigned" }),
+        age ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "workgraph-row__age", title: item.created_at ? "Created ".concat(formatAbsoluteTime(item.created_at)) : void 0, children: age }) : null
       ] }),
-      actions: actions ?? void 0,
-      children: bindings.length ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+      actions: actions2 ?? void 0,
+      children: bindings.length ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
         WorkGraphAgents,
         {
           className: "workgraph-row__bindings",
@@ -106680,7 +107660,7 @@ function GoalCard({
   const { item, itemId: itemId2 } = group.root;
   const status = item.status || "open";
   const owner = workGraphItemOwner(item, directory);
-  const actions = context ? null : workGraphItemActions(item, itemId2, canManage, handlers2);
+  const actions2 = context ? null : workGraphItemActions(item, itemId2, canManage, handlers2);
   const goalBlockers = blockers.get(itemId2);
   const frame2 = model.frames.find((candidate) => candidate.id === itemId2);
   const progress = frame2?.progress ?? group.progress;
@@ -106689,7 +107669,7 @@ function GoalCard({
     if (binding.binding_id) technical.push({ label: "Attention binding ID", value: binding.binding_id });
     if (binding.target?.session_id) technical.push({ label: "Session ID", value: binding.target.session_id });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
     "article",
     {
       className: cx("workgraph-goal", context && "is-context", selectedId === itemId2 && "is-selected"),
@@ -106698,10 +107678,10 @@ function GoalCard({
       "data-state": frame2?.state,
       "data-context": context ? "true" : void 0,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("div", { className: "workgraph-goal__head", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("div", { className: "workgraph-goal__name", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(KitGlyph, { name: "flag", className: "workgraph-goal__flag" }),
-            /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("h3", { className: "workgraph-goal__title", title: item.description || item.title || void 0, children: /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "workgraph-goal__head", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "workgraph-goal__name", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(KitGlyph, { name: "flag", className: "workgraph-goal__flag" }),
+            /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("h3", { className: "workgraph-goal__title", title: item.description || item.title || void 0, children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
               "button",
               {
                 type: "button",
@@ -106713,8 +107693,8 @@ function GoalCard({
               }
             ) })
           ] }),
-          progress.total > 0 ? /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("span", { className: "workgraph-goal__progress", children: [
-            model.historyComplete ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+          progress.total > 0 ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "workgraph-goal__progress", children: [
+            model.historyComplete ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
               ProgressRing,
               {
                 done: progress.completed,
@@ -106726,7 +107706,7 @@ function GoalCard({
             ) : null,
             model.historyComplete ? "".concat(progress.completed.toLocaleString(), " of ").concat(progress.total.toLocaleString(), " done") : "".concat(workGraphProgressOpen(progress).toLocaleString(), " open")
           ] }) : null,
-          group.part ? /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("span", { className: "workgraph-goal__part", children: [
+          group.part ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "workgraph-goal__part", children: [
             "Items ",
             (group.part.start + 1).toLocaleString(),
             "\u2013",
@@ -106734,16 +107714,16 @@ function GoalCard({
             " of ",
             group.part.total.toLocaleString()
           ] }) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("span", { className: "workgraph-goal__chips", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(PriorityChip, { priority: item.priority }),
-            status === "in_progress" && model.items.get(itemId2)?.ready ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(StatusPill, { tone: "ok", children: "Ready to reclaim" }) : null,
-            /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(StatusPill, { tone: statusTone(status), children: workGraphStatusWord(status) })
+          /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "workgraph-goal__chips", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(PriorityChip, { priority: item.priority }),
+            status === "in_progress" && model.items.get(itemId2)?.ready ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(StatusPill, { tone: "ok", children: "Ready to reclaim" }) : null,
+            /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(StatusPill, { tone: statusTone(status), children: workGraphStatusWord(status) })
           ] }),
-          actions ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "workgraph-goal__actions", children: actions }) : null,
-          owner ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(WorkGraphPerson, { person: owner, avatar: 18, className: "workgraph-goal__owner" }) : null
+          actions2 ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "workgraph-goal__actions", children: actions2 }) : null,
+          owner ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(WorkGraphPerson, { person: owner, avatar: 18, className: "workgraph-goal__owner" }) : null
         ] }),
-        goalBlockers?.length && !isWorkGraphTerminal(status) ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("p", { className: "workgraph-goal__blocked", children: workGraphBlockedByText(goalBlockers) }) : model.items.get(itemId2)?.waitsUnseen ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("p", { className: "workgraph-goal__blocked", children: WORKGRAPH_WAITS_UNSEEN_TEXT }) : null,
-        bindings.length ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+        goalBlockers?.length && !isWorkGraphTerminal(status) ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("p", { className: "workgraph-goal__blocked", children: workGraphBlockedByText(goalBlockers) }) : model.items.get(itemId2)?.waitsUnseen ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("p", { className: "workgraph-goal__blocked", children: WORKGRAPH_WAITS_UNSEEN_TEXT }) : null,
+        bindings.length ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
           WorkGraphAgents,
           {
             className: "workgraph-goal__bindings",
@@ -106753,7 +107733,7 @@ function GoalCard({
             handlers: bindingHandlers
           }
         ) : null,
-        group.children.length ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(RowList, { className: "workgraph-goal__items", children: group.children.map((row) => /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+        group.children.length ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(RowList, { className: "workgraph-goal__items", children: group.children.map((row) => /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
           ItemRow2,
           {
             row,
@@ -106771,8 +107751,8 @@ function GoalCard({
           },
           row.itemId
         )) }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("div", { className: "workgraph-goal__foot", children: [
-          finished ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "workgraph-goal__foot", children: [
+          finished ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
             Button,
             {
               size: "sm",
@@ -106783,7 +107763,7 @@ function GoalCard({
               children: finished.opened ? "Hide finished items" : finished.hidden === null ? "Show finished items" : "Show ".concat(plural(finished.hidden, "finished item"))
             }
           ) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
             TechnicalDetails,
             {
               className: "workgraph-goal__tech",
@@ -106805,7 +107785,7 @@ function ActivityBars2({ days }) {
   const width = days.length * slot;
   const label2 = "Items created and closed per day over the last ".concat(days.length, " days: ").concat(days.map((day) => "".concat(new Date(day.start).toLocaleDateString(void 0, { weekday: "short" }), " ").concat(day.created, " created, ").concat(day.closed, " closed")).join("; "));
   const heightOf = (value) => value > 0 ? Math.max(2, Math.round(value / max * height)) : 0;
-  return /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
     "svg",
     {
       className: "workgraph-strip__bars",
@@ -106816,14 +107796,14 @@ function ActivityBars2({ days }) {
       role: "img",
       "aria-label": label2,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("line", { className: "workgraph-strip__base", x1: 0, x2: width, y1: height + 0.5, y2: height + 0.5 }),
+        /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("line", { className: "workgraph-strip__base", x1: 0, x2: width, y1: height + 0.5, y2: height + 0.5 }),
         days.map((day, index3) => {
           const x3 = index3 * slot + 4;
           const created = heightOf(day.created);
           const closed = heightOf(day.closed);
-          return /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("g", { children: [
-            created ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("rect", { className: "workgraph-strip__created", x: x3, y: height - created, width: bar, height: created, rx: 1 }) : /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("rect", { className: "workgraph-strip__zero", x: x3, y: height - 1, width: bar, height: 1 }),
-            closed ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("rect", { className: "workgraph-strip__closed", x: x3 + bar + 1, y: height - closed, width: bar, height: closed, rx: 1 }) : /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("rect", { className: "workgraph-strip__zero", x: x3 + bar + 1, y: height - 1, width: bar, height: 1 })
+          return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("g", { children: [
+            created ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("rect", { className: "workgraph-strip__created", x: x3, y: height - created, width: bar, height: created, rx: 1 }) : /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("rect", { className: "workgraph-strip__zero", x: x3, y: height - 1, width: bar, height: 1 }),
+            closed ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("rect", { className: "workgraph-strip__closed", x: x3 + bar + 1, y: height - closed, width: bar, height: closed, rx: 1 }) : /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("rect", { className: "workgraph-strip__zero", x: x3 + bar + 1, y: height - 1, width: bar, height: 1 })
           ] }, day.start);
         })
       ]
@@ -106833,12 +107813,12 @@ function ActivityBars2({ days }) {
 function activityOffer(activity2, onRead) {
   if (activity2.state === "read" || activity2.readAt !== null) return null;
   if (activity2.state === "reading") {
-    return /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "workgraph-strip__none", "data-testid": "workgraph-activity-reading", children: "Reading activity\u2026" });
+    return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "workgraph-strip__none", "data-testid": "workgraph-activity-reading", children: "Reading activity\u2026" });
   }
   const label2 = activity2.state === "failed" ? "Try again" : "Show activity";
-  return /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(import_jsx_runtime149.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: cx("workgraph-strip__none", activity2.state === "unread" && onRead && "is-prompt"), children: activity2.state === "failed" ? "Activity could not be read." : "Not read yet." }),
-    onRead ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(import_jsx_runtime152.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: cx("workgraph-strip__none", activity2.state === "unread" && onRead && "is-prompt"), children: activity2.state === "failed" ? "Activity could not be read." : "Not read yet." }),
+    onRead ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
       Button,
       {
         size: "sm",
@@ -106848,10 +107828,10 @@ function activityOffer(activity2, onRead) {
         "aria-label": label2,
         title: label2,
         onClick: onRead,
-        children: activity2.state === "failed" ? label2 : /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(import_jsx_runtime149.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(KitGlyph, { name: "clock" }),
+        children: activity2.state === "failed" ? label2 : /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(import_jsx_runtime152.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(KitGlyph, { name: "clock" }),
           " ",
-          /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { children: label2 })
+          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { children: label2 })
         ] })
       }
     ) : null
@@ -106872,44 +107852,44 @@ function ActivityStrip({
   const directory = useAgentDirectory();
   const now3 = useNow();
   const minute = Math.floor(now3 / 6e4);
-  const days = import_react125.default.useMemo(() => workGraphActivityDays(events, minute * 6e4, 7), [events, minute]);
+  const days = import_react128.default.useMemo(() => workGraphActivityDays(events, minute * 6e4, 7), [events, minute]);
   const latest = events.slice(0, 2);
   const offer = activityOffer(activity2, onRead && (() => {
     onShowAll();
     onRead();
   }));
   if (offer) {
-    return /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("div", { className: "workgraph-strip is-unread", "data-testid": "workgraph-activity-strip", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("div", { className: "workgraph-strip__chart", children: /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "workgraph-strip__label", children: "Activity" }) }),
-      /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("div", { className: "workgraph-strip__latest", children: showingAll ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-strip__all", "aria-pressed": true, onClick: onShowAll, children: "Hide activity" }) : offer })
+    return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "workgraph-strip is-unread", "data-testid": "workgraph-activity-strip", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "workgraph-strip__chart", children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "workgraph-strip__label", children: "Activity" }) }),
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "workgraph-strip__latest", children: showingAll ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-strip__all", "aria-pressed": true, onClick: onShowAll, children: "Hide activity" }) : offer })
     ] });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("div", { className: "workgraph-strip", "data-testid": "workgraph-activity-strip", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("div", { className: "workgraph-strip__chart", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "workgraph-strip__label", children: "Activity \xB7 7 days" }),
-      /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(ActivityBars2, { days }),
-      /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("span", { className: "workgraph-strip__legend", "aria-hidden": "true", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "workgraph-strip__key is-created" }),
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "workgraph-strip", "data-testid": "workgraph-activity-strip", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "workgraph-strip__chart", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "workgraph-strip__label", children: "Activity \xB7 7 days" }),
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(ActivityBars2, { days }),
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "workgraph-strip__legend", "aria-hidden": "true", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "workgraph-strip__key is-created" }),
         "created",
-        /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "workgraph-strip__key is-closed" }),
+        /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "workgraph-strip__key is-closed" }),
         "closed"
       ] })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("div", { className: "workgraph-strip__latest", children: [
-      activity2.state === "failed" ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "workgraph-history__warning", role: "status", children: "Refresh failed" }) : null,
-      latest.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "workgraph-strip__none", children: noActivityText(activity2) }) : latest.map((event, index3) => /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("span", { className: "workgraph-strip__event", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "workgraph-strip__sentence", children: workGraphEventSentence(event, { titleOf, directory }) }),
+    /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "workgraph-strip__latest", children: [
+      activity2.state === "failed" ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "workgraph-history__warning", role: "status", children: "Refresh failed" }) : null,
+      latest.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "workgraph-strip__none", children: noActivityText(activity2) }) : latest.map((event, index3) => /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "workgraph-strip__event", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "workgraph-strip__sentence", children: workGraphEventSentence(event, { titleOf, directory }) }),
         " \xB7 ",
-        /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(RelativeTime, { value: event.at })
+        /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(RelativeTime, { value: event.at })
       ] }, "".concat(event.seq ?? index3))),
-      events.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-strip__all", "aria-pressed": showingAll, "data-testid": "workgraph-activity-all", onClick: onShowAll, children: showingAll ? "Hide activity" : "Show all activity (".concat(events.length, ")") }) : null,
-      onRead ? /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("span", { className: "workgraph-strip__asof", children: [
-        activity2.readAt !== null ? /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(import_jsx_runtime149.Fragment, { children: [
+      events.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(Button, { size: "sm", variant: "ghost", className: "workgraph-strip__all", "aria-pressed": showingAll, "data-testid": "workgraph-activity-all", onClick: onShowAll, children: showingAll ? "Hide activity" : "Show all activity (".concat(events.length, ")") }) : null,
+      onRead ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "workgraph-strip__asof", children: [
+        activity2.readAt !== null ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(import_jsx_runtime152.Fragment, { children: [
           "read ",
-          /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(RelativeTime, { value: new Date(activity2.readAt).toISOString() }),
+          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(RelativeTime, { value: new Date(activity2.readAt).toISOString() }),
           " \xB7 "
         ] }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(
+        /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
           Button,
           {
             size: "sm",
@@ -106920,8 +107900,8 @@ function ActivityStrip({
             disabled: activity2.state === "reading",
             onClick: onRead,
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(KitGlyph, { name: "refresh", className: "workgraph-strip__refresh" }),
-              /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { children: activity2.state === "reading" ? "Reading\u2026" : "Read again" })
+              /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(KitGlyph, { name: "refresh", className: "workgraph-strip__refresh" }),
+              /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { children: activity2.state === "reading" ? "Reading\u2026" : "Read again" })
             ]
           }
         )
@@ -106930,8 +107910,8 @@ function ActivityStrip({
   ] });
 }
 function useMeasuredWidth4(ref) {
-  const [width, setWidth] = import_react125.default.useState(null);
-  import_react125.default.useLayoutEffect(() => {
+  const [width, setWidth] = import_react128.default.useState(null);
+  import_react128.default.useLayoutEffect(() => {
     const element2 = ref.current;
     if (!element2) return void 0;
     const apply = (next) => setWidth((current) => {
@@ -106956,6 +107936,9 @@ function startOfToday(now3) {
 }
 function WorkGraphPanel({
   runtimeControl,
+  updateWait,
+  observer,
+  disposition: disposition2,
   data,
   canManage,
   onRefresh,
@@ -106979,8 +107962,8 @@ function WorkGraphPanel({
   const [density, setDensity] = usePanelDensity("workgraph");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("workgraph");
   const finishedHeld = data.finishedHeld !== false;
-  const project = import_react125.default.useMemo(createWorkGraphProjection, []);
-  const projection = import_react125.default.useMemo(
+  const project = import_react128.default.useMemo(createWorkGraphProjection, []);
+  const projection = import_react128.default.useMemo(
     () => project({
       items: data.items,
       edges: data.edges,
@@ -107006,14 +107989,14 @@ function WorkGraphPanel({
     ]
   );
   const { model } = projection;
-  const measureRef = import_react125.default.useRef(null);
+  const measureRef = import_react128.default.useRef(null);
   const width = useMeasuredWidth4(measureRef);
-  const [filter, setFilterState] = import_react125.default.useState(workGraphFilterMemory);
-  const [filtersOpen, setFiltersOpen] = import_react125.default.useState(false);
-  const [cardSummary, setCardSummary] = import_react125.default.useState(false);
+  const [filter, setFilterState] = import_react128.default.useState(workGraphFilterMemory);
+  const [filtersOpen, setFiltersOpen] = import_react128.default.useState(false);
+  const [cardSummary, setCardSummary] = import_react128.default.useState(false);
   const filterCount = filter.statuses.length + filter.holders.length + filter.labels.length + filter.priorities.length;
-  const [outlinePage, setOutlinePage] = import_react125.default.useState(0);
-  const listRef = import_react125.default.useRef(null);
+  const [outlinePage, setOutlinePage] = import_react128.default.useState(0);
+  const listRef = import_react128.default.useRef(null);
   const firstRow = () => {
     const list5 = listRef.current?.parentElement;
     if (list5) list5.scrollTop = 0;
@@ -107030,10 +108013,11 @@ function WorkGraphPanel({
     workGraphFilterMemory = next;
     setFilterState(next);
   };
-  const [viewChoice, setViewChoice] = import_react125.default.useState(workGraphViewModeMemory);
-  const [cardOptions, setCardOptions] = import_react125.default.useState(workGraphCardMemory);
-  const cardBookmark = import_react125.default.useRef(null);
-  const browseGroup = import_react125.default.useRef(null);
+  const [viewChoice, setViewChoice] = import_react128.default.useState(workGraphViewModeMemory);
+  const [queueScope, setQueueScope] = import_react128.default.useState("current");
+  const [cardOptions, setCardOptions] = import_react128.default.useState(workGraphCardMemory);
+  const cardBookmark = import_react128.default.useRef(null);
+  const browseGroup = import_react128.default.useRef(null);
   const cardView = {
     options: cardOptions,
     bookmark: cardBookmark,
@@ -107044,14 +108028,14 @@ function WorkGraphPanel({
       setCardOptions(next);
     }
   };
-  const [selectedId, setSelectedId] = import_react125.default.useState(null);
-  const returnRow = import_react125.default.useRef(null);
-  const eventRow2 = import_react125.default.useRef(null);
+  const [selectedId, setSelectedId] = import_react128.default.useState(null);
+  const returnRow = import_react128.default.useRef(null);
+  const eventRow2 = import_react128.default.useRef(null);
   const closeOutlineDrawer = () => {
     returnRow.current = listRef.current?.querySelector('button[aria-current="true"]') ?? null;
     setSelectedId(null);
   };
-  import_react125.default.useLayoutEffect(() => {
+  import_react128.default.useLayoutEffect(() => {
     if (selectedId) return;
     const button = eventRow2.current?.isConnected ? eventRow2.current : returnRow.current;
     eventRow2.current = null;
@@ -107065,36 +108049,36 @@ function WorkGraphPanel({
   const keptId = viewChoice === "tree" ? null : selected;
   const countedFinished = data.finishedCounts?.total;
   const countedFailed = data.finishedCounts?.failed ?? 0;
-  const unheld = import_react125.default.useMemo(() => {
+  const unheld = import_react128.default.useMemo(() => {
     if (!finishedHeld) return countedFinished === void 0 ? null : { total: countedFinished, failed: countedFailed };
     if (!filter.showFinished && !filter.openedGoals.length && data.truncated && data.total != null && data.liveTotal != null && data.total > data.liveTotal) {
       return { total: data.total - data.liveTotal, failed: countedFailed };
     }
     return void 0;
   }, [finishedHeld, countedFinished, countedFailed, data.total, data.liveTotal, data.truncated, filter.showFinished, filter.openedGoals]);
-  const deferred = import_react125.default.useDeferredValue(filter);
+  const deferred = import_react128.default.useDeferredValue(filter);
   const applied = filter.text && deferred.text !== filter.text ? deferred : filter;
-  const filterWork2 = import_react125.default.useMemo(() => createWorkGraphFilter(model, directory), [model, directory]);
-  const shownView = import_react125.default.useMemo(
+  const filterWork2 = import_react128.default.useMemo(() => createWorkGraphFilter(model, directory), [model, directory]);
+  const shownView = import_react128.default.useMemo(
     () => filterWork2(applied, { keep: keptId ? [keptId] : [], unheld }),
     [filterWork2, applied, keptId, unheld]
   );
-  const viewMode = viewChoice ?? (width && preferWorkCards(model, shownView.matched) ? "cards" : workGraphDefaultView(width, shownView.inScope));
+  const viewMode = viewChoice ?? (data.operational === true ? "queue" : width && preferWorkCards(model, shownView.matched) ? "cards" : workGraphDefaultView(width, shownView.inScope));
   const measuring = viewChoice === null && width === null && typeof window !== "undefined";
   const showOutline = viewMode === "tree" && !measuring;
-  const blockers = import_react125.default.useMemo(
+  const blockers = import_react128.default.useMemo(
     () => showOutline ? workGraphBlockersOf(projection.items, projection.edges) : /* @__PURE__ */ new Map(),
     [showOutline, projection]
   );
-  import_react125.default.useLayoutEffect(() => {
+  import_react128.default.useLayoutEffect(() => {
     if (viewChoice === null && width && shownView.inScope > 0) setViewChoice(viewMode);
   }, [viewChoice, width, shownView.inScope, viewMode]);
   const setViewMode = (mode) => {
     workGraphViewModeMemory = mode;
     setViewChoice(mode);
   };
-  const [criticalChoice, setCriticalChoice] = import_react125.default.useState(workGraphCriticalPathMemory);
-  const reclaimable = import_react125.default.useMemo(() => {
+  const [criticalChoice, setCriticalChoice] = import_react128.default.useState(workGraphCriticalPathMemory);
+  const reclaimable = import_react128.default.useMemo(() => {
     let count5 = 0;
     for (const entry of model.items.values()) if (entry.ready && entry.status === "in_progress") count5++;
     return count5;
@@ -107105,19 +108089,19 @@ function WorkGraphPanel({
     workGraphCriticalPathMemory = on;
     setCriticalChoice(on);
   };
-  const [hiddenRelations, setHiddenRelationsState] = import_react125.default.useState(workGraphHiddenRelationsMemory);
+  const [hiddenRelations, setHiddenRelationsState] = import_react128.default.useState(workGraphHiddenRelationsMemory);
   const showRelation = (relation, shown) => {
     const next = shown ? hiddenRelations.filter((value) => value !== relation) : [...hiddenRelations.filter((value) => value !== relation), relation];
     workGraphHiddenRelationsMemory = next;
     setHiddenRelationsState(next);
   };
-  const [allLinks, setAllLinksState] = import_react125.default.useState(workGraphAllLinksMemory);
+  const [allLinks, setAllLinksState] = import_react128.default.useState(workGraphAllLinksMemory);
   const setAllLinks = (on) => {
     workGraphAllLinksMemory = on;
     setAllLinksState(on);
   };
-  const [activityOpen, setActivityOpen] = import_react125.default.useState(false);
-  const [focusChoice, setFocusChoice] = import_react125.default.useState(null);
+  const [activityOpen, setActivityOpen] = import_react128.default.useState(false);
+  const [focusChoice, setFocusChoice] = import_react128.default.useState(null);
   const focusId = focusChoice && model.items.has(focusChoice) ? focusChoice : null;
   const select = (itemId2) => {
     setSelectedId(itemId2);
@@ -107134,7 +108118,7 @@ function WorkGraphPanel({
     if (itemId2 !== null && drawerLayoutCoversMain(measureRef.current?.closest(".workgraph"))) select(null);
     setFocusChoice(itemId2);
   };
-  const [revealRequest, setRevealRequest] = import_react125.default.useState(null);
+  const [revealRequest, setRevealRequest] = import_react128.default.useState(null);
   const focusWorkItem = (itemId2) => {
     setViewMode("graph");
     setFocusChoice(null);
@@ -107142,58 +108126,59 @@ function WorkGraphPanel({
     setRevealRequest({ id: itemId2 });
   };
   useNavigationFocus("work-item", focusWorkItem);
-  const pane = import_react125.default.useId();
-  const toldKeep = import_react125.default.useRef(void 0);
-  import_react125.default.useEffect(() => {
+  const pane = import_react128.default.useId();
+  const toldKeep = import_react128.default.useRef(void 0);
+  import_react128.default.useEffect(() => {
     if (toldKeep.current === selectedId) return;
     toldKeep.current = selectedId;
     onKeepItem?.(selectedId, pane);
   }, [selectedId, onKeepItem, pane]);
   const loadedOnce = Boolean(data.capturedAt);
-  const openedHeld = import_react125.default.useMemo(
+  const openedHeld = import_react128.default.useMemo(
     () => filter.openedGoals.filter((id) => model.items.has(id)),
     [filter.openedGoals, model]
   );
-  import_react125.default.useEffect(() => {
+  import_react128.default.useEffect(() => {
     if (!loadedOnce || openedHeld.length === filter.openedGoals.length) return;
     setFilter({ ...filter, openedGoals: openedHeld });
   }, [loadedOnce, openedHeld, filter]);
-  const wantFinished = filter.showFinished || openedHeld.length > 0;
-  const wantFailures = filter.showFinished && filter.statuses.includes("failed");
-  const toldWantFinished = import_react125.default.useRef(null);
-  import_react125.default.useEffect(() => {
+  const queue = viewMode === "queue";
+  const wantFinished = queue ? queueScope === "history" : filter.showFinished || openedHeld.length > 0;
+  const wantFailures = !queue && filter.showFinished && filter.statuses.includes("failed");
+  const toldWantFinished = import_react128.default.useRef(null);
+  import_react128.default.useEffect(() => {
     const wish = wantFailures ? "failed" : wantFinished;
     if (toldWantFinished.current === wish) return;
     toldWantFinished.current = wish;
     onWantFinished?.(wantFinished, pane, wantFailures);
   }, [wantFinished, wantFailures, onWantFinished, pane]);
-  const hostCalls = import_react125.default.useRef({ onWantFinished, onKeepItem });
+  const hostCalls = import_react128.default.useRef({ onWantFinished, onKeepItem });
   hostCalls.current = { onWantFinished, onKeepItem };
-  import_react125.default.useEffect(() => () => {
+  import_react128.default.useEffect(() => () => {
     hostCalls.current.onWantFinished?.(false, pane);
     hostCalls.current.onKeepItem?.(null, pane);
   }, [pane]);
   const unreadable = data.unreadableItemIds;
-  import_react125.default.useEffect(() => {
+  import_react128.default.useEffect(() => {
     if (selectedId && unreadable?.includes(selectedId)) setSelectedId(null);
   }, [selectedId, unreadable]);
   const activity2 = data.activity ?? HOST_READ_ACTIVITY;
   const readActivity = data.activity && onReadActivity ? onReadActivity : void 0;
-  import_react125.default.useEffect(() => {
+  import_react128.default.useEffect(() => {
     if (!selected || !readActivity || activity2.state === "reading") return;
     if (activity2.readAt !== null && Date.now() - activity2.readAt < WORKGRAPH_ACTIVITY_FRESH_MS) return;
     readActivity();
   }, [selected]);
   const visibleSet = shownView.shown;
   const contextSet = shownView.context;
-  const openedGoals = import_react125.default.useMemo(() => new Set(filter.openedGoals), [filter.openedGoals]);
+  const openedGoals = import_react128.default.useMemo(() => new Set(filter.openedGoals), [filter.openedGoals]);
   const narrowed = workGraphFilterNarrows(filter);
-  const unfoldedGoals = import_react125.default.useMemo(
+  const unfoldedGoals = import_react128.default.useMemo(
     () => narrowed ? new Set(model.frames.map((frame2) => frame2.id)) : openedGoals,
     [narrowed, model, openedGoals]
   );
-  const frameById = import_react125.default.useMemo(() => new Map(model.frames.map((frame2) => [frame2.id, frame2])), [model]);
-  const { pages, sections, otherTotal, goalTotal } = import_react125.default.useMemo(() => {
+  const frameById = import_react128.default.useMemo(() => new Map(model.frames.map((frame2) => [frame2.id, frame2])), [model]);
+  const { pages, sections, otherTotal, goalTotal } = import_react128.default.useMemo(() => {
     if (!showOutline) return { pages: [], sections: [], otherTotal: 0, goalTotal: 0 };
     const rows2 = workGraphOutlineRows(model, { shown: visibleSet, context: contextSet }).map((row) => ({
       item: model.items.get(row.id).item,
@@ -107236,8 +108221,8 @@ function WorkGraphPanel({
     setOutlinePage(page);
     firstRow();
   };
-  const [jumpToGoal, setJumpToGoal] = import_react125.default.useState(null);
-  import_react125.default.useLayoutEffect(() => {
+  const [jumpToGoal, setJumpToGoal] = import_react128.default.useState(null);
+  import_react128.default.useLayoutEffect(() => {
     if (!jumpToGoal) return;
     const buttons = listRef.current?.querySelectorAll(".workgraph-goal__open");
     const goal = Array.from(buttons ?? []).find((button) => button.dataset.testid === "workgraph-goal-open:" + jumpToGoal);
@@ -107245,7 +108230,7 @@ function WorkGraphPanel({
     goal?.scrollIntoView?.({ block: "start" });
     setJumpToGoal(null);
   }, [jumpToGoal]);
-  import_react125.default.useLayoutEffect(() => {
+  import_react128.default.useLayoutEffect(() => {
     if (!selected || !showOutline) return;
     const contains = (page) => page.groups.some((group) => group.root.itemId === selected || group.children.some((row) => row.itemId === selected));
     if (currentPage && contains(currentPage)) return;
@@ -107268,9 +108253,9 @@ function WorkGraphPanel({
     counts.completed + counts.cancelled + counts.failed,
     onlyOpen ? 0 : (data.finishedCounts?.failed ?? 0) - counts.failed
   );
-  const moreFocused = import_react125.default.useRef(false);
+  const moreFocused = import_react128.default.useRef(false);
   const canLoadMore = Boolean(ledgerNotice && data.more && !data.moved && onReadMore);
-  import_react125.default.useLayoutEffect(() => {
+  import_react128.default.useLayoutEffect(() => {
     if (canLoadMore || !moreFocused.current) return;
     moreFocused.current = false;
     if (document.activeElement === document.body) {
@@ -107284,9 +108269,9 @@ function WorkGraphPanel({
     showTechnicalIds
   };
   if (data.unavailable) {
-    return /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(PanelShell, { ...shellProps, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(PanelHeader, { className: "workgraph__head", title: "WorkGraph", scope: runtimeControl || void 0 }),
-      /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(PanelBody, { children: /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(PanelShell, { ...shellProps, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(PanelHeader, { className: "workgraph__head", title: "WorkGraph", scope: runtimeControl || void 0 }),
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(PanelBody, { children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
         EmptyState,
         {
           kind: "not-configured",
@@ -107322,7 +108307,7 @@ function WorkGraphPanel({
   const partialTotal = data.truncated && reported != null && reported > ledgerTotal ? reported : null;
   const ledgerHasItems = model.items.size > 0 || finishedTotal > 0 || loaded2 && !finishedFigures.known;
   const finishedPending = wantFinished && !finishedHeld;
-  const showFigures = !data.denied && !loading && ledgerHasItems;
+  const showFigures = !queue && !data.denied && !loading && ledgerHasItems;
   const nothingShown = shownView.shown.size === 0;
   const showsItems = !data.denied && !loading && model.items.size > 0 && !nothingShown;
   const bindingsOf = (itemId2) => model.items.get(itemId2)?.bindings ?? [];
@@ -107350,9 +108335,9 @@ function WorkGraphPanel({
     const itemId2 = binding.work_ref?.item_id;
     if (!itemId2) return void 0;
     const title = titleOf(itemId2);
-    return title || /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(TechnicalId, { value: itemId2, label: "Work item ID" });
+    return title || /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(TechnicalId, { value: itemId2, label: "Work item ID" });
   };
-  const attentionList = (bindings) => /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+  const attentionList = (bindings) => /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
     WorkGraphAgents,
     {
       className: "workgraph__attention",
@@ -107363,7 +108348,7 @@ function WorkGraphPanel({
       subjectOf: bindingSubject
     }
   );
-  const activityList = /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+  const activityList = /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
     WorkGraphActivityList,
     {
       events: data.events,
@@ -107376,20 +108361,20 @@ function WorkGraphPanel({
     }
   );
   const activityUnread = activityOffer(activity2, readActivity);
-  const activityBody = activityUnread ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("p", { className: "workgraph__activity-offer", children: activityUnread }) : /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(import_jsx_runtime149.Fragment, { children: [
-    activity2.state === "failed" ? /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("p", { className: "workgraph-history__warning", role: "status", children: [
+  const activityBody = activityUnread ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("p", { className: "workgraph__activity-offer", children: activityUnread }) : /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(import_jsx_runtime152.Fragment, { children: [
+    activity2.state === "failed" ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("p", { className: "workgraph-history__warning", role: "status", children: [
       "Refresh failed. Showing activity from the last successful read",
-      activity2.readAt !== null ? /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(import_jsx_runtime149.Fragment, { children: [
+      activity2.readAt !== null ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(import_jsx_runtime152.Fragment, { children: [
         " \xB7 ",
-        /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(RelativeTime, { value: new Date(activity2.readAt).toISOString() })
+        /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(RelativeTime, { value: new Date(activity2.readAt).toISOString() })
       ] }) : null
     ] }) : null,
-    data.events.length && activity2.cut ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("p", { className: "workgraph__activity-note", children: "The most recent events may be missing." }) : null,
-    data.events.length ? activityList : /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(EmptyState, { inline: true, title: noActivityText(activity2) })
+    data.events.length && activity2.cut ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("p", { className: "workgraph__activity-note", children: "The most recent events may be missing." }) : null,
+    data.events.length ? activityList : /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(EmptyState, { inline: true, title: noActivityText(activity2) })
   ] });
   let content3;
   if (data.denied) {
-    content3 = /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+    content3 = /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
       EmptyState,
       {
         kind: "no-access",
@@ -107399,9 +108384,9 @@ function WorkGraphPanel({
       }
     );
   } else if (loading) {
-    content3 = viewChoice === "graph" ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(LoadingState, { variant: "graph", label: "Loading work items" }) : /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(LoadingState, { variant: "cards", rows: 3, label: "Loading work items" });
+    content3 = viewChoice === "graph" ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(LoadingState, { variant: "graph", label: "Loading work items" }) : /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(LoadingState, { variant: "cards", rows: 3, label: "Loading work items" });
   } else if (!loaded2 && data.error && model.items.size === 0) {
-    content3 = /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+    content3 = /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
       EmptyState,
       {
         kind: "error",
@@ -107411,8 +108396,8 @@ function WorkGraphPanel({
       }
     );
   } else if (!ledgerHasItems) {
-    content3 = /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(import_jsx_runtime149.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+    content3 = /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(import_jsx_runtime152.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
         EmptyState,
         {
           illustration: "work",
@@ -107421,34 +108406,48 @@ function WorkGraphPanel({
           testId: "workgraph-empty"
         }
       ),
-      data.attention.length ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(PanelSection, { label: /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { title: "Attention bindings", children: "Agents on goals" }), count: data.attention.length, children: attentionList(data.attention) }) : null
+      data.attention.length ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(PanelSection, { label: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { title: "Attention bindings", children: "Agents on goals" }), count: data.attention.length, children: attentionList(data.attention) }) : null
     ] });
+  } else if (queue) {
+    content3 = /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+      WorkGraphQueue,
+      {
+        data,
+        observer,
+        scope: queueScope,
+        onScope: setQueueScope,
+        onReadActivity: readActivity,
+        updateWait: canManage && observer && data.supportsWaitNote === true ? updateWait : void 0,
+        onRefresh,
+        disposition: canManage && data.supportsDisposition === true ? disposition2 : void 0
+      }
+    );
   } else if (nothingShown && finishedPending) {
-    content3 = /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(LoadingState, { variant: "cards", rows: 3, label: "Reading finished items" });
+    content3 = /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(LoadingState, { variant: "cards", rows: 3, label: "Reading finished items" });
   } else if (nothingShown) {
-    content3 = narrowed ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+    content3 = narrowed ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
       EmptyState,
       {
         kind: "filtered",
         illustration: "search",
         testId: "workgraph-nothing-shown",
         title: ledgerNotice ? "No loaded items match these filters" : "No work items match these filters",
-        action: /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(Button, { size: "sm", onClick: () => setFilter(workGraphFilterCleared(filter)), children: "Clear filters" })
+        action: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(Button, { size: "sm", onClick: () => setFilter(workGraphFilterCleared(filter)), children: "Clear filters" })
       }
-    ) : /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+    ) : /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
       EmptyState,
       {
         illustration: "work",
         testId: "workgraph-nothing-shown",
         title: "No open work",
         body: shownView.hidden.total > 0 ? "Every item here is finished: ".concat(plural(shownView.hidden.total, "finished item"), " hidden.") : "Finished items are hidden.",
-        action: /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(Button, { size: "sm", onClick: () => setFilter(workGraphFilterShowFinished(filter, true)), children: "Show finished items" })
+        action: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(Button, { size: "sm", onClick: () => setFilter(workGraphFilterShowFinished(filter, true)), children: "Show finished items" })
       }
     );
   } else if (measuring) {
     content3 = null;
   } else if (viewMode !== "tree") {
-    content3 = /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+    content3 = /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
       WorkGraphGraphView,
       {
         items: data.items,
@@ -107493,7 +108492,7 @@ function WorkGraphPanel({
         cacheKey: "panel",
         hiddenRelations,
         revealRequest: revealRequest && revealRequest.id === selected ? revealRequest : null,
-        footer: /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+        footer: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
           ActivityStrip,
           {
             events: data.events,
@@ -107518,10 +108517,10 @@ function WorkGraphPanel({
     );
   } else {
     const openItem = (itemId2) => select(selected === itemId2 ? null : itemId2);
-    const outlineList = /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("div", { className: "workgraph__outline", ref: listRef, children: [
-      goals.length ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("div", { className: "workgraph__goals", children: goals.map((group) => {
+    const outlineList = /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "workgraph__outline", ref: listRef, children: [
+      goals.length ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "workgraph__goals", children: goals.map((group) => {
         const goalId = group.root.itemId;
-        return /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+        return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
           GoalCard,
           {
             group,
@@ -107542,7 +108541,7 @@ function WorkGraphPanel({
           goalId
         );
       }) }) : null,
-      looseItems.length ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(PanelSection, { label: goalTotal ? "Other work" : "Work items", count: otherCount, testId: "workgraph-other", children: /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(RowList, { children: looseItems.map((group) => /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+      looseItems.length ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(PanelSection, { label: goalTotal ? "Other work" : "Work items", count: otherCount, testId: "workgraph-other", children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(RowList, { children: looseItems.map((group) => /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
         ItemRow2,
         {
           row: group.root,
@@ -107560,14 +108559,14 @@ function WorkGraphPanel({
         },
         group.root.itemId
       )) }) }) : null,
-      otherAttention.length ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(PanelSection, { label: /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { title: "Attention bindings", children: "Agents on other goals" }), count: otherAttention.length, children: attentionList(otherAttention) }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+      otherAttention.length ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(PanelSection, { label: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { title: "Attention bindings", children: "Agents on other goals" }), count: otherAttention.length, children: attentionList(otherAttention) }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
         PanelSection,
         {
           label: "Activity",
           count: activityUnread ? null : data.events.length || null,
           className: "workgraph__activity",
-          action: !activityUnread && readActivity ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+          action: !activityUnread && readActivity ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
             Button,
             {
               size: "sm",
@@ -107582,12 +108581,12 @@ function WorkGraphPanel({
         }
       )
     ] });
-    content3 = /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+    content3 = /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
       DrawerLayout,
       {
         className: "workgraph__split",
         main: outlineList,
-        drawer: selected ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+        drawer: selected ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
           WorkGraphItemDrawer,
           {
             model,
@@ -107614,10 +108613,10 @@ function WorkGraphPanel({
   }
   const summary = data.denied ? [] : loading ? [{ key: "loading", text: "Loading work items", announce: false }] : [
     { key: "items", text: partialTotal ? "".concat(ledgerTotal.toLocaleString(), " of ").concat(plural(partialTotal, "item")) : finishedFigures.known ? plural(ledgerTotal, "item") : plural(liveCount, "open item") },
-    counts.inProgress ? { key: "in-progress", text: "".concat(counts.inProgress.toLocaleString(), " in progress"), tone: "live" } : null,
+    !queue && counts.inProgress ? { key: "in-progress", text: "".concat(counts.inProgress.toLocaleString(), " in progress"), tone: "live" } : null,
     counts.blocked ? { key: "blocked", text: "".concat(counts.blocked.toLocaleString(), " blocked"), tone: "warn" } : null,
     finishedFigures.failed ? { key: "failed", text: "".concat(finishedFigures.failed.toLocaleString(), " failed"), tone: "crit" } : null,
-    counts.ready ? { key: "ready", text: "".concat(counts.ready.toLocaleString(), " ready"), tone: "ok" } : null,
+    !queue && counts.ready ? { key: "ready", text: "".concat(counts.ready.toLocaleString(), " ready"), tone: "ok" } : null,
     // A single independent item does not explain how far the work is from done.
     width && width < 480 && chainLength >= 2 ? { key: "to-finish", text: plural(chainLength, "linked step") } : null
   ];
@@ -107683,7 +108682,7 @@ function WorkGraphPanel({
       });
     }
   }
-  const showFilters = !data.denied && !loading && ledgerHasItems;
+  const showFilters = !queue && !data.denied && !loading && ledgerHasItems;
   const facetMenu = (kind, word2, facets, chosen) => {
     const options = new Map(facets.map((facet) => [facet.id, facet]));
     for (const id of chosen) {
@@ -107695,7 +108694,7 @@ function WorkGraphPanel({
     const caption = !chosen.length ? word2 : "".concat(word2, ": ").concat(options.get(chosen[0])?.label ?? chosen[0]).concat(chosen.length > 1 ? " +".concat(chosen.length - 1) : "");
     const trigger = cx("cc-filter-chip", "workgraph__facet", chosen.length > 0 && "is-pressed");
     if (listed2.length > 12 && kind !== "priority") {
-      return /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
         SearchPicker,
         {
           noun: kind,
@@ -107724,7 +108723,7 @@ function WorkGraphPanel({
         }
       );
     }
-    return /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
       OverflowMenu,
       {
         label: "Filter by ".concat(word2.toLowerCase()),
@@ -107733,16 +108732,16 @@ function WorkGraphPanel({
         items: listed2.map((facet) => ({
           kind: "checkbox",
           id: "".concat(kind, ":").concat(facet.id),
-          label: /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("span", { className: "workgraph__facet-entry", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "workgraph__facet-name", children: facet.label }),
-            /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "cc-count", children: facet.count })
+          label: /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "workgraph__facet-entry", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "workgraph__facet-name", children: facet.label }),
+            /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "cc-count", children: facet.count })
           ] }),
           textValue: facet.label,
           checked: chosen.includes(facet.id),
           onChange: (on) => setFilter(workGraphFilterToggle(filter, key, facet.id, on)),
           testId: "workgraph-filter-".concat(kind, ":").concat(facet.id === WORKGRAPH_NOBODY ? "unassigned" : facet.id)
         })),
-        renderTrigger: (props) => /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(
+        renderTrigger: (props) => /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
           "button",
           {
             type: "button",
@@ -107750,8 +108749,8 @@ function WorkGraphPanel({
             className: trigger,
             "data-testid": "workgraph-filter-".concat(kind),
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "cc-filter-chip__label", children: caption }),
-              /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(KitGlyph, { name: "chevron", className: "cc-filter-chip__glyph" })
+              /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "cc-filter-chip__label", children: caption }),
+              /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(KitGlyph, { name: "chevron", className: "cc-filter-chip__glyph" })
             ]
           }
         )
@@ -107781,7 +108780,7 @@ function WorkGraphPanel({
     };
   };
   const failureFilter = statusControl("failed");
-  const failures = finishedFigures.failed > 0 ? /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(
+  const failures = finishedFigures.failed > 0 ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
     "button",
     {
       type: "button",
@@ -107796,8 +108795,8 @@ function WorkGraphPanel({
       ]
     }
   ) : null;
-  return /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(PanelShell, { ...shellProps, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(PanelShell, { ...shellProps, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
       PanelHeader,
       {
         className: "workgraph__head",
@@ -107815,6 +108814,11 @@ function WorkGraphPanel({
           ariaLabel: "WorkGraph view mode",
           value: viewMode,
           onChange: (mode) => {
+            if (mode === "queue" && !queue) {
+              select(null);
+              setFocusChoice(null);
+              setQueueScope("current");
+            }
             if (mode === "cards") {
               if (viewMode === "graph" && browseGroup.current?.()) return;
               setFocusChoice(null);
@@ -107826,10 +108830,11 @@ function WorkGraphPanel({
             // stay the accessible name and the tooltip.
             { id: "graph", label: "Graph", glyph: "graph", ariaLabel: "Graph", testId: "workgraph-view-toggle:graph" },
             { id: "cards", label: "Cards", glyph: "cards", ariaLabel: "Cards", testId: "workgraph-view-toggle:cards" },
-            { id: "tree", label: "Outline", glyph: "tree", ariaLabel: "Outline", testId: "workgraph-view-toggle:tree" }
+            { id: "tree", label: "Outline", glyph: "tree", ariaLabel: "Outline", testId: "workgraph-view-toggle:tree" },
+            { id: "queue", label: "Queue", glyph: "list", ariaLabel: "Queue", testId: "workgraph-view-toggle:queue" }
           ]
         },
-        tools: /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+        tools: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
           IconButton,
           {
             label: "Refresh work items",
@@ -107864,15 +108869,15 @@ function WorkGraphPanel({
         }
       }
     ),
-    showFigures && (viewMode !== "cards" || cardSummary) ? /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(GlanceStrip, { ariaLabel: "Work at a glance", testId: "workgraph-glance", className: "workgraph__glance", children: [
-      finishedHeld && !hiddenHistory ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+    showFigures && (viewMode !== "cards" || cardSummary) ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(GlanceStrip, { ariaLabel: "Work at a glance", testId: "workgraph-glance", className: "workgraph__glance", children: [
+      finishedHeld && !hiddenHistory ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
         FigureTile,
         {
           hero: true,
           label: "Done",
           value: counts.completed,
           of: ledgerTotal,
-          meter: /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+          meter: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
             ProgressRing,
             {
               done: counts.completed,
@@ -107882,23 +108887,23 @@ function WorkGraphPanel({
               size: 24
             }
           ),
-          foot: failures ? /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("span", { className: "workgraph__ended", children: [
+          foot: failures ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "workgraph__ended", children: [
             failures,
-            doneTodayLabel && /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { children: doneTodayLabel })
+            doneTodayLabel && /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { children: doneTodayLabel })
           ] }) : doneTodayLabel ?? "none today",
           testId: "workgraph-glance:done"
         }
       ) : finishedFigures.known ? (
         // The finished rows are not held: the runtime says how many items
         // finished and how many of those failed, not how each one ended.
-        /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
           FigureTile,
           {
             hero: true,
             label: "Finished",
             value: finishedTotal,
             of: ledgerTotal,
-            meter: /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+            meter: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
               ProgressRing,
               {
                 done: finishedTotal - finishedFigures.failed,
@@ -107908,13 +108913,13 @@ function WorkGraphPanel({
                 size: 24
               }
             ),
-            foot: failures ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "workgraph__ended", children: failures }) : "none failed",
+            foot: failures ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "workgraph__ended", children: failures }) : "none failed",
             testId: "workgraph-glance:done"
           }
         )
       ) : (
         // The runtime did not count the finished items: the open ones lead.
-        /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
           FigureTile,
           {
             hero: true,
@@ -107925,7 +108930,7 @@ function WorkGraphPanel({
           }
         )
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
         FigureTile,
         {
           label: "In progress",
@@ -107937,7 +108942,7 @@ function WorkGraphPanel({
           testId: "workgraph-glance:in_progress"
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
         FigureTile,
         {
           label: "Blocked",
@@ -107948,7 +108953,7 @@ function WorkGraphPanel({
           testId: "workgraph-glance:blocked"
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
         FigureTile,
         {
           label: "Ready",
@@ -107960,13 +108965,13 @@ function WorkGraphPanel({
           testId: "workgraph-glance:ready"
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
         FigureTile,
         {
           label: "Longest chain",
           value: chainLength,
           unit: chainLength === 1 ? "step" : "steps",
-          foot: chainLength < 2 ? chainLength ? "no dependency chain" : "no steps left" : /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+          foot: chainLength < 2 ? chainLength ? "no dependency chain" : "no steps left" : /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
             Button,
             {
               size: "sm",
@@ -107977,11 +108982,11 @@ function WorkGraphPanel({
               "data-testid": "workgraph-critical-path",
               disabled: viewMode !== "graph" && nothingShown,
               onClick: viewMode !== "graph" ? showPath : () => setHighlightCriticalPath(!highlightCriticalPath),
-              children: viewMode !== "graph" ? /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(import_jsx_runtime149.Fragment, { children: [
-                /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(KitGlyph, { name: "graph" }),
+              children: viewMode !== "graph" ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(import_jsx_runtime152.Fragment, { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(KitGlyph, { name: "graph" }),
                 " View path"
-              ] }) : /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(import_jsx_runtime149.Fragment, { children: [
-                highlightCriticalPath ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(KitGlyph, { name: "check" }) : null,
+              ] }) : /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(import_jsx_runtime152.Fragment, { children: [
+                highlightCriticalPath ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(KitGlyph, { name: "check" }) : null,
                 " Critical path"
               ] })
             }
@@ -107990,13 +108995,13 @@ function WorkGraphPanel({
         }
       )
     ] }) : null,
-    ledgerNotice ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+    ledgerNotice ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
       Notice,
       {
         tone: "warn",
         flush: true,
         testId: "workgraph-truncated",
-        action: canLoadMore ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+        action: canLoadMore ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
           Button,
           {
             size: "sm",
@@ -108016,14 +109021,14 @@ function WorkGraphPanel({
         children: ledgerNotice
       }
     ) : null,
-    showFilters ? /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("div", { className: "workgraph__filters", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(
+    showFilters ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "workgraph__filters", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
         FilterBar,
         {
           testId: "workgraph-filters",
           ariaLabel: "Filter work items",
           className: cx("workgraph__filterbar", filtersOpen && "is-expanded"),
-          afterSearch: /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(
+          afterSearch: /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
             Button,
             {
               size: "sm",
@@ -108032,9 +109037,9 @@ function WorkGraphPanel({
               "data-testid": "workgraph-refine",
               onClick: () => setFiltersOpen((open) => !open),
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(KitGlyph, { name: "filter" }),
+                /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(KitGlyph, { name: "filter" }),
                 "Filters",
-                filterCount ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "cc-count", children: filterCount }) : null
+                filterCount ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "cc-count", children: filterCount }) : null
               ]
             }
           ),
@@ -108067,10 +109072,10 @@ function WorkGraphPanel({
           ]
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("div", { className: cx("workgraph__scope", narrowed && "is-filtered"), children: [
-        viewMode === "tree" && range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("div", { className: "workgraph__pages", "data-testid": "workgraph-outline-pages", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(RangePager, { label: "outline rows", range, onChange: changeOutlinePage }),
-          goalTotal > 1 ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: cx("workgraph__scope", narrowed && "is-filtered"), children: [
+        viewMode === "tree" && range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "workgraph__pages", "data-testid": "workgraph-outline-pages", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(RangePager, { label: "outline rows", range, onChange: changeOutlinePage }),
+          goalTotal > 1 ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
             SearchPicker,
             {
               noun: "goal",
@@ -108101,15 +109106,15 @@ function WorkGraphPanel({
             }
           ) : null
         ] }) : null,
-        /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("span", { className: "workgraph__scope-text", "data-testid": "workgraph-scope", "aria-live": "polite", "aria-busy": applied !== filter || void 0, children: finishedPending && filter.showFinished ? "".concat(plural(shownView.inScope, "open item"), " \xB7 reading finished items\u2026") : workGraphScopeText(shownView, applied, Boolean(data.truncated)) }),
-        viewMode !== "tree" && !narrowed && !filter.showFinished && !filter.openedGoals.length && shownView.hidden.total > 0 && !shownView.hidden.unknown ? /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)("span", { className: "workgraph__scope-short", "aria-hidden": "true", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "workgraph__scope-text", "data-testid": "workgraph-scope", "aria-live": "polite", "aria-busy": applied !== filter || void 0, children: finishedPending && filter.showFinished ? "".concat(plural(shownView.inScope, "open item"), " \xB7 reading finished items\u2026") : workGraphScopeText(shownView, applied, Boolean(data.truncated)) }),
+        viewMode !== "tree" && !narrowed && !filter.showFinished && !filter.openedGoals.length && shownView.hidden.total > 0 && !shownView.hidden.unknown ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "workgraph__scope-short", "aria-hidden": "true", children: [
           shownView.inScope.toLocaleString(),
           " open \xB7 ",
           shownView.hidden.total.toLocaleString(),
           " hidden",
           shownView.hidden.failed ? " (".concat(shownView.hidden.failed.toLocaleString(), " failed)") : ""
         ] }) : null,
-        viewMode === "cards" && !cardSummary && !filter.showFinished && failures ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+        viewMode === "cards" && !cardSummary && !filter.showFinished && failures ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
           Button,
           {
             size: "sm",
@@ -108123,7 +109128,7 @@ function WorkGraphPanel({
             children: "View failed"
           }
         ) : null,
-        shownView.finished > 0 || shownView.hidden.unknown || filter.showFinished ? /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+        shownView.finished > 0 || shownView.hidden.unknown || filter.showFinished ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
           Button,
           {
             size: "sm",
@@ -108137,7 +109142,7 @@ function WorkGraphPanel({
         ) : null
       ] })
     ] }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime149.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
       StatusRow,
       {
         mode: "toast",
@@ -108147,21 +109152,21 @@ function WorkGraphPanel({
         onRetry: onRefresh
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime149.jsxs)(
+    /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
       PanelBody,
       {
         className: cx(
           "workgraph__body",
           // The Graph, and the Outline beside its drawer, fill the body and
           // scroll inside it.
-          showsItems && viewMode !== "tree" && "is-graph",
+          showsItems && !queue && viewMode !== "tree" && "is-graph",
           showsItems && viewMode === "tree" && "is-split",
           // A state on its own (no access, failed, nothing yet, nothing
           // shown) sits mid-pane.
-          (data.denied || !loading && model.items.size === 0 && (ledgerHasItems || data.attention.length === 0) || !loading && model.items.size > 0 && nothingShown) && "is-state"
+          (data.denied || !queue && !loading && model.items.size === 0 && (ledgerHasItems || data.attention.length === 0) || !queue && !loading && model.items.size > 0 && nothingShown) && "is-state"
         ),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime149.jsx)("div", { ref: measureRef, className: "workgraph__measure", "aria-hidden": "true" }),
+          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { ref: measureRef, className: "workgraph__measure", "aria-hidden": "true" }),
           content3
         ]
       }
@@ -108170,7 +109175,7 @@ function WorkGraphPanel({
 }
 
 // src/panels/RoutingPanel.tsx
-var import_react126 = __toESM(require("react"));
+var import_react129 = __toESM(require("react"));
 
 // src/panels/routing-model.ts
 var FOLD_ROUTES_OVER = 5;
@@ -108416,7 +109421,7 @@ function failureSentence(view, recipientName) {
 }
 
 // src/panels/RoutingPanel.tsx
-var import_jsx_runtime150 = require("react/jsx-runtime");
+var import_jsx_runtime153 = require("react/jsx-runtime");
 var ROUTE_PAGE_SIZE = 24;
 var DELIVERY_PAGE_SIZE = 12;
 function routeSections(groups, expanded, filtering) {
@@ -108450,60 +109455,60 @@ function routeKeysTitle(route) {
 }
 function DeliveryTime({ view, title }) {
   if (!view.at) return null;
-  if (view.clock === "epoch") return /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(RelativeTime, { value: view.at, title, className: "routing-flow__time" });
-  return /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "cc-time routing-flow__time", title: title ?? "Time since the runtime started", children: runtimeOffsetWords(view.at) });
+  if (view.clock === "epoch") return /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(RelativeTime, { value: view.at, title, className: "routing-flow__time" });
+  return /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "cc-time routing-flow__time", title: title ?? "Time since the runtime started", children: runtimeOffsetWords(view.at) });
 }
 function deliveryTimeWords(view) {
   if (!view.at) return "";
   return view.clock === "epoch" ? formatAbsoluteTime(view.at) : runtimeOffsetWords(view.at);
 }
 function ChannelMark({ active }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("svg", { className: cx("routing-flow__channel-mark", active && "is-active"), viewBox: "0 0 12 12", width: "12", height: "12", "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("rect", { x: "1.6", y: "1.6", width: "8.8", height: "8.8", rx: "1" }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("svg", { className: cx("routing-flow__channel-mark", active && "is-active"), viewBox: "0 0 12 12", width: "12", height: "12", "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("rect", { x: "1.6", y: "1.6", width: "8.8", height: "8.8", rx: "1" }) });
 }
 function RecipientMark({ kind }) {
   if (kind === "email" || kind === "phone") {
-    return /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("svg", { className: "routing-flow__recipient-mark", viewBox: "0 0 16 16", width: "16", height: "16", "aria-hidden": "true", focusable: "false", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("circle", { cx: "8", cy: "8", r: "5.5", className: "routing-flow__mark-ring" }),
-      /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("circle", { cx: "8", cy: "8", r: "2", className: "routing-flow__mark-dot" })
+    return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("svg", { className: "routing-flow__recipient-mark", viewBox: "0 0 16 16", width: "16", height: "16", "aria-hidden": "true", focusable: "false", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("circle", { cx: "8", cy: "8", r: "5.5", className: "routing-flow__mark-ring" }),
+      /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("circle", { cx: "8", cy: "8", r: "2", className: "routing-flow__mark-dot" })
     ] });
   }
   if (kind === "url") {
-    return /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("svg", { className: "routing-flow__recipient-mark", viewBox: "0 0 16 16", width: "16", height: "16", "aria-hidden": "true", focusable: "false", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("circle", { cx: "8", cy: "8", r: "6.5", className: "routing-flow__mark-ring routing-flow__mark-ring--dashed" }),
-      /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("circle", { cx: "8", cy: "8", r: "3.5", className: "routing-flow__mark-dot" })
+    return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("svg", { className: "routing-flow__recipient-mark", viewBox: "0 0 16 16", width: "16", height: "16", "aria-hidden": "true", focusable: "false", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("circle", { cx: "8", cy: "8", r: "6.5", className: "routing-flow__mark-ring routing-flow__mark-ring--dashed" }),
+      /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("circle", { cx: "8", cy: "8", r: "3.5", className: "routing-flow__mark-dot" })
     ] });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("svg", { className: "routing-flow__recipient-mark", viewBox: "0 0 16 16", width: "16", height: "16", "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("circle", { cx: "8", cy: "8", r: "4", className: "routing-flow__mark-dot" }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("svg", { className: "routing-flow__recipient-mark", viewBox: "0 0 16 16", width: "16", height: "16", "aria-hidden": "true", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("circle", { cx: "8", cy: "8", r: "4", className: "routing-flow__mark-dot" }) });
 }
 function RecipientName({ view, link: link3, prefix }) {
   const nameOf = useRecipientName();
   const recipient = view.route.recipient;
-  const hidden = prefix ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "cc-visually-hidden", children: prefix }) : null;
+  const hidden = prefix ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "cc-visually-hidden", children: prefix }) : null;
   if (view.recipientKind === "agent") {
-    return /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("span", { className: "routing-flow__agent-wrap", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(AgentAvatar, { name: nameOf(view), size: 22 }),
+    return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { className: "routing-flow__agent-wrap", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(AgentAvatar, { name: nameOf(view), size: 22 }),
       hidden,
-      /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(AgentName, { id: recipient, link: link3, className: "routing-flow__agent" })
+      /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(AgentName, { id: recipient, link: link3, className: "routing-flow__agent" })
     ] });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("span", { className: "routing-flow__address", title: recipient, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(RecipientMark, { kind: view.recipientKind }),
+  return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { className: "routing-flow__address", title: recipient, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(RecipientMark, { kind: view.recipientKind }),
     hidden,
-    /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "routing-flow__address-text", children: recipient })
+    /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "routing-flow__address-text", children: recipient })
   ] });
 }
 function useRecipientName() {
   const directory = useAgentDirectory();
-  return import_react126.default.useCallback(
+  return import_react129.default.useCallback(
     (view) => view.recipientKind === "agent" ? agentDisplayName(view.route.recipient, directory) || view.route.recipient : view.route.recipient,
     [directory]
   );
 }
 function Connector({ failing, chevron, className }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("span", { className: cx("routing-flow__edge", failing && "is-failing", className), "aria-hidden": "true", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "routing-flow__edge-line" }),
-    failing ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(StatusMark, { tone: "crit", className: "routing-flow__edge-mark" }) : null,
-    chevron ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("svg", { className: "routing-flow__edge-head", viewBox: "0 0 8 10", width: "8", height: "10", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("path", { d: "M1.5 1.5 6 5 1.5 8.5" }) }) : null
+  return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { className: cx("routing-flow__edge", failing && "is-failing", className), "aria-hidden": "true", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "routing-flow__edge-line" }),
+    failing ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(StatusMark, { tone: "crit", className: "routing-flow__edge-mark" }) : null,
+    chevron ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("svg", { className: "routing-flow__edge-head", viewBox: "0 0 8 10", width: "8", height: "10", focusable: "false", children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("path", { d: "M1.5 1.5 6 5 1.5 8.5" }) }) : null
   ] });
 }
 function stripItems(deliveries, recipientName) {
@@ -108533,7 +109538,7 @@ function DeliveryStrip({
   matched
 }) {
   if (!deliveries.length) {
-    return /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "routing-flow__dots routing-flow__dots--empty", "data-testid": testId, children: "No deliveries yet" });
+    return /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "routing-flow__dots routing-flow__dots--empty", "data-testid": testId, children: "No deliveries yet" });
   }
   const shown = Math.min(deliveries.length, STRIP_DELIVERIES);
   const delivered = deliveries.slice(0, shown).filter((delivery) => delivery.outcome === "delivered").length;
@@ -108544,7 +109549,7 @@ function DeliveryStrip({
     failed ? "".concat(failed, " failed") : null,
     matched ? "matched by recipient" : null
   );
-  return /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
     DotStrip,
     {
       className: "routing-flow__dots",
@@ -108562,12 +109567,12 @@ function DeliveryStrip({
   );
 }
 function RouteStatus({ view }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("span", { className: "routing-flow__status", "data-tone": view.tone, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("span", { className: "routing-flow__status-words", children: [
-      view.total ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(StatusMark, { tone: view.tone }) : null,
+  return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { className: "routing-flow__status", "data-tone": view.tone, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { className: "routing-flow__status-words", children: [
+      view.total ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(StatusMark, { tone: view.tone }) : null,
       view.statusWords
     ] }),
-    view.last ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(DeliveryTime, { view: view.last }) : null
+    view.last ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(DeliveryTime, { view: view.last }) : null
   ] });
 }
 function RouteRow({
@@ -108579,7 +109584,7 @@ function RouteRow({
   const nameOf = useRecipientName();
   const recipientName = nameOf(view);
   const failing = view.failed > 0;
-  return /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(
     "div",
     {
       role: "listitem",
@@ -108593,10 +109598,10 @@ function RouteRow({
         onSelect(view.key);
       },
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(Connector, { className: "routing-flow__edge--in", failing: false }),
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("span", { className: "routing-flow__route", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "cc-visually-hidden", children: "From ".concat(view.channelLabel, ": ") }),
-          /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Connector, { className: "routing-flow__edge--in", failing: false }),
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { className: "routing-flow__route", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "cc-visually-hidden", children: "From ".concat(view.channelLabel, ": ") }),
+          /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
             "button",
             {
               type: "button",
@@ -108605,13 +109610,13 @@ function RouteRow({
               "aria-expanded": selected,
               title: routeKeysTitle(view.route),
               onClick: () => onSelect(view.key),
-              children: /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(NumberedName, { children: view.key })
+              children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(NumberedName, { children: view.key })
             }
           )
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(Connector, { className: "routing-flow__edge--out", failing, chevron: true }),
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "routing-flow__recipient", children: /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(RecipientName, { view, link: true, prefix: "Delivers to " }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Connector, { className: "routing-flow__edge--out", failing, chevron: true }),
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "routing-flow__recipient", children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(RecipientName, { view, link: true, prefix: "Delivers to " }) }),
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
           DeliveryStrip,
           {
             deliveries: view.deliveries,
@@ -108622,7 +109627,7 @@ function RouteRow({
             onSelect: (id) => onSelect(view.key, id)
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(RouteStatus, { view })
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(RouteStatus, { view })
       ]
     }
   );
@@ -108652,18 +109657,18 @@ function ChannelBlock({
   live
 }) {
   const nameOf = useRecipientName();
-  const summary = import_react126.default.useMemo(() => folded ? foldedSummary(group) : null, [folded, group]);
+  const summary = import_react129.default.useMemo(() => folded ? foldedSummary(group) : null, [folded, group]);
   const collapsible = group.foldable && !folded && canFold;
-  return /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(
     "div",
     {
       className: cx("routing-flow__group", folded && "is-folded", visible.length > 1 && !folded && "is-fan"),
       "data-channel": group.channel,
       "data-testid": "routing-channel:".concat(group.channel),
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("div", { className: "routing-flow__channel", "aria-hidden": collapsible ? void 0 : true, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(ChannelMark, { active: live }),
-          collapsible ? /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)(
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("div", { className: "routing-flow__channel", "aria-hidden": collapsible ? void 0 : true, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(ChannelMark, { active: live }),
+          collapsible ? /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(
             "button",
             {
               type: "button",
@@ -108673,14 +109678,14 @@ function ChannelBlock({
               title: "Fold ".concat(group.label),
               onClick: onToggle,
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "routing-flow__channel-label", children: group.label }),
-                /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(KitGlyph, { name: "collapse" })
+                /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "routing-flow__channel-label", children: group.label }),
+                /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(KitGlyph, { name: "collapse" })
               ]
             }
-          ) : /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "routing-flow__channel-label", title: group.label, children: group.label }),
-          /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "routing-flow__channel-edge" })
+          ) : /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "routing-flow__channel-label", title: group.label, children: group.label }),
+          /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "routing-flow__channel-edge" })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("div", { className: "routing-flow__routes", role: "list", "aria-label": "".concat(group.label, ": ").concat(plural(group.routes.length, "route")), children: summary ? /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)(
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("div", { className: "routing-flow__routes", role: "list", "aria-label": "".concat(group.label, ": ").concat(plural(group.routes.length, "route")), children: summary ? /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(
           "div",
           {
             role: "listitem",
@@ -108690,10 +109695,10 @@ function ChannelBlock({
               if (!event.target.closest("button")) onToggle();
             },
             children: [
-              /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(Connector, { className: "routing-flow__edge--in" }),
-              /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("span", { className: "routing-flow__route", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "cc-visually-hidden", children: "From ".concat(group.label, ": ") }),
-                /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)(
+              /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Connector, { className: "routing-flow__edge--in" }),
+              /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { className: "routing-flow__route", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "cc-visually-hidden", children: "From ".concat(group.label, ": ") }),
+                /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(
                   "button",
                   {
                     type: "button",
@@ -108702,19 +109707,19 @@ function ChannelBlock({
                     "aria-label": "Show the ".concat(plural(group.routes.length, "route"), " of ").concat(group.label),
                     onClick: onToggle,
                     children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(KitGlyph, { name: "expand", className: "routing-flow__fold-glyph" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(KitGlyph, { name: "expand", className: "routing-flow__fold-glyph" }),
                       plural(group.routes.length, "route")
                     ]
                   }
                 )
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(Connector, { className: "routing-flow__edge--out", failing: summary.status.failed > 0, chevron: true }),
-              /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("span", { className: "routing-flow__recipient routing-flow__recipient--many", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "cc-visually-hidden", children: "Delivers to " }),
-                /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "routing-flow__avatars", "aria-hidden": "true", children: summary.agents.map((view) => /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(AgentAvatar, { name: nameOf(view), size: 18 }, view.key)) }),
-                /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "routing-flow__many-words", children: summary.words })
+              /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Connector, { className: "routing-flow__edge--out", failing: summary.status.failed > 0, chevron: true }),
+              /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { className: "routing-flow__recipient routing-flow__recipient--many", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "cc-visually-hidden", children: "Delivers to " }),
+                /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "routing-flow__avatars", "aria-hidden": "true", children: summary.agents.map((view) => /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(AgentAvatar, { name: nameOf(view), size: 18 }, view.key)) }),
+                /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "routing-flow__many-words", children: summary.words })
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
                 DeliveryStrip,
                 {
                   deliveries: summary.deliveries,
@@ -108722,10 +109727,10 @@ function ChannelBlock({
                   testId: "routing-dots:fold:".concat(group.channel)
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(RouteStatus, { view: summary.status })
+              /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(RouteStatus, { view: summary.status })
             ]
           }
-        ) : visible.map((view, index3) => /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
+        ) : visible.map((view, index3) => /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
           RouteRow,
           {
             view,
@@ -108748,15 +109753,15 @@ function RouteDrawer({
   const nameOf = useRecipientName();
   const recipientName = nameOf(view);
   const route = view.route;
-  const [deliveryPage, setDeliveryPage] = import_react126.default.useState(0);
-  const [failuresOnly, setFailuresOnly] = import_react126.default.useState(false);
-  const [highlighted, setHighlighted] = import_react126.default.useState();
+  const [deliveryPage, setDeliveryPage] = import_react129.default.useState(0);
+  const [failuresOnly, setFailuresOnly] = import_react129.default.useState(false);
+  const [highlighted, setHighlighted] = import_react129.default.useState();
   const deliveries = failuresOnly ? view.deliveries.filter((item) => item.outcome === "failed") : view.deliveries;
   const range = pageRange(deliveries.length, DELIVERY_PAGE_SIZE, deliveryPage);
-  const selected = import_react126.default.useRef(null);
-  const reveal = import_react126.default.useRef(null);
-  const lastRequest = import_react126.default.useRef(null);
-  import_react126.default.useLayoutEffect(() => {
+  const selected = import_react129.default.useRef(null);
+  const reveal = import_react129.default.useRef(null);
+  const lastRequest = import_react129.default.useRef(null);
+  import_react129.default.useLayoutEffect(() => {
     if (!delivery || lastRequest.current === delivery) return;
     const index3 = view.deliveries.findIndex((item) => item.id === delivery.id);
     if (index3 < 0) return;
@@ -108766,7 +109771,7 @@ function RouteDrawer({
     setFailuresOnly(false);
     setDeliveryPage(Math.floor(index3 / DELIVERY_PAGE_SIZE));
   }, [delivery, view.deliveries]);
-  import_react126.default.useLayoutEffect(() => {
+  import_react129.default.useLayoutEffect(() => {
     if (!selected.current || reveal.current !== highlighted) return;
     selected.current.scrollIntoView?.({ block: "nearest" });
     selected.current.focus({ preventScroll: true });
@@ -108781,15 +109786,15 @@ function RouteDrawer({
     { key: "backoff", label: "Backoff", value: formatBackoff(route.backoff_ms) },
     { key: "rate", label: "Rate limit", value: route.rate_limit_per_minute ? "".concat(route.rate_limit_per_minute, " per minute") : "" }
   ].filter((item) => item.value);
-  return /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(
     DetailDrawer,
     {
       className: "routing__detail",
       testId: "routing-drawer",
       closeTestId: "routing-drawer-close",
       title: view.key,
-      mark: /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(KitGlyph, { name: "route", className: "routing-drawer__mark" }),
-      status: /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(StatusPill, { tone: view.tone, children: view.statusWords }),
+      mark: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(KitGlyph, { name: "route", className: "routing-drawer__mark" }),
+      status: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(StatusPill, { tone: view.tone, children: view.statusWords }),
       subtitle: "".concat(view.channelLabel, " to ").concat(recipientName),
       ariaLabel: "Route ".concat(view.key),
       onClose,
@@ -108801,36 +109806,36 @@ function RouteDrawer({
         { label: "Module", value: route.target_module }
       ],
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(DrawerSection, { label: "Flow", children: /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("ol", { className: "routing__steps", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("li", { className: "routing__step", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "routing__step-label", children: "From" }),
-            /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("span", { className: "routing__step-value", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(ChannelMark, {}),
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(DrawerSection, { label: "Flow", children: /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("ol", { className: "routing__steps", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("li", { className: "routing__step", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "routing__step-label", children: "From" }),
+            /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { className: "routing__step-value", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(ChannelMark, {}),
               view.channelLabel
             ] })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("li", { className: "routing__step", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "routing__step-label", children: "Route" }),
-            /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "routing__step-value", title: route.route_key, children: route.route_key })
+          /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("li", { className: "routing__step", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "routing__step-label", children: "Route" }),
+            /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "routing__step-value", title: route.route_key, children: route.route_key })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("li", { className: "routing__step", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "routing__step-label", children: "To" }),
-            /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "routing__step-value", children: /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(RecipientName, { view, link: true }) })
+          /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("li", { className: "routing__step", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "routing__step-label", children: "To" }),
+            /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "routing__step-value", children: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(RecipientName, { view, link: true }) })
           ] })
         ] }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)(DrawerSection, { label: "Policy", children: [
-          policy.length ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(KeyValueList, { items: policy }) : null,
-          !policy.length ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("p", { className: "routing__quiet", children: "Default delivery policy." }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(DrawerSection, { label: "Policy", children: [
+          policy.length ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(KeyValueList, { items: policy }) : null,
+          !policy.length ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("p", { className: "routing__quiet", children: "Default delivery policy." }) : null
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)(DrawerSection, { label: "Recent deliveries", count: view.total || null, children: [
-          view.match === "recipient" ? /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("p", { className: "routing__note", "data-testid": "routing-drawer-matched", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(DrawerSection, { label: "Recent deliveries", count: view.total || null, children: [
+          view.match === "recipient" ? /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("p", { className: "routing__note", "data-testid": "routing-drawer-matched", children: [
             "Matched by recipient: deliveries don't name their route yet, so this lists every recent delivery to ",
             recipientName,
             view.sharedWith.length ? ", which ".concat(plural(view.sharedWith.length, "other route"), " also reaches") : "",
             "."
           ] }) : null,
-          view.total > DELIVERY_PAGE_SIZE || failuresOnly ? /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("div", { className: "routing__delivery-controls", children: [
-            view.failed || failuresOnly ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
+          view.total > DELIVERY_PAGE_SIZE || failuresOnly ? /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("div", { className: "routing__delivery-controls", children: [
+            view.failed || failuresOnly ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
               FilterChip,
               {
                 label: "Failed",
@@ -108844,9 +109849,9 @@ function RouteDrawer({
                 testId: "routing-deliveries-failed"
               }
             ) : null,
-            /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(RangePager, { range, label: "deliveries", onChange: changePage })
+            /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(RangePager, { range, label: "deliveries", onChange: changePage })
           ] }) : null,
-          deliveries.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(EmptyState, { inline: true, title: failuresOnly ? "No failed deliveries." : "No recent deliveries for this route" }) : /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("ul", { className: "routing__deliveries", "aria-label": "Recent deliveries to ".concat(recipientName), children: deliveries.slice(range.start, range.end).map((item) => /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
+          deliveries.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(EmptyState, { inline: true, title: failuresOnly ? "No failed deliveries." : "No recent deliveries for this route" }) : /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("ul", { className: "routing__deliveries", "aria-label": "Recent deliveries to ".concat(recipientName), children: deliveries.slice(range.start, range.end).map((item) => /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
             DeliveryRow,
             {
               delivery: item,
@@ -108856,7 +109861,7 @@ function RouteDrawer({
             item.id
           )) })
         ] }),
-        model.window && model.window.clock === "runtime" ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("p", { className: "routing__quiet routing__clock-note", children: "Delivery times count from when the runtime started." }) : null
+        model.window && model.window.clock === "runtime" ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("p", { className: "routing__quiet routing__clock-note", children: "Delivery times count from when the runtime started." }) : null
       ]
     }
   );
@@ -108864,7 +109869,7 @@ function RouteDrawer({
 function DeliveryRow({ delivery, recipientName, selectedRef }) {
   const failed = delivery.outcome === "failed";
   const hover = joinMeta(deliveryTimeWords(delivery), "Delivery ".concat(delivery.id));
-  return /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(
     "li",
     {
       ref: selectedRef,
@@ -108874,14 +109879,14 @@ function DeliveryRow({ delivery, recipientName, selectedRef }) {
       "data-testid": "routing-drawer-delivery:".concat(delivery.id),
       "data-outcome": delivery.outcome,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(StatusMark, { tone: delivery.tone, className: "routing__delivery-mark" }),
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("span", { className: "routing__delivery-main", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "routing__delivery-title", children: delivery.summary || "To ".concat(recipientName) }),
-          failed ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "routing__delivery-why", children: failureSentence(delivery, recipientName) }) : null
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(StatusMark, { tone: delivery.tone, className: "routing__delivery-mark" }),
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { className: "routing__delivery-main", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "routing__delivery-title", children: delivery.summary || "To ".concat(recipientName) }),
+          failed ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "routing__delivery-why", children: failureSentence(delivery, recipientName) }) : null
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("span", { className: "routing__delivery-meta", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(StatusPill, { tone: delivery.tone, variant: "quiet", title: "Delivery ".concat(delivery.id), children: delivery.word }),
-          /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(DeliveryTime, { view: delivery, title: hover })
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { className: "routing__delivery-meta", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(StatusPill, { tone: delivery.tone, variant: "quiet", title: "Delivery ".concat(delivery.id), children: delivery.word }),
+          /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(DeliveryTime, { view: delivery, title: hover })
         ] })
       ]
     }
@@ -108890,8 +109895,8 @@ function DeliveryRow({ delivery, recipientName, selectedRef }) {
 function UnmatchedBlock({ deliveries }) {
   if (!deliveries.length) return null;
   const failed = deliveries.filter((delivery) => delivery.outcome === "failed").length;
-  return /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("div", { className: "routing-flow__unmatched", "data-testid": "routing-unmatched", children: /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("span", { className: "routing-flow__unmatched-words", children: [
-    failed ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(StatusMark, { tone: "crit" }) : null,
+  return /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("div", { className: "routing-flow__unmatched", "data-testid": "routing-unmatched", children: /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { className: "routing-flow__unmatched-words", children: [
+    failed ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(StatusMark, { tone: "crit" }) : null,
     "".concat(plural(deliveries.length, "recent delivery", "recent deliveries"), " match no route here"),
     failed ? " (".concat(failed, " failed)") : ""
   ] }) });
@@ -108909,22 +109914,22 @@ function RoutingPanel({
   const directory = useAgentDirectory();
   const [density, setDensity] = usePanelDensity("routing");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("routing");
-  const [query, setQuery] = import_react126.default.useState("");
-  const [failingOnly, setFailingOnly] = import_react126.default.useState(false);
-  const [selectedKey, setSelectedKey] = import_react126.default.useState(null);
-  const [expanded, setExpanded] = import_react126.default.useState(() => /* @__PURE__ */ new Set());
-  const flowRef = import_react126.default.useRef(null);
-  const model = import_react126.default.useMemo(
+  const [query, setQuery] = import_react129.default.useState("");
+  const [failingOnly, setFailingOnly] = import_react129.default.useState(false);
+  const [selectedKey, setSelectedKey] = import_react129.default.useState(null);
+  const [expanded, setExpanded] = import_react129.default.useState(() => /* @__PURE__ */ new Set());
+  const flowRef = import_react129.default.useRef(null);
+  const model = import_react129.default.useMemo(
     () => buildRoutingModel(data, { isAgent: (key) => Boolean(directory.lookup(key)), summaries: deliverySummaries2 }),
     [data, directory, deliverySummaries2]
   );
-  const nameOf = import_react126.default.useCallback(
+  const nameOf = import_react129.default.useCallback(
     (view) => view.recipientKind === "agent" ? agentDisplayName(view.route.recipient, directory) || view.route.recipient : view.route.recipient,
     [directory]
   );
   const needle = query.trim().toLowerCase();
   const filtering = Boolean(needle) || failingOnly;
-  const groups = import_react126.default.useMemo(() => {
+  const groups = import_react129.default.useMemo(() => {
     if (!filtering) return model.groups;
     return model.groups.flatMap((group) => {
       const eligible = failingOnly ? group.routes.filter((view) => view.failed > 0) : group.routes;
@@ -108942,12 +109947,12 @@ function RoutingPanel({
   }, [model.groups, filtering, failingOnly, needle, nameOf]);
   const shownRoutes = groups.reduce((sum, group) => sum + group.routes.length, 0);
   const failingRoutes = model.routes.filter((view) => view.failed > 0).length;
-  const [page, setPage] = import_react126.default.useState(0);
-  const [delivery, setDelivery] = import_react126.default.useState(null);
-  const [linked, setLinked] = import_react126.default.useState(null);
-  const focusChannel = import_react126.default.useRef(null);
-  const returning = import_react126.default.useRef(null);
-  const { sections, total } = import_react126.default.useMemo(
+  const [page, setPage] = import_react129.default.useState(0);
+  const [delivery, setDelivery] = import_react129.default.useState(null);
+  const [linked, setLinked] = import_react129.default.useState(null);
+  const focusChannel = import_react129.default.useRef(null);
+  const returning = import_react129.default.useRef(null);
+  const { sections, total } = import_react129.default.useMemo(
     () => routeSections(groups, expanded, filtering),
     [groups, expanded, filtering]
   );
@@ -108997,7 +110002,7 @@ function RoutingPanel({
     setSelectedKey(key);
     setLinked(key);
   });
-  import_react126.default.useLayoutEffect(() => {
+  import_react129.default.useLayoutEffect(() => {
     if (!linked || !active) return;
     const owner = sections.find((section) => section.group.channel === (active.channel || "*"));
     if (!owner) return;
@@ -109014,7 +110019,7 @@ function RoutingPanel({
     row?.scrollIntoView?.({ block: "nearest" });
     setLinked(null);
   }, [linked, active, sections, range.start, range.end]);
-  import_react126.default.useLayoutEffect(() => {
+  import_react129.default.useLayoutEffect(() => {
     const flow3 = flowRef.current;
     if (!flow3) return;
     let target2;
@@ -109031,7 +110036,7 @@ function RoutingPanel({
   });
   const hasData = model.routes.length > 0 || model.deliveries.length > 0;
   const newest = model.deliveries[0];
-  const liveChannels = import_react126.default.useMemo(() => {
+  const liveChannels = import_react129.default.useMemo(() => {
     const live = /* @__PURE__ */ new Set();
     if (!newest || newest.clock !== "epoch") return live;
     const now3 = Date.now();
@@ -109056,7 +110061,7 @@ function RoutingPanel({
   }
   let body;
   if (denied) {
-    body = /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
+    body = /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
       EmptyState,
       {
         kind: "no-access",
@@ -109069,7 +110074,7 @@ function RoutingPanel({
       }
     );
   } else if (unavailable2) {
-    body = /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
+    body = /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
       EmptyState,
       {
         kind: "not-configured",
@@ -109081,9 +110086,9 @@ function RoutingPanel({
       }
     );
   } else if (!hasData && loading) {
-    body = /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(LoadingState, { label: "Loading routes", rows: 4 });
+    body = /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(LoadingState, { label: "Loading routes", rows: 4 });
   } else if (!hasData && error48) {
-    body = /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
+    body = /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
       EmptyState,
       {
         kind: "error",
@@ -109091,12 +110096,12 @@ function RoutingPanel({
         role: "status",
         title: "Couldn't load routes",
         body: "The routes or the delivery history could not be read. Your access may have changed, or the runtime is busy.",
-        action: onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(Button, { size: "sm", onClick: onRefresh, children: "Retry" }) : void 0,
+        action: onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Button, { size: "sm", onClick: onRefresh, children: "Retry" }) : void 0,
         details: [{ label: "Error", value: error48, plain: true }]
       }
     );
   } else if (!hasData) {
-    body = /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
+    body = /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
       EmptyState,
       {
         illustration: "routes",
@@ -109105,23 +110110,23 @@ function RoutingPanel({
       }
     );
   } else {
-    const main = /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("div", { className: "routing-flow", ref: flowRef, "data-testid": "routing-flow", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("div", { className: "routing-flow__head", "aria-hidden": "true", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "routing-flow__head-channel", children: "Channel" }),
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "routing-flow__head-route", children: "Route" }),
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "routing-flow__head-recipient", children: "Recipient" }),
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "routing-flow__head-dots", children: "Recent deliveries" }),
-        /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { className: "routing-flow__head-status", children: "Status" })
+    const main = /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("div", { className: "routing-flow", ref: flowRef, "data-testid": "routing-flow", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("div", { className: "routing-flow__head", "aria-hidden": "true", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "routing-flow__head-channel", children: "Channel" }),
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "routing-flow__head-route", children: "Route" }),
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "routing-flow__head-recipient", children: "Recipient" }),
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "routing-flow__head-dots", children: "Recent deliveries" }),
+        /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "routing-flow__head-status", children: "Status" })
       ] }),
-      groups.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
+      groups.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
         EmptyState,
         {
           kind: "filtered",
           illustration: "search",
           title: needle ? 'No routes match "'.concat(query.trim(), '"').concat(failingOnly ? " and Failing" : "") : "No route is failing",
-          action: /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(Button, { size: "sm", onClick: clear, children: "Clear filters" })
+          action: /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Button, { size: "sm", onClick: clear, children: "Clear filters" })
         }
-      ) : sections.filter((section) => section.start < range.end && section.end > range.start).map(({ group, start: start2, folded }) => /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
+      ) : sections.filter((section) => section.start < range.end && section.end > range.start).map(({ group, start: start2, folded }) => /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
         ChannelBlock,
         {
           group,
@@ -109135,13 +110140,13 @@ function RoutingPanel({
         },
         group.channel
       )),
-      !filtering ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(UnmatchedBlock, { deliveries: model.unmatched }) : null,
-      model.approximate || model.window?.clock === "runtime" ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("p", { className: "routing-flow__foot", "data-testid": "routing-flow-note", children: joinMeta(
+      !filtering ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(UnmatchedBlock, { deliveries: model.unmatched }) : null,
+      model.approximate || model.window?.clock === "runtime" ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("p", { className: "routing-flow__foot", "data-testid": "routing-flow-note", children: joinMeta(
         model.approximate ? "Deliveries are matched by recipient: delivery records don't name their route yet" : null,
         model.window?.clock === "runtime" ? "Delivery times count from when the runtime started" : null
       ) }) : null
     ] });
-    body = /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
+    body = /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
       DrawerLayout,
       {
         main,
@@ -109150,12 +110155,12 @@ function RoutingPanel({
         persistKey: "routing",
         backLabel: "All routes",
         backTestId: "routing-drawer-back",
-        drawer: active ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(RouteDrawer, { view: active, model, delivery, onClose: close }, active.key) : null
+        drawer: active ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(RouteDrawer, { view: active, model, delivery, onClose: close }, active.key) : null
       }
     );
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)(PanelShell, { className: "routing", testId: "routing-panel", density, showTechnicalIds, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(PanelShell, { className: "routing", testId: "routing-panel", density, showTechnicalIds, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
       PanelHeader,
       {
         title: "Routing",
@@ -109163,7 +110168,7 @@ function RoutingPanel({
         summaryTestId: "routing-summary",
         freshness: updatedAtMs && !denied ? { at: updatedAtMs, updating: loading && hasData } : void 0,
         refreshing: loading && hasData,
-        tools: onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(IconButton, { label: "Refresh routing", glyph: "refresh", busy: loading, "data-testid": "routing-refresh", onClick: onRefresh }) : void 0,
+        tools: onRefresh ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(IconButton, { label: "Refresh routing", glyph: "refresh", busy: loading, "data-testid": "routing-refresh", onClick: onRefresh }) : void 0,
         menu: {
           label: "More actions for Routing",
           triggerTestId: "routing-menu",
@@ -109180,7 +110185,7 @@ function RoutingPanel({
         }
       }
     ),
-    hasData && !denied && !unavailable2 ? /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(
+    hasData && !denied && !unavailable2 ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
       FilterBar,
       {
         className: "routing__filters",
@@ -109203,23 +110208,23 @@ function RoutingPanel({
         }] : [],
         modified: failingOnly,
         onClear: clear,
-        children: range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime150.jsxs)("div", { className: "routing__pages", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("span", { children: "Rows" }),
-          /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(RangePager, { range, label: "route rows", onChange: changePage })
+        children: range.total > 1 ? /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("div", { className: "routing__pages", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { children: "Rows" }),
+          /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(RangePager, { range, label: "route rows", onChange: changePage })
         ] }) : null
       }
     ) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime150.jsx)(StatusRow, { mode: "toast", error: hasData && error48 ? "Couldn't refresh routing (".concat(error48, ").") : null, errorTestId: "routing-error", updatedAt: updatedAtMs ?? void 0, onRetry: onRefresh }),
-    /* @__PURE__ */ (0, import_jsx_runtime150.jsx)("div", { className: "routing__body", children: body })
+    /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(StatusRow, { mode: "toast", error: hasData && error48 ? "Couldn't refresh routing (".concat(error48, ").") : null, errorTestId: "routing-error", updatedAt: updatedAtMs ?? void 0, onRetry: onRefresh }),
+    /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("div", { className: "routing__body", children: body })
   ] });
 }
 
 // src/panels/LogsPanel.tsx
-var import_react128 = __toESM(require("react"));
+var import_react131 = __toESM(require("react"));
 
 // ../packages/console-components/src/viz/charts/severity-strip.tsx
-var import_react127 = require("react");
-var import_jsx_runtime151 = require("react/jsx-runtime");
+var import_react130 = require("react");
+var import_jsx_runtime154 = require("react/jsx-runtime");
 var DRAG_PX = 4;
 var AXIS_H2 = 13;
 function plural4(n2, one3, many = "".concat(one3, "s")) {
@@ -109265,16 +110270,16 @@ function SeverityStrip({
   testId
 }) {
   const [rootRef, width] = useChartWidth(defaultWidth);
-  const svgRef = (0, import_react127.useRef)(null);
-  const [active, setActive] = (0, import_react127.useState)(null);
-  const [focus, setFocus] = (0, import_react127.useState)(Math.max(0, bins.length - 1));
-  const [anchor, setAnchor] = (0, import_react127.useState)(null);
-  const [drag, setDrag] = (0, import_react127.useState)(null);
+  const svgRef = (0, import_react130.useRef)(null);
+  const [active, setActive] = (0, import_react130.useState)(null);
+  const [focus, setFocus] = (0, import_react130.useState)(Math.max(0, bins.length - 1));
+  const [anchor, setAnchor] = (0, import_react130.useState)(null);
+  const [drag, setDrag] = (0, import_react130.useState)(null);
   const tid = (part2, id) => testIdPrefix ? "".concat(testIdPrefix, "-").concat(part2).concat(id === void 0 ? "" : ":".concat(id)) : void 0;
   const plotH = height - AXIS_H2;
   const scale = createTimeScale({ start: start2, end, range: [0, width] });
   const slot = bins.length ? width / bins.length : width;
-  const max = (0, import_react127.useMemo)(() => bins.reduce((most, bin) => Math.max(most, bin.info + bin.warn + bin.crit), 0), [bins]);
+  const max = (0, import_react130.useMemo)(() => bins.reduce((most, bin) => Math.max(most, bin.info + bin.warn + bin.crit), 0), [bins]);
   const marker = now3 !== void 0 ? nowMarker(scale, now3) : null;
   const ticks = scale.ticks({ count: Math.max(2, Math.floor(width / 110)) }).filter((tick2) => tick2.x > 16 && tick2.x < width - (marker ? 34 : 16));
   const toX = (clientX) => {
@@ -109354,8 +110359,8 @@ function SeverityStrip({
   const gap2 = slot >= 4 ? 1 : 0;
   const barW = Math.max(1, slot - gap2);
   const activeBin = active !== null ? bins[active] : void 0;
-  return /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)("div", { ref: rootRef, className: cx("cc-sevstrip", className), "data-testid": testId ?? tid("severity-strip"), style: { height }, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("div", { ref: rootRef, className: cx("cc-sevstrip", className), "data-testid": testId ?? tid("severity-strip"), style: { height }, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(
       "svg",
       {
         ref: svgRef,
@@ -109382,8 +110387,8 @@ function SeverityStrip({
         onFocus: () => setActive(Math.min(focus, bins.length - 1)),
         onBlur: () => setActive(null),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("line", { className: "cc-sevstrip__base", x1: 0, x2: width, y1: plotH - 0.5, y2: plotH - 0.5 }),
-          band ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("rect", { className: "cc-sevstrip__band", x: band.x, y: 0, width: band.w, height: plotH }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("line", { className: "cc-sevstrip__base", x1: 0, x2: width, y1: plotH - 0.5, y2: plotH - 0.5 }),
+          band ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("rect", { className: "cc-sevstrip__band", x: band.x, y: 0, width: band.w, height: plotH }) : null,
           bins.map((bin, index3) => {
             const x3 = index3 * slot + gap2 / 2;
             const total = bin.info + bin.warn + bin.crit;
@@ -109397,7 +110402,7 @@ function SeverityStrip({
               { kind: "warn", h: warnH },
               { kind: "info", h: infoH }
             ];
-            return /* @__PURE__ */ (0, import_jsx_runtime151.jsxs)(
+            return /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(
               "g",
               {
                 className: cx("cc-sevstrip__bin", active === index3 && "is-active", focus === index3 && "is-focus"),
@@ -109406,25 +110411,25 @@ function SeverityStrip({
                 "data-warn": bin.warn || void 0,
                 "data-crit": bin.crit || void 0,
                 children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("rect", { className: "cc-sevstrip__hit", x: index3 * slot, y: 0, width: slot, height: plotH }),
-                  total === 0 ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("rect", { className: "cc-sevstrip__zero", x: x3, y: plotH - 2, width: barW, height: 1 }) : null,
+                  /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("rect", { className: "cc-sevstrip__hit", x: index3 * slot, y: 0, width: slot, height: plotH }),
+                  total === 0 ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("rect", { className: "cc-sevstrip__zero", x: x3, y: plotH - 2, width: barW, height: 1 }) : null,
                   segments.map((segment) => {
                     if (!segment.h) return null;
                     y4 -= segment.h;
-                    return /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("rect", { className: "cc-sevstrip__seg cc-sevstrip__seg--".concat(segment.kind), x: x3, y: y4, width: barW, height: segment.h }, segment.kind);
+                    return /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("rect", { className: "cc-sevstrip__seg cc-sevstrip__seg--".concat(segment.kind), x: x3, y: y4, width: barW, height: segment.h }, segment.kind);
                   })
                 ]
               },
               index3
             );
           }),
-          marker ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("line", { className: "cc-sevstrip__now", x1: marker.x - 0.5, x2: marker.x - 0.5, y1: 0, y2: plotH }) : null,
-          ticks.map((tick2) => /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("text", { className: "cc-viz-tick", x: tick2.x, y: height - 2, textAnchor: "middle", children: tick2.label }, tick2.t)),
-          marker ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)("text", { className: "cc-viz-tick", x: width, y: height - 2, textAnchor: "end", children: "now" }) : null
+          marker ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("line", { className: "cc-sevstrip__now", x1: marker.x - 0.5, x2: marker.x - 0.5, y1: 0, y2: plotH }) : null,
+          ticks.map((tick2) => /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("text", { className: "cc-viz-tick", x: tick2.x, y: height - 2, textAnchor: "middle", children: tick2.label }, tick2.t)),
+          marker ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("text", { className: "cc-viz-tick", x: width, y: height - 2, textAnchor: "end", children: "now" }) : null
         ]
       }
     ),
-    activeBin ? /* @__PURE__ */ (0, import_jsx_runtime151.jsx)(ChartTooltip, { x: (active ?? 0) * slot + slot / 2, y: 0, width, children: severityBinWords(activeBin) }) : null
+    activeBin ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(ChartTooltip, { x: (active ?? 0) * slot + slot / 2, y: 0, width, children: severityBinWords(activeBin) }) : null
   ] });
 }
 
@@ -109607,7 +110612,7 @@ function formatLogDuration(ms) {
 }
 
 // src/panels/LogsPanel.tsx
-var import_jsx_runtime152 = require("react/jsx-runtime");
+var import_jsx_runtime155 = require("react/jsx-runtime");
 function inLogRange(ms, range) {
   return ms >= range.start && (ms < range.end || range.includeEnd && ms === range.end);
 }
@@ -109621,22 +110626,22 @@ function levelTone(level) {
 function DetailFacts({ entry, directory }) {
   const frame2 = entry.frame;
   const identity = frame2.identity?.trim();
-  return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "logline__facts", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "logline__fact", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "logline__fact-label", children: "Agent" }),
-      identity && identity !== "_system" ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(AgentName, { id: identity, avatar: 18, link: true, directory }) : /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { children: "System" })
+  return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "logline__facts", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "logline__fact", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "logline__fact-label", children: "Agent" }),
+      identity && identity !== "_system" ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(AgentName, { id: identity, avatar: 18, link: true, directory }) : /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { children: "System" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "logline__fact", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "logline__fact-label", children: "Event" }),
-      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("code", { className: "logline__code", children: frame2.event })
+    /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "logline__fact", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "logline__fact-label", children: "Event" }),
+      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("code", { className: "logline__code", children: frame2.event })
     ] }),
-    entry.interactionId ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "logline__fact", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "logline__fact-label", children: "Interaction" }),
-      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(TechnicalId, { value: entry.interactionId, label: "interaction ID" })
+    entry.interactionId ? /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "logline__fact", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "logline__fact-label", children: "Interaction" }),
+      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(TechnicalId, { value: entry.interactionId, label: "interaction ID" })
     ] }) : null,
-    entry.atMs ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "logline__fact", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "logline__fact-label", children: "Time" }),
-      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("time", { dateTime: new Date(entry.atMs).toISOString(), title: formatAbsoluteTime(entry.atMs), children: "".concat(formatShortDate(entry.atMs), " ").concat(formatLogTime(entry.atMs)) })
+    entry.atMs ? /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "logline__fact", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "logline__fact-label", children: "Time" }),
+      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("time", { dateTime: new Date(entry.atMs).toISOString(), title: formatAbsoluteTime(entry.atMs), children: "".concat(formatShortDate(entry.atMs), " ").concat(formatLogTime(entry.atMs)) })
     ] }) : null
   ] });
 }
@@ -109649,9 +110654,9 @@ function logWords(entry, actor, sentence3, nameOf) {
 function LogsPanel({ historyFrames: source, ...props }) {
   const [internal, setInternal] = usePanelPreference("meta-console-logs-internal", "off", ["on", "off"]);
   const historyFrames = typeof source === "function" ? source(internal === "on") : source;
-  return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(LogEvents, { ...props, historyFrames, source, internal, setInternal });
+  return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(LogEvents, { ...props, historyFrames, source, internal, setInternal });
 }
-var LogEvents = import_react128.default.memo(function LogEvents2({
+var LogEvents = import_react131.default.memo(function LogEvents2({
   frames,
   historyFrames,
   source,
@@ -109667,27 +110672,27 @@ var LogEvents = import_react128.default.memo(function LogEvents2({
   const [density, setDensity] = usePanelDensity("logs");
   const [showTechnicalIds, setShowTechnicalIds] = useShowTechnicalIds("logs");
   const [grouped, setGrouped] = usePanelPreference("meta-console-logs-group", "off", ["on", "off"]);
-  const [query, setQuery] = import_react128.default.useState("");
-  const [level, setLevel] = import_react128.default.useState("all");
-  const [agent, setAgent] = import_react128.default.useState("");
-  const [range, setRange] = import_react128.default.useState(null);
-  const [expanded, setExpanded] = import_react128.default.useState(() => /* @__PURE__ */ new Set());
-  const [openGroups, setOpenGroups] = import_react128.default.useState(() => /* @__PURE__ */ new Set());
-  const [target2, setTarget] = import_react128.default.useState(null);
-  const [paused, setPaused] = import_react128.default.useState(null);
+  const [query, setQuery] = import_react131.default.useState("");
+  const [level, setLevel] = import_react131.default.useState("all");
+  const [agent, setAgent] = import_react131.default.useState("");
+  const [range, setRange] = import_react131.default.useState(null);
+  const [expanded, setExpanded] = import_react131.default.useState(() => /* @__PURE__ */ new Set());
+  const [openGroups, setOpenGroups] = import_react131.default.useState(() => /* @__PURE__ */ new Set());
+  const [target2, setTarget] = import_react131.default.useState(null);
+  const [paused, setPaused] = import_react131.default.useState(null);
   const history = useHistoryBackfill(agents, paused ? void 0 : loadHistory, loadedMobs, agent);
-  const apiRef = import_react128.default.useRef(null);
-  const scrolled = import_react128.default.useRef(false);
-  const [reading, setReading] = import_react128.default.useState(null);
-  const streamRef = import_react128.default.useRef(null);
-  const followRef = import_react128.default.useRef(null);
-  const nameOf = import_react128.default.useCallback((key) => agentDisplayName(key, agentDirectory) || key, [agentDirectory]);
-  const project = import_react128.default.useMemo(
+  const apiRef = import_react131.default.useRef(null);
+  const scrolled = import_react131.default.useRef(false);
+  const [reading, setReading] = import_react131.default.useState(null);
+  const streamRef = import_react131.default.useRef(null);
+  const followRef = import_react131.default.useRef(null);
+  const nameOf = import_react131.default.useCallback((key) => agentDisplayName(key, agentDirectory) || key, [agentDirectory]);
+  const project = import_react131.default.useMemo(
     () => createActivityProjection({ directory: agentDirectory, includeInternal: internal === "on" }, isLogFrameVisible),
     [agentDirectory, internal]
   );
-  const live = import_react128.default.useMemo(() => project(frames, historyFrames), [project, frames, historyFrames]);
-  const frozen2 = import_react128.default.useMemo(() => {
+  const live = import_react131.default.useMemo(() => project(frames, historyFrames), [project, frames, historyFrames]);
+  const frozen2 = import_react131.default.useMemo(() => {
     if (!paused) return null;
     if (paused.internal === internal) return paused.entries;
     return createActivityProjection({ directory: agentDirectory, includeInternal: internal === "on" }, isLogFrameVisible)(
@@ -109696,13 +110701,13 @@ var LogEvents = import_react128.default.memo(function LogEvents2({
     );
   }, [paused, internal, agentDirectory]);
   const entries = frozen2 ?? live;
-  const loaded2 = import_react128.default.useMemo(() => {
+  const loaded2 = import_react131.default.useMemo(() => {
     if (!entries.length) return null;
     const oldest = entries[entries.length - 1].atMs;
     const newest = Math.max(entries[0].atMs, paused ? entries[0].atMs : Date.now());
     return { start: oldest, end: Math.max(newest, oldest + 6e4) };
   }, [entries, paused]);
-  const activityCounts = import_react128.default.useMemo(() => {
+  const activityCounts = import_react131.default.useMemo(() => {
     const seen = /* @__PURE__ */ new Map();
     for (const entry of entries) {
       const key = entry.frame.identity?.trim();
@@ -109713,31 +110718,31 @@ var LogEvents = import_react128.default.memo(function LogEvents2({
     return seen;
   }, [entries]);
   const searchAgents = Math.max(activityCounts.size, agents?.length ?? 0) > BACKFILL_AGENTS;
-  const activityKeys = import_react128.default.useMemo(() => {
+  const activityKeys = import_react131.default.useMemo(() => {
     const keys2 = Array.from(activityCounts.keys());
     if (agent && !activityCounts.has(agent)) keys2.push(agent);
     if (!searchAgents) keys2.sort((a2, b2) => compareDisplayNames(nameOf(a2), nameOf(b2)));
     return keys2;
   }, [activityCounts, agent, nameOf, searchAgents]);
   const needle = query.trim().toLowerCase();
-  const search2 = import_react128.default.useMemo(() => createEntrySearch(nameOf, summarizeLogFrame), [nameOf]);
-  const scoped = import_react128.default.useMemo(() => !agent && !needle ? entries : entries.filter((entry) => {
+  const search2 = import_react131.default.useMemo(() => createEntrySearch(nameOf, summarizeLogFrame), [nameOf]);
+  const scoped = import_react131.default.useMemo(() => !agent && !needle ? entries : entries.filter((entry) => {
     if (agent && entry.frame.identity !== agent && entry.actor !== agent) return false;
     return !needle || search2(entry, needle);
   }), [entries, agent, needle, search2]);
-  const inRange = import_react128.default.useMemo(
+  const inRange = import_react131.default.useMemo(
     () => range ? scoped.filter((entry) => inLogRange(entry.atMs, range)) : scoped,
     [scoped, range]
   );
-  const counts = import_react128.default.useMemo(() => levelCounts(inRange), [inRange]);
-  const rows2 = import_react128.default.useMemo(
+  const counts = import_react131.default.useMemo(() => levelCounts(inRange), [inRange]);
+  const rows2 = import_react131.default.useMemo(
     () => level === "all" ? inRange : inRange.filter((entry) => logLevel(entry) === level),
     [inRange, level]
   );
   const baseline = frozen2 ?? reading;
-  const known = import_react128.default.useMemo(() => baseline && new Set(baseline.map((entry) => entry.key)), [baseline]);
+  const known = import_react131.default.useMemo(() => baseline && new Set(baseline.map((entry) => entry.key)), [baseline]);
   const current = frozen2 ? live : rows2;
-  const arrivals = import_react128.default.useMemo(() => {
+  const arrivals = import_react131.default.useMemo(() => {
     if (!known || current === baseline) return 0;
     let count5 = 0;
     for (const entry of current) if (!known.has(entry.key)) count5++;
@@ -109751,14 +110756,14 @@ var LogEvents = import_react128.default.memo(function LogEvents2({
     setPaused(null);
     followRef.current?.focus({ preventScroll: true });
   };
-  const totals = import_react128.default.useMemo(() => level === "all" ? counts : levelCounts(rows2), [counts, rows2, level]);
-  const bins = import_react128.default.useMemo(() => loaded2 ? severityBins(scoped.filter((entry) => level === "all" || logLevel(entry) === level).map((entry) => ({ t: entry.atMs, severity: entry.severity })), loaded2.start, loaded2.end, STRIP_BINS) : [], [scoped, loaded2, level]);
-  const stripCounts = import_react128.default.useMemo(() => bins.reduce((counts2, bin) => ({
+  const totals = import_react131.default.useMemo(() => level === "all" ? counts : levelCounts(rows2), [counts, rows2, level]);
+  const bins = import_react131.default.useMemo(() => loaded2 ? severityBins(scoped.filter((entry) => level === "all" || logLevel(entry) === level).map((entry) => ({ t: entry.atMs, severity: entry.severity })), loaded2.start, loaded2.end, STRIP_BINS) : [], [scoped, loaded2, level]);
+  const stripCounts = import_react131.default.useMemo(() => bins.reduce((counts2, bin) => ({
     events: counts2.events + bin.info + bin.warn + bin.crit,
     warn: counts2.warn + bin.warn,
     error: counts2.error + bin.crit
   }), { events: 0, warn: 0, error: 0 }), [bins]);
-  const items = import_react128.default.useMemo(() => {
+  const items = import_react131.default.useMemo(() => {
     if (grouped !== "on") return rows2.map((entry) => ({ kind: "row", key: entry.rowKey, entry }));
     const list5 = [];
     for (const group of groupByInteraction(rows2)) {
@@ -109775,14 +110780,14 @@ var LogEvents = import_react128.default.memo(function LogEvents2({
   }, [rows2, grouped, openGroups]);
   const [measureBody, width] = useMeasuredWidth2();
   const rowHeight = (width > 0 && width < 560 ? NARROW_ROW_HEIGHT : ROW_HEIGHT)[density];
-  const estimate2 = import_react128.default.useCallback((item) => item.kind === "row" && expanded.has(item.key) ? rowHeight + 320 : rowHeight, [rowHeight, expanded]);
-  import_react128.default.useLayoutEffect(() => {
+  const estimate2 = import_react131.default.useCallback((item) => item.kind === "row" && expanded.has(item.key) ? rowHeight + 320 : rowHeight, [rowHeight, expanded]);
+  import_react131.default.useLayoutEffect(() => {
     if (!scrolled.current || !streamRef.current) return;
     streamRef.current.scrollTop = 0;
     scrolled.current = false;
     setReading(null);
   }, [needle, agent, level, range, grouped, internal]);
-  import_react128.default.useEffect(() => {
+  import_react131.default.useEffect(() => {
     if (!target2) return void 0;
     const timer3 = setTimeout(() => setTarget(null), 1600);
     return () => clearTimeout(timer3);
@@ -109876,7 +110881,7 @@ var LogEvents = import_react128.default.memo(function LogEvents2({
     const lineId = frame2.id || item.key;
     const sentence3 = entrySentence(entry, nameOf);
     const duration3 = formatLogDuration(entry.durationMs);
-    return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
       "div",
       {
         className: [
@@ -109888,7 +110893,7 @@ var LogEvents = import_react128.default.memo(function LogEvents2({
         ].filter(Boolean).join(" "),
         "data-testid": "log-line:".concat(lineId),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
+          /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
             "button",
             {
               type: "button",
@@ -109900,40 +110905,40 @@ var LogEvents = import_react128.default.memo(function LogEvents2({
               "aria-expanded": isOpen,
               "data-testid": "log-line:".concat(lineId, ":toggle"),
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "logline__chevron", "aria-hidden": "true" }),
-                /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "logline__t", title: formatAbsoluteTime(entry.atMs) || void 0, children: formatLogTime(entry.atMs) }),
-                /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "logline__lvl logline__lvl--".concat(rowLevel), children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(StatusMark, { tone: levelTone(rowLevel) }),
+                /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "logline__chevron", "aria-hidden": "true" }),
+                /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "logline__t", title: formatAbsoluteTime(entry.atMs) || void 0, children: formatLogTime(entry.atMs) }),
+                /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "logline__lvl logline__lvl--".concat(rowLevel), children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(StatusMark, { tone: levelTone(rowLevel) }),
                   LEVEL_WORDS[rowLevel]
                 ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "cc-agent logline__src", title: identity || void 0, children: [
-                  identity && identity !== "_system" ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(AgentAvatar, { name: nameOf(identity), size: 18 }) : null,
-                  /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "cc-agent__name", children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(NumberedName, { children: identity && identity !== "_system" ? nameOf(identity) : "System" }) })
+                /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "cc-agent logline__src", title: identity || void 0, children: [
+                  identity && identity !== "_system" ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(AgentAvatar, { name: nameOf(identity), size: 18 }) : null,
+                  /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "cc-agent__name", children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(NumberedName, { children: identity && identity !== "_system" ? nameOf(identity) : "System" }) })
                 ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "logline__fam", title: frame2.event, children: entry.familyWord }),
-                /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "logline__msg", title: entry.snippet ? "".concat(sentence3, ": ").concat(entry.snippet) : sentence3, children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "logline__sentence", children: logWords(entry, identity, sentence3, nameOf) }),
-                  entry.snippet ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "logline__snippet", children: ": ".concat(entry.snippet) }) : null,
-                  hasStructuredOutput(frame2) ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "logline__badge", title: "Carries structured output", children: "structured" }) : null
+                /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "logline__fam", title: frame2.event, children: entry.familyWord }),
+                /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "logline__msg", title: entry.snippet ? "".concat(sentence3, ": ").concat(entry.snippet) : sentence3, children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "logline__sentence", children: logWords(entry, identity, sentence3, nameOf) }),
+                  entry.snippet ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "logline__snippet", children: ": ".concat(entry.snippet) }) : null,
+                  hasStructuredOutput(frame2) ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "logline__badge", title: "Carries structured output", children: "structured" }) : null
                 ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "logline__dur", children: duration3 })
+                /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "logline__dur", children: duration3 })
               ]
             }
           ),
-          isOpen ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "logline__detail", "data-testid": "log-line:".concat(lineId, ":detail"), children: [
-            /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(DetailFacts, { entry, directory: agentDirectory }),
-            /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("p", { className: "logline__words", children: [
+          isOpen ? /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "logline__detail", "data-testid": "log-line:".concat(lineId, ":detail"), children: [
+            /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(DetailFacts, { entry, directory: agentDirectory }),
+            /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("p", { className: "logline__words", children: [
               sentence3,
-              entry.snippet ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "logline__snippet", children: ": ".concat(entry.snippet) }) : null
+              entry.snippet ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "logline__snippet", children: ": ".concat(entry.snippet) }) : null
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("code", { className: "logline__summary", children: summarizeLogFrame(frame2) }),
-            /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("pre", { className: "logline__data", children: formatFrameData(frame2) }),
-            /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "logline__actions", children: [
-              canOpenChat && identity && identity !== "_system" ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(Button, { size: "sm", onClick: () => openChat(identity), "data-testid": "log-line:".concat(lineId, ":chat"), children: [
-                /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(KitGlyph, { name: "chat" }),
+            /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("code", { className: "logline__summary", children: summarizeLogFrame(frame2) }),
+            /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("pre", { className: "logline__data", children: formatFrameData(frame2) }),
+            /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "logline__actions", children: [
+              canOpenChat && identity && identity !== "_system" ? /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(Button, { size: "sm", onClick: () => openChat(identity), "data-testid": "log-line:".concat(lineId, ":chat"), children: [
+                /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(KitGlyph, { name: "chat" }),
                 "Open in chat"
               ] }) : null,
-              /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
                 TechnicalDetails,
                 {
                   className: "logline__tech",
@@ -109961,27 +110966,27 @@ var LogEvents = import_react128.default.memo(function LogEvents2({
     const lead = group.entries[group.entries.length - 1];
     const actor = group.actor;
     const span2 = group.endMs - group.startMs;
-    return /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
       "div",
       {
         className: ["logs__group", "logs__group--".concat(group.level), open ? "is-open" : "", target2 === item.key ? "is-target" : ""].filter(Boolean).join(" "),
         "data-testid": "logs-group:".concat(group.interactionId ?? group.key),
-        children: /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("button", { type: "button", className: "logs__group-row", "aria-expanded": open, onClick: (event) => {
+        children: /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("button", { type: "button", className: "logs__group-row", "aria-expanded": open, onClick: (event) => {
           if (!open) makeRoom(item, event.currentTarget);
           toggleGroup(group.key);
         }, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "logline__chevron", "aria-hidden": "true" }),
-          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "logline__t", children: formatLogTime(group.endMs) }),
-          /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "logline__lvl logline__lvl--".concat(group.level), children: [
-            /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(StatusMark, { tone: levelTone(group.level) }),
+          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "logline__chevron", "aria-hidden": "true" }),
+          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "logline__t", children: formatLogTime(group.endMs) }),
+          /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "logline__lvl logline__lvl--".concat(group.level), children: [
+            /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(StatusMark, { tone: levelTone(group.level) }),
             LEVEL_WORDS[group.level]
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "cc-agent logline__src", children: [
-            actor ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(AgentAvatar, { name: nameOf(actor), size: 18 }) : null,
-            /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "cc-agent__name", children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(NumberedName, { children: actor ? nameOf(actor) : "System" }) })
+          /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "cc-agent logline__src", children: [
+            actor ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(AgentAvatar, { name: nameOf(actor), size: 18 }) : null,
+            /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "cc-agent__name", children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(NumberedName, { children: actor ? nameOf(actor) : "System" }) })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { className: "logs__group-words", children: logWords(lead, actor, entrySentence(lead, nameOf), nameOf) }),
-          /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "logs__group-meta", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "logs__group-words", children: logWords(lead, actor, entrySentence(lead, nameOf), nameOf) }),
+          /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "logs__group-meta", children: [
             plural(group.entries.length, "event"),
             span2 >= 1e3 ? " \xB7 ".concat(formatLogDuration(span2)) : ""
           ] })
@@ -110003,16 +111008,16 @@ var LogEvents = import_react128.default.memo(function LogEvents2({
       announce: false
     }
   ];
-  return /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(PanelShell, { className: "logs", testId: "logs-panel", density, showTechnicalIds, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(PanelShell, { className: "logs", testId: "logs-panel", density, showTechnicalIds, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
       PanelHeader,
       {
         title: "Logs",
         summary: summaryFacts,
         summaryTestId: "logs-summary",
         refreshing: history.loading,
-        actions: /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(import_jsx_runtime152.Fragment, { children: [
-          timeLabel ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
+        actions: /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(import_jsx_runtime155.Fragment, { children: [
+          timeLabel ? /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
             Button,
             {
               size: "sm",
@@ -110022,12 +111027,12 @@ var LogEvents = import_react128.default.memo(function LogEvents2({
               "aria-label": "Clear the time range ".concat(timeLabel),
               onClick: () => setRange(null),
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("span", { children: timeLabel }),
-                /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(KitGlyph, { name: "close" })
+                /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { children: timeLabel }),
+                /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(KitGlyph, { name: "close" })
               ]
             }
           ) : null,
-          follow && reading && arrivals > 0 ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
+          follow && reading && arrivals > 0 ? /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
             Button,
             {
               size: "sm",
@@ -110037,13 +111042,13 @@ var LogEvents = import_react128.default.memo(function LogEvents2({
               onClick: resume,
               "data-testid": "logs-new",
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(KitGlyph, { name: "arrow-right" }),
+                /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(KitGlyph, { name: "arrow-right" }),
                 arrivals.toLocaleString(),
                 " new"
               ]
             }
           ) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)(
+          /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
             Button,
             {
               size: "sm",
@@ -110057,9 +111062,9 @@ var LogEvents = import_react128.default.memo(function LogEvents2({
               },
               "data-testid": "logs-follow",
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(StatusMark, { tone: follow ? "live" : "neutral" }),
+                /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(StatusMark, { tone: follow ? "live" : "neutral" }),
                 follow ? "Pause" : "Resume",
-                !follow && newWhilePaused ? /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("span", { className: "cc-count", children: [
+                !follow && newWhilePaused ? /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "cc-count", children: [
                   newWhilePaused.toLocaleString(),
                   " new"
                 ] }) : null
@@ -110070,7 +111075,7 @@ var LogEvents = import_react128.default.memo(function LogEvents2({
         menu: { label: "More actions for Logs", items: menuItems, triggerTestId: "logs-menu" }
       }
     ),
-    loaded2 ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(GlanceStrip, { className: "logs__strip", ariaLabel: "Activity by time", disclosureLabel: "chart", children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+    loaded2 ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(GlanceStrip, { className: "logs__strip", ariaLabel: "Activity by time", disclosureLabel: "chart", children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
       SeverityStrip,
       {
         bins,
@@ -110084,13 +111089,13 @@ var LogEvents = import_react128.default.memo(function LogEvents2({
         testIdPrefix: "logs"
       }
     ) }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
       FilterBar,
       {
         className: "logs__toolbar",
         ariaLabel: "Filter logs",
         search: { label: "Search events and text", value: query, onChange: setQuery, placeholder: "Search events and text", testId: "logs-search" },
-        afterSearch: searchAgents ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+        afterSearch: searchAgents ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
           ActivityAgentPicker,
           {
             agents,
@@ -110103,7 +111108,7 @@ var LogEvents = import_react128.default.memo(function LogEvents2({
             paused: Boolean(paused),
             coverage: history.coverage
           }
-        ) : /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+        ) : /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
           SelectField,
           {
             label: "Agent",
@@ -110129,25 +111134,25 @@ var LogEvents = import_react128.default.memo(function LogEvents2({
         onClear: clearFilters
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "logs__body", ref: measureBody, children: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "logs__stream", ref: streamRef, onScroll: (event) => {
+    /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("div", { className: "logs__body", ref: measureBody, children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("div", { className: "logs__stream", ref: streamRef, onScroll: (event) => {
       const away = event.currentTarget.scrollTop > 0;
       if (away === scrolled.current) return;
       scrolled.current = away;
       setReading(away ? rows2 : null);
-    }, children: items.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(VirtualRows, { items, estimate: estimate2, density, scrollRef: streamRef, apiRef, preserveAnchor: true, children: ({ start: start2, end, padTop, padBottom, minHeight, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime152.jsxs)("div", { className: "logs__list", role: "list", "aria-label": "Events, newest first", style: { minHeight }, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "logs__pad", style: { height: padTop }, "aria-hidden": "true" }),
-      items.slice(start2, end).map((item, index3) => /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { role: "listitem", ref: measureRef(item.key), className: "logs__item", "aria-posinset": start2 + index3 + 1, "aria-setsize": items.length, children: item.kind === "row" ? renderRow(item) : renderGroup(item) }, item.key)),
-      /* @__PURE__ */ (0, import_jsx_runtime152.jsx)("div", { className: "logs__pad", style: { height: padBottom }, "aria-hidden": "true" })
-    ] }) }) : filtered ? /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+    }, children: items.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(VirtualRows, { items, estimate: estimate2, density, scrollRef: streamRef, apiRef, preserveAnchor: true, children: ({ start: start2, end, padTop, padBottom, minHeight, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "logs__list", role: "list", "aria-label": "Events, newest first", style: { minHeight }, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("div", { className: "logs__pad", style: { height: padTop }, "aria-hidden": "true" }),
+      items.slice(start2, end).map((item, index3) => /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("div", { role: "listitem", ref: measureRef(item.key), className: "logs__item", "aria-posinset": start2 + index3 + 1, "aria-setsize": items.length, children: item.kind === "row" ? renderRow(item) : renderGroup(item) }, item.key)),
+      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("div", { className: "logs__pad", style: { height: padBottom }, "aria-hidden": "true" })
+    ] }) }) : filtered ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
       EmptyState,
       {
         kind: "filtered",
         illustration: "search",
         title: "No matching events",
         body: historyHint(history.coverage?.states.get(agent)) || "Nothing in the log matches these filters.",
-        action: /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(Button, { size: "sm", onClick: clearFilters, children: "Clear filters" })
+        action: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(Button, { size: "sm", onClick: clearFilters, children: "Clear filters" })
       }
-    ) : /* @__PURE__ */ (0, import_jsx_runtime152.jsx)(
+    ) : /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
       EmptyState,
       {
         illustration: "timeline",
@@ -110159,25 +111164,25 @@ var LogEvents = import_react128.default.memo(function LogEvents2({
 });
 
 // src/panels/Topbar.tsx
-var import_react130 = __toESM(require("react"));
+var import_react133 = __toESM(require("react"));
 
 // src/panels/PersonalMcpToken.tsx
-var import_react129 = __toESM(require("react"));
-var import_jsx_runtime153 = require("react/jsx-runtime");
+var import_react132 = __toESM(require("react"));
+var import_jsx_runtime156 = require("react/jsx-runtime");
 function PersonalMcpToken({ baseUrl, callerScope }) {
-  const [grant, setGrant] = import_react129.default.useState();
-  const [busy, setBusy] = import_react129.default.useState(false);
-  const [error48, setError] = import_react129.default.useState(false);
-  const pending = import_react129.default.useRef(null);
-  import_react129.default.useEffect(() => () => pending.current?.abort(), []);
-  import_react129.default.useEffect(() => {
+  const [grant, setGrant] = import_react132.default.useState();
+  const [busy, setBusy] = import_react132.default.useState(false);
+  const [error48, setError] = import_react132.default.useState(false);
+  const pending = import_react132.default.useRef(null);
+  import_react132.default.useEffect(() => () => pending.current?.abort(), []);
+  import_react132.default.useEffect(() => {
     if (!grant?.expires_at) return;
     const timer3 = setTimeout(() => setGrant({ expires_at: null }), Math.max(0, grant.expires_at * 1e3 - Date.now()));
     return () => clearTimeout(timer3);
   }, [grant]);
   const endpoint = new URL(baseUrl + CONSOLE_REST_PATHS2.mcp, window.location.href);
   if (endpoint.origin !== window.location.origin || endpoint.username || endpoint.password || endpoint.search || endpoint.hash || !callerScope || endpoint.protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(endpoint.hostname)) return null;
-  async function manage(action) {
+  async function manage(action2) {
     if (pending.current) return;
     const controller = new AbortController();
     pending.current = controller;
@@ -110194,14 +111199,14 @@ function PersonalMcpToken({ baseUrl, callerScope }) {
         cache: "no-store",
         signal: controller.signal,
         headers: { "content-type": "application/json", "x-meerkat-console": "personal-mcp" },
-        body: JSON.stringify({ action, expected_caller_scope: callerScope })
+        body: JSON.stringify({ action: action2, expected_caller_scope: callerScope })
       });
       if (!response.ok) throw new Error();
       const value = await response.json();
       if (value.expires_at !== null && !Number.isSafeInteger(value.expires_at)) throw new Error();
-      if (action === "issue" && (!value.expires_at || !value.token?.match(/^mcp_pat_[a-zA-Z0-9_-]{43}$/))) throw new Error();
+      if (action2 === "issue" && (!value.expires_at || !value.token?.match(/^mcp_pat_[a-zA-Z0-9_-]{43}$/))) throw new Error();
       if (!controller.signal.aborted) {
-        setGrant({ expires_at: value.expires_at, ...action === "issue" ? { token: value.token } : {} });
+        setGrant({ expires_at: value.expires_at, ...action2 === "issue" ? { token: value.token } : {} });
       }
     } catch {
       setError(true);
@@ -110211,34 +111216,34 @@ function PersonalMcpToken({ baseUrl, callerScope }) {
       setBusy(false);
     }
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("section", { className: "meta-topbar__mcp", "aria-label": "Personal MCP access", children: grant ? /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(import_jsx_runtime153.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("strong", { children: "Personal MCP token" }),
-    /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("section", { className: "meta-topbar__mcp", "aria-label": "Personal MCP access", children: grant ? /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)(import_jsx_runtime156.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("strong", { children: "Personal MCP token" }),
+    /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("span", { children: [
       "Connect to ",
-      /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("code", { children: endpoint.href }),
+      /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("code", { children: endpoint.href }),
       " with a bearer token. The client can list agents, read timelines and send messages as you."
     ] }),
-    grant.expires_at ? /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("span", { children: [
+    grant.expires_at ? /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("span", { children: [
       "Expires by ",
       new Date(grant.expires_at * 1e3).toLocaleTimeString(),
       " or when you sign out."
-    ] }) : /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { children: "Valid for up to one hour, while signed in." }),
-    grant.token ? /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(import_jsx_runtime153.Fragment, { children: [
-      /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)("label", { children: [
+    ] }) : /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("span", { children: "Valid for up to one hour, while signed in." }),
+    grant.token ? /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)(import_jsx_runtime156.Fragment, { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("label", { children: [
         "Copy now. Closing hides this token.",
-        /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("input", { "aria-label": "Personal MCP token", autoFocus: true, autoComplete: "off", spellCheck: false, readOnly: true, value: grant.token, onFocus: (event) => event.currentTarget.select() })
+        /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("input", { "aria-label": "Personal MCP token", autoFocus: true, autoComplete: "off", spellCheck: false, readOnly: true, value: grant.token, onFocus: (event) => event.currentTarget.select() })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Button, { size: "sm", onClick: () => setGrant({ expires_at: grant.expires_at }), children: "Hide token" })
+      /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(Button, { size: "sm", onClick: () => setGrant({ expires_at: grant.expires_at }), children: "Hide token" })
     ] }) : null,
-    grant.expires_at ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Button, { size: "sm", onClick: () => void manage("revoke"), children: "Revoke token" }) : /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Button, { size: "sm", onClick: () => void manage("issue"), children: "Generate token" })
-  ] }) : /* @__PURE__ */ (0, import_jsx_runtime153.jsxs)(import_jsx_runtime153.Fragment, { children: [
-    error48 ? /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { role: "alert", children: "Could not confirm token status. Check again before using the token." }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(Button, { size: "sm", disabled: busy, onClick: () => void manage("status"), children: busy ? "Checking\u2026" : "Personal MCP token" })
+    grant.expires_at ? /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(Button, { size: "sm", onClick: () => void manage("revoke"), children: "Revoke token" }) : /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(Button, { size: "sm", onClick: () => void manage("issue"), children: "Generate token" })
+  ] }) : /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)(import_jsx_runtime156.Fragment, { children: [
+    error48 ? /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("span", { role: "alert", children: "Could not confirm token status. Check again before using the token." }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(Button, { size: "sm", disabled: busy, onClick: () => void manage("status"), children: busy ? "Checking\u2026" : "Personal MCP token" })
   ] }) });
 }
 
 // src/panels/Topbar.tsx
-var import_jsx_runtime154 = require("react/jsx-runtime");
+var import_jsx_runtime157 = require("react/jsx-runtime");
 function postSignOut(href) {
   const form = document.createElement("form");
   form.method = "post";
@@ -110253,16 +111258,16 @@ function PanelGlyph({ side, open }) {
   const point4 = open ? dividerLeft ? 1 : -1 : dividerLeft ? -1 : 1;
   const x1 = cx6 + point4 * 1.6;
   const x22 = cx6 - point4 * 1.6;
-  return /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)(
     "svg",
     {
       viewBox: "0 0 24 24",
       "aria-hidden": "true",
       focusable: "false",
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("rect", { x: "3", y: "5", width: "18", height: "14", rx: "1.5" }),
-        /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("path", { d: dividerLeft ? "M9 5 L9 19" : "M15 5 L15 19" }),
-        /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("path", { d: "M".concat(x1, " 9.5 L").concat(x22, " 12 L").concat(x1, " 14.5") })
+        /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("rect", { x: "3", y: "5", width: "18", height: "14", rx: "1.5" }),
+        /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("path", { d: dividerLeft ? "M9 5 L9 19" : "M15 5 L15 19" }),
+        /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("path", { d: "M".concat(x1, " 9.5 L").concat(x22, " 12 L").concat(x1, " 14.5") })
       ]
     }
   );
@@ -110276,13 +111281,13 @@ function teamStateWords(status) {
   }
 }
 function TeamDetails({ mobName, mobStatus, environment, brandLabel }) {
-  const [open, setOpen] = import_react130.default.useState(false);
-  const triggerRef = import_react130.default.useRef(null);
-  const id = "".concat(import_react130.default.useId(), "-team");
+  const [open, setOpen] = import_react133.default.useState(false);
+  const triggerRef = import_react133.default.useRef(null);
+  const id = "".concat(import_react133.default.useId(), "-team");
   const state = teamStateWords(mobStatus);
   const label2 = [mobName, state, environment].filter(Boolean).join(" \xB7 ");
-  return /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(import_jsx_runtime154.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)(import_jsx_runtime157.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)(
       "button",
       {
         type: "button",
@@ -110295,17 +111300,17 @@ function TeamDetails({ mobName, mobStatus, environment, brandLabel }) {
         title: label2,
         onClick: () => setOpen((value) => !value),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("span", { className: "meta-topbar__mob meta-topbar__team", "data-testid": "topbar-team", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "meta-topbar__mob-status", "data-status": mobStatus, "aria-hidden": "true" }),
-            /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "meta-topbar__team-name", children: mobName }),
-            /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "meta-topbar__team-state", children: state }),
-            /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(Icon, { name: "i-chevron", className: "meta-topbar__team-chevron" })
+          /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)("span", { className: "meta-topbar__mob meta-topbar__team", "data-testid": "topbar-team", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("span", { className: "meta-topbar__mob-status", "data-status": mobStatus, "aria-hidden": "true" }),
+            /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("span", { className: "meta-topbar__team-name", children: mobName }),
+            /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("span", { className: "meta-topbar__team-state", children: state }),
+            /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(Icon, { name: "i-chevron", className: "meta-topbar__team-chevron" })
           ] }),
-          environment ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "meta-topbar__env", "data-testid": "topbar-environment", children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(Chip, { tone: "neutral", title: "Environment: ".concat(environment), children: environment }) }) : null
+          environment ? /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("span", { className: "meta-topbar__env", "data-testid": "topbar-environment", children: /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(Chip, { tone: "neutral", title: "Environment: ".concat(environment), children: environment }) }) : null
         ]
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(
       Popover,
       {
         id,
@@ -110316,17 +111321,17 @@ function TeamDetails({ mobName, mobStatus, environment, brandLabel }) {
         ariaLabel: "Team details",
         className: "meta-topbar__team-popover",
         width: 280,
-        children: /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("dl", { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("dt", { children: "Team" }),
-          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("dd", { children: mobName }),
-          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("dt", { children: "Status" }),
-          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("dd", { children: state }),
-          environment ? /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(import_jsx_runtime154.Fragment, { children: [
-            /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("dt", { children: "Environment" }),
-            /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("dd", { children: environment })
+        children: /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)("dl", { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("dt", { children: "Team" }),
+          /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("dd", { children: mobName }),
+          /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("dt", { children: "Status" }),
+          /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("dd", { children: state }),
+          environment ? /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)(import_jsx_runtime157.Fragment, { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("dt", { children: "Environment" }),
+            /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("dd", { children: environment })
           ] }) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("dt", { children: "Console" }),
-          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("dd", { children: brandLabel })
+          /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("dt", { children: "Console" }),
+          /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("dd", { children: brandLabel })
         ] })
       }
     )
@@ -110338,9 +111343,9 @@ function DisplayOptions({
   onChoose,
   onReset
 }) {
-  const [open, setOpen] = import_react130.default.useState(false);
-  const triggerRef = import_react130.default.useRef(null);
-  const popoverId = "".concat(import_react130.default.useId(), "-display");
+  const [open, setOpen] = import_react133.default.useState(false);
+  const triggerRef = import_react133.default.useRef(null);
+  const popoverId = "".concat(import_react133.default.useId(), "-display");
   const controls = [
     {
       label: "Theme",
@@ -110386,14 +111391,14 @@ function DisplayOptions({
       hint: display.motion === "reduced" ? "Pulses and movement stop." : "Follows your system setting."
     }
   ];
-  return /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(import_jsx_runtime154.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)(import_jsx_runtime157.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(
       IconButton,
       {
         ref: triggerRef,
         label: "Display",
         title: "Display settings",
-        icon: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(Icon, { name: "i-sliders" }),
+        icon: /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(Icon, { name: "i-sliders" }),
         badge: chosen,
         "aria-haspopup": "dialog",
         "aria-expanded": open,
@@ -110403,7 +111408,7 @@ function DisplayOptions({
         onClick: () => setOpen((value) => !value)
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(
       ViewOptions,
       {
         open,
@@ -110424,12 +111429,12 @@ function DisplayOptions({
   ] });
 }
 function IdentityChip({ identity }) {
-  const [open, setOpen] = import_react130.default.useState(false);
-  const triggerRef = import_react130.default.useRef(null);
-  const popoverId = "".concat(import_react130.default.useId(), "-identity");
+  const [open, setOpen] = import_react133.default.useState(false);
+  const triggerRef = import_react133.default.useRef(null);
+  const popoverId = "".concat(import_react133.default.useId(), "-identity");
   const signOut = identity.signOut;
-  const [leaving, setLeaving] = import_react130.default.useState(false);
-  const warningId = import_react130.default.useId();
+  const [leaving, setLeaving] = import_react133.default.useState(false);
+  const warningId = import_react133.default.useId();
   function signOutThen(event, leave) {
     if (leaving) {
       event.preventDefault();
@@ -110441,8 +111446,8 @@ function IdentityChip({ identity }) {
     setLeaving(true);
     void pending.then(leave, leave);
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("div", { className: "meta-topbar__identity", "data-testid": "identity-chip", "data-kind": identity.kind, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)("div", { className: "meta-topbar__identity", "data-testid": "identity-chip", "data-kind": identity.kind, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)(
       "button",
       {
         ref: triggerRef,
@@ -110455,13 +111460,13 @@ function IdentityChip({ identity }) {
         title: "".concat(identity.label, " (").concat(identity.detail, ")"),
         onClick: () => setOpen((value) => !value),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(Icon, { name: "i-person", className: "meta-topbar__identity-icon" }),
-          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "meta-topbar__identity-mark", "aria-hidden": "true" }),
-          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "meta-topbar__identity-label", children: identity.label })
+          /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(Icon, { name: "i-person", className: "meta-topbar__identity-icon" }),
+          /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("span", { className: "meta-topbar__identity-mark", "aria-hidden": "true" }),
+          /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("span", { className: "meta-topbar__identity-label", children: identity.label })
         ]
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)(
+    /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)(
       Popover,
       {
         open,
@@ -110474,20 +111479,20 @@ function IdentityChip({ identity }) {
         className: "meta-topbar__identity-popover",
         width: 260,
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "meta-topbar__identity-name", children: identity.label }),
-          /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "meta-topbar__identity-detail", children: identity.detail }),
-          open && !leaving && identity.kind === "person" && identity.personalMcp ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(PersonalMcpToken, { ...identity.personalMcp }, identity.personalMcp.callerScope) : null,
-          signOut && identity.onSignOut ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { id: warningId, className: "meta-topbar__identity-warning", children: "Signing out clears your queued messages and drafts across all tabs of this console in this browser." }) : null,
-          signOut?.method === "post" ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("p", { className: "meta-topbar__identity-name", children: identity.label }),
+          /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("p", { className: "meta-topbar__identity-detail", children: identity.detail }),
+          open && !leaving && identity.kind === "person" && identity.personalMcp ? /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(PersonalMcpToken, { ...identity.personalMcp }, identity.personalMcp.callerScope) : null,
+          signOut && identity.onSignOut ? /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("p", { id: warningId, className: "meta-topbar__identity-warning", children: "Signing out clears your queued messages and drafts across all tabs of this console in this browser." }) : null,
+          signOut?.method === "post" ? /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(
             "form",
             {
               method: "post",
               action: signOut.href,
               className: "meta-topbar__identity-sign-out",
               onSubmit: (event) => signOutThen(event, () => postSignOut(signOut.href)),
-              children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(Button, { type: "submit", size: "sm", disabled: leaving, "aria-describedby": identity.onSignOut ? warningId : void 0, children: leaving ? "Signing out\u2026" : "Sign out" })
+              children: /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(Button, { type: "submit", size: "sm", disabled: leaving, "aria-describedby": identity.onSignOut ? warningId : void 0, children: leaving ? "Signing out\u2026" : "Sign out" })
             }
-          ) : signOut ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+          ) : signOut ? /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(
             "a",
             {
               className: "cc-btn cc-btn--sm meta-topbar__identity-sign-out",
@@ -110524,13 +111529,13 @@ function Topbar({
   onToggleSidebar,
   onToggleRail
 }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("header", { className: "meta-topbar", "data-testid": "meta-topbar", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("h1", { className: "cc-visually-hidden", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)("header", { className: "meta-topbar", "data-testid": "meta-topbar", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)("h1", { className: "cc-visually-hidden", children: [
       brandLabel,
       " \xB7 ",
       mobName
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(
       "button",
       {
         type: "button",
@@ -110540,31 +111545,31 @@ function Topbar({
         "aria-label": sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar",
         title: sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar",
         "data-testid": "sidebar-collapse-toggle",
-        children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(PanelGlyph, { side: "left", open: !sidebarCollapsed })
+        children: /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(PanelGlyph, { side: "left", open: !sidebarCollapsed })
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("div", { className: "meta-topbar__brand", children: [
-      brandLogoUrl ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("img", { className: "meta-topbar__brand-logo", src: brandLogoUrl, alt: brandLogoAlt || brandLabel }) : /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { className: "meta-topbar__brand-mark" }),
-      /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("span", { title: brandLabel, children: brandLabel })
+    /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)("div", { className: "meta-topbar__brand", children: [
+      brandLogoUrl ? /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("img", { className: "meta-topbar__brand-logo", src: brandLogoUrl, alt: brandLogoAlt || brandLabel }) : /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("span", { className: "meta-topbar__brand-mark" }),
+      /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("span", { title: brandLabel, children: brandLabel })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(TeamDetails, { mobName, mobStatus, environment, brandLabel }),
-    /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("div", { className: "meta-topbar__spacer" }),
+    /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(TeamDetails, { mobName, mobStatus, environment, brandLabel }),
+    /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("div", { className: "meta-topbar__spacer" }),
     connectionStatus,
-    identity ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(IdentityChip, { identity }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime154.jsxs)("div", { className: "meta-topbar__util", children: [
-      display && onChooseDisplay && onResetDisplay ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(DisplayOptions, { display, chosen: displayChosen, onChoose: onChooseDisplay, onReset: onResetDisplay }) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+    identity ? /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(IdentityChip, { identity }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)("div", { className: "meta-topbar__util", children: [
+      display && onChooseDisplay && onResetDisplay ? /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(DisplayOptions, { display, chosen: displayChosen, onChoose: onChooseDisplay, onReset: onResetDisplay }) : null,
+      /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(
         IconButton,
         {
           label: "Switch to ".concat(theme === "dark" ? "light" : "dark", " mode"),
-          icon: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(Icon, { name: theme === "dark" ? "i-sun" : "i-moon" }),
+          icon: /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(Icon, { name: theme === "dark" ? "i-sun" : "i-moon" }),
           className: "meta-topbar__icon",
           "data-testid": "theme-toggle",
           onClick: onToggleTheme
         }
       )
     ] }),
-    railVisible ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(
+    railVisible ? /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(
       "button",
       {
         type: "button",
@@ -110574,14 +111579,14 @@ function Topbar({
         "aria-label": railCollapsed ? "Expand signals rail" : "Collapse signals rail",
         title: railCollapsed ? "Expand signals rail" : "Collapse signals rail",
         "data-testid": "signals-rail-collapse-toggle",
-        children: /* @__PURE__ */ (0, import_jsx_runtime154.jsx)(PanelGlyph, { side: "right", open: !railCollapsed })
+        children: /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(PanelGlyph, { side: "right", open: !railCollapsed })
       }
     ) : null
   ] });
 }
 
 // src/panels/Tweaks.tsx
-var import_react131 = __toESM(require("react"));
+var import_react134 = __toESM(require("react"));
 var DISPLAY_STORAGE_KEYS = {
   theme: "meta-console-theme",
   variant: "meta-console-variant",
@@ -110634,13 +111639,13 @@ function resolveDisplaySettings(chosen, configured = {}) {
   };
 }
 function useConsoleDisplay(configured = {}, scope) {
-  const [state, setState] = import_react131.default.useState(() => ({ scope, chosen: readDisplayChoices(displayStorage(), scope) }));
+  const [state, setState] = import_react134.default.useState(() => ({ scope, chosen: readDisplayChoices(displayStorage(), scope) }));
   let chosen = state.chosen;
   if (state.scope !== scope) {
     chosen = readDisplayChoices(displayStorage(), scope);
     setState({ scope, chosen });
   }
-  import_react131.default.useEffect(() => {
+  import_react134.default.useEffect(() => {
     if (typeof window === "undefined") return void 0;
     const names = Object.values(DISPLAY_STORAGE_KEYS);
     const onStorage = (event) => {
@@ -110651,7 +111656,7 @@ function useConsoleDisplay(configured = {}, scope) {
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
   }, [scope]);
-  const choose = import_react131.default.useCallback((key, value) => {
+  const choose = import_react134.default.useCallback((key, value) => {
     if (normalizeDisplayValue(key, value) === null) return;
     setState((current) => ({ ...current, chosen: { ...current.chosen, [key]: value } }));
     try {
@@ -110660,7 +111665,7 @@ function useConsoleDisplay(configured = {}, scope) {
     } catch {
     }
   }, [scope]);
-  const reset = import_react131.default.useCallback(() => {
+  const reset = import_react134.default.useCallback(() => {
     setState((current) => ({ ...current, chosen: {} }));
     const storage2 = displayStorage();
     for (const key of DISPLAY_KEYS) {
@@ -110675,7 +111680,7 @@ function useConsoleDisplay(configured = {}, scope) {
   const configuredVariant = configured.variant;
   const configuredDensity = configured.density;
   const configuredMotion = configured.motion;
-  const settings = import_react131.default.useMemo(
+  const settings = import_react134.default.useMemo(
     () => resolveDisplaySettings(chosen, {
       theme: configuredTheme,
       variant: configuredVariant,
@@ -110688,7 +111693,7 @@ function useConsoleDisplay(configured = {}, scope) {
 }
 
 // src/panels/Sidebar.tsx
-var import_react132 = __toESM(require("react"));
+var import_react135 = __toESM(require("react"));
 
 // src/lib/agent-hosts.ts
 function hints(agent) {
@@ -110713,7 +111718,7 @@ function indexHosts(agents) {
     if (!matches2) index3.set(name2, [position3]);
     else if (matches2[matches2.length - 1] !== position3) matches2.push(position3);
   };
-  const priority = agents.map((agent, position3) => {
+  const priority2 = agents.map((agent, position3) => {
     for (const key of [agent.identity, agent.member_id, agent.agent_id]) {
       if (!key) continue;
       const lower = key.toLowerCase();
@@ -110757,7 +111762,7 @@ function indexHosts(agents) {
     matches.set(reference, result);
     return result;
   }
-  return { priority, resolve };
+  return { priority: priority2, resolve };
 }
 var indices = /* @__PURE__ */ new WeakMap();
 function defaultDelegate(agent) {
@@ -110809,7 +111814,7 @@ function lowerBound(values, needle) {
 }
 
 // src/panels/Sidebar.tsx
-var import_jsx_runtime155 = require("react/jsx-runtime");
+var import_jsx_runtime158 = require("react/jsx-runtime");
 var ALL_NAV = ["topology", "timeline", "gating", "roster", "routing", "logs", "health", "access", "memory", "workgraph", "workorders", "schedules"];
 var NAV_LABEL = {
   topology: "Topology",
@@ -111961,40 +112966,40 @@ function sidebarDragPreviewRows(rows2, item) {
 function renderSidebarDragPreviewRows(rows2) {
   return rows2.map((row) => {
     if (row.kind === "section") {
-      return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
+      return /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
         "div",
         {
           className: "sidebar__drag-preview-section",
           "data-pinned": row.pinned ? "true" : void 0,
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__sec-label", children: row.bucket }),
-            /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__sec-spacer" }),
-            /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__sec-count", children: row.count })
+            /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__sec-label", children: row.bucket }),
+            /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__sec-spacer" }),
+            /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__sec-count", children: row.count })
           ]
         },
         "preview:".concat(row.key)
       );
     }
     if (row.kind === "subgroup") {
-      return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "sidebar__drag-preview-subgroup", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { children: row.label }),
-        /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__sec-spacer" }),
-        /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__sec-count", children: row.count })
+      return /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("div", { className: "sidebar__drag-preview-subgroup", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { children: row.label }),
+        /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__sec-spacer" }),
+        /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__sec-count", children: row.count })
       ] }, "preview:".concat(row.key));
     }
     if (row.kind === "empty") {
-      return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("div", { className: "sidebar__drag-preview-empty", children: row.sectionConfig?.empty_title || row.sectionConfig?.empty_text || "No agents" }, "preview:".concat(row.key));
+      return /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("div", { className: "sidebar__drag-preview-empty", children: row.sectionConfig?.empty_title || row.sectionConfig?.empty_text || "No agents" }, "preview:".concat(row.key));
     }
-    return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
       "div",
       {
         className: "sidebar__drag-preview-agent ".concat(row.row.childOfHost ? "sidebar__drag-preview-agent--child" : ""),
         "data-depth": row.row.childOfHost ? String(Math.min(row.row.depth, 3)) : void 0,
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(StatusMark, { tone: agentRowStatus(row.row.agent).tone, className: "agent__mark" }),
-          /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "sidebar__drag-preview-agent-body", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "agent__name", children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(NumberedName, { children: sidebarAgentTitle(row.row.agent) }) }),
-            agentKindLabel(row.row.agent) ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "agent__detail", children: agentKindLabel(row.row.agent) }) : null
+          /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(StatusMark, { tone: agentRowStatus(row.row.agent).tone, className: "agent__mark" }),
+          /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("span", { className: "sidebar__drag-preview-agent-body", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "agent__name", children: /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(NumberedName, { children: sidebarAgentTitle(row.row.agent) }) }),
+            agentKindLabel(row.row.agent) ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "agent__detail", children: agentKindLabel(row.row.agent) }) : null
           ] })
         ]
       },
@@ -112056,10 +113061,10 @@ function pendingOrderFocusMatchesElement(pending, element2) {
   return true;
 }
 function useRosterSize(collapsed) {
-  const ref = import_react132.default.useRef(null);
-  const [height, setHeight] = import_react132.default.useState(0);
-  const [shortActions, setShortActions] = import_react132.default.useState(false);
-  import_react132.default.useLayoutEffect(() => {
+  const ref = import_react135.default.useRef(null);
+  const [height, setHeight] = import_react135.default.useState(0);
+  const [shortActions, setShortActions] = import_react135.default.useState(false);
+  import_react135.default.useLayoutEffect(() => {
     const element2 = ref.current;
     if (!element2) return void 0;
     const touch = window.matchMedia?.("(pointer: coarse)");
@@ -112085,14 +113090,14 @@ function useRosterSize(collapsed) {
   return [ref, height, shortActions];
 }
 function AgentActionsMenu({ id, title, identity, pinned, toggle: toggle2 }) {
-  const [result, setResult] = import_react132.default.useState(null);
-  import_react132.default.useEffect(() => {
+  const [result, setResult] = import_react135.default.useState(null);
+  import_react135.default.useEffect(() => {
     if (result === null) return;
     const timer3 = window.setTimeout(() => setResult(null), 1600);
     return () => window.clearTimeout(timer3);
   }, [result]);
-  return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(import_jsx_runtime155.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(import_jsx_runtime158.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
       OverflowMenu,
       {
         label: "Actions for ".concat(title),
@@ -112114,7 +113119,7 @@ function AgentActionsMenu({ id, title, identity, pinned, toggle: toggle2 }) {
         ]
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "cc-visually-hidden", role: "status", children: result === null ? "" : result ? "Identity copied" : "Could not copy identity" })
+    /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "cc-visually-hidden", role: "status", children: result === null ? "" : result ? "Identity copied" : "Could not copy identity" })
   ] });
 }
 function renderAgentRow({
@@ -112137,9 +113142,9 @@ function renderAgentRow({
   const identity = agent.identity || agent.member_id;
   const inbox = inboxCount(agent);
   const recent = !shortActions && activity2.some((value) => value > 0);
-  const unread = inbox > 0 ? /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "agent__inbox", title: "".concat(inbox, " unread"), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { "aria-hidden": "true", children: inbox > 999 ? "999+" : inbox }),
-    /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "cc-visually-hidden", children: [
+  const unread = inbox > 0 ? /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("span", { className: "agent__inbox", title: "".concat(inbox, " unread"), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { "aria-hidden": "true", children: inbox > 999 ? "999+" : inbox }),
+    /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("span", { className: "cc-visually-hidden", children: [
       inbox,
       " unread"
     ] })
@@ -112148,13 +113153,13 @@ function renderAgentRow({
   const pinned = isAgentPinned2(agent, pinnedAgentIds);
   const title = sidebarAgentTitle(agent);
   const movable = reorder?.enabled === true;
-  return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
     "div",
     {
       className: "agent-row ".concat(childOfHost ? "agent-row--child" : ""),
       "data-depth": childOfHost ? String(Math.min(depth, 3)) : void 0,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
+        /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
           "div",
           {
             className: "agent ".concat(childOfHost ? "agent--child" : "", " ").concat(agent.member_id === selectedMemberId ? "is-active" : ""),
@@ -112185,7 +113190,7 @@ function renderAgentRow({
             role: "button",
             tabIndex: 0,
             children: [
-              movable ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+              movable ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
                 "span",
                 {
                   className: "agent__grip",
@@ -112196,8 +113201,8 @@ function renderAgentRow({
                   onClick: (event) => event.stopPropagation()
                 }
               ) : null,
-              reorder?.dragOver ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "agent__drop-line", "data-where": reorder.dragOver, "aria-hidden": "true" }) : null,
-              branches ? [0, 1, 2].map((level) => branches & 1 << level ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+              reorder?.dragOver ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "agent__drop-line", "data-where": reorder.dragOver, "aria-hidden": "true" }) : null,
+              branches ? [0, 1, 2].map((level) => branches & 1 << level ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
                 "span",
                 {
                   className: "agent__branch",
@@ -112207,15 +113212,15 @@ function renderAgentRow({
                 },
                 level
               ) : null) : null,
-              /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(StatusMark, { tone: status.tone, className: "agent__mark", testId: "sidebar-agent-mark:".concat(agent.member_id) }),
-              /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "agent__body", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "agent__title-line", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "agent__name", title, children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(NumberedName, { children: title }) }),
-                  badges.length > 0 || agent.side_chat_of ? /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "agent__badges", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(StatusMark, { tone: status.tone, className: "agent__mark", testId: "sidebar-agent-mark:".concat(agent.member_id) }),
+              /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("span", { className: "agent__body", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("span", { className: "agent__title-line", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "agent__name", title, children: /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(NumberedName, { children: title }) }),
+                  badges.length > 0 || agent.side_chat_of ? /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("span", { className: "agent__badges", children: [
                     agent.side_chat_of ? (
                       // A chat glyph in a small pill; the words are its tooltip
                       // and its text for assistive tech, so the name keeps the room.
-                      /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
+                      /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
                         "span",
                         {
                           className: "agent__badge agent__badge--icon",
@@ -112223,21 +113228,21 @@ function renderAgentRow({
                           "data-testid": "sidebar-side-chat:".concat(agent.member_id),
                           title: "Side chat of ".concat(agent.side_chat_of),
                           children: [
-                            /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(Icon, { name: "i-chat", className: "agent__badge-icon" }),
-                            /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "cc-visually-hidden", children: "Side chat" })
+                            /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(Icon, { name: "i-chat", className: "agent__badge-icon" }),
+                            /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "cc-visually-hidden", children: "Side chat" })
                           ]
                         }
                       )
                     ) : null,
-                    badges.map((badge) => /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
+                    badges.map((badge) => /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
                       "span",
                       {
                         className: "agent__badge",
                         "data-tone": badge.tone || "neutral",
                         title: "".concat(badge.label, ": ").concat(badge.value),
                         children: [
-                          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { children: badge.label }),
-                          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("strong", { children: badge.value })
+                          /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { children: badge.label }),
+                          /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("strong", { children: badge.value })
                         ]
                       },
                       badge.id
@@ -112246,15 +113251,15 @@ function renderAgentRow({
                 ] }),
                 status.kind || status.status ? (
                   // The kind gives way first, so the status always shows in a narrow roster.
-                  /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "agent__detail", "data-testid": "sidebar-agent-detail:".concat(agent.member_id), children: [
-                    status.kind ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "agent__detail-kind", title: status.kind, children: status.kind }) : null,
-                    status.kind && status.status ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "agent__detail-separator", children: " \xB7 " }) : null,
-                    status.status ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "agent__detail-status", children: status.status }) : null
+                  /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("span", { className: "agent__detail", "data-testid": "sidebar-agent-detail:".concat(agent.member_id), children: [
+                    status.kind ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "agent__detail-kind", title: status.kind, children: status.kind }) : null,
+                    status.kind && status.status ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "agent__detail-separator", children: " \xB7 " }) : null,
+                    status.status ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "agent__detail-status", children: status.status }) : null
                   ] })
                 ) : null
               ] }),
-              !shortActions && (recent || unread || lastActivityMs !== void 0) ? /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "agent__meta", children: [
-                recent ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "agent__spark", children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+              !shortActions && (recent || unread || lastActivityMs !== void 0) ? /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("span", { className: "agent__meta", children: [
+                recent ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "agent__spark", children: /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
                   Sparkline,
                   {
                     values: activity2,
@@ -112265,17 +113270,17 @@ function renderAgentRow({
                     label: activitySeriesLabel(activity2)
                   }
                 ) }) : null,
-                inbox > 0 || lastActivityMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "agent__meta-line", children: [
+                inbox > 0 || lastActivityMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("span", { className: "agent__meta-line", children: [
                   unread,
-                  lastActivityMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(RelativeTime, { value: lastActivityMs, className: "agent__time" }) : null
+                  lastActivityMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(RelativeTime, { value: lastActivityMs, className: "agent__time" }) : null
                 ] }) : null
               ] }) : null
             ]
           }
         ),
-        shortActions ? /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "agent__actions agent__actions--menu", "data-pinned": pinned || void 0, children: [
+        shortActions ? /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("span", { className: "agent__actions agent__actions--menu", "data-pinned": pinned || void 0, children: [
           unread,
-          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
             AgentActionsMenu,
             {
               id: agent.member_id,
@@ -112285,14 +113290,14 @@ function renderAgentRow({
               toggle: onTogglePinnedAgent ? () => onTogglePinnedAgent(agent, familyPinIds) : void 0
             }
           )
-        ] }) : /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "agent__actions", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+        ] }) : /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("span", { className: "agent__actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
             "span",
             {
               className: "agent__copy",
               "data-testid": "sidebar-agent-copy-identity:".concat(agent.member_id),
               onClick: (event) => event.stopPropagation(),
-              children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+              children: /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
                 CopyButton,
                 {
                   text: identity,
@@ -112302,7 +113307,7 @@ function renderAgentRow({
               )
             }
           ),
-          onTogglePinnedAgent ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+          onTogglePinnedAgent ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
             "button",
             {
               type: "button",
@@ -112317,7 +113322,7 @@ function renderAgentRow({
                 event.stopPropagation();
                 onTogglePinnedAgent(agent, familyPinIds);
               },
-              children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(Icon, { name: "i-pin", className: "agent__pin-icon" })
+              children: /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(Icon, { name: "i-pin", className: "agent__pin-icon" })
             }
           ) : null
         ] })
@@ -112340,9 +113345,9 @@ function navItemProps(active) {
   };
 }
 function WorkbenchScroll({ listRef, toggleRef, count: count5 }) {
-  const pager = import_react132.default.useRef(null);
-  const [edges, setEdges] = import_react132.default.useState({ up: false, down: false });
-  import_react132.default.useEffect(() => {
+  const pager = import_react135.default.useRef(null);
+  const [edges, setEdges] = import_react135.default.useState({ up: false, down: false });
+  import_react135.default.useEffect(() => {
     const list5 = listRef.current;
     if (!list5) return;
     const update = () => {
@@ -112367,8 +113372,8 @@ function WorkbenchScroll({ listRef, toggleRef, count: count5 }) {
     const list5 = listRef.current;
     if (list5) list5.scrollTop += direction * list5.clientHeight;
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "sidebar__nav-pager", ref: pager, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("div", { className: "sidebar__nav-pager", ref: pager, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
       IconButton,
       {
         quiet: true,
@@ -112381,7 +113386,7 @@ function WorkbenchScroll({ listRef, toggleRef, count: count5 }) {
         }
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
       IconButton,
       {
         quiet: true,
@@ -112430,7 +113435,7 @@ function moveWorkbenchFocus(event) {
   event.preventDefault();
   items[next]?.focus();
 }
-var Sidebar = import_react132.default.memo(function Sidebar2({
+var Sidebar = import_react135.default.memo(function Sidebar2({
   agents,
   selectedMemberId,
   recentActivity,
@@ -112472,39 +113477,39 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
   navAttention
 }) {
   countRender("Sidebar");
-  const [q2, setQ] = import_react132.default.useState("");
-  const [activityFilter, setActivityFilter] = import_react132.default.useState("all");
-  const [typeFilter, setTypeFilter] = import_react132.default.useState("all");
-  const [viewMenuOpen, setViewMenuOpen] = import_react132.default.useState(false);
-  const viewTriggerRef = import_react132.default.useRef(null);
-  const searchRef = import_react132.default.useRef(null);
-  const viewMenuId = "".concat(import_react132.default.useId(), "-roster-view");
-  const [draggingOrder, setDraggingOrder] = import_react132.default.useState(null);
-  const [dragOverOrder, setDragOverOrder] = import_react132.default.useState(null);
-  const [dragPreview, setDragPreview] = import_react132.default.useState(null);
-  const [orderAnnouncement, setOrderAnnouncement] = import_react132.default.useState("");
-  const pendingOrderFocusRef = import_react132.default.useRef(null);
-  const draggingOrderRef = import_react132.default.useRef(null);
-  const pointerDragRef = import_react132.default.useRef(null);
-  const suppressOrderClickRef = import_react132.default.useRef(false);
-  const virtualRowsRef = import_react132.default.useRef([]);
-  import_react132.default.useEffect(() => {
+  const [q2, setQ] = import_react135.default.useState("");
+  const [activityFilter, setActivityFilter] = import_react135.default.useState("all");
+  const [typeFilter, setTypeFilter] = import_react135.default.useState("all");
+  const [viewMenuOpen, setViewMenuOpen] = import_react135.default.useState(false);
+  const viewTriggerRef = import_react135.default.useRef(null);
+  const searchRef = import_react135.default.useRef(null);
+  const viewMenuId = "".concat(import_react135.default.useId(), "-roster-view");
+  const [draggingOrder, setDraggingOrder] = import_react135.default.useState(null);
+  const [dragOverOrder, setDragOverOrder] = import_react135.default.useState(null);
+  const [dragPreview, setDragPreview] = import_react135.default.useState(null);
+  const [orderAnnouncement, setOrderAnnouncement] = import_react135.default.useState("");
+  const pendingOrderFocusRef = import_react135.default.useRef(null);
+  const draggingOrderRef = import_react135.default.useRef(null);
+  const pointerDragRef = import_react135.default.useRef(null);
+  const suppressOrderClickRef = import_react135.default.useRef(false);
+  const virtualRowsRef = import_react135.default.useRef([]);
+  import_react135.default.useEffect(() => {
     draggingOrderRef.current = draggingOrder;
   }, [draggingOrder]);
-  const navKinds = import_react132.default.useMemo(() => workbenchNavKinds(visibleControls), [visibleControls]);
+  const navKinds = import_react135.default.useMemo(() => workbenchNavKinds(visibleControls), [visibleControls]);
   const preferenceNamespace = preferenceScope ?? storageNamespace;
-  const viewStorageKey = import_react132.default.useMemo(
+  const viewStorageKey = import_react135.default.useMemo(
     () => sidebarStorageKey(SIDEBAR_VIEW_STORAGE_PREFIX, preferenceNamespace),
     [preferenceNamespace]
   );
-  const agentOrderStorageKey = import_react132.default.useMemo(
+  const agentOrderStorageKey = import_react135.default.useMemo(
     () => sidebarStorageKey(SIDEBAR_AGENT_ORDER_STORAGE_PREFIX, preferenceNamespace),
     [preferenceNamespace]
   );
-  const ownMobOrdinals = import_react132.default.useRef(null);
+  const ownMobOrdinals = import_react135.default.useRef(null);
   if (!ownMobOrdinals.current) ownMobOrdinals.current = /* @__PURE__ */ new Map();
   const ordinals = mobOrdinals ?? ownMobOrdinals.current;
-  const mobTree = import_react132.default.useMemo(
+  const mobTree = import_react135.default.useMemo(
     () => consoleMobTree(mobs, primaryMobId, {
       creatorName: mobCreatorNamer(agents, nestedMobIdsOfMembers(agents)),
       ordinals
@@ -112513,33 +113518,33 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
   );
   const multipleMobs = mobTree.length > 1;
   const mobListLoaded = mobsLoaded ?? (mobs !== void 0 || agents.length > 0);
-  const startedWithMobs = import_react132.default.useRef(null);
+  const startedWithMobs = import_react135.default.useRef(null);
   if (startedWithMobs.current === null && mobListLoaded) startedWithMobs.current = multipleMobs;
-  const [pickedMobGrouping, setPickedMobGrouping] = import_react132.default.useState(false);
+  const [pickedMobGrouping, setPickedMobGrouping] = import_react135.default.useState(false);
   const defaultGroupBy = startedWithMobs.current ? "mob" : DEFAULT_CONSOLE_SIDEBAR_VIEW.groupBy;
-  const defaultView = import_react132.default.useMemo(
+  const defaultView = import_react135.default.useMemo(
     () => ({ ...DEFAULT_CONSOLE_SIDEBAR_VIEW, groupBy: defaultGroupBy }),
     [defaultGroupBy]
   );
-  const [storedView, setStoredView] = import_react132.default.useState(
+  const [storedView, setStoredView] = import_react135.default.useState(
     () => readConsoleSidebarView(localSidebarStorage(), viewStorageKey)
   );
-  import_react132.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     setStoredView(readConsoleSidebarView(localSidebarStorage(), viewStorageKey));
   }, [viewStorageKey]);
   const chosenView = storedView ?? defaultView;
   const byMob = chosenView.groupBy === "mob" && mobTree.length > 0 && (startedWithMobs.current === true || pickedMobGrouping);
-  const view = import_react132.default.useMemo(
+  const view = import_react135.default.useMemo(
     () => chosenView.groupBy === "mob" && !byMob ? { ...chosenView, groupBy: "category" } : chosenView,
     [byMob, chosenView]
   );
-  const [agentOrder, setAgentOrder] = import_react132.default.useState(
+  const [agentOrder, setAgentOrder] = import_react135.default.useState(
     () => readSidebarStringList(localSidebarStorage(), agentOrderStorageKey) || []
   );
-  import_react132.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     setAgentOrder(readSidebarStringList(localSidebarStorage(), agentOrderStorageKey) || []);
   }, [agentOrderStorageKey]);
-  import_react132.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     if (typeof window === "undefined") return void 0;
     const onStorage = (event) => {
       if (event.key === agentOrderStorageKey) {
@@ -112551,7 +113556,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
   }, [agentOrderStorageKey, viewStorageKey]);
-  const updateView = import_react132.default.useCallback((patch2) => {
+  const updateView = import_react135.default.useCallback((patch2) => {
     setStoredView((current) => {
       const next = { ...current ?? defaultView, ...patch2 };
       writeConsoleSidebarView(localSidebarStorage(), viewStorageKey, next);
@@ -112559,33 +113564,33 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     });
   }, [defaultView, viewStorageKey]);
   const storedMobGroupingGone = mobListLoaded && storedView?.groupBy === "mob" && startedWithMobs.current === false && !pickedMobGrouping;
-  import_react132.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     if (storedMobGroupingGone) updateView({ groupBy: "category" });
   }, [storedMobGroupingGone, updateView]);
-  const chosenMobIds = import_react132.default.useMemo(() => {
+  const chosenMobIds = import_react135.default.useMemo(() => {
     if (!multipleMobs) return null;
     const ids = mobAndNestedIds(mobTree, selectedMobId);
     return ids.size > 0 ? ids : null;
   }, [mobTree, multipleMobs, selectedMobId]);
   const chosenMob = chosenMobIds ? mobTree.find((mob) => mob.mobId === selectedMobId) ?? null : null;
-  const chosenMobTree = import_react132.default.useMemo(
+  const chosenMobTree = import_react135.default.useMemo(
     () => chosenMobIds ? mobTree.filter((mob) => chosenMobIds.has(mob.mobId)) : mobTree,
     [chosenMobIds, mobTree]
   );
   const viewSummary = sidebarViewSummary(activityFilter, view, chosenMob ? mobFullName(chosenMob) : null, typeFilter);
   const viewIsDefault = viewSummary.length === 0;
-  const resetView = import_react132.default.useCallback(() => {
+  const resetView = import_react135.default.useCallback(() => {
     setActivityFilter("all");
     setTypeFilter("all");
     updateView({ sortBy: defaultView.sortBy, groupBy: view.groupBy === "none" ? defaultView.groupBy : view.groupBy });
     if (selectedMobId) onSelectMob?.(null);
   }, [defaultView, onSelectMob, selectedMobId, updateView, view.groupBy]);
   const ledger2 = useActivityLedger({ tickMs: 6e4, paused: collapsed });
-  const frameTimes = import_react132.default.useMemo(
+  const frameTimes = import_react135.default.useMemo(
     () => collapsed ? EMPTY_ACTIVITY : newestFrameTimes(recentActivity),
     [collapsed, recentActivity]
   );
-  const liveActivity = import_react132.default.useMemo(() => {
+  const liveActivity = import_react135.default.useMemo(() => {
     if (collapsed) return EMPTY_ACTIVITY;
     const byMember = /* @__PURE__ */ new Map();
     for (const agent of agents) {
@@ -112594,10 +113599,10 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     }
     return byMember;
   }, [agents, collapsed, frameTimes]);
-  const heldActivityRef = import_react132.default.useRef(liveActivity);
+  const heldActivityRef = import_react135.default.useRef(liveActivity);
   if (!draggingOrder) heldActivityRef.current = liveActivity;
   const sortActivity = view.sortBy !== "activity" ? EMPTY_ACTIVITY : draggingOrder ? heldActivityRef.current : liveActivity;
-  const sortContext = import_react132.default.useMemo(() => ({
+  const sortContext = import_react135.default.useMemo(() => ({
     sortBy: view.sortBy,
     rank: new Map(agentOrder.map((key, index3) => [key, index3])),
     lastActivity: (agent) => sortActivity.get(agent.member_id)
@@ -112605,119 +113610,119 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
   const flat = view.groupBy === "none";
   const filteredByAgent = activityFilter !== "all" || typeFilter !== "all";
   const searchActive = Boolean(q2.trim()) || filteredByAgent;
-  const agentTypes = import_react132.default.useMemo(() => {
+  const agentTypes = import_react135.default.useMemo(() => {
     const present4 = new Set(agents.map(agentMembership));
     present4.add(typeFilter);
     if (typeFilter === "all" && !present4.has("helpers") && !present4.has("retired")) return [];
     return Object.keys(AGENT_TYPE_NAMES).filter((id) => id === "all" || present4.has(id));
   }, [agents, typeFilter]);
-  const listedMobIds = import_react132.default.useMemo(() => new Set(mobTree.map((mob) => mob.mobId)), [mobTree]);
-  const mobShown = import_react132.default.useMemo(
+  const listedMobIds = import_react135.default.useMemo(() => new Set(mobTree.map((mob) => mob.mobId)), [mobTree]);
+  const mobShown = import_react135.default.useMemo(
     () => chosenMobIds ? agents.filter((agent) => chosenMobIds.has(listedMobOf(agent, listedMobIds, primaryMobId) ?? "")) : agents,
     [agents, chosenMobIds, listedMobIds, primaryMobId]
   );
   const filterLedger = activityFilter === "all" ? null : ledger2;
-  const matchesFilters = import_react132.default.useCallback(
+  const matchesFilters = import_react135.default.useCallback(
     (agent) => (typeFilter === "all" || agentMembership(agent) === typeFilter) && (activityFilter === "all" || sidebarActivity(agent, agentOpenRun(filterLedger, agent)) === activityFilter),
     [typeFilter, activityFilter, filterLedger]
   );
-  const shown = import_react132.default.useMemo(
+  const shown = import_react135.default.useMemo(
     () => filteredByAgent ? mobShown.filter(matchesFilters) : mobShown,
     [filteredByAgent, mobShown, matchesFilters]
   );
-  const allRows = import_react132.default.useMemo(() => classifySidebarAgents(agents, grouping), [agents, grouping]);
-  const searchWords = import_react132.default.useMemo(() => q2.toLowerCase().split(/\s+/).filter(Boolean), [q2]);
+  const allRows = import_react135.default.useMemo(() => classifySidebarAgents(agents, grouping), [agents, grouping]);
+  const searchWords = import_react135.default.useMemo(() => q2.toLowerCase().split(/\s+/).filter(Boolean), [q2]);
   const hasQuery = searchWords.length > 0;
-  const searchIndex = import_react132.default.useMemo(() => hasQuery ? sidebarSearchIndex(allRows) : null, [hasQuery, allRows]);
-  const matchesSearch = import_react132.default.useCallback((agent) => {
+  const searchIndex = import_react135.default.useMemo(() => hasQuery ? sidebarSearchIndex(allRows) : null, [hasQuery, allRows]);
+  const matchesSearch = import_react135.default.useCallback((agent) => {
     const text21 = searchIndex?.get(agent.member_id) ?? "";
     return searchWords.every((word2) => text21.includes(word2));
   }, [searchWords, searchIndex]);
-  const filtered = import_react132.default.useMemo(() => hasQuery ? shown.filter(matchesSearch) : shown, [shown, hasQuery, matchesSearch]);
-  const hiddenMatches = import_react132.default.useMemo(() => {
+  const filtered = import_react135.default.useMemo(() => hasQuery ? shown.filter(matchesSearch) : shown, [shown, hasQuery, matchesSearch]);
+  const hiddenMatches = import_react135.default.useMemo(() => {
     if (filtered.length || !filteredByAgent || !hasQuery) return 0;
     return mobShown.filter(matchesSearch).length;
   }, [filtered.length, filteredByAgent, mobShown, hasQuery, matchesSearch]);
-  const matchesInOtherMobs = import_react132.default.useMemo(() => {
+  const matchesInOtherMobs = import_react135.default.useMemo(() => {
     if (!chosenMobIds || filtered.length > 0 || !searchActive) return 0;
     return agents.filter((agent) => !chosenMobIds.has(listedMobOf(agent, listedMobIds, primaryMobId) ?? "") && matchesFilters(agent) && matchesSearch(agent)).length;
   }, [agents, chosenMobIds, matchesFilters, filtered.length, listedMobIds, primaryMobId, matchesSearch, searchActive]);
   const partialCount = searchActive || chosenMobIds !== null;
   const mastNumbers = partialCount ? "".concat(filtered.length.toLocaleString(), " of ").concat(agents.length.toLocaleString()) : agents.length.toLocaleString();
   const mastUnit = agents.length === 1 ? " agent" : " agents";
-  const sectionOrderStorageKey = import_react132.default.useMemo(
+  const sectionOrderStorageKey = import_react135.default.useMemo(
     () => sidebarStorageKey(SIDEBAR_SECTION_ORDER_STORAGE_PREFIX, storageNamespace),
     [storageNamespace]
   );
-  const subgroupOrderStorageKey = import_react132.default.useMemo(
+  const subgroupOrderStorageKey = import_react135.default.useMemo(
     () => sidebarStorageKey(SIDEBAR_SUBGROUP_ORDER_STORAGE_PREFIX, storageNamespace),
     [storageNamespace]
   );
-  const [sectionOrder, setSectionOrder] = import_react132.default.useState(() => {
+  const [sectionOrder, setSectionOrder] = import_react135.default.useState(() => {
     return readSidebarStringList(localSidebarStorage(), sectionOrderStorageKey) || [];
   });
-  import_react132.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     setSectionOrder(readSidebarStringList(localSidebarStorage(), sectionOrderStorageKey) || []);
   }, [sectionOrderStorageKey]);
-  const [subgroupOrder, setSubgroupOrder] = import_react132.default.useState(() => {
+  const [subgroupOrder, setSubgroupOrder] = import_react135.default.useState(() => {
     return readSidebarStringList(localSidebarStorage(), subgroupOrderStorageKey) || [];
   });
-  import_react132.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     setSubgroupOrder(readSidebarStringList(localSidebarStorage(), subgroupOrderStorageKey) || []);
   }, [subgroupOrderStorageKey]);
-  const classified = import_react132.default.useMemo(
+  const classified = import_react135.default.useMemo(
     () => filtered.length === agents.length ? allRows : visibleSidebarAgents(allRows, filtered),
     [filtered, agents.length, allRows]
   );
-  const categoryGrouped = import_react132.default.useMemo(
+  const categoryGrouped = import_react135.default.useMemo(
     () => (flat || byMob) && view.sortBy !== "manual" ? null : orderSidebarGroups(classified, sortContext),
     [byMob, classified, flat, sortContext, view.sortBy]
   );
-  const categorySequence = import_react132.default.useMemo(
+  const categorySequence = import_react135.default.useMemo(
     () => categoryGrouped && view.sortBy === "manual" ? sidebarCategorySequence(categoryGrouped, grouping, sectionOrder, subgroupOrder) : [],
     [categoryGrouped, grouping, sectionOrder, subgroupOrder, view.sortBy]
   );
-  const grouped = import_react132.default.useMemo(() => {
+  const grouped = import_react135.default.useMemo(() => {
     if (byMob) {
       const defaultRank = new Map(categorySequence.map((row, index3) => [row.agent.member_id, index3]));
       return groupSidebarAgentsByMob(classified, chosenMobTree, primaryMobId, sortContext, defaultRank);
     }
     return !flat && categoryGrouped ? categoryGrouped : orderFlatSidebarGroup(classified, categorySequence, sortContext);
   }, [byMob, categoryGrouped, categorySequence, chosenMobTree, classified, flat, primaryMobId, sortContext]);
-  const familyPinIdsByMemberId = import_react132.default.useMemo(() => sidebarFamilyPinIdsByMemberId(grouped), [grouped]);
-  const sectionNames = import_react132.default.useMemo(
+  const familyPinIdsByMemberId = import_react135.default.useMemo(() => sidebarFamilyPinIdsByMemberId(grouped), [grouped]);
+  const sectionNames = import_react135.default.useMemo(
     () => byMob ? chosenMobTree.map((mob) => sidebarMobBucket(mob.mobId)) : flat ? grouped.has(FLAT_SECTION_NAME) ? [FLAT_SECTION_NAME] : [] : orderedSectionNames(grouped, grouping),
     [byMob, chosenMobTree, flat, grouped, grouping]
   );
-  const defaultCollapsedKey = import_react132.default.useMemo(
+  const defaultCollapsedKey = import_react135.default.useMemo(
     () => JSON.stringify((grouping?.sections || []).map((section) => [section.name, section.collapsed === true])),
     [grouping?.sections]
   );
-  const sectionCollapseStorageKey = import_react132.default.useMemo(
+  const sectionCollapseStorageKey = import_react135.default.useMemo(
     () => sidebarStorageKey(SECTION_COLLAPSE_STORAGE_PREFIX, storageNamespace),
     [storageNamespace]
   );
-  const subgroupCollapseStorageKey = import_react132.default.useMemo(
+  const subgroupCollapseStorageKey = import_react135.default.useMemo(
     () => sidebarStorageKey(SUBGROUP_COLLAPSE_STORAGE_PREFIX, storageNamespace),
     [storageNamespace]
   );
-  const [collapsedSections, setCollapsedSections] = import_react132.default.useState(() => {
+  const [collapsedSections, setCollapsedSections] = import_react135.default.useState(() => {
     return collapsedSectionsForStorage(grouping, sectionCollapseStorageKey);
   });
-  import_react132.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     setCollapsedSections(collapsedSectionsForStorage(grouping, sectionCollapseStorageKey));
   }, [defaultCollapsedKey, grouping, sectionCollapseStorageKey]);
-  const [collapsedSubgroups, setCollapsedSubgroups] = import_react132.default.useState(() => {
+  const [collapsedSubgroups, setCollapsedSubgroups] = import_react135.default.useState(() => {
     return collapsedSubgroupsForStorage(subgroupCollapseStorageKey);
   });
-  import_react132.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     setCollapsedSubgroups(collapsedSubgroupsForStorage(subgroupCollapseStorageKey));
   }, [subgroupCollapseStorageKey]);
-  const customSidebarButtons = import_react132.default.useMemo(
+  const customSidebarButtons = import_react135.default.useMemo(
     () => (customButtons || []).filter((button) => button.id && button.label && (button.control || button.href || button.panel)),
     [customButtons]
   );
-  const completeSectionDrop = import_react132.default.useCallback((target2, where, draggedId = draggingOrderRef.current?.id, inputSource = "pointer") => {
+  const completeSectionDrop = import_react135.default.useCallback((target2, where, draggedId = draggingOrderRef.current?.id, inputSource = "pointer") => {
     if (!draggedId || draggedId === target2) return;
     if (inputSource === "keyboard") {
       pendingOrderFocusRef.current = { kind: "section", id: draggedId };
@@ -112730,12 +113735,12 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     });
     setOrderAnnouncement("Moved section ".concat(draggedId, " ").concat(where, " ").concat(target2, "."));
   }, [sectionNames, sectionOrderStorageKey]);
-  const subgroupIdsForBucket = import_react132.default.useCallback((bucket) => {
+  const subgroupIdsForBucket = import_react135.default.useCallback((bucket) => {
     const list5 = grouped.get(bucket) || [];
     const ids = list5.map((row) => row.subgroup).filter((value) => Boolean(value)).map((subgroup) => sidebarSubgroupStorageId(bucket, subgroup));
     return Array.from(new Set(ids));
   }, [grouped]);
-  const completeSubgroupDrop = import_react132.default.useCallback((target2, bucket, where, draggedId = draggingOrderRef.current?.id, draggedBucket = draggingOrderRef.current?.bucket, inputSource = "pointer") => {
+  const completeSubgroupDrop = import_react135.default.useCallback((target2, bucket, where, draggedId = draggingOrderRef.current?.id, draggedBucket = draggingOrderRef.current?.bucket, inputSource = "pointer") => {
     if (!draggedId || draggedBucket !== bucket || draggedId === target2) return;
     if (inputSource === "keyboard") {
       pendingOrderFocusRef.current = { kind: "subgroup", id: draggedId, bucket };
@@ -112753,12 +113758,12 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     });
     setOrderAnnouncement("Moved subgroup ".concat(sidebarSubgroupStorageLabel(draggedId), " ").concat(where, " ").concat(sidebarSubgroupStorageLabel(target2), "."));
   }, [subgroupIdsForBucket, subgroupOrderStorageKey]);
-  const presentAgentKeys = import_react132.default.useMemo(
+  const presentAgentKeys = import_react135.default.useMemo(
     () => categorySequence.map((row) => sidebarAgentOrderKey(row.agent)),
     [categorySequence]
   );
   const agentReorderBlocked = view.sortBy !== "manual" ? "Choose Manual under Sort by in the roster view options to reorder agents." : searchActive ? typeFilter !== "all" ? "Clear the search and agent filters to reorder agents." : "Clear the search and the activity filter to reorder agents." : chosenMobIds ? "Show all mobs to reorder agents." : null;
-  const completeAgentDrop = import_react132.default.useCallback((target2, where, draggedId, container, inputSource) => {
+  const completeAgentDrop = import_react135.default.useCallback((target2, where, draggedId, container, inputSource) => {
     if (!draggedId || draggedId === target2) return;
     const siblings = virtualRowsRef.current.filter(
       (row) => row.kind === "agent" && row.container === container
@@ -112785,7 +113790,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     };
     setOrderAnnouncement("Moved ".concat(labelOf2(draggedId), " ").concat(where === "before" ? "above" : "below", " ").concat(labelOf2(target2), "."));
   }, [agentOrder, agentOrderStorageKey, agents, presentAgentKeys]);
-  const handleSectionOrderKeyDown = import_react132.default.useCallback((event, bucket) => {
+  const handleSectionOrderKeyDown = import_react135.default.useCallback((event, bucket) => {
     if (!event.altKey || event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
     const ordered = applyConsoleSidebarOrder(sectionNames, sectionOrder);
     const index3 = ordered.indexOf(bucket);
@@ -112794,7 +113799,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     event.preventDefault();
     completeSectionDrop(target2, event.key === "ArrowUp" ? "before" : "after", bucket, "keyboard");
   }, [completeSectionDrop, sectionNames, sectionOrder]);
-  const handleSubgroupOrderKeyDown = import_react132.default.useCallback((event, storageKey, bucket) => {
+  const handleSubgroupOrderKeyDown = import_react135.default.useCallback((event, storageKey, bucket) => {
     if (!event.altKey || event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
     const ordered = applyConsoleSidebarOrder(subgroupIdsForBucket(bucket), subgroupOrder);
     const index3 = ordered.indexOf(storageKey);
@@ -112803,7 +113808,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     event.preventDefault();
     completeSubgroupDrop(target2, bucket, event.key === "ArrowUp" ? "before" : "after", storageKey, bucket, "keyboard");
   }, [completeSubgroupDrop, subgroupIdsForBucket, subgroupOrder]);
-  const handleAgentOrderKeyDown = import_react132.default.useCallback((event, row) => {
+  const handleAgentOrderKeyDown = import_react135.default.useCallback((event, row) => {
     if (!event.altKey || event.key !== "ArrowUp" && event.key !== "ArrowDown") return false;
     event.preventDefault();
     if (agentReorderBlocked) {
@@ -112822,7 +113827,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     completeAgentDrop(target2, up ? "before" : "after", key, row.container, "keyboard");
     return true;
   }, [agentReorderBlocked, completeAgentDrop]);
-  const beginPointerOrderDrag = import_react132.default.useCallback((event, item) => {
+  const beginPointerOrderDrag = import_react135.default.useCallback((event, item) => {
     if (event.button !== 0) return;
     event.preventDefault();
     pointerDragRef.current = {
@@ -112838,7 +113843,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     setDraggingOrder(item);
     draggingOrderRef.current = item;
   }, []);
-  const updatePointerOrderTarget = import_react132.default.useCallback((clientX, clientY) => {
+  const updatePointerOrderTarget = import_react135.default.useCallback((clientX, clientY) => {
     const drag = pointerDragRef.current;
     if (!drag) return;
     const hit = document.elementFromPoint(clientX, clientY);
@@ -112864,7 +113869,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     }
     setDragOverOrder({ kind, id, where, indicatorId });
   }, []);
-  const movePointerOrderDrag = import_react132.default.useCallback((event) => {
+  const movePointerOrderDrag = import_react135.default.useCallback((event) => {
     const drag = pointerDragRef.current;
     if (!drag) return;
     drag.lastX = event.clientX;
@@ -112879,7 +113884,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     });
     updatePointerOrderTarget(event.clientX, event.clientY);
   }, [updatePointerOrderTarget]);
-  const finishPointerOrderDrag = import_react132.default.useCallback((drop) => {
+  const finishPointerOrderDrag = import_react135.default.useCallback((drop) => {
     const drag = pointerDragRef.current;
     if (!drag) return;
     pointerDragRef.current = null;
@@ -112903,7 +113908,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     setDragOverOrder(null);
     setDragPreview(null);
   }, [completeAgentDrop, completeSectionDrop, completeSubgroupDrop]);
-  import_react132.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     if (!draggingOrder) return void 0;
     const onMove = (event) => movePointerOrderDrag(event);
     const onDrop = () => finishPointerOrderDrag(true);
@@ -112917,7 +113922,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
       window.removeEventListener("pointercancel", onCancel);
     };
   }, [draggingOrder, finishPointerOrderDrag, movePointerOrderDrag]);
-  const sidebarNavigationModel = import_react132.default.useMemo(() => {
+  const sidebarNavigationModel = import_react135.default.useMemo(() => {
     if (byMob) {
       return sidebarNavigationModelFromRows(buildMobSidebarVirtualRows({
         tree: chosenMobTree,
@@ -112942,31 +113947,31 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
       order: sortContext
     });
   }, [byMob, chosenMobTree, sectionNames, grouped, grouping, collapsedSections, collapsedSubgroups, pinnedAgentIds, sectionOrder, subgroupOrder, searchActive, flat, sortContext]);
-  const virtualRows = import_react132.default.useMemo(
+  const virtualRows = import_react135.default.useMemo(
     () => sidebarNavigationRows(sidebarNavigationModel),
     [sidebarNavigationModel]
   );
   virtualRowsRef.current = virtualRows;
-  const branches = import_react132.default.useMemo(() => sidebarBranches(virtualRows), [virtualRows]);
-  const agentSiblingCounts = import_react132.default.useMemo(() => {
+  const branches = import_react135.default.useMemo(() => sidebarBranches(virtualRows), [virtualRows]);
+  const agentSiblingCounts = import_react135.default.useMemo(() => {
     const counts = /* @__PURE__ */ new Map();
     for (const row of virtualRows) {
       if (row.kind === "agent") counts.set(row.container, (counts.get(row.container) || 0) + 1);
     }
     return counts;
   }, [virtualRows]);
-  const mobIndentByBucket = import_react132.default.useMemo(() => {
+  const mobIndentByBucket = import_react135.default.useMemo(() => {
     const indents = /* @__PURE__ */ new Map();
     for (const row of virtualRows) {
       if (row.kind === "section" && row.mob) indents.set(row.bucket, mobIndentPx(row.mob.depth));
     }
     return indents;
   }, [virtualRows]);
-  const virtualOffsets = import_react132.default.useMemo(() => sidebarVirtualOffsets(virtualRows, density), [virtualRows, density]);
+  const virtualOffsets = import_react135.default.useMemo(() => sidebarVirtualOffsets(virtualRows, density), [virtualRows, density]);
   const [listRef, listHeight, shortActions] = useRosterSize(collapsed);
-  const [scrollTop, setScrollTop] = import_react132.default.useState(0);
-  const wasCollapsed = import_react132.default.useRef(collapsed);
-  import_react132.default.useLayoutEffect(() => {
+  const [scrollTop, setScrollTop] = import_react135.default.useState(0);
+  const wasCollapsed = import_react135.default.useRef(collapsed);
+  import_react135.default.useLayoutEffect(() => {
     if (collapsed) setViewMenuOpen(false);
     else if (wasCollapsed.current && listRef.current) {
       listRef.current.scrollTop = scrollTop;
@@ -112975,11 +113980,11 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     wasCollapsed.current = collapsed;
   }, [collapsed, listRef, scrollTop]);
   const pickedGroupBy = storedView?.groupBy ?? null;
-  import_react132.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     setScrollTop(0);
     if (listRef.current) listRef.current.scrollTop = 0;
   }, [q2, activityFilter, typeFilter, grouping, pickedGroupBy, view.sortBy, selectedMobId, listRef]);
-  import_react132.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     if (!draggingOrder || typeof window === "undefined" || typeof window.requestAnimationFrame !== "function") return void 0;
     let frame2 = 0;
     const step2 = () => {
@@ -113010,18 +114015,18 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     frame2 = window.requestAnimationFrame(step2);
     return () => window.cancelAnimationFrame(frame2);
   }, [draggingOrder, listRef, updatePointerOrderTarget]);
-  const visibleRange = import_react132.default.useMemo(() => sidebarVisibleRange({
+  const visibleRange = import_react135.default.useMemo(() => sidebarVisibleRange({
     rowCount: virtualRows.length,
     offsets: virtualOffsets.offsets,
     total: virtualOffsets.total,
     scrollTop,
     listHeight
   }), [listHeight, scrollTop, virtualOffsets, virtualRows.length]);
-  const visibleRows = import_react132.default.useMemo(
+  const visibleRows = import_react135.default.useMemo(
     () => virtualRows.slice(visibleRange.start, visibleRange.end),
     [virtualRows, visibleRange]
   );
-  import_react132.default.useLayoutEffect(() => {
+  import_react135.default.useLayoutEffect(() => {
     const pending = pendingOrderFocusRef.current;
     const list5 = listRef.current;
     if (!pending || !list5) return;
@@ -113059,17 +114064,17 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     const timer3 = window.setTimeout(restoreFocus, 0);
     return () => window.clearTimeout(timer3);
   }, [density, listHeight, listRef, scrollTop, virtualOffsets, virtualRows]);
-  const dragPreviewRows = import_react132.default.useMemo(
+  const dragPreviewRows = import_react135.default.useMemo(
     () => sidebarDragPreviewRows(virtualRows, draggingOrder),
     [virtualRows, draggingOrder]
   );
-  const selectUnlessDropped = import_react132.default.useCallback((agent) => {
+  const selectUnlessDropped = import_react135.default.useCallback((agent) => {
     if (suppressOrderClickRef.current) return;
     setViewMenuOpen(false);
     onSelect(agent);
   }, [onSelect]);
-  const pendingRow = import_react132.default.useRef(null);
-  const focusRow = import_react132.default.useCallback((index3) => {
+  const pendingRow = import_react135.default.useRef(null);
+  const focusRow = import_react135.default.useCallback((index3) => {
     const list5 = listRef.current;
     const target2 = list5?.querySelector(
       '[data-roster-index="'.concat(index3, '"] :is(button[aria-expanded], .agent)')
@@ -113077,7 +114082,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     target2?.focus();
     return !!target2;
   }, [listRef]);
-  import_react132.default.useLayoutEffect(() => {
+  import_react135.default.useLayoutEffect(() => {
     if (pendingRow.current === null) return;
     focusRow(pendingRow.current);
     pendingRow.current = null;
@@ -113122,7 +114127,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     list5.scrollTop = virtualOffsets.offsets[index3] ?? 0;
     setScrollTop(list5.scrollTop);
   }
-  import_react132.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     if (collapsed || inactive || typeof window === "undefined") return void 0;
     const onKeyDown = (event) => {
       if (event.key !== "/" || event.ctrlKey || event.metaKey || event.altKey || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
@@ -113136,19 +114141,19 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [collapsed, inactive]);
-  const workbenchStorageKey = import_react132.default.useMemo(
+  const workbenchStorageKey = import_react135.default.useMemo(
     () => sidebarStorageKey(SIDEBAR_WORKBENCH_STORAGE_PREFIX, preferenceNamespace),
     [preferenceNamespace]
   );
-  const [workbenchCollapsed, setWorkbenchCollapsed] = import_react132.default.useState(
+  const [workbenchCollapsed, setWorkbenchCollapsed] = import_react135.default.useState(
     () => readSidebarFlag(localSidebarStorage(), workbenchStorageKey)
   );
-  import_react132.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     setWorkbenchCollapsed(readSidebarFlag(localSidebarStorage(), workbenchStorageKey));
   }, [workbenchStorageKey]);
-  const workbenchList = import_react132.default.useRef(null);
-  const workbenchToggle = import_react132.default.useRef(null);
-  import_react132.default.useLayoutEffect(() => {
+  const workbenchList = import_react135.default.useRef(null);
+  const workbenchToggle = import_react135.default.useRef(null);
+  import_react135.default.useLayoutEffect(() => {
     const list5 = workbenchList.current;
     const active = list5?.querySelector('[aria-current="true"]');
     if (!list5 || !active) return;
@@ -113166,7 +114171,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     observer.observe(list5);
     return () => observer.disconnect();
   }, [activeControl, activeCustomPanelId, activeOperatorPanelId, collapsed, workbenchCollapsed, navKinds, customPanels.length, customSidebarButtons.length]);
-  const toggleWorkbench = import_react132.default.useCallback(() => {
+  const toggleWorkbench = import_react135.default.useCallback(() => {
     setWorkbenchCollapsed((current) => {
       const next = !current;
       writeSidebarFlag(localSidebarStorage(), workbenchStorageKey, next);
@@ -113174,17 +114179,17 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     });
   }, [workbenchStorageKey]);
   const logsShown = Boolean(openControls?.includes("logs"));
-  const logsSeenStorageKey = import_react132.default.useMemo(
+  const logsSeenStorageKey = import_react135.default.useMemo(
     () => sidebarStorageKey(SIDEBAR_LOGS_SEEN_STORAGE_PREFIX, preferenceNamespace),
     [preferenceNamespace]
   );
-  const [logsSeenAtMs, setLogsSeenAtMs] = import_react132.default.useState(
+  const [logsSeenAtMs, setLogsSeenAtMs] = import_react135.default.useState(
     () => readSidebarTime(localSidebarStorage(), logsSeenStorageKey)
   );
-  import_react132.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     setLogsSeenAtMs(readSidebarTime(localSidebarStorage(), logsSeenStorageKey));
   }, [logsSeenStorageKey]);
-  import_react132.default.useEffect(() => {
+  import_react135.default.useEffect(() => {
     if (!logsShown || typeof window === "undefined") return void 0;
     const visit2 = () => {
       const now3 = Date.now();
@@ -113198,14 +114203,14 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
       visit2();
     };
   }, [logsShown, logsSeenStorageKey]);
-  const logsErrors = import_react132.default.useMemo(
+  const logsErrors = import_react135.default.useMemo(
     () => collapsed || logsShown ? 0 : logsErrorCount(recentActivity, logsSeenAtMs),
     [collapsed, logsSeenAtMs, logsShown, recentActivity]
   );
-  const healthAttention = import_react132.default.useMemo(() => healthNavAttention(agents), [agents]);
+  const healthAttention = import_react135.default.useMemo(() => healthNavAttention(agents), [agents]);
   const approvalViewer = useApprovalViewer();
   const pendingApprovals = pendingApprovalCount(approvals, approvalViewer);
-  const attentionByKind = import_react132.default.useMemo(() => {
+  const attentionByKind = import_react135.default.useMemo(() => {
     const out = { ...navAttention };
     const questionSets = countedQuestionSets(questionSetStatus, questionSetCount);
     if (pendingApprovals > 0 || questionSets > 0 || alertCount > 0) {
@@ -113229,7 +114234,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     }
     return out;
   }, [alertCount, healthAttention, logsErrors, navAttention, pendingApprovals, questionSetCount, questionSetStatus]);
-  const workbenchAttention = import_react132.default.useMemo(() => {
+  const workbenchAttention = import_react135.default.useMemo(() => {
     let count5 = 0;
     let tone = "warn";
     for (const kind of navKinds) {
@@ -113240,8 +114245,8 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     }
     return count5 > 0 ? { count: count5, tone } : null;
   }, [attentionByKind, navKinds]);
-  const navDescriptionId = import_react132.default.useId();
-  const viewControls = import_react132.default.useMemo(() => [
+  const navDescriptionId = import_react135.default.useId();
+  const viewControls = import_react135.default.useMemo(() => [
     {
       label: "Show",
       ariaLabel: "Agent activity",
@@ -113300,12 +114305,12 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
       hint: view.sortBy === "manual" ? "Manual order: drag agents to reorder" : "Switch to Manual to drag agents"
     }
   ], [activityFilter, agentTypes, typeFilter, byMob, multipleMobs, updateView, view.groupBy, view.sortBy]);
-  const [mobCopy, setMobCopy] = import_react132.default.useState(null);
-  const mobCopyTimerRef = import_react132.default.useRef(null);
-  import_react132.default.useEffect(() => () => {
+  const [mobCopy, setMobCopy] = import_react135.default.useState(null);
+  const mobCopyTimerRef = import_react135.default.useRef(null);
+  import_react135.default.useEffect(() => () => {
     if (mobCopyTimerRef.current !== null) window.clearTimeout(mobCopyTimerRef.current);
   }, []);
-  const copyMobId = import_react132.default.useCallback((mobId) => {
+  const copyMobId = import_react135.default.useCallback((mobId) => {
     void copyTextToClipboard(mobId).then((copied) => {
       setMobCopy({ mobId, copied });
       if (mobCopyTimerRef.current !== null) window.clearTimeout(mobCopyTimerRef.current);
@@ -113362,7 +114367,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
         testId: "sidebar-mob-copy:".concat(node2.mobId)
       }
     ];
-    return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
+    return /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
       "div",
       {
         className: "sidebar__section sidebar__mob cc-reveal-host",
@@ -113372,7 +114377,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
         "data-testid": "sidebar-mob:".concat(node2.mobId),
         style: { "--sidebar-mob-indent": "".concat(mobIndentPx(header.depth), "px") },
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
+          /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
             "button",
             {
               type: "button",
@@ -113393,18 +114398,18 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
                 });
               },
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "sidebar__mob-title", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(StatusMark, { tone: mobStateTone(node2.state), className: "sidebar__mob-mark" }),
-                  /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__sec-label sidebar__mob-label", children: node2.name }),
-                  node2.detail ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__mob-detail", "data-testid": "sidebar-mob-detail:".concat(node2.mobId), children: node2.detail }) : null,
-                  node2.loaded ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__sec-count", "data-testid": "sidebar-mob-count:".concat(node2.mobId), children: row.count }) : null
+                /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("span", { className: "sidebar__mob-title", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(StatusMark, { tone: mobStateTone(node2.state), className: "sidebar__mob-mark" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__sec-label sidebar__mob-label", children: node2.name }),
+                  node2.detail ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__mob-detail", "data-testid": "sidebar-mob-detail:".concat(node2.mobId), children: node2.detail }) : null,
+                  node2.loaded ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__sec-count", "data-testid": "sidebar-mob-count:".concat(node2.mobId), children: row.count }) : null
                 ] }),
-                node2.state !== "running" ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__mob-state", "data-testid": "sidebar-mob-state:".concat(node2.mobId), children: stateWords }) : null,
-                /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__sec-chevron cc-reveal", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(Icon, { name: "i-chevron" }) })
+                node2.state !== "running" ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__mob-state", "data-testid": "sidebar-mob-state:".concat(node2.mobId), children: stateWords }) : null,
+                /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__sec-chevron cc-reveal", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(Icon, { name: "i-chevron" }) })
               ]
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
             OverflowMenu,
             {
               label: "More actions for ".concat(fullName),
@@ -113417,7 +114422,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
               testId: "sidebar-mob-actions:".concat(node2.mobId)
             }
           ),
-          mobCopy?.mobId === node2.mobId ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+          mobCopy?.mobId === node2.mobId ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
             "span",
             {
               className: "sidebar__mob-copied",
@@ -113432,20 +114437,20 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
     );
   };
   if (collapsed) {
-    return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
       "aside",
       {
         className: "sidebar sidebar--collapsed",
         "data-collapsed": "true",
         "data-testid": "sidebar-root",
-        children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("button", { type: "button", className: "shell__expand", "aria-label": "Show navigation", title: "Expand sidebar", onClick: onExpand, disabled: inactive, children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("i", { className: "sidebar__grip", "aria-hidden": "true" }) })
+        children: /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("button", { type: "button", className: "shell__expand", "aria-label": "Show navigation", title: "Expand sidebar", onClick: onExpand, disabled: inactive, children: /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("i", { className: "sidebar__grip", "aria-hidden": "true" }) })
       }
     );
   }
   const statuses = visibleRows.map((row) => row.kind === "agent" ? agentRowStatus(row.row.agent, agentOpenRun(ledger2, row.row.agent)) : null);
   const liveMarks = statuses.reduce((count5, status) => count5 + Number(status?.tone === "live"), 0);
-  return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("aside", { className: "sidebar", "aria-label": "Navigation and roster", tabIndex: -1, inert: inactive, "data-testid": "sidebar-root", "data-density": density, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("aside", { className: "sidebar", "aria-label": "Navigation and roster", tabIndex: -1, inert: inactive, "data-testid": "sidebar-root", "data-density": density, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
       "div",
       {
         "aria-live": "polite",
@@ -113464,16 +114469,16 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
         children: orderAnnouncement
       }
     ),
-    approvals || hostAttentionCount || attentionReplyCount || questionSetCount || alertCount || questionSetStatus === "stale" || questionSetStatus === "unavailable" ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(ApprovalAttention, { snapshot: approvals, hostItems: hostAttentionCount, replies: attentionReplyCount, questionSets: questionSetCount, questionStatus: questionSetStatus, alerts: alertCount, onOpen: onOpenApproval || (() => onOpenControl("gating")) }) : null,
-    (navKinds.length > 0 || customSidebarButtons.length > 0 || customPanels.length > 0) && /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
+    approvals || hostAttentionCount || attentionReplyCount || questionSetCount || alertCount || questionSetStatus === "stale" || questionSetStatus === "unavailable" ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(ApprovalAttention, { snapshot: approvals, hostItems: hostAttentionCount, replies: attentionReplyCount, questionSets: questionSetCount, questionStatus: questionSetStatus, alerts: alertCount, onOpen: onOpenApproval || (() => onOpenControl("gating")) }) : null,
+    (navKinds.length > 0 || customSidebarButtons.length > 0 || customPanels.length > 0) && /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
       "nav",
       {
         className: "sidebar__section sidebar__section--nav",
         "aria-label": "Workbench",
         "data-collapsed": workbenchCollapsed ? "true" : void 0,
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "sidebar__nav-bar", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
+          /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("div", { className: "sidebar__nav-bar", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
               "button",
               {
                 type: "button",
@@ -113484,17 +114489,17 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
                 "data-testid": "sidebar-workbench-toggle",
                 onClick: toggleWorkbench,
                 children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__sec-label", children: "Workbench" }),
-                  workbenchCollapsed && workbenchAttention ? /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "sidebar__navbadge", "data-tone": workbenchAttention.tone, "aria-hidden": "true", children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(StatusMark, { tone: workbenchAttention.tone }),
+                  /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__sec-label", children: "Workbench" }),
+                  workbenchCollapsed && workbenchAttention ? /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("span", { className: "sidebar__navbadge", "data-tone": workbenchAttention.tone, "aria-hidden": "true", children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(StatusMark, { tone: workbenchAttention.tone }),
                     workbenchAttention.count
                   ] }) : null,
-                  /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__sec-spacer" }),
-                  /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__sec-chevron cc-reveal", "aria-hidden": "true", "data-testid": "sidebar-section-collapse:workbench", children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(Icon, { name: "i-chevron" }) })
+                  /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__sec-spacer" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__sec-chevron cc-reveal", "aria-hidden": "true", "data-testid": "sidebar-section-collapse:workbench", children: /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(Icon, { name: "i-chevron" }) })
                 ]
               }
             ),
-            !workbenchCollapsed && /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+            !workbenchCollapsed && /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
               WorkbenchScroll,
               {
                 listRef: workbenchList,
@@ -113503,19 +114508,19 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
               }
             )
           ] }),
-          workbenchCollapsed && workbenchAttention ? /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { id: "".concat(navDescriptionId, "-workbench"), hidden: true, children: [
+          workbenchCollapsed && workbenchAttention ? /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("span", { id: "".concat(navDescriptionId, "-workbench"), hidden: true, children: [
             workbenchAttention.count,
             " ",
             workbenchAttention.count === 1 ? "thing needs" : "things need",
             " attention"
           ] }) : null,
-          workbenchCollapsed ? null : /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "sidebar__navlist", ref: workbenchList, onKeyDown: moveWorkbenchFocus, children: [
+          workbenchCollapsed ? null : /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("div", { className: "sidebar__navlist", ref: workbenchList, onKeyDown: moveWorkbenchFocus, children: [
             navKinds.map((kind) => {
               const attention2 = attentionByKind[kind];
               const descriptionId = "".concat(navDescriptionId, "-").concat(kind);
               const active = activeControl === kind;
-              return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(import_react132.default.Fragment, { children: [
-                /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
+              return /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(import_react135.default.Fragment, { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
                   "button",
                   {
                     type: "button",
@@ -113524,9 +114529,9 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
                     onClick: () => onOpenControl(kind),
                     "data-testid": "nav:".concat(kind),
                     children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(Icon, { name: NAV_ICON[kind], className: "sidebar__navicon" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__navlabel", children: NAV_LABEL[kind] }),
-                      attention2 ? /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
+                      /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(Icon, { name: NAV_ICON[kind], className: "sidebar__navicon" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__navlabel", children: NAV_LABEL[kind] }),
+                      attention2 ? /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
                         "span",
                         {
                           className: "sidebar__navbadge",
@@ -113535,7 +114540,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
                           title: attention2.description,
                           "aria-hidden": "true",
                           children: [
-                            /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(StatusMark, { tone: attention2.tone }),
+                            /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(StatusMark, { tone: attention2.tone }),
                             attention2.count
                           ]
                         }
@@ -113543,10 +114548,10 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
                     ]
                   }
                 ),
-                attention2 ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { id: descriptionId, hidden: true, children: attention2.description }) : null
+                attention2 ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { id: descriptionId, hidden: true, children: attention2.description }) : null
               ] }, kind);
             }),
-            customPanels.map((panel) => /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
+            customPanels.map((panel) => /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
               "button",
               {
                 type: "button",
@@ -113555,8 +114560,8 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
                 "data-testid": "nav-custom-panel:".concat(panel.id),
                 onClick: () => onOpenCustomPanel?.(panel.id),
                 children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(Icon, { name: "i-cube", className: "sidebar__navicon" }),
-                  /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__navlabel", children: panel.title })
+                  /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(Icon, { name: "i-cube", className: "sidebar__navicon" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__navlabel", children: panel.title })
                 ]
               },
               panel.id
@@ -113564,7 +114569,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
             customSidebarButtons.map((button) => {
               if (button.panel) {
                 if (!operatorPanelPath(button.panel) || !onOpenOperatorPanel) return null;
-                return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
+                return /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
                   "button",
                   {
                     type: "button",
@@ -113573,8 +114578,8 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
                     "data-testid": "nav-panel:".concat(button.id),
                     title: button.label,
                     children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(Icon, { name: "i-open", className: "sidebar__navicon" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__navlabel", children: button.label })
+                      /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(Icon, { name: "i-open", className: "sidebar__navicon" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__navlabel", children: button.label })
                     ]
                   },
                   button.id
@@ -113582,7 +114587,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
               }
               const control = normalizeNavKind(button.control);
               if (control) {
-                return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
+                return /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
                   "button",
                   {
                     type: "button",
@@ -113591,8 +114596,8 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
                     "data-testid": "nav-custom:".concat(button.id),
                     title: button.label,
                     children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(Icon, { name: NAV_ICON[control], className: "sidebar__navicon" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__navlabel", children: button.label })
+                      /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(Icon, { name: NAV_ICON[control], className: "sidebar__navicon" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__navlabel", children: button.label })
                     ]
                   },
                   button.id
@@ -113605,7 +114610,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
                 }
                 const target2 = button.target || void 0;
                 const rel = target2 === "_blank" ? "noopener noreferrer" : void 0;
-                return /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
+                return /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
                   "a",
                   {
                     className: "sidebar__navitem",
@@ -113615,8 +114620,8 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
                     "data-testid": "nav-custom:".concat(button.id),
                     title: button.label,
                     children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(Icon, { name: "i-link", className: "sidebar__navicon" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__navlabel", children: button.label })
+                      /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(Icon, { name: "i-link", className: "sidebar__navicon" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__navlabel", children: button.label })
                     ]
                   },
                   button.id
@@ -113628,22 +114633,22 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
         ]
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "sidebar__head cc-reveal-host", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "sidebar__mast", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "sidebar__mast-text", "data-filtered": !viewIsDefault || void 0, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("div", { className: "sidebar__mast-title", children: "Roster" }),
-          /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
+    /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("div", { className: "sidebar__head cc-reveal-host", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("div", { className: "sidebar__mast", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("div", { className: "sidebar__mast-text", "data-filtered": !viewIsDefault || void 0, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("div", { className: "sidebar__mast-title", children: "Roster" }),
+          /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
             "div",
             {
               className: "sidebar__mast-sub",
               title: viewIsDefault ? void 0 : [mastNumbers + mastUnit, ...viewSummary].join(" \xB7 "),
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { className: "sidebar__mast-count", "data-testid": "sidebar-agent-count", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("span", { className: "sidebar__mast-count", "data-testid": "sidebar-agent-count", children: [
                   mastNumbers,
-                  /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__mast-unit", children: mastUnit })
+                  /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__mast-unit", children: mastUnit })
                 ] }),
-                viewIsDefault ? null : /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "sidebar__view-choice", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
+                viewIsDefault ? null : /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("div", { className: "sidebar__view-choice", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
                     "button",
                     {
                       type: "button",
@@ -113655,12 +114660,12 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
                       "data-testid": "sidebar-view-summary",
                       onClick: () => setViewMenuOpen(true),
                       children: [
-                        /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__view-sep", "aria-hidden": "true", children: " \xB7 " }),
+                        /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__view-sep", "aria-hidden": "true", children: " \xB7 " }),
                         viewSummary.join(" \xB7 ")
                       ]
                     }
                   ),
-                  /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+                  /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
                     IconButton,
                     {
                       label: "Reset roster view",
@@ -113680,7 +114685,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
             }
           )
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
           IconButton,
           {
             ref: viewTriggerRef,
@@ -113699,7 +114704,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
             onClick: () => setViewMenuOpen((open) => !open)
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
           ViewOptions,
           {
             open: viewMenuOpen,
@@ -113714,7 +114719,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
             hint: multipleMobs && onSelectMob ? (
               // The mob choice, under every grouping: All mobs, or one mob
               // with the mobs nested under it, in tree order.
-              /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
                 SelectField,
                 {
                   label: "Mob",
@@ -113738,7 +114743,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
           }
         )
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("div", { className: "sidebar__search", children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("div", { className: "sidebar__search", children: /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
         SearchField,
         {
           ref: searchRef,
@@ -113753,7 +114758,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
         }
       ) })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
+    /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
       "div",
       {
         className: "sidebar__virtual-list",
@@ -113767,12 +114772,12 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
             // the chosen mob when one is chosen. The roster says which mob it
             // looked in and how many matches the other mobs hold, and offers
             // the other mobs beside clearing every filter.
-            /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "sidebar__empty sidebar__empty--filtered", role: "status", "data-testid": "sidebar-empty-filtered", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("span", { children: [
+            /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("div", { className: "sidebar__empty sidebar__empty--filtered", role: "status", "data-testid": "sidebar-empty-filtered", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("span", { children: [
                 chosenMob ? "".concat(searchActive ? "No matching agents" : "No agents", " in ").concat(mobFullName(chosenMob), ".") : "No matching agents.",
                 matchesInOtherMobs > 0 ? " ".concat(matchesInOtherMobs, " in other mobs.") : ""
               ] }),
-              hiddenMatches > 0 ? /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
+              hiddenMatches > 0 ? /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
                 "button",
                 {
                   type: "button",
@@ -113790,7 +114795,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
                   ]
                 }
               ) : null,
-              chosenMob && onSelectMob ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+              chosenMob && onSelectMob ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
                 "button",
                 {
                   type: "button",
@@ -113800,7 +114805,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
                   children: searchActive ? "Search all mobs" : "Show all mobs"
                 }
               ) : null,
-              searchActive ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+              searchActive ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
                 "button",
                 {
                   type: "button",
@@ -113818,7 +114823,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
               ) : null
             ] })
           ) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
             "div",
             {
               className: "sidebar__virtual-space",
@@ -113828,7 +114833,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
                 const rowIndex = visibleRange.start + index3;
                 const top = virtualOffsets.offsets[rowIndex] || 0;
                 const height = virtualRowHeight(row, density);
-                return /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+                return /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
                   "div",
                   {
                     className: "sidebar__virtual-row sidebar__virtual-row--".concat(row.kind),
@@ -113838,14 +114843,14 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
                       height: "".concat(height, "px"),
                       ...row.kind === "agent" && mobIndentByBucket.get(row.bucket) ? { "--sidebar-mob-indent": "".concat(mobIndentByBucket.get(row.bucket), "px") } : {}
                     },
-                    children: row.kind === "section" && row.mob ? renderMobSection(row, row.mob) : row.kind === "section" ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+                    children: row.kind === "section" && row.mob ? renderMobSection(row, row.mob) : row.kind === "section" ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
                       "div",
                       {
                         className: "sidebar__section",
                         "data-collapsed": row.collapsed ? "true" : void 0,
                         "data-pinned": row.pinned ? "true" : void 0,
                         "data-drag-over": dragOverOrder?.kind === "section" && dragOverOrder.id === row.bucket ? dragOverOrder.where : void 0,
-                        children: /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
+                        children: /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
                           "button",
                           {
                             type: "button",
@@ -113870,26 +114875,26 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
                             },
                             "data-testid": "sidebar-section-toggle:".concat(row.bucket),
                             children: [
-                              /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__sec-label", children: row.bucket }),
-                              /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__sec-count", children: row.count }),
-                              /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__sec-spacer" }),
-                              /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+                              /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__sec-label", children: row.bucket }),
+                              /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__sec-count", children: row.count }),
+                              /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__sec-spacer" }),
+                              /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
                                 "span",
                                 {
                                   className: "sidebar__sec-chevron cc-reveal",
                                   "aria-hidden": "true",
                                   "data-testid": "sidebar-section-collapse:".concat(row.bucket),
-                                  children: /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(Icon, { name: "i-chevron" })
+                                  children: /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(Icon, { name: "i-chevron" })
                                 }
                               )
                             ]
                           }
                         )
                       }
-                    ) : row.kind === "empty" ? /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)("div", { className: "sidebar__empty", "data-testid": "sidebar-section-empty:".concat(row.bucket), children: [
-                      row.sectionConfig?.empty_title ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__empty-title", children: row.sectionConfig.empty_title }) : null,
-                      /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { children: row.sectionConfig?.empty_text || "No agents in this section." })
-                    ] }) : row.kind === "subgroup" ? /* @__PURE__ */ (0, import_jsx_runtime155.jsxs)(
+                    ) : row.kind === "empty" ? /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("div", { className: "sidebar__empty", "data-testid": "sidebar-section-empty:".concat(row.bucket), children: [
+                      row.sectionConfig?.empty_title ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__empty-title", children: row.sectionConfig.empty_title }) : null,
+                      /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { children: row.sectionConfig?.empty_text || "No agents in this section." })
+                    ] }) : row.kind === "subgroup" ? /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
                       "button",
                       {
                         type: "button",
@@ -113916,9 +114921,9 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
                           });
                         },
                         children: [
-                          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { children: row.label }),
-                          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__sec-spacer" }),
-                          /* @__PURE__ */ (0, import_jsx_runtime155.jsx)("span", { className: "sidebar__sec-count", children: row.count })
+                          /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { children: row.label }),
+                          /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__sec-spacer" }),
+                          /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "sidebar__sec-count", children: row.count })
                         ]
                       }
                     ) : renderAgentRow({
@@ -113959,7 +114964,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
         ]
       }
     ),
-    dragPreview && dragPreviewRows.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime155.jsx)(
+    dragPreview && dragPreviewRows.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
       "div",
       {
         className: "sidebar__drag-preview",
@@ -113976,7 +114981,7 @@ var Sidebar = import_react132.default.memo(function Sidebar2({
 });
 
 // src/panels/SignalsRail.tsx
-var import_react133 = __toESM(require("react"));
+var import_react136 = __toESM(require("react"));
 
 // src/panels/activity/signals-model.ts
 var DEFAULT_FILTER_PRESETS = [
@@ -114504,7 +115509,7 @@ function groupMatchesPreset(group, preset, watchedIdentities) {
 }
 
 // src/panels/SignalsRail.tsx
-var import_jsx_runtime156 = require("react/jsx-runtime");
+var import_jsx_runtime159 = require("react/jsx-runtime");
 var SEVERITY_TONE = {
   critical: "crit",
   warning: "warn",
@@ -114513,7 +115518,7 @@ var SEVERITY_TONE = {
 var PULSE_BINS = 15;
 var estimateSignalHeight = () => 96;
 function SignalFocus({ restore }) {
-  import_react133.default.useLayoutEffect(() => {
+  import_react136.default.useLayoutEffect(() => {
     restore();
   });
   return null;
@@ -114539,8 +115544,8 @@ function openLabel(target2) {
 }
 function SignalPulse({ list: list5, latest }) {
   const ledger2 = useActivityLedger({ tickMs: 6e4 });
-  const [away, setAway] = import_react133.default.useState(false);
-  import_react133.default.useEffect(() => {
+  const [away, setAway] = import_react136.default.useState(false);
+  import_react136.default.useEffect(() => {
     const node2 = list5.current;
     if (!node2) return;
     const onScroll = () => setAway(node2.scrollTop > 80);
@@ -114549,28 +115554,28 @@ function SignalPulse({ list: list5, latest }) {
   }, [list5]);
   const minute = 6e4;
   const endMs = (Math.floor(ledger2.nowMs / minute) + 1) * minute;
-  const pulse = import_react133.default.useMemo(
+  const pulse = import_react136.default.useMemo(
     () => ledger2.series(null, "events", { bins: PULSE_BINS, binMs: minute, endMs }),
     [ledger2, endMs]
   );
   const pulseTotal = pulse.reduce((sum, value) => sum + value, 0);
-  return /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)(import_jsx_runtime156.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("div", { className: "rail__head", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("span", { className: "rail__title", children: "Signals" }),
-      away ? /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)(Button, { size: "sm", variant: "ghost", className: "rail__latest", onClick: latest, title: "Back to latest", "aria-label": "Back to latest", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(KitGlyph, { name: "chevron" }),
-        /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("span", { children: "Back to latest" })
-      ] }) : /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("span", { className: "rail__sub", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("span", { children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime159.jsxs)(import_jsx_runtime159.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime159.jsxs)("div", { className: "rail__head", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("span", { className: "rail__title", children: "Signals" }),
+      away ? /* @__PURE__ */ (0, import_jsx_runtime159.jsxs)(Button, { size: "sm", variant: "ghost", className: "rail__latest", onClick: latest, title: "Back to latest", "aria-label": "Back to latest", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(KitGlyph, { name: "chevron" }),
+        /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("span", { children: "Back to latest" })
+      ] }) : /* @__PURE__ */ (0, import_jsx_runtime159.jsxs)("span", { className: "rail__sub", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime159.jsxs)("span", { children: [
           pulseTotal.toLocaleString(),
           " ",
           pulseTotal === 1 ? "event" : "events"
         ] }),
         " ",
-        /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("span", { children: "in 15m" })
+        /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("span", { children: "in 15m" })
       ] })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("div", { className: "rail__pulse", children: /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("div", { className: "rail__pulse", children: /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(
       ActivityBars,
       {
         values: pulse,
@@ -114587,7 +115592,7 @@ function SignalPulse({ list: list5, latest }) {
     ) })
   ] });
 }
-var SignalsRail = import_react133.default.memo(function SignalsRail2({
+var SignalsRail = import_react136.default.memo(function SignalsRail2({
   frames,
   collapsed,
   onExpand,
@@ -114607,29 +115612,29 @@ var SignalsRail = import_react133.default.memo(function SignalsRail2({
 }) {
   countRender("SignalsRail");
   const navigation = useConsoleNavigation();
-  const list5 = import_react133.default.useRef(null);
-  const presets = import_react133.default.useMemo(() => {
+  const list5 = import_react136.default.useRef(null);
+  const presets = import_react136.default.useMemo(() => {
     const configured = (filterPresets || []).filter((preset) => preset.id && preset.label);
     return configured.length > 0 ? configured : DEFAULT_FILTER_PRESETS;
   }, [filterPresets]);
-  const [filter, setFilter] = import_react133.default.useState(activePresetId || presets[0]?.id || "all");
-  const [expandedGroups, setExpandedGroups] = import_react133.default.useState(() => /* @__PURE__ */ new Set());
-  const detailIdPrefix = import_react133.default.useId();
-  import_react133.default.useEffect(() => {
+  const [filter, setFilter] = import_react136.default.useState(activePresetId || presets[0]?.id || "all");
+  const [expandedGroups, setExpandedGroups] = import_react136.default.useState(() => /* @__PURE__ */ new Set());
+  const detailIdPrefix = import_react136.default.useId();
+  import_react136.default.useEffect(() => {
     if (activePresetId && presets.some((preset) => preset.id === activePresetId)) {
       setFilter(activePresetId);
     }
   }, [activePresetId, presets]);
-  const groups = import_react133.default.useMemo(
+  const groups = import_react136.default.useMemo(
     () => collapsed ? [] : buildSignalGroups(frames, agentDirectory, { approvals }),
     [collapsed, frames, agentDirectory, approvals]
   );
-  const nameOf = import_react133.default.useMemo(() => signalNameResolver(agentDirectory), [agentDirectory]);
-  const [query, setQuery] = import_react133.default.useState("");
-  const [searchFocused, setSearchFocused] = import_react133.default.useState(false);
-  const api = import_react133.default.useRef(null);
-  const focusKey = import_react133.default.useRef(null);
-  const matches = import_react133.default.useMemo(() => filterWords(groups, query, (group) => [
+  const nameOf = import_react136.default.useMemo(() => signalNameResolver(agentDirectory), [agentDirectory]);
+  const [query, setQuery] = import_react136.default.useState("");
+  const [searchFocused, setSearchFocused] = import_react136.default.useState(false);
+  const api = import_react136.default.useRef(null);
+  const focusKey = import_react136.default.useRef(null);
+  const matches = import_react136.default.useMemo(() => filterWords(groups, query, (group) => [
     group.severity,
     group.title,
     group.detail,
@@ -114647,11 +115652,11 @@ var SignalsRail = import_react133.default.memo(function SignalsRail2({
     ].join(" "))
   ].join(" ")), [groups, nameOf, query]);
   const activePreset = presets.find((preset) => preset.id === filter) || presets[0] || DEFAULT_FILTER_PRESETS[0];
-  const counts = import_react133.default.useMemo(() => new Map(presets.map((preset) => [
+  const counts = import_react136.default.useMemo(() => new Map(presets.map((preset) => [
     preset.id,
     matches.filter((group) => groupMatchesPreset(group, preset, watchedIdentities)).length
   ])), [matches, presets, watchedIdentities]);
-  const shown = import_react133.default.useMemo(
+  const shown = import_react136.default.useMemo(
     () => matches.filter((group) => groupMatchesPreset(group, activePreset, watchedIdentities)).map((group) => ({ key: group.id, group })),
     [matches, activePreset, watchedIdentities]
   );
@@ -114660,7 +115665,7 @@ var SignalsRail = import_react133.default.memo(function SignalsRail2({
     setFilter(id);
     onPresetChange?.(id);
   };
-  import_react133.default.useLayoutEffect(() => {
+  import_react136.default.useLayoutEffect(() => {
     focusKey.current = null;
     if (list5.current) list5.current.scrollTop = 0;
   }, [activePreset.id, query]);
@@ -114763,19 +115768,19 @@ var SignalsRail = import_react133.default.memo(function SignalsRail2({
     });
   }
   if (collapsed) {
-    return /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(
       "aside",
       {
         className: "rail rail--collapsed",
         "data-collapsed": "true",
         "data-testid": "signals-rail",
-        children: /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("button", { type: "button", className: "shell__expand", "aria-label": "Show signals", title: "Expand signals rail", onClick: onExpand, children: /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("i", { className: "rail__grip", "aria-hidden": "true" }) })
+        children: /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("button", { type: "button", className: "shell__expand", "aria-label": "Show signals", title: "Expand signals rail", onClick: onExpand, children: /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("i", { className: "rail__grip", "aria-hidden": "true" }) })
       }
     );
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("aside", { className: "rail", tabIndex: -1, "data-testid": "signals-rail", "aria-label": "Signals", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(SignalPulse, { list: list5, latest: () => focusSignal(0) }),
-    /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime159.jsxs)("aside", { className: "rail", tabIndex: -1, "data-testid": "signals-rail", "aria-label": "Signals", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(SignalPulse, { list: list5, latest: () => focusSignal(0) }),
+    /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(
       SegmentedControl,
       {
         className: "rail__filters",
@@ -114785,14 +115790,14 @@ var SignalsRail = import_react133.default.memo(function SignalsRail2({
         onChange: selectPreset,
         options: presets.map((preset) => ({
           id: preset.id,
-          label: /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("span", { className: "rail__filter-label", children: preset.label }),
+          label: /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("span", { className: "rail__filter-label", children: preset.label }),
           title: preset.label,
           count: counts.get(preset.id) || 0,
           testId: "signals-filter:".concat(preset.id)
         }))
       }
     ),
-    groups.length > 10 || query || searchFocused ? /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(
+    groups.length > 10 || query || searchFocused ? /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(
       SearchField,
       {
         className: "rail__search",
@@ -114816,7 +115821,7 @@ var SignalsRail = import_react133.default.memo(function SignalsRail2({
         }
       }
     ) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("div", { className: "rail__list", ref: list5, tabIndex: -1, onKeyDown: moveBetweenSignals, children: /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("div", { className: "rail__list", ref: list5, tabIndex: -1, onKeyDown: moveBetweenSignals, children: /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(
       VirtualRows,
       {
         items: shown,
@@ -114827,13 +115832,13 @@ var SignalsRail = import_react133.default.memo(function SignalsRail2({
         initialRows: 14,
         overscanPx: 340,
         preserveAnchor: true,
-        children: ({ start: start2, end, padTop, padBottom, minHeight, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("ol", { role: "list", "aria-label": "Recent signals", style: { minHeight }, children: [
-          shown.length === 0 && /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("li", { className: "rail__empty", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(EmptyIllustration, { name: groups.length ? "search" : "timeline", size: "inline", className: "rail__empty-art" }),
-            /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("span", { children: query && !matches.length ? "No signals match this search." : groups.length ? "No signals match \u201C".concat(activePreset.label, "\u201D.") : emptyText || "No meaningful signals yet." }),
-            query && !matches.length ? /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(Button, { size: "sm", onClick: () => setQuery(""), children: "Clear search" }) : groups.length > 0 && fallback && /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(Button, { size: "sm", onClick: () => selectPreset(fallback.id), children: query ? "Show matches in all signals" : "Show all signals" })
+        children: ({ start: start2, end, padTop, padBottom, minHeight, measureRef }) => /* @__PURE__ */ (0, import_jsx_runtime159.jsxs)("ol", { role: "list", "aria-label": "Recent signals", style: { minHeight }, children: [
+          shown.length === 0 && /* @__PURE__ */ (0, import_jsx_runtime159.jsxs)("li", { className: "rail__empty", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(EmptyIllustration, { name: groups.length ? "search" : "timeline", size: "inline", className: "rail__empty-art" }),
+            /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("span", { children: query && !matches.length ? "No signals match this search." : groups.length ? "No signals match \u201C".concat(activePreset.label, "\u201D.") : emptyText || "No meaningful signals yet." }),
+            query && !matches.length ? /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(Button, { size: "sm", onClick: () => setQuery(""), children: "Clear search" }) : groups.length > 0 && fallback && /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(Button, { size: "sm", onClick: () => selectPreset(fallback.id), children: query ? "Show matches in all signals" : "Show all signals" })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("li", { "aria-hidden": "true", style: { height: padTop } }),
+          /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("li", { "aria-hidden": "true", style: { height: padTop } }),
           shown.slice(start2, end).map(({ key, group: s }, offset) => {
             const index3 = start2 + offset;
             const expanded = expandedGroups.has(s.id);
@@ -114849,7 +115854,7 @@ var SignalsRail = import_react133.default.memo(function SignalsRail2({
             const Label = actionable ? "button" : "span";
             const showOpen = canOpen(target2) && target2?.kind !== "memory" && !approval;
             const tone = signalTone(s);
-            return /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)(
+            return /* @__PURE__ */ (0, import_jsx_runtime159.jsxs)(
               "li",
               {
                 ref: measureRef(key),
@@ -114868,11 +115873,11 @@ var SignalsRail = import_react133.default.memo(function SignalsRail2({
                   toggleGroup(s);
                 },
                 children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("span", { className: "signal__bar" }),
-                  /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("span", { className: "signal__body", children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("span", { className: "signal__head", children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(StatusMark, { tone, className: "signal__mark" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(
+                  /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("span", { className: "signal__bar" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime159.jsxs)("span", { className: "signal__body", children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime159.jsxs)("span", { className: "signal__head", children: [
+                      /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(StatusMark, { tone, className: "signal__mark" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(
                         Label,
                         {
                           type: actionable ? "button" : void 0,
@@ -114881,24 +115886,24 @@ var SignalsRail = import_react133.default.memo(function SignalsRail2({
                           "aria-expanded": grouped ? expanded : void 0,
                           "aria-describedby": detailId,
                           onClick: actionable ? () => toggleGroup(s) : void 0,
-                          children: /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("span", { className: "signal__label", children: [
-                            grouped && /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("span", { className: "signal__chevron", "aria-hidden": "true" }),
+                          children: /* @__PURE__ */ (0, import_jsx_runtime159.jsxs)("span", { className: "signal__label", children: [
+                            grouped && /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("span", { className: "signal__chevron", "aria-hidden": "true" }),
                             s.title,
-                            grouped && /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("span", { className: "signal__count", children: s.items.length })
+                            grouped && /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("span", { className: "signal__count", children: s.items.length })
                           ] })
                         }
                       ),
-                      s.atMs ? /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(RelativeTime, { value: s.atMs, className: "signal__time" }) : null
+                      s.atMs ? /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(RelativeTime, { value: s.atMs, className: "signal__time" }) : null
                     ] }),
-                    /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("span", { className: "signal__detail", id: detailId, title: s.detail, children: [
-                      risk && /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("span", { className: "signal__risk", "data-tone": riskTone(approval?.riskTier), children: "".concat(risk, " risk \xB7 ") }),
+                    /* @__PURE__ */ (0, import_jsx_runtime159.jsxs)("span", { className: "signal__detail", id: detailId, title: s.detail, children: [
+                      risk && /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("span", { className: "signal__risk", "data-tone": riskTone(approval?.riskTier), children: "".concat(risk, " risk \xB7 ") }),
                       s.detail,
-                      /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("span", { className: "cc-visually-hidden", children: " \xB7 ".concat(nameOf(s.agent)) })
+                      /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("span", { className: "cc-visually-hidden", children: " \xB7 ".concat(nameOf(s.agent)) })
                     ] }),
-                    /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("span", { className: "signal__foot", children: [
-                      agentKey2 ? /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(AgentName, { id: agentKey2, avatar: 18, link: true, onNavigate, directory: agentDirectory, className: "signal__agent" }) : /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("span", { className: "signal__agent cc-agent", children: /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("span", { className: "cc-agent__name", children: nameOf(s.agent) }) }),
-                      /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)("span", { className: "signal__actions", children: [
-                        approval && canOpen(target2) ? /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(
+                    /* @__PURE__ */ (0, import_jsx_runtime159.jsxs)("span", { className: "signal__foot", children: [
+                      agentKey2 ? /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(AgentName, { id: agentKey2, avatar: 18, link: true, onNavigate, directory: agentDirectory, className: "signal__agent" }) : /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("span", { className: "signal__agent cc-agent", children: /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("span", { className: "cc-agent__name", children: nameOf(s.agent) }) }),
+                      /* @__PURE__ */ (0, import_jsx_runtime159.jsxs)("span", { className: "signal__actions", children: [
+                        approval && canOpen(target2) ? /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(
                           Button,
                           {
                             size: "sm",
@@ -114912,7 +115917,7 @@ var SignalsRail = import_react133.default.memo(function SignalsRail2({
                             children: "Review"
                           }
                         ) : null,
-                        memoryPivot ? /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(
+                        memoryPivot ? /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(
                           "button",
                           {
                             type: "button",
@@ -114926,7 +115931,7 @@ var SignalsRail = import_react133.default.memo(function SignalsRail2({
                             children: "Open in Memory"
                           }
                         ) : null,
-                        showOpen && target2 ? /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(
+                        showOpen && target2 ? /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(
                           IconButton,
                           {
                             reveal: true,
@@ -114944,15 +115949,15 @@ var SignalsRail = import_react133.default.memo(function SignalsRail2({
                         ) : null
                       ] })
                     ] }),
-                    s.items.length > 1 && expanded && /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("span", { className: "signal__events", children: s.items.map((item) => {
-                      const content3 = /* @__PURE__ */ (0, import_jsx_runtime156.jsxs)(import_jsx_runtime156.Fragment, { children: [
-                        /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("span", { className: "signal__event-label", children: item.label }),
-                        /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("span", { className: "signal__event-detail", children: item.detail })
+                    s.items.length > 1 && expanded && /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("span", { className: "signal__events", children: s.items.map((item) => {
+                      const content3 = /* @__PURE__ */ (0, import_jsx_runtime159.jsxs)(import_jsx_runtime159.Fragment, { children: [
+                        /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("span", { className: "signal__event-label", children: item.label }),
+                        /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("span", { className: "signal__event-detail", children: item.detail })
                       ] });
                       if (!canOpen(item.target) && !onSelect) {
-                        return /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("span", { className: "signal__event", children: content3 }, item.id);
+                        return /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("span", { className: "signal__event", children: content3 }, item.id);
                       }
-                      return /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(
+                      return /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(
                         "button",
                         {
                           className: "signal__event",
@@ -114973,8 +115978,8 @@ var SignalsRail = import_react133.default.memo(function SignalsRail2({
               key
             );
           }),
-          /* @__PURE__ */ (0, import_jsx_runtime156.jsx)("li", { "aria-hidden": "true", style: { height: padBottom } }),
-          /* @__PURE__ */ (0, import_jsx_runtime156.jsx)(SignalFocus, { restore: focusMounted })
+          /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("li", { "aria-hidden": "true", style: { height: padBottom } }),
+          /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(SignalFocus, { restore: focusMounted })
         ] })
       },
       JSON.stringify([activePreset.id, query])
@@ -114983,10 +115988,10 @@ var SignalsRail = import_react133.default.memo(function SignalsRail2({
 });
 
 // src/panels/ChatPane.tsx
-var import_react139 = __toESM(require("react"));
+var import_react142 = __toESM(require("react"));
 
 // src/panels/VoiceBar.tsx
-var import_react134 = __toESM(require("react"));
+var import_react137 = __toESM(require("react"));
 
 // src/lib/voice-context.ts
 var failureMessages = {
@@ -115047,7 +116052,7 @@ function voiceContextFailureMessage(reason) {
 }
 
 // src/panels/VoiceBar.tsx
-var import_jsx_runtime157 = require("react/jsx-runtime");
+var import_jsx_runtime160 = require("react/jsx-runtime");
 var TALK_READY_STATUS = "Listening, you can talk";
 var CONTEXT_STAGE_TITLES = {
   capturing: "being read",
@@ -115055,7 +116060,7 @@ var CONTEXT_STAGE_TITLES = {
   delivering: "being sent to the voice model"
 };
 function Glyph({ name: name2 }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("span", { className: "voice-glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(Icon, { name: name2 }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime160.jsx)("span", { className: "voice-glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(Icon, { name: name2 }) });
 }
 function VoiceButton({
   agentLabel,
@@ -115065,7 +116070,7 @@ function VoiceButton({
   onClick
 }) {
   const label2 = active ? "End voice with ".concat(agentLabel) : checking ? "Start voice with ".concat(agentLabel, " (checking availability)") : "Start voice with ".concat(agentLabel);
-  return /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(
     "button",
     {
       type: "button",
@@ -115078,7 +116083,7 @@ function VoiceButton({
       onClick,
       "data-testid": "voice-start",
       "data-readiness": checking ? "checking" : "confirmed",
-      children: /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(Glyph, { name: "i-voice" })
+      children: /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(Glyph, { name: "i-voice" })
     }
   );
 }
@@ -115090,7 +116095,7 @@ function VoiceUnavailable({
   reason,
   onExplain
 }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(
     "button",
     {
       type: "button",
@@ -115100,7 +116105,7 @@ function VoiceUnavailable({
       title: reason,
       onClick: () => onExplain?.(),
       "data-testid": "voice-unavailable",
-      children: /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(Glyph, { name: "i-voice" })
+      children: /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(Glyph, { name: "i-voice" })
     }
   );
 }
@@ -115111,10 +116116,10 @@ function AudioWaveform({
   sampleWaveform,
   active
 }) {
-  const canvasRef = import_react134.default.useRef(null);
+  const canvasRef = import_react137.default.useRef(null);
   const tokens = useVizTokens(canvasRef);
   const reduced = useReducedMotion(canvasRef);
-  import_react134.default.useEffect(() => {
+  import_react137.default.useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const context = canvas.getContext("2d");
@@ -115191,9 +116196,9 @@ function AudioWaveform({
       canvas.removeAttribute("data-speaking");
     };
   }, [active, sampleWaveform, source, reduced, tokens]);
-  return /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("canvas", { className: "voice-waveform voice-waveform--".concat(source), ref: canvasRef, "aria-hidden": "true" });
+  return /* @__PURE__ */ (0, import_jsx_runtime160.jsx)("canvas", { className: "voice-waveform voice-waveform--".concat(source), ref: canvasRef, "aria-hidden": "true" });
 }
-var VoiceBar = import_react134.default.memo(function VoiceBar2({
+var VoiceBar = import_react137.default.memo(function VoiceBar2({
   state,
   sampleWaveform,
   onClose,
@@ -115213,7 +116218,7 @@ var VoiceBar = import_react134.default.memo(function VoiceBar2({
   const contextLabel = contextState === null ? null : contextState === "status_unavailable" ? "Context status unavailable" : contextState === "checking" || contextState === "preparing" ? "Context arriving" : contextState === "provider_acknowledged" ? "Context supplied" : contextState === "not_requested" ? "No summary pending" : "Context unavailable";
   const contextTitle = contextState === "checking" ? "Checking whether the agent's context is on its way. You can talk now." : contextState === "preparing" ? "The agent's context is ".concat(CONTEXT_STAGE_TITLES[preparation.stage], ". You can talk now; the model receives it as it arrives.") : contextState === "provider_acknowledged" ? "The voice provider acknowledged the initial context. This does not confirm recall or speech completion." : contextState === "not_requested" ? "No concurrent context preparation was requested for this call." : void 0;
   const contextMessage = !active ? null : state.contextStatusError ?? (preparation?.phase === "failed" ? voiceContextFailureMessage(preparation.reason) : null);
-  return /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime160.jsxs)(
     "section",
     {
       className: "voice-bar",
@@ -115221,19 +116226,19 @@ var VoiceBar = import_react134.default.memo(function VoiceBar2({
       "data-testid": "voice-bar",
       "data-phase": state.phase,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)("div", { className: "voice-bar__header", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)("div", { className: "voice-bar__heading", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("span", { className: "voice-bar__icon", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(Icon, { name: "i-voice" }) }),
-            /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)("div", { className: "voice-bar__titles", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("span", { className: "voice-bar__name", title: state.target?.label, children: state.target ? /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)(import_jsx_runtime157.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime160.jsxs)("div", { className: "voice-bar__header", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime160.jsxs)("div", { className: "voice-bar__heading", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime160.jsx)("span", { className: "voice-bar__icon", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(Icon, { name: "i-voice" }) }),
+            /* @__PURE__ */ (0, import_jsx_runtime160.jsxs)("div", { className: "voice-bar__titles", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime160.jsx)("span", { className: "voice-bar__name", title: state.target?.label, children: state.target ? /* @__PURE__ */ (0, import_jsx_runtime160.jsxs)(import_jsx_runtime160.Fragment, { children: [
                 "Voice with ",
-                /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("strong", { children: state.target.label })
+                /* @__PURE__ */ (0, import_jsx_runtime160.jsx)("strong", { children: state.target.label })
               ] }) : "Voice" }),
-              /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)("span", { className: "voice-bar__status", role: "status", "data-testid": "voice-status", "data-tone": statusTone3, "data-talk-ready": talkReady || void 0, children: [
-                /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(StatusMark, { tone: statusTone3, className: "voice-bar__mark" }),
-                /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("span", { className: "voice-bar__status-text", children: status }),
-                contextLabel && /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("span", { className: "voice-bar__sep", "aria-hidden": "true", children: "\xB7" }),
-                contextLabel && /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime160.jsxs)("span", { className: "voice-bar__status", role: "status", "data-testid": "voice-status", "data-tone": statusTone3, "data-talk-ready": talkReady || void 0, children: [
+                /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(StatusMark, { tone: statusTone3, className: "voice-bar__mark" }),
+                /* @__PURE__ */ (0, import_jsx_runtime160.jsx)("span", { className: "voice-bar__status-text", children: status }),
+                contextLabel && /* @__PURE__ */ (0, import_jsx_runtime160.jsx)("span", { className: "voice-bar__sep", "aria-hidden": "true", children: "\xB7" }),
+                contextLabel && /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(
                   "span",
                   {
                     className: "voice-bar__context",
@@ -115246,8 +116251,8 @@ var VoiceBar = import_react134.default.memo(function VoiceBar2({
               ] })
             ] })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)("div", { className: "voice-bar__controls", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime160.jsxs)("div", { className: "voice-bar__controls", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(
               "button",
               {
                 className: "voice-bar__control",
@@ -115257,10 +116262,10 @@ var VoiceBar = import_react134.default.memo(function VoiceBar2({
                 "aria-pressed": state.microphoneMuted,
                 disabled: !active,
                 onClick: onToggleMicrophone,
-                children: /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(Glyph, { name: state.microphoneMuted ? "i-mic-off" : "i-mic" })
+                children: /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(Glyph, { name: state.microphoneMuted ? "i-mic-off" : "i-mic" })
               }
             ),
-            /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(
               "button",
               {
                 className: "voice-bar__control",
@@ -115270,11 +116275,11 @@ var VoiceBar = import_react134.default.memo(function VoiceBar2({
                 "aria-pressed": state.speakerMuted,
                 disabled: !active,
                 onClick: onToggleSpeaker,
-                children: /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(Glyph, { name: state.speakerMuted ? "i-speaker-off" : "i-speaker" })
+                children: /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(Glyph, { name: state.speakerMuted ? "i-speaker-off" : "i-speaker" })
               }
             ),
-            /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("span", { className: "voice-bar__separator", "aria-hidden": "true" }),
-            /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime160.jsx)("span", { className: "voice-bar__separator", "aria-hidden": "true" }),
+            /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(
               "button",
               {
                 className: "voice-bar__control voice-bar__control--close",
@@ -115283,36 +116288,36 @@ var VoiceBar = import_react134.default.memo(function VoiceBar2({
                 title: active || transitioning ? "End voice conversation" : "Dismiss voice",
                 onClick: onClose,
                 disabled: state.phase === "closing",
-                children: /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(Glyph, { name: "i-close" })
+                children: /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(Glyph, { name: "i-close" })
               }
             )
           ] })
         ] }),
-        (active || transitioning) && /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)("div", { className: "voice-bar__channels", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)("div", { className: "voice-bar__channel", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)("div", { className: "voice-bar__channel-label", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)("span", { className: "voice-bar__channel-who", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(StatusMark, { tone: "live", className: "voice-bar__speaking" }),
+        (active || transitioning) && /* @__PURE__ */ (0, import_jsx_runtime160.jsxs)("div", { className: "voice-bar__channels", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime160.jsxs)("div", { className: "voice-bar__channel", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime160.jsxs)("div", { className: "voice-bar__channel-label", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime160.jsxs)("span", { className: "voice-bar__channel-who", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(StatusMark, { tone: "live", className: "voice-bar__speaking" }),
                 "You"
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("span", { children: state.microphoneMuted ? "Muted" : "Microphone" })
+              /* @__PURE__ */ (0, import_jsx_runtime160.jsx)("span", { children: state.microphoneMuted ? "Muted" : "Microphone" })
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(AudioWaveform, { source: "microphone", sampleWaveform, active: active && !state.microphoneMuted })
+            /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(AudioWaveform, { source: "microphone", sampleWaveform, active: active && !state.microphoneMuted })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)("div", { className: "voice-bar__channel", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)("div", { className: "voice-bar__channel-label", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime157.jsxs)("span", { className: "voice-bar__channel-who", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(StatusMark, { tone: "live", className: "voice-bar__speaking" }),
+          /* @__PURE__ */ (0, import_jsx_runtime160.jsxs)("div", { className: "voice-bar__channel", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime160.jsxs)("div", { className: "voice-bar__channel-label", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime160.jsxs)("span", { className: "voice-bar__channel-who", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(StatusMark, { tone: "live", className: "voice-bar__speaking" }),
                 "Agent"
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("span", { children: state.speakerMuted ? "Speakers muted" : "Live audio" })
+              /* @__PURE__ */ (0, import_jsx_runtime160.jsx)("span", { children: state.speakerMuted ? "Speakers muted" : "Live audio" })
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime157.jsx)(AudioWaveform, { source: "speaker", sampleWaveform, active })
+            /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(AudioWaveform, { source: "speaker", sampleWaveform, active })
           ] })
         ] }),
-        state.error && /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("p", { className: "voice-bar__message voice-bar__message--error", role: "alert", children: state.error }),
-        contextMessage && /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("p", { className: "voice-bar__message voice-bar__message--error", role: "alert", children: contextMessage }),
-        state.notice && /* @__PURE__ */ (0, import_jsx_runtime157.jsx)("p", { className: "voice-bar__message", role: "status", children: state.notice })
+        state.error && /* @__PURE__ */ (0, import_jsx_runtime160.jsx)("p", { className: "voice-bar__message voice-bar__message--error", role: "alert", children: state.error }),
+        contextMessage && /* @__PURE__ */ (0, import_jsx_runtime160.jsx)("p", { className: "voice-bar__message voice-bar__message--error", role: "alert", children: contextMessage }),
+        state.notice && /* @__PURE__ */ (0, import_jsx_runtime160.jsx)("p", { className: "voice-bar__message", role: "status", children: state.notice })
       ]
     }
   );
@@ -115407,7 +116412,7 @@ function composerFits(contentHeight, lineHeight) {
 }
 
 // src/panels/transcript-window.ts
-var React93 = __toESM(require("react"));
+var React96 = __toESM(require("react"));
 var RESIZE_QUIET_MS = 100;
 var WIDTH_BATCH = 24;
 var TURN_WINDOW_OVERSCAN = 1.5;
@@ -115493,14 +116498,14 @@ function turnSlots(turns, mounted, measurements, gap2, parked = []) {
 }
 var NO_ACTIONABLE_TURNS = /* @__PURE__ */ new Set();
 function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIONABLE_TURNS) {
-  const measurements = React93.useRef(/* @__PURE__ */ new Map());
-  const widthTimer = React93.useRef(null);
-  const geometry = React93.useRef({ width: 0, gap: 0, top: 0, viewportHeight: 0 });
-  const turnsRef = React93.useRef(turns);
+  const measurements = React96.useRef(/* @__PURE__ */ new Map());
+  const widthTimer = React96.useRef(null);
+  const geometry = React96.useRef({ width: 0, gap: 0, top: 0, viewportHeight: 0 });
+  const turnsRef = React96.useRef(turns);
   turnsRef.current = turns;
-  const keys2 = React93.useMemo(() => enabled ? turns.map(renderKey) : [], [enabled, turns, renderKey]);
-  const indexes = React93.useRef(/* @__PURE__ */ new Map());
-  const indexById = React93.useMemo(() => {
+  const keys2 = React96.useMemo(() => enabled ? turns.map(renderKey) : [], [enabled, turns, renderKey]);
+  const indexes = React96.useRef(/* @__PURE__ */ new Map());
+  const indexById = React96.useMemo(() => {
     const current = indexes.current;
     if (!enabled) return current;
     if (current.size === turns.length && turns.every((turn, index3) => current.get(turn.id) === index3)) return current;
@@ -115509,7 +116514,7 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     return next;
   }, [enabled, turns]);
   indexes.current = indexById;
-  React93.useLayoutEffect(() => {
+  React96.useLayoutEffect(() => {
     if (!enabled) {
       measurements.current.clear();
       return;
@@ -115518,15 +116523,15 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
       if (!indexById.has(id)) measurements.current.delete(id);
     }
   }, [enabled, indexById]);
-  const keysRef = React93.useRef(keys2);
+  const keysRef = React96.useRef(keys2);
   keysRef.current = keys2;
-  const pins = React93.useRef({ selection: /* @__PURE__ */ new Set(), focus: /* @__PURE__ */ new Set(), jump: /* @__PURE__ */ new Set() });
-  const actionableRef = React93.useRef(actionable);
+  const pins = React96.useRef({ selection: /* @__PURE__ */ new Set(), focus: /* @__PURE__ */ new Set(), jump: /* @__PURE__ */ new Set() });
+  const actionableRef = React96.useRef(actionable);
   actionableRef.current = actionable;
-  const [plan, setPlan] = React93.useState(null);
-  const planRef = React93.useRef(plan);
+  const [plan, setPlan] = React96.useState(null);
+  const planRef = React96.useRef(plan);
   planRef.current = plan;
-  const replan = React93.useCallback(() => {
+  const replan = React96.useCallback(() => {
     const body = bodyRef.current;
     if (!enabled || !body) return;
     const current = turnsRef.current;
@@ -115556,8 +116561,8 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     if (sink) sink.TurnWindowPlans = (sink.TurnWindowPlans ?? 0) + 1;
     setPlan(indexed);
   }, [bodyRef, enabled]);
-  const observeMounted = React93.useRef(null);
-  React93.useLayoutEffect(() => {
+  const observeMounted = React96.useRef(null);
+  React96.useLayoutEffect(() => {
     const body = bodyRef.current;
     if (!enabled || !body || typeof ResizeObserver === "undefined") return;
     const indexOf = /* @__PURE__ */ new Map();
@@ -115671,7 +116676,7 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
       body.removeEventListener("focusout", onFocus);
     };
   }, [bodyRef, enabled, replan]);
-  React93.useLayoutEffect(() => {
+  React96.useLayoutEffect(() => {
     if (!enabled) return;
     const body = bodyRef.current;
     if (body) {
@@ -115685,20 +116690,20 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     }
   }, [turns, keys2, enabled, bodyRef, indexById]);
   const actionableKey = [...actionable].sort().join("\n");
-  const actionableKeyRef = React93.useRef(actionableKey);
-  React93.useEffect(() => {
+  const actionableKeyRef = React96.useRef(actionableKey);
+  React96.useEffect(() => {
     if (actionableKeyRef.current === actionableKey) return;
     actionableKeyRef.current = actionableKey;
     replan();
   }, [actionableKey, replan]);
-  const mount = React93.useCallback((index3) => {
+  const mount = React96.useCallback((index3) => {
     if (index3 < 0 || index3 >= turnsRef.current.length) return false;
     pins.current.jump = /* @__PURE__ */ new Set([turnsRef.current[index3].id]);
     replan();
     return true;
   }, [replan]);
-  const pendingFocus = React93.useRef(null);
-  const focusTurn = React93.useCallback((id) => {
+  const pendingFocus = React96.useRef(null);
+  const focusTurn = React96.useCallback((id) => {
     pendingFocus.current = id;
     const index3 = enabled ? indexes.current.get(id) ?? -1 : turnsRef.current.findIndex((turn) => turn.id === id);
     if (index3 >= 0) {
@@ -115711,8 +116716,8 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
       element2.focus();
     }
   }, [bodyRef, enabled, mount]);
-  const committed = React93.useRef(null);
-  const slots = React93.useMemo(() => {
+  const committed = React96.useRef(null);
+  const slots = React96.useMemo(() => {
     if (!enabled || !plan) return turns.map((_2, index3) => ({ kind: "turn", index: index3 }));
     const previous3 = committed.current;
     const tail = turns.length - 1;
@@ -115732,13 +116737,13 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     const parked = remap(plan.parked).filter((index3) => !mounted.has(index3));
     return turnSlots(turns, [...mounted].sort((a2, b2) => a2 - b2), measurements.current, geometry.current.gap, parked);
   }, [enabled, plan, turns, keys2, indexById]);
-  React93.useLayoutEffect(() => {
+  React96.useLayoutEffect(() => {
     observeMounted.current?.();
   }, [slots]);
-  React93.useLayoutEffect(() => {
+  React96.useLayoutEffect(() => {
     committed.current = enabled && plan && slots.filter((slot) => slot.kind === "turn").length === plan.mounted.length ? { plan, positions: indexById, keys: keys2, width: geometry.current.width, gap: geometry.current.gap, slots } : null;
   }, [enabled, plan, slots, indexById, keys2]);
-  React93.useLayoutEffect(() => {
+  React96.useLayoutEffect(() => {
     const id = pendingFocus.current;
     if (!id) return;
     const element2 = bodyRef.current?.querySelector(':scope > [data-conversation-turn-id="'.concat(CSS.escape(id), '"]:not([hidden])'));
@@ -115746,15 +116751,15 @@ function useTurnWindow(bodyRef, turns, enabled, renderKey, actionable = NO_ACTIO
     pendingFocus.current = null;
     element2.focus();
   });
-  return React93.useMemo(() => ({ slots, mount, focusTurn }), [slots, mount, focusTurn]);
+  return React96.useMemo(() => ({ slots, mount, focusTurn }), [slots, mount, focusTurn]);
 }
 
 // src/panels/visible-turns.ts
-var import_react135 = __toESM(require("react"));
+var import_react138 = __toESM(require("react"));
 function useVisibleTurns(bodyRef, enabled, slots) {
-  const [indexes, setIndexes] = import_react135.default.useState([]);
-  const sync = import_react135.default.useRef(null);
-  import_react135.default.useLayoutEffect(() => {
+  const [indexes, setIndexes] = import_react138.default.useState([]);
+  const sync = import_react138.default.useRef(null);
+  import_react138.default.useLayoutEffect(() => {
     const body = bodyRef.current;
     if (!enabled || !body) return;
     const observed = /* @__PURE__ */ new Set();
@@ -115819,7 +116824,7 @@ function useVisibleTurns(bodyRef, enabled, slots) {
       window.removeEventListener("resize", measure);
     };
   }, [bodyRef, enabled]);
-  import_react135.default.useLayoutEffect(() => sync.current?.(), [enabled, slots]);
+  import_react138.default.useLayoutEffect(() => sync.current?.(), [enabled, slots]);
   return indexes;
 }
 
@@ -115839,8 +116844,8 @@ function turnRailRange(count5, latestStart, visible) {
 }
 
 // src/panels/chat-header.tsx
-var import_react136 = __toESM(require("react"));
-var import_jsx_runtime158 = require("react/jsx-runtime");
+var import_react139 = __toESM(require("react"));
+var import_jsx_runtime161 = require("react/jsx-runtime");
 var PEER_TOOL_VERBS = {
   send_message: "Messaging",
   send_request: "Asking",
@@ -115900,8 +116905,8 @@ function chatRoleGroupWords(agent, agentLabel) {
   return [roleWords2, groupWords].filter(Boolean).join(" \xB7 ");
 }
 function useElapsedClock(sinceMs) {
-  const [now3, setNow] = import_react136.default.useState(() => Date.now());
-  import_react136.default.useEffect(() => {
+  const [now3, setNow] = import_react139.default.useState(() => Date.now());
+  import_react139.default.useEffect(() => {
     if (sinceMs === void 0) return void 0;
     let timer3;
     const schedule = () => {
@@ -115921,7 +116926,7 @@ function useElapsedClock(sinceMs) {
 }
 function Elapsed({ sinceMs }) {
   const now3 = useElapsedClock(sinceMs);
-  return /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "conv__elapsed", title: "Since ".concat(formatClockTime(sinceMs)), children: formatDuration(Math.max(0, now3 - sinceMs)) });
+  return /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "conv__elapsed", title: "Since ".concat(formatClockTime(sinceMs)), children: formatDuration(Math.max(0, now3 - sinceMs)) });
 }
 function openToolStart(spans, callId) {
   const open = spans.filter((span2) => span2.endMs === void 0 && span2.startMs !== void 0);
@@ -115932,17 +116937,17 @@ function openToolStart(spans, callId) {
   return open.length === 1 ? open[0].startMs : void 0;
 }
 function HeaderAction({ id, label: label2, icon, identity, onClick, disabledReason }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
     Button,
     {
       className: "conv__action",
-      icon: /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(Icon, { name: icon }),
+      icon: /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(Icon, { name: icon }),
       onClick,
       disabled: Boolean(disabledReason),
       "aria-label": label2,
       title: disabledReason ? "".concat(label2, " - ").concat(disabledReason) : "".concat(label2, " - ").concat(identity),
       "data-testid": "conv-action:".concat(id),
-      children: /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "conv__action-label", children: label2 })
+      children: /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "conv__action-label", children: label2 })
     }
   );
 }
@@ -115951,25 +116956,25 @@ var CONSEQUENCE = {
   retire: "It stops and leaves the team."
 };
 function ConfirmStrip({
-  action,
+  action: action2,
   label: label2,
   agentLabel,
   onConfirm,
   onCancel
 }) {
-  const confirmRef = import_react136.default.useRef(null);
-  const questionId = import_react136.default.useId();
-  import_react136.default.useEffect(() => {
+  const confirmRef = import_react139.default.useRef(null);
+  const questionId = import_react139.default.useId();
+  import_react139.default.useEffect(() => {
     confirmRef.current?.focus();
-  }, [action]);
-  return /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
+  }, [action2]);
+  return /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)(
     "div",
     {
       className: "conv__confirm",
       role: "group",
       "aria-labelledby": questionId,
-      "data-action": action,
-      "data-testid": "conv-confirm:".concat(action),
+      "data-action": action2,
+      "data-testid": "conv-confirm:".concat(action2),
       onKeyDown: (event) => {
         if (event.key === "Escape") {
           event.preventDefault();
@@ -115978,36 +116983,36 @@ function ConfirmStrip({
         }
       },
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(StatusMark, { tone: action === "retire" ? "warn" : "info", className: "conv__confirm-mark" }),
-        /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("p", { className: "conv__confirm-text", id: questionId, children: [
-          /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("strong", { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(StatusMark, { tone: action2 === "retire" ? "warn" : "info", className: "conv__confirm-mark" }),
+        /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("p", { className: "conv__confirm-text", id: questionId, children: [
+          /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("strong", { children: [
             label2,
             " ",
             agentLabel,
             "?"
           ] }),
           " ",
-          CONSEQUENCE[action]
+          CONSEQUENCE[action2]
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("div", { className: "conv__confirm-actions", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "conv__confirm-actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
             Button,
             {
               ref: confirmRef,
               size: "sm",
-              variant: action === "retire" ? "danger" : "default",
+              variant: action2 === "retire" ? "danger" : "default",
               onClick: onConfirm,
-              "data-testid": "conv-confirm-accept:".concat(action),
+              "data-testid": "conv-confirm-accept:".concat(action2),
               children: label2
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(Button, { size: "sm", variant: "ghost", onClick: onCancel, "data-testid": "conv-confirm-cancel:".concat(action), children: "Cancel" })
+          /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(Button, { size: "sm", variant: "ghost", onClick: onCancel, "data-testid": "conv-confirm-cancel:".concat(action2), children: "Cancel" })
         ] })
       ]
     }
   );
 }
-var ChatHeader = import_react136.default.memo(function ChatHeader2({
+var ChatHeader = import_react139.default.memo(function ChatHeader2({
   identity,
   agentLabel,
   agent,
@@ -116042,20 +117047,20 @@ var ChatHeader = import_react136.default.memo(function ChatHeader2({
     toolStartMs: phase2 === "tool-executing" ? openToolStart(ledger2.toolSpans(identity), toolCallId) : void 0,
     runStartMs: live.openRun?.startMs
   }) : null;
-  const statusPill = status ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(StatusPill, { tone: status.tone, className: "conv__status", testId: "conv-status:".concat(identity), children: status.word }) : null;
+  const statusPill = status ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(StatusPill, { tone: status.tone, className: "conv__status", testId: "conv-status:".concat(identity), children: status.word }) : null;
   const statusIsActivity = activity2 && activity2.text === status?.word;
   const roleGroup = chatRoleGroupWords(agent, agentLabel);
   const lastActiveMs = agent?.last_activity_ms ?? live.lastActivityMs;
-  const [confirm, setConfirm] = import_react136.default.useState(null);
+  const [confirm, setConfirm] = import_react139.default.useState(null);
   const confirmAction = confirm === "respawn" ? onRespawn : confirm === "retire" ? onRetire : void 0;
-  import_react136.default.useEffect(() => {
+  import_react139.default.useEffect(() => {
     if (confirm && !confirmAction) setConfirm(null);
   }, [confirm, confirmAction]);
-  import_react136.default.useEffect(() => {
+  import_react139.default.useEffect(() => {
     setConfirm(null);
   }, [identity]);
-  const frameRef = import_react136.default.useRef(null);
-  const closeConfirm = import_react136.default.useCallback(() => {
+  const frameRef = import_react139.default.useRef(null);
+  const closeConfirm = import_react139.default.useCallback(() => {
     setConfirm(null);
     frameRef.current?.querySelector(".conv__menu")?.focus();
   }, []);
@@ -116066,36 +117071,36 @@ var ChatHeader = import_react136.default.memo(function ChatHeader2({
   if (onRetire) {
     menuItems.push({ kind: "item", id: "retire", label: "".concat(retireLabel, "\u2026"), textValue: retireLabel, destructive: true, onSelect: () => setConfirm("retire"), testId: "conv-action:retire" });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("div", { className: "conv__head-frame", ref: frameRef, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "conv__head-frame", ref: frameRef, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)(
       "div",
       {
         className: "conv__head".concat(compact3 ? " conv__head--compact" : ""),
         "data-working": working ? "true" : void 0,
         "data-testid": "conv-head:".concat(identity),
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(AgentAvatar, { name: agentLabel, size: 28, live: working, className: "conv__avatar" }),
-          /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("div", { className: "conv__target", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("div", { className: "conv__title-row", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "conv__title", title: identity, children: agentLabel }),
-              roleGroup ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "conv__role", children: roleGroup }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(AgentAvatar, { name: agentLabel, size: 28, live: working, className: "conv__avatar" }),
+          /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "conv__target", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "conv__title-row", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "conv__title", title: identity, children: agentLabel }),
+              roleGroup ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "conv__role", children: roleGroup }) : null,
               statusIsActivity ? null : statusPill
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("div", { className: "conv__live", "data-live": activity2 ? "true" : void 0, "data-testid": "conv-live:".concat(identity), children: activity2 ? /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(import_jsx_runtime158.Fragment, { children: [
-              statusIsActivity ? statusPill : /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(import_jsx_runtime158.Fragment, { children: [
-                /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(StatusMark, { tone: "live", className: "conv__live-mark" }),
-                /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "conv__live-text", title: activity2.detail, children: activity2.text })
+            /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("div", { className: "conv__live", "data-live": activity2 ? "true" : void 0, "data-testid": "conv-live:".concat(identity), children: activity2 ? /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)(import_jsx_runtime161.Fragment, { children: [
+              statusIsActivity ? statusPill : /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)(import_jsx_runtime161.Fragment, { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(StatusMark, { tone: "live", className: "conv__live-mark" }),
+                /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "conv__live-text", title: activity2.detail, children: activity2.text })
               ] }),
-              activity2.sinceMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)(import_jsx_runtime158.Fragment, { children: [
-                /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "conv__sep", "aria-hidden": "true", children: "\xB7" }),
-                /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(Elapsed, { sinceMs: activity2.sinceMs })
+              activity2.sinceMs !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)(import_jsx_runtime161.Fragment, { children: [
+                /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "conv__sep", "aria-hidden": "true", children: "\xB7" }),
+                /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(Elapsed, { sinceMs: activity2.sinceMs })
               ] }) : null
-            ] }) : lastActiveMs ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(RelativeTime, { value: lastActiveMs, prefix: "Last active", className: "conv__last-active" }) : /* @__PURE__ */ (0, import_jsx_runtime158.jsx)("span", { className: "conv__last-active", children: "No activity seen yet" }) })
+            ] }) : lastActiveMs ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(RelativeTime, { value: lastActiveMs, prefix: "Last active", className: "conv__last-active" }) : /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "conv__last-active", children: "No activity seen yet" }) })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime158.jsxs)("div", { className: "conv__actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "conv__actions", children: [
             transcriptTools,
-            onInspect ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(HeaderAction, { id: "details", label: inspectLabel, icon: "i-info", identity, onClick: onInspect }) : null,
-            onForkSideChat ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
+            onInspect ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(HeaderAction, { id: "details", label: inspectLabel, icon: "i-info", identity, onClick: onInspect }) : null,
+            onForkSideChat ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
               HeaderAction,
               {
                 id: "fork-side-chat",
@@ -116106,8 +117111,8 @@ var ChatHeader = import_react136.default.memo(function ChatHeader2({
                 disabledReason: forkSideChatDisabledReason
               }
             ) : null,
-            onStopRun ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(HeaderAction, { id: "stop-run", label: stopRunLabel, icon: "i-stop", identity, onClick: onStopRun }) : null,
-            menuItems.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
+            onStopRun ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(HeaderAction, { id: "stop-run", label: stopRunLabel, icon: "i-stop", identity, onClick: onStopRun }) : null,
+            menuItems.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
               OverflowMenu,
               {
                 label: "More actions for ".concat(agentLabel),
@@ -116122,7 +117127,7 @@ var ChatHeader = import_react136.default.memo(function ChatHeader2({
         ]
       }
     ),
-    confirm && confirmAction ? /* @__PURE__ */ (0, import_jsx_runtime158.jsx)(
+    confirm && confirmAction ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
       ConfirmStrip,
       {
         action: confirm,
@@ -116203,8 +117208,8 @@ function transcriptMatchRanges(row, query) {
 }
 
 // src/panels/TranscriptFindBar.tsx
-var import_react137 = __toESM(require("react"));
-var import_jsx_runtime159 = require("react/jsx-runtime");
+var import_react140 = __toESM(require("react"));
+var import_jsx_runtime162 = require("react/jsx-runtime");
 var FIND_HIGHLIGHT = "transcript-find";
 function highlightRow(body, rowId, query, onJump) {
   const row = [...body.querySelectorAll("[data-conversation-row-id]")].find((candidate) => candidate.dataset.conversationRowId === rowId);
@@ -116250,24 +117255,24 @@ function TranscriptFindBar({
   bodyRef,
   onJump,
   onClose,
-  action,
+  action: action2,
   page,
   loading,
   inputRef
 }) {
   const label2 = identity ? "Find in transcript" : "Find on this page";
-  const deferredQuery = import_react137.default.useDeferredValue(query);
-  const matches = import_react137.default.useMemo(() => find3(deferredQuery), [find3, deferredQuery]);
-  const [selection, select] = import_react137.default.useState(null);
+  const deferredQuery = import_react140.default.useDeferredValue(query);
+  const matches = import_react140.default.useMemo(() => find3(deferredQuery), [find3, deferredQuery]);
+  const [selection, select] = import_react140.default.useState(null);
   const chosen = selection?.page === page ? selection?.id : null;
-  const [visit2, revisit] = import_react137.default.useReducer((count6) => count6 + 1, 0);
+  const [visit2, revisit] = import_react140.default.useReducer((count6) => count6 + 1, 0);
   const chosenAt = chosen ? matches.indexOf(chosen) : -1;
   const current = chosenAt >= 0 ? chosenAt : chosen && matches.length ? 0 : matches.length - 1;
   const target2 = matches[current] ?? null;
-  import_react137.default.useEffect(() => {
+  import_react140.default.useEffect(() => {
     if (target2 && target2 !== chosen && deferredQuery === query) select({ id: target2, page });
   }, [target2, chosen, deferredQuery, query, page]);
-  import_react137.default.useEffect(() => {
+  import_react140.default.useEffect(() => {
     if (!target2 || deferredQuery !== query) return;
     onJump?.(target2);
     let frames = 0;
@@ -116313,10 +117318,10 @@ function TranscriptFindBar({
     else select({ page, id: matches[(current + delta + matches.length) % matches.length] });
   };
   const pending = !!loading || deferredQuery !== query;
-  const count5 = matches.length ? "".concat(current + 1, " of ").concat(matches.length) : action ? "No matches here" : "No matches";
-  return /* @__PURE__ */ (0, import_jsx_runtime159.jsxs)("div", { className: "conv__find", role: "search", "aria-label": label2, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime159.jsxs)("div", { className: "conv__find-query", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(
+  const count5 = matches.length ? "".concat(current + 1, " of ").concat(matches.length) : action2 ? "No matches here" : "No matches";
+  return /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)("div", { className: "conv__find", role: "search", "aria-label": label2, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)("div", { className: "conv__find-query", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(
         "input",
         {
           "aria-label": label2,
@@ -116343,39 +117348,39 @@ function TranscriptFindBar({
           value: query
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("span", { "aria-live": "polite", className: "conv__find-count", "data-testid": identity ? "chat-find-count:".concat(identity) : void 0, children: query.trim() && !pending ? count5 : "" })
+      /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("span", { "aria-live": "polite", className: "conv__find-count", "data-testid": identity ? "chat-find-count:".concat(identity) : void 0, children: query.trim() && !pending ? count5 : "" })
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime159.jsxs)("div", { className: "conv__find-actions", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("button", { "aria-label": "Previous match", title: "Previous match (Shift + Enter)", disabled: !matches.length || pending, onClick: () => step2(-1), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(Icon, { name: "i-arrow-right", className: "conv__find-up" }) }),
-      /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("button", { "aria-label": "Next match", title: "Next match (Enter)", disabled: !matches.length || pending, onClick: () => step2(1), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(Icon, { name: "i-arrow-right", className: "conv__find-down" }) }),
-      action,
-      onClose && /* @__PURE__ */ (0, import_jsx_runtime159.jsx)("button", { "aria-label": "Close find", title: "Close find (Esc)", onClick: onClose, type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime159.jsx)(Icon, { name: "i-close" }) })
+    /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)("div", { className: "conv__find-actions", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("button", { "aria-label": "Previous match", title: "Previous match (Shift + Enter)", disabled: !matches.length || pending, onClick: () => step2(-1), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(Icon, { name: "i-arrow-right", className: "conv__find-up" }) }),
+      /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("button", { "aria-label": "Next match", title: "Next match (Enter)", disabled: !matches.length || pending, onClick: () => step2(1), type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(Icon, { name: "i-arrow-right", className: "conv__find-down" }) }),
+      action2,
+      onClose && /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("button", { "aria-label": "Close find", title: "Close find (Esc)", onClick: onClose, type: "button", children: /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(Icon, { name: "i-close" }) })
     ] })
   ] });
 }
 
 // src/panels/EarlierHistoryDialog.tsx
-var import_react138 = __toESM(require("react"));
-var import_jsx_runtime160 = require("react/jsx-runtime");
+var import_react141 = __toESM(require("react"));
+var import_jsx_runtime163 = require("react/jsx-runtime");
 var SEARCH_PAGES = 5;
 var noMatches = () => [];
 function EarlierHistoryDialog({ source, agentLabel, initialQuery, indexPage, onClose, children }) {
-  const title = import_react138.default.useId();
-  const close = import_react138.default.useRef(null);
+  const title = import_react141.default.useId();
+  const close = import_react141.default.useRef(null);
   const dialog = useModalDialog(close);
-  const body = import_react138.default.useRef(null);
-  const input = import_react138.default.useRef(null);
-  const reader = import_react138.default.useRef({ load: source.load, indexPage });
+  const body = import_react141.default.useRef(null);
+  const input = import_react141.default.useRef(null);
+  const reader = import_react141.default.useRef({ load: source.load, indexPage });
   reader.current = { load: source.load, indexPage };
-  const [start2] = import_react138.default.useState(source.before);
-  const [query, setQuery] = import_react138.default.useState(initialQuery);
-  const [request, setRequest] = import_react138.default.useState({ trail: [start2], search: initialQuery.trim() });
-  const [failed, setFailed] = import_react138.default.useState(null);
-  const [result, setResult] = import_react138.default.useState(null);
-  const [reading, setReading] = import_react138.default.useState(1);
-  const latest = import_react138.default.useRef(null);
-  const fromOlder = import_react138.default.useRef(false);
-  import_react138.default.useEffect(() => {
+  const [start2] = import_react141.default.useState(source.before);
+  const [query, setQuery] = import_react141.default.useState(initialQuery);
+  const [request, setRequest] = import_react141.default.useState({ trail: [start2], search: initialQuery.trim() });
+  const [failed, setFailed] = import_react141.default.useState(null);
+  const [result, setResult] = import_react141.default.useState(null);
+  const [reading, setReading] = import_react141.default.useState(1);
+  const latest = import_react141.default.useRef(null);
+  const fromOlder = import_react141.default.useRef(false);
+  import_react141.default.useEffect(() => {
     if (!request) return;
     let active = true;
     const search2 = request.search;
@@ -116413,8 +117418,8 @@ function EarlierHistoryDialog({ source, agentLabel, initialQuery, indexPage, onC
   const trail2 = failed?.trail ?? result?.trail ?? [];
   const page = result?.page;
   const older = result ? page?.before : start2;
-  const find3 = import_react138.default.useMemo(() => page ? indexPage(page.entries) : noMatches, [indexPage, page]);
-  import_react138.default.useLayoutEffect(() => {
+  const find3 = import_react141.default.useMemo(() => page ? indexPage(page.entries) : noMatches, [indexPage, page]);
+  import_react141.default.useLayoutEffect(() => {
     if (!page || !body.current) return;
     body.current.scrollTop = fromOlder.current ? 0 : body.current.scrollHeight;
   }, [page]);
@@ -116431,7 +117436,7 @@ function EarlierHistoryDialog({ source, agentLabel, initialQuery, indexPage, onC
     setRequest(null);
     setResult(latest.current);
   }
-  const action = scanning ? /* @__PURE__ */ (0, import_jsx_runtime160.jsx)("button", { className: "conv__find-earlier", type: "button", onClick: stop, children: "Stop search" }) : older && query.trim() && !failed ? /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(
+  const action2 = scanning ? /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("button", { className: "conv__find-earlier", type: "button", onClick: stop, children: "Stop search" }) : older && query.trim() && !failed ? /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(
     "button",
     {
       "aria-label": "Search earlier messages",
@@ -116444,7 +117449,7 @@ function EarlierHistoryDialog({ source, agentLabel, initialQuery, indexPage, onC
     }
   ) : null;
   const checked = result && result.search === query.trim() && result.checked > 1 ? "Checked pages ".concat(trail2.length - result.checked + 1, "\u2013").concat(trail2.length) : null;
-  return /* @__PURE__ */ (0, import_jsx_runtime160.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)(
     "dialog",
     {
       className: "conv-history",
@@ -116468,14 +117473,14 @@ function EarlierHistoryDialog({ source, agentLabel, initialQuery, indexPage, onC
         }
       },
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime160.jsxs)("div", { className: "conv-history__header", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime160.jsxs)("h2", { id: title, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)("div", { className: "conv-history__header", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)("h2", { id: title, children: [
             "Earlier history \xB7 ",
             agentLabel
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(IconButton, { ref: close, label: "Close earlier history", icon: /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(Icon, { name: "i-close" }), onClick: onClose })
+          /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(IconButton, { ref: close, label: "Close earlier history", icon: /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(Icon, { name: "i-close" }), onClick: onClose })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(
           TranscriptFindBar,
           {
             inputRef: input,
@@ -116488,17 +117493,17 @@ function EarlierHistoryDialog({ source, agentLabel, initialQuery, indexPage, onC
             page: trail2.at(-1),
             find: find3,
             loading: loading || !!failed || !page,
-            action
+            action: action2
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime160.jsxs)("div", { className: "conv-history__nav", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(Button, { size: "sm", disabled: !older || loading || !!failed, onClick: () => {
+        /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)("div", { className: "conv-history__nav", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(Button, { size: "sm", disabled: !older || loading || !!failed, onClick: () => {
             if (older) navigate([...trail2, older]);
           }, children: "Older" }),
-          /* @__PURE__ */ (0, import_jsx_runtime160.jsx)("span", { role: "status", children: scanning ? "Searching page ".concat(reading, "\u2026") : loading ? "Loading history\u2026" : trail2.length ? "Page ".concat(trail2.length) : "Search stopped" }),
-          /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(Button, { size: "sm", disabled: loading || trail2.length < 2, onClick: () => navigate(trail2.slice(0, -1)), children: "Newer" })
+          /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { role: "status", children: scanning ? "Searching page ".concat(reading, "\u2026") : loading ? "Loading history\u2026" : trail2.length ? "Page ".concat(trail2.length) : "Search stopped" }),
+          /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(Button, { size: "sm", disabled: loading || trail2.length < 2, onClick: () => navigate(trail2.slice(0, -1)), children: "Newer" })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime160.jsxs)(
+        /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)(
           "div",
           {
             className: "conv-history__body",
@@ -116508,19 +117513,19 @@ function EarlierHistoryDialog({ source, agentLabel, initialQuery, indexPage, onC
             tabIndex: 0,
             ref: body,
             children: [
-              failed && /* @__PURE__ */ (0, import_jsx_runtime160.jsxs)("div", { className: "conv-history__message", role: "alert", children: [
+              failed && /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)("div", { className: "conv-history__message", role: "alert", children: [
                 "Couldn\u2019t load this page.",
-                /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(Button, { size: "sm", onClick: () => navigate(failed.trail, failed.search === query.trim() ? failed.search : ""), children: "Try again" })
+                /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(Button, { size: "sm", onClick: () => navigate(failed.trail, failed.search === query.trim() ? failed.search : ""), children: "Try again" })
               ] }),
-              loading && /* @__PURE__ */ (0, import_jsx_runtime160.jsx)("div", { className: "conv-history__message", "aria-hidden": "true", children: scanning ? "Searching earlier messages\u2026" : "Loading history\u2026" }),
-              !page && !failed && !loading && /* @__PURE__ */ (0, import_jsx_runtime160.jsx)("div", { className: "conv-history__message", children: "Choose Older to read the first page." }),
-              page && (page.entries.length ? children(page.entries) : /* @__PURE__ */ (0, import_jsx_runtime160.jsx)("p", { className: "conv-history__message", children: older ? "No messages on this page." : "You\u2019ve reached the beginning of the conversation." }))
+              loading && /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("div", { className: "conv-history__message", "aria-hidden": "true", children: scanning ? "Searching earlier messages\u2026" : "Loading history\u2026" }),
+              !page && !failed && !loading && /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("div", { className: "conv-history__message", children: "Choose Older to read the first page." }),
+              page && (page.entries.length ? children(page.entries) : /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("p", { className: "conv-history__message", children: older ? "No messages on this page." : "You\u2019ve reached the beginning of the conversation." }))
             ]
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime160.jsxs)("div", { className: "conv-history__footer", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime160.jsx)("span", { role: "status", children: checked ?? (page && !older ? "Beginning of history" : "Read-only") }),
-          /* @__PURE__ */ (0, import_jsx_runtime160.jsx)(Button, { size: "sm", onClick: onClose, children: "Back to live chat" })
+        /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)("div", { className: "conv-history__footer", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { role: "status", children: checked ?? (page && !older ? "Beginning of history" : "Read-only") }),
+          /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(Button, { size: "sm", onClick: onClose, children: "Back to live chat" })
         ] })
       ]
     }
@@ -116528,7 +117533,7 @@ function EarlierHistoryDialog({ source, agentLabel, initialQuery, indexPage, onC
 }
 
 // src/panels/ChatPane.tsx
-var import_jsx_runtime161 = require("react/jsx-runtime");
+var import_jsx_runtime164 = require("react/jsx-runtime");
 var NO_TURN_IDS = /* @__PURE__ */ new Set();
 var NO_INTERACTIONS = [];
 var NO_TURNS = [];
@@ -116656,7 +117661,7 @@ function chatTurnPreview(turn) {
   }
   return { title, body };
 }
-var TurnMarker = import_react139.default.memo(function TurnMarker2({
+var TurnMarker = import_react142.default.memo(function TurnMarker2({
   turn,
   identity,
   index: index3,
@@ -116667,8 +117672,8 @@ var TurnMarker = import_react139.default.memo(function TurnMarker2({
 }) {
   const preview3 = chatTurnPreview(turn);
   const title = preview3.title.length > 120 ? preview3.title.slice(0, 120) + "\u2026" : preview3.title;
-  return /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("li", { className: "conv-turn-rail__item", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("li", { className: "conv-turn-rail__item", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
       "button",
       {
         "aria-current": active ? "true" : void 0,
@@ -116683,20 +117688,20 @@ var TurnMarker = import_react139.default.memo(function TurnMarker2({
           if (event.detail > 0) event.currentTarget.blur();
         },
         type: "button",
-        children: /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "conv-turn-rail__tick", "aria-hidden": "true" })
+        children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { className: "conv-turn-rail__tick", "aria-hidden": "true" })
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "conv-turn-preview", role: "presentation", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "conv-turn-preview__head", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("div", { className: "conv-turn-preview__title", children: title }),
-        /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "conv-turn-preview__position", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "conv-turn-preview", role: "presentation", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "conv-turn-preview__head", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("div", { className: "conv-turn-preview__title", children: title }),
+        /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "conv-turn-preview__position", children: [
           "Turn ",
           index3 + 1,
           " of ",
           total
         ] })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("div", { className: "conv-turn-preview__body", children: preview3.body.slice(0, 320) })
+      /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("div", { className: "conv-turn-preview__body", children: preview3.body.slice(0, 320) })
     ] })
   ] });
 });
@@ -116710,7 +117715,7 @@ function moveBetweenMarkers(event) {
   const next = event.key === "Home" ? 0 : event.key === "End" ? buttons.length - 1 : at + (event.key === "ArrowDown" ? 1 : -1);
   buttons[next]?.focus({ preventScroll: true });
 }
-var TurnRail = import_react139.default.memo(function TurnRail2({
+var TurnRail = import_react142.default.memo(function TurnRail2({
   body,
   nav,
   identity,
@@ -116729,8 +117734,8 @@ var TurnRail = import_react139.default.memo(function TurnRail2({
   const pitch = height === null ? TURN_RAIL_TICK_PX : Math.min(16, Math.floor(height / size));
   const tabStop = visible.find((index3) => index3 >= start2 && index3 < end);
   const readingEarlier = tabStop === void 0 && start2 > 0 && visible[0] < start2;
-  const requested = import_react139.default.useRef(null);
-  import_react139.default.useLayoutEffect(() => {
+  const requested = import_react142.default.useRef(null);
+  import_react142.default.useLayoutEffect(() => {
     if (!requested.current) return;
     if (nav.current !== document.activeElement) {
       requested.current = null;
@@ -116748,8 +117753,8 @@ var TurnRail = import_react139.default.memo(function TurnRail2({
     const direction = earlier ? "earlier" : "later";
     const caption = "".concat(count5, " ").concat(direction, " ").concat(count5 === 1 ? "turn" : "turns");
     const active = earlier && readingEarlier;
-    return /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("li", { className: "conv-turn-rail__item", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("li", { className: "conv-turn-rail__item", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
         "button",
         {
           type: "button",
@@ -116768,7 +117773,7 @@ var TurnRail = import_react139.default.memo(function TurnRail2({
             } else if (event.detail > 0) event.currentTarget.blur();
             onJump(first.scrollRowId ?? first.id);
           },
-          children: /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("svg", { width: "10", height: "8", viewBox: "0 0 10 8", "aria-hidden": "true", className: "conv-turn-rail__more", children: /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+          children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("svg", { width: "10", height: "8", viewBox: "0 0 10 8", "aria-hidden": "true", className: "conv-turn-rail__more", children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
             "path",
             {
               d: earlier ? "M1.5 6L5 2.5L8.5 6" : "M1.5 2L5 5.5L8.5 2",
@@ -116781,9 +117786,9 @@ var TurnRail = import_react139.default.memo(function TurnRail2({
           ) })
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "conv-turn-preview", role: "presentation", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("div", { className: "conv-turn-preview__title", children: caption }),
-        /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "conv-turn-preview__body", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "conv-turn-preview", role: "presentation", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("div", { className: "conv-turn-preview__title", children: caption }),
+        /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "conv-turn-preview__body", children: [
           "Jump to turn ",
           target2 + 1,
           " of ",
@@ -116792,7 +117797,7 @@ var TurnRail = import_react139.default.memo(function TurnRail2({
       ] })
     ] }, direction);
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
     "nav",
     {
       className: "conv-turn-rail",
@@ -116803,9 +117808,9 @@ var TurnRail = import_react139.default.memo(function TurnRail2({
       "aria-keyshortcuts": "ArrowUp ArrowDown Home End",
       onKeyDown: moveBetweenMarkers,
       "data-overflowing": overflowing === false || !fits ? "false" : void 0,
-      children: /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("ol", { className: "conv-turn-rail__list", children: [
+      children: /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("ol", { className: "conv-turn-rail__list", children: [
         edge(true),
-        turns.slice(start2, end).map((turn, offset) => /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+        turns.slice(start2, end).map((turn, offset) => /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
           TurnMarker,
           {
             turn,
@@ -116846,9 +117851,9 @@ function LiveTranscriptFind({
   onClose,
   onEarlier
 }) {
-  const [query, setQuery] = import_react139.default.useState("");
-  const find3 = import_react139.default.useCallback((text21) => transcriptFindMatches(messages, text21), [messages]);
-  return /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+  const [query, setQuery] = import_react142.default.useState("");
+  const find3 = import_react142.default.useCallback((text21) => transcriptFindMatches(messages, text21), [messages]);
+  return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
     TranscriptFindBar,
     {
       identity,
@@ -116858,7 +117863,7 @@ function LiveTranscriptFind({
       bodyRef,
       onJump,
       onClose,
-      action: onEarlier && query.trim() ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+      action: onEarlier && query.trim() ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
         "button",
         {
           "aria-haspopup": "dialog",
@@ -116877,10 +117882,10 @@ function transcriptCopyText(messages) {
     const text21 = message.kind === "event" || message.kind === "origin" ? message.source?.sentence || msgCopyText(message) : msgCopyText(message);
     if (!text21) return "";
     const label2 = message.kind === "tool" ? "Tool" : message.kind === "thought" ? "Thinking" : message.source ? [message.source.label, message.source.detail].filter(Boolean).join(" - ") : message.kind === "user" ? "User message" : message.who || "Assistant";
-    const stamp = formatFullTimestamp(message.createdAt);
-    const time5 = stamp ? "[".concat(stamp, "] ") : "";
+    const stamp2 = formatFullTimestamp(message.createdAt);
+    const time6 = stamp2 ? "[".concat(stamp2, "] ") : "";
     const worked = message.workedFor ? "\nWorked for ".concat(message.workedFor) : "";
-    const row = "".concat(time5).concat(label2, ": ").concat(text21).concat(worked);
+    const row = "".concat(time6).concat(label2, ": ").concat(text21).concat(worked);
     return message.blocks?.some((block) => block.type === "markdown") ? row : row.trim();
   }).filter(Boolean).join("\n\n");
 }
@@ -116962,12 +117967,12 @@ function flattenEntryRows(entry) {
   const role = entry.identity.role;
   const isUser = role === "user";
   const label2 = entry.identity.label;
-  const time5 = formatTime(entry.createdAt);
+  const time6 = formatTime(entry.createdAt);
   if (isUser && entry.kind === "message" && entry.contextMessage) {
     return [{
       id: entry.id,
       kind: "user",
-      time: time5,
+      time: time6,
       createdAt: entry.createdAt,
       text: entry.contextMessage.instruction,
       contextMessage: entry.contextMessage,
@@ -116984,7 +117989,7 @@ function flattenEntryRows(entry) {
       msgs.push({
         id: "".concat(entry.id, ":").concat(groupStart, "-").concat(endIndex - 1),
         kind: groupKind,
-        time: time5,
+        time: time6,
         createdAt: entry.createdAt,
         who: groupKind === "agent" ? label2 : void 0,
         blocks: groupBlocks
@@ -117006,7 +118011,7 @@ function flattenEntryRows(entry) {
     return msgs.length ? msgs : [{
       id: entry.id,
       kind: isUser ? "user" : "agent",
-      time: time5,
+      time: time6,
       createdAt: entry.createdAt,
       who: isUser ? void 0 : label2,
       text: ""
@@ -117015,7 +118020,7 @@ function flattenEntryRows(entry) {
   return [{
     id: entry.id,
     kind: isUser ? "user" : "agent",
-    time: time5,
+    time: time6,
     createdAt: entry.createdAt,
     who: isUser ? void 0 : label2,
     text: entry.text || ""
@@ -117231,9 +118236,9 @@ function CopyInlineButton({
   label: label2,
   className = ""
 }) {
-  const [outcome, setOutcome] = import_react139.default.useState("idle");
-  const resetTimer = import_react139.default.useRef(null);
-  import_react139.default.useEffect(
+  const [outcome, setOutcome] = import_react142.default.useState("idle");
+  const resetTimer = import_react142.default.useRef(null);
+  import_react142.default.useEffect(
     () => () => {
       if (resetTimer.current) clearTimeout(resetTimer.current);
     },
@@ -117250,7 +118255,7 @@ function CopyInlineButton({
     resetTimer.current = setTimeout(() => setOutcome("idle"), 1400);
   }
   const title = outcome === "copied" ? "Copied" : outcome === "failed" ? "Copy failed" : label2;
-  return /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
     "button",
     {
       "aria-label": title,
@@ -117264,7 +118269,7 @@ function CopyInlineButton({
       },
       title,
       type: "button",
-      children: /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(CopyGlyph, { state: outcome })
+      children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(CopyGlyph, { state: outcome })
     }
   );
 }
@@ -117272,7 +118277,7 @@ function messageRowPropsEqual(prev, next) {
   return prev.suppressWorked === next.suppressWorked && prev.workGraphActions === next.workGraphActions && prev.markdownUrlPolicy === next.markdownUrlPolicy && (prev.message === next.message || rowKey(prev.message) === rowKey(next.message));
 }
 function UntrustedBadge() {
-  return /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
     "span",
     {
       "aria-label": "Untrusted source. ".concat(UNTRUSTED_SOURCE_DESCRIPTION),
@@ -117287,7 +118292,7 @@ function UntrustedBadge() {
 }
 function MessageTime({ message }) {
   if (!message.time) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("time", { className: "msg__time", dateTime: message.createdAt, title: formatFullTimestamp(message.createdAt), children: message.time });
+  return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("time", { className: "msg__time", dateTime: message.createdAt, title: formatFullTimestamp(message.createdAt), children: message.time });
 }
 function runtimeEventJson(payload) {
   try {
@@ -117298,11 +118303,11 @@ function runtimeEventJson(payload) {
 }
 function EventRow({ message: m3 }) {
   if (m3.operationFeedback) {
-    return /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("div", { "data-conversation-row-id": m3.scrollRowId ?? m3.id, children: /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(OperationFeedbackView, { feedback: m3.operationFeedback, createdAt: m3.createdAt }) });
+    return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("div", { "data-conversation-row-id": m3.scrollRowId ?? m3.id, children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(OperationFeedbackView, { feedback: m3.operationFeedback, createdAt: m3.createdAt }) });
   }
   const sentence3 = m3.source?.sentence || m3.text || "";
   const payloadJson = m3.runtimeEvent ? runtimeEventJson(m3.runtimeEvent.payload) : "";
-  return /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
     "div",
     {
       "aria-label": m3.source?.label,
@@ -117310,16 +118315,16 @@ function EventRow({ message: m3 }) {
       "data-source-kind": m3.source?.kind,
       "data-conversation-row-id": m3.scrollRowId ?? m3.id,
       "data-testid": m3.kind === "event" ? "chat-event:".concat(m3.runtimeEvent?.eventType ?? "") : void 0,
-      children: /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "msg__bubble", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "msg__event-line", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { "aria-hidden": "true", className: "msg__event-mark" }),
-          /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "msg__event-text", children: sentence3 }),
-          m3.source?.untrusted ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(UntrustedBadge, {}) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(MessageTime, { message: m3 })
+      children: /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "msg__bubble", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "msg__event-line", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { "aria-hidden": "true", className: "msg__event-mark" }),
+          /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { className: "msg__event-text", children: sentence3 }),
+          m3.source?.untrusted ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(UntrustedBadge, {}) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(MessageTime, { message: m3 })
         ] }),
-        payloadJson ? /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)(RowDetails, { part: "event-details", className: "msg__event-details", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("summary", { children: "Event details" }),
-          /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("pre", { children: payloadJson })
+        payloadJson ? /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(RowDetails, { part: "event-details", className: "msg__event-details", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("summary", { children: "Event details" }),
+          /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("pre", { children: payloadJson })
         ] }) : null
       ] })
     }
@@ -117328,36 +118333,36 @@ function EventRow({ message: m3 }) {
 function MessageHeader({ message: m3, copyLabel }) {
   const source = m3.source;
   if (!source) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "msg__head", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "msg__source", children: source.label }),
-    source.detail ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "msg__source-detail", children: source.detail }) : null,
-    source.untrusted ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(UntrustedBadge, {}) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(MessageTime, { message: m3 }),
-    copyLabel ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(CopyInlineButton, { className: "msg__copy--head", label: copyLabel, text: msgCopyText(m3) }) : null
+  return /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "msg__head", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { className: "msg__source", children: source.label }),
+    source.detail ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { className: "msg__source-detail", children: source.detail }) : null,
+    source.untrusted ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(UntrustedBadge, {}) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(MessageTime, { message: m3 }),
+    copyLabel ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(CopyInlineButton, { className: "msg__copy--head", label: copyLabel, text: msgCopyText(m3) }) : null
   ] });
 }
-var MessageRow = import_react139.default.memo(function MessageRow2({
+var MessageRow = import_react142.default.memo(function MessageRow2({
   message: m3,
   suppressWorked,
   workGraphActions,
   markdownUrlPolicy
 }) {
   countRender("MessageRow");
-  return /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(ConversationRowStateScope, { rowId: m3.scrollRowId ?? m3.id, children: /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(MessageRowBody, { message: m3, suppressWorked, workGraphActions, markdownUrlPolicy }) });
+  return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ConversationRowStateScope, { rowId: m3.scrollRowId ?? m3.id, children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(MessageRowBody, { message: m3, suppressWorked, workGraphActions, markdownUrlPolicy }) });
 }, messageRowPropsEqual);
-var ChatTeamNotLoadedContext = import_react139.default.createContext(null);
+var ChatTeamNotLoadedContext = import_react142.default.createContext(null);
 function McpAppNotLoaded({ team, toolCallId, fallback }) {
   const name2 = team.name || "This agent's team";
-  return /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "console-mcp-app console-mcp-app--not-loaded", role: "status", "data-testid": "mcp-app-asleep:".concat(toolCallId), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("p", { className: "console-mcp-app__why", children: team.unavailable ? "".concat(name2, " is unavailable, so this interactive view cannot be loaded.") : "".concat(name2, " is asleep, so this interactive view was not loaded. Loading it wakes the team.") }),
-    !team.unavailable && team.onWake ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("button", { type: "button", className: "console-mcp-app__wake", disabled: team.waking === true, onClick: team.onWake, children: team.waking ? "Waking" : "Wake and load the view" }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("p", { className: "console-mcp-app__fallback", children: fallback })
+  return /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "console-mcp-app console-mcp-app--not-loaded", role: "status", "data-testid": "mcp-app-asleep:".concat(toolCallId), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("p", { className: "console-mcp-app__why", children: team.unavailable ? "".concat(name2, " is unavailable, so this interactive view cannot be loaded.") : "".concat(name2, " is asleep, so this interactive view was not loaded. Loading it wakes the team.") }),
+    !team.unavailable && team.onWake ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("button", { type: "button", className: "console-mcp-app__wake", disabled: team.waking === true, onClick: team.onWake, children: team.waking ? "Waking" : "Wake and load the view" }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("p", { className: "console-mcp-app__fallback", children: fallback })
   ] });
 }
 function McpAppUnavailable({ reason, toolCallId, fallback }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "console-mcp-app console-mcp-app--not-loaded", role: "status", "data-testid": "mcp-app-unavailable:".concat(toolCallId), children: [
-    /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("p", { className: "console-mcp-app__why", children: reason }),
-    /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("p", { className: "console-mcp-app__fallback", children: fallback })
+  return /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "console-mcp-app console-mcp-app--not-loaded", role: "status", "data-testid": "mcp-app-unavailable:".concat(toolCallId), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("p", { className: "console-mcp-app__why", children: reason }),
+    /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("p", { className: "console-mcp-app__fallback", children: fallback })
   ] });
 }
 function interactiveViewsLimitedReason(agentLabel, launchTeamName) {
@@ -117369,16 +118374,16 @@ function imagesLimitedReason(agentLabel, launchTeamName) {
   return "Images cannot be attached for ".concat(agentLabel, " yet. For now they work with agents of ").concat(where, " only.");
 }
 var IMAGES_NOT_OFFERED_FACT = "images not available for this team yet";
-var ChatAppsUnavailableContext = import_react139.default.createContext(null);
+var ChatAppsUnavailableContext = import_react142.default.createContext(null);
 function McpAppRow({ message: m3 }) {
-  const teamNotLoaded = import_react139.default.useContext(ChatTeamNotLoadedContext);
-  const appsUnavailable = import_react139.default.useContext(ChatAppsUnavailableContext);
+  const teamNotLoaded = import_react142.default.useContext(ChatTeamNotLoadedContext);
+  const appsUnavailable = import_react142.default.useContext(ChatAppsUnavailableContext);
   const entry = m3.mcpAppEntry;
   if (!entry?.mcpApp) return null;
   const fallback = m3.text ?? "Tool result";
-  if (appsUnavailable) return /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(McpAppUnavailable, { reason: appsUnavailable, toolCallId: entry.mcpApp.toolCallId, fallback });
-  if (teamNotLoaded) return /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(McpAppNotLoaded, { team: teamNotLoaded, toolCallId: entry.mcpApp.toolCallId, fallback });
-  return /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(ConsoleMcpAppView, { locator: { ...entry.mcpApp, identity: entry.identity.id }, fallback });
+  if (appsUnavailable) return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(McpAppUnavailable, { reason: appsUnavailable, toolCallId: entry.mcpApp.toolCallId, fallback });
+  if (teamNotLoaded) return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(McpAppNotLoaded, { team: teamNotLoaded, toolCallId: entry.mcpApp.toolCallId, fallback });
+  return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ConsoleMcpAppView, { locator: { ...entry.mcpApp, identity: entry.identity.id }, fallback });
 }
 function MessageRowBody({
   message: m3,
@@ -117386,31 +118391,31 @@ function MessageRowBody({
   workGraphActions,
   markdownUrlPolicy
 }) {
-  if (m3.mcpAppEntry?.mcpApp) return /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(McpAppRow, { message: m3 });
+  if (m3.mcpAppEntry?.mcpApp) return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(McpAppRow, { message: m3 });
   if (m3.kind === "event" || m3.kind === "origin") {
-    return /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(EventRow, { message: m3 });
+    return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(EventRow, { message: m3 });
   }
   const copyLabel = m3.kind === "user" || m3.kind === "agent" ? "Copy ".concat(m3.kind === "user" ? "message" : "reply") : null;
   const header = m3.showHeader && m3.source;
-  return /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "msg msg--".concat(m3.kind), "data-source-kind": m3.source?.kind, "data-conversation-row-id": m3.scrollRowId ?? m3.id, children: [
-    header ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(MessageHeader, { copyLabel, message: m3 }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "msg__bubble", children: [
-      !header && copyLabel && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(CopyInlineButton, { label: copyLabel, text: msgCopyText(m3) }),
+  return /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "msg msg--".concat(m3.kind), "data-source-kind": m3.source?.kind, "data-conversation-row-id": m3.scrollRowId ?? m3.id, children: [
+    header ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(MessageHeader, { copyLabel, message: m3 }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "msg__bubble", children: [
+      !header && copyLabel && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(CopyInlineButton, { label: copyLabel, text: msgCopyText(m3) }),
       m3.kind === "council" && m3.councilEntry ? (
         // No actions prop: council participants are destroyed
         // before the tool returns, so the card is observational
         // by construction.
-        /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(CouncilCard, { entry: m3.councilEntry })
+        /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(CouncilCard, { entry: m3.councilEntry })
       ) : null,
-      /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("div", { "data-quote-message-id": m3.kind === "user" || m3.kind === "agent" ? m3.sourceEntryId ?? m3.id : void 0, "data-quote-source": m3.kind === "user" || m3.kind === "agent" ? msgCopyText(m3) : void 0, children: m3.kind === "workgraph" && m3.workGraphEntry ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(WorkGraphCard, { entry: m3.workGraphEntry, actions: workGraphActions }) : m3.contextMessage ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(DeliveredContextMessage, { message: m3.contextMessage }) : m3.blocks && m3.blocks.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(ConversationRichContent, { blocks: m3.blocks, displayNormalization: false, markdownUrlPolicy }) : m3.text && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "msg__text", children: m3.text }) }),
-      m3.workedFor && !suppressWorked && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("div", { className: "msg__worked", children: /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("span", { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("div", { "data-quote-message-id": m3.kind === "user" || m3.kind === "agent" ? m3.sourceEntryId ?? m3.id : void 0, "data-quote-source": m3.kind === "user" || m3.kind === "agent" ? msgCopyText(m3) : void 0, children: m3.kind === "workgraph" && m3.workGraphEntry ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(WorkGraphCard, { entry: m3.workGraphEntry, actions: workGraphActions }) : m3.contextMessage ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(DeliveredContextMessage, { message: m3.contextMessage }) : m3.blocks && m3.blocks.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ConversationRichContent, { blocks: m3.blocks, displayNormalization: false, markdownUrlPolicy }) : m3.text && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { className: "msg__text", children: m3.text }) }),
+      m3.workedFor && !suppressWorked && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("div", { className: "msg__worked", children: /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("span", { children: [
         "Worked for ",
         m3.workedFor
       ] }) })
     ] })
   ] });
 }
-var TranscriptTurn = import_react139.default.memo(function TranscriptTurn2({
+var TranscriptTurn = import_react142.default.memo(function TranscriptTurn2({
   turn,
   turnIndex,
   identity,
@@ -117428,8 +118433,8 @@ var TranscriptTurn = import_react139.default.memo(function TranscriptTurn2({
   parkedHeight
 }) {
   countRender("TranscriptTurn");
-  const turnRef = import_react139.default.useRef(null);
-  import_react139.default.useLayoutEffect(() => {
+  const turnRef = import_react142.default.useRef(null);
+  import_react142.default.useLayoutEffect(() => {
     const element2 = turnRef.current;
     if (!element2) return;
     if (parkedHeight === void 0) {
@@ -117448,19 +118453,19 @@ var TranscriptTurn = import_react139.default.memo(function TranscriptTurn2({
     if (!next || next === day) return null;
     day = next;
     const label2 = transcriptDayLabel(next, dayLabelNow);
-    return /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
       "div",
       {
         "aria-label": label2,
         className: "conv__day",
         "data-testid": "chat-day:".concat(identity, ":").concat(next),
         role: "separator",
-        children: /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { children: label2 })
+        children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { children: label2 })
       },
       "day:".concat(next, ":").concat(message.renderKey ?? message.id)
     );
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(
     "div",
     {
       "aria-label": "Turn ".concat(turnIndex + 1),
@@ -117475,13 +118480,13 @@ var TranscriptTurn = import_react139.default.memo(function TranscriptTurn2({
       tabIndex: -1,
       children: [
         groupRoutineToolRows(turn.messages, (message) => message.kind === "tool" ? message.blocks : void 0).map((run) => {
-          const rows2 = run.rows.map((m3) => /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)(import_react139.default.Fragment, { children: [
+          const rows2 = run.rows.map((m3) => /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(import_react142.default.Fragment, { children: [
             daySeparator(m3),
-            /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(MessageRow, { message: m3, suppressWorked: m3.id === suppressWorkedId, workGraphActions, markdownUrlPolicy })
+            /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(MessageRow, { message: m3, suppressWorked: m3.id === suppressWorkedId, workGraphActions, markdownUrlPolicy })
           ] }, m3.scrollRowId ?? m3.id));
-          return /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(import_react139.default.Fragment, { children: run.tools.length >= 2 ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(CompletedToolDisclosure, { blocks: run.tools, children: rows2 }) : rows2 }, run.rows[0].scrollRowId ?? run.rows[0].id);
+          return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(import_react142.default.Fragment, { children: run.tools.length >= 2 ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(CompletedToolDisclosure, { blocks: run.tools, children: rows2 }) : rows2 }, run.rows[0].scrollRowId ?? run.rows[0].id);
         }),
-        /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(ConversationRowStateScope, { rowId: "approvals:".concat(turn.id), children: /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(ConversationApprovals, { approvalSnapshot, approvalIdentity: identity, onApprovalDecision, conversationId, interactionIds: approvalInteractionIds, questionReceiptIds }) })
+        /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ConversationRowStateScope, { rowId: "approvals:".concat(turn.id), children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ConversationApprovals, { approvalSnapshot, approvalIdentity: identity, onApprovalDecision, conversationId, interactionIds: approvalInteractionIds, questionReceiptIds }) })
       ]
     }
   );
@@ -117494,11 +118499,11 @@ function precedingDays(turns) {
     return before;
   });
 }
-var EarlierMessages = import_react139.default.memo(function EarlierMessages2({ entries, identity, resolvePeerLabel, markdownUrlPolicy }) {
+var EarlierMessages = import_react142.default.memo(function EarlierMessages2({ entries, identity, resolvePeerLabel, markdownUrlPolicy }) {
   const { turns } = extendChatMessages(null, entries, { resolvePeerLabel });
   const days = precedingDays(turns);
   const now3 = /* @__PURE__ */ new Date();
-  return /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(ChatAppsUnavailableContext.Provider, { value: "Interactive apps are unavailable in earlier history.", children: turns.map((turn, index3) => /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ChatAppsUnavailableContext.Provider, { value: "Interactive apps are unavailable in earlier history.", children: turns.map((turn, index3) => /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
     TranscriptTurn,
     {
       turn,
@@ -117532,7 +118537,7 @@ function conversationHold(agent) {
       return null;
   }
 }
-var TranscriptView = import_react139.default.memo(function TranscriptView2({
+var TranscriptView = import_react142.default.memo(function TranscriptView2({
   identity,
   agentLabel,
   emptyState,
@@ -117565,17 +118570,17 @@ var TranscriptView = import_react139.default.memo(function TranscriptView2({
   countRender("TranscriptView");
   const closed = useQuestionSetsView()?.snapshot?.closed;
   const receiptTurns = closed?.some((entry) => entry.set.origin.identity === identity) ? turns : NO_TURNS;
-  const turnStartsMs = import_react139.default.useMemo(() => receiptTurns.map((turn) => {
+  const turnStartsMs = import_react142.default.useMemo(() => receiptTurns.map((turn) => {
     const at = Date.parse(turn.messages[0]?.createdAt ?? "");
     return Number.isFinite(at) ? at : null;
   }), [receiptTurns]);
   const questionReceipts = useQuestionReceiptPlacement(identity, turnStartsMs);
   const todayKey = transcriptDayKey((/* @__PURE__ */ new Date()).toISOString());
-  const dayLabelNow = import_react139.default.useMemo(() => /* @__PURE__ */ new Date(), [todayKey]);
+  const dayLabelNow = import_react142.default.useMemo(() => /* @__PURE__ */ new Date(), [todayKey]);
   const setSize = windowStart > 0 || hasOlderHistory ? -1 : turns.length;
   const renderTurn = (offset, parkedHeight) => {
     const turn = windowedTurns[offset];
-    return turn ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+    return turn ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
       TranscriptTurn,
       {
         turn,
@@ -117597,7 +118602,7 @@ var TranscriptView = import_react139.default.memo(function TranscriptView2({
       turn.id
     ) : null;
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(
     "div",
     {
       "aria-busy": isLoadingHistory || loadingOlderHistory,
@@ -117610,7 +118615,7 @@ var TranscriptView = import_react139.default.memo(function TranscriptView2({
       role: windowedTurns.length ? "feed" : "region",
       tabIndex: 0,
       children: [
-        (windowStart > 0 || hasOlderHistory) && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("div", { className: "conv__updates", role: "article", "aria-label": "Earlier history", children: windowStart > 0 ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+        (windowStart > 0 || hasOlderHistory) && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("div", { className: "conv__updates", role: "article", "aria-label": "Earlier history", children: windowStart > 0 ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
           "button",
           {
             className: "conv__history",
@@ -117619,9 +118624,9 @@ var TranscriptView = import_react139.default.memo(function TranscriptView2({
             type: "button",
             children: "Show earlier messages"
           }
-        ) : hasOlderHistory && /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)(import_jsx_runtime161.Fragment, { children: [
-          olderHistoryFailed && !onBrowseEarlier && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "conv__history-error", role: "alert", children: "Couldn\u2019t load older messages." }),
-          /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+        ) : hasOlderHistory && /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(import_jsx_runtime164.Fragment, { children: [
+          olderHistoryFailed && !onBrowseEarlier && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { className: "conv__history-error", role: "alert", children: "Couldn\u2019t load older messages." }),
+          /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
             "button",
             {
               className: "conv__history",
@@ -117634,27 +118639,27 @@ var TranscriptView = import_react139.default.memo(function TranscriptView2({
             onBrowseEarlier ? "archive" : "prepend"
           )
         ] }) }),
-        messages.length === 0 && isLoadingHistory && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+        messages.length === 0 && isLoadingHistory && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
           "div",
           {
             className: "msg msg--origin",
             "data-testid": "chat-loading-history:".concat(identity),
             "aria-live": "polite",
             "aria-busy": "true",
-            children: /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("div", { className: "msg__bubble", children: /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("span", { className: "msg__typing", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("span", { className: "msg__typing-dots", "aria-hidden": "true", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", {}),
-                /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", {}),
-                /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", {})
+            children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("div", { className: "msg__bubble", children: /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("span", { className: "msg__typing", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("span", { className: "msg__typing-dots", "aria-hidden": "true", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", {}),
+                /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", {}),
+                /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", {})
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "msg__typing-label", children: "Loading conversation\u2026" })
+              /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { className: "msg__typing-label", children: "Loading conversation\u2026" })
             ] }) })
           }
         ),
         emptyState,
         turnWindow.slots.map((slot) => slot.kind === "spacer" ? (
           // Stands for unmounted turns at their measured height (see transcript-window).
-          /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
             "div",
             {
               "aria-hidden": "true",
@@ -117665,47 +118670,47 @@ var TranscriptView = import_react139.default.memo(function TranscriptView2({
             "spacer:".concat(windowedTurns[slot.from].id)
           )
         ) : renderTurn(slot.index, slot.kind === "parked" ? slot.height : void 0)),
-        /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "conv__updates", role: "article", "aria-label": "Conversation updates", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(ConversationApprovals, { approvalSnapshot, approvalIdentity: identity, onApprovalDecision, conversationId, questionReceiptIds: questionReceipts.unplaced }),
-          liveSpeech && liveSpeech.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "conv__updates", role: "article", "aria-label": "Conversation updates", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ConversationApprovals, { approvalSnapshot, approvalIdentity: identity, onApprovalDecision, conversationId, questionReceiptIds: questionReceipts.unplaced }),
+          liveSpeech && liveSpeech.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
             "div",
             {
               role: "group",
               "aria-label": "Live speech",
               className: "conv-turn conv-turn--live",
               "data-testid": "chat-live-speech:".concat(identity),
-              children: liveSpeech.map((item) => /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)(
+              children: liveSpeech.map((item) => /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(
                 "div",
                 {
                   className: "msg msg--live msg--live-".concat(item.speaker),
                   "data-live-final": item.final ? "true" : "false",
                   "data-testid": "chat-live-row:".concat(identity, ":").concat(item.itemId),
                   children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "msg__head", children: [
-                      /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "msg__source", children: item.speaker === "user" ? "Operator (voice)" : "Assistant (voice)" }),
-                      /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "msg__live-label", children: "live" })
+                    /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "msg__head", children: [
+                      /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { className: "msg__source", children: item.speaker === "user" ? "Operator (voice)" : "Assistant (voice)" }),
+                      /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { className: "msg__live-label", children: "live" })
                     ] }),
-                    /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("div", { className: "msg__bubble", children: /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "msg__text", children: item.text }) })
+                    /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("div", { className: "msg__bubble", children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { className: "msg__text", children: item.text }) })
                   ]
                 },
                 "".concat(item.speaker, ":").concat(item.itemId)
               ))
             }
           ),
-          phase2 && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+          phase2 && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
             "div",
             {
               className: "msg msg--typing",
               "data-testid": "chat-typing:".concat(identity),
               role: "status",
               "aria-label": "".concat(agentLabel, " is ").concat(phaseLabel(phase2)),
-              children: /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("div", { className: "msg__bubble", children: /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("span", { className: "msg__typing", children: [
-                /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("span", { className: "msg__typing-dots", "aria-hidden": "true", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", {}),
-                  /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", {}),
-                  /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", {})
+              children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("div", { className: "msg__bubble", children: /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("span", { className: "msg__typing", children: [
+                /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("span", { className: "msg__typing-dots", "aria-hidden": "true", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", {}),
+                  /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", {}),
+                  /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", {})
                 ] }),
-                /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "msg__typing-label", children: phaseLabel(phase2) })
+                /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { className: "msg__typing-label", children: phaseLabel(phase2) })
               ] }) })
             }
           )
@@ -117714,7 +118719,7 @@ var TranscriptView = import_react139.default.memo(function TranscriptView2({
     }
   );
 });
-var ComposerTextarea = import_react139.default.memo(function ComposerTextarea2({
+var ComposerTextarea = import_react142.default.memo(function ComposerTextarea2({
   identity,
   agentLabel,
   agentRole,
@@ -117738,17 +118743,17 @@ var ComposerTextarea = import_react139.default.memo(function ComposerTextarea2({
   onSubmit
 }) {
   countRender("ComposerTextarea");
-  const [value, setValue] = import_react139.default.useState(initialValue);
-  const [appliedExternal, setAppliedExternal] = import_react139.default.useState(null);
+  const [value, setValue] = import_react142.default.useState(initialValue);
+  const [appliedExternal, setAppliedExternal] = import_react142.default.useState(null);
   if (externalValue && appliedExternal !== externalValue.at) {
     setAppliedExternal(externalValue.at);
     setValue(externalValue.value);
   }
-  const textareaRef = import_react139.default.useRef(null);
+  const textareaRef = import_react142.default.useRef(null);
   const sendDisabled = readOnly || sendWithheld || !value.trim() && stagedCount === 0 || stagedCount > 0 && (!canAttachImages || sending);
-  const inputRef = import_react139.default.useRef(null);
-  const measureRef = import_react139.default.useRef(null);
-  import_react139.default.useLayoutEffect(() => {
+  const inputRef = import_react142.default.useRef(null);
+  const measureRef = import_react142.default.useRef(null);
+  import_react142.default.useLayoutEffect(() => {
     const input = inputRef.current;
     const measure = measureRef.current;
     if (!input || !measure || typeof ResizeObserver === "undefined") return void 0;
@@ -117791,10 +118796,10 @@ var ComposerTextarea = import_react139.default.memo(function ComposerTextarea2({
       input.removeAttribute("data-fits");
     };
   }, []);
-  return /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)(import_jsx_runtime161.Fragment, { children: [
-    /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "composer__input", ref: inputRef, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("div", { className: "composer__measure", ref: measureRef, "data-value": value, "aria-hidden": "true" }),
-      /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(import_jsx_runtime164.Fragment, { children: [
+    /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "composer__input", ref: inputRef, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("div", { className: "composer__measure", ref: measureRef, "data-value": value, "aria-hidden": "true" }),
+      /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
         "textarea",
         {
           ref: textareaRef,
@@ -117819,22 +118824,22 @@ var ComposerTextarea = import_react139.default.memo(function ComposerTextarea2({
         }
       )
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "composer__row", children: [
-      canAttachImages && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "composer__row", children: [
+      canAttachImages && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
         IconButton,
         {
           label: stagedCount ? "Attach images (".concat(stagedCount, " of ").concat(MAX_ATTACHMENTS, " attached)") : "Attach images",
           "data-count": stagedCount || void 0,
           title: "Attach up to ".concat(MAX_ATTACHMENTS, " images \xB7 PNG, JPEG, WebP or GIF \xB7 25 MiB each"),
-          icon: /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(Icon, { name: "i-image" }),
+          icon: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(Icon, { name: "i-image" }),
           className: "composer__attach",
           disabled: stagedCount >= MAX_ATTACHMENTS,
           onClick: () => fileInputRef.current?.click()
         }
       ),
-      /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "composer__chip", title: agentRole || void 0, children: humanizeEnum(agentRole || "agent") }),
-      /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "composer__spacer" }),
-      onVoiceToggle && !readOnly && !sendWithheld && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { className: "composer__chip", title: agentRole || void 0, children: humanizeEnum(agentRole || "agent") }),
+      /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { className: "composer__spacer" }),
+      onVoiceToggle && !readOnly && !sendWithheld && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
         VoiceButton,
         {
           agentLabel,
@@ -117844,8 +118849,8 @@ var ComposerTextarea = import_react139.default.memo(function ComposerTextarea2({
           onClick: onVoiceToggle
         }
       ),
-      !onVoiceToggle && voiceUnavailableReason && !readOnly && !sendWithheld && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(VoiceUnavailable, { reason: voiceUnavailableReason, onExplain: onVoiceUnavailable }),
-      /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)(
+      !onVoiceToggle && voiceUnavailableReason && !readOnly && !sendWithheld && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(VoiceUnavailable, { reason: voiceUnavailableReason, onExplain: onVoiceUnavailable }),
+      /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(
         "button",
         {
           className: "composer__send",
@@ -117861,7 +118866,7 @@ var ComposerTextarea = import_react139.default.memo(function ComposerTextarea2({
           children: [
             sendLabel,
             " ",
-            /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { "aria-hidden": "true", children: "\u23CE" })
+            /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { "aria-hidden": "true", children: "\u23CE" })
           ]
         }
       )
@@ -117870,14 +118875,14 @@ var ComposerTextarea = import_react139.default.memo(function ComposerTextarea2({
 });
 function SideChatSourceName({ id, label: label2 }) {
   const navigation = useConsoleNavigation();
-  const directory = import_react139.default.useMemo(() => id ? createAgentDirectory([{ id, label: label2 }]) : void 0, [id, label2]);
-  if (!id || !navigation?.openAgent) return /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(import_jsx_runtime161.Fragment, { children: label2 });
-  return /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(AgentName, { id, link: true, directory, testId: "side-chat-source" });
+  const directory = import_react142.default.useMemo(() => id ? createAgentDirectory([{ id, label: label2 }]) : void 0, [id, label2]);
+  if (!id || !navigation?.openAgent) return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(import_jsx_runtime164.Fragment, { children: label2 });
+  return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(AgentName, { id, link: true, directory, testId: "side-chat-source" });
 }
 function FooterFact({ tone, children }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("span", { className: "composer__fact", "data-tone": tone, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "composer__sep", "aria-hidden": "true", children: "\xB7" }),
-    tone ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(StatusMark, { tone }) : null,
+  return /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("span", { className: "composer__fact", "data-tone": tone, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { className: "composer__sep", "aria-hidden": "true", children: "\xB7" }),
+    tone ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(StatusMark, { tone }) : null,
     children
   ] });
 }
@@ -117948,19 +118953,19 @@ function ChatPane({
 }) {
   countRender("ChatPane");
   const phase2 = visibleChatPhase(agent, reportedPhase);
-  const [quoteError, setQuoteError] = import_react139.default.useState(null);
-  const quoteErrorRef = import_react139.default.useRef(quoteError);
+  const [quoteError, setQuoteError] = import_react142.default.useState(null);
+  const quoteErrorRef = import_react142.default.useRef(quoteError);
   quoteErrorRef.current = quoteError;
-  import_react139.default.useEffect(() => {
+  import_react142.default.useEffect(() => {
     setQuoteError(null);
   }, [submittedRowId, identity, conversationId, viewportKey?.authority, viewportKey?.pane]);
-  const liveDraftRef = import_react139.default.useRef(draft);
-  const liveDraftRevisionRef = import_react139.default.useRef(0);
-  const lastPublishedDraftRef = import_react139.default.useRef(draft);
-  const publishDraftTimerRef = import_react139.default.useRef(null);
-  const onDraftChangeRef = import_react139.default.useRef(onDraftChange);
+  const liveDraftRef = import_react142.default.useRef(draft);
+  const liveDraftRevisionRef = import_react142.default.useRef(0);
+  const lastPublishedDraftRef = import_react142.default.useRef(draft);
+  const publishDraftTimerRef = import_react142.default.useRef(null);
+  const onDraftChangeRef = import_react142.default.useRef(onDraftChange);
   onDraftChangeRef.current = onDraftChange;
-  const publishDraft = import_react139.default.useCallback(() => {
+  const publishDraft = import_react142.default.useCallback(() => {
     if (publishDraftTimerRef.current !== null) {
       window.clearTimeout(publishDraftTimerRef.current);
       publishDraftTimerRef.current = null;
@@ -117970,8 +118975,8 @@ function ChatPane({
     lastPublishedDraftRef.current = value;
     onDraftChangeRef.current(value);
   }, []);
-  const [liveDraftTick, setLiveDraftTick] = import_react139.default.useState(0);
-  const onLiveChange = import_react139.default.useCallback(
+  const [liveDraftTick, setLiveDraftTick] = import_react142.default.useState(0);
+  const onLiveChange = import_react142.default.useCallback(
     (value) => {
       if (quoteErrorRef.current !== null) setQuoteError(null);
       liveDraftRef.current = value;
@@ -117984,16 +118989,16 @@ function ChatPane({
     },
     [publishDraft]
   );
-  const externalSeqRef = import_react139.default.useRef(0);
-  const [externalValue, setExternalValue] = import_react139.default.useState(null);
-  import_react139.default.useEffect(() => {
+  const externalSeqRef = import_react142.default.useRef(0);
+  const [externalValue, setExternalValue] = import_react142.default.useState(null);
+  import_react142.default.useEffect(() => {
     if (draft === lastPublishedDraftRef.current) return;
     lastPublishedDraftRef.current = draft;
     liveDraftRef.current = draft;
     externalSeqRef.current += 1;
     setExternalValue({ value: draft, at: externalSeqRef.current });
   }, [draft]);
-  const setDraft = import_react139.default.useCallback(
+  const setDraft = import_react142.default.useCallback(
     (value) => {
       liveDraftRef.current = value;
       externalSeqRef.current += 1;
@@ -118002,48 +119007,48 @@ function ChatPane({
     },
     [publishDraft]
   );
-  import_react139.default.useEffect(() => () => publishDraft(), [publishDraft]);
-  const bodyRef = import_react139.default.useRef(null);
-  const visibleLiveSpeech = import_react139.default.useMemo(
+  import_react142.default.useEffect(() => () => publishDraft(), [publishDraft]);
+  const bodyRef = import_react142.default.useRef(null);
+  const visibleLiveSpeech = import_react142.default.useMemo(
     () => uncommittedLiveSpeech(entries, liveSpeech, activeVoiceScope),
     [entries, liveSpeech, activeVoiceScope]
   );
-  const onApprovalDecisionRef = import_react139.default.useRef(onApprovalDecision);
+  const onApprovalDecisionRef = import_react142.default.useRef(onApprovalDecision);
   onApprovalDecisionRef.current = onApprovalDecision;
-  const stableApprovalDecision = import_react139.default.useCallback(
-    (pendingId, action) => onApprovalDecisionRef.current?.(pendingId, action),
+  const stableApprovalDecision = import_react142.default.useCallback(
+    (pendingId, action2) => onApprovalDecisionRef.current?.(pendingId, action2),
     []
   );
-  const presentationLabels = import_react139.default.useMemo(
+  const presentationLabels = import_react142.default.useMemo(
     () => displayLabels ?? { peers: peerLabels ?? void 0 },
     [displayLabels, peerLabels]
   );
-  const resolvePeerLabel = import_react139.default.useMemo(
+  const resolvePeerLabel = import_react142.default.useMemo(
     () => peerLabels ? (alias) => peerLabels.get(alias) ?? null : null,
     [peerLabels]
   );
-  const chatMessagesRef = import_react139.default.useRef(null);
-  const { messages, turns } = import_react139.default.useMemo(() => {
+  const chatMessagesRef = import_react142.default.useRef(null);
+  const { messages, turns } = import_react142.default.useMemo(() => {
     const next = extendChatMessages(chatMessagesRef.current, entries, { resolvePeerLabel });
     chatMessagesRef.current = next;
     return next;
   }, [entries, resolvePeerLabel]);
-  const [revealedFrom, setRevealedFrom] = import_react139.default.useState(null);
+  const [revealedFrom, setRevealedFrom] = import_react142.default.useState(null);
   const windowAnchor = revealedFrom && revealedFrom.identity === identity ? revealedFrom : null;
   const windowStart = transcriptWindowStart(
     turns.length,
     windowAnchor,
     (id) => turns.findIndex((turn) => turn.id === id)
   );
-  const revealedTurns = import_react139.default.useMemo(() => windowStart > 0 ? turns.slice(windowStart) : turns, [turns, windowStart]);
-  const previousDays = import_react139.default.useMemo(() => precedingDays(revealedTurns), [revealedTurns]);
-  const turnRenderKey = import_react139.default.useCallback(
+  const revealedTurns = import_react142.default.useMemo(() => windowStart > 0 ? turns.slice(windowStart) : turns, [turns, windowStart]);
+  const previousDays = import_react142.default.useMemo(() => precedingDays(revealedTurns), [revealedTurns]);
+  const turnRenderKey = import_react142.default.useCallback(
     (turn, index3) => measurementKey(turn, previousDays[index3]),
     [previousDays]
   );
-  const approvalIdsRef = import_react139.default.useRef(/* @__PURE__ */ new Map());
+  const approvalIdsRef = import_react142.default.useRef(/* @__PURE__ */ new Map());
   const approvalRequests = approvalSnapshot?.requests;
-  const { approvalInteractions, actionableTurnIds } = import_react139.default.useMemo(() => {
+  const { approvalInteractions, actionableTurnIds } = import_react142.default.useMemo(() => {
     const byTurn = pendingApprovalTurns(
       revealedTurns,
       (turn) => turn.messages.map((message) => message.interactionId),
@@ -118066,7 +119071,7 @@ function ChatPane({
     };
   }, [approvalRequests, revealedTurns, identity, conversationId]);
   const turnWindow = useTurnWindow(bodyRef, revealedTurns, windowed, turnRenderKey, actionableTurnIds);
-  const revealScrollAnchorRef = import_react139.default.useRef(() => false);
+  const revealScrollAnchorRef = import_react142.default.useRef(() => false);
   const scroll = useConversationScrollController({
     viewportRef: bodyRef,
     viewportKey,
@@ -118080,7 +119085,7 @@ function ChatPane({
     },
     revealAnchor: (rowId) => revealScrollAnchorRef.current(rowId)
   });
-  const revealTurnsFrom = import_react139.default.useCallback(
+  const revealTurnsFrom = import_react142.default.useCallback(
     (firstIndex) => {
       const target2 = Math.max(0, firstIndex);
       scroll.captureBeforePrepend();
@@ -118089,10 +119094,10 @@ function ChatPane({
     },
     [identity, turns, scroll.captureBeforePrepend]
   );
-  const revealEarlier = import_react139.default.useCallback(() => {
+  const revealEarlier = import_react142.default.useCallback(() => {
     revealTurnsFrom(windowStart - TRANSCRIPT_WINDOW_STEP);
   }, [revealTurnsFrom, windowStart]);
-  const lastAgentMessageId = import_react139.default.useMemo(() => {
+  const lastAgentMessageId = import_react142.default.useMemo(() => {
     for (let i2 = messages.length - 1; i2 >= 0; i2 -= 1) {
       if (messages[i2].kind === "agent" && messages[i2].source?.kind === "assistant") return messages[i2].id;
     }
@@ -118106,33 +119111,33 @@ function ChatPane({
     setRevealedFrom({ identity, turnId, mountedTurns: turns.length - index3 });
     return true;
   };
-  const onLoadOlderRef = import_react139.default.useRef(onLoadOlder);
+  const onLoadOlderRef = import_react142.default.useRef(onLoadOlder);
   onLoadOlderRef.current = onLoadOlder;
-  const requestOlderHistory = import_react139.default.useCallback((by) => {
+  const requestOlderHistory = import_react142.default.useCallback((by) => {
     scroll.captureBeforePrepend();
     onLoadOlderRef.current?.(by);
   }, [scroll.captureBeforePrepend]);
-  const manuallyLoadHistory = import_react139.default.useCallback(() => requestOlderHistory(), [requestOlderHistory]);
-  const [historyQuery, setHistoryQuery] = import_react139.default.useState(null);
-  const browseEarlier = import_react139.default.useCallback(() => setHistoryQuery(""), []);
-  const earlierIndex = import_react139.default.useCallback((page) => {
+  const manuallyLoadHistory = import_react142.default.useCallback(() => requestOlderHistory(), [requestOlderHistory]);
+  const [historyQuery, setHistoryQuery] = import_react142.default.useState(null);
+  const browseEarlier = import_react142.default.useCallback(() => setHistoryQuery(""), []);
+  const earlierIndex = import_react142.default.useCallback((page) => {
     const rows2 = buildChatMessages(page, { resolvePeerLabel });
     return (query) => transcriptFindMatches(rows2, query);
   }, [resolvePeerLabel]);
-  import_react139.default.useEffect(() => {
+  import_react142.default.useEffect(() => {
     setHistoryQuery(null);
   }, [identity, conversationId, viewportKey?.authority]);
-  const hasOlderHistoryRef = import_react139.default.useRef(hasOlderHistory);
-  const loadingOlderHistoryRef = import_react139.default.useRef(loadingOlderHistory);
+  const hasOlderHistoryRef = import_react142.default.useRef(hasOlderHistory);
+  const loadingOlderHistoryRef = import_react142.default.useRef(loadingOlderHistory);
   loadingOlderHistoryRef.current = loadingOlderHistory;
-  const windowStartRef = import_react139.default.useRef(windowStart);
+  const windowStartRef = import_react142.default.useRef(windowStart);
   windowStartRef.current = windowStart;
-  const revealEarlierRef = import_react139.default.useRef(revealEarlier);
+  const revealEarlierRef = import_react142.default.useRef(revealEarlier);
   revealEarlierRef.current = revealEarlier;
-  const [findOpen, setFindOpen] = import_react139.default.useState(false);
+  const [findOpen, setFindOpen] = import_react142.default.useState(false);
   hasOlderHistoryRef.current = hasOlderHistory && !earlierHistory?.atLimit && !olderHistoryFailed && !findOpen && historyQuery === null;
-  const beforeFind = import_react139.default.useRef(null);
-  const openFind = import_react139.default.useCallback(() => {
+  const beforeFind = import_react142.default.useRef(null);
+  const openFind = import_react142.default.useCallback(() => {
     const body = bodyRef.current;
     const input = body?.parentElement?.querySelector(".conv__find input");
     if (input) {
@@ -118144,16 +119149,16 @@ function ChatPane({
     beforeFind.current = focused instanceof HTMLElement && body?.parentElement?.contains(focused) ? focused : null;
     setFindOpen(true);
   }, []);
-  const closeFind = import_react139.default.useCallback(() => {
+  const closeFind = import_react142.default.useCallback(() => {
     setFindOpen(false);
     const previous3 = beforeFind.current;
     (previous3?.isConnected ? previous3 : bodyRef.current)?.focus({ preventScroll: true });
     beforeFind.current = null;
   }, []);
-  const copySource = import_react139.default.useRef(messages);
+  const copySource = import_react142.default.useRef(messages);
   copySource.current = messages;
-  const transcriptTools = import_react139.default.useMemo(() => /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "conv__tools", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+  const transcriptTools = import_react142.default.useMemo(() => /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "conv__tools", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
       IconButton,
       {
         label: "Find in transcript",
@@ -118161,10 +119166,10 @@ function ChatPane({
         "data-testid": "chat-find-open:".concat(identity),
         onClick: openFind,
         title: "Find in transcript (Ctrl+Shift+F)",
-        icon: /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(Icon, { name: "i-search" })
+        icon: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(Icon, { name: "i-search" })
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
       CopyInlineButton,
       {
         label: "Copy transcript",
@@ -118173,11 +119178,11 @@ function ChatPane({
     )
   ] }), [identity, openFind]);
   const jumpToFound = scroll.jumpToRow;
-  const turnsRefForKeys = import_react139.default.useRef(turns);
+  const turnsRefForKeys = import_react142.default.useRef(turns);
   turnsRefForKeys.current = turns;
-  const turnWindowRef = import_react139.default.useRef(turnWindow);
+  const turnWindowRef = import_react142.default.useRef(turnWindow);
   turnWindowRef.current = turnWindow;
-  const onTranscriptKeyDown = import_react139.default.useCallback((event) => {
+  const onTranscriptKeyDown = import_react142.default.useCallback((event) => {
     const target2 = event.target;
     if (!target2.matches?.("[data-conversation-turn-id]") || event.altKey || event.metaKey || event.shiftKey) return;
     if (event.ctrlKey && event.key === "End") {
@@ -118194,7 +119199,7 @@ function ChatPane({
     if (next < windowStartRef.current) revealEarlierRef.current();
     turnWindowRef.current.focusTurn(all2[next].id);
   }, []);
-  const onBodyScroll = import_react139.default.useCallback(
+  const onBodyScroll = import_react142.default.useCallback(
     (event) => {
       if (event.currentTarget.scrollLeft !== 0) {
         event.currentTarget.scrollLeft = 0;
@@ -118213,7 +119218,7 @@ function ChatPane({
   const state = agent && agentStateWord(agent);
   const empty4 = messages.length === 0 && !isLoadingHistory && !phase2 && !visibleLiveSpeech?.length && !hasOlderHistory;
   const hold = empty4 ? conversationHold(agent) : null;
-  const runningTool = import_react139.default.useMemo(
+  const runningTool = import_react142.default.useMemo(
     () => phase2 === "tool-executing" ? runningToolOf(entries) : null,
     [phase2, entries]
   );
@@ -118221,15 +119226,15 @@ function ChatPane({
   const imagesNotOffered = !readOnly && modelSeesImages && Boolean(imagesUnavailableReason);
   const sendWithheld = accessEnforcing && agent?.affordances?.can_send_message === false;
   const canAttachImages = !readOnly && !sendWithheld && modelSeesImages && !imagesUnavailableReason;
-  const fileInputRef = import_react139.default.useRef(null);
-  const uploading = import_react139.default.useRef(false);
-  const [dragActive, setDragActive] = import_react139.default.useState(false);
-  const [attachmentError, setAttachmentError] = import_react139.default.useState(null);
-  const resolvedDraftBlobRefs = import_react139.default.useRef("");
-  const railRef = import_react139.default.useRef(null);
-  const [railHeight, setRailHeight] = import_react139.default.useState(null);
-  const [touchRail, setTouchRail] = import_react139.default.useState(false);
-  import_react139.default.useEffect(() => {
+  const fileInputRef = import_react142.default.useRef(null);
+  const uploading = import_react142.default.useRef(false);
+  const [dragActive, setDragActive] = import_react142.default.useState(false);
+  const [attachmentError, setAttachmentError] = import_react142.default.useState(null);
+  const resolvedDraftBlobRefs = import_react142.default.useRef("");
+  const railRef = import_react142.default.useRef(null);
+  const [railHeight, setRailHeight] = import_react142.default.useState(null);
+  const [touchRail, setTouchRail] = import_react142.default.useState(false);
+  import_react142.default.useEffect(() => {
     const nav = railRef.current;
     const body = bodyRef.current;
     const pane = body?.parentElement;
@@ -118261,8 +119266,8 @@ function ChatPane({
       coarse?.removeEventListener?.("change", updatePointer);
     };
   }, [turns.length > 1, scroll.awayFromEnd]);
-  const [transcriptOverflows, setTranscriptOverflows] = import_react139.default.useState(null);
-  import_react139.default.useEffect(() => {
+  const [transcriptOverflows, setTranscriptOverflows] = import_react142.default.useState(null);
+  import_react142.default.useEffect(() => {
     const body = bodyRef.current;
     if (!body) return;
     const measure = () => setTranscriptOverflows(body.scrollHeight > body.clientHeight + 1);
@@ -118274,7 +119279,7 @@ function ChatPane({
     observer.observe(body);
     return () => observer.disconnect();
   }, [messages, visibleLiveSpeech, phase2]);
-  const turnRail = turns.length > 1 ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+  const turnRail = turns.length > 1 ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
     TurnRail,
     {
       body: bodyRef,
@@ -118348,7 +119353,7 @@ function ChatPane({
       return current.filter((item) => item.id !== id);
     });
   }
-  import_react139.default.useEffect(() => {
+  import_react142.default.useEffect(() => {
     if (!canAttachImages) return;
     const refs = consoleBlobReferencesFromText(liveDraftRef.current);
     if (refs.length === 0) {
@@ -118384,9 +119389,9 @@ function ChatPane({
       window.clearTimeout(timer3);
     };
   }, [canAttachImages, liveDraftTick, publishDraft, setDraft]);
-  const submitComposerRef = import_react139.default.useRef(async () => {
+  const submitComposerRef = import_react142.default.useRef(async () => {
   });
-  const submitComposer = import_react139.default.useCallback(() => submitComposerRef.current(), []);
+  const submitComposer = import_react142.default.useCallback(() => submitComposerRef.current(), []);
   submitComposerRef.current = async function submitComposerNow() {
     if (staged.length && (sending || uploading.current)) return;
     if (staged.length > 0 && !canAttachImages) {
@@ -118445,8 +119450,8 @@ function ChatPane({
     }
   };
   const sideChatAudience = sideChatOfLabel ? sideChatAudienceText(agent, sideChatOfLabel) : null;
-  return /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(ConversationPresentationProvider, { labels: presentationLabels, viewportKey, autoFold: scroll.mode === "following-end", children: /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(ConversationBlobReaderProvider, { reader: blobReader, children: /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(ChatTeamNotLoadedContext.Provider, { value: teamNotLoaded, children: /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)(ChatAppsUnavailableContext.Provider, { value: appsUnavailableReason, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ConversationPresentationProvider, { labels: presentationLabels, viewportKey, autoFold: scroll.mode === "following-end", children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ConversationBlobReaderProvider, { reader: blobReader, children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ChatTeamNotLoadedContext.Provider, { value: teamNotLoaded, children: /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(ChatAppsUnavailableContext.Provider, { value: appsUnavailableReason, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(
       "div",
       {
         className: "conv",
@@ -118461,7 +119466,7 @@ function ChatPane({
           }
         },
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
             ChatHeader,
             {
               identity,
@@ -118486,23 +119491,23 @@ function ChatPane({
               retireLabel
             }
           ),
-          sideChatOfLabel ? /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "conv__notice conv__notice--side-chat", role: "note", "data-testid": "side-chat-banner:".concat(identity), children: [
-            /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "conv__notice-icon", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(Icon, { name: "i-branch" }) }),
-            /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("span", { className: "conv__notice-text", children: [
+          sideChatOfLabel ? /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "conv__notice conv__notice--side-chat", role: "note", "data-testid": "side-chat-banner:".concat(identity), children: [
+            /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { className: "conv__notice-icon", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(Icon, { name: "i-branch" }) }),
+            /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("span", { className: "conv__notice-text", children: [
               "Side chat of ",
-              /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("strong", { children: /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(SideChatSourceName, { id: agent?.side_chat_of, label: sideChatOfLabel }) }),
+              /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("strong", { children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(SideChatSourceName, { id: agent?.side_chat_of, label: sideChatOfLabel }) }),
               ". It started from the agent's conversation; the agent itself is unchanged.",
-              sideChatAudience ? /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)(import_jsx_runtime161.Fragment, { children: [
+              sideChatAudience ? /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(import_jsx_runtime164.Fragment, { children: [
                 " ",
-                /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { "data-testid": "side-chat-audience:".concat(identity), children: sideChatAudience })
+                /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { "data-testid": "side-chat-audience:".concat(identity), children: sideChatAudience })
               ] }) : null
             ] }),
-            onCloseSideChat ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+            onCloseSideChat ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
               Button,
               {
                 size: "sm",
                 className: "conv__notice-action",
-                icon: /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(Icon, { name: "i-close" }),
+                icon: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(Icon, { name: "i-close" }),
                 onClick: onCloseSideChat,
                 "aria-label": closeSideChatLabel,
                 "data-testid": "side-chat-close:".concat(identity),
@@ -118510,15 +119515,15 @@ function ChatPane({
               }
             ) : null
           ] }) : null,
-          sideChatNotice ? /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "conv__notice", role: "status", "data-testid": "side-chat-notice:".concat(identity), children: [
-            /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(StatusMark, { tone: "info", className: "conv__notice-mark" }),
-            /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "conv__notice-text", children: sideChatNotice })
+          sideChatNotice ? /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "conv__notice", role: "status", "data-testid": "side-chat-notice:".concat(identity), children: [
+            /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(StatusMark, { tone: "info", className: "conv__notice-mark" }),
+            /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { className: "conv__notice-text", children: sideChatNotice })
           ] }) : null,
-          runStopNotice ? /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "conv__notice", role: "status", "data-testid": "run-stop-notice:".concat(identity), children: [
-            /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(StatusMark, { tone: "neutral", className: "conv__notice-mark" }),
-            /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "conv__notice-text", children: runStopNotice })
+          runStopNotice ? /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "conv__notice", role: "status", "data-testid": "run-stop-notice:".concat(identity), children: [
+            /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(StatusMark, { tone: "neutral", className: "conv__notice-mark" }),
+            /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { className: "conv__notice-text", children: runStopNotice })
           ] }) : null,
-          findOpen ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+          findOpen ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
             LiveTranscriptFind,
             {
               identity,
@@ -118530,17 +119535,17 @@ function ChatPane({
             },
             identity
           ) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
             TranscriptView,
             {
-              emptyState: empty4 ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+              emptyState: empty4 ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
                 EmptyState,
                 {
                   illustration: "conversation",
                   className: "conv__empty",
                   title: "No messages yet",
                   body: hold ?? (readOnly || sendWithheld ? "New messages will appear here." : "Send a message to ".concat(agentLabel, " to start the conversation.")),
-                  action: hold && onInspect ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(Button, { size: "sm", onClick: onInspect, children: inspectLabel }) : void 0
+                  action: hold && onInspect ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(Button, { size: "sm", onClick: onInspect, children: inspectLabel }) : void 0
                 }
               ) : null,
               identity,
@@ -118573,16 +119578,16 @@ function ChatPane({
             }
           ),
           turnRail,
-          scroll.revealingAnchor ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("div", { className: "conv__history-status", role: "status", children: "Restoring earlier position..." }) : null,
-          scroll.missingAnchor ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("div", { className: "conv__history-status", role: "status", children: "Earlier position is unavailable. Load older history to see more." }) : null,
-          onQuoteSelection ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(QuoteSelectionAction, { viewportRef: bodyRef, onQuote: onQuoteSelection, onError: setQuoteError, disabled: readOnly }, "".concat(identity, ":").concat(conversationId ?? "", ":").concat(viewportKey?.authority ?? "")) : null,
-          scroll.awayFromEnd ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(JumpToLatest, { onClick: scroll.jumpToLatest, working: phase2 !== null }) : null,
+          scroll.revealingAnchor ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("div", { className: "conv__history-status", role: "status", children: "Restoring earlier position..." }) : null,
+          scroll.missingAnchor ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("div", { className: "conv__history-status", role: "status", children: "Earlier position is unavailable. Load older history to see more." }) : null,
+          onQuoteSelection ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(QuoteSelectionAction, { viewportRef: bodyRef, onQuote: onQuoteSelection, onError: setQuoteError, disabled: readOnly }, "".concat(identity, ":").concat(conversationId ?? "", ":").concat(viewportKey?.authority ?? "")) : null,
+          scroll.awayFromEnd ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(JumpToLatest, { onClick: scroll.jumpToLatest, working: phase2 !== null }) : null,
           stackSlot,
-          /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "composer", children: [
-            quoteError ? /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("p", { role: "alert", children: quoteError }) : null,
+          /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "composer", children: [
+            quoteError ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("p", { role: "alert", children: quoteError }) : null,
             contextSlot,
             voiceSlot,
-            /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)(
+            /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(
               "div",
               {
                 className: "composer__shell".concat(dragActive && canAttachImages ? " is-drag-active" : ""),
@@ -118635,9 +119640,9 @@ function ChatPane({
                   }
                 },
                 children: [
-                  staged.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("div", { className: "composer__attachments", role: "list", "aria-label": "Attached images", children: staged.map((item) => /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "composer__attachment", role: "listitem", children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("img", { alt: item.file.name, title: item.file.name, src: item.previewUrl }),
-                    /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+                  staged.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("div", { className: "composer__attachments", role: "list", "aria-label": "Attached images", children: staged.map((item) => /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "composer__attachment", role: "listitem", children: [
+                    /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("img", { alt: item.file.name, title: item.file.name, src: item.previewUrl }),
+                    /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
                       "button",
                       {
                         "aria-label": "Remove attachment",
@@ -118648,7 +119653,7 @@ function ChatPane({
                       }
                     )
                   ] }, item.id)) }),
-                  /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+                  /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
                     ComposerTextarea,
                     {
                       identity,
@@ -118674,7 +119679,7 @@ function ChatPane({
                       onSubmit: submitComposer
                     }
                   ),
-                  canAttachImages && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+                  canAttachImages && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
                     "input",
                     {
                       ref: fileInputRef,
@@ -118693,26 +119698,26 @@ function ChatPane({
                 ]
               }
             ),
-            /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("div", { className: "composer__footer", children: [
-              /* @__PURE__ */ (0, import_jsx_runtime161.jsxs)("span", { className: "composer__fact composer__to", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "composer__footer", children: [
+              /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("span", { className: "composer__fact composer__to", children: [
                 "To: ",
-                /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("b", { title: identity, children: agentLabel })
+                /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("b", { title: identity, children: agentLabel })
               ] }),
-              voiceActive && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(FooterFact, { children: "text to background agent" }),
-              agent?.role && humanizeEnum(agent.role).toLowerCase() !== agentLabel.trim().toLowerCase() && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(FooterFact, { children: /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { className: "composer__role", title: humanizeEnum(agent.role), children: humanizeEnum(agent.role) }) }),
-              state && state !== "running" && state !== "active" && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(FooterFact, { tone: statusTone(state), children: humanizeEnum(state) }),
-              phase2 && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(FooterFact, { tone: "live", children: responsePhaseWords(phase2) }),
-              readOnly && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(FooterFact, { tone: "locked", children: "view only" }),
-              !readOnly && sendWithheld && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(FooterFact, { tone: "locked", children: "send not permitted" }),
-              !readOnly && !modelSeesImages && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(FooterFact, { children: "model cannot see images" }),
-              imagesNotOffered && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(FooterFact, { children: IMAGES_NOT_OFFERED_FACT }),
-              attachmentError && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(FooterFact, { tone: "crit", children: /* @__PURE__ */ (0, import_jsx_runtime161.jsx)("span", { role: "alert", children: attachmentError }) })
+              voiceActive && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(FooterFact, { children: "text to background agent" }),
+              agent?.role && humanizeEnum(agent.role).toLowerCase() !== agentLabel.trim().toLowerCase() && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(FooterFact, { children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { className: "composer__role", title: humanizeEnum(agent.role), children: humanizeEnum(agent.role) }) }),
+              state && state !== "running" && state !== "active" && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(FooterFact, { tone: statusTone(state), children: humanizeEnum(state) }),
+              phase2 && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(FooterFact, { tone: "live", children: responsePhaseWords(phase2) }),
+              readOnly && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(FooterFact, { tone: "locked", children: "view only" }),
+              !readOnly && sendWithheld && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(FooterFact, { tone: "locked", children: "send not permitted" }),
+              !readOnly && !modelSeesImages && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(FooterFact, { children: "model cannot see images" }),
+              imagesNotOffered && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(FooterFact, { children: IMAGES_NOT_OFFERED_FACT }),
+              attachmentError && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(FooterFact, { tone: "crit", children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { role: "alert", children: attachmentError }) })
             ] })
           ] })
         ]
       }
     ),
-    historyQuery !== null && earlierHistory && /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(
+    historyQuery !== null && earlierHistory && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
       EarlierHistoryDialog,
       {
         source: earlierHistory,
@@ -118720,15 +119725,15 @@ function ChatPane({
         indexPage: earlierIndex,
         agentLabel,
         onClose: () => setHistoryQuery(null),
-        children: (page) => /* @__PURE__ */ (0, import_jsx_runtime161.jsx)(EarlierMessages, { entries: page, identity, resolvePeerLabel, markdownUrlPolicy })
+        children: (page) => /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(EarlierMessages, { entries: page, identity, resolvePeerLabel, markdownUrlPolicy })
       }
     )
   ] }) }) }) });
 }
 
 // src/panels/MetaDock.tsx
-var import_react140 = __toESM(require("react"));
-var import_jsx_runtime162 = require("react/jsx-runtime");
+var import_react143 = __toESM(require("react"));
+var import_jsx_runtime165 = require("react/jsx-runtime");
 function shortcutHint(label2, key, shift = false) {
   const apple = typeof navigator !== "undefined" && /Mac|iPad|iPhone/.test(navigator.platform);
   const modifier = apple ? shift ? "\u2318\u21E7" : "\u2318" : shift ? "Ctrl+Shift+" : "Ctrl+";
@@ -118749,8 +119754,8 @@ function WorkspaceTabs({
   onCreateTab
 }) {
   const strip = useTabStrip(activeId, tabs.length, true);
-  const restoreFocus = import_react140.default.useRef(false);
-  import_react140.default.useLayoutEffect(() => {
+  const restoreFocus = import_react143.default.useRef(false);
+  import_react143.default.useLayoutEffect(() => {
     if (!restoreFocus.current) return;
     restoreFocus.current = false;
     strip.ref.current?.querySelector('[role="tab"][aria-selected="true"]')?.focus({ preventScroll: true });
@@ -118759,12 +119764,12 @@ function WorkspaceTabs({
     restoreFocus.current = true;
     onCloseTab(id);
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)("div", { className: "workspace-bar", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("div", { className: "cc-tabs wstabs", ...strip, role: "tablist", "aria-label": "Workspaces", children: tabs.map((t) => {
+  return /* @__PURE__ */ (0, import_jsx_runtime165.jsxs)("div", { className: "workspace-bar", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime165.jsx)("div", { className: "cc-tabs wstabs", ...strip, role: "tablist", "aria-label": "Workspaces", children: tabs.map((t) => {
       const isActive = t.id === activeId;
       const count5 = tabPanelCount(t.layout);
       const title = t.title || "untitled";
-      return /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)(
+      return /* @__PURE__ */ (0, import_jsx_runtime165.jsxs)(
         "div",
         {
           "data-tab-item": "",
@@ -118772,7 +119777,7 @@ function WorkspaceTabs({
           className: "wstab cc-reveal-host ".concat(isActive ? "is-active is-selected" : ""),
           "data-testid": "wstab:".concat(t.id),
           children: [
-            /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)(
+            /* @__PURE__ */ (0, import_jsx_runtime165.jsxs)(
               "button",
               {
                 type: "button",
@@ -118789,16 +119794,16 @@ function WorkspaceTabs({
                 onClick: () => onSelectTab(t.id),
                 title,
                 children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("span", { className: "wstab__mark", "aria-hidden": "true" }),
-                  /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("span", { className: "wstab__name", children: /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(NumberedName, { children: title }) }),
-                  count5 > 1 ? /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)("span", { className: "wstab__count", title: "".concat(count5, " panes"), children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime165.jsx)("span", { className: "wstab__mark", "aria-hidden": "true" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime165.jsx)("span", { className: "wstab__name", children: /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(NumberedName, { children: title }) }),
+                  count5 > 1 ? /* @__PURE__ */ (0, import_jsx_runtime165.jsxs)("span", { className: "wstab__count", title: "".concat(count5, " panes"), children: [
                     count5,
-                    /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("span", { className: "cc-visually-hidden", children: " panes" })
+                    /* @__PURE__ */ (0, import_jsx_runtime165.jsx)("span", { className: "cc-visually-hidden", children: " panes" })
                   ] }) : null
                 ]
               }
             ),
-            tabs.length > 1 ? /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(
+            tabs.length > 1 ? /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(
               IconButton,
               {
                 label: "Close workspace ".concat(title),
@@ -118820,7 +119825,7 @@ function WorkspaceTabs({
         t.id
       );
     }) }),
-    /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(
       IconButton,
       {
         label: "New workspace",
@@ -118839,8 +119844,8 @@ function WorkspaceTabs({
   ] });
 }
 function useSplitSize(ref, split) {
-  const [size, setSize] = import_react140.default.useState(null);
-  import_react140.default.useLayoutEffect(() => {
+  const [size, setSize] = import_react143.default.useState(null);
+  import_react143.default.useLayoutEffect(() => {
     const host = ref.current;
     if (!host || !split) return;
     function update({ width, height }) {
@@ -118863,21 +119868,21 @@ function PaneSwitcher({ layout, viewState, onFocusPanel }) {
     const id = ids[(at + offset + ids.length) % ids.length];
     if (id) onFocusPanel(id);
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)("div", { className: "pane-switcher", role: "group", "aria-label": "Split panes", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(IconButton, { size: "sm", label: "Previous pane", glyph: "chevron", onClick: () => move(-1) }),
-    /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)("span", { "aria-live": "polite", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime165.jsxs)("div", { className: "pane-switcher", role: "group", "aria-label": "Split panes", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(IconButton, { size: "sm", label: "Previous pane", glyph: "chevron", onClick: () => move(-1) }),
+    /* @__PURE__ */ (0, import_jsx_runtime165.jsxs)("span", { "aria-live": "polite", children: [
       "Pane ",
       at + 1,
       " of ",
       ids.length
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(IconButton, { size: "sm", label: "Next pane", glyph: "chevron", onClick: () => move(1) })
+    /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(IconButton, { size: "sm", label: "Next pane", glyph: "chevron", onClick: () => move(1) })
   ] });
 }
 function useSplitFocus(dock, tab2, focused) {
-  const previous3 = import_react140.default.useRef(null);
-  const openers = import_react140.default.useRef(/* @__PURE__ */ new Map());
-  import_react140.default.useLayoutEffect(() => {
+  const previous3 = import_react143.default.useRef(null);
+  const openers = import_react143.default.useRef(/* @__PURE__ */ new Map());
+  import_react143.default.useLayoutEffect(() => {
     const host = dock.current;
     const before = previous3.current;
     const ids = collectConsoleDockPanelIds(tab2?.layout);
@@ -118924,23 +119929,23 @@ function MetaDock({
   onResizeSplit,
   onOpenTargetInPanel
 }) {
-  const workspaceId = import_react140.default.useId();
-  const dockRef = import_react140.default.useRef(null);
+  const workspaceId = import_react143.default.useId();
+  const dockRef = import_react143.default.useRef(null);
   const tabs = viewState.tabs;
   const activeTab = tabs.find((t) => t.id === viewState.activeTabId) ?? tabs[0];
   const focusedId = viewState.focusedPanelId;
-  const surface = import_react140.default.useRef(null);
+  const surface = import_react143.default.useRef(null);
   const split = activeTab?.layout.kind === "split";
   const size = useSplitSize(surface, split);
-  const { sizes, min } = import_react140.default.useMemo(() => {
+  const { sizes, min } = import_react143.default.useMemo(() => {
     const sizes2 = /* @__PURE__ */ new Map();
     return { sizes: sizes2, min: activeTab ? sizeTree(activeTab.layout, sizes2) : null };
   }, [activeTab?.layout]);
   const compact3 = !!size && !!min && (size.width < min.width || size.height < min.height);
   useSplitFocus(dockRef, activeTab, focusedId);
-  const keyHandler = import_react140.default.useRef(() => {
+  const keyHandler = import_react143.default.useRef(() => {
   });
-  import_react140.default.useLayoutEffect(() => {
+  import_react143.default.useLayoutEffect(() => {
     keyHandler.current = (event) => {
       if (event.altKey || event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.repeat) return;
       const modifier = event.metaKey || event.ctrlKey;
@@ -118986,26 +119991,26 @@ function MetaDock({
       }
     };
   });
-  import_react140.default.useEffect(() => {
+  import_react143.default.useEffect(() => {
     const listener = (event) => keyHandler.current(event);
     const view = dockRef.current?.ownerDocument.defaultView;
     view?.addEventListener("keydown", listener);
     return () => view?.removeEventListener("keydown", listener);
   }, []);
-  return /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)("div", { className: "mkdock", "data-testid": "mkdock", "data-maximized": maximized || void 0, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(
+  return /* @__PURE__ */ (0, import_jsx_runtime165.jsxs)("div", { className: "mkdock", "data-testid": "mkdock", "data-maximized": maximized || void 0, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(
       WorkspaceTabs,
       {
         tabs,
         activeId: activeTab?.id,
         workspaceId,
-        switcher: compact3 && activeTab && /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(PaneSwitcher, { layout: activeTab.layout, viewState, onFocusPanel }),
+        switcher: compact3 && activeTab && /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(PaneSwitcher, { layout: activeTab.layout, viewState, onFocusPanel }),
         onSelectTab,
         onCloseTab,
         onCreateTab
       }
     ),
-    /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("div", { className: "dock", ref: dockRef, "data-compact-split": compact3 || maximized || void 0, role: maximized ? "region" : "tabpanel", id: workspaceId, "aria-label": activeTab?.title || "Workspace", children: /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("div", { ref: surface, className: "dock__surface", children: activeTab && /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(
+    /* @__PURE__ */ (0, import_jsx_runtime165.jsx)("div", { className: "dock", ref: dockRef, "data-compact-split": compact3 || maximized || void 0, role: maximized ? "region" : "tabpanel", id: workspaceId, "aria-label": activeTab?.title || "Workspace", children: /* @__PURE__ */ (0, import_jsx_runtime165.jsx)("div", { ref: surface, className: "dock__surface", children: activeTab && /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(
       DockLayout,
       {
         node: activeTab.layout,
@@ -119037,12 +120042,12 @@ function sizeTree(node2, sizes) {
   return node2.direction === "horizontal" ? { width: first.width + second.width + 6, height: Math.max(first.height, second.height) } : { width: Math.max(first.width, second.width), height: first.height + second.height + 6 };
 }
 function DockLayout({ node: node2, size, sizes, onResizeSplit, ...props }) {
-  const [preview3, setPreview] = import_react140.default.useState(null);
+  const [preview3, setPreview] = import_react143.default.useState(null);
   const elements = [];
   function place(branch, box) {
     if (branch.kind === "panel") {
       elements.push(
-        /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("div", { className: "dock__slot", style: size ? box : void 0, children: /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(StablePane, { ...props, panelId: branch.panelId }) }, "pane:".concat(branch.panelId))
+        /* @__PURE__ */ (0, import_jsx_runtime165.jsx)("div", { className: "dock__slot", style: size ? box : void 0, children: /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(StablePane, { ...props, panelId: branch.panelId }) }, "pane:".concat(branch.panelId))
       );
       return;
     }
@@ -119058,12 +120063,12 @@ function DockLayout({ node: node2, size, sizes, onResizeSplit, ...props }) {
     const property = horizontal ? "gridTemplateColumns" : "gridTemplateRows";
     place(branch.first, { ...box, [axis]: offset });
     elements.push(
-      /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(
+      /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(
         "div",
         {
           className: horizontal ? "split split--h" : "split split--v",
           style: { ...box, [property]: "".concat(offset, "px 6px auto") },
-          children: /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(
+          children: /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(
             ResizeHandle,
             {
               className: horizontal ? "split__handle split__handle--h" : "split__handle split__handle--v",
@@ -119094,7 +120099,7 @@ function DockLayout({ node: node2, size, sizes, onResizeSplit, ...props }) {
     place(branch.second, { ...box, [start2]: box[start2] + offset + 6, [axis]: span2 - offset });
   }
   place(node2, { left: 0, top: 0, width: size?.width ?? 0, height: size?.height ?? 0 });
-  return /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(import_jsx_runtime162.Fragment, { children: elements });
+  return /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(import_jsx_runtime165.Fragment, { children: elements });
 }
 function paneTargetIcon(target2) {
   if (!target2) return null;
@@ -119106,7 +120111,7 @@ function paneTargetIcon(target2) {
   if (target2.kind === "operator-panel") return "i-open";
   return null;
 }
-var StablePane = import_react140.default.memo(PaneView);
+var StablePane = import_react143.default.memo(PaneView);
 function PaneView({
   panelId,
   viewState,
@@ -119122,11 +120127,11 @@ function PaneView({
   onClosePanel,
   onOpenTargetInPanel
 }) {
-  const [menu, setMenu] = import_react140.default.useState(null);
+  const [menu, setMenu] = import_react143.default.useState(null);
   const menuOpen = menu !== null;
-  const browseAgents = import_react140.default.useCallback(() => setMenu("agents"), []);
-  const titleRef = import_react140.default.useRef(null);
-  const menuId = "".concat(import_react140.default.useId(), "-pane-menu");
+  const browseAgents = import_react143.default.useCallback(() => setMenu("agents"), []);
+  const titleRef = import_react143.default.useRef(null);
+  const menuId = "".concat(import_react143.default.useId(), "-pane-menu");
   const panel = viewState.panels.find((p2) => p2.id === panelId);
   if (!panel) return null;
   const isFocused = viewState.focusedPanelId === panelId;
@@ -119136,7 +120141,7 @@ function PaneView({
   const icon = paneTargetIcon(target2);
   const expanded = isFocused && maximized;
   const expandLabel = expanded ? "Restore layout" : "Maximize pane";
-  return /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime165.jsxs)(
     "div",
     {
       className: "pane ".concat(isFocused ? "is-focused" : ""),
@@ -119151,8 +120156,8 @@ function PaneView({
       "data-testid": "pane:".concat(panelId),
       "data-focused": isFocused ? "true" : void 0,
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)("div", { className: "pane__bar cc-reveal-host", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)(
+        /* @__PURE__ */ (0, import_jsx_runtime165.jsxs)("div", { className: "pane__bar cc-reveal-host", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime165.jsxs)(
             "button",
             {
               ref: titleRef,
@@ -119169,13 +120174,13 @@ function PaneView({
               "aria-keyshortcuts": isFocused ? "Control+k Meta+k" : void 0,
               title: shortcutHint("Choose a view or agent", "K"),
               children: [
-                icon ? /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(Icon, { name: icon, className: "pane__title-icon" }) : null,
-                /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("span", { className: "pane__title-text", title: subId, children: /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(NumberedName, { children: title }) }),
-                /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(Icon, { name: "i-chevron", className: "pane__caret" })
+                icon ? /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(Icon, { name: icon, className: "pane__title-icon" }) : null,
+                /* @__PURE__ */ (0, import_jsx_runtime165.jsx)("span", { className: "pane__title-text", title: subId, children: /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(NumberedName, { children: title }) }),
+                /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(Icon, { name: "i-chevron", className: "pane__caret" })
               ]
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(
             PaneMenu,
             {
               open: menuOpen,
@@ -119195,13 +120200,13 @@ function PaneView({
               }
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("span", { className: "pane__spacer" }),
-          onMaximize ? /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime165.jsx)("span", { className: "pane__spacer" }),
+          onMaximize ? /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(
             IconButton,
             {
               label: expandLabel,
               title: shortcutHint(expandLabel, "Enter", true),
-              icon: /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(Icon, { name: expanded ? "i-collapse" : "i-expand" }),
+              icon: /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(Icon, { name: expanded ? "i-collapse" : "i-expand" }),
               size: "sm",
               reveal: !isFocused,
               className: "pane__btn pane__maximize",
@@ -119214,12 +120219,12 @@ function PaneView({
               }
             }
           ) : null,
-          /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(
             IconButton,
             {
               label: "Split right",
               title: shortcutHint("Split right", "D"),
-              icon: /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(Icon, { name: "i-split-right" }),
+              icon: /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(Icon, { name: "i-split-right" }),
               size: "sm",
               reveal: true,
               className: "pane__btn",
@@ -119230,12 +120235,12 @@ function PaneView({
               }
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(
             IconButton,
             {
               label: "Split down",
               title: shortcutHint("Split down", "D", true),
-              icon: /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(Icon, { name: "i-split-down" }),
+              icon: /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(Icon, { name: "i-split-down" }),
               size: "sm",
               reveal: true,
               className: "pane__btn",
@@ -119246,7 +120251,7 @@ function PaneView({
               }
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(
             IconButton,
             {
               label: "Close pane",
@@ -119263,12 +120268,12 @@ function PaneView({
             }
           )
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("div", { className: "pane__body", children: target2 ? renderPanelBody({ id: panelId, target: target2 }, browseAgents) : /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(PanelShell, { children: /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime165.jsx)("div", { className: "pane__body", children: target2 ? renderPanelBody({ id: panelId, target: target2 }, browseAgents) : /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(PanelShell, { children: /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(
           EmptyState,
           {
             title: "Choose a view or agent",
             body: "Open a panel or start a conversation in this pane.",
-            action: /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(Button, { onClick: () => setMenu("all"), children: "Browse views and agents" })
+            action: /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(Button, { onClick: () => setMenu("all"), children: "Browse views and agents" })
           }
         ) }) })
       ]
@@ -119277,9 +120282,9 @@ function PaneView({
 }
 function PaneMenuIdentity({ value }) {
   const parts = splitTechnicalId(value);
-  return /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)("span", { className: "pane-menu__id", title: value, children: [
-    /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("span", { className: "pane-menu__id-head", children: parts.head }),
-    parts.tail ? /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("span", { className: "pane-menu__id-tail", children: parts.tail }) : null
+  return /* @__PURE__ */ (0, import_jsx_runtime165.jsxs)("span", { className: "pane-menu__id", title: value, children: [
+    /* @__PURE__ */ (0, import_jsx_runtime165.jsx)("span", { className: "pane-menu__id-head", children: parts.head }),
+    parts.tail ? /* @__PURE__ */ (0, import_jsx_runtime165.jsx)("span", { className: "pane-menu__id-tail", children: parts.tail }) : null
   ] });
 }
 var PANE_MENU_ROW_HEIGHT = 30;
@@ -119292,7 +120297,7 @@ function paneMenuRowHeight(row) {
 }
 function PaneMenu({ open, ...rest }) {
   if (!open) return null;
-  return /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(PaneMenuBody, { ...rest });
+  return /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(PaneMenuBody, { ...rest });
 }
 function PaneMenuBody({
   agentsOnly,
@@ -119306,22 +120311,22 @@ function PaneMenuBody({
   onClose,
   onPick
 }) {
-  const [query, setQuery] = import_react140.default.useState("");
-  const [activeKey, setActiveKey] = import_react140.default.useState(null);
-  const pointer = import_react140.default.useRef(false);
-  const [scrollTop, setScrollTop] = import_react140.default.useState(0);
-  const [listHeight, setListHeight] = import_react140.default.useState(0);
-  const listRef = import_react140.default.useRef(null);
+  const [query, setQuery] = import_react143.default.useState("");
+  const [activeKey, setActiveKey] = import_react143.default.useState(null);
+  const pointer = import_react143.default.useRef(false);
+  const [scrollTop, setScrollTop] = import_react143.default.useState(0);
+  const [listHeight, setListHeight] = import_react143.default.useState(0);
+  const listRef = import_react143.default.useRef(null);
   const needle = query.trim().toLowerCase();
   const prompt = agentsOnly ? "Find an agent" : "Find a view or an agent";
-  const navKinds = import_react140.default.useMemo(() => agentsOnly ? [] : workbenchNavKinds(visibleControls), [agentsOnly, visibleControls]);
-  const operatorPanels = import_react140.default.useMemo(() => (sidebarButtons ?? []).filter((button) => button.id && button.label && operatorPanelPath(button.panel)), [sidebarButtons]);
-  const titledAgents = import_react140.default.useMemo(() => agents.map((agent) => {
+  const navKinds = import_react143.default.useMemo(() => agentsOnly ? [] : workbenchNavKinds(visibleControls), [agentsOnly, visibleControls]);
+  const operatorPanels = import_react143.default.useMemo(() => (sidebarButtons ?? []).filter((button) => button.id && button.label && operatorPanelPath(button.panel)), [sidebarButtons]);
+  const titledAgents = import_react143.default.useMemo(() => agents.map((agent) => {
     const title = agentDisplayTitle(agent);
     const search2 = [title, agent.label, agent.identity, agent.member_id, agent.role].join("\n").toLowerCase();
     return { agent, title, search: search2 };
   }), [agents]);
-  const rows2 = import_react140.default.useMemo(() => {
+  const rows2 = import_react143.default.useMemo(() => {
     const views = navKinds.filter((kind) => !needle || NAV_LABEL[kind].toLowerCase().includes(needle));
     const panels = agentsOnly ? [] : customPanels.filter((panel) => !needle || panel.title.toLowerCase().includes(needle));
     const operators = agentsOnly ? [] : operatorPanels.filter((button) => !needle || button.label.toLowerCase().includes(needle));
@@ -119339,7 +120344,7 @@ function PaneMenuBody({
     }
     return out;
   }, [agentsOnly, customPanels, navKinds, needle, operatorPanels, titledAgents]);
-  const { options, tops, optionIndexes, byKey, total } = import_react140.default.useMemo(() => {
+  const { options, tops, optionIndexes, byKey, total } = import_react143.default.useMemo(() => {
     const options2 = [];
     const optionIndexes2 = [];
     const byKey2 = /* @__PURE__ */ new Map();
@@ -119359,7 +120364,7 @@ function PaneMenuBody({
   const activeIndex = activeKey ? byKey.get(activeKey) ?? 0 : 0;
   const setActive = (index3) => setActiveKey(options[index3]?.row.key ?? null);
   const activeOption = options[activeIndex];
-  import_react140.default.useLayoutEffect(() => {
+  import_react143.default.useLayoutEffect(() => {
     const list5 = listRef.current;
     if (!list5) return;
     const measure = () => setListHeight(list5.clientHeight);
@@ -119371,7 +120376,7 @@ function PaneMenuBody({
   }, []);
   const viewport = listHeight || PANE_MENU_FALLBACK_HEIGHT;
   const activeTop = activeOption ? tops[activeOption.index] : void 0;
-  import_react140.default.useLayoutEffect(() => {
+  import_react143.default.useLayoutEffect(() => {
     const list5 = listRef.current;
     if (!list5 || activeTop === void 0 || pointer.current) return;
     const bottom = activeTop + PANE_MENU_ROW_HEIGHT + 8;
@@ -119412,7 +120417,7 @@ function PaneMenuBody({
       if (activeOption && !event.repeat) pick2(activeOption.row);
     }
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime165.jsxs)(
     Popover,
     {
       open: true,
@@ -119427,7 +120432,7 @@ function PaneMenuBody({
       className: "pane-menu",
       initialFocus: (popover) => popover.querySelector("input"),
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("div", { className: "pane-menu__search", children: /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime165.jsx)("div", { className: "pane-menu__search", children: /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(
           SearchField,
           {
             label: prompt,
@@ -119449,7 +120454,7 @@ function PaneMenuBody({
             testId: "pane-menu-search"
           }
         ) }),
-        /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(
           "div",
           {
             ref: listRef,
@@ -119458,14 +120463,14 @@ function PaneMenuBody({
             role: rows2.length ? "listbox" : void 0,
             "aria-label": rows2.length ? agentsOnly ? "Agents" : "Views and agents" : void 0,
             onScroll: (event) => setScrollTop(event.currentTarget.scrollTop),
-            children: rows2.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("div", { className: "pane-menu__empty", role: "status", children: needle ? 'Nothing matches "'.concat(query.trim(), '".') : agentsOnly ? "No agents available." : "No views or agents available." }) : /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("div", { className: "pane-menu__space", style: { height: "".concat(total, "px") }, children: rows2.slice(start2, end).map((row, offset) => {
+            children: rows2.length === 0 ? /* @__PURE__ */ (0, import_jsx_runtime165.jsx)("div", { className: "pane-menu__empty", role: "status", children: needle ? 'Nothing matches "'.concat(query.trim(), '".') : agentsOnly ? "No agents available." : "No views or agents available." }) : /* @__PURE__ */ (0, import_jsx_runtime165.jsx)("div", { className: "pane-menu__space", style: { height: "".concat(total, "px") }, children: rows2.slice(start2, end).map((row, offset) => {
               const index3 = start2 + offset;
               const top = tops[index3] ?? 0;
               const style = { transform: "translateY(".concat(top, "px)") };
               if (row.kind === "label") {
-                return /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)("div", { className: "pane-menu__label", style, role: "presentation", children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("span", { children: row.text }),
-                  row.count !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("span", { className: "pane-menu__count", children: row.count }) : null
+                return /* @__PURE__ */ (0, import_jsx_runtime165.jsxs)("div", { className: "pane-menu__label", style, role: "presentation", children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime165.jsx)("span", { children: row.text }),
+                  row.count !== void 0 ? /* @__PURE__ */ (0, import_jsx_runtime165.jsx)("span", { className: "pane-menu__count", children: row.count }) : null
                 ] }, row.key);
               }
               const optionIndex = optionIndexes[index3];
@@ -119488,41 +120493,41 @@ function PaneMenuBody({
                 onClick: () => pick2(row)
               };
               if (row.kind === "view") {
-                return /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)("div", { ...common, "data-testid": "pane-menu-view:".concat(row.nav), children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(Icon, { name: NAV_ICON[row.nav], className: "pane-menu__icon" }),
-                  /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("span", { className: "pane-menu__name", children: NAV_LABEL[row.nav] })
+                return /* @__PURE__ */ (0, import_jsx_runtime165.jsxs)("div", { ...common, "data-testid": "pane-menu-view:".concat(row.nav), children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(Icon, { name: NAV_ICON[row.nav], className: "pane-menu__icon" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime165.jsx)("span", { className: "pane-menu__name", children: NAV_LABEL[row.nav] })
                 ] }, row.key);
               }
               if (row.kind === "custom") {
-                return /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)("div", { ...common, "data-testid": "pane-menu-custom-panel:".concat(row.panel.id), children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(Icon, { name: "i-cube", className: "pane-menu__icon" }),
-                  /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("span", { className: "pane-menu__name", children: row.panel.title })
+                return /* @__PURE__ */ (0, import_jsx_runtime165.jsxs)("div", { ...common, "data-testid": "pane-menu-custom-panel:".concat(row.panel.id), children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(Icon, { name: "i-cube", className: "pane-menu__icon" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime165.jsx)("span", { className: "pane-menu__name", children: row.panel.title })
                 ] }, row.key);
               }
               if (row.kind === "operator") {
-                return /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)("div", { ...common, "data-testid": "pane-menu-operator:".concat(row.button.id), children: [
-                  /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(Icon, { name: "i-open", className: "pane-menu__icon" }),
-                  /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("span", { className: "pane-menu__name", children: row.button.label })
+                return /* @__PURE__ */ (0, import_jsx_runtime165.jsxs)("div", { ...common, "data-testid": "pane-menu-operator:".concat(row.button.id), children: [
+                  /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(Icon, { name: "i-open", className: "pane-menu__icon" }),
+                  /* @__PURE__ */ (0, import_jsx_runtime165.jsx)("span", { className: "pane-menu__name", children: row.button.label })
                 ] }, row.key);
               }
               const health = agentHealth(row.agent);
               const working = isAgentWorking(row.agent);
-              return /* @__PURE__ */ (0, import_jsx_runtime162.jsxs)(
+              return /* @__PURE__ */ (0, import_jsx_runtime165.jsxs)(
                 "div",
                 {
                   ...common,
                   "data-state": (row.agent.state || "").toLowerCase(),
                   "data-testid": "pane-menu-agent:".concat(row.agent.member_id),
                   children: [
-                    /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(
+                    /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(
                       StatusMark,
                       {
                         tone: health.problem ? health.tone : working ? "live" : health.tone,
                         className: "pane-menu__mark"
                       }
                     ),
-                    /* @__PURE__ */ (0, import_jsx_runtime162.jsx)("span", { className: "pane-menu__name", children: /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(NumberedName, { children: row.title }) }),
-                    /* @__PURE__ */ (0, import_jsx_runtime162.jsx)(PaneMenuIdentity, { value: row.agent.identity || row.agent.member_id })
+                    /* @__PURE__ */ (0, import_jsx_runtime165.jsx)("span", { className: "pane-menu__name", children: /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(NumberedName, { children: row.title }) }),
+                    /* @__PURE__ */ (0, import_jsx_runtime165.jsx)(PaneMenuIdentity, { value: row.agent.identity || row.agent.member_id })
                   ]
                 },
                 row.key
@@ -119536,8 +120541,8 @@ function PaneMenuBody({
 }
 
 // src/panels/PendingStack.tsx
-var import_react141 = __toESM(require("react"));
-var import_jsx_runtime163 = require("react/jsx-runtime");
+var import_react144 = __toESM(require("react"));
+var import_jsx_runtime166 = require("react/jsx-runtime");
 function sameMessage(a2, b2) {
   return a2 === b2 || a2.id === b2.id && a2.scope === b2.scope && a2.destination === b2.destination && a2.idempotencyKey === b2.idempotencyKey && a2.state === b2.state && a2.text === b2.text && a2.envelopeJson === b2.envelopeJson && JSON.stringify(a2.contexts) === JSON.stringify(b2.contexts);
 }
@@ -119590,8 +120595,8 @@ function StackHead({
   onToggleCollapsed,
   onClear
 }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)("div", { className: "stack__head cc-reveal-host", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("div", { className: "stack__head cc-reveal-host", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)(
       "button",
       {
         type: "button",
@@ -119601,23 +120606,23 @@ function StackHead({
         "aria-label": collapsed ? "Expand pending queue" : "Collapse pending queue",
         title: collapsed ? "Expand queue" : "Collapse queue",
         children: [
-          /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { className: "stack__head-chev", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(Icon, { name: "i-chevron" }) }),
-          /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { className: "stack__head-title", children: "Queue" }),
-          /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { className: "stack__head-count", children: count5 })
+          /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "stack__head-chev", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(Icon, { name: "i-chevron" }) }),
+          /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "stack__head-title", children: "Queue" }),
+          /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "stack__head-count", children: count5 })
         ]
       }
     ),
-    !collapsed && count5 > 1 && /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { className: "stack__head-hint", children: "\xB7 sends top to bottom" }),
-    /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { className: "stack__head-spacer" }),
-    collapsed && needsAttention > 0 ? /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)("span", { className: "stack__head-phase", role: "status", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(StatusMark, { tone: "warn" }),
+    !collapsed && count5 > 1 && /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "stack__head-hint", children: "\xB7 sends top to bottom" }),
+    /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "stack__head-spacer" }),
+    collapsed && needsAttention > 0 ? /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("span", { className: "stack__head-phase", role: "status", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(StatusMark, { tone: "warn" }),
       needsAttention,
       " to review"
-    ] }) : /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)("span", { className: "stack__head-phase ".concat(agentBusy ? "" : "is-idle"), children: [
-      /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(StatusMark, { tone: agentBusy ? "live" : "neutral" }),
+    ] }) : /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("span", { className: "stack__head-phase ".concat(agentBusy ? "" : "is-idle"), children: [
+      /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(StatusMark, { tone: agentBusy ? "live" : "neutral" }),
       agentBusy ? "Agent busy" : "Agent idle"
     ] }),
-    count5 > 0 && /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(
+    count5 > 0 && /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(
       "button",
       {
         type: "button",
@@ -119660,13 +120665,13 @@ function StackItem({
   onDragEnd
 }) {
   const isHead = position3 === 0;
-  const row = import_react141.default.useRef(null);
-  const taRef = import_react141.default.useRef(null);
-  const editButton = import_react141.default.useRef(null);
-  const wasEditing = import_react141.default.useRef(false);
-  const moveFrom = import_react141.default.useRef(null);
-  const [draft, setDraft] = import_react141.default.useState(item.text);
-  import_react141.default.useLayoutEffect(() => {
+  const row = import_react144.default.useRef(null);
+  const taRef = import_react144.default.useRef(null);
+  const editButton = import_react144.default.useRef(null);
+  const wasEditing = import_react144.default.useRef(false);
+  const moveFrom = import_react144.default.useRef(null);
+  const [draft, setDraft] = import_react144.default.useState(item.text);
+  import_react144.default.useLayoutEffect(() => {
     if (moveFrom.current !== null && moveFrom.current !== position3) {
       moveFrom.current = null;
       row.current?.focus({ preventScroll: true });
@@ -119678,7 +120683,7 @@ function StackItem({
     moveFrom.current = position3;
     onMove(direction);
   };
-  import_react141.default.useLayoutEffect(() => {
+  import_react144.default.useLayoutEffect(() => {
     if (item.editing && taRef.current) {
       taRef.current.focus();
       const len = taRef.current.value.length;
@@ -119691,7 +120696,7 @@ function StackItem({
     }
     wasEditing.current = Boolean(item.editing);
   }, [item.editing]);
-  import_react141.default.useEffect(() => {
+  import_react144.default.useEffect(() => {
     setDraft(item.text);
   }, [item.text, item.editing]);
   const handleEditKey = (e) => {
@@ -119711,7 +120716,7 @@ function StackItem({
   const settledFailure = item.state === "outcome-unknown" || item.state === "definitely-rejected";
   const canResend = item.state === "definitely-rejected" || item.state === "outcome-unknown" && resendUncertain;
   const checking = check2?.phase === "checking";
-  const previewId = import_react141.default.useId();
+  const previewId = import_react144.default.useId();
   const tone = pendingStateTone(item.state);
   const cls = [
     "stk-item",
@@ -119730,7 +120735,7 @@ function StackItem({
     dropHint === "below" ? "drop-target drop-below" : ""
   ].filter(Boolean).join(" ");
   const longText = item.contexts.length > 0 || item.text.length > 90 || /\n/.test(item.text);
-  return /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)(
     "li",
     {
       className: cls,
@@ -119763,19 +120768,19 @@ function StackItem({
         }
       },
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)("div", { className: "stk-item__lead", children: [
-          isDraft && /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)("span", { className: "stk-item__grip", "aria-hidden": "true", title: "Drag to reorder", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", {}),
-            /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", {}),
-            /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", {}),
-            /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", {}),
-            /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", {}),
-            /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", {})
+        /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("div", { className: "stk-item__lead", children: [
+          isDraft && /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("span", { className: "stk-item__grip", "aria-hidden": "true", title: "Drag to reorder", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", {}),
+            /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", {}),
+            /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", {}),
+            /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", {}),
+            /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", {}),
+            /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", {})
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(StatusMark, { tone, size: "md", className: "stk-item__mark" })
+          /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(StatusMark, { tone, size: "md", className: "stk-item__mark" })
         ] }),
-        item.editing ? /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)("div", { className: "stk-item__edit", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(
+        item.editing ? /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("div", { className: "stk-item__edit", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(
             "textarea",
             {
               ref: taRef,
@@ -119792,19 +120797,19 @@ function StackItem({
               "data-testid": "pending-item-edit:".concat(item.id)
             }
           ),
-          /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)("div", { className: "stk-item__edit-row", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)("span", { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { className: "stk-kbd", children: "Esc" }),
+          /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("div", { className: "stk-item__edit-row", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("span", { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "stk-kbd", children: "Esc" }),
               " cancel"
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)("span", { children: [
-              /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { className: "stk-kbd", children: "\u21B5" }),
+            /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("span", { children: [
+              /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "stk-kbd", children: "\u21B5" }),
               " save \xB7 ",
-              /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { className: "stk-kbd", children: "\u21E7\u21B5" }),
+              /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "stk-kbd", children: "\u21E7\u21B5" }),
               " newline"
             ] }),
-            /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { className: "stk-item__edit-spacer" }),
-            /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "stk-item__edit-spacer" }),
+            /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(
               "button",
               {
                 type: "button",
@@ -119813,7 +120818,7 @@ function StackItem({
                 children: "Cancel"
               }
             ),
-            /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(
+            /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(
               "button",
               {
                 type: "button",
@@ -119824,19 +120829,19 @@ function StackItem({
               }
             )
           ] })
-        ] }) : /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)("div", { className: "stk-item__body", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)("div", { className: "stk-item__meta", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { className: "stk-item__state", "data-tone": tone, role: needsAcceptance ? "status" : void 0, children: copy.label }),
-            isHead && isDraft && /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { className: "stk-item__head-tag", children: "Next" }),
-            item.contexts.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)("span", { className: "stk-item__quotes", children: [
+        ] }) : /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("div", { className: "stk-item__body", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("div", { className: "stk-item__meta", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "stk-item__state", "data-tone": tone, role: needsAcceptance ? "status" : void 0, children: copy.label }),
+            isHead && isDraft && /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "stk-item__head-tag", children: "Next" }),
+            item.contexts.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("span", { className: "stk-item__quotes", children: [
               item.contexts.length,
               " ",
               item.contexts.length === 1 ? "quote" : "quotes"
             ] }),
-            item.status === "promoting" && /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { className: "stk-item__sending", children: "Sending..." }),
-            /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(RelativeTime, { value: item.addedAt, className: "stk-item__age" })
+            item.status === "promoting" && /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "stk-item__sending", children: "Sending..." }),
+            /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(RelativeTime, { value: item.addedAt, className: "stk-item__age" })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(
+          /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(
             "div",
             {
               id: previewId,
@@ -119847,7 +120852,7 @@ function StackItem({
               children: item.text
             }
           ),
-          item.expanded && /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(
+          item.expanded && /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(
             QuoteContextChips,
             {
               records: item.contexts,
@@ -119858,17 +120863,17 @@ function StackItem({
               onReorder: item.state === "draft" ? (contextId, direction) => onReorderContext(item.id, contextId, direction) : void 0
             }
           ),
-          copy.title && /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("p", { className: "stk-item__title", "data-testid": "pending-title:".concat(item.id), children: copy.title }),
-          copy.detail && /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("p", { className: "stk-item__explanation", "data-testid": "pending-explanation:".concat(item.id), children: copy.detail }),
-          check2 && /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("p", { className: "stk-item__explanation stk-item__check", role: "status", "data-testid": "pending-check:".concat(item.id), children: check2.phase === "checking" ? "Checking..." : check2.text })
+          copy.title && /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("p", { className: "stk-item__title", "data-testid": "pending-title:".concat(item.id), children: copy.title }),
+          copy.detail && /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("p", { className: "stk-item__explanation", "data-testid": "pending-explanation:".concat(item.id), children: copy.detail }),
+          check2 && /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("p", { className: "stk-item__explanation stk-item__check", role: "status", "data-testid": "pending-check:".concat(item.id), children: check2.phase === "checking" ? "Checking..." : check2.text })
         ] }),
         !item.editing && // A row that needs a decision keeps its recovery actions in view; the
         // others show theirs on hover and focus (and always without hover).
-        /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)("div", { className: settledFailure ? "stk-item__actions" : "stk-item__actions cc-reveal", children: [
-          needsAcceptance && /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("button", { type: "button", className: "stk-btn stk-btn--primary", disabled: checking, onClick: () => onReconcile(item.id), children: "Check" }),
-          canResend && /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("button", { type: "button", className: "stk-btn", disabled: checking, onClick: () => onRetry(item.id), children: "Send again" }),
-          longText && /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("button", { type: "button", className: "stk-btn stk-btn--expand", "aria-expanded": Boolean(item.expanded), "aria-controls": previewId, onClick: () => onToggleExpand(item.id), children: item.expanded ? "Hide saved message" : "Show saved message" }),
-          isDraft && count5 > 1 && [-1, 1].map((direction) => /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("div", { className: settledFailure ? "stk-item__actions" : "stk-item__actions cc-reveal", children: [
+          needsAcceptance && /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("button", { type: "button", className: "stk-btn stk-btn--primary", disabled: checking, onClick: () => onReconcile(item.id), children: "Check" }),
+          canResend && /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("button", { type: "button", className: "stk-btn", disabled: checking, onClick: () => onRetry(item.id), children: "Send again" }),
+          longText && /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("button", { type: "button", className: "stk-btn stk-btn--expand", "aria-expanded": Boolean(item.expanded), "aria-controls": previewId, onClick: () => onToggleExpand(item.id), children: item.expanded ? "Hide saved message" : "Show saved message" }),
+          isDraft && count5 > 1 && [-1, 1].map((direction) => /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(
             "button",
             {
               type: "button",
@@ -119877,11 +120882,11 @@ function StackItem({
               disabled: position3 + direction < 0 || position3 + direction >= count5,
               "aria-label": direction < 0 ? "Move message up" : "Move message down",
               title: direction < 0 ? "Move up (Alt+\u2191)" : "Move down (Alt+\u2193)",
-              children: /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { className: "stk-btn__glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(Icon, { name: "i-arrow-right" }) })
+              children: /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "stk-btn__glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(Icon, { name: "i-arrow-right" }) })
             },
             direction
           )),
-          isDraft && /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)(
+          isDraft && /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)(
             "button",
             {
               type: "button",
@@ -119891,12 +120896,12 @@ function StackItem({
               title: "Send now and interrupt at the next cooperative pause",
               "data-testid": "pending-steer:".concat(item.id),
               children: [
-                /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { className: "stk-btn__glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(Icon, { name: "i-bolt" }) }),
+                /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "stk-btn__glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(Icon, { name: "i-bolt" }) }),
                 " Steer"
               ]
             }
           ),
-          isDraft && /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(
+          isDraft && /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(
             "button",
             {
               type: "button",
@@ -119906,10 +120911,10 @@ function StackItem({
               "aria-label": "Edit message",
               title: "Edit message",
               "data-testid": "pending-edit:".concat(item.id),
-              children: /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { className: "stk-btn__glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(Icon, { name: "i-compose" }) })
+              children: /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "stk-btn__glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(Icon, { name: "i-compose" }) })
             }
           ),
-          isDraft ? /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(
+          isDraft ? /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(
             "button",
             {
               type: "button",
@@ -119918,9 +120923,9 @@ function StackItem({
               "aria-label": "Remove from queue",
               title: "Remove from queue",
               "data-testid": "pending-trash:".concat(item.id),
-              children: /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { className: "stk-btn__glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(Icon, { name: "i-close" }) })
+              children: /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "stk-btn__glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(Icon, { name: "i-close" }) })
             }
-          ) : /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(
+          ) : /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(
             "button",
             {
               type: "button",
@@ -119962,25 +120967,25 @@ function PendingStack3({
   onClearAll,
   onToggleExpand
 }) {
-  const [dragId, setDragId] = import_react141.default.useState(null);
-  const [dropTarget, setDropTarget] = import_react141.default.useState({ id: null, where: null });
-  const root4 = import_react141.default.useRef(null);
-  const [compact3, setCompact] = import_react141.default.useState(false);
-  const [collapsedChoice, setCollapsed] = import_react141.default.useState(null);
+  const [dragId, setDragId] = import_react144.default.useState(null);
+  const [dropTarget, setDropTarget] = import_react144.default.useState({ id: null, where: null });
+  const root4 = import_react144.default.useRef(null);
+  const [compact3, setCompact] = import_react144.default.useState(false);
+  const [collapsedChoice, setCollapsed] = import_react144.default.useState(null);
   const collapsed = collapsedChoice ?? compact3;
-  const [review, setReview] = import_react141.default.useState(null);
-  const firstSeenAttempting = import_react141.default.useRef(/* @__PURE__ */ new Map());
-  const [, revealTick] = import_react141.default.useReducer((n2) => n2 + 1, 0);
+  const [review, setReview] = import_react144.default.useState(null);
+  const firstSeenAttempting = import_react144.default.useRef(/* @__PURE__ */ new Map());
+  const [, revealTick] = import_react144.default.useReducer((n2) => n2 + 1, 0);
   const graceDeadlines = acceptanceGraceDeadlines(items, firstSeenAttempting.current, Date.now(), directSendIds);
   const nextReveal = graceDeadlines.size > 0 ? Math.min(...graceDeadlines.values()) : null;
-  import_react141.default.useEffect(() => {
+  import_react144.default.useEffect(() => {
     if (nextReveal === null) return void 0;
     const timer3 = window.setTimeout(revealTick, Math.max(0, nextReveal - Date.now()));
     return () => window.clearTimeout(timer3);
   }, [nextReveal]);
   const visibleItems2 = graceDeadlines.size > 0 ? items.filter((item) => !graceDeadlines.has(item.id)) : items;
   const hasRows = visibleItems2.length > 0;
-  import_react141.default.useLayoutEffect(() => {
+  import_react144.default.useLayoutEffect(() => {
     const stack = root4.current;
     const pane = stack?.closest(".conv");
     if (!stack || !pane || !hasRows) return;
@@ -120002,14 +121007,14 @@ function PendingStack3({
       }
     };
   }, [hasRows]);
-  const lastCount = import_react141.default.useRef(0);
-  import_react141.default.useLayoutEffect(() => {
+  const lastCount = import_react144.default.useRef(0);
+  import_react144.default.useLayoutEffect(() => {
     if (visibleItems2.length > lastCount.current && !root4.current?.contains(document.activeElement)) {
       setCollapsed(null);
     }
     lastCount.current = visibleItems2.length;
   }, [visibleItems2.length]);
-  import_react141.default.useLayoutEffect(() => {
+  import_react144.default.useLayoutEffect(() => {
     if (compact3 && !collapsed) root4.current?.scrollIntoView?.({ block: "nearest" });
   }, [compact3, collapsed]);
   const toggleQueue = () => {
@@ -120017,7 +121022,7 @@ function PendingStack3({
     if (!collapsed) root4.current?.querySelector(".stack__toggle")?.focus({ preventScroll: true });
   };
   const reviewCurrent = review && review.length === visibleItems2.length && review.every((item, index3) => sameMessage(item, visibleItems2[index3]));
-  import_react141.default.useEffect(() => {
+  import_react144.default.useEffect(() => {
     if (review && !reviewCurrent) setReview(null);
   }, [review, reviewCurrent]);
   const notices = delivered ?? [];
@@ -120057,7 +121062,7 @@ function PendingStack3({
     setDragId(null);
     setDropTarget({ id: null, where: null });
   };
-  return /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)(
     "section",
     {
       className: "stack stack--console ".concat(collapsed ? "is-collapsed" : "", " ").concat(reducedMotion ? "reduced-motion" : ""),
@@ -120071,7 +121076,7 @@ function PendingStack3({
       "aria-label": "Pending message queue",
       "data-testid": "pending-stack",
       children: [
-        visibleItems2.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(
+        visibleItems2.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(
           StackHead,
           {
             count: visibleItems2.length,
@@ -120082,7 +121087,7 @@ function PendingStack3({
             onClear: () => setReview(visibleItems2)
           }
         ),
-        review && reviewCurrent && /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(
+        review && reviewCurrent && /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(
           ConfirmAction,
           {
             title: "Clear queue",
@@ -120095,12 +121100,12 @@ function PendingStack3({
             }
           }
         ),
-        notices.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("ul", { className: "stack__delivered", "aria-label": "Delivered messages", children: notices.map((notice) => /* @__PURE__ */ (0, import_jsx_runtime163.jsxs)("li", { className: "stack__delivered-item", "data-testid": "pending-delivered:".concat(notice.id), children: [
-          /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(StatusMark, { tone: "ok", size: "md", className: "stk-item__mark" }),
-          /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { className: "stack__delivered-text", role: "status", children: notice.text }),
-          onDismissDelivered && /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("button", { type: "button", className: "stk-btn stk-btn--icon", "aria-label": "Dismiss", onClick: () => onDismissDelivered(notice.id), children: /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("span", { className: "stk-btn__glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(Icon, { name: "i-close" }) }) })
+        notices.length > 0 && /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("ul", { className: "stack__delivered", "aria-label": "Delivered messages", children: notices.map((notice) => /* @__PURE__ */ (0, import_jsx_runtime166.jsxs)("li", { className: "stack__delivered-item", "data-testid": "pending-delivered:".concat(notice.id), children: [
+          /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(StatusMark, { tone: "ok", size: "md", className: "stk-item__mark" }),
+          /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "stack__delivered-text", role: "status", children: notice.text }),
+          onDismissDelivered && /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("button", { type: "button", className: "stk-btn stk-btn--icon", "aria-label": "Dismiss", onClick: () => onDismissDelivered(notice.id), children: /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("span", { className: "stk-btn__glyph", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(Icon, { name: "i-close" }) }) })
         ] }, notice.id)) }),
-        /* @__PURE__ */ (0, import_jsx_runtime163.jsx)("ol", { className: "stack__list", role: "list", children: visibleItems2.map((item, i2) => /* @__PURE__ */ (0, import_jsx_runtime163.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime166.jsx)("ol", { className: "stack__list", role: "list", children: visibleItems2.map((item, i2) => /* @__PURE__ */ (0, import_jsx_runtime166.jsx)(
           StackItem,
           {
             item,
@@ -120208,8 +121213,8 @@ function besideActions(state, target2) {
 }
 function buildConsoleNavigation(host, offered) {
   const offers = new Set(offered);
-  const run = (current, actions) => {
-    for (const action of actions) current.dispatch(action);
+  const run = (current, actions2) => {
+    for (const action2 of actions2) current.dispatch(action2);
   };
   const showView = (current, kind) => run(current, showViewActions(current.dockState(), current.viewTarget(kind)));
   const navigation = {
@@ -120262,10 +121267,10 @@ function buildConsoleNavigation(host, offered) {
 }
 
 // src/lib/use-manual-panel-refresh.ts
-var React101 = __toESM(require("react"));
+var React104 = __toESM(require("react"));
 function useManualPanelRefresh(scope, read2) {
-  const active = React101.useRef(null);
-  const [pending, setPending] = React101.useState(null);
+  const active = React104.useRef(null);
+  const [pending, setPending] = React104.useState(null);
   const refresh = async () => {
     if (active.current?.scope === scope) return;
     const request = { scope };
@@ -120284,14 +121289,14 @@ function useManualPanelRefresh(scope, read2) {
 }
 
 // src/lib/use-question-sets.ts
-var import_react142 = __toESM(require("react"));
+var import_react145 = __toESM(require("react"));
 function useQuestionSets(input) {
   const { scopeKey, owner, enabled, readOnly, readOnlyReason } = input;
-  const calls = import_react142.default.useRef(input);
+  const calls = import_react145.default.useRef(input);
   calls.current = input;
-  const resourceRef = import_react142.default.useRef(null);
-  const [published, setPublished] = import_react142.default.useState();
-  import_react142.default.useEffect(() => {
+  const resourceRef = import_react145.default.useRef(null);
+  const [published, setPublished] = import_react145.default.useState();
+  import_react145.default.useEffect(() => {
     setPublished(void 0);
     if (!enabled) return;
     const resource = createQuestionSetResource({
@@ -120312,7 +121317,7 @@ function useQuestionSets(input) {
     };
   }, [scopeKey, owner, enabled, readOnly, readOnlyReason]);
   const snapshot = published?.owner === owner && published.snapshot.scopeKey === scopeKey ? published.snapshot : void 0;
-  return import_react142.default.useMemo(() => snapshot ? {
+  return import_react145.default.useMemo(() => snapshot ? {
     snapshot,
     onAnswer: (pendingId, answers) => resourceRef.current?.answer(pendingId, answers),
     onDismiss: (pendingId) => resourceRef.current?.dismiss(pendingId),
@@ -120321,14 +121326,14 @@ function useQuestionSets(input) {
 }
 
 // src/lib/use-alerts.ts
-var import_react143 = __toESM(require("react"));
+var import_react146 = __toESM(require("react"));
 function useAlerts(input) {
   const { scopeKey, owner, enabled, readOnly, readOnlyReason } = input;
-  const calls = import_react143.default.useRef(input);
+  const calls = import_react146.default.useRef(input);
   calls.current = input;
-  const resourceRef = import_react143.default.useRef(null);
-  const [published, setPublished] = import_react143.default.useState();
-  import_react143.default.useEffect(() => {
+  const resourceRef = import_react146.default.useRef(null);
+  const [published, setPublished] = import_react146.default.useState();
+  import_react146.default.useEffect(() => {
     setPublished(void 0);
     if (!enabled) return;
     const resource = createAlertResource({
@@ -120349,7 +121354,7 @@ function useAlerts(input) {
     };
   }, [scopeKey, owner, enabled, readOnly, readOnlyReason]);
   const snapshot = published?.owner === owner && published.snapshot.scopeKey === scopeKey ? published.snapshot : void 0;
-  return import_react143.default.useMemo(() => snapshot ? {
+  return import_react146.default.useMemo(() => snapshot ? {
     snapshot,
     onAcknowledge: (pendingId) => resourceRef.current?.acknowledge(pendingId),
     onRefresh: () => resourceRef.current?.refresh()
@@ -120359,7 +121364,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "da69927797c0".trim() : "";
+  const named = true ? "a05557a77f91".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {
@@ -120655,7 +121660,7 @@ function saveConsoleComposerDraft(storage2, namespace, destination, draft, compo
 }
 
 // src/lib/use-voice-controller.ts
-var import_react144 = __toESM(require("react"));
+var import_react147 = __toESM(require("react"));
 
 // ../sdk/typescript/src/live.ts
 function asRecord2(value, context) {
@@ -121135,12 +122140,12 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
   function bounded(promise2, milliseconds, signal, timeoutMessage = "Voice connection timed out. Check microphone permissions and your network, then try again.") {
     return new Promise((resolve, reject) => {
       let settled = false;
-      const finish2 = (action) => {
+      const finish2 = (action2) => {
         if (settled) return;
         settled = true;
         env2.clearTimeout(timer3);
         signal?.removeEventListener("abort", cancelled);
-        action();
+        action2();
       };
       const cancelled = () => finish2(() => reject(new Cancelled()));
       const timer3 = env2.setTimeout(() => finish2(() => reject(new VoiceTimeout(timeoutMessage))), Math.max(0, milliseconds));
@@ -121489,18 +122494,18 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
     if (attempt.gain) attempt.gain.gain.value = active && !snapshot.speakerMuted ? 1 : 0;
   }
   function stopContextObservation(attempt) {
-    const observation = attempt.contextObservation;
+    const observation2 = attempt.contextObservation;
     attempt.contextObservation = void 0;
-    observation?.abort.abort();
-    if (observation?.timer !== void 0) env2.clearTimeout(observation.timer);
+    observation2?.abort.abort();
+    if (observation2?.timer !== void 0) env2.clearTimeout(observation2.timer);
   }
   function observeContext(attempt) {
     stopContextObservation(attempt);
     if (!owns(attempt) || !attempt.active || snapshot.phase !== "active") return;
     const channelId = attempt.active.channelId;
-    const observation = { abort: new AbortController() };
-    attempt.contextObservation = observation;
-    const isCurrent = () => owns(attempt) && snapshot.phase === "active" && attempt.contextObservation === observation && attempt.active?.channelId === channelId;
+    const observation2 = { abort: new AbortController() };
+    attempt.contextObservation = observation2;
+    const isCurrent = () => owns(attempt) && snapshot.phase === "active" && attempt.contextObservation === observation2 && attempt.active?.channelId === channelId;
     publish({ contextPreparation: null, contextStatusError: null });
     async function read2() {
       if (!isCurrent()) return;
@@ -121512,7 +122517,7 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
             channel_id: channelId
           }, VOICE_TEARDOWN_TIMEOUT_MS),
           VOICE_TEARDOWN_TIMEOUT_MS,
-          observation.abort.signal
+          observation2.abort.signal
         );
         if (!isCurrent()) return;
         const preparation = parseVoiceContextStatus(raw, {
@@ -121532,8 +122537,8 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
         delay2 = CONTEXT_RETRY_INTERVAL_MS;
       }
       if (isCurrent() && delay2 !== void 0) {
-        observation.timer = env2.setTimeout(() => {
-          observation.timer = void 0;
+        observation2.timer = env2.setTimeout(() => {
+          observation2.timer = void 0;
           void read2();
         }, delay2);
       }
@@ -121630,23 +122635,23 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
     if (changed) publish({ liveSpeech: next });
   }
   function stopCaptionObservation(attempt) {
-    const observation = attempt.captionObservation;
+    const observation2 = attempt.captionObservation;
     attempt.captionObservation = void 0;
-    observation?.abort.abort();
-    if (observation?.timer !== void 0) env2.clearTimeout(observation.timer);
+    observation2?.abort.abort();
+    if (observation2?.timer !== void 0) env2.clearTimeout(observation2.timer);
   }
   function observeCaptions(attempt) {
     stopCaptionObservation(attempt);
     if (!owns(attempt) || !attempt.active || snapshot.phase !== "active") return;
     const channelId = attempt.active.channelId;
-    const observation = { abort: new AbortController() };
-    attempt.captionObservation = observation;
-    const isCurrent = () => owns(attempt) && snapshot.phase === "active" && attempt.captionObservation === observation && attempt.active?.channelId === channelId;
+    const observation2 = { abort: new AbortController() };
+    attempt.captionObservation = observation2;
+    const isCurrent = () => owns(attempt) && snapshot.phase === "active" && attempt.captionObservation === observation2 && attempt.active?.channelId === channelId;
     let after = 0;
     const schedule = (delay2) => {
       if (!isCurrent()) return;
-      observation.timer = env2.setTimeout(() => {
-        observation.timer = void 0;
+      observation2.timer = env2.setTimeout(() => {
+        observation2.timer = void 0;
         void read2();
       }, delay2);
     };
@@ -121663,7 +122668,7 @@ function createVoiceSession(baseUrl, environment, callerScope, reportFailure, me
             wait_ms: VOICE_CAPTION_WAIT_MS
           }, timeout2),
           timeout2,
-          observation.abort.signal
+          observation2.abort.signal
         );
         if (!isCurrent()) return;
         const batch = parseVoiceCaptions(raw, {
@@ -122228,14 +123233,14 @@ var idleSnapshot = () => IDLE;
 var idleSubscribe = () => () => {
 };
 function useVoiceController(baseUrl, callerScope, reportFailure, memberDoor2) {
-  const [voice, setVoice] = import_react144.default.useState(null);
-  const callerScopeRef = import_react144.default.useRef(callerScope);
+  const [voice, setVoice] = import_react147.default.useState(null);
+  const callerScopeRef = import_react147.default.useRef(callerScope);
   callerScopeRef.current = callerScope;
-  const reportFailureRef = import_react144.default.useRef(reportFailure);
+  const reportFailureRef = import_react147.default.useRef(reportFailure);
   reportFailureRef.current = reportFailure;
-  const memberDoorRef = import_react144.default.useRef(memberDoor2);
+  const memberDoorRef = import_react147.default.useRef(memberDoor2);
   memberDoorRef.current = memberDoor2;
-  import_react144.default.useEffect(() => {
+  import_react147.default.useEffect(() => {
     const owned = createVoiceSession(
       baseUrl,
       void 0,
@@ -122246,7 +123251,7 @@ function useVoiceController(baseUrl, callerScope, reportFailure, memberDoor2) {
     setVoice(owned);
     return () => owned.dispose();
   }, [baseUrl]);
-  const state = import_react144.default.useSyncExternalStore(
+  const state = import_react147.default.useSyncExternalStore(
     voice?.subscribe ?? idleSubscribe,
     voice?.getSnapshot ?? idleSnapshot,
     idleSnapshot
@@ -122255,7 +123260,7 @@ function useVoiceController(baseUrl, callerScope, reportFailure, memberDoor2) {
 }
 
 // src/lib/use-voice-readiness.ts
-var import_react145 = __toESM(require("react"));
+var import_react148 = __toESM(require("react"));
 var NO_READINESS = {};
 var READINESS_REFRESH_INTERVAL_MS = 15e3;
 var READINESS_RETRY_BASE_MS = 1e3;
@@ -122279,16 +123284,16 @@ function voiceReadinessPending(state) {
   return state === "checking" || state === "retrying";
 }
 function useVoiceReadiness(baseUrl, focusedIdentity, voiceIdentity, enabled, memberDoor2) {
-  const memberDoorRef = import_react145.default.useRef(memberDoor2);
+  const memberDoorRef = import_react148.default.useRef(memberDoor2);
   memberDoorRef.current = memberDoor2;
-  const identities = import_react145.default.useMemo(
+  const identities = import_react148.default.useMemo(
     () => enabled ? [...new Set([focusedIdentity, voiceIdentity].filter(
       (identity) => Boolean(identity)
     ))] : [],
     [enabled, focusedIdentity, voiceIdentity]
   );
-  const [state, setState] = import_react145.default.useState({ baseUrl: "", values: NO_READINESS });
-  import_react145.default.useEffect(() => {
+  const [state, setState] = import_react148.default.useState({ baseUrl: "", values: NO_READINESS });
+  import_react148.default.useEffect(() => {
     if (!identities.length) return;
     const abort = new AbortController();
     const timers = /* @__PURE__ */ new Set();
@@ -122322,7 +123327,7 @@ function useVoiceReadiness(baseUrl, focusedIdentity, voiceIdentity, enabled, mem
       timers.clear();
     };
   }, [baseUrl, identities]);
-  return import_react145.default.useMemo(() => {
+  return import_react148.default.useMemo(() => {
     if (!identities.length) return NO_READINESS;
     const known = state.baseUrl === baseUrl ? state.values : NO_READINESS;
     const values = {};
@@ -122332,7 +123337,7 @@ function useVoiceReadiness(baseUrl, focusedIdentity, voiceIdentity, enabled, mem
 }
 
 // src/ConsoleApp.tsx
-var import_jsx_runtime164 = require("react/jsx-runtime");
+var import_jsx_runtime167 = require("react/jsx-runtime");
 var EMPTY_GATING_DATA = { scope: "", audit: [] };
 var GATING_AUDIT_LIMIT = 50;
 var DECISION_PAGE_LIMIT = 100;
@@ -122362,12 +123367,12 @@ function normalizeConsoleVariant(value) {
 function normalizeDockPreset(value) {
   return value === "single" || value === "two_columns" || value === "two_rows" || value === "grid" ? value : null;
 }
-function actionLabel(actions, key, fallback) {
-  const value = actions?.[key];
+function actionLabel(actions2, key, fallback) {
+  const value = actions2?.[key];
   return typeof value === "string" && value.trim() ? value.trim() : fallback;
 }
-function actionVisible(actions, key) {
-  return actions?.[key] !== false;
+function actionVisible(actions2, key) {
+  return actions2?.[key] !== false;
 }
 function normalizeConsoleInspectResult(value) {
   const view = normalizeConsoleInspectView(value);
@@ -122705,26 +123710,26 @@ function emptyWorkGraphPanelData() {
 }
 var HOME_GATEWAY_NAME = "This gateway";
 function ConsoleApp(props) {
-  const hostKey = import_react146.default.useMemo(() => createConsoleId("console-host"), [props.baseUrl, props.transport, props.storageNamespace, props.panelService, props.mcpAppsHost]);
-  return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ConsoleAppPage, { ...props }, hostKey);
+  const hostKey = import_react149.default.useMemo(() => createConsoleId("console-host"), [props.baseUrl, props.transport, props.storageNamespace, props.panelService, props.mcpAppsHost]);
+  return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(ConsoleAppPage, { ...props }, hostKey);
 }
 function ConsoleAppPage(props) {
-  const [listing, setListing] = import_react146.default.useState({ gateways: [], homeName: "" });
-  const [shownId, setShownId] = import_react146.default.useState(null);
-  const gatewayFocus = import_react146.default.useRef(false);
+  const [listing, setListing] = import_react149.default.useState({ gateways: [], homeName: "" });
+  const [shownId, setShownId] = import_react149.default.useState(null);
+  const gatewayFocus = import_react149.default.useRef(false);
   const shown = shownId === null ? null : listing.gateways.find((gateway) => gateway.id === shownId) ?? null;
-  const [listOwner] = import_react146.default.useState(() => ({}));
-  const onListed = import_react146.default.useCallback((gateways, homeName) => {
+  const [listOwner] = import_react149.default.useState(() => ({}));
+  const onListed = import_react149.default.useCallback((gateways, homeName) => {
     noteListedGateways(gateways, listOwner);
     setListing((current) => current.homeName === homeName && current.gateways.length === gateways.length && current.gateways.every((gateway, index3) => gateway.id === gateways[index3].id && gateway.name === gateways[index3].name && gateway.baseUrl === gateways[index3].baseUrl) ? current : { gateways, homeName });
   }, [listOwner]);
-  import_react146.default.useLayoutEffect(() => () => noteListedGateways([], listOwner), [listOwner]);
+  import_react149.default.useLayoutEffect(() => () => noteListedGateways([], listOwner), [listOwner]);
   const gatewayStates = useListedGatewayStates(listing.gateways, shown?.id ?? null);
-  const [pageDisplay, setPageDisplay] = import_react146.default.useState(null);
-  const onDisplay = import_react146.default.useCallback((next) => {
+  const [pageDisplay, setPageDisplay] = import_react149.default.useState(null);
+  const onDisplay = import_react149.default.useCallback((next) => {
     setPageDisplay((current) => current && current.scope === next.scope && current.configured.theme === next.configured.theme && current.configured.variant === next.configured.variant ? current : next);
   }, []);
-  const strip = listing.gateways.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+  const strip = listing.gateways.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
     GatewayStrip,
     {
       homeName: listing.homeName || HOME_GATEWAY_NAME,
@@ -122736,27 +123741,27 @@ function ConsoleAppPage(props) {
     }
   ) : null;
   const scope = shown ? { baseUrl: shown.baseUrl, markdownUrlPolicy: props.markdownUrlPolicy } : props;
-  const instanceKey = import_react146.default.useMemo(() => createConsoleId("console-instance"), [scope.baseUrl, scope.transport, scope.storageNamespace, scope.panelService, scope.mcpAppsHost]);
-  return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ConsoleAppAuthority, { ...scope, gateway: { strip, listed: shown, onListed, display: pageDisplay, onDisplay } }, instanceKey);
+  const instanceKey = import_react149.default.useMemo(() => createConsoleId("console-instance"), [scope.baseUrl, scope.transport, scope.storageNamespace, scope.panelService, scope.mcpAppsHost]);
+  return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(ConsoleAppAuthority, { ...scope, gateway: { strip, listed: shown, onListed, display: pageDisplay, onDisplay } }, instanceKey);
 }
 var SIGN_OUT_PURGE_WAIT_MS = 1500;
 function ConsoleAppAuthority(props) {
-  const observedScope = import_react146.default.useRef(null);
-  const [generation, setGeneration] = import_react146.default.useState(0);
-  const [signedOut, setSignedOut] = import_react146.default.useState(null);
-  const signedOutRef = import_react146.default.useRef(signedOut);
+  const observedScope = import_react149.default.useRef(null);
+  const [generation, setGeneration] = import_react149.default.useState(0);
+  const [signedOut, setSignedOut] = import_react149.default.useState(null);
+  const signedOutRef = import_react149.default.useRef(signedOut);
   signedOutRef.current = signedOut;
-  const [reachRefused, setReachRefused] = import_react146.default.useState(false);
-  const listedRef = import_react146.default.useRef(props.gateway.listed);
+  const [reachRefused, setReachRefused] = import_react149.default.useState(false);
+  const listedRef = import_react149.default.useRef(props.gateway.listed);
   listedRef.current = props.gateway.listed;
-  const callerRef = import_react146.default.useRef(void 0);
-  const lastCallerRef = import_react146.default.useRef(void 0);
-  const lifetimeRef = import_react146.default.useRef(null);
-  const storageScopeRef = import_react146.default.useRef(null);
-  const signingOutRef = import_react146.default.useRef(false);
-  const stagedAttachmentsReaderRef = import_react146.default.useRef(null);
-  const carriedAttachmentsRef = import_react146.default.useRef(null);
-  const retireInstance = import_react146.default.useCallback(() => {
+  const callerRef = import_react149.default.useRef(void 0);
+  const lastCallerRef = import_react149.default.useRef(void 0);
+  const lifetimeRef = import_react149.default.useRef(null);
+  const storageScopeRef = import_react149.default.useRef(null);
+  const signingOutRef = import_react149.default.useRef(false);
+  const stagedAttachmentsReaderRef = import_react149.default.useRef(null);
+  const carriedAttachmentsRef = import_react149.default.useRef(null);
+  const retireInstance = import_react149.default.useCallback(() => {
     const lifetime = lifetimeRef.current;
     if (lifetime) {
       lifetime.active = false;
@@ -122764,7 +123769,7 @@ function ConsoleAppAuthority(props) {
     }
     callerRef.current = void 0;
   }, []);
-  const forgetSignedOutUser = import_react146.default.useCallback(() => {
+  const forgetSignedOutUser = import_react149.default.useCallback(() => {
     signingOutRef.current = true;
     carriedAttachmentsRef.current = null;
     retireInstance();
@@ -122777,7 +123782,7 @@ function ConsoleAppAuthority(props) {
     }
     return namespace ? purgeConsoleSendScope(browserLocalStorage(), browserComposerStorage(), namespace) : Promise.resolve();
   }, [retireInstance]);
-  const restart = import_react146.default.useCallback((callerChanged) => {
+  const restart = import_react149.default.useCallback((callerChanged) => {
     retireInstance();
     if (callerChanged) forgetOwnSends();
     observedScope.current = null;
@@ -122786,7 +123791,7 @@ function ConsoleAppAuthority(props) {
     setReachRefused(false);
     setGeneration((current) => current + 1);
   }, [retireInstance]);
-  const observeScope = import_react146.default.useCallback((value) => {
+  const observeScope = import_react149.default.useCallback((value) => {
     const previous3 = observedScope.current;
     observedScope.current = { value };
     if (previous3 && previous3.value !== value) {
@@ -122797,7 +123802,7 @@ function ConsoleAppAuthority(props) {
     }
     return true;
   }, [retireInstance]);
-  const handlers2 = import_react146.default.useMemo(() => ({
+  const handlers2 = import_react149.default.useMemo(() => ({
     observeScope,
     onCaller: (callerScope) => {
       if (callerRef.current !== void 0 && callerRef.current !== callerScope) {
@@ -122847,7 +123852,7 @@ function ConsoleAppAuthority(props) {
       return carried?.namespace === namespace ? carried.files : null;
     }
   }), [forgetSignedOutUser, observeScope, props.baseUrl, restart, retireInstance]);
-  import_react146.default.useEffect(() => subscribeConsoleCaller(props.baseUrl, (announcement) => {
+  import_react149.default.useEffect(() => subscribeConsoleCaller(props.baseUrl, (announcement) => {
     if (announcement.caller === null) {
       void forgetSignedOutUser();
       setSignedOut("signed_out");
@@ -122863,7 +123868,7 @@ function ConsoleAppAuthority(props) {
     }
     if (announcement.caller !== callerRef.current) restart(true);
   }), [forgetSignedOutUser, props.baseUrl, restart]);
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     if (!signedOut && !reachRefused) return void 0;
     const retry = () => {
       if (document.visibilityState !== "hidden") restart(false);
@@ -122873,86 +123878,86 @@ function ConsoleAppAuthority(props) {
   }, [signedOut, reachRefused, restart]);
   const listed2 = props.gateway.listed;
   const forgetListed = props.gateway.onListed;
-  import_react146.default.useLayoutEffect(() => {
+  import_react149.default.useLayoutEffect(() => {
     if (signedOut && !listed2) forgetListed([], "");
   }, [signedOut, listed2, forgetListed]);
-  if (reachRefused && listed2) return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ConsoleReachRefusedState, { gateway: listed2, strip: props.gateway.strip, look: props.gateway.display, onRetry: () => restart(false) });
-  if (signedOut) return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ConsoleSignInState, { reason: signedOut, onRetry: () => restart(false), gateway: listed2, strip: props.gateway.strip, look: props.gateway.display });
-  return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ConsoleAppInstance, { ...props, callerHandlers: handlers2 }, generation);
+  if (reachRefused && listed2) return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(ConsoleReachRefusedState, { gateway: listed2, strip: props.gateway.strip, look: props.gateway.display, onRetry: () => restart(false) });
+  if (signedOut) return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(ConsoleSignInState, { reason: signedOut, onRetry: () => restart(false), gateway: listed2, strip: props.gateway.strip, look: props.gateway.display });
+  return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(ConsoleAppInstance, { ...props, callerHandlers: handlers2 }, generation);
 }
 function usePageLook(look) {
   return useConsoleDisplay(look ? look.configured : {}, look ? look.scope : null);
 }
 function ConsoleGatewayStateFrame({ strip, look, testId, reason, children }) {
   const display = usePageLook(look);
-  return /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "cc-theme-scope console-gateway-state", "data-cc-theme": display.settings.theme, "data-cc-variant": display.settings.variant, children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)("div", { className: "cc-theme-scope console-gateway-state", "data-cc-theme": display.settings.theme, "data-cc-variant": display.settings.variant, children: [
     strip,
-    /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("main", { className: "console-sign-in", "data-testid": testId, "data-reason": reason, "aria-live": "assertive", "aria-atomic": "true", children })
+    /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("main", { className: "console-sign-in", "data-testid": testId, "data-reason": reason, "aria-live": "assertive", "aria-atomic": "true", children })
   ] });
 }
 function ConsoleReachRefusedState({ gateway, strip, look, onRetry }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(ConsoleGatewayStateFrame, { strip, look, testId: "console-reach-refused", reason: "access_control_off", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("p", { className: "console-sign-in__origin", children: gateway.baseUrl }),
-    /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("h1", { className: "console-sign-in__title", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)(ConsoleGatewayStateFrame, { strip, look, testId: "console-reach-refused", reason: "access_control_off", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("p", { className: "console-sign-in__origin", children: gateway.baseUrl }),
+    /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)("h1", { className: "console-sign-in__title", children: [
       gateway.name,
       " does not answer this console"
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("p", { className: "console-sign-in__text", children: "Its access control is off. Ask the gateway administrator to turn it on before trying again, or choose another gateway." }),
-    /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("div", { className: "console-sign-in__actions", children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("button", { type: "button", className: "cc-btn", onClick: onRetry, children: "Try again" }) })
+    /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("p", { className: "console-sign-in__text", children: "Its access control is off. Ask the gateway administrator to turn it on before trying again, or choose another gateway." }),
+    /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("div", { className: "console-sign-in__actions", children: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("button", { type: "button", className: "cc-btn", onClick: onRetry, children: "Try again" }) })
   ] });
 }
 function ConsoleListedGatewayLoading({ strip, look }) {
   const display = usePageLook(look);
-  return /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "cc-theme-scope console-gateway-state", "data-cc-theme": display.settings.theme, "data-cc-variant": display.settings.variant, children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)("div", { className: "cc-theme-scope console-gateway-state", "data-cc-theme": display.settings.theme, "data-cc-variant": display.settings.variant, children: [
     strip,
-    /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("main", { className: "console-gateway-state__loading", "data-testid": "console-loading", "aria-live": "polite", "aria-busy": "true", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("span", { className: "msg__typing-dots", "aria-hidden": "true", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", {}),
-        /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", {}),
-        /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", {})
+    /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)("main", { className: "console-gateway-state__loading", "data-testid": "console-loading", "aria-live": "polite", "aria-busy": "true", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)("span", { className: "msg__typing-dots", "aria-hidden": "true", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("span", {}),
+        /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("span", {}),
+        /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("span", {})
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { children: "Loading console\u2026" })
+      /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("span", { children: "Loading console\u2026" })
     ] })
   ] });
 }
 function ConsoleGatewayUnreadState({ gateway, strip, look, detail, onRetry }) {
-  return /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(ConsoleGatewayStateFrame, { strip, look, testId: "console-gateway-unread", reason: "unread", children: [
-    /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("p", { className: "console-sign-in__origin", children: gateway.baseUrl }),
-    /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("h1", { className: "console-sign-in__title", children: [
+  return /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)(ConsoleGatewayStateFrame, { strip, look, testId: "console-gateway-unread", reason: "unread", children: [
+    /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("p", { className: "console-sign-in__origin", children: gateway.baseUrl }),
+    /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)("h1", { className: "console-sign-in__title", children: [
       gateway.name,
       " cannot be read from this console"
     ] }),
-    /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("p", { className: "console-sign-in__text", children: "The gateway may be offline or require a separate sign-in. Open it in a new tab, sign in if asked, then return here." }),
-    detail ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("p", { className: "console-sign-in__text console-gateway-state__detail", "data-testid": "console-gateway-unread-detail", children: detail }) : null,
-    /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "console-sign-in__actions", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("a", { className: "cc-btn cc-btn--primary", "data-testid": "console-gateway-open", href: listedGatewayConsoleUrl(gateway), target: "_blank", rel: "noopener noreferrer", "aria-label": "Open gateway, ".concat(gateway.name, " (new tab)"), children: [
+    /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("p", { className: "console-sign-in__text", children: "The gateway may be offline or require a separate sign-in. Open it in a new tab, sign in if asked, then return here." }),
+    detail ? /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("p", { className: "console-sign-in__text console-gateway-state__detail", "data-testid": "console-gateway-unread-detail", children: detail }) : null,
+    /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)("div", { className: "console-sign-in__actions", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)("a", { className: "cc-btn cc-btn--primary", "data-testid": "console-gateway-open", href: listedGatewayConsoleUrl(gateway), target: "_blank", rel: "noopener noreferrer", "aria-label": "Open gateway, ".concat(gateway.name, " (new tab)"), children: [
         "Open gateway ",
-        /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(KitGlyph, { name: "open" })
+        /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(KitGlyph, { name: "open" })
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("button", { type: "button", className: "cc-btn", onClick: onRetry, children: "Try again" })
+      /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("button", { type: "button", className: "cc-btn", onClick: onRetry, children: "Try again" })
     ] })
   ] });
 }
 function ConsoleSignInState({ reason, onRetry, gateway, strip, look }) {
   const display = useConsoleDisplay({}, null);
   if (gateway) {
-    return /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(ConsoleGatewayStateFrame, { strip, look, testId: "console-sign-in", reason, children: [
-      /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("p", { className: "console-sign-in__origin", children: gateway.baseUrl }),
-      /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("h1", { className: "console-sign-in__title", children: [
+    return /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)(ConsoleGatewayStateFrame, { strip, look, testId: "console-sign-in", reason, children: [
+      /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("p", { className: "console-sign-in__origin", children: gateway.baseUrl }),
+      /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)("h1", { className: "console-sign-in__title", children: [
         "Sign in at ",
         gateway.name
       ] }),
-      /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("p", { className: "console-sign-in__text", children: "This gateway manages its own access. Sign in there, then return to this tab." }),
-      /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "console-sign-in__actions", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("a", { className: "cc-btn cc-btn--primary", "data-testid": "console-gateway-sign-in", href: listedGatewayConsoleUrl(gateway), target: "_blank", rel: "noopener noreferrer", "aria-label": "Sign in at ".concat(gateway.name, " (new tab)"), children: [
+      /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("p", { className: "console-sign-in__text", children: "This gateway manages its own access. Sign in there, then return to this tab." }),
+      /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)("div", { className: "console-sign-in__actions", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)("a", { className: "cc-btn cc-btn--primary", "data-testid": "console-gateway-sign-in", href: listedGatewayConsoleUrl(gateway), target: "_blank", rel: "noopener noreferrer", "aria-label": "Sign in at ".concat(gateway.name, " (new tab)"), children: [
           "Sign in ",
-          /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(KitGlyph, { name: "open" })
+          /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(KitGlyph, { name: "open" })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("button", { type: "button", className: "cc-btn", onClick: onRetry, children: "Try again" })
+        /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("button", { type: "button", className: "cc-btn", onClick: onRetry, children: "Try again" })
       ] })
     ] });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)(
     "main",
     {
       className: "cc-theme-scope console-sign-in",
@@ -122963,11 +123968,11 @@ function ConsoleSignInState({ reason, onRetry, gateway, strip, look }) {
       "aria-live": "assertive",
       "aria-atomic": "true",
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("h1", { className: "console-sign-in__title", children: reason === "signed_out" ? "You signed out of this console" : "Your console sign-in ended" }),
-        /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("p", { className: "console-sign-in__text", children: reason === "signed_out" ? "Your queued messages and drafts were removed from this browser, and other tabs of this console signed out too. Sign in to use the console again." : "Sign in again to continue. Nothing from the ended sign-in is shown, and messages you queued stay saved in this browser." }),
-        /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "console-sign-in__actions", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("button", { type: "button", className: "cc-btn cc-btn--primary", onClick: () => window.location.reload(), children: "Sign in" }),
-          /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("button", { type: "button", className: "cc-btn", onClick: onRetry, children: "Try again" })
+        /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("h1", { className: "console-sign-in__title", children: reason === "signed_out" ? "You signed out of this console" : "Your console sign-in ended" }),
+        /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("p", { className: "console-sign-in__text", children: reason === "signed_out" ? "Your queued messages and drafts were removed from this browser, and other tabs of this console signed out too. Sign in to use the console again." : "Sign in again to continue. Nothing from the ended sign-in is shown, and messages you queued stay saved in this browser." }),
+        /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)("div", { className: "console-sign-in__actions", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("button", { type: "button", className: "cc-btn cc-btn--primary", onClick: () => window.location.reload(), children: "Sign in" }),
+          /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("button", { type: "button", className: "cc-btn", onClick: onRetry, children: "Try again" })
         ] })
       ]
     }
@@ -122975,14 +123980,14 @@ function ConsoleSignInState({ reason, onRetry, gateway, strip, look }) {
 }
 function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlPolicy, customPanels: suppliedPanels, panelService, mcpAppsHost, callerHandlers, gateway }) {
   countRender("ConsoleApp");
-  const gatewayRef = import_react146.default.useRef(gateway);
+  const gatewayRef = import_react149.default.useRef(gateway);
   gatewayRef.current = gateway;
   const listedGateway = gateway.listed !== null;
   const observeScope = callerHandlers.observeScope;
-  const callerHandlersRef = import_react146.default.useRef(callerHandlers);
+  const callerHandlersRef = import_react149.default.useRef(callerHandlers);
   callerHandlersRef.current = callerHandlers;
-  const lifetimeRef = import_react146.default.useRef({ active: true, generation: 0 });
-  import_react146.default.useLayoutEffect(() => {
+  const lifetimeRef = import_react149.default.useRef({ active: true, generation: 0 });
+  import_react149.default.useLayoutEffect(() => {
     lifetimeRef.current.active = true;
     lifetimeRef.current.generation += 1;
     callerHandlersRef.current.registerLifetime(lifetimeRef.current);
@@ -122991,15 +123996,15 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       lifetimeRef.current.generation += 1;
     };
   }, []);
-  const consoleFetchTimeoutMsRef = import_react146.default.useRef(DEFAULT_CONSOLE_FETCH_TIMEOUT_MS2);
-  const reportCallerFailure = import_react146.default.useCallback((error49, generation = lifetimeRef.current.generation) => {
+  const consoleFetchTimeoutMsRef = import_react149.default.useRef(DEFAULT_CONSOLE_FETCH_TIMEOUT_MS2);
+  const reportCallerFailure = import_react149.default.useCallback((error49, generation = lifetimeRef.current.generation) => {
     if (!lifetimeRef.current.active || lifetimeRef.current.generation !== generation) return;
     const failure2 = consoleCallerFailure(error49);
     if (failure2 === "sign_in") callerHandlersRef.current.onSignInRequired();
     else if (failure2 === "caller_changed") callerHandlersRef.current.onCallerChanged();
     else if (failure2 === "remote_reach_refused") callerHandlersRef.current.onRemoteReachRefused();
   }, []);
-  const consoleConnection = import_react146.default.useMemo(
+  const consoleConnection = import_react149.default.useMemo(
     () => {
       const source = transport ?? createHttpConsoleTransport2({
         baseUrl,
@@ -123091,29 +124096,29 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   );
   const consoleTransport = consoleConnection.transport;
   const instanceCaller = consoleConnection.caller;
-  const consoleController = import_react146.default.useMemo(
+  const consoleController = import_react149.default.useMemo(
     () => createMetaConsoleController2({ transport: consoleTransport }),
     [consoleTransport]
   );
-  const blobReader = import_react146.default.useMemo(
+  const blobReader = import_react149.default.useMemo(
     () => consoleTransport.readBlob ? (input) => consoleTransport.readBlob(input) : void 0,
     [consoleTransport]
   );
-  const callerForRequest = import_react146.default.useCallback(
+  const callerForRequest = import_react149.default.useCallback(
     () => instanceCaller.forChange().then((callerScope) => callerScope ?? void 0),
     [instanceCaller]
   );
-  const memberDoorForRequest = import_react146.default.useCallback(
+  const memberDoorForRequest = import_react149.default.useCallback(
     (identity) => consoleTransport.mobAddressing?.door(identity) ?? { mobId: null, identity },
     [consoleTransport]
   );
-  const memberHeldBackForRequest = import_react146.default.useCallback(
+  const memberHeldBackForRequest = import_react149.default.useCallback(
     (identity) => consoleTransport.mobAddressing?.heldBack(identity) === true,
     [consoleTransport]
   );
   const { voice, state: voiceState } = useVoiceController(baseUrl, callerForRequest, reportCallerFailure, memberDoorForRequest);
-  const [caller, setCaller] = import_react146.default.useState();
-  const adoptCaller = import_react146.default.useCallback((whoami) => {
+  const [caller, setCaller] = import_react149.default.useState();
+  const adoptCaller = import_react149.default.useCallback((whoami) => {
     setCaller(whoami);
     rememberOwnCallerScope(whoami?.callerScope);
     for (const [key, request] of autoDrainRequestedRef.current) {
@@ -123121,7 +124126,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     if (whoami?.callerScope) callerHandlersRef.current.onCaller(whoami.callerScope);
   }, []);
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     let active = true;
     void instanceCaller.read().then(
       (whoami) => {
@@ -123135,51 +124140,51 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       active = false;
     };
   }, [instanceCaller, adoptCaller]);
-  const sampleVoiceWaveform = import_react146.default.useCallback(
+  const sampleVoiceWaveform = import_react149.default.useCallback(
     (source, samples) => voice?.sampleWaveform(source, samples),
     [voice]
   );
-  const [pendingChecks, setPendingChecks] = import_react146.default.useState({});
-  const [deliveredNotices, setDeliveredNotices] = import_react146.default.useState({});
-  const [experience, setExperience] = import_react146.default.useState(
+  const [pendingChecks, setPendingChecks] = import_react149.default.useState({});
+  const [deliveredNotices, setDeliveredNotices] = import_react149.default.useState({});
+  const [experience, setExperience] = import_react149.default.useState(
     null
   );
   const serverStorageScope = experience?.storage_scope?.trim() ? experience.storage_scope : void 0;
-  const runningBundle = import_react146.default.useMemo(() => runningConsoleBundle(), []);
+  const runningBundle = import_react149.default.useMemo(() => runningConsoleBundle(), []);
   const bundleIsStale = consoleBundleIsStale(runningBundle, servedConsoleBundle(experience));
-  const bundleNotice = import_react146.default.useMemo(() => consoleBundleNotice(), []);
+  const bundleNotice = import_react149.default.useMemo(() => consoleBundleNotice(), []);
   const hostStorageNamespace = storageNamespace?.trim() || null;
   const persistentSendScope = serverStorageScope ? JSON.stringify([hostStorageNamespace ?? baseUrl, serverStorageScope]) : experience && hostStorageNamespace ? hostStorageNamespace : null;
-  const savedPanelRuntimeSelection = import_react146.default.useMemo(
+  const savedPanelRuntimeSelection = import_react149.default.useMemo(
     () => loadPanelRuntimeSelection(browserLocalStorage(), persistentSendScope),
     [persistentSendScope]
   );
-  const [panelRuntimeSelection, setPanelRuntimeSelection] = import_react146.default.useState(null);
+  const [panelRuntimeSelection, setPanelRuntimeSelection] = import_react149.default.useState(null);
   const explicitPanelRuntime = panelRuntimeSelection?.scope === persistentSendScope ? panelRuntimeSelection.key : savedPanelRuntimeSelection;
   const panelRuntimeKey = selectedPanelRuntime(explicitPanelRuntime, experience?.panel_runtimes);
   const emptyPanelRegistry = experience?.panel_runtimes?.length === 0 && experience.memory?.available === false && experience.workgraph?.available === false;
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     if (!panelRuntimeKey) return;
     setPanelRuntimeSelection((current) => current?.scope === persistentSendScope && current.key === panelRuntimeKey ? current : { scope: persistentSendScope, key: panelRuntimeKey });
     savePanelRuntimeSelection(browserLocalStorage(), persistentSendScope, panelRuntimeKey);
   }, [persistentSendScope, panelRuntimeKey]);
-  const accessScope = import_react146.default.useMemo(
+  const accessScope = import_react149.default.useMemo(
     () => createConsoleId("panel-visit"),
     [baseUrl, storageNamespace, experience?.runtime_id, experience?.access?.subject, experience?.access?.can_administer]
   );
-  const accessScopeRef = import_react146.default.useRef(accessScope);
+  const accessScopeRef = import_react149.default.useRef(accessScope);
   accessScopeRef.current = accessScope;
-  const teamVisit = import_react146.default.useMemo(
+  const teamVisit = import_react149.default.useMemo(
     () => createConsoleId("panel-team"),
     [accessScope, panelRuntimeKey, emptyPanelRegistry]
   );
-  const teamVisitRef = import_react146.default.useRef(teamVisit);
-  const memoryDetailRequestRef = import_react146.default.useRef(0);
+  const teamVisitRef = import_react149.default.useRef(teamVisit);
+  const memoryDetailRequestRef = import_react149.default.useRef(0);
   teamVisitRef.current = teamVisit;
-  const [memoryDataRuntimeKey, setMemoryDataRuntimeKey] = import_react146.default.useState("");
-  const [workGraphDataRuntimeKey, setWorkGraphDataRuntimeKey] = import_react146.default.useState("");
-  const [agents, setAgents] = import_react146.default.useState([]);
-  const peerLabels = import_react146.default.useMemo(() => {
+  const [memoryDataRuntimeKey, setMemoryDataRuntimeKey] = import_react149.default.useState("");
+  const [workGraphDataRuntimeKey, setWorkGraphDataRuntimeKey] = import_react149.default.useState("");
+  const [agents, setAgents] = import_react149.default.useState([]);
+  const peerLabels = import_react149.default.useMemo(() => {
     const labels2 = /* @__PURE__ */ new Map();
     for (const agent of agents) {
       const label2 = agentDisplayTitle(agent);
@@ -123191,43 +124196,43 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     return labels2;
   }, [agents]);
-  const chatDisplayLabels = import_react146.default.useMemo(() => ({ peers: peerLabels }), [peerLabels]);
-  const [draftByKey, setDraftByKey] = import_react146.default.useState(
+  const chatDisplayLabels = import_react149.default.useMemo(() => ({ peers: peerLabels }), [peerLabels]);
+  const [draftByKey, setDraftByKey] = import_react149.default.useState(
     {}
   );
-  const [stagedAttachmentsByIdentity, setStagedAttachmentsByIdentity] = import_react146.default.useState({});
-  const [sendingPanels, setSendingPanels] = import_react146.default.useState(
+  const [stagedAttachmentsByIdentity, setStagedAttachmentsByIdentity] = import_react149.default.useState({});
+  const [sendingPanels, setSendingPanels] = import_react149.default.useState(
     /* @__PURE__ */ new Set()
   );
-  const sendingPanelsRef = import_react146.default.useRef(sendingPanels);
+  const sendingPanelsRef = import_react149.default.useRef(sendingPanels);
   sendingPanelsRef.current = sendingPanels;
-  const [pinnedAgentIds, setPinnedAgentIds] = import_react146.default.useState(
+  const [pinnedAgentIds, setPinnedAgentIds] = import_react149.default.useState(
     /* @__PURE__ */ new Set()
   );
-  const [inspections, setInspections] = import_react146.default.useState(() => ({ scope: "", rows: /* @__PURE__ */ new Map() }));
-  const [routingData, setRoutingData] = import_react146.default.useState({
+  const [inspections, setInspections] = import_react149.default.useState(() => ({ scope: "", rows: /* @__PURE__ */ new Map() }));
+  const [routingData, setRoutingData] = import_react149.default.useState({
     routes: [],
     deliveries: []
   });
-  const [routingRead, setRoutingRead] = import_react146.default.useState(emptyRoutingRead);
-  const [accessData, setAccessData] = import_react146.default.useState({
+  const [routingRead, setRoutingRead] = import_react149.default.useState(emptyRoutingRead);
+  const [accessData, setAccessData] = import_react149.default.useState({
     scope: "",
     loading: false,
     status: null,
     config: null,
     error: null
   });
-  const [memoryData, setMemoryData] = import_react146.default.useState(emptyMemoryPanelData);
-  const [workGraphData, setWorkGraphData] = import_react146.default.useState(emptyWorkGraphPanelData);
-  const workGraphFinishedWishesRef = import_react146.default.useRef(/* @__PURE__ */ new Map());
-  const workGraphFinishedAskedRef = import_react146.default.useRef(false);
-  const workGraphPages = import_react146.default.useRef(initialWorkGraphPages());
-  const workGraphKeptItemsRef = import_react146.default.useRef(/* @__PURE__ */ new Map());
-  const workGraphHeldIdsRef = import_react146.default.useRef(/* @__PURE__ */ new Set());
-  const workGraphReadMemoryRef = import_react146.default.useRef(null);
-  const workGraphEventMarkRef = import_react146.default.useRef(void 0);
-  const workGraphActivityAskedRef = import_react146.default.useRef(false);
-  import_react146.default.useLayoutEffect(() => {
+  const [memoryData, setMemoryData] = import_react149.default.useState(emptyMemoryPanelData);
+  const [workGraphData, setWorkGraphData] = import_react149.default.useState(emptyWorkGraphPanelData);
+  const workGraphFinishedWishesRef = import_react149.default.useRef(/* @__PURE__ */ new Map());
+  const workGraphFinishedAskedRef = import_react149.default.useRef(false);
+  const workGraphPages = import_react149.default.useRef(initialWorkGraphPages());
+  const workGraphKeptItemsRef = import_react149.default.useRef(/* @__PURE__ */ new Map());
+  const workGraphHeldIdsRef = import_react149.default.useRef(/* @__PURE__ */ new Set());
+  const workGraphReadMemoryRef = import_react149.default.useRef(null);
+  const workGraphEventMarkRef = import_react149.default.useRef(void 0);
+  const workGraphActivityAskedRef = import_react149.default.useRef(false);
+  import_react149.default.useLayoutEffect(() => {
     setMemoryDataRuntimeKey("");
     setWorkGraphDataRuntimeKey("");
     memoryDetailRequestRef.current += 1;
@@ -123240,67 +124245,69 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     workGraphEventMarkRef.current = void 0;
     workGraphActivityAskedRef.current = false;
   }, [teamVisit]);
-  const [topologyQueryResult, setTopologyQueryResult] = import_react146.default.useState(null);
-  const [topologyCapabilities, setTopologyCapabilities] = import_react146.default.useState(null);
-  const [topologyOperations, setTopologyOperations] = import_react146.default.useState([]);
-  const [topologyConnectionSourceId, setTopologyConnectionSourceId] = import_react146.default.useState(null);
-  const [activeActivityPresetId, setActiveActivityPresetId] = import_react146.default.useState("");
-  const [selectedRosterMemberId, setSelectedRosterMemberId] = import_react146.default.useState("");
-  const [loading, setLoading] = import_react146.default.useState(true);
-  const [loadAttempt, retryLoad] = import_react146.default.useReducer((attempt) => attempt + 1, 0);
-  const [loadingHistory, setLoadingHistory] = import_react146.default.useState({});
-  const [error48, setError] = import_react146.default.useState(null);
-  const [actionError, setActionError] = import_react146.default.useState("");
-  const [runStopNotices, setRunStopNotices] = import_react146.default.useState({});
-  const [sideChatsOffered, setSideChatsOffered] = import_react146.default.useState(false);
-  const [sideChatNotices, setSideChatNotices] = import_react146.default.useState({});
-  const [forkingPanels, setForkingPanels] = import_react146.default.useState(() => /* @__PURE__ */ new Set());
-  const [scheduleOffer, setScheduleOffer] = import_react146.default.useState(NO_CONSOLE_SCHEDULES);
-  const [personalMcpOffered, setPersonalMcpOffered] = import_react146.default.useState(false);
-  const [inboxOffered, setInboxOffered] = import_react146.default.useState(false);
-  const [standingOffered, setStandingOffered] = import_react146.default.useState(false);
-  const [workSnapshotOffered, setWorkSnapshotOffered] = import_react146.default.useState(false);
-  const [workOrdersOffer, setWorkOrdersOffer] = import_react146.default.useState(NO_CONSOLE_WORK_ORDERS);
-  const [agentRecordOffered, setAgentRecordOffered] = import_react146.default.useState(false);
-  const [agentListOffered, setAgentListOffered] = import_react146.default.useState(false);
-  const [routingOffered, setRoutingOffered] = import_react146.default.useState(false);
-  const [resolvedOffered, setResolvedOffered] = import_react146.default.useState(false);
-  const [agentToolsOffered, setAgentToolsOffered] = import_react146.default.useState(false);
-  const [rosterListingSuperseded, setRosterListingSuperseded] = import_react146.default.useState({});
-  const [transportState, setTransportState] = import_react146.default.useState({
+  const [topologyQueryResult, setTopologyQueryResult] = import_react149.default.useState(null);
+  const [topologyCapabilities, setTopologyCapabilities] = import_react149.default.useState(null);
+  const [topologyOperations, setTopologyOperations] = import_react149.default.useState([]);
+  const [topologyConnectionSourceId, setTopologyConnectionSourceId] = import_react149.default.useState(null);
+  const [activeActivityPresetId, setActiveActivityPresetId] = import_react149.default.useState("");
+  const [selectedRosterMemberId, setSelectedRosterMemberId] = import_react149.default.useState("");
+  const [loading, setLoading] = import_react149.default.useState(true);
+  const [loadAttempt, retryLoad] = import_react149.default.useReducer((attempt) => attempt + 1, 0);
+  const [loadingHistory, setLoadingHistory] = import_react149.default.useState({});
+  const [error48, setError] = import_react149.default.useState(null);
+  const [actionError, setActionError] = import_react149.default.useState("");
+  const [runStopNotices, setRunStopNotices] = import_react149.default.useState({});
+  const [sideChatsOffered, setSideChatsOffered] = import_react149.default.useState(false);
+  const [sideChatNotices, setSideChatNotices] = import_react149.default.useState({});
+  const [forkingPanels, setForkingPanels] = import_react149.default.useState(() => /* @__PURE__ */ new Set());
+  const [scheduleOffer, setScheduleOffer] = import_react149.default.useState(NO_CONSOLE_SCHEDULES);
+  const [personalMcpOffered, setPersonalMcpOffered] = import_react149.default.useState(false);
+  const [inboxOffered, setInboxOffered] = import_react149.default.useState(false);
+  const [standingOffered, setStandingOffered] = import_react149.default.useState(false);
+  const [workSnapshotOffered, setWorkSnapshotOffered] = import_react149.default.useState(false);
+  const [dispositionOffered, setDispositionOffered] = import_react149.default.useState(false);
+  const [workUpdateOffered, setWorkUpdateOffered] = import_react149.default.useState(false);
+  const [workOrdersOffer, setWorkOrdersOffer] = import_react149.default.useState(NO_CONSOLE_WORK_ORDERS);
+  const [agentRecordOffered, setAgentRecordOffered] = import_react149.default.useState(false);
+  const [agentListOffered, setAgentListOffered] = import_react149.default.useState(false);
+  const [routingOffered, setRoutingOffered] = import_react149.default.useState(false);
+  const [resolvedOffered, setResolvedOffered] = import_react149.default.useState(false);
+  const [agentToolsOffered, setAgentToolsOffered] = import_react149.default.useState(false);
+  const [rosterListingSuperseded, setRosterListingSuperseded] = import_react149.default.useState({});
+  const [transportState, setTransportState] = import_react149.default.useState({
     phase: "connecting",
     stale: true,
     freshness: "unknown"
   });
-  const [transportRetry, setTransportRetry] = import_react146.default.useState(0);
-  const sidebarStorageScope = import_react146.default.useMemo(
+  const [transportRetry, setTransportRetry] = import_react149.default.useState(0);
+  const sidebarStorageScope = import_react149.default.useMemo(
     () => sidebarPreferencesScope(baseUrl, experience),
     [baseUrl, experience]
   );
-  const sidebarStorageNamespace = import_react146.default.useMemo(
+  const sidebarStorageNamespace = import_react149.default.useMemo(
     () => sidebarPreferencesNamespace(baseUrl, experience),
     [baseUrl, experience]
   );
-  const sidebarPinsStorageKey = import_react146.default.useMemo(
+  const sidebarPinsStorageKey = import_react149.default.useMemo(
     () => sidebarStorageKey(SIDEBAR_PINS_STORAGE_PREFIX, sidebarStorageNamespace),
     [sidebarStorageNamespace]
   );
-  const sidebarPreferenceScope = import_react146.default.useMemo(
+  const sidebarPreferenceScope = import_react149.default.useMemo(
     () => encodeURIComponent(persistentSendScope || sidebarStorageScope),
     [persistentSendScope, sidebarStorageScope]
   );
-  const sidebarAgentPinsStorageKey = import_react146.default.useMemo(
+  const sidebarAgentPinsStorageKey = import_react149.default.useMemo(
     () => sidebarStorageKey(SIDEBAR_AGENT_PINS_STORAGE_PREFIX, sidebarPreferenceScope),
     [sidebarPreferenceScope]
   );
   const consoleMobs = experience?.topology?.live_snapshot?.mobs;
   const primaryMobId = topologyTeamKey(experience);
-  const [capabilitiesKnown, setCapabilitiesKnown] = import_react146.default.useState(() => consoleTransport.mobAddressing?.known === true);
-  const [capabilitiesAnswered, setCapabilitiesAnswered] = import_react146.default.useState(() => consoleTransport.mobAddressing?.answered === true);
-  const [wholeRoster, setWholeRoster] = import_react146.default.useState(null);
-  const capabilitiesFailedRef = import_react146.default.useRef(false);
-  const capabilitiesRetriesRef = import_react146.default.useRef(0);
-  import_react146.default.useEffect(() => {
+  const [capabilitiesKnown, setCapabilitiesKnown] = import_react149.default.useState(() => consoleTransport.mobAddressing?.known === true);
+  const [capabilitiesAnswered, setCapabilitiesAnswered] = import_react149.default.useState(() => consoleTransport.mobAddressing?.answered === true);
+  const [wholeRoster, setWholeRoster] = import_react149.default.useState(null);
+  const capabilitiesFailedRef = import_react149.default.useRef(false);
+  const capabilitiesRetriesRef = import_react149.default.useRef(0);
+  import_react149.default.useEffect(() => {
     const addressing = consoleTransport.mobAddressing;
     setCapabilitiesKnown(addressing?.known === true);
     setCapabilitiesAnswered(addressing?.answered === true);
@@ -123317,34 +124324,34 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (!capabilitiesKnown || !addressing.known) return false;
     return !addressing.enabled || wholeRoster !== null && wholeRoster.transport === consoleTransport && wholeRoster.document === experience;
   })();
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     const addressing = consoleTransport.mobAddressing;
     if (!addressing || !persistentSendScope) return;
     const kept = readSeenMobs(browserLocalStorage(), mobIncarnationsStorageKey(persistentSendScope));
     addressing.rememberBehind(Object.entries(kept).map(([mobId, seen]) => [mobId, seen.door]));
   }, [consoleTransport, persistentSendScope]);
-  const mobOrdinalsRef = import_react146.default.useRef(null);
+  const mobOrdinalsRef = import_react149.default.useRef(null);
   if (!mobOrdinalsRef.current) mobOrdinalsRef.current = /* @__PURE__ */ new Map();
   const mobOrdinals = mobOrdinalsRef.current;
-  const mobTree = import_react146.default.useMemo(
+  const mobTree = import_react149.default.useMemo(
     () => consoleMobTree(consoleMobs, primaryMobId, {
       creatorName: mobCreatorNamer(agents, nestedMobIds(consoleMobs, primaryMobId)),
       ordinals: mobOrdinals
     }),
     [agents, consoleMobs, mobOrdinals, primaryMobId]
   );
-  const mobTreeRef = import_react146.default.useRef(mobTree);
+  const mobTreeRef = import_react149.default.useRef(mobTree);
   mobTreeRef.current = mobTree;
   const launchMobNode = mobTree.find((mob) => mob.mobId === primaryMobId);
   const launchMobName = launchMobNode ? mobFullName(launchMobNode) : null;
-  const mobViewStorageKey = import_react146.default.useMemo(
+  const mobViewStorageKey = import_react149.default.useMemo(
     () => sidebarStorageKey(MOB_VIEW_STORAGE_PREFIX, sidebarPreferenceScope),
     [sidebarPreferenceScope]
   );
-  const [storedMob, setStoredMob] = import_react146.default.useState(
+  const [storedMob, setStoredMob] = import_react149.default.useState(
     () => ({ key: mobViewStorageKey, mobId: readConsoleMobView(browserLocalStorage(), mobViewStorageKey) })
   );
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     const read2 = () => setStoredMob({ key: mobViewStorageKey, mobId: readConsoleMobView(browserLocalStorage(), mobViewStorageKey) });
     read2();
     if (typeof window === "undefined") return void 0;
@@ -123354,34 +124361,34 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
   }, [mobViewStorageKey]);
-  const chooseMob = import_react146.default.useCallback((mobId) => {
+  const chooseMob = import_react149.default.useCallback((mobId) => {
     writeConsoleMobView(browserLocalStorage(), mobViewStorageKey, mobId);
     setStoredMob({ key: mobViewStorageKey, mobId });
   }, [mobViewStorageKey]);
   const storedMobChoice = storedMob.key === mobViewStorageKey ? storedMob.mobId : null;
   const mobListLoaded = experience?.topology?.live_snapshot != null && rosterIsWhole;
-  const mobChoice = import_react146.default.useMemo(
+  const mobChoice = import_react149.default.useMemo(
     () => resolveConsoleMobChoice(mobTree, storedMobChoice, mobListLoaded),
     [mobListLoaded, mobTree, storedMobChoice]
   );
   const dropStoredMobChoice = mobChoice.drop;
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     if (dropStoredMobChoice) chooseMob(null);
   }, [chooseMob, dropStoredMobChoice]);
   const chosenMobIds = mobChoice.mobIds;
   const chosenMobId = mobChoice.mobId;
-  const sidebarSectionNamespace = import_react146.default.useMemo(() => {
+  const sidebarSectionNamespace = import_react149.default.useMemo(() => {
     if (!persistentSendScope) return sidebarStorageNamespace;
     const own9 = [persistentSendScope, sidebarAgentListConfigIdentity(experience)].map((part2) => encodeURIComponent(part2)).join(":");
     adoptSharedSectionPreferences(browserLocalStorage(), sidebarStorageNamespace, own9);
     return own9;
   }, [experience, persistentSendScope, sidebarStorageNamespace]);
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     pruneStaleSidebarStorage(browserLocalStorage(), sidebarStorageScope, sidebarStorageNamespace);
     if (persistentSendScope) pruneStaleSidebarStorage(browserLocalStorage(), persistentSendScope, sidebarSectionNamespace);
   }, [persistentSendScope, sidebarSectionNamespace, sidebarStorageScope, sidebarStorageNamespace]);
   const browserPreferenceScope = experience ? sidebarPreferenceScope : null;
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     if (browserPreferenceScope && !listedGateway) rememberPreferenceScope(browserLocalStorage(), browserPreferenceScope);
   }, [browserPreferenceScope, listedGateway]);
   const configuredTheme = normalizeConsoleTheme(experience?.console_config?.appearance?.default_theme) ?? void 0;
@@ -123391,13 +124398,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     pageDisplay ? pageDisplay.configured : { theme: configuredTheme, variant: configuredVariant },
     pageDisplay ? pageDisplay.scope : browserPreferenceScope
   );
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     if (!listedGateway) gatewayRef.current.onDisplay({ scope: browserPreferenceScope, configured: { theme: configuredTheme, variant: configuredVariant } });
   }, [listedGateway, browserPreferenceScope, configuredTheme, configuredVariant]);
   const theme = display.settings.theme;
   const variant = display.settings.variant;
   const railVisible = experience?.console_config?.rail?.visible !== false;
-  const workspaceId = import_react146.default.useId();
+  const workspaceId = import_react149.default.useId();
   const layout = useWorkbenchLayout(
     browserPreferenceScope,
     experience?.console_config?.layout?.sidebar_collapsed === true,
@@ -123405,11 +124412,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     railVisible
   );
   const { sidebarCollapsed, railCollapsed } = layout;
-  const defaultPinnedAgentIdsKey = import_react146.default.useMemo(
+  const defaultPinnedAgentIdsKey = import_react149.default.useMemo(
     () => JSON.stringify(experience?.console_config?.agent_list?.default_pinned_agent_ids || []),
     [experience?.console_config?.agent_list?.default_pinned_agent_ids]
   );
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     setPinnedAgentIds(readSidebarPins(
       browserLocalStorage(),
       sidebarAgentPinsStorageKey,
@@ -123417,7 +124424,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       experience?.console_config?.agent_list?.default_pinned_agent_ids || []
     ));
   }, [defaultPinnedAgentIdsKey, experience?.console_config?.agent_list, sidebarAgentPinsStorageKey, sidebarPinsStorageKey]);
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     const onStorage = (event) => {
       if (event.key !== sidebarAgentPinsStorageKey) return;
       const stored = readSidebarStringSet(browserLocalStorage(), sidebarAgentPinsStorageKey);
@@ -123426,9 +124433,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     window.addEventListener("storage", onStorage);
     return () => window.removeEventListener("storage", onStorage);
   }, [sidebarAgentPinsStorageKey]);
-  const pinnedAgentIdsRef = import_react146.default.useRef(pinnedAgentIds);
+  const pinnedAgentIdsRef = import_react149.default.useRef(pinnedAgentIds);
   pinnedAgentIdsRef.current = pinnedAgentIds;
-  const togglePinnedAgent = import_react146.default.useCallback((agent, renderedFamilyPinIds) => {
+  const togglePinnedAgent = import_react149.default.useCallback((agent, renderedFamilyPinIds) => {
     const pinId = sidebarAgentPinId2(agent);
     const next = new Set(readSidebarStringSet(browserLocalStorage(), sidebarAgentPinsStorageKey) ?? pinnedAgentIdsRef.current);
     const familyPinIds = renderedFamilyPinIds && renderedFamilyPinIds.size > 0 ? renderedFamilyPinIds : sidebarPinnedFamilyPinIds(agent, agents);
@@ -123445,12 +124452,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     );
     setPinnedAgentIds(next);
   }, [agents, sidebarAgentPinsStorageKey]);
-  const [, setRenderTick] = import_react146.default.useState(0);
-  const liveFramesRef = import_react146.default.useRef([]);
-  const [liveFrames, setLiveFrames] = import_react146.default.useState([]);
-  const renderScheduledRef = import_react146.default.useRef(null);
-  const liveFramesDirtyRef = import_react146.default.useRef(false);
-  const flushScheduledRender = import_react146.default.useCallback((transition = false) => {
+  const [, setRenderTick] = import_react149.default.useState(0);
+  const liveFramesRef = import_react149.default.useRef([]);
+  const [liveFrames, setLiveFrames] = import_react149.default.useState([]);
+  const renderScheduledRef = import_react149.default.useRef(null);
+  const liveFramesDirtyRef = import_react149.default.useRef(false);
+  const flushScheduledRender = import_react149.default.useCallback((transition = false) => {
     renderScheduledRef.current = null;
     countRender("LiveRenderFlush");
     const commit = () => {
@@ -123460,10 +124467,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
       setRenderTick((n2) => n2 + 1);
     };
-    if (transition) import_react146.default.startTransition(commit);
+    if (transition) import_react149.default.startTransition(commit);
     else commit();
   }, []);
-  const onScheduledFrame = import_react146.default.useCallback(() => {
+  const onScheduledFrame = import_react149.default.useCallback(() => {
     const pending = renderScheduledRef.current;
     if (!pending || pending.kind !== "raf") return;
     pending.frames += 1;
@@ -123473,14 +124480,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     flushScheduledRender(pending.paced);
   }, [flushScheduledRender]);
-  const cancelScheduledRender = import_react146.default.useCallback(() => {
+  const cancelScheduledRender = import_react149.default.useCallback(() => {
     const pending = renderScheduledRef.current;
     if (!pending || typeof window === "undefined") return;
     if (pending.kind === "raf") window.cancelAnimationFrame(pending.id);
     else window.clearTimeout(pending.id);
     renderScheduledRef.current = null;
   }, []);
-  const forceRender = import_react146.default.useCallback((cause = "frame") => {
+  const forceRender = import_react149.default.useCallback((cause = "frame") => {
     const pending = renderScheduledRef.current;
     if (cause === "now") {
       cancelScheduledRender();
@@ -123508,7 +124515,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       frames: 0
     };
   }, [cancelScheduledRender, flushScheduledRender, onScheduledFrame]);
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     if (typeof document === "undefined") return;
     const onVisibilityChange = () => {
       if (document.visibilityState !== "visible") return;
@@ -123522,14 +124529,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       cancelScheduledRender();
     };
   }, [cancelScheduledRender, flushScheduledRender]);
-  const stagedAttachmentsRef = import_react146.default.useRef(stagedAttachmentsByIdentity);
-  import_react146.default.useEffect(() => {
+  const stagedAttachmentsRef = import_react149.default.useRef(stagedAttachmentsByIdentity);
+  import_react149.default.useEffect(() => {
     stagedAttachmentsRef.current = stagedAttachmentsByIdentity;
   }, [stagedAttachmentsByIdentity]);
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     callerHandlersRef.current.registerStagedAttachments(() => stagedAttachmentsRef.current);
   }, []);
-  import_react146.default.useEffect(
+  import_react149.default.useEffect(
     () => () => {
       for (const items of Object.values(stagedAttachmentsRef.current)) {
         items.forEach((item) => URL.revokeObjectURL(item.previewUrl));
@@ -123537,10 +124544,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     },
     []
   );
-  function setStagedAttachmentsForIdentity(identity, action) {
+  function setStagedAttachmentsForIdentity(identity, action2) {
     setStagedAttachmentsByIdentity((current) => {
       const previous3 = current[identity] ?? [];
-      const next = typeof action === "function" ? action(previous3) : action;
+      const next = typeof action2 === "function" ? action2(previous3) : action2;
       const updated = { ...current };
       if (next.length > 0) updated[identity] = next;
       else delete updated[identity];
@@ -123590,9 +124597,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   }
   function runtimeScopedPanel(kind, render) {
     const title = kind === "memory" ? "Memory" : "WorkGraph";
-    if (emptyPanelRegistry) return /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(PanelShell, { className: "runtime-panel-empty", children: [
-      /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(PanelHeader, { title }),
-      /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+    if (emptyPanelRegistry) return /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)(PanelShell, { className: "runtime-panel-empty", children: [
+      /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(PanelHeader, { title }),
+      /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
         EmptyState,
         {
           kind: "not-configured",
@@ -123603,9 +124610,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       )
     ] });
     const runtimes = experience?.panel_runtimes;
-    if (!runtimes) return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(import_react146.default.Fragment, { children: render(null) }, teamVisit);
+    if (!runtimes) return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(import_react149.default.Fragment, { children: render(null) }, teamVisit);
     const loaded2 = (kind === "memory" ? memoryDataRuntimeKey : workGraphDataRuntimeKey) === panelRuntimeKey;
-    return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
       TeamPanel,
       {
         name: "".concat(kind === "memory" ? "Memory" : "Work Graph", " team"),
@@ -123615,9 +124622,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           ...runtimes.map((runtime) => ({ value: runtime.key, label: runtime.label }))
         ],
         onChange: (key) => setPanelRuntimeSelection({ scope: persistentSendScope, key }),
-        children: (picker) => /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("div", { className: "runtime-scoped-panel", children: loaded2 ? render(picker) : /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(PanelShell, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(PanelHeader, { className: kind === "workgraph" ? "workgraph__head" : void 0, title, scope: picker }),
-          /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(LoadingState, { label: "Loading ".concat(kind === "memory" ? "memory" : "work graph"), rows: 5 })
+        children: (picker) => /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("div", { className: "runtime-scoped-panel", children: loaded2 ? render(picker) : /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)(PanelShell, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(PanelHeader, { className: kind === "workgraph" ? "workgraph__head" : void 0, title, scope: picker }),
+          /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(LoadingState, { label: "Loading ".concat(kind === "memory" ? "memory" : "work graph"), rows: 5 })
         ] }) }, "".concat(kind, ":").concat(teamVisit))
       }
     );
@@ -123648,12 +124655,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       launchDoor: true
     })).result;
   }
-  const identityLogRef = import_react146.default.useRef({});
-  const historyForLogs = import_react146.default.useCallback((includeDeltas) => historyFramesOf(identityLogRef.current, includeDeltas), []);
-  const timelineFetchInFlightRef = import_react146.default.useRef(
+  const identityLogRef = import_react149.default.useRef({});
+  const historyForLogs = import_react149.default.useCallback((includeDeltas) => historyFramesOf(identityLogRef.current, includeDeltas), []);
+  const timelineFetchInFlightRef = import_react149.default.useRef(
     {}
   );
-  const optimisticUserByPanelKeyRef = import_react146.default.useRef({});
+  const optimisticUserByPanelKeyRef = import_react149.default.useRef({});
   function getOrCreateLog(identity) {
     let log = identityLogRef.current[identity];
     if (!log) {
@@ -124038,7 +125045,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
     };
   }
-  const loadDayHistoryRef = import_react146.default.useRef(() => Promise.resolve(false));
+  const loadDayHistoryRef = import_react149.default.useRef(() => Promise.resolve(false));
   loadDayHistoryRef.current = async (identity) => {
     const normalized = identity.trim();
     if (!normalized || identityHeldBack(normalized)) return false;
@@ -124050,13 +125057,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (!page.available) return "unavailable";
     return page.exhausted === false ? "limited" : true;
   };
-  const loadDayHistory = import_react146.default.useCallback((identity) => timelineScopeRef.current?.owner === consoleController ? loadDayHistoryRef.current(identity) : Promise.resolve(false), [consoleController]);
+  const loadDayHistory = import_react149.default.useCallback((identity) => timelineScopeRef.current?.owner === consoleController ? loadDayHistoryRef.current(identity) : Promise.resolve(false), [consoleController]);
   function getSortedFrames(identity) {
     const log = identityLogRef.current[identity];
     if (!log) return [];
     return sortedEvents(log);
   }
-  const derivedTranscriptRef = import_react146.default.useRef({});
+  const derivedTranscriptRef = import_react149.default.useRef({});
   function derivedTranscriptFor(identity, panelId, agent) {
     const log = getOrCreateLog(identity);
     const cached2 = derivedTranscriptRef.current[identity];
@@ -124089,7 +125096,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     derivedTranscriptRef.current[identity] = next;
     return next;
   }
-  const panelPhaseRef = import_react146.default.useRef(/* @__PURE__ */ new WeakMap());
+  const panelPhaseRef = import_react149.default.useRef(/* @__PURE__ */ new WeakMap());
   function panelPhaseFor(log, sortedFrames, inputs) {
     if (inputs.hasLocalPhase) return inputs.localPhase ?? null;
     const cached2 = panelPhaseRef.current.get(log);
@@ -124121,11 +125128,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     liveFramesDirtyRef.current = true;
     forceRender(cause);
   }
-  const sendControllerRef = import_react146.default.useRef(consoleController);
+  const sendControllerRef = import_react149.default.useRef(consoleController);
   sendControllerRef.current = consoleController;
-  const transientSendScope = import_react146.default.useMemo(() => "transient:".concat(createIdempotencyKey()), [consoleController]);
+  const transientSendScope = import_react149.default.useMemo(() => "transient:".concat(createIdempotencyKey()), [consoleController]);
   const sendScope = persistentSendScope || "".concat(transientSendScope, ":").concat(baseUrl);
-  const [composerTabId] = import_react146.default.useState(() => {
+  const [composerTabId] = import_react149.default.useState(() => {
     try {
       return consoleComposerTabId(window.sessionStorage, createIdempotencyKey);
     } catch {
@@ -124133,18 +125140,18 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
   });
   const composerIdFor = (panelKey) => JSON.stringify([composerTabId, panelKey]);
-  const sendScopeRef = import_react146.default.useRef(sendScope);
-  const persistentSendScopeRef = import_react146.default.useRef(persistentSendScope);
-  const pendingStackRef = import_react146.default.useRef({});
-  const pendingQuoteEditsRef = import_react146.default.useRef(/* @__PURE__ */ new Set());
-  const autoDrainRequestedRef = import_react146.default.useRef(/* @__PURE__ */ new Map());
-  const sendRetryEpochRef = import_react146.default.useRef(0);
-  const pendingStorageErrorRef = import_react146.default.useRef({});
-  const queueStorageBannerRef = import_react146.default.useRef(null);
-  const [contextDrafts, setContextDrafts] = import_react146.default.useState({});
-  const [submittedFrames, setSubmittedFrames] = import_react146.default.useState({});
-  const loadedComposerDraftsRef = import_react146.default.useRef({});
-  const forgottenPanelKeysRef = import_react146.default.useRef(/* @__PURE__ */ new Set());
+  const sendScopeRef = import_react149.default.useRef(sendScope);
+  const persistentSendScopeRef = import_react149.default.useRef(persistentSendScope);
+  const pendingStackRef = import_react149.default.useRef({});
+  const pendingQuoteEditsRef = import_react149.default.useRef(/* @__PURE__ */ new Set());
+  const autoDrainRequestedRef = import_react149.default.useRef(/* @__PURE__ */ new Map());
+  const sendRetryEpochRef = import_react149.default.useRef(0);
+  const pendingStorageErrorRef = import_react149.default.useRef({});
+  const queueStorageBannerRef = import_react149.default.useRef(null);
+  const [contextDrafts, setContextDrafts] = import_react149.default.useState({});
+  const [submittedFrames, setSubmittedFrames] = import_react149.default.useState({});
+  const loadedComposerDraftsRef = import_react149.default.useRef({});
+  const forgottenPanelKeysRef = import_react149.default.useRef(/* @__PURE__ */ new Set());
   function storedComposerDraft(identity, panelKey) {
     const namespace = persistentSendScopeRef.current;
     const key = "".concat(sendScopeRef.current, ":").concat(composerIdFor(panelKey));
@@ -124190,7 +125197,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     optimisticUserByPanelKeyRef.current = {};
   }
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     setDraftByKey({});
     setContextDrafts({});
     setSubmittedFrames({});
@@ -124199,7 +125206,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     setDeliveredNotices({});
   }, [sendScope]);
   persistentSendScopeRef.current = persistentSendScope;
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     callerHandlersRef.current.onStorageScope(persistentSendScope);
     if (!persistentSendScope) return;
     const carried = callerHandlersRef.current.takeCarriedAttachments(persistentSendScope);
@@ -124215,7 +125222,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     setStagedAttachmentsByIdentity((current) => ({ ...restored, ...current }));
   }, [persistentSendScope]);
-  const hostOnlyQueueNamespaceRef = import_react146.default.useRef(null);
+  const hostOnlyQueueNamespaceRef = import_react149.default.useRef(null);
   hostOnlyQueueNamespaceRef.current = serverStorageScope && hostStorageNamespace ? hostStorageNamespace : null;
   const scopedDraftKey = (panelKey) => "".concat(sendScopeRef.current, ":").concat(panelKey);
   function loadPendingStack(identity) {
@@ -124289,7 +125296,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       return false;
     });
   }
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     const onStorage = (event) => {
       const namespace = persistentSendScopeRef.current;
       if (!namespace) return;
@@ -124313,7 +125320,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       window.removeEventListener("online", onRetryOpportunity);
     };
   }, []);
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     const timer3 = window.setInterval(() => {
       let changed = false;
       for (const [identity, items] of Object.entries(pendingStackRef.current)) {
@@ -124327,30 +125334,30 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }, 15e3);
     return () => window.clearInterval(timer3);
   }, []);
-  const identityBusyRef = import_react146.default.useRef({});
-  const identityLifecycleRef = import_react146.default.useRef({});
+  const identityBusyRef = import_react149.default.useRef({});
+  const identityLifecycleRef = import_react149.default.useRef({});
   const isIdentityBusy = (identity) => identityBusyRef.current[identity] === true;
-  const phaseRef = import_react146.default.useRef({});
-  const phaseValueByKey = import_react146.default.useRef({});
-  const phaseSinceByKey = import_react146.default.useRef({});
-  const phaseTimerByKey = import_react146.default.useRef({});
-  const refreshTimersRef = import_react146.default.useRef({});
-  const experienceLoadInFlightRef = import_react146.default.useRef(
+  const phaseRef = import_react149.default.useRef({});
+  const phaseValueByKey = import_react149.default.useRef({});
+  const phaseSinceByKey = import_react149.default.useRef({});
+  const phaseTimerByKey = import_react149.default.useRef({});
+  const refreshTimersRef = import_react149.default.useRef({});
+  const experienceLoadInFlightRef = import_react149.default.useRef(
     null
   );
-  const experienceLoadGenerationRef = import_react146.default.useRef(-1);
-  const agentsRef = import_react146.default.useRef([]);
-  const identityAliasesRef = import_react146.default.useRef(/* @__PURE__ */ new Map());
-  import_react146.default.useEffect(() => {
+  const experienceLoadGenerationRef = import_react149.default.useRef(-1);
+  const agentsRef = import_react149.default.useRef([]);
+  const identityAliasesRef = import_react149.default.useRef(/* @__PURE__ */ new Map());
+  import_react149.default.useEffect(() => {
     agentsRef.current = agents;
     identityAliasesRef.current = buildConsoleIdentityAliasMap(agents);
   }, [agents]);
-  const initialTargetOpened = import_react146.default.useRef(false);
-  const dockLayoutHydrated = import_react146.default.useRef(false);
-  const dockLayoutRestored = import_react146.default.useRef(false);
-  const restoredPanelsAwaitingRosterRef = import_react146.default.useRef(/* @__PURE__ */ new Map());
-  const dockLayoutRestoring = import_react146.default.useRef(false);
-  const dockLayoutWritten = import_react146.default.useRef(null);
+  const initialTargetOpened = import_react149.default.useRef(false);
+  const dockLayoutHydrated = import_react149.default.useRef(false);
+  const dockLayoutRestored = import_react149.default.useRef(false);
+  const restoredPanelsAwaitingRosterRef = import_react149.default.useRef(/* @__PURE__ */ new Map());
+  const dockLayoutRestoring = import_react149.default.useRef(false);
+  const dockLayoutWritten = import_react149.default.useRef(null);
   const dock = useConsoleDockController({
     createPanelState: ({ target: target2 }) => ({
       id: createConsoleId("panel"),
@@ -124358,16 +125365,16 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       mode: "console"
     })
   });
-  const [maximizedPane, setMaximizedPane] = import_react146.default.useState(null);
+  const [maximizedPane, setMaximizedPane] = import_react149.default.useState(null);
   const maximized = maximizedPane !== null && maximizedPane === dock.viewState.focusedPanelId;
-  import_react146.default.useLayoutEffect(() => {
+  import_react149.default.useLayoutEffect(() => {
     if (maximizedPane && !maximized) setMaximizedPane(null);
   }, [maximizedPane, maximized]);
-  const currentDockLayoutStorageKey = import_react146.default.useMemo(
+  const currentDockLayoutStorageKey = import_react149.default.useMemo(
     () => dockLayoutStorageKey(sendScope),
     [sendScope]
   );
-  import_react146.default.useLayoutEffect(() => {
+  import_react149.default.useLayoutEffect(() => {
     if (!experience || dockLayoutHydrated.current) return;
     dockLayoutHydrated.current = true;
     try {
@@ -124390,7 +125397,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     } catch {
     }
   }, [currentDockLayoutStorageKey, experience]);
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     if (!experience || !dockLayoutHydrated.current) return;
     if (dockLayoutRestoring.current) {
       dockLayoutRestoring.current = false;
@@ -124501,7 +125508,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         return false;
     }
   }
-  const dockRef = import_react146.default.useRef(dock);
+  const dockRef = import_react149.default.useRef(dock);
   dockRef.current = dock;
   function updatePhaseForIdentity(identity, frame2) {
     if (frame2.sourceKind === "session_history" || frame2.event === "assistant_history_snapshot" || frame2.event === "frame_updated") {
@@ -124563,7 +125570,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     return changed;
   }
-  const settleIdleIdentitiesRef = import_react146.default.useRef(() => {
+  const settleIdleIdentitiesRef = import_react149.default.useRef(() => {
   });
   function settleIdleIdentities(agents2, logVersionsAtRequest) {
     let changed = false;
@@ -124610,7 +125617,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (changed) forceRender();
   }
   settleIdleIdentitiesRef.current = settleIdleIdentities;
-  const loadExperience = import_react146.default.useCallback(() => {
+  const loadExperience = import_react149.default.useCallback(() => {
     if (experienceLoadInFlightRef.current && experienceLoadGenerationRef.current === lifetimeRef.current.generation) {
       return experienceLoadInFlightRef.current;
     }
@@ -124673,7 +125680,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     experienceLoadGenerationRef.current = lifetimeRef.current.generation;
     return request;
   }, [consoleTransport, instanceCaller, adoptCaller]);
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     let mounted = true;
     setLoading(true);
     setError(null);
@@ -124686,7 +125693,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       mounted = false;
     };
   }, [loadExperience, loadAttempt]);
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     if (!error48) return;
     const retry = () => {
       void loadExperience().catch(() => {
@@ -124695,17 +125702,17 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     window.addEventListener("online", retry);
     return () => window.removeEventListener("online", retry);
   }, [error48, loadExperience]);
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     const timer3 = window.setInterval(() => {
       void loadExperience().catch(() => {
       });
     }, 15e3);
     return () => window.clearInterval(timer3);
   }, [loadExperience]);
-  const readListedGatewayAgain = import_react146.default.useCallback(() => {
+  const readListedGatewayAgain = import_react149.default.useCallback(() => {
     void loadExperience().catch((e) => setError({ message: errorMessage(e), status: httpStatusCode(e) }));
   }, [loadExperience]);
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     if (!listedGateway || !error48) return void 0;
     const retry = () => {
       if (document.visibilityState !== "hidden") readListedGatewayAgain();
@@ -124713,8 +125720,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     window.addEventListener("focus", retry);
     return () => window.removeEventListener("focus", retry);
   }, [listedGateway, error48, readListedGatewayAgain]);
-  const [mobAddressingEpoch, setMobAddressingEpoch] = import_react146.default.useState(0);
-  import_react146.default.useEffect(() => {
+  const [mobAddressingEpoch, setMobAddressingEpoch] = import_react149.default.useState(0);
+  import_react149.default.useEffect(() => {
     const awaiting = restoredPanelsAwaitingRosterRef.current;
     if (awaiting.size === 0 || !rosterIsWhole) return;
     const addressing = consoleTransport.mobAddressing;
@@ -124741,7 +125748,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       return changed ? { ...current, panels } : current;
     });
   }, [agents, consoleTransport, rosterIsWhole]);
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     const addressing = consoleTransport.mobAddressing;
     if (!addressing) return void 0;
     let active = true;
@@ -124756,14 +125763,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       stop();
     };
   }, [consoleTransport, loadExperience]);
-  const mobDoorsKey = import_react146.default.useMemo(() => {
+  const mobDoorsKey = import_react149.default.useMemo(() => {
     const table4 = consoleTransport.mobAddressing?.table;
     if (!table4) return "";
     return [...table4.doors].filter(([mob, door]) => door !== null || table4.notLoaded.has(mob)).map(([mob, door]) => "".concat(mob, ">").concat(door ?? "").concat(table4.notLoaded.has(mob) ? "!" : "")).join("|");
   }, [consoleTransport, experience, mobAddressingEpoch]);
-  const [wakingMobIds, setWakingMobIds] = import_react146.default.useState(() => /* @__PURE__ */ new Set());
-  const openingMobIdsRef = import_react146.default.useRef(/* @__PURE__ */ new Set());
-  const openMob = import_react146.default.useCallback((mobId) => {
+  const [wakingMobIds, setWakingMobIds] = import_react149.default.useState(() => /* @__PURE__ */ new Set());
+  const openingMobIdsRef = import_react149.default.useRef(/* @__PURE__ */ new Set());
+  const openMob = import_react149.default.useCallback((mobId) => {
     const open = consoleTransport.openMob;
     if (!open || openingMobIdsRef.current.has(mobId)) return;
     const opening = openingMobIdsRef.current;
@@ -124789,8 +125796,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       });
     });
   }, [consoleTransport, loadExperience]);
-  const seenMobsRef = import_react146.default.useRef(null);
-  import_react146.default.useEffect(() => {
+  const seenMobsRef = import_react149.default.useRef(null);
+  import_react149.default.useEffect(() => {
     const addressing = consoleTransport.mobAddressing;
     const listed2 = addressing?.enabled ? addressing.listedMobs : null;
     if (!addressing || !listed2) return;
@@ -124845,13 +125852,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     return () => window.clearTimeout(timer3);
   }, [consoleTransport, experience, persistentSendScope]);
   const hasMobControlSurface = experience?.runtime_id !== SHARED_CONSOLE_RUNTIME_ID;
-  const frontendReadOnly = import_react146.default.useMemo(() => resolveConsoleReadOnlyOverride(), []);
+  const frontendReadOnly = import_react149.default.useMemo(() => resolveConsoleReadOnlyOverride(), []);
   const accessEnforcing = experience?.access?.enabled === true;
   const consoleReadOnly = frontendReadOnly || experience?.console_policy?.read_only === true || !accessEnforcing && experience?.runtime_capabilities?.can_send_messages === false;
-  const consoleReadOnlyRef = import_react146.default.useRef(false);
+  const consoleReadOnlyRef = import_react149.default.useRef(false);
   consoleReadOnlyRef.current = consoleReadOnly;
   const canSpawnMembers = experience?.runtime_capabilities?.can_spawn_members === true;
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     if (!canSpawnMembers) setSideChatsOffered(false);
     let active = true;
     void Promise.resolve().then(() => consoleTransport.capabilities()).then((capabilities) => {
@@ -124865,6 +125872,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       setWorkOrdersOffer(consoleWorkOrdersOffer(capabilities));
       setStandingOffered(capabilities.featureCapabilities?.includes("mob_standing") === true && capabilities.methods.includes("meta/mobs/standing"));
       setWorkSnapshotOffered(capabilities.methods.includes(consoleCommandMethod2(CONSOLE_COMMAND_NAMES2.workgraphSnapshot)));
+      setDispositionOffered(capabilities.methods.includes(consoleCommandMethod2(CONSOLE_COMMAND_NAMES2.workgraphDispose)));
+      setWorkUpdateOffered(capabilities.methods.includes(consoleCommandMethod2(CONSOLE_COMMAND_NAMES2.workgraphUpdate)));
       setAgentRecordOffered(
         capabilities.methods.includes(consoleCommandMethod2(CONSOLE_COMMAND_NAMES2.getAgentRecord))
       );
@@ -124886,6 +125895,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       setWorkOrdersOffer(NO_CONSOLE_WORK_ORDERS);
       setStandingOffered(false);
       setWorkSnapshotOffered(false);
+      setDispositionOffered(false);
+      setWorkUpdateOffered(false);
       setAgentRecordOffered(false);
       setAgentListOffered(false);
       setRoutingOffered(false);
@@ -124896,7 +125907,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       active = false;
     };
   }, [consoleTransport, canSpawnMembers, sendScope]);
-  const workSample = import_react146.default.useRef(null);
+  const workSample = import_react149.default.useRef(null);
   function workMember(name2) {
     if (experience?.panel_runtimes?.length || memberDoorForRequest(name2).mobId !== null || memberHeldBackForRequest(name2)) return;
     const agent = agents.find((row) => (row.identity || row.member_id || row.agent_id) === name2);
@@ -124951,7 +125962,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
   });
   const refreshPendingIdentityRequests = identityChanges?.refreshPending;
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     void refreshPendingIdentityRequests?.();
   }, [experience, refreshPendingIdentityRequests]);
   async function loadAgentRecord(name2) {
@@ -125000,7 +126011,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   }
   const pendingIdentityRequests = identityChanges?.pending;
   const withdrawIdentityRequest = identityChanges?.withdraw;
-  const ownIdentityDecisions = import_react146.default.useMemo(() => {
+  const ownIdentityDecisions = import_react149.default.useMemo(() => {
     if (!pendingIdentityRequests?.length || !withdrawIdentityRequest) return void 0;
     const requests = new Map(pendingIdentityRequests.map((entry) => [entry.decisionId, entry.requestId]));
     return {
@@ -125021,25 +126032,25 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     };
   }, [pendingIdentityRequests, withdrawIdentityRequest]);
   const resendUncertain = experience?.send_dedupe?.durable === true;
-  const resendUncertainRef = import_react146.default.useRef(false);
+  const resendUncertainRef = import_react149.default.useRef(false);
   resendUncertainRef.current = resendUncertain;
-  const [approvalSnapshot, setApprovalSnapshot] = import_react146.default.useState();
-  const [selectedApprovalId, setSelectedApprovalId] = import_react146.default.useState();
-  const [approvalOpens, setApprovalOpens] = import_react146.default.useState(0);
-  const approvalResourceRef = import_react146.default.useRef(null);
+  const [approvalSnapshot, setApprovalSnapshot] = import_react149.default.useState();
+  const [selectedApprovalId, setSelectedApprovalId] = import_react149.default.useState();
+  const [approvalOpens, setApprovalOpens] = import_react149.default.useState(0);
+  const approvalResourceRef = import_react149.default.useRef(null);
   const approvalScope = "".concat(sendScope, ":").concat(experience?.runtime_id || "loading");
   const approvalsDecidable = caller === void 0 ? void 0 : caller?.actorKind === "person";
   const signInToDecide = Boolean(caller) && caller?.actorKind !== "person";
-  const approvalViewer = import_react146.default.useMemo(
+  const approvalViewer = import_react149.default.useMemo(
     () => caller ? { decides: caller.actorKind === "person", approverIds: caller.approverIds } : void 0,
     [caller]
   );
   const workGraphClaimant = caller && caller.actorKind !== "anonymous" ? caller.principal : void 0;
   const workGraphAdmin = caller?.canAdminister === true;
   const workOrdersShown = workOrdersOffer.panel;
-  const [workOrderTeamKey, setWorkOrderTeamKey] = import_react146.default.useState(null);
-  const [workOrderTeamAct, setWorkOrderTeamAct] = import_react146.default.useState(null);
-  const [workOrderTeamWaking, setWorkOrderTeamWaking] = import_react146.default.useState(null);
+  const [workOrderTeamKey, setWorkOrderTeamKey] = import_react149.default.useState(null);
+  const [workOrderTeamAct, setWorkOrderTeamAct] = import_react149.default.useState(null);
+  const [workOrderTeamWaking, setWorkOrderTeamWaking] = import_react149.default.useState(null);
   const workOrderTeamList = workOrderTeams({
     runtimes: experience?.panel_runtimes,
     addressing: consoleTransport.mobAddressing?.enabled === true,
@@ -125067,12 +126078,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
   };
   const workOrderTeamActHolds = workOrderTeam?.key === workOrderTeamAct;
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     if (workOrderTeamActHolds) return;
     setWorkOrderTeamAct(null);
     setWorkOrderTeamWaking(null);
   }, [workOrderTeamActHolds, workOrderTeamAct]);
-  const workOrderWakeListsAsked = import_react146.default.useRef(null);
+  const workOrderWakeListsAsked = import_react149.default.useRef(null);
   const workOrderWakeAnswered = (waking, answered) => {
     const ended = () => setWorkOrderTeamWaking(null);
     if (!answered) return ended();
@@ -125082,10 +126093,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }, () => {
     })).then(ended, ended);
   };
-  const forgetWorkOrderTeamChoice = import_react146.default.useCallback(() => {
+  const forgetWorkOrderTeamChoice = import_react149.default.useCallback(() => {
     setWorkOrderTeamKey(null);
   }, []);
-  const workOrderKeys = import_react146.default.useRef({ principal: void 0, byTeam: /* @__PURE__ */ new Map(), titlesByTeam: /* @__PURE__ */ new Map() });
+  const workOrderKeys = import_react149.default.useRef({ principal: void 0, byTeam: /* @__PURE__ */ new Map(), titlesByTeam: /* @__PURE__ */ new Map() });
   if (workOrderKeys.current.principal !== workGraphClaimant) {
     workOrderKeys.current = { principal: workGraphClaimant, byTeam: /* @__PURE__ */ new Map(), titlesByTeam: /* @__PURE__ */ new Map() };
   }
@@ -125105,15 +126116,15 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     return titles;
   };
-  const signOutOfConsole = import_react146.default.useCallback(() => callerHandlersRef.current.onSignOut(), []);
+  const signOutOfConsole = import_react149.default.useCallback(() => callerHandlersRef.current.onSignOut(), []);
   const signOutHref = experience?.console_config?.sign_out?.href;
   const signOutMethod = experience?.console_config?.sign_out?.method === "post" ? "post" : "get";
-  const identityChip = import_react146.default.useMemo(() => caller ? {
+  const identityChip = import_react149.default.useMemo(() => caller ? {
     ...consoleCallerWords(caller),
     ...personalMcpOffered && !listedGateway && !consoleReadOnly && !transport && caller.actorKind === "person" && caller.callerScope ? { personalMcp: { baseUrl, callerScope: caller.callerScope } } : {},
     ...signOutHref ? { signOut: { href: signOutHref, method: signOutMethod }, onSignOut: signOutOfConsole } : {}
   } : void 0, [caller, signOutHref, signOutMethod, signOutOfConsole, personalMcpOffered, listedGateway, consoleReadOnly, transport, baseUrl]);
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     setApprovalSnapshot(void 0);
     setSelectedApprovalId(void 0);
     if (!experience || !hasMobControlSurface || approvalsDecidable === void 0) return;
@@ -125153,13 +126164,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     };
   }, [approvalScope, Boolean(experience), hasMobControlSurface, consoleReadOnly, approvalsDecidable, signInToDecide, consoleController]);
   const listedApprovals = approvalSnapshot?.owner === consoleController && approvalSnapshot.snapshot.scopeKey === approvalScope ? approvalSnapshot.snapshot : void 0;
-  const ambiguousName = import_react146.default.useMemo(() => {
+  const ambiguousName = import_react149.default.useMemo(() => {
     const addressing = consoleTransport.mobAddressing;
     if (!addressing?.enabled || !rosterIsWhole) return void 0;
     const keys2 = agents.map((agent) => agent.identity || agent.member_id || agent.agent_id || "");
     return hostListNameCheck(addressing.table, keys2);
   }, [consoleTransport, agents, mobDoorsKey, rosterIsWhole, capabilitiesAnswered]);
-  const placeHostListAgent = import_react146.default.useCallback((name2, mobId) => {
+  const placeHostListAgent = import_react149.default.useCallback((name2, mobId) => {
     const addressing = consoleTransport.mobAddressing;
     if (!addressing) return name2;
     if (!capabilitiesAnswered) return hostListAgentWords(name2);
@@ -125168,7 +126179,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (mobId) return addressing.rowKey({ mob_id: mobId, identity: name2 }) ?? hostListAgentWords(name2);
     return ambiguousName?.(name2) === false ? name2 : hostListAgentWords(name2);
   }, [consoleTransport, ambiguousName, rosterIsWhole, capabilitiesAnswered]);
-  const activeApprovals = import_react146.default.useMemo(
+  const activeApprovals = import_react149.default.useMemo(
     () => listedApprovals ? approvalsWithPlacedAgents(listedApprovals, placeHostListAgent) : listedApprovals,
     [listedApprovals, placeHostListAgent]
   );
@@ -125191,7 +126202,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       params: { ...params }
     })).result
   });
-  const questionSets = import_react146.default.useMemo(
+  const questionSets = import_react149.default.useMemo(
     () => listedQuestionSets ? questionSetsWithPlacedAgents(listedQuestionSets, placeHostListAgent) : listedQuestionSets,
     [listedQuestionSets, placeHostListAgent]
   );
@@ -125214,19 +126225,19 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       params: { ...params }
     })).result
   });
-  const alerts = import_react146.default.useMemo(
+  const alerts = import_react149.default.useMemo(
     () => listedAlerts ? alertsWithPlacedAgents(listedAlerts, placeHostListAgent) : listedAlerts,
     [listedAlerts, placeHostListAgent]
   );
   const hostAttentionKey = JSON.stringify(experience?.console_config?.attention?.sources || []);
-  const hostAttentionSources = import_react146.default.useMemo(
+  const hostAttentionSources = import_react149.default.useMemo(
     () => JSON.parse(hostAttentionKey),
     [hostAttentionKey]
   );
-  const hostAttentionPollingRef = import_react146.default.useRef(null);
-  const [hostAttentionState, setHostAttentionState] = import_react146.default.useState();
+  const hostAttentionPollingRef = import_react149.default.useRef(null);
+  const [hostAttentionState, setHostAttentionState] = import_react149.default.useState();
   const hostAttention = hostAttentionState?.scope === approvalScope ? hostAttentionState.snapshot : void 0;
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     setHostAttentionState(void 0);
     const sources = hostAttentionSources;
     if (!sources.length) return;
@@ -125250,14 +126261,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       if (hostAttentionPollingRef.current === polling) hostAttentionPollingRef.current = null;
     };
   }, [hostAttentionSources, approvalScope]);
-  const [consoleAttentionState, setConsoleAttentionState] = import_react146.default.useState();
+  const [consoleAttentionState, setConsoleAttentionState] = import_react149.default.useState();
   const listedAttention = consoleAttentionState?.scope === approvalScope ? consoleAttentionState.snapshot : void 0;
-  const consoleAttention = import_react146.default.useMemo(
+  const consoleAttention = import_react149.default.useMemo(
     () => listedAttention ? attentionWithPlacedAgents(listedAttention, placeHostListAgent) : listedAttention,
     [listedAttention, placeHostListAgent]
   );
-  const consoleAttentionPollingRef = import_react146.default.useRef(null);
-  import_react146.default.useEffect(() => {
+  const consoleAttentionPollingRef = import_react149.default.useRef(null);
+  import_react149.default.useEffect(() => {
     setConsoleAttentionState(void 0);
     if (!experience) return;
     const scope = approvalScope;
@@ -125314,7 +126325,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     hasVoiceHost && !consoleReadOnly && voice !== null,
     memberDoorForRequest
   );
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     const target2 = voiceState.target;
     if (!experience || !voice || !target2 || !["requesting", "connecting", "active"].includes(voiceState.phase)) return;
     const voiceAgent = agents.find(
@@ -125325,7 +126336,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       void voice.close();
     }
   }, [agents, consoleReadOnly, experience, hasVoiceHost, voice, voiceReadiness, voiceState.phase, voiceState.target]);
-  const normalizedTopology = import_react146.default.useMemo(
+  const normalizedTopology = import_react149.default.useMemo(
     () => normalizeConsoleTopologyQuery(topologyQueryResult, {
       agents,
       fallbackNodes: experience?.topology?.live_snapshot?.nodes || [],
@@ -125344,7 +126355,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       topologyQueryResult
     ]
   );
-  const visibleControls = import_react146.default.useMemo(() => consoleNavControls({
+  const visibleControls = import_react149.default.useMemo(() => consoleNavControls({
     hasMobControlSurface,
     sidebar: experience?.console_config?.sidebar,
     access: experience?.access,
@@ -125363,7 +126374,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     scheduleOffer.list,
     workOrdersShown
   ]);
-  import_react146.default.useLayoutEffect(() => {
+  import_react149.default.useLayoutEffect(() => {
     if (initialTargetOpened.current || dock.focusedTarget || !experience)
       return;
     if (!dockLayoutHydrated.current) return;
@@ -125398,7 +126409,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (preset) dock.applyPreset(preset);
     dock.openTarget(target2, "replace_focused");
   }, [agents, dock, experience, visibleControls]);
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     const target2 = dock.focusedTarget;
     if (!target2 || target2.kind !== "agent-chat" || agents.length === 0) return;
     const identity = target2.identity || target2.memberId;
@@ -125417,23 +126428,23 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       dock.openTarget(buildControlTarget2("roster"), "replace_focused");
     }
   }, [agents, dock.focusedTarget, rosterIsWhole]);
-  const { run: panelRefreshFlight, noteEvent: notePanelEvent, finishEvent: finishPanelEvent } = import_react146.default.useMemo(createPanelRefreshFlight, []);
-  const visiblePanelTargets = import_react146.default.useMemo(() => {
+  const { run: panelRefreshFlight, noteEvent: notePanelEvent, finishEvent: finishPanelEvent } = import_react149.default.useMemo(createPanelRefreshFlight, []);
+  const visiblePanelTargets = import_react149.default.useMemo(() => {
     const activeTab = dock.viewState.tabs.find((tab2) => tab2.id === dock.viewState.activeTabId);
     const visible = new Set(collectConsoleDockPanelIds(activeTab?.layout));
     return dock.viewState.panels.filter((panel) => visible.has(panel.id)).map((panel) => panel.target).filter(Boolean);
   }, [dock.viewState.panels, dock.viewState.tabs, dock.viewState.activeTabId]);
-  const accessRefreshVersion = import_react146.default.useRef(0);
-  const accessSettledScope = import_react146.default.useRef(null);
-  const accessRevisionRef = import_react146.default.useRef(void 0);
+  const accessRefreshVersion = import_react149.default.useRef(0);
+  const accessSettledScope = import_react149.default.useRef(null);
+  const accessRevisionRef = import_react149.default.useRef(void 0);
   const visibleAccessData = accessData.scope === accessScope ? accessData : null;
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     accessRefreshVersion.current += 1;
     accessSettledScope.current = null;
     accessRevisionRef.current = void 0;
     setAccessData({ scope: accessScope, loading: false, status: null, config: null, error: null });
   }, [accessScope]);
-  const refreshAccessData = import_react146.default.useCallback((mode = "explicit") => {
+  const refreshAccessData = import_react149.default.useCallback((mode = "explicit") => {
     if (accessScope === accessScopeRef.current && (mode === "explicit" || accessSettledScope.current !== accessScope)) {
       if (mode === "explicit") accessRefreshVersion.current += 1;
       setAccessData((current) => ({
@@ -125488,7 +126499,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (teamVisitRef.current !== teamVisit) throw new DOMException("The selected team changed.", "AbortError");
     return executeHeadlessCommand(...args);
   }
-  const refreshMemoryData = import_react146.default.useCallback((signal) => panelRefreshFlight("memory:".concat(teamVisit), async () => {
+  const refreshMemoryData = import_react149.default.useCallback((signal) => panelRefreshFlight("memory:".concat(teamVisit), async () => {
     if (emptyPanelRegistry || teamVisitRef.current !== teamVisit) return;
     if (memoryNotSetUp(experience?.memory)) {
       setMemoryDataRuntimeKey(panelRuntimeKey);
@@ -125678,15 +126689,15 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
   }, signal), [panelRefreshFlight, baseUrl, panelRuntimeKey, teamVisit, emptyPanelRegistry, experience?.memory?.can_review_quarantine, experience?.memory?.available]);
   const manualMemory = useManualPanelRefresh(teamVisit, () => refreshMemoryData());
-  const queueWorkGraphRead = import_react146.default.useMemo(
+  const queueWorkGraphRead = import_react149.default.useMemo(
     () => createWorkGraphReadQueue(panelRefreshFlight, teamVisit),
     [panelRefreshFlight, teamVisit]
   );
-  const workGraphRefreshSequencer = import_react146.default.useMemo(createWorkGraphRefreshSequencer, []);
-  const workGraphSignalRefreshRef = import_react146.default.useRef(async () => {
+  const workGraphRefreshSequencer = import_react149.default.useMemo(createWorkGraphRefreshSequencer, []);
+  const workGraphSignalRefreshRef = import_react149.default.useRef(async () => {
   });
-  const workGraphRefreshScheduleRef = import_react146.default.useRef(null);
-  import_react146.default.useLayoutEffect(() => {
+  const workGraphRefreshScheduleRef = import_react149.default.useRef(null);
+  import_react149.default.useLayoutEffect(() => {
     const schedule = createWorkGraphRefreshSchedule({
       refresh: (cause) => workGraphSignalRefreshRef.current(cause)
     });
@@ -125696,7 +126707,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       workGraphRefreshScheduleRef.current = null;
     };
   }, [teamVisit]);
-  const readWorkGraphActivityData = import_react146.default.useCallback(() => panelRefreshFlight("workgraph-activity:".concat(teamVisit), async () => {
+  const readWorkGraphActivityData = import_react149.default.useCallback(() => panelRefreshFlight("workgraph-activity:".concat(teamVisit), async () => {
     if (emptyPanelRegistry || teamVisitRef.current !== teamVisit) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     workGraphActivityAskedRef.current = true;
@@ -125727,7 +126738,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }));
     }
   }), [panelRefreshFlight, baseUrl, panelRuntimeKey, teamVisit, emptyPanelRegistry]);
-  const refreshWorkGraphData = import_react146.default.useCallback((mode = "person", changed = false) => queueWorkGraphRead(mode, changed, async (by, ledgerSignal) => {
+  const refreshWorkGraphData = import_react149.default.useCallback((mode = "person", changed = false) => queueWorkGraphRead(mode, changed, async (by, ledgerSignal) => {
     if (emptyPanelRegistry || teamVisitRef.current !== teamVisit) return;
     const workGraphTarget = controlWorkbenchTarget("workgraph");
     const latest = workGraphRefreshSequencer.begin();
@@ -125791,6 +126802,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         refreshing: current.refreshing,
         readingMore: current.readingMore,
         items: ledger2?.items ?? [],
+        operational: ledger2?.operational,
+        supportsDisposition: ledger2?.supportsDisposition,
+        supportsWaitNote: ledger2?.supportsWaitNote,
         edges: ledger2?.edges ?? [],
         attention: ledger2?.attention ?? [],
         // The events stay as a person's request read them.
@@ -125840,7 +126854,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
   }), [queueWorkGraphRead, baseUrl, panelRuntimeKey, teamVisit, emptyPanelRegistry, readWorkGraphActivityData]);
   workGraphSignalRefreshRef.current = (cause) => refreshWorkGraphData("owed", cause.ledger);
-  const requestWorkGraphRead = import_react146.default.useCallback((mode) => {
+  const requestWorkGraphRead = import_react149.default.useCallback((mode) => {
     const pages = workGraphPages.current;
     const flag = mode === "more" ? "readingMore" : "refreshing";
     if (pages[flag]) return;
@@ -125853,7 +126867,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       setWorkGraphData((current) => ({ ...current, [flag]: false }));
     });
   }, [refreshWorkGraphData]);
-  const setWorkGraphWantsFinished = import_react146.default.useCallback((want, pane, failures = false) => {
+  const setWorkGraphWantsFinished = import_react149.default.useCallback((want, pane, failures = false) => {
     const wishes = workGraphFinishedWishesRef.current;
     if (!want) {
       wishes.delete(pane);
@@ -125864,14 +126878,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (!asked || failures && asked === "history") void refreshWorkGraphData("owed").catch(() => {
     });
   }, [refreshWorkGraphData]);
-  const setWorkGraphKeptItem = import_react146.default.useCallback((itemId2, pane) => {
+  const setWorkGraphKeptItem = import_react149.default.useCallback((itemId2, pane) => {
     const kept = workGraphKeptItemsRef.current;
     if (itemId2) kept.set(pane, itemId2);
     else kept.delete(pane);
     if (itemId2 && !workGraphHeldIdsRef.current.has(itemId2)) void refreshWorkGraphData("owed").catch(() => {
     });
   }, [refreshWorkGraphData]);
-  const queryMemoryRecords = import_react146.default.useCallback(
+  const queryMemoryRecords = import_react149.default.useCallback(
     async (params) => {
       try {
         return await executeHeadlessCommand(
@@ -125887,7 +126901,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, panelRuntimeKey]
   );
-  const loadMemoryEvidence = import_react146.default.useCallback(
+  const loadMemoryEvidence = import_react149.default.useCallback(
     async (identity, evidence) => {
       if (!evidence.session_id) return null;
       try {
@@ -125913,7 +126927,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     },
     [consoleController, panelRuntimeKey, experience?.panel_runtimes]
   );
-  const loadMemoryRecordDetail = import_react146.default.useCallback(
+  const loadMemoryRecordDetail = import_react149.default.useCallback(
     async (realm, memoryId, preserveDetail = false) => {
       const request = ++memoryDetailRequestRef.current;
       setMemoryData((current) => ({ ...current, detail: preserveDetail ? current.detail : null, detailLoading: true, error: null }));
@@ -125944,7 +126958,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, panelRuntimeKey, teamVisit]
   );
-  const decideMemoryQuarantine = import_react146.default.useCallback(
+  const decideMemoryQuarantine = import_react149.default.useCallback(
     async (realm, record15, verdict, rationale) => {
       const identity = record15.scope.scope === "identity" ? record15.scope.identity : void 0;
       const result = await executeHeadlessCommand(
@@ -125965,7 +126979,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, refreshMemoryData]
   );
-  const removeSharedMemoryRecord = import_react146.default.useCallback(
+  const removeSharedMemoryRecord = import_react149.default.useCallback(
     async (realm, record15) => {
       const scope = memoryScopeParam(record15);
       if (scope === null || scope.kind === "identity") {
@@ -125984,7 +126998,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, refreshMemoryData]
   );
-  const purgeMemoryRecord = import_react146.default.useCallback(
+  const purgeMemoryRecord = import_react149.default.useCallback(
     async (realm, record15) => {
       const scope = memoryScopeParam(record15);
       if (scope === null) {
@@ -126003,7 +127017,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, refreshMemoryData]
   );
-  const runAccessMutation = import_react146.default.useCallback(
+  const runAccessMutation = import_react149.default.useCallback(
     async (command, params, base) => {
       if (accessData.scope !== accessScope || accessData.loading || accessData.error || accessData.status?.available !== true || accessData.status.can_administer !== true || accessData.status.conditional_mutations !== "checked_v1" || typeof accessData.status.owner_instance !== "string" || !accessData.status.owner_instance || !Number.isSafeInteger(accessData.status.revision) || accessData.status.revision < 0 || typeof base.owner_instance !== "string" || !base.owner_instance || !Number.isSafeInteger(base.revision) || base.revision < 0 || experience?.access?.can_administer !== true || frontendReadOnly || experience?.console_policy?.read_only === true) return false;
       let failure2 = null;
@@ -126025,11 +127039,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, refreshAccessData, loadExperience, accessData, accessScope, experience?.access?.can_administer, frontendReadOnly, experience?.console_policy?.read_only]
   );
-  const [topologyRelations, setTopologyRelations] = import_react146.default.useState(EMPTY_TOPOLOGY_RELATIONS);
-  const [topologyRosterFailure, setTopologyRosterFailure] = import_react146.default.useState(null);
+  const [topologyRelations, setTopologyRelations] = import_react149.default.useState(EMPTY_TOPOLOGY_RELATIONS);
+  const [topologyRosterFailure, setTopologyRosterFailure] = import_react149.default.useState(null);
   const topologyMemoryReadable = experience?.memory?.available === true && experience?.memory?.can_read === true;
-  const topologyBackfilledLedgerRef = import_react146.default.useRef(null);
-  import_react146.default.useLayoutEffect(() => {
+  const topologyBackfilledLedgerRef = import_react149.default.useRef(null);
+  import_react149.default.useLayoutEffect(() => {
     setTopologyCapabilities(null);
     setTopologyQueryResult(null);
     setTopologyRelations(EMPTY_TOPOLOGY_RELATIONS);
@@ -126037,7 +127051,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     setTopologyConnectionSourceId(null);
     setTopologyOperations((current) => current.length ? [] : current);
   }, [accessScope]);
-  const refreshTopologyData = import_react146.default.useCallback((signal) => panelRefreshFlight("topology:".concat(accessScope), async () => {
+  const refreshTopologyData = import_react149.default.useCallback((signal) => panelRefreshFlight("topology:".concat(accessScope), async () => {
     if (accessScope !== accessScopeRef.current) return;
     const ledger2 = timelineScopeRef.current?.ledger;
     if (ledger2 && topologyBackfilledLedgerRef.current !== ledger2) {
@@ -126090,13 +127104,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   }, signal), [panelRefreshFlight, consoleTransport, consoleController, topologyMemoryReadable, accessScope]);
   const manualTopology = useManualPanelRefresh(accessScope, () => refreshTopologySurfaces().catch(() => {
   }));
-  const [auditRead, setAuditRead] = import_react146.default.useState();
+  const [auditRead, setAuditRead] = import_react149.default.useState();
   const gatingData = auditRead?.scope === accessScope ? auditRead : EMPTY_GATING_DATA;
-  const placedGatingAudit = import_react146.default.useMemo(
+  const placedGatingAudit = import_react149.default.useMemo(
     () => auditWithPlacedAgents(gatingData.audit, placeHostListAgent),
     [gatingData.audit, placeHostListAgent]
   );
-  const refreshGatingAudit = import_react146.default.useCallback((signal) => panelRefreshFlight("gating-audit:".concat(accessScope), async () => {
+  const refreshGatingAudit = import_react149.default.useCallback((signal) => panelRefreshFlight("gating-audit:".concat(accessScope), async () => {
     if (accessScope !== accessScopeRef.current) return;
     try {
       const audit = await executeHeadlessCommand(CONSOLE_COMMAND_NAMES2.listGatingAudit, controlWorkbenchTarget("gating"), { limit: GATING_AUDIT_LIMIT });
@@ -126119,8 +127133,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       throw error49;
     }
   }, signal), [accessScope, baseUrl, panelRefreshFlight]);
-  const [decisionRead, setDecisionRead] = import_react146.default.useState({ scope: "", cards: [] });
-  const decisionReadRef = import_react146.default.useRef(decisionRead);
+  const [decisionRead, setDecisionRead] = import_react149.default.useState({ scope: "", cards: [] });
+  const decisionReadRef = import_react149.default.useRef(decisionRead);
   decisionReadRef.current = decisionRead;
   async function readDecisionPage(after, limit = DECISION_PAGE_LIMIT) {
     const scope = accessScopeRef.current;
@@ -126133,7 +127147,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     });
     return { cards, nextAfter: decisionPageCursor(page) };
   }
-  const refreshDecisions = import_react146.default.useCallback((signal) => panelRefreshFlight("decisions:".concat(accessScope), async () => {
+  const refreshDecisions = import_react149.default.useCallback((signal) => panelRefreshFlight("decisions:".concat(accessScope), async () => {
     const scope = accessScope;
     if (scope !== accessScopeRef.current) return;
     const before = decisionReadRef.current;
@@ -126155,7 +127169,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       throw error49;
     }
   }, signal === "person" ? void 0 : signal), [baseUrl, panelRefreshFlight, accessScope]);
-  const loadMoreDecisions = import_react146.default.useCallback((after) => {
+  const loadMoreDecisions = import_react149.default.useCallback((after) => {
     const scope = accessScopeRef.current;
     setDecisionRead((current) => current.scope === scope && current.nextAfter === after ? { ...current, loadingMore: true, moreFailed: false } : current);
     void (async () => {
@@ -126185,7 +127199,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   ]));
   const auditInbox = useManualPanelRefresh(accessScope, () => refreshGatingAudit().catch(() => {
   }));
-  const refreshRoutingData = import_react146.default.useCallback((signal) => panelRefreshFlight("routing:".concat(accessScope), async () => {
+  const refreshRoutingData = import_react149.default.useCallback((signal) => panelRefreshFlight("routing:".concat(accessScope), async () => {
     const scope = accessScope;
     if (scope !== accessScopeRef.current) return;
     setRoutingRead((current) => current.scope === scope ? { ...current, loading: true } : { ...emptyRoutingRead(), scope, loading: true });
@@ -126217,16 +127231,16 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       throw error49;
     }
   }, signal), [baseUrl, panelRefreshFlight, accessEnforcing, accessScope]);
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     setRoutingData({ routes: [], deliveries: [] });
     setRoutingRead({ ...emptyRoutingRead(), scope: accessScope });
   }, [accessScope]);
   const inspectScope = JSON.stringify([accessScope, panelRuntimeKey]);
-  const openingInspects = import_react146.default.useRef(/* @__PURE__ */ new Set());
-  const nextInspection = import_react146.default.useRef(0);
-  const inspectionIds = import_react146.default.useMemo(() => /* @__PURE__ */ new Map(), [inspectScope]);
-  import_react146.default.useEffect(() => () => inspectionIds.clear(), [inspectionIds]);
-  import_react146.default.useEffect(() => {
+  const openingInspects = import_react149.default.useRef(/* @__PURE__ */ new Set());
+  const nextInspection = import_react149.default.useRef(0);
+  const inspectionIds = import_react149.default.useMemo(() => /* @__PURE__ */ new Map(), [inspectScope]);
+  import_react149.default.useEffect(() => () => inspectionIds.clear(), [inspectionIds]);
+  import_react149.default.useEffect(() => {
     const open = /* @__PURE__ */ new Set();
     for (const { target: target2 } of dock.viewState.panels) {
       if (target2?.kind === "identity-inspect") open.add(target2.identity);
@@ -126240,7 +127254,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       return { scope: inspectScope, rows: new Map([...current.rows].filter(([id]) => open.has(id))) };
     });
   }, [dock.viewState.panels, inspectionIds, inspectScope]);
-  const refreshInspectIdentity = import_react146.default.useCallback((identity, by, signal) => {
+  const refreshInspectIdentity = import_react149.default.useCallback((identity, by, signal) => {
     const id = inspectionIds.get(identity) ?? ++nextInspection.current;
     inspectionIds.set(identity, id);
     return panelRefreshFlight("inspect:".concat(id), async () => {
@@ -126286,12 +127300,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     await Promise.all(refreshes);
   }
-  const refreshPanelDataRef = import_react146.default.useRef(refreshPanelData);
+  const refreshPanelDataRef = import_react149.default.useRef(refreshPanelData);
   refreshPanelDataRef.current = refreshPanelData;
   const visiblePanelKey = JSON.stringify(visiblePanelTargets);
   const workGraphOnScreen = visiblePanelTargets.some((target2) => target2.kind === "workgraph");
-  const panelRefreshMadeForRef = import_react146.default.useRef(null);
-  import_react146.default.useEffect(() => {
+  const panelRefreshMadeForRef = import_react149.default.useRef(null);
+  import_react149.default.useEffect(() => {
     const before = panelRefreshMadeForRef.current;
     const layoutOnly = before !== null && before.accessScope === accessScope && before.panelRuntimeKey === panelRuntimeKey && before.emptyPanelRegistry === emptyPanelRegistry;
     panelRefreshMadeForRef.current = {
@@ -126308,7 +127322,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }).catch(() => {
     });
   }, [visiblePanelKey, accessScope, panelRuntimeKey, emptyPanelRegistry]);
-  const experienceRefresh = import_react146.default.useMemo(() => createExperienceRefresh((signal) => {
+  const experienceRefresh = import_react149.default.useMemo(() => createExperienceRefresh((signal) => {
     void panelRefreshFlight("experience-events", () => loadExperience().then(() => {
     }, () => {
     }));
@@ -126317,11 +127331,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     finishPanelEvent();
   }), [loadExperience, panelRefreshFlight, finishPanelEvent]);
   const scheduleExperienceRefresh = experienceRefresh.schedule;
-  import_react146.default.useEffect(() => () => {
+  import_react149.default.useEffect(() => () => {
     experienceRefresh.stop();
     finishPanelEvent();
   }, [experienceRefresh, finishPanelEvent]);
-  const handleAccessChangedRef = import_react146.default.useRef(() => {
+  const handleAccessChangedRef = import_react149.default.useRef(() => {
   });
   handleAccessChangedRef.current = (revision2) => {
     const known = accessRevisionRef.current;
@@ -126335,7 +127349,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     scheduleExperienceRefresh();
   };
-  const scheduleHistoryRefresh = import_react146.default.useCallback(
+  const scheduleHistoryRefresh = import_react149.default.useCallback(
     (identity) => {
       clearTimeout(refreshTimersRef.current[identity]);
       const log = getOrCreateLog(identity);
@@ -126360,7 +127374,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     },
     [baseUrl, forceRender]
   );
-  const workGraphHydrationGateRef = import_react146.default.useRef(createWorkGraphHydrationGate());
+  const workGraphHydrationGateRef = import_react149.default.useRef(createWorkGraphHydrationGate());
   async function hydrateWorkGraphCardsForIdentity(identity) {
     if (consoleTransport.mobAddressing?.heldBack(identity) === true) return;
     const shouldFetch = workGraphHydrationGateRef.current.shouldFetch(identity, {
@@ -126393,7 +127407,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     } catch {
     }
   }
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     for (const panel of dock.viewState.panels) {
       const target2 = panel.target;
       if (!target2 || target2.kind !== "agent-chat") continue;
@@ -126407,8 +127421,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       });
     }
   }, [baseUrl, dock.viewState.panels, forceRender, experience?.workgraph?.available, mobDoorsKey]);
-  const identityRefreshInFlightRef = import_react146.default.useRef(/* @__PURE__ */ new Set());
-  const repairIdentityAfterReplayGap = import_react146.default.useCallback(
+  const identityRefreshInFlightRef = import_react149.default.useRef(/* @__PURE__ */ new Set());
+  const repairIdentityAfterReplayGap = import_react149.default.useCallback(
     async (identity) => {
       const log = getOrCreateLog(identity);
       if (log.hasServerLog === false) return false;
@@ -126452,36 +127466,36 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, forceRender]
   );
-  const repairIdentityAfterReplayGapRef = import_react146.default.useRef(repairIdentityAfterReplayGap);
+  const repairIdentityAfterReplayGapRef = import_react149.default.useRef(repairIdentityAfterReplayGap);
   repairIdentityAfterReplayGapRef.current = repairIdentityAfterReplayGap;
-  const scheduleHistoryRefreshRef = import_react146.default.useRef(scheduleHistoryRefresh);
+  const scheduleHistoryRefreshRef = import_react149.default.useRef(scheduleHistoryRefresh);
   scheduleHistoryRefreshRef.current = scheduleHistoryRefresh;
-  const scheduleExperienceRefreshRef = import_react146.default.useRef(scheduleExperienceRefresh);
+  const scheduleExperienceRefreshRef = import_react149.default.useRef(scheduleExperienceRefresh);
   scheduleExperienceRefreshRef.current = scheduleExperienceRefresh;
-  import_react146.default.useEffect(
+  import_react149.default.useEffect(
     () => consoleTransport.mobAddressing?.onUnlistedMob?.(() => scheduleExperienceRefreshRef.current()),
     [consoleTransport]
   );
-  const refreshMemoryDataRef = import_react146.default.useRef(refreshMemoryData);
+  const refreshMemoryDataRef = import_react149.default.useRef(refreshMemoryData);
   refreshMemoryDataRef.current = refreshMemoryData;
-  const memoryPanelDockedRef = import_react146.default.useRef(false);
+  const memoryPanelDockedRef = import_react149.default.useRef(false);
   memoryPanelDockedRef.current = visiblePanelTargets.some((target2) => target2.kind === "memory");
-  const dockedChatIdentitiesRef = import_react146.default.useRef([]);
+  const dockedChatIdentitiesRef = import_react149.default.useRef([]);
   dockedChatIdentitiesRef.current = dock.viewState.panels.flatMap((panel) => {
     const target2 = panel.target;
     return target2 && target2.kind === "agent-chat" ? [target2.identity || target2.memberId] : [];
   });
-  const visibleTargetsRef = import_react146.default.useRef(visiblePanelTargets);
+  const visibleTargetsRef = import_react149.default.useRef(visiblePanelTargets);
   visibleTargetsRef.current = visiblePanelTargets;
-  const memoryRefreshTimerRef = import_react146.default.useRef(null);
-  const workGraphPanelDockedRef = import_react146.default.useRef(false);
+  const memoryRefreshTimerRef = import_react149.default.useRef(null);
+  const workGraphPanelDockedRef = import_react149.default.useRef(false);
   workGraphPanelDockedRef.current = visiblePanelTargets.some((target2) => target2.kind === "workgraph");
-  const timelineScopeRef = import_react146.default.useRef(null);
+  const timelineScopeRef = import_react149.default.useRef(null);
   if (timelineScopeRef.current?.owner !== consoleController) {
     timelineScopeRef.current = { owner: consoleController, dedupe: createConsoleTimelineDedupe(), ledger: createActivityLedger(), activity: new LiveActivityHistory() };
   }
   const timelineScope = timelineScopeRef.current;
-  const coordinationForAgent = import_react146.default.useCallback(
+  const coordinationForAgent = import_react149.default.useCallback(
     (identity, bounds) => trendFrames(
       identity,
       bounds,
@@ -126492,12 +127506,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     ),
     [agents, timelineScope, consoleTransport]
   );
-  const bufferScopeRef = import_react146.default.useRef(timelineScope);
-  const agentResolver = import_react146.default.useMemo(() => createAgentResolver(agents), [agents]);
-  import_react146.default.useEffect(() => {
+  const bufferScopeRef = import_react149.default.useRef(timelineScope);
+  const agentResolver = import_react149.default.useMemo(() => createAgentResolver(agents), [agents]);
+  import_react149.default.useEffect(() => {
     timelineScope.ledger.setResolver(agentResolver);
   }, [agentResolver, timelineScope]);
-  const ledgerPeersVersion = import_react146.default.useSyncExternalStore(
+  const ledgerPeersVersion = import_react149.default.useSyncExternalStore(
     timelineScope.ledger.subscribe,
     timelineScope.ledger.getPeersVersion,
     timelineScope.ledger.getPeersVersion
@@ -126509,7 +127523,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (!addressing.enabled) return false;
     return !rosterIsWhole || [...addressing.table.doors].some(([mob, door]) => door === mob);
   })();
-  const agentDirectory = import_react146.default.useMemo(() => {
+  const agentDirectory = import_react149.default.useMemo(() => {
     const peerIds = timelineScope.ledger.peerIds();
     const directory = createAgentDirectory(agents.map((agent) => {
       const entry = agentDirectoryEntry(agent);
@@ -126518,7 +127532,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }));
     return { ...directory, plainWords: hostListAgentWordsOf, ...namesCanBeOfSeveralTeams ? { opensKnownOnly: true } : {} };
   }, [agents, timelineScope, ledgerPeersVersion, namesCanBeOfSeveralTeams]);
-  const doorDirectories = import_react146.default.useMemo(() => /* @__PURE__ */ new Map(), [agentDirectory, mobDoorsKey]);
+  const doorDirectories = import_react149.default.useMemo(() => /* @__PURE__ */ new Map(), [agentDirectory, mobDoorsKey]);
   const agentDirectoryOfDoor = (doorMobId) => {
     const table4 = consoleTransport.mobAddressing?.table;
     if (!doorMobId || !table4) return agentDirectory;
@@ -126529,7 +127543,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     return scoped;
   };
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     const scope = timelineScope;
     if (bufferScopeRef.current !== scope) {
       bufferScopeRef.current = scope;
@@ -126634,7 +127648,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       unsubscribe?.();
     };
   }, [consoleController, consoleTransport, sidebarStorageNamespace, transportRetry, mobAddressingEpoch]);
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     return () => {
       for (const timer3 of Object.values(phaseTimerByKey.current))
         window.clearTimeout(timer3);
@@ -126658,8 +127672,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       () => {
       }
     );
-    for (const action of topologyAgentChatActions(dock.state, topologyPanelId, target2)) {
-      dock.dispatch(action);
+    for (const action2 of topologyAgentChatActions(dock.state, topologyPanelId, target2)) {
+      dock.dispatch(action2);
     }
   }
   function openDockTarget(target2, intent = "replace_focused") {
@@ -126867,8 +127881,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     return true;
   }
   const reducedMotion = typeof window !== "undefined" ? window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false : false;
-  const directSendIdsRef = import_react146.default.useRef(/* @__PURE__ */ new Set());
-  const pendingDrainOwnerRef = import_react146.default.useRef(
+  const directSendIdsRef = import_react149.default.useRef(/* @__PURE__ */ new Set());
+  const pendingDrainOwnerRef = import_react149.default.useRef(
     "tab-".concat(Date.now().toString(36), "-").concat(Math.random().toString(36).slice(2, 8))
   );
   function findChatTargetFor(identity) {
@@ -127046,7 +128060,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   function onStackToggleExpand(identity, id) {
     setPendingStack(identity, (previous3) => previous3.map((item) => item.id === id ? { ...item, expanded: !item.expanded } : item));
   }
-  import_react146.default.useEffect(() => {
+  import_react149.default.useEffect(() => {
     for (const identity of Object.keys(pendingStackRef.current)) {
       if (!pendingStackRef.current[identity]?.length || getOrCreateLog(identity).hasServerLog === null) continue;
       maybeDrainHead(identity);
@@ -127320,28 +128334,28 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   }
   const panelState = useConsolePanels(suppliedPanels, experience?.console_config?.panel_modules, baseUrl);
   const customPanels = panelState.panels;
-  const panelDockRef = import_react146.default.useRef(dock.openTarget);
+  const panelDockRef = import_react149.default.useRef(dock.openTarget);
   panelDockRef.current = dock.openTarget;
-  const panelVisibleIdentities = import_react146.default.useMemo(() => agents.flatMap((agent) => [agent.identity, agent.member_id, agent.agent_id]).filter((id) => Boolean(id)), [agents]);
-  const panelSelectionRef = import_react146.default.useRef(null);
+  const panelVisibleIdentities = import_react149.default.useMemo(() => agents.flatMap((agent) => [agent.identity, agent.member_id, agent.agent_id]).filter((id) => Boolean(id)), [agents]);
+  const panelSelectionRef = import_react149.default.useRef(null);
   if (dock.focusedTarget?.kind === "agent-chat" && panelVisibleIdentities.includes(dock.focusedTarget.identity)) {
     panelSelectionRef.current = dock.focusedTarget.identity;
   } else if (panelSelectionRef.current && !panelVisibleIdentities.includes(panelSelectionRef.current)) {
     panelSelectionRef.current = null;
   }
   const selectedPanelIdentity = panelSelectionRef.current;
-  const panelSelection = import_react146.default.useMemo(() => selectedPanelIdentity ? { scopeKey: sendScope, identity: selectedPanelIdentity } : null, [sendScope, selectedPanelIdentity]);
-  const panelAuthority = import_react146.default.useMemo(() => ({ key: sendScope, runtimeId: experience?.runtime_id }), [sendScope, experience?.runtime_id]);
-  const panelLifetime = import_react146.default.useMemo(() => ({ abort: new AbortController() }), [sendScope]);
-  import_react146.default.useLayoutEffect(() => {
+  const panelSelection = import_react149.default.useMemo(() => selectedPanelIdentity ? { scopeKey: sendScope, identity: selectedPanelIdentity } : null, [sendScope, selectedPanelIdentity]);
+  const panelAuthority = import_react149.default.useMemo(() => ({ key: sendScope, runtimeId: experience?.runtime_id }), [sendScope, experience?.runtime_id]);
+  const panelLifetime = import_react149.default.useMemo(() => ({ abort: new AbortController() }), [sendScope]);
+  import_react149.default.useLayoutEffect(() => {
     if (panelLifetime.abort.signal.aborted) panelLifetime.abort = new AbortController();
     return () => panelLifetime.abort.abort();
   }, [panelLifetime]);
-  const panelHostService = import_react146.default.useMemo(() => {
+  const panelHostService = import_react149.default.useMemo(() => {
     const service = panelService ?? createConsolePanelService(baseUrl, memberDoorForRequest);
     return (request, scope, signal) => bindConsolePanelService(service, panelLifetime.abort.signal)(request, scope, signal);
   }, [panelService, baseUrl, panelLifetime]);
-  const openCustomPanel = import_react146.default.useCallback((id, options) => {
+  const openCustomPanel = import_react149.default.useCallback((id, options) => {
     const panel = customPanels.find((panel2) => panel2.id === id);
     if (!panel) return;
     const input = typeof options === "string" ? { intent: options } : options ?? {};
@@ -127353,7 +128367,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       conversation
     }), input.intent);
   }, [customPanels, panelSelection, panelVisibleIdentities, sendScope]);
-  const panelContext = import_react146.default.useMemo(() => ({
+  const panelContext = import_react149.default.useMemo(() => ({
     baseUrl,
     readOnly: consoleReadOnly,
     experience,
@@ -127367,8 +128381,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       return panelHostService(request, { authority: panelAuthority, conversation, readOnly: consoleReadOnlyRef.current }, signal);
     }
   }), [baseUrl, consoleReadOnly, experience, openCustomPanel, panelAuthority, panelSelection, panelHostService, panelVisibleIdentities, sendScope]);
-  const panelProvider = import_react146.default.useMemo(() => ({ panels: panelState.panels, context: panelContext }), [panelState.panels, panelContext]);
-  const effectiveMcpAppsHost = import_react146.default.useMemo(() => {
+  const panelProvider = import_react149.default.useMemo(() => ({ panels: panelState.panels, context: panelContext }), [panelState.panels, panelContext]);
+  const effectiveMcpAppsHost = import_react149.default.useMemo(() => {
     if (mcpAppsHost) return mcpAppsHost;
     const sandboxProxyUrl = experience?.console_config?.mcp_apps_sandbox_url;
     if (!sandboxProxyUrl) return void 0;
@@ -127389,12 +128403,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       return void 0;
     }
   }, [mcpAppsHost, baseUrl, experience?.console_config?.mcp_apps_sandbox_url, experience?.runtime_id, sendScope, consoleReadOnly, callerForRequest, reportCallerFailure, memberDoorForRequest, memberHeldBackForRequest]);
-  const workGraphAssignees = import_react146.default.useCallback(
+  const workGraphAssignees = import_react149.default.useCallback(
     () => workPanelAssignees(agents, memberDoorForRequest),
     [agents, memberDoorForRequest, mobDoorsKey]
   );
   const canManageWorkGraph = experience?.workgraph?.can_manage === true && !consoleReadOnly;
-  const runWorkGraphCommand = import_react146.default.useCallback(
+  const runWorkGraphCommand = import_react149.default.useCallback(
     async (command, params, cardIdentity) => {
       if (consoleReadOnlyRef.current) return;
       const echoResultToCard = (result, failureMessage) => {
@@ -127459,7 +128473,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     } catch {
     }
   }
-  const holdUnobservedWorkGraphAction = import_react146.default.useCallback(
+  const holdUnobservedWorkGraphAction = import_react149.default.useCallback(
     async (entity, cardIdentity) => {
       setActionError(WORKGRAPH_UNOBSERVED_REVISION_MESSAGE);
       if (cardIdentity) await rereadWorkGraphCard(entity, cardIdentity);
@@ -127471,7 +128485,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [baseUrl, refreshWorkGraphData]
   );
-  const makeWorkGraphOperatorHandlers = import_react146.default.useCallback(
+  const makeWorkGraphOperatorHandlers = import_react149.default.useCallback(
     (cardIdentity) => {
       const dispatch2 = (revision2, entity, send) => {
         void (revision2 === void 0 ? holdUnobservedWorkGraphAction(entity, cardIdentity) : send(revision2));
@@ -127556,7 +128570,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [runWorkGraphCommand, holdUnobservedWorkGraphAction, workGraphClaimant, approvalsDecidable]
   );
-  const workGraphCardActions = import_react146.default.useCallback(
+  const workGraphCardActions = import_react149.default.useCallback(
     (cardIdentity) => {
       const onReadItem = ({ itemId: itemId2 }) => {
         if (experience?.workgraph?.available !== true) return;
@@ -127570,7 +128584,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [canManageWorkGraph, makeWorkGraphOperatorHandlers, experience?.workgraph?.available]
   );
-  const workGraphCardActionsByIdentity = import_react146.default.useMemo(
+  const workGraphCardActionsByIdentity = import_react149.default.useMemo(
     () => /* @__PURE__ */ new Map(),
     [workGraphCardActions]
   );
@@ -127580,39 +128594,39 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     return workGraphCardActionsByIdentity.get(cardIdentity);
   };
-  const voiceRef = import_react146.default.useRef(voice);
+  const voiceRef = import_react149.default.useRef(voice);
   voiceRef.current = voice;
-  const closeVoice = import_react146.default.useCallback(() => void voiceRef.current?.close(), []);
-  const toggleVoiceMicrophone = import_react146.default.useCallback(() => voiceRef.current?.toggleMicrophone(), []);
-  const toggleVoiceSpeaker = import_react146.default.useCallback(() => voiceRef.current?.toggleSpeaker(), []);
-  const openAgentChatRef = import_react146.default.useRef(openAgentChat);
+  const closeVoice = import_react149.default.useCallback(() => void voiceRef.current?.close(), []);
+  const toggleVoiceMicrophone = import_react149.default.useCallback(() => voiceRef.current?.toggleMicrophone(), []);
+  const toggleVoiceSpeaker = import_react149.default.useCallback(() => voiceRef.current?.toggleSpeaker(), []);
+  const openAgentChatRef = import_react149.default.useRef(openAgentChat);
   openAgentChatRef.current = openAgentChat;
-  const selectSidebarAgent = import_react146.default.useCallback(
+  const selectSidebarAgent = import_react149.default.useCallback(
     (agent) => openAgentChatRef.current(agent),
     []
   );
-  const openSidebarControl = import_react146.default.useCallback((kind) => {
+  const openSidebarControl = import_react149.default.useCallback((kind) => {
     dockRef.current.openTarget(buildControlTarget2(kind), "replace_focused");
   }, []);
   const sidebarButtons = experience?.console_config?.sidebar?.buttons;
-  const openOperatorPanel = import_react146.default.useCallback((buttonId) => {
+  const openOperatorPanel = import_react149.default.useCallback((buttonId) => {
     const button = (sidebarButtons || []).find((candidate) => candidate.id === buttonId);
     if (!button || !operatorPanelPath(button.panel)) return;
     dockRef.current.openTarget(buildOperatorPanelTarget(button), "replace_focused");
   }, [sidebarButtons]);
-  const loadMemoryRecordDetailRef = import_react146.default.useRef(loadMemoryRecordDetail);
+  const loadMemoryRecordDetailRef = import_react149.default.useRef(loadMemoryRecordDetail);
   loadMemoryRecordDetailRef.current = loadMemoryRecordDetail;
-  const selectRailFrame = import_react146.default.useCallback((frame2) => {
+  const selectRailFrame = import_react149.default.useCallback((frame2) => {
     if (!frame2.event.startsWith("memory.")) return;
     dockRef.current.openTarget(buildControlTarget2("memory"), "replace_focused");
     const pivot = memoryFramePivot(frame2);
     if (pivot) void loadMemoryRecordDetailRef.current(pivot.realm, pivot.recordId);
   }, []);
   const navigationFocus = useNavigationFocusSource();
-  const navigationHostRef = import_react146.default.useRef(null);
+  const navigationHostRef = import_react149.default.useRef(null);
   navigationHostRef.current = {
     dockState: () => dockRef.current.state,
-    dispatch: (action) => dockRef.current.dispatch(action),
+    dispatch: (action2) => dockRef.current.dispatch(action2),
     findAgent: (reference) => {
       const identity = agentResolver(reference);
       return identity ? agents.find((agent) => (agent.identity || agent.member_id || agent.agent_id) === identity) ?? null : null;
@@ -127636,27 +128650,27 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     loadMemoryRecord: (realm, id) => void loadMemoryRecordDetailRef.current(realm, id),
     focus: navigationFocus.focus
   };
-  const consoleNavigation = import_react146.default.useMemo(
+  const consoleNavigation = import_react149.default.useMemo(
     () => buildConsoleNavigation(() => navigationHostRef.current, visibleControls),
     [visibleControls]
   );
-  const watchedIdentities = import_react146.default.useMemo(
+  const watchedIdentities = import_react149.default.useMemo(
     () => new Set(
       agents.filter((agent) => agent.watched).map((agent) => agent.identity || agent.member_id).filter((value) => Boolean(value))
     ),
     [agents]
   );
-  const sidebarAgents = import_react146.default.useMemo(
+  const sidebarAgents = import_react149.default.useMemo(
     () => sidebarAgentsWithLineage(agents, topologyQueryResult),
     [agents, topologyQueryResult]
   );
-  const sidebarOpenControls = import_react146.default.useMemo(
+  const sidebarOpenControls = import_react149.default.useMemo(
     () => visiblePanelTargets.map((target2) => normalizeNavKind(target2.kind)).filter((kind) => kind !== null),
     [visiblePanelTargets]
   );
   const sidebarActiveControl = normalizeNavKind(dock.focusedTarget?.kind);
   const canReviewMemory = experience?.memory?.can_review_quarantine === true && !memoryData.quarantineDenied;
-  const sidebarNavAttention = import_react146.default.useMemo(() => {
+  const sidebarNavAttention = import_react149.default.useMemo(() => {
     const attention2 = {};
     if (!workGraphData.unavailable && !workGraphData.denied) {
       const blocked = workGraphData.items.filter((item) => item.status === "blocked").length;
@@ -127665,8 +128679,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       }
     }
     if (canReviewMemory && memoryData.loaded && !memoryData.unavailable) {
-      const scopes2 = memoryData.overview && !memoryData.recordsDenied ? visibleOverviewScopes(memoryData.overview.scopes || [], memoryData) : null;
-      const review = quarantinedCount(memoryData.quarantineRecords.length, scopes2) + memoryData.pendingPromotions.length;
+      const scopes3 = memoryData.overview && !memoryData.recordsDenied ? visibleOverviewScopes(memoryData.overview.scopes || [], memoryData) : null;
+      const review = quarantinedCount(memoryData.quarantineRecords.length, scopes3) + memoryData.pendingPromotions.length;
       if (review > 0) {
         attention2.memory = { count: review, tone: "warn", description: "".concat(review, " memory ").concat(review === 1 ? "record waits" : "records wait", " for review") };
       }
@@ -127674,16 +128688,16 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     return attention2;
   }, [memoryData, workGraphData, canReviewMemory]);
   const activityFeedPresets = experience?.activity_feed?.filter_presets;
-  const railFilterPresets = import_react146.default.useMemo(
+  const railFilterPresets = import_react149.default.useMemo(
     () => experience?.console_config?.rail?.filter_presets?.length ? experience.console_config.rail.filter_presets : railPresetsFromActivityFeed(activityFeedPresets),
     [experience?.console_config?.rail?.filter_presets, activityFeedPresets]
   );
-  if (gateway.listed && loading) return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ConsoleListedGatewayLoading, { strip: gateway.strip, look: gateway.display });
+  if (gateway.listed && loading) return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(ConsoleListedGatewayLoading, { strip: gateway.strip, look: gateway.display });
   if (gateway.listed && error48) {
-    return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ConsoleGatewayUnreadState, { gateway: gateway.listed, strip: gateway.strip, look: gateway.display, detail: error48.message, onRetry: readListedGatewayAgain });
+    return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(ConsoleGatewayUnreadState, { gateway: gateway.listed, strip: gateway.strip, look: gateway.display, detail: error48.message, onRetry: readListedGatewayAgain });
   }
   if (loading || error48) {
-    return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
       "div",
       {
         className: "cc-theme-scope console-start".concat(display.settings.motion === "reduced" ? " reduced-motion" : ""),
@@ -127692,21 +128706,21 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         "data-testid": loading ? "console-loading" : "console-error",
         role: loading ? "status" : "alert",
         "aria-busy": loading,
-        children: loading ? /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("span", { className: "console-start__loading", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("span", { className: "msg__typing-dots", "aria-hidden": "true", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", {}),
-            /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", {}),
-            /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", {})
+        children: loading ? /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)("span", { className: "console-start__loading", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)("span", { className: "msg__typing-dots", "aria-hidden": "true", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("span", {}),
+            /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("span", {}),
+            /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("span", {})
           ] }),
           "Loading console\u2026"
-        ] }) : /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(import_jsx_runtime164.Fragment, { children: [
-          /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("h1", { className: "console-sign-in__title", children: "Couldn\u2019t load the console" }),
-          /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("p", { className: "console-sign-in__text", children: error48?.status === 403 ? "Access was denied. Check your sign-in or ask the operator for access." : "Check your connection. The console will retry automatically." }),
-          error48?.message && /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("details", { className: "console-start__details", children: [
-            /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("summary", { children: "Technical details" }),
-            /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("p", { children: error48.message })
+        ] }) : /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)(import_jsx_runtime167.Fragment, { children: [
+          /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("h1", { className: "console-sign-in__title", children: "Couldn\u2019t load the console" }),
+          /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("p", { className: "console-sign-in__text", children: error48?.status === 403 ? "Access was denied. Check your sign-in or ask the operator for access." : "Check your connection. The console will retry automatically." }),
+          error48?.message && /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)("details", { className: "console-start__details", children: [
+            /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("summary", { children: "Technical details" }),
+            /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("p", { children: error48.message })
           ] }),
-          /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("button", { type: "button", className: "cc-btn cc-btn--primary", onClick: retryLoad, children: "Try again" })
+          /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("button", { type: "button", className: "cc-btn cc-btn--primary", onClick: retryLoad, children: "Try again" })
         ] })
       }
     );
@@ -127728,7 +128742,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     retire: actionVisible(actionConfig, "show_retire"),
     reset: actionVisible(actionConfig, "show_reset")
   };
-  const voiceBar = /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+  const voiceBar = /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
     VoiceBar,
     {
       state: voiceState,
@@ -127808,14 +128822,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const canCloseSideChat = sideChatOf !== null && !consoleReadOnly && agent?.affordances?.can_retire === true;
     const voiceLimitReason = hasVoiceHost && voice !== null && !consoleReadOnly && agent?.affordances?.can_send_message === true && memberDoorForRequest(identity).mobId !== null ? voiceLimitedToLaunchMobReason(agentLabel, launchMobName) : null;
     const teamNotLoaded = teamNotLoadedOf(identity);
-    const stackSlot = /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(import_jsx_runtime164.Fragment, { children: [
-      hasLegacyQueue && /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "queue-import", role: "group", "aria-label": "Older queued messages", "data-testid": "legacy-queue-import", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { className: "queue-import__icon", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(Icon, { name: "i-clock" }) }),
-        /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("span", { className: "queue-import__text", children: [
-          /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { className: "queue-import__title", children: "Older queued messages" }),
-          /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("span", { children: "Resume them with this agent in this account." })
+    const stackSlot = /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)(import_jsx_runtime167.Fragment, { children: [
+      hasLegacyQueue && /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)("div", { className: "queue-import", role: "group", "aria-label": "Older queued messages", "data-testid": "legacy-queue-import", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("span", { className: "queue-import__icon", "aria-hidden": "true", children: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(Icon, { name: "i-clock" }) }),
+        /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)("span", { className: "queue-import__text", children: [
+          /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("span", { className: "queue-import__title", children: "Older queued messages" }),
+          /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("span", { children: "Resume them with this agent in this account." })
         ] }),
-        /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
           "button",
           {
             type: "button",
@@ -127830,17 +128844,17 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         // A message waiting in the queue is not sent on the console's own to
         // a mob that is not loaded: it waits, and says why, until a person
         // opens the mob (or writes: a send wakes it).
-        /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("p", { className: "queue-waiting", role: "status", "data-testid": "pending-waiting:".concat(identity), children: teamNotLoaded?.unavailable ? /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(import_jsx_runtime164.Fragment, { children: [
+        /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("p", { className: "queue-waiting", role: "status", "data-testid": "pending-waiting:".concat(identity), children: teamNotLoaded?.unavailable ? /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)(import_jsx_runtime167.Fragment, { children: [
           "Waiting: ",
           heldBackTeamName(identity) || "this agent's team",
           " is unavailable. Queued messages are sent when the team is available again."
-        ] }) : /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(import_jsx_runtime164.Fragment, { children: [
+        ] }) : /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)(import_jsx_runtime167.Fragment, { children: [
           "Waiting: ",
           heldBackTeamName(identity) || "this agent's team",
           " is asleep. Queued messages are sent when the team is open."
         ] }) })
       ) : null,
-      stackItems.length > 0 || (deliveredNotices[identity]?.length ?? 0) > 0 ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+      stackItems.length > 0 || (deliveredNotices[identity]?.length ?? 0) > 0 ? /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
         PendingStack3,
         {
           items: stackItems,
@@ -127872,8 +128886,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           onToggleExpand: (itemId2) => onStackToggleExpand(identity, itemId2)
         }
       ) : null,
-      stackItems.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("small", { className: "queue-storage-note", role: "status", children: persistentSendScopeRef.current ? "Saved in this browser until sent" : "Not saved: these messages are lost if you reload" }) : null,
-      pendingStorageErrorRef.current[identity] && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)("p", { className: "queue-storage-error", role: "alert", children: pendingStorageErrorRef.current[identity] })
+      stackItems.length > 0 ? /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("small", { className: "queue-storage-note", role: "status", children: persistentSendScopeRef.current ? "Saved in this browser until sent" : "Not saved: these messages are lost if you reload" }) : null,
+      pendingStorageErrorRef.current[identity] && /* @__PURE__ */ (0, import_jsx_runtime167.jsx)("p", { className: "queue-storage-error", role: "alert", children: pendingStorageErrorRef.current[identity] })
     ] });
     const submittedRowId = submittedFrames[draftKey2];
     const addQuote = (quote) => {
@@ -127897,7 +128911,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         setActionError(errorMessage(error49));
       }
     };
-    return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
       ChatPane,
       {
         agent,
@@ -127913,7 +128927,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         viewportKey: { authority: sendScope, identity, conversation: identity, pane: panel.id },
         submittedRowId,
         onQuoteSelection: addQuote,
-        contextSlot: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(QuoteContextChips, { records: quotedContexts, destinationLabel: agentLabel, onEdit: (id, quote) => {
+        contextSlot: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(QuoteContextChips, { records: quotedContexts, destinationLabel: agentLabel, onEdit: (id, quote) => {
           if (sendScope !== sendScopeRef.current || !lifetimeRef.current.active) throw new Error("This draft is no longer active.");
           const latest = storedComposerDraft(identity, panelKey);
           const next = editConsoleContextQuote(latest.contexts, id, quote);
@@ -127943,7 +128957,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           setDraftByKey((current) => ({ ...current, [draftKey2]: value }));
           persistComposerDraft(identity, panelKey, value, storedComposerDraft(identity, panelKey).contexts);
         },
-        onStagedChange: (action) => setStagedAttachmentsForIdentity(identity, action),
+        onStagedChange: (action2) => setStagedAttachmentsForIdentity(identity, action2),
         onSend: (attachments, text21) => sendScope === sendScopeRef.current ? onSendMessage(panel.id, target2, attachments, text21) : false,
         onInspect: configuredActionVisibility.inspect ? () => {
           if (agent) handleShowRosterDetails(agent);
@@ -128005,7 +129019,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     const canRespawn = !consoleReadOnly && configuredActionVisibility.respawn && agent?.affordances?.can_respawn === true && restartOffered(agent);
     const canRetire = !consoleReadOnly && configuredActionVisibility.retire && agent?.affordances?.can_retire === true;
     const canReset = !consoleReadOnly && configuredActionVisibility.reset && experience?.runtime_capabilities?.can_retire_members === true && resetOffered(agent);
-    return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
       AgentDetailsPanel,
       {
         identity: target2.identity,
@@ -128051,8 +129065,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         rosterListingSuperseded: agentRecordOffered && rosterListingSuperseded[target2.identity] === true,
         asleepTeam: identityHeldBack(target2.identity) ? heldBackTeamName(target2.identity) : void 0,
         teamUnavailable: teamNotLoadedOf(target2.identity)?.unavailable === true,
-        children: /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(AgentDirectoryProvider, { directory: agentDirectoryOfDoor(memberDoorForRequest(target2.identity).mobId), children: [
-          agentRecordOffered && !identityHeldBack(target2.identity) ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+        children: /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)(AgentDirectoryProvider, { directory: agentDirectoryOfDoor(memberDoorForRequest(target2.identity).mobId), children: [
+          agentRecordOffered && !identityHeldBack(target2.identity) ? /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
             AgentRecordFacts,
             {
               agent,
@@ -128062,7 +129076,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             },
             JSON.stringify([target2.identity, agent?.mob_id, agent?.session_id, agent?.generation, read2?.readAt, identityChanges?.revision])
           ) : null,
-          inboxServedFor(target2.identity) && !identityHeldBack(target2.identity) ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+          inboxServedFor(target2.identity) && !identityHeldBack(target2.identity) ? /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
             AgentInboxSection,
             {
               identity: target2.identity,
@@ -128071,7 +129085,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             },
             "inbox:".concat(target2.identity)
           ) : null,
-          scheduleOffer.list ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+          scheduleOffer.list ? /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
             SchedulesSection,
             {
               identity: target2.identity,
@@ -128095,7 +129109,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   }
   function renderHealthPanel(snapshot) {
     const openable = new Set(agents.flatMap((agent) => [agent.identity, agent.member_id]));
-    return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+    return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
       HealthPanel,
       {
         identities: snapshot?.identities || [],
@@ -128139,16 +129153,16 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   function renderPanelBody(panel, browseAgents) {
     const target2 = panel.target;
     if (!target2) return null;
-    if (target2.kind === "custom/panel") return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ConsoleCustomPanel, { target: target2, focused: dock.viewState.focusedPanelId === panel.id });
+    if (target2.kind === "custom/panel") return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(ConsoleCustomPanel, { target: target2, focused: dock.viewState.focusedPanelId === panel.id });
     if (target2.kind === "agent-chat") return renderChatPanel(panel);
     if (target2.kind === "operator-panel") {
-      return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(OperatorPanel, { buttonId: target2.buttonId, buttons: experience?.console_config?.sidebar?.buttons });
+      return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(OperatorPanel, { buttonId: target2.buttonId, buttons: experience?.console_config?.sidebar?.buttons });
     }
     if (target2.kind === "identity-inspect") {
       return renderInspectPanel(target2);
     }
     if ((target2.kind === "gating" || target2.kind === "gates") && !hasMobControlSurface && (hostAttentionSources?.length || consoleAttention?.items.length)) {
-      return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
         GatingInboxPanel,
         {
           pending: [],
@@ -128167,7 +129181,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       );
     }
     if ((target2.kind === "routing" || target2.kind === "gating" || target2.kind === "gates") && !hasMobControlSurface) {
-      return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(PanelShell, { children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(PanelShell, { children: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
         EmptyState,
         {
           kind: "unavailable",
@@ -128178,7 +129192,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
     if (target2.kind === "routing") {
       const read2 = routingRead.scope === accessScope ? routingRead : null;
-      return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
         RoutingPanel,
         {
           data: read2 ? routingData : { routes: [], deliveries: [] },
@@ -128195,7 +129209,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       );
     }
     if (target2.kind === "gating")
-      return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
         GatingInboxPanel,
         {
           pending: activeApprovals?.requests.map((request) => request.raw) || [],
@@ -128240,7 +129254,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         listedMobIds: new Set(mobTree.map((mob) => mob.mobId))
       });
       const shownTeamName = chosenMob ? mobFullName(chosenMob) : mobTree.length > 1 ? "All mobs" : teamKey ? teamName(teamKey) : void 0;
-      return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
         TopologyPanel,
         {
           nodes: shown.nodes,
@@ -128293,7 +129307,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (target2.kind === "health")
       return renderHealthPanel(experience?.health_overview?.live_snapshot);
     if (target2.kind === "timeline")
-      return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
         TimelinePanel,
         {
           onBrowseAgents: browseAgents,
@@ -128307,7 +129321,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         }
       );
     if (target2.kind === "roster")
-      return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
         RosterPanel,
         {
           agents,
@@ -128330,7 +129344,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         }
       );
     if (target2.kind === "gates")
-      return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
         GatingInboxPanel,
         {
           pending: activeApprovals?.requests.map((request) => request.raw) || [],
@@ -128365,7 +129379,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         }
       );
     if (target2.kind === "logs")
-      return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
         LogsPanel,
         {
           frames: timelineScope.activity.history(),
@@ -128377,7 +129391,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         }
       );
     if (target2.kind === "access")
-      return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
         AccessPanel,
         {
           status: experience?.access?.can_administer === true ? visibleAccessData?.status ?? null : null,
@@ -128396,11 +129410,11 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           onDeleteRule: (id, base) => runAccessMutation(CONSOLE_COMMAND_NAMES2.deleteAccessRule, { id }, base),
           onSaveGroup: (name2, group, base) => runAccessMutation(CONSOLE_COMMAND_NAMES2.setAccessGroup, { name: name2, group }, base),
           onDeleteGroup: (name2, base) => runAccessMutation(CONSOLE_COMMAND_NAMES2.deleteAccessGroup, { name: name2 }, base),
-          onPreview: async (subject, action, identity) => await executeHeadlessCommand(
+          onPreview: async (subject, action2, identity) => await executeHeadlessCommand(
             CONSOLE_COMMAND_NAMES2.previewAccess,
             controlWorkbenchTarget("access"),
             // No subject asks as someone who is not signed in.
-            { ...subject ? { subject } : {}, action, ...identity ? { identity } : {} }
+            { ...subject ? { subject } : {}, action: action2, ...identity ? { identity } : {} }
           ) || null
         },
         accessScope
@@ -128408,7 +129422,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (target2.kind === "memory")
       return runtimeScopedPanel(
         "memory",
-        (runtimeControl) => /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+        (runtimeControl) => /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
           MemoryPanel,
           {
             runtimeControl,
@@ -128474,12 +129488,36 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       const workGraphPanelHandlers = makeWorkGraphOperatorHandlers();
       return runtimeScopedPanel(
         "workgraph",
-        (runtimeControl) => /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+        (runtimeControl) => /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
           WorkGraphPanel,
           {
             runtimeControl,
             data: workGraphData,
+            observer: experience?.workgraph?.can_manage === true ? workGraphClaimant?.trim() : void 0,
+            updateWait: canManageWorkGraph && workUpdateOffered && workGraphData.supportsWaitNote === true && workGraphClaimant ? async (request) => {
+              if (consoleReadOnlyRef.current || teamVisitRef.current !== teamVisit) throw new Error("WorkGraph access changed.");
+              return executeHeadlessCommand(
+                CONSOLE_COMMAND_NAMES2.workgraphUpdate,
+                controlWorkbenchTarget("workgraph"),
+                request,
+                { launchDoor: true }
+              );
+            } : void 0,
             canManage: canManageWorkGraph,
+            disposition: canManageWorkGraph && dispositionOffered && workGraphData.supportsDisposition === true && workGraphClaimant ? {
+              principal: workGraphClaimant.trim(),
+              send: async (request) => {
+                if (consoleReadOnlyRef.current || teamVisitRef.current !== teamVisit) {
+                  throw new Error("WorkGraph access changed.");
+                }
+                return executeHeadlessCommand(
+                  CONSOLE_COMMAND_NAMES2.workgraphDispose,
+                  controlWorkbenchTarget("workgraph"),
+                  request,
+                  { launchDoor: true }
+                );
+              }
+            } : void 0,
             onRefresh: () => requestWorkGraphRead("person"),
             onWantFinished: setWorkGraphWantsFinished,
             onReadMore: () => requestWorkGraphRead("more"),
@@ -128512,9 +129550,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     if (target2.kind === "workorders" && workOrdersShown) {
       const door = consoleWorkOrderDoor({ readOnly: consoleReadOnly, offer: workOrdersOffer });
       const team = workOrderTeam;
-      if (!team) return /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(PanelShell, { className: "work-orders-panel", testId: "work-orders-panel", children: [
-        /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(PanelHeader, { title: "Work orders" }),
-        /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(EmptyState, { kind: "not-configured", role: "status", title: "No teams are running.", body: "Finish setting up a team to see its work orders." })
+      if (!team) return /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)(PanelShell, { className: "work-orders-panel", testId: "work-orders-panel", children: [
+        /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(PanelHeader, { title: "Work orders" }),
+        /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(EmptyState, { kind: "not-configured", role: "status", title: "No teams are running.", body: "Finish setting up a team to see its work orders." })
       ] });
       const teamsNote = workOrderTeamsNote(workOrderTeamList, team);
       const waking = workOrderTeamWaking;
@@ -128523,7 +129561,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       const loaded2 = team.standing === "loaded" && !waking;
       const mayReadStanding = loaded2 && standingOffered && !!mobId && !!consoleTransport.readMobStanding;
       const mayReadSnapshot = loaded2 && workSnapshotOffered && experience?.workgraph?.available === true && experience.workgraph.can_view === true;
-      return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
         TeamPanel,
         {
           name: "Work orders team",
@@ -128531,13 +129569,13 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           value: team.key,
           options: workOrderTeamList.length > 1 ? workOrderTeamList.map(workOrderTeamOption) : [],
           onChange: chooseWorkOrderTeam,
-          children: (teamControl) => /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+          children: (teamControl) => /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
             WorkOrdersTeamMount,
             {
               asleep: team.standing === "asleep" && !waking,
               onNotTheChoice: forgetWorkOrderTeamChoice,
-              fallback: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(PanelShell, { className: "work-orders-panel", testId: "work-orders-panel", children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(PanelHeader, { title: "Work orders", actions: teamControl }) }),
-              children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+              fallback: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(PanelShell, { className: "work-orders-panel", testId: "work-orders-panel", children: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(PanelHeader, { title: "Work orders", actions: teamControl }) }),
+              children: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
                 WorkOrderObservations,
                 {
                   mobId,
@@ -128549,7 +129587,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
                       ...workOrderTeamParams(team)
                     });
                   } : void 0,
-                  children: (handoffs) => /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+                  children: (handoffs) => /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
                     WorkOrdersPanel,
                     {
                       handoffs,
@@ -128576,7 +129614,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       );
     }
     if (target2.kind === "schedules")
-      return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+      return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
         SchedulesPanel,
         {
           agents,
@@ -128588,9 +129626,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           refreshToken: Math.floor(Date.now() / 6e4)
         }
       );
-    return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(PanelShell, { children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(EmptyState, { kind: "unavailable", title: "This panel isn't available in this console" }) });
+    return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(PanelShell, { children: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(EmptyState, { kind: "unavailable", title: "This panel isn't available in this console" }) });
   }
-  return /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ConsoleMcpAppsProvider, { value: effectiveMcpAppsHost ? { host: effectiveMcpAppsHost, authority: sendScope, readOnly: consoleReadOnly } : null, children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ConsolePanelsProvider, { value: panelProvider, children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(AgentDirectoryProvider, { directory: agentDirectory, children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ActivityLedgerProvider, { ledger: timelineScope.ledger, children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ConsoleNavigationProvider, { value: consoleNavigation, children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(NavigationFocusProvider, { value: navigationFocus.value, children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(PanelPreferencesProvider, { scope: sidebarPreferenceScope, children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(HostDecideSourcesProvider, { value: hostAttentionSources, children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ApprovalViewerProvider, { value: approvalViewer, children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(QuestionSetsProvider, { value: questionSets, children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(AlertsProvider, { value: alerts, children: /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(
+  return /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(ConsoleMcpAppsProvider, { value: effectiveMcpAppsHost ? { host: effectiveMcpAppsHost, authority: sendScope, readOnly: consoleReadOnly } : null, children: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(ConsolePanelsProvider, { value: panelProvider, children: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(AgentDirectoryProvider, { directory: agentDirectory, children: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(ActivityLedgerProvider, { ledger: timelineScope.ledger, children: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(ConsoleNavigationProvider, { value: consoleNavigation, children: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(NavigationFocusProvider, { value: navigationFocus.value, children: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(PanelPreferencesProvider, { scope: sidebarPreferenceScope, children: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(HostDecideSourcesProvider, { value: hostAttentionSources, children: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(ApprovalViewerProvider, { value: approvalViewer, children: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(QuestionSetsProvider, { value: questionSets, children: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(AlertsProvider, { value: alerts, children: /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)(
     "div",
     {
       className: "cc-theme-scope meta-shell".concat(display.settings.motion === "reduced" ? " reduced-motion" : ""),
@@ -128599,8 +129637,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
       "data-cc-variant": variant,
       "data-testid": "meerkat-console",
       children: [
-        /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(SpriteSheet, {}),
-        !layout.drawer && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(SpriteSheet, {}),
+        !layout.drawer && /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
           "a",
           {
             className: "shell__skip",
@@ -128613,7 +129651,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
           }
         ),
         gateway.strip,
-        /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
           ConsoleNotices,
           {
             panelErrors: panelState.errors,
@@ -128622,10 +129660,10 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             dismiss: () => setActionError("")
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+        /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
           Topbar,
           {
-            connectionStatus: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(ConsoleTransportStatus, { state: transportState, onRetry: () => setTransportRetry((value) => value + 1) }),
+            connectionStatus: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(ConsoleTransportStatus, { state: transportState, onRetry: () => setTransportRetry((value) => value + 1) }),
             identity: identityChip,
             mobName,
             brandLabel: brand?.label,
@@ -128652,7 +129690,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             } : layout.toggleRail
           }
         ),
-        /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)(
+        /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)(
           "div",
           {
             ref: layout.attach,
@@ -128665,7 +129703,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
             "data-sidebar-collapsed": sidebarCollapsed ? "true" : "false",
             "data-rail-collapsed": railCollapsed ? "true" : "false",
             children: [
-              layout.drawer && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+              layout.drawer && /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
                 "button",
                 {
                   type: "button",
@@ -128675,7 +129713,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
                   onClick: layout.dismiss
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
                 Sidebar,
                 {
                   onExpand: layout.toggleSidebar,
@@ -128734,12 +129772,12 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
                   navAttention: sidebarNavAttention
                 }
               ),
-              /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("div", { className: "shell__sizes", role: "region", "aria-label": "Side panel sizes", children: [
-                !sidebarCollapsed && layout.layout !== "phone" && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(PaneResizer, { side: "sidebar", scope: browserPreferenceScope }),
-                railVisible && !railCollapsed && layout.layout === "desktop" && /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(PaneResizer, { side: "rail", scope: browserPreferenceScope })
+              /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)("div", { className: "shell__sizes", role: "region", "aria-label": "Side panel sizes", children: [
+                !sidebarCollapsed && layout.layout !== "phone" && /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(PaneResizer, { side: "sidebar", scope: browserPreferenceScope }),
+                railVisible && !railCollapsed && layout.layout === "desktop" && /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(PaneResizer, { side: "rail", scope: browserPreferenceScope })
               ] }),
-              /* @__PURE__ */ (0, import_jsx_runtime164.jsxs)("main", { className: "main", id: workspaceId, tabIndex: -1, inert: !!layout.drawer, children: [
-                /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(PanelDensityDefaultProvider, { density: display.settings.density, children: /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+              /* @__PURE__ */ (0, import_jsx_runtime167.jsxs)("main", { className: "main", id: workspaceId, tabIndex: -1, inert: !!layout.drawer, children: [
+                /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(PanelDensityDefaultProvider, { density: display.settings.density, children: /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
                   MetaDock,
                   {
                     maximized,
@@ -128770,7 +129808,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
                 ) }),
                 dock.focusedTarget?.kind !== "agent-chat" ? voiceBar : null
               ] }),
-              railVisible ? /* @__PURE__ */ (0, import_jsx_runtime164.jsx)(
+              railVisible ? /* @__PURE__ */ (0, import_jsx_runtime167.jsx)(
                 SignalsRail,
                 {
                   onExpand: layout.toggleRail,
@@ -128796,14 +129834,14 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
 }
 
 // src/index.tsx
-var import_jsx_runtime165 = require("react/jsx-runtime");
+var import_jsx_runtime168 = require("react/jsx-runtime");
 function createConsoleApp(target2, options = {}) {
   if (!target2) {
     throw new Error("target element is required");
   }
   const baseUrl = options.baseUrl || "";
   const root4 = (0, import_client2.createRoot)(target2);
-  root4.render(/* @__PURE__ */ (0, import_jsx_runtime165.jsx)(ConsoleApp, { mcpAppsHost: options.mcpAppsHost, customPanels: options.customPanels, panelService: options.panelService, baseUrl, storageNamespace: options.storageNamespace, markdownUrlPolicy: options.markdownUrlPolicy }));
+  root4.render(/* @__PURE__ */ (0, import_jsx_runtime168.jsx)(ConsoleApp, { mcpAppsHost: options.mcpAppsHost, customPanels: options.customPanels, panelService: options.panelService, baseUrl, storageNamespace: options.storageNamespace, markdownUrlPolicy: options.markdownUrlPolicy }));
   return {
     unmount() {
       root4.unmount();

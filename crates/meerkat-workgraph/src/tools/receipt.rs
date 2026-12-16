@@ -175,7 +175,10 @@ impl Change {
             snoozed_until,
             external_refs,
         } = request;
-        let WorkItemTargetsUpdate { finish_by } = targets;
+        let WorkItemTargetsUpdate {
+            finish_by,
+            wait_note,
+        } = targets;
         let set = [
             ("title", title.is_some()),
             ("description", description.is_some()),
@@ -187,6 +190,7 @@ impl Change {
             ("snoozed_until", snoozed_until.is_some()),
             ("external_refs", !external_refs.is_empty()),
             ("finish_by", finish_by.is_some()),
+            ("wait_note", wait_note.is_some()),
         ];
         Self::Updated {
             fields: set

@@ -39,6 +39,9 @@ export interface WorkGraphLedgerRead {
   readyItemIds: string[] | null;
   /// Read by id or retained after a failed refresh, without snapshot readiness.
   outsideSnapshotIds?: string[];
+  operational?: boolean;
+  supportsDisposition?: boolean;
+  supportsWaitNote?: boolean;
   capturedAt: string | null;
   eventHighWaterMark: number | null | undefined;
   /// The read was cut. With finished rows held: the page of every status was
@@ -199,6 +202,8 @@ async function snapshotWindow(
   // its internal edges. Keep that evidence with the rows it describes.
   const result = {
     ...first,
+    supports_disposition: pages.every(page => page.supports_disposition === true),
+    supports_wait_note: pages.every(page => page.supports_wait_note === true),
     captured_at: last.captured_at ?? first.captured_at,
     event_high_water_mark: last.event_high_water_mark ?? first.event_high_water_mark,
     items: pages.flatMap(page => page.items ?? []),
@@ -230,6 +235,9 @@ function workingSetFrom({ result: live, more, moved }: SnapshotWindow, limit: nu
   const items = live?.items ?? [];
   const truncated = cutOf(live, limit);
   return {
+    operational: live?.operational,
+    supportsDisposition: live?.supports_disposition,
+    supportsWaitNote: live?.supports_wait_note,
     items,
     edges: live?.edges ?? [],
     attention: live?.attention ?? [],
@@ -260,6 +268,9 @@ async function ledgerFrom(
   const truncated = cutOf(first, limit);
   const total = typeof first?.total_items === "number" ? first.total_items : null;
   const base = {
+    operational: first?.operational,
+    supportsDisposition: first?.supports_disposition,
+    supportsWaitNote: first?.supports_wait_note,
     capturedAt: first?.captured_at ?? null,
     eventHighWaterMark: first?.event_high_water_mark,
     scope: { realm_id: first?.realm_id, namespace: first?.namespace, all_namespaces: first?.all_namespaces },
@@ -315,6 +326,8 @@ async function ledgerFrom(
     : null;
   return {
     ...base,
+    supportsDisposition: base.supportsDisposition === true && live.supports_disposition === true,
+    supportsWaitNote: base.supportsWaitNote === true && live.supports_wait_note === true,
     items: joined,
     edges: [...edges.values()],
     attention: [...attention.values()],

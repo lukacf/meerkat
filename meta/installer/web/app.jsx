@@ -13,7 +13,7 @@ import "./fonts/fonts.css";
 import "./styles.css";
 import { GuidedSetup } from "./guided.jsx";
 import { CapabilityRequirements } from "./capability-requirements.jsx";
-import { changeReadRequirement } from "./capability-requirements.mjs";
+import { changeReadRequirement, connectionSummary } from "./capability-requirements.mjs";
 import { NativeBundleSelection } from "./native-bundle-selection.jsx";
 import {
   DEFAULT_MODELS,
@@ -1178,11 +1178,12 @@ export function App() {
             <div className="statusbar">
               <span>
                 <span className="status-dot" />
-                {members.length} agents <i /> {bp.agent_classes.length} classes{" "}
-                <i /> {edges.length} links
+                {members.length} {members.length === 1 ? "agent" : "agents"} <i />
+                {bp.agent_classes.length} {bp.agent_classes.length === 1 ? "class" : "classes"}
+                <i /> {edges.length} {edges.length === 1 ? "link" : "links"}
               </span>
               <span>
-                {bp.connections.length} MCP connections <i />{" "}
+                {connectionSummary(bp)} <i />{" "}
                 {bp.target === "mac"
                   ? "macOS"
                   : bp.target === "gcp"

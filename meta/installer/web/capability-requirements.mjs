@@ -5,6 +5,21 @@ export const requirementGroups = [
   ["may_request", "Optional requests for operator review"],
 ];
 
+// Count declarations per member. Neither a declaration nor a configured
+// MCP server tells us which tools a running member can currently call.
+export function connectionSummary(plan) {
+  const connections = plan.connections.length;
+  let declarations = 0;
+  for (const member of Object.values(plan.requirements || {})) {
+    for (const [group] of requirementGroups) declarations += member[group]?.length ?? 0;
+  }
+  const counts = [];
+  if (declarations) counts.push(`${declarations} requirement${declarations === 1 ? "" : "s"}`);
+  if (connections || !declarations)
+    counts.push(`${connections} MCP connection${connections === 1 ? "" : "s"}`);
+  return counts.join(" · ");
+}
+
 const logicalName = /^[a-z][a-z0-9_-]{0,79}$/;
 const operationName = /^[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)+$/;
 

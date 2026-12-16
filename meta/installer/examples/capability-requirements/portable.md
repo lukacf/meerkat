@@ -31,9 +31,11 @@ review it again to refresh the download.
 
 The destination can use Connect's `meta-host` feature with default features
 off. Parse the approved bytes with `PortableTeam::parse` and mount the
-resolver via `ReadPlanHook`. This example's strict read-only policy permits
-in-memory requests only. A member must request a fresh review after a rebuild.
-The host still checks its live binding before every read.
+resolver via `ReadPlanHook`. On each build the hook installs the channel read
+and registers the document read behind Core's grant gate. A read-only
+member can ask its operator for access in conversation. The operator
+grants the specific tool through Meta. Core checks live grants after
+restart and on every call. The destination still checks the data binding.
 
 ## What the file contains
 

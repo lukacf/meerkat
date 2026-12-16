@@ -5,7 +5,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import example from "../examples/capability-requirements/blueprint.json" with { type: "json" };
 import { blueprintDiff, canResizeClass, removeClass, resizeClass } from "./state.mjs";
-import { changeReadRequirement } from "./capability-requirements.mjs";
+import { changeReadRequirement, connectionSummary } from "./capability-requirements.mjs";
 import { manualFeedback } from "./guided-state.mjs";
 import { loadTestModule } from "./test-support/bundle.mjs";
 
@@ -141,4 +141,14 @@ test("read form matches operation, logical name, scope, member and list constrai
   const replaced = changeReadRequirement(bp, { member: draft.member, group: draft.group, row: rows[0] }, draft);
   assert.equal(replaced.requirements[draft.member].needs.length, 128);
   assert.equal(replaced.requirements[draft.member].needs[0].operation, draft.operation);
+});
+
+test("editor counts requirements separately from configured connections", () => {
+  const empty = { connections: [] };
+  assert.equal(connectionSummary(empty), "0 MCP connections");
+  assert.equal(connectionSummary({ ...empty, requirements: example.requirements }), "2 requirements");
+  const mixed = { connections: [{}], requirements: { "reader:main": { may_request: [{}] } } };
+  assert.equal(connectionSummary(mixed), "1 requirement · 1 MCP connection");
+  mixed.requirements["editor:main"] = { needs: [{}] };
+  assert.equal(connectionSummary(mixed), "2 requirements · 1 MCP connection");
 });

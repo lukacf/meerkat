@@ -11,11 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
-- Agents can use the same member address for a work order as the
-  gateway. An offer to `{"kind":"member","member":"ops:reviewer"}`
-  uses the durable identity in the caller’s team. Check the `name` in
-  `identity_list` when available. A profile cannot select the recipient.
-  Values starting with `mk--` are literal member IDs.
+- Agents and gateway callers can offer work by durable name
+  (`{"kind":"identity","identity":"ops:reviewer"}`) or exact roster ID
+  (`{"kind":"member_id","member_id":"reviewer-7"}`). Core keeps the two
+  distinct even when one member’s name matches another’s ID. Agents can
+  copy the name from `identity_list` or the ID from `list_members`.
 - The WorkGraph queue shows current work, waits, expiry and recent progress.
   Operators can record what they need and when to resume, defer an open
   item until a chosen time and review related changes together.

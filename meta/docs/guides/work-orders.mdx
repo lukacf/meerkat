@@ -112,39 +112,41 @@ reference has their arguments.
 
 **Choose a member of your own mob.**
 
-The `member` shorthand below requires `workgraph_order_offer` from 0.9.26
-or later. In 0.9.25, use the full `local` key instead. For member `intake`
-in mob `ops`, set `acceptor` to
+The `member_id` and `identity` forms of `workgraph_order_offer` require
+0.9.26 or later. In 0.9.25, use the full `local` key. For member ID
+`intake` in mob `ops`, set `acceptor` to
 `{"kind":"local","key":{"kind":"agent","id":"mob/ops/agent/intake"}}`.
-This version distinction applies to the agent tool, not to the Meta RPC
-`meta/workgraph/orders/offer`.
+The older `member` form belongs to Meta RPC, not to the agent tool.
 
-For either `assign` or `transfer`,
-pass the recipient in `acceptor` to `workgraph_order_offer`. For example,
-a Meta member can offer a check to the colleague named `ops:reviewer`.
+For `assign` and `transfer`, pass
+the recipient in `acceptor` to `workgraph_order_offer`. If the agent’s
+`identity_list` tool shows the durable `name` as `ops:reviewer`, offer
+a check like this.
 
 ```json
 {
   "kind": "assign",
-  "acceptor": {"kind": "member", "member": "ops:reviewer"},
+  "acceptor": {"kind": "identity", "identity": "ops:reviewer"},
   "subject": {"proposed": {"title": "Check the March invoices"}},
   "input_key": "march-invoices-1"
 }
 ```
 
-Core’s native tool takes the exact member ID from a roster you may read.
-If you have `list_members`, copy `agent_identity`. Meta’s member tools
-also accept the durable `name` shown by `identity_list` when available.
-Both routes use the same name mapping as
-`meta/workgraph/orders/offer`. Meta reads every value starting with
-`mk--` as a literal member ID. If the durable name itself starts that way,
-copy the actual member ID from the roster.
+If you have the agent’s native `list_members` tool, you can instead copy
+the exact `agent_identity` into
+`{"kind":"member_id","member_id":"mk--ops_creviewer"}`. The public
+`meta/list_members` RPC uses the same field name for a decoded alias.
+Do not copy that alias into `member_id`.
+
+Core uses the caller’s mob and reads `member_id` literally. It encodes
+`identity` once, even when the durable name starts with `mk--`. Choose the
+form by where you got the value. One member’s name can match another’s ID.
 
 A role, profile, communications `peer_id` or display slug cannot select
-the recipient. The tool neither looks up profiles nor expands roster
-visibility. The `member` form applies only to offers. List filters keep
-their existing forms. You can still use an explicit `local` owner key,
-or a declared `counterpart` for [new work in another mob](#orders-between-two-mobs).
+the recipient. The tool grants no additional roster access. These forms
+apply only to offers. List filters still use the recorded designation.
+You can also use an explicit `local` owner key or a declared `counterpart`
+for [new work in another mob](#orders-between-two-mobs).
 
 If the member tool returns `authority_not_live`, no assignment was made.
 The same refusal can concern either party. It does not tell you whether
@@ -226,7 +228,12 @@ and a person signed in to the Console.
 2. **Read its revision.** The offer names the item's revision as you last
    read it. If the item changed since, the offer is refused and you read it
    again.
-3. **Offer it**, naming the member by its name:
+3. **Offer it** by durable name (`identity`) or exact roster ID
+   (`member_id`) from 0.9.26. For a 0.9.25 gateway, use
+   `"acceptor": {"kind":"member","member":"intake"}` for `intake`.
+   The RPC still accepts `member` in 0.9.26. This form
+   reads values starting with `mk--` as literal IDs. Use `identity` for
+   a durable name that starts that way.
 
 ```json
 {
@@ -236,7 +243,7 @@ and a person signed in to the Console.
   "params": {
     "operation_key": "handover-invoice-check-1",
     "kind": "transfer",
-    "acceptor": { "kind": "member", "member": "intake" },
+    "acceptor": { "kind": "identity", "identity": "intake" },
     "subject": {
       "item": {
         "item_id": "work_0197a3c2-51f0-7c3e-9d1a-0c8e5b7a2f10",
@@ -320,7 +327,7 @@ Describe the item in place of naming one:
 {
   "operation_key": "ask-intake-supplier-list-1",
   "kind": "assign",
-  "acceptor": { "kind": "member", "member": "intake" },
+  "acceptor": { "kind": "identity", "identity": "intake" },
   "subject": {
     "proposed": {
       "title": "Compile the supplier list",

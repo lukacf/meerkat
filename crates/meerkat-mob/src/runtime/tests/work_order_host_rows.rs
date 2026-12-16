@@ -2491,7 +2491,7 @@ async fn work_order_members_offer_and_accept_through_their_own_order_tools() {
 
     // Retrying with only the recipient corrected commits under the same key.
     let mut by_member = offer(&reviewer_key);
-    by_member["acceptor"] = serde_json::json!({"kind":"member","member":reviewer.as_str()});
+    by_member["acceptor"] = serde_json::json!({"kind":"member_id","member_id":reviewer.as_str()});
     let offered = member_tool_answer(&liaison_tools, "workgraph_order_offer", by_member).await;
     assert_eq!(offered["outcome"], "committed", "{offered}");
     let order_id = offered["receipt"]["order_id"]

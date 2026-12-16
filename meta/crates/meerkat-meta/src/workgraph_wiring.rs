@@ -830,10 +830,9 @@ impl ScopePinnedWorkGraphTools {
     /// witnessed `workgraph_policy_escalate` whose supervisor key names one
     /// ([`Self::admit_escalation`]).
     ///
-    /// An offer's member designation is validated and its acceptor named
-    /// by member id before the offer forwards
-    /// ([`offer_with_the_acceptor_by_member_id`]), witnessed or not, bound
-    /// slot or not, and no permit is taken.
+    /// An offer takes no permit. Only explicit local agent keys use
+    /// [`offer_with_the_acceptor_by_member_id`]. Core binds typed member
+    /// addresses to the offering actor's mob.
     async fn admit(
         &self,
         name: &str,
@@ -1019,9 +1018,11 @@ const NO_BINDABLE_MEMBER_DENIAL: &str = "workgraph_member_not_bindable";
 /// The stock tool a member offers a work order with.
 const ORDER_OFFER_TOOL: &str = "workgraph_order_offer";
 
-/// Resolve a member designation or a local agent key with the same name
-/// rule as the RPC door. The build supplies the offering member's mob.
-/// Forward unchanged arguments byte for byte.
+/// Normalize only an explicit local agent key, as the RPC door does
+/// ([`crate::rpc::work_order_methods::acceptor_by_member_id`]). A bare
+/// agent key takes the mob from the build. Forward all other forms byte
+/// for byte. Core resolves `member_id` and `identity` using the bound
+/// actor and rejects malformed offers.
 fn offer_with_the_acceptor_by_member_id(
     mob: Option<&meerkat_mob::MobId>,
     name: &str,
@@ -1030,14 +1031,13 @@ fn offer_with_the_acceptor_by_member_id(
     let Ok(mut args) = serde_json::from_str::<serde_json::Value>(pinned.get()) else {
         return Ok(pinned);
     };
-    let Some(object) = args.as_object_mut() else {
+    let Some(acceptor) = args
+        .get("acceptor")
+        .and_then(|acceptor| crate::rpc::work_order_methods::acceptor_by_member_id(mob, acceptor))
+    else {
         return Ok(pinned);
     };
-    if !crate::rpc::work_order_methods::name_the_acceptor_by_member_id(mob, object)
-        .map_err(|error| meerkat_core::ToolError::invalid_arguments(name, error))?
-    {
-        return Ok(pinned);
-    }
+    args["acceptor"] = acceptor;
     serde_json::value::RawValue::from_string(args.to_string()).map_err(|error| {
         meerkat_core::ToolError::invalid_arguments(
             name,
@@ -1194,10 +1194,9 @@ impl meerkat_core::AgentToolDispatcher for ScopePinnedWorkGraphTools {
 /// before the write ([`ScopePinnedWorkGraphTools`], [`ToolPlane::Member`]).
 /// A member's tools answer a private member as they answer a name no
 /// member holds, with one denial, so the answer tells nothing about a
-/// member the caller may not see. A member's `workgraph_order_offer` has
-/// its acceptor named by member id before it reaches the member's own
-/// surface ([`offer_with_the_acceptor_by_member_id`]). Every other call
-/// reaches that surface with the bytes it was made with.
+/// member the caller may not see. Only a local agent key in an offer
+/// can be rewritten ([`offer_with_the_acceptor_by_member_id`]). Typed
+/// member addresses reach Core unchanged.
 ///
 /// The value is late-bound twice. The scope is bound when the runtime
 /// prepares its mob, before any member is built ([`Self::bind`]): a member
@@ -1406,12 +1405,10 @@ impl MemberWorkGraphTools {
 /// refused the two calls that admission judges,
 /// `workgraph_attention_reassign` and `workgraph_policy_escalate`, with or
 /// without a goal's attention in the turn: the host makes both changes for
-/// that mob with its own WorkGraph methods. A `workgraph_order_offer` has
-/// its acceptor named by member id, as on a member of the launch mob
-/// ([`offer_with_the_acceptor_by_member_id`]): an agent key that holds a
-/// name alone names a member of this member's own mob (`mob_id`). Every
-/// other call reaches the member's own surface with the bytes it was made
-/// with, and the catalog is the member's own.
+/// that mob with its own WorkGraph methods. As in the launch mob, only
+/// explicit local agent keys on offers can be rewritten
+/// ([`offer_with_the_acceptor_by_member_id`]). Core handles typed member
+/// addresses on the member's own surface.
 struct HostedMemberWorkGraphTools {
     inner: Arc<dyn meerkat_core::AgentToolDispatcher>,
     /// The mob the build names for its member.
@@ -1663,6 +1660,26 @@ pub fn attach_workgraph_tools_with_store(
 mod tests {
     use super::*;
     use meerkat::{AgentFactory, Config, CreateWorkItemRequest, WorkGraphStoreKind};
+
+    #[test]
+    fn native_order_addresses_reach_the_actor_bound_tool_unchanged() {
+        let mob = meerkat_mob::MobId::from("launch");
+        for raw in [
+            r#"{ "acceptor": { "kind":"member_id", "member_id":"mk--team_calice" } }"#,
+            r#"{ "acceptor": { "kind":"identity", "identity":"mk--team_calice" } }"#,
+            r#"{ "acceptor": { "kind":"identity", "identity":"team:alice", "mob_id":"other" } }"#,
+            r#"{ "acceptor": { "kind":"member", "member":"team:alice" } }"#,
+        ] {
+            for scope in [None, Some(&mob)] {
+                let pinned =
+                    serde_json::value::RawValue::from_string(raw.to_string()).expect("offer");
+                let forwarded =
+                    offer_with_the_acceptor_by_member_id(scope, ORDER_OFFER_TOOL, pinned)
+                        .expect("only Core interprets the address");
+                assert_eq!(forwarded.get(), raw);
+            }
+        }
+    }
 
     fn test_builder(dir: &Path) -> FactoryAgentBuilder {
         FactoryAgentBuilder::new(AgentFactory::new(dir).comms(true), Config::default())

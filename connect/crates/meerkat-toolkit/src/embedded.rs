@@ -10,6 +10,8 @@
 //! filters in the final model catalog. The ordinary named call goes through
 //! Core review and the live owner again, even after publication.
 
+mod grants;
+pub use grants::{McpRead, McpReadRequests};
 mod recovery;
 pub use recovery::RecoveryError;
 mod snapshots;
@@ -44,7 +46,7 @@ const STATUS: &str = "tools_status";
 fn valid_tool_name(name: &str) -> bool {
     !matches!(
         name,
-        REQUEST | STATUS | TOOL_CATALOG_LOAD_NAME | TOOL_CATALOG_SEARCH_NAME
+        REQUEST | STATUS | grants::NAME | TOOL_CATALOG_LOAD_NAME | TOOL_CATALOG_SEARCH_NAME
     ) && (1..=64).contains(&name.len())
         && name
             .bytes()
@@ -81,6 +83,10 @@ pub trait PreparedRead: Send + Sync {
 
 #[derive(Debug, thiserror::Error)]
 pub enum RegistrationError {
+    #[error("the runtime cannot hold grant requests for this subject")]
+    MissingGrantHost,
+    #[error("expected an exact catalog with a callable, model-visible read from this MCP server")]
+    UnavailableRead,
     #[error("invalid operation or resource identifier")]
     InvalidScope,
     #[error("expected a nonempty set of distinct operations and model-visible tool names")]

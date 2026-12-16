@@ -74,6 +74,38 @@ See the [Core session test](../meerkat-toolkit/tests/embedded_acquisition.rs)
 and the [Meta roster test](tests/mobkit_setup_member/embedded.rs) for
 working host composition and scripted model calls.
 
+### Ask for a read on an existing MCP connection
+
+If Core already makes the tool available, use it directly, including through
+deferred discovery. When the host has mounted a provider but gates the
+server, it can offer `request_connected_read` to a session allowed to submit
+durable decisions. A request writes a proposal. A strictly read-only team
+can still use the session-local proposals described above.
+
+1. Choose a provider operation whose **entire input space** is confined to
+   the intended account and resource. Only the host can mark it read-only.
+   A grant covers a published tool on a server, including every argument
+   the provider accepts. Never map a channel alias to a search across a
+   whole workspace.
+2. Use the session's runtime surface for the trusted router, process its
+   initial connection notifications and review its exact catalog. Map an
+   operation and resource to one published name, purpose and requested
+   duration. Rebuild the mapping after a router refresh. Retire pending
+   decisions and live grants before replacing a server or reusing a name.
+3. Construct `McpReadRequests::new(&bindings, router.clone(), reads)?` for
+   a session, or `McpReadRequests::for_member` with the build's trusted member
+   and live incarnation. Compose it alongside the same router. Configure the
+   runtime's grant decision host and the build's `GrantGatedTools` for that
+   server. The request never starts or configures a server.
+4. The model supplies only `operation` and `resource`. Core returns a decision
+   ID, deadline and actual proposed lifetime. A joined request keeps its
+   original lifetime. An issued decision records what happened. Current
+   visibility, policy and admission still govern each ordinary named call.
+
+The [stdio test](tests/connected_read.rs) starts a local fixture, asks for
+one read, approves it through Core, checks the single server call and revokes
+the grant. It also tests an ungated server and a stale router snapshot.
+
 ### Resolve a team’s service requirements
 
 For a Rust host that already has a reviewed application, pass its portable

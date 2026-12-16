@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Added
 
+- In **Roster → Team settings**, preview and verify display groups,
+  context and instructions for several agents. The Console defers a
+  member’s whole change if a profile or runtime change would replace
+  its setup.
 - **Today → Coordination** shows per-agent token cost estimates, the
   reference rates and the number of turns priced in each interval.
 - In **Agent Details**, check a loaded hosted team member’s model, overrides,

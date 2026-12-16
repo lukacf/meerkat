@@ -192,19 +192,7 @@ fn create_schedule_arguments() -> (Value, &'static [&'static str]) {
                 "type": "string",
                 "description": "The message the schedule sends.",
             },
-            "trigger": {
-                "type": "object",
-                "description": "When it sends, tagged by `type`: `once` with `due_at_utc`; \
-                                `interval` with `start_at_utc`, `every_seconds` (60 or more) and \
-                                an optional `end_at_utc`; or `calendar` with `timezone` and the \
-                                fields `minute`, `hour`, `day_of_month`, `month` and \
-                                `day_of_week`, each `{\"kind\": \"any\"}` or `{\"kind\": \
-                                \"values\", \"values\": [...]}`. Times are RFC 3339.",
-                "properties": {
-                    "type": { "type": "string", "enum": ["once", "interval", "calendar"] },
-                },
-                "required": ["type"],
-            },
+            "trigger": catalog::schedule_trigger(),
             "name": {
                 "type": "string",
                 "description": "A name for the schedule.",

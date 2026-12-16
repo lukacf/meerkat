@@ -7,16 +7,6 @@ use super::*;
 const READ: &[Permission] = &[WorkgraphRead];
 const WRITE: &[Permission] = &[WorkgraphWrite];
 
-fn core_fields(tools: &[Value], core: &str) -> Value {
-    tools
-        .iter()
-        .find(|schema| schema["name"] == core)
-        .map_or_else(
-            || json!({}),
-            |tool| tool["inputSchema"]["properties"].clone(),
-        )
-}
-
 fn item_tools() -> Vec<DoorTool> {
     let core = meerkat::workgraph_tools_list();
     let policy = core_fields(&core, "workgraph_policy_escalate")["completion_policy"].clone();

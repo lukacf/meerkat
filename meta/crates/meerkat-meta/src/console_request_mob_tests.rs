@@ -6010,6 +6010,97 @@ fn an_operator_connected_alice_and_bob(snapshot: &Value) -> bool {
     })
 }
 
+/// The MCP adapter must preserve the target on every step, including the
+/// operation receipt and audit read. Both rosters contain the same names.
+#[tokio::test]
+async fn scoped_mcp_topology_changes_only_the_named_team() {
+    use super::mcp_door::test_client::{create_personal, tool_answer};
+
+    let (_launch_dir, launch) = editable_runtime_with_alice_and_bob("mcp-launch").await;
+    let (_second_dir, second) = editable_runtime_with_alice_and_bob("mcp-second").await;
+    let other = second.mob_id();
+    let state = ConsoleJsonState {
+        mcp_door: super::ConsoleMcpDoor::On,
+        decisions: crate::console_auth_config::parse_console_auth_config(&json!({
+            "provider": "jwt", "accounts": "personal",
+            "shared_secret": DOOR_ROWS_SIGNING_SECRET,
+            "email_allowlist": [DOOR_ROWS_ADMIN, DOOR_ROWS_WITHOUT_RULES],
+        }))
+        .expect("personal sign-in"),
+        ..door_rows_state(&launch, other.as_str())
+    };
+    let (app, _resolver) = console_of_two_mobs_over(state, &launch, &second);
+    let permissions = &["topology_read", "topology_write"];
+    let create = |email| {
+        let login = door_rows_token(email);
+        let app = app.clone();
+        async move { create_personal(&app, &login, permissions, json!({"kind":"never"})).await }
+    };
+    let grant = create(DOOR_ROWS_ADMIN).await;
+    let token = grant["token"].as_str();
+    let restricted = create(DOOR_ROWS_WITHOUT_RULES).await;
+    let mut params = json!({
+        "mob_id":other,"operations":alice_bob_operations("connect"),"expected_revision":0,
+    });
+    let plan = tool_answer(&app, token, "meta_plan_topology", params.clone())
+        .await
+        .expect("preview");
+    assert_eq!(plan["authority"], json!(other));
+    assert_eq!(plan["base_revision"], 0);
+    params["idempotency_key"] = json!("connect-only-on-second");
+    assert!(
+        tool_answer(
+            &app,
+            restricted["token"].as_str(),
+            "meta_apply_topology",
+            params.clone()
+        )
+        .await
+        .is_err()
+    );
+    let receipt = tool_answer(&app, token, "meta_apply_topology", params.clone())
+        .await
+        .expect("apply on second");
+    assert_eq!(receipt["status"], "applied");
+    assert_eq!(receipt["revision"], 1);
+    let replay = tool_answer(&app, token, "meta_apply_topology", params)
+        .await
+        .expect("idempotent retry");
+    assert_eq!(replay["operation_id"], receipt["operation_id"]);
+    for (team, revision) in [(launch.mob_id(), 0), (other, 1)] {
+        let mob = json!({"mob_id":team});
+        let view = tool_answer(&app, token, "meta_topology", mob.clone())
+            .await
+            .expect("view");
+        assert_eq!(view["revision"], revision);
+        assert_eq!(an_operator_connected_alice_and_bob(&view), revision == 1);
+        let audit = tool_answer(&app, token, "meta_topology_audit", mob)
+            .await
+            .expect("audit");
+        let appears = audit["records"]
+            .as_array()
+            .expect("records")
+            .iter()
+            .any(|row| row["operation_id"] == receipt["operation_id"]);
+        assert_eq!(appears, revision == 1);
+        let operation = tool_answer(
+            &app,
+            token,
+            "meta_topology_operation",
+            json!({"mob_id":team, "operation_id":receipt["operation_id"]}),
+        )
+        .await;
+        if revision == 1 {
+            assert_eq!(
+                operation.expect("operation")["operation_id"],
+                receipt["operation_id"]
+            );
+        } else {
+            assert!(operation.is_err());
+        }
+    }
+}
+
 /// The console's topology methods tell two mobs apart. On a console of two
 /// mobs whose members have the same names, an administrator's apply that
 /// names the second mob connects that mob's two members and moves that

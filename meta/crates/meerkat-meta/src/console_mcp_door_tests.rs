@@ -2565,6 +2565,18 @@ fn scoped_inventory_has_valid_schemas_and_no_ambient_writes() {
         let schema = &tool.input_schema;
         let fields = schema["properties"].as_object().expect("schema fields");
         assert_eq!(schema["additionalProperties"], false, "{name}");
+        if matches!(method, "meta/schedule/create" | "meta/schedule/update") {
+            let trigger = jsonschema::Validator::new(&fields["trigger"]).expect("trigger schema");
+            let mut every = hourly();
+            every["every_seconds"] = json!(60);
+            assert!(trigger.is_valid(&every), "{name}");
+            every["every_seconds"] = json!(59);
+            assert!(!trigger.is_valid(&every), "{name}");
+            assert!(trigger.is_valid(&json!({"type":"once","due_at_utc":"2027-01-01T10:00:00Z"})));
+            assert!(trigger.is_valid(&json!({"type":"calendar","timezone":"UTC",
+                "minute":{"kind":"values","values":[5,30]},"hour":{"kind":"any"}})));
+            assert!(!trigger.is_valid(&json!({"type":"once","target":"somebody-else"})));
+        }
         if matches!(method, "meta/identity/create" | "meta/identity/plan") {
             let mut change = json!({
                 "request_id":"new-agent",

@@ -33,6 +33,37 @@ fn entry(
     DoorTool::new(name, method, permissions, description, properties, required)
 }
 
+fn core_fields(tools: &[Value], core: &str) -> Value {
+    tools
+        .iter()
+        .find(|schema| schema["name"] == core)
+        .map_or_else(
+            || json!({}),
+            |tool| tool["inputSchema"]["properties"].clone(),
+        )
+}
+
+/// Reuse the scheduler's wire shapes. Only a trigger crosses this boundary.
+/// The target, sender and policy still come from the Console.
+pub(super) fn schedule_trigger() -> Value {
+    let fields = core_fields(&meerkat::schedule_tools_list(), "meerkat_schedule_create");
+    let mut trigger = fields["trigger"].clone();
+    let Some(interval) = trigger
+        .get_mut("oneOf")
+        .and_then(Value::as_array_mut)
+        .and_then(|variants| {
+            variants
+                .iter_mut()
+                .find(|v| v["properties"]["type"]["const"] == "interval")
+        })
+    else {
+        return Value::Bool(false);
+    };
+    interval["properties"]["every_seconds"]["minimum"] =
+        json!(super::super::schedules::MIN_CONSOLE_INTERVAL_SECONDS);
+    trigger
+}
+
 fn string() -> Value {
     json!({"type":"string"})
 }

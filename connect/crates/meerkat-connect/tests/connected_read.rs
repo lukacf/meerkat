@@ -651,13 +651,28 @@ async fn a_premature_activation_leaves_the_same_agent_able_to_read_after_approva
     source.close().await.unwrap();
     assert_eq!(turn(&mut agent, "After closing").await, "retired");
     let subject = ToolGrantSubject::session(fixture.host.0.clone());
-    assert_eq!(
+    // Executed approvals leave the requests list. The durable grant
+    // records which decision was issued, even after its revocation.
+    assert!(
         fixture
             .machine
             .list_tool_grant_requests(&fixture.decisions, &subject, true)
             .unwrap()
-            .len(),
-        1
+            .is_empty()
+    );
+    let grants = fixture
+        .machine
+        .list_tool_grants(&subject, None)
+        .await
+        .unwrap();
+    assert_eq!(grants.grants.len(), 1);
+    assert_eq!(
+        grants.grants[0].record.grant_id,
+        ToolGrantId::approved(&held.decision_id)
+    );
+    assert_eq!(
+        grants.grants[0].status,
+        meerkat_runtime::tool_grant::ToolGrantStatus::Revoked
     );
     fixture.assert_started_once();
 }

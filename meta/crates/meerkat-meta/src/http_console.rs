@@ -4093,6 +4093,7 @@ const CONSOLE_METHODS_SERVED_PER_MOB: &[&str] = &[
     "meta/workgraph/claim",
     "meta/workgraph/close",
     "meta/workgraph/create",
+    "meta/workgraph/dispose",
     "meta/workgraph/events",
     "meta/workgraph/evidence/add",
     "meta/workgraph/facts",

@@ -2583,3 +2583,229 @@ async fn the_hosts_stdin_door_prunes_whatever_the_launch_says_of_audiences() {
         launch.runtime.shutdown().await;
     }
 }
+
+#[tokio::test]
+async fn operational_rows_and_dispositions_follow_the_same_scoped_item_visibility() {
+    let launch = launch(Says::AMembershipSource, true).await;
+    let public = &launch.open;
+    let private = &launch.confidential;
+    let snapshot = console(
+        &launch.app,
+        Some(OUTSIDER),
+        "meta/workgraph/snapshot",
+        json!({}),
+    )
+    .await;
+    assert_eq!(snapshot["result"]["operational"], true, "{snapshot}");
+    assert_eq!(snapshot["result"]["supports_disposition"], true);
+    assert!(!snapshot.to_string().contains(private.id.as_str()));
+    let row = &snapshot["result"]["items"][0]["operational"];
+    assert_eq!(row["work_ref"]["item_id"], json!(public.id));
+    assert_eq!(row["revision"], public.revision);
+    assert_eq!(row["state"], "ready");
+    assert!(row.get("running").is_none());
+
+    let body = |id: &str| {
+        json!({
+            "key":"reviewed-set-1",
+            "action":"cancel",
+            "items":[{"id":public.id,"expected_revision":public.revision},{"id":id,"expected_revision":private.revision}],
+            "reason":"Both checks have been replaced"
+        })
+    };
+    let method = "meta/workgraph/dispose";
+    let hidden = console(
+        &launch.app,
+        Some(OUTSIDER),
+        method,
+        body(private.id.as_str()),
+    )
+    .await;
+    let missing = console(&launch.app, Some(OUTSIDER), method, body(NAMES_NOTHING)).await;
+    assert_eq!(
+        refusal_without_its_id(&hidden, private.id.as_str()),
+        refusal_without_its_id(&missing, NAMES_NOTHING)
+    );
+    assert_eq!(
+        launch
+            .host
+            .get(None, None, public.id.clone())
+            .await
+            .unwrap()
+            .revision,
+        public.revision
+    );
+
+    let mut forged = body(private.id.as_str());
+    forged["actor"] = json!({"kind":"principal","id":MEMBER});
+    let refused = console(&launch.app, Some(MEMBER), method, forged).await;
+    assert!(refused.get("error").is_some(), "{refused}");
+    let done = console(&launch.app, Some(MEMBER), method, body(private.id.as_str())).await;
+    assert_eq!(done["result"]["actor"]["id"], MEMBER, "{done}");
+    assert_eq!(done["result"]["items"].as_array().unwrap().len(), 2);
+    let replay = console(&launch.app, Some(MEMBER), method, body(private.id.as_str())).await;
+    assert_eq!(replay["result"], done["result"]);
+    let after = console(
+        &launch.app,
+        Some(OUTSIDER),
+        method,
+        body(private.id.as_str()),
+    )
+    .await;
+    assert!(after["result"].is_null());
+}
+
+/// The group survives a fresh read, even though its retained item and its
+/// superseded source now belong to different snapshot windows. A reader of
+/// both items still cannot see another person's private disposition.
+#[tokio::test]
+async fn operational_history_belongs_to_one_operator_and_spans_visible_windows() {
+    let launch = launch(Says::AMembershipSource, true).await;
+    let source = &launch.confidential;
+    let kept = &launch.open;
+    let key = "retain-public-followup";
+    let reason = "The old entry is covered by the retained review";
+    let command = json!({
+        "key":key, "action":"supersede", "reason":reason,
+        "items":[{"id":source.id,"expected_revision":source.revision}],
+        "retained":{"id":kept.id,"expected_revision":kept.revision}
+    });
+    let write = console(&launch.app, Some(MEMBER), "meta/workgraph/dispose", command).await;
+    assert_eq!(write["result"]["key"], key, "{write}");
+    let read = "meta/workgraph/snapshot";
+    for (params, expected) in [
+        (json!({}), &kept.id),
+        (
+            json!({"include_terminal":true,"statuses":["cancelled"]}),
+            &source.id,
+        ),
+    ] {
+        let response = console(&launch.app, Some(MEMBER), read, params).await;
+        let row = &response["result"]["items"][0];
+        assert_eq!(row["id"], json!(expected), "{response}");
+        assert_eq!(
+            row["operational"]["dispositions"],
+            json!([write["result"]]),
+            "{response}"
+        );
+    }
+    let public = console(&launch.app, Some(OUTSIDER), read, json!({})).await;
+    assert_eq!(public["result"]["items"][0]["id"], json!(kept.id));
+    assert!(!public.to_string().contains(source.id.as_str()));
+    let shared = console(
+        &shared_console(&launch),
+        Some(MEMBER),
+        read,
+        at_the_shared_console(json!({})),
+    )
+    .await;
+    let host = stdin(&launch.runtime, read, json!({})).await;
+    for answer in [public, shared, host] {
+        assert!(answer["result"]["items"].is_array(), "{answer}");
+        for forbidden in [reason, key, "dispositions"] {
+            assert!(!answer.to_string().contains(forbidden), "{answer}");
+        }
+    }
+}
+
+/// Losing access to just one pin hides the entire receipt, including its
+/// key and free text, from the person who originally committed the group.
+#[tokio::test]
+async fn operational_history_rechecks_every_pin_under_the_readers_current_grant() {
+    let launch = launch(Says::AMembershipSource, true).await;
+    let public = &launch.open;
+    let private = &launch.confidential;
+    let pin = |item: &WorkItem| meerkat::WorkDispositionPin::new(item.id.clone(), item.revision);
+    let before = launch
+        .host
+        .clone()
+        .with_commit_origin(meerkat::WorkGraphCommitOrigin::Operator {
+            principal: OUTSIDER.into(),
+        })
+        .for_caller(WorkOwnerKey::principal(OUTSIDER).unwrap())
+        .await
+        .unwrap()
+        .with_audience_grant(WorkGraphAudienceGrant::member_of([finance()]));
+    before
+        .dispose_group(meerkat::WorkDispositionRequest::new(
+            meerkat::WorkAdmissionKey::new("only-when-given").unwrap(),
+            meerkat::WorkDispositionAction::Consolidate,
+            vec![pin(public)],
+            Some(pin(private)),
+            "Personal note".into(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(before.recent_dispositions(None).await.unwrap().len(), 1);
+    let answer = console(
+        &launch.app,
+        Some(OUTSIDER),
+        "meta/workgraph/snapshot",
+        json!({}),
+    )
+    .await;
+    assert_eq!(answer["result"]["items"][0]["id"], json!(public.id));
+    for forbidden in [
+        private.id.as_str(),
+        "Personal note",
+        "only-when-given",
+        "dispositions",
+    ] {
+        assert!(!answer.to_string().contains(forbidden), "{answer}");
+    }
+    // Seeing both items does not give the other operator's receipt.
+    let member = console(
+        &launch.app,
+        Some(MEMBER),
+        "meta/workgraph/snapshot",
+        json!({}),
+    )
+    .await;
+    assert_eq!(member["result"]["items"].as_array().unwrap().len(), 2);
+    assert!(!member.to_string().contains("dispositions"));
+}
+
+#[tokio::test]
+async fn operational_wait_note_is_checked_saved_and_scoped_to_the_readable_item() {
+    let launch = launch(Says::AMembershipSource, true).await;
+    let item = &launch.open;
+    let note =
+        json!({"reason":"Need the corrected input","resume_when":"After reviewer verification"});
+    let body = |id: &str, rev: u64, value: Value| json!({"id":id,"expected_revision":rev,"wait_note":{"op":"set","value":value},"snoozed_until":"2099-01-01T00:00:00Z"});
+    let method = "meta/workgraph/update";
+    for params in [
+        body(
+            launch.confidential.id.as_str(),
+            launch.confidential.revision,
+            note.clone(),
+        ),
+        body(
+            item.id.as_str(),
+            item.revision,
+            json!({"reason":"  ","resume_when":"review"}),
+        ),
+        body(item.id.as_str(), item.revision, json!({"reason":"waiting"})),
+    ] {
+        let failed = console(&launch.app, Some(OUTSIDER), method, params).await;
+        assert!(failed.get("error").is_some(), "{failed}");
+    }
+    let params = body(item.id.as_str(), item.revision, note.clone());
+    let answer = console(&launch.app, Some(OUTSIDER), method, params.clone()).await;
+    assert_eq!(answer["result"]["item"]["wait_note"], note, "{answer}");
+    let stale = console(&launch.app, Some(OUTSIDER), method, params).await;
+    assert!(stale.get("error").is_some(), "{stale}");
+    let page = console(
+        &launch.app,
+        Some(OUTSIDER),
+        "meta/workgraph/snapshot",
+        json!({}),
+    )
+    .await;
+    assert_eq!(page["result"]["supports_wait_note"], true);
+    let row = &page["result"]["items"][0];
+    assert_eq!(row["wait_note"], note);
+    assert_eq!(row["operational"]["state"], "deferred", "{page}");
+    assert_eq!(row["revision"], item.revision + 1);
+    assert!(!page.to_string().contains(launch.confidential.id.as_str()));
+    launch.runtime.shutdown().await;
+}

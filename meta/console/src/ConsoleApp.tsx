@@ -1854,6 +1854,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // methods it lists.
   const [standingOffered, setStandingOffered] = React.useState(false);
   const [workSnapshotOffered, setWorkSnapshotOffered] = React.useState(false);
+  const [dispositionOffered, setDispositionOffered] = React.useState(false);
+  const [workUpdateOffered, setWorkUpdateOffered] = React.useState(false);
   const [workOrdersOffer, setWorkOrdersOffer] = React.useState<ConsoleWorkOrdersOffer>(NO_CONSOLE_WORK_ORDERS);
   // Whether the gateway serves the reads of the agents' records: the
   // details pane then shows who asked for an agent and when, and the roster
@@ -4136,6 +4138,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         setStandingOffered(capabilities.featureCapabilities?.includes("mob_standing") === true &&
           capabilities.methods.includes("meta/mobs/standing"));
         setWorkSnapshotOffered(capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.workgraphSnapshot)));
+        setDispositionOffered(capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.workgraphDispose)));
+        setWorkUpdateOffered(capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.workgraphUpdate)));
         setAgentRecordOffered(
           capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.getAgentRecord)),
         );
@@ -4158,6 +4162,8 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         setWorkOrdersOffer(NO_CONSOLE_WORK_ORDERS);
         setStandingOffered(false);
         setWorkSnapshotOffered(false);
+        setDispositionOffered(false);
+        setWorkUpdateOffered(false);
         setAgentRecordOffered(false);
         setAgentListOffered(false);
         setRoutingOffered(false);
@@ -5312,6 +5318,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         refreshing: current.refreshing,
         readingMore: current.readingMore,
         items: ledger?.items ?? [],
+        operational: ledger?.operational,
+        supportsDisposition: ledger?.supportsDisposition,
+        supportsWaitNote: ledger?.supportsWaitNote,
         edges: ledger?.edges ?? [],
         attention: ledger?.attention ?? [],
         // The events stay as a person's request read them.
@@ -8812,7 +8821,25 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         <WorkGraphPanel
           runtimeControl={runtimeControl}
           data={workGraphData}
+          observer={experience?.workgraph?.can_manage === true ? workGraphClaimant?.trim() : undefined}
+          updateWait={canManageWorkGraph && workUpdateOffered && workGraphData.supportsWaitNote === true && workGraphClaimant
+            ? async request => {
+              if (consoleReadOnlyRef.current || teamVisitRef.current !== teamVisit) throw new Error("WorkGraph access changed.");
+              return executeHeadlessCommand(CONSOLE_COMMAND_NAMES.workgraphUpdate,
+                controlWorkbenchTarget("workgraph"), request, { launchDoor: true });
+            } : undefined}
           canManage={canManageWorkGraph}
+          disposition={canManageWorkGraph && dispositionOffered && workGraphData.supportsDisposition === true && workGraphClaimant
+            ? {
+              principal: workGraphClaimant.trim(),
+              send: async request => {
+                if (consoleReadOnlyRef.current || teamVisitRef.current !== teamVisit) {
+                  throw new Error("WorkGraph access changed.");
+                }
+                return executeHeadlessCommand(CONSOLE_COMMAND_NAMES.workgraphDispose,
+                  controlWorkbenchTarget("workgraph"), request, { launchDoor: true });
+              },
+            } : undefined}
           onRefresh={() => requestWorkGraphRead("person")}
           onWantFinished={setWorkGraphWantsFinished}
           onReadMore={() => requestWorkGraphRead("more")}

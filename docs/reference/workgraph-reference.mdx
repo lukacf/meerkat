@@ -3620,6 +3620,46 @@ transcript. Rebuild it from a fresh read for each new turn or after a
 restart. A change during the turn does not refresh a reference already
 sent. Recheck before acting and apply the host's usual permission checks.
 
+### Select an instruction when the run starts
+
+Suppose Mira asks a coordinator to wait for the restore test on build
+417. The coordinator assigns a reviewer to check that build. A Rust
+host can show the reviewer the approval behind Mira’s instruction even
+when the reviewer has no register tools. The host must already have
+applied that instruction to the reviewer’s session.
+
+With the `session-store` feature, install a selector when you construct
+the persistent executor. Associate the exact session and input ID of the
+review with the action. Only return a selection when the model may see
+its identifiers. Use a participant’s bound register service with a
+`WorkInstructionReader` that opens the current session.
+
+```rust
+use meerkat::surface::{PersistentRuntimeExecutor, WorkInstructionSelection};
+
+let selection = WorkInstructionSelection {
+    register, slot, responsibility, proposal, ruling, work, topic,
+};
+let review_input_id = input.id().clone();
+let executor = PersistentRuntimeExecutor::new(service, machine, session_id.clone())
+    .with_instruction_selector(move |session, input_id| {
+        (session == &session_id && input_id == &review_input_id)
+            .then(|| selection.clone())
+    });
+```
+
+The executor asks the selector on a fresh content turn with a single
+input. It skips retries, resumed runs, checkpoints and batches. Keep
+the lookup local and quick. Reinstall the selector when rebuilding an
+executor and use current host records to match new inputs.
+
+The executor checks the selected approval and instruction at dispatch,
+so a withdrawal while the review was queued can prevent delivery.
+A failed check leaves the reference out and the turn proceeds. A
+successful check attaches the same request-only reference described
+above. It remains available after compaction within this turn. Supply
+it through just one path and check the decision again before acting.
+
 ### Mob host answers
 
 A mob runtime (`meerkat-mob`) can give the register's host answers for its

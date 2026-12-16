@@ -3969,6 +3969,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AdmitModelRoutingAssistantTurn`()
 - Guards:
   - `pending_finite`
+  - `finite_override_absent`
 - Emits: `SwitchTurnFiniteOverrideActivated`, `ModelRoutingStatusChanged`
 - To: `Idle`
 
@@ -3977,6 +3978,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AdmitModelRoutingAssistantTurn`()
 - Guards:
   - `pending_finite`
+  - `finite_override_absent`
 - Emits: `SwitchTurnFiniteOverrideActivated`, `ModelRoutingStatusChanged`
 - To: `Attached`
 
@@ -3985,6 +3987,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AdmitModelRoutingAssistantTurn`()
 - Guards:
   - `pending_finite`
+  - `finite_override_absent`
 - Emits: `SwitchTurnFiniteOverrideActivated`, `ModelRoutingStatusChanged`
 - To: `Running`
 
@@ -19194,6 +19197,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `fence_binding_matches`
   - `generation_binding_matches`
   - `exact_active_terminal_worker`
+  - `cancellation_not_selected`
   - `superseding_interaction_unique`
 - Emits: `LiveInteractionSupersededWithoutCancellation`
 - To: `Idle`
@@ -19208,6 +19212,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `fence_binding_matches`
   - `generation_binding_matches`
   - `exact_active_terminal_worker`
+  - `cancellation_not_selected`
   - `superseding_interaction_unique`
 - Emits: `LiveInteractionSupersededWithoutCancellation`
 - To: `Attached`
@@ -19222,6 +19227,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `fence_binding_matches`
   - `generation_binding_matches`
   - `exact_active_terminal_worker`
+  - `cancellation_not_selected`
   - `superseding_interaction_unique`
 - Emits: `LiveInteractionSupersededWithoutCancellation`
 - To: `Running`
@@ -19236,6 +19242,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `fence_binding_matches`
   - `generation_binding_matches`
   - `exact_active_terminal_worker`
+  - `cancellation_not_selected`
   - `superseding_interaction_unique`
 - Emits: `LiveInteractionSupersededWithoutCancellation`
 - To: `Retired`
@@ -19250,6 +19257,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `fence_binding_matches`
   - `generation_binding_matches`
   - `exact_active_terminal_worker`
+  - `cancellation_not_selected`
   - `superseding_interaction_unique`
 - Emits: `LiveInteractionSupersededWithoutCancellation`
 - To: `Stopped`
@@ -21987,6 +21995,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `exact_binding`
   - `exact_queued_edge`
   - `conversation_not_started`
+  - `provider_turn_absent`
 - Emits: `LiveContextAppendDeferred`
 - To: `Idle`
 
@@ -21997,6 +22006,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `exact_binding`
   - `exact_queued_edge`
   - `conversation_not_started`
+  - `provider_turn_absent`
 - Emits: `LiveContextAppendDeferred`
 - To: `Attached`
 
@@ -22007,6 +22017,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `exact_binding`
   - `exact_queued_edge`
   - `conversation_not_started`
+  - `provider_turn_absent`
 - Emits: `LiveContextAppendDeferred`
 - To: `Running`
 
@@ -22075,6 +22086,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor)
 - Guards:
   - `exact_binding`
+  - `channel_binding_present`
   - `delivered_edge_is_covered`
 - Emits: `LiveContextAppendAlreadyCovered`
 - To: `Idle`
@@ -22084,6 +22096,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor)
 - Guards:
   - `exact_binding`
+  - `channel_binding_present`
   - `delivered_edge_is_covered`
 - Emits: `LiveContextAppendAlreadyCovered`
 - To: `Attached`
@@ -22093,6 +22106,7 @@ _Generated from the Rust machine catalog. Do not edit by hand._
 - On: `AuthorizeLiveContextAppend`(channel_id, runtime_id, fence_token, generation, append_id, previous_cursor, next_cursor)
 - Guards:
   - `exact_binding`
+  - `channel_binding_present`
   - `delivered_edge_is_covered`
 - Emits: `LiveContextAppendAlreadyCovered`
 - To: `Running`

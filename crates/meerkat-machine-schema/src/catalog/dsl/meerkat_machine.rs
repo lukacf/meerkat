@@ -16158,6 +16158,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.model_routing_pending_switch_request_id != None
                 && self.model_routing_pending_switch_turns != None
             }
+            // Recovery excludes an active override while a finite request
+            // is pending. Expose that fact to the per-arm exclusivity check.
+            // A request without a turn count can still coexist with an override.
+            guard "finite_override_absent" { self.model_routing_turn_override_id == None }
             update {
                 self.model_routing_turn_override_id = Some(self.model_routing_pending_switch_request_id.get("value"));
                 self.model_routing_turn_request_id = Some(self.model_routing_pending_switch_request_id.get("value"));
@@ -36274,6 +36278,15 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && self.live_delegation_worker_identity_by_operation.get_cloned(operation_id) == Some(worker_identity)
                 && self.live_delegation_worker_terminal_by_operation.contains_key(operation_id)
             }
+            // A terminal worker cannot also be starting or running. Make
+            // the earlier cancellation arm's selection explicit here.
+            guard "cancellation_not_selected" {
+                !(self.live_delegation_operation_by_interaction.get_cloned(interaction_id) == Some(operation_id)
+                    && (self.live_delegation_worker_phase_by_operation.get_copied(operation_id)
+                            == Some(LiveDelegationWorkerPhase::Running)
+                        || self.live_delegation_worker_phase_by_operation.get_copied(operation_id)
+                            == Some(LiveDelegationWorkerPhase::StartAuthorized)))
+            }
             guard "superseding_interaction_unique" {
                 !self.live_interaction_channel_by_id.contains_key(superseding_interaction_id)
             }
@@ -40161,6 +40174,10 @@ macro_rules! meerkat_catalog_machine_dsl {
                 && !self.live_result_recovery_replacement_by_channel.contains_key(channel_id)
                 && !self.live_revoked_execution_channels.contains(channel_id)
             }
+            // A provider turn requires a started conversation on this channel.
+            guard "provider_turn_absent" {
+                !self.live_provider_turn_by_channel.contains_key(channel_id)
+            }
             to Idle
             emit LiveContextAppendDeferred {
                 channel_id: channel_id, append_id: append_id,
@@ -40262,6 +40279,11 @@ macro_rules! meerkat_catalog_machine_dsl {
                 self.live_execution_runtime_id_by_channel.get_cloned(channel_id) == Some(runtime_id)
                 && self.live_execution_fence_by_channel.get_copied(channel_id) == Some(fence_token)
                 && self.live_execution_generation_by_channel.get_copied(channel_id) == Some(generation)
+            }
+            // A deferred edge can compare two absent sessions as equal.
+            // Requiring this channel's session rules out replay in that case.
+            guard "channel_binding_present" {
+                self.live_channel_session_by_channel.contains_key(channel_id)
             }
             guard "delivered_edge_is_covered" {
                 next_cursor == previous_cursor + 1

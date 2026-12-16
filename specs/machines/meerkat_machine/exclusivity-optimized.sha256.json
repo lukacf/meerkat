@@ -6,10 +6,10 @@
     "requested_profile": "ci",
     "admission_profile": "ci",
     "disposition": "optimized",
-    "model_sha256": "95a92675fd63636a7766ea6fb07c05459103b36fe67b17af8c13127fc2a3070f",
+    "model_sha256": "5568858d6a9e60867eca3012abc961d3a570fb002c810f7efbdc23995a723007",
     "config_sha256": "65401d6b0143359eeae6de45bc3b62a88ca00856aa74d948a79b6da38f7d65c8",
-    "incoming_companion_sha256": "183225e1d384be5db7c4e0a8d941f03c017fb226c46d772b4b6280fde0974b65",
-    "output_companion_sha256": "b517fdacf34776c165f8e951420ec4456f4df25ad70d47b328c34f52c9ee514c",
+    "incoming_companion_sha256": "ab3417797b588c4b0ee3e07f82f3fc2a2b3703aae8dd31c0bd7a364bfb38a970",
+    "output_companion_sha256": "aa1a62ef15db4560b3c837233eca2c204b6f3635f30dc2ba6f644a7c78567bfc",
     "admitted_transitions": {
       "AbortCancelAfterBoundaryDispatchAttached": [
         "0..2"
@@ -2890,10 +2890,10 @@
     "requested_profile": "deep",
     "admission_profile": "deep",
     "disposition": "optimized",
-    "model_sha256": "95a92675fd63636a7766ea6fb07c05459103b36fe67b17af8c13127fc2a3070f",
+    "model_sha256": "5568858d6a9e60867eca3012abc961d3a570fb002c810f7efbdc23995a723007",
     "config_sha256": "61a744f16928a345bcbd890dfa9e8b4cfb021195cca8d07dfd0be257a74887ce",
-    "incoming_companion_sha256": "183225e1d384be5db7c4e0a8d941f03c017fb226c46d772b4b6280fde0974b65",
-    "output_companion_sha256": "e8c9295886b97ea944328dbfed93185f33f4dd38bba1c23dde12df50765625ea",
+    "incoming_companion_sha256": "ab3417797b588c4b0ee3e07f82f3fc2a2b3703aae8dd31c0bd7a364bfb38a970",
+    "output_companion_sha256": "b94830658603808223bb9dba01b4326356cd85f9d8bcad1091432aa6e94447b8",
     "admitted_transitions": {
       "AbandonDeferredSessionPromotion": [
         "SessionIdValues"

@@ -39806,6 +39806,7 @@ mod steward_promotion_gate_tests {
             decision: GatingDecision,
         ) -> (GatingDecisionResult, GatingNoticeBatch) {
             let evidence = GatingDecisionEvidence {
+                mcp_token_id: None,
                 assurance: meerkat_core::ApprovalAssurance::PersonAuthenticated,
                 login_scope_digest: "digest".to_string(),
             };

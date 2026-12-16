@@ -5,8 +5,7 @@ import { QuoteSelectionAction } from "../../../packages/console-components/src/c
 import { DeliveredContextMessage } from "../../../packages/console-components/src/conversation/delivered-context-message";
 import type { ConsoleContextMessage } from "../../../packages/console-core/src/context-record";
 import { JumpToLatest } from "../../../packages/console-components/src/conversation/jump-to-latest";
-import { ConversationApprovals, pendingApprovalTurns, type ConversationApprovalProps } from "../../../packages/console-components/src/conversation/conversation-approvals";
-import { useQuestionReceiptPlacement, useQuestionSetsView } from "../../../packages/console-components/src/conversation/question-set-card";
+import { ConversationApprovals, pendingApprovalTurns, renderRowsWithReceipts, useConversationReceipts, type RowReceipts, type ConversationApprovalProps } from "../../../packages/console-components/src/conversation/conversation-approvals";
 import type { ConsoleQuoteSelection } from "../../../packages/console-components/src/conversation/context-selection";
 import type { MarkdownUrlPolicy } from "../../../packages/console-components/src/conversation/conversation-markdown";
 import { CompletedToolDisclosure, groupRoutineToolRows, ConversationPresentationProvider, ConversationRowStateScope, RowDetails, type ConversationDisplayLabels } from "../../../packages/console-components/src/conversation/presentation-policy";
@@ -75,7 +74,6 @@ import { EarlierHistoryDialog, type EarlierHistory } from "./EarlierHistoryDialo
 
 const NO_TURN_IDS: ReadonlySet<string> = new Set();
 const NO_INTERACTIONS: string[] = [];
-const NO_TURNS: ChatTurn[] = [];
 
 /// Test-only switch for the windowed transcript's oracle runs (see
 /// typing-lag-browser's equivalence scenario); production never sets it.
@@ -252,6 +250,8 @@ interface ChatTurn {
   id: string;
   messages: Msg[];
 }
+
+const turnMessages = (turn: ChatTurn) => turn.messages;
 
 interface ChatTurnPreview {
   title: string;
@@ -1489,7 +1489,7 @@ const TranscriptTurn = React.memo(function TranscriptTurn({
   onApprovalDecision,
   conversationId,
   approvalInteractionIds,
-  questionReceiptIds,
+  receipts,
   setSize,
   parkedHeight,
 }: {
@@ -1505,8 +1505,7 @@ const TranscriptTurn = React.memo(function TranscriptTurn({
   onApprovalDecision?: ConversationApprovalProps["onApprovalDecision"];
   conversationId?: string;
   approvalInteractionIds: string[];
-  /** The question sets answered or dismissed after this turn: their receipts. */
-  questionReceiptIds?: readonly string[];
+  receipts?: RowReceipts;
   /** Turns in the feed, or -1 while earlier turns can still load. */
   setSize: number;
   /** Set while parked outside the transcript window: in the DOM for
@@ -1569,15 +1568,15 @@ const TranscriptTurn = React.memo(function TranscriptTurn({
       role="article"
       tabIndex={-1}
     >
-      {groupRoutineToolRows(turn.messages, (message) => message.kind === "tool" ? message.blocks : undefined).map((run) => {
+      {renderRowsWithReceipts(turn.messages, receipts, rows => groupRoutineToolRows(rows, (message) => message.kind === "tool" ? message.blocks : undefined).map((run) => {
         const rows = run.rows.map((m) => <React.Fragment key={m.scrollRowId ?? m.id}>
           {daySeparator(m)}
           <MessageRow message={m} suppressWorked={m.id === suppressWorkedId} workGraphActions={workGraphActions} markdownUrlPolicy={markdownUrlPolicy} />
         </React.Fragment>);
         return <React.Fragment key={run.rows[0].scrollRowId ?? run.rows[0].id}>{run.tools.length >= 2 ? <CompletedToolDisclosure blocks={run.tools}>{rows}</CompletedToolDisclosure> : rows}</React.Fragment>;
-      })}
+      }))}
       <ConversationRowStateScope rowId={`approvals:${turn.id}`}>
-        <ConversationApprovals approvalSnapshot={approvalSnapshot} approvalIdentity={identity} onApprovalDecision={onApprovalDecision} conversationId={conversationId} interactionIds={approvalInteractionIds} questionReceiptIds={questionReceiptIds} />
+        <ConversationApprovals approvalSnapshot={approvalSnapshot} approvalIdentity={identity} onApprovalDecision={onApprovalDecision} conversationId={conversationId} interactionIds={approvalInteractionIds} />
       </ConversationRowStateScope>
     </div>
   );
@@ -1696,16 +1695,8 @@ const TranscriptView = React.memo(function TranscriptView({
   onTranscriptKeyDown: React.KeyboardEventHandler<HTMLDivElement>;
 }) {
   countRender("TranscriptView");
-  // A question set this console answered or dismissed is kept as a receipt
-  // after the turn that was the newest when it was closed, so later turns
-  // come below it. Placed over every turn, also the ones not mounted.
-  const closed = useQuestionSetsView()?.snapshot?.closed;
-  const receiptTurns = closed?.some(entry => entry.set.origin.identity === identity) ? turns : NO_TURNS;
-  const turnStartsMs = React.useMemo(() => receiptTurns.map((turn) => {
-    const at = Date.parse(turn.messages[0]?.createdAt ?? "");
-    return Number.isFinite(at) ? at : null;
-  }), [receiptTurns]);
-  const questionReceipts = useQuestionReceiptPlacement(identity, turnStartsMs);
+  // Place over all turns so a receipt leaves and returns with its own turn.
+  const receipts = useConversationReceipts(identity, turns, turnMessages);
   const todayKey = transcriptDayKey(new Date().toISOString());
   const dayLabelNow = React.useMemo(() => new Date(), [todayKey]);
   // Earlier turns can still load (revealed or from the server): size unknown.
@@ -1727,7 +1718,7 @@ const TranscriptView = React.memo(function TranscriptView({
         onApprovalDecision={onApprovalDecision}
         conversationId={conversationId}
         approvalInteractionIds={approvalInteractions.get(offset) ?? NO_INTERACTIONS}
-        questionReceiptIds={questionReceipts.byTurn[windowStart + offset]}
+        receipts={receipts.bySection.get(turn)}
         setSize={setSize}
         parkedHeight={parkedHeight}
       />
@@ -1804,7 +1795,8 @@ const TranscriptView = React.memo(function TranscriptView({
         />
       ) : renderTurn(slot.index, slot.kind === "parked" ? slot.height : undefined))}
       <div className="conv__updates" role="article" aria-label="Conversation updates">
-        <ConversationApprovals approvalSnapshot={approvalSnapshot} approvalIdentity={identity} onApprovalDecision={onApprovalDecision} conversationId={conversationId} questionReceiptIds={questionReceipts.unplaced} />
+        {receipts.unplaced}
+        <ConversationApprovals approvalSnapshot={approvalSnapshot} approvalIdentity={identity} onApprovalDecision={onApprovalDecision} conversationId={conversationId} />
         {liveSpeech && liveSpeech.length > 0 && (
           <div
             role="group"

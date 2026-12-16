@@ -113,7 +113,7 @@ b = "team_group"
 # forward messages to wired peers.
 
 [profiles.personal]
-model = "claude-sonnet-4-5"
+model = "claude-sonnet-4-6"
 runtime_mode = "turn_driven"
 skills = ["personal_role"]
 external_addressable = true
@@ -123,7 +123,7 @@ external_addressable = true
 comms = true
 
 [profiles.team_group]
-model = "claude-sonnet-4-5"
+model = "claude-sonnet-4-6"
 runtime_mode = "turn_driven"
 skills = ["team_group_role"]
 external_addressable = true
@@ -133,7 +133,7 @@ external_addressable = true
 comms = true
 
 [profiles.triage]
-model = "claude-sonnet-4-5"
+model = "claude-sonnet-4-6"
 runtime_mode = "turn_driven"
 skills = ["triage_role"]
 external_addressable = false
@@ -143,7 +143,7 @@ external_addressable = false
 comms = true
 
 [profiles.research]
-model = "claude-sonnet-4-5"
+model = "claude-sonnet-4-6"
 runtime_mode = "turn_driven"
 skills = ["research_role"]
 external_addressable = false
@@ -153,7 +153,7 @@ external_addressable = false
 comms = true
 
 [profiles.calendar]
-model = "claude-sonnet-4-5"
+model = "claude-sonnet-4-6"
 runtime_mode = "turn_driven"
 skills = ["calendar_role"]
 external_addressable = false
@@ -163,7 +163,7 @@ external_addressable = false
 comms = true
 
 [profiles.gate]
-model = "claude-sonnet-4-5"
+model = "claude-sonnet-4-6"
 runtime_mode = "turn_driven"
 skills = ["gate_role"]
 external_addressable = false
@@ -1688,9 +1688,13 @@ class TestTeamIncident:
             await calendar2.respawn()
             cal_after = await calendar2.status()
 
-            assert cal_after.agent_runtime_id == cal_before.agent_runtime_id
-            assert cal_after.session_id == cal_before.session_id
-            assert cal_after.generation == cal_before.generation
+            assert cal_after.identity == cal_before.identity == "domain:calendar"
+            assert cal_after.state == "active"
+            assert cal_before.agent_runtime_id and cal_after.agent_runtime_id
+            assert cal_after.agent_runtime_id != cal_before.agent_runtime_id
+            assert cal_before.session_id and cal_after.session_id == cal_before.session_id
+            assert cal_before.generation is not None
+            assert cal_after.generation == cal_before.generation + 1
             print("[Phase 6] domain:calendar respawned — identity preserved")
 
             research_after = await research2.status()

@@ -20,6 +20,7 @@ function member(name: string, editable = true): ConsoleAgent {
 
 function fixture(refreshWork?: (names: string[]) => Promise<void>) {
   const writes: string[] = [];
+  const changes = new Map<string, Record<string, unknown>>();
   const reads: string[] = [];
   const saved = new Set<string>();
   const plans: string[] = [];
@@ -27,6 +28,14 @@ function fixture(refreshWork?: (names: string[]) => Promise<void>) {
   let wait: Promise<void> | undefined;
   const run: IdentityCommandRunner = async (command, params, about, by) => {
     if (command === "listAgentRecords") return { agents: [] };
+    if (about && by?.automatic && params.identity === about) {
+      const session_id = (about === "wrong-session" ? "another" : about) + "-session";
+      if (command === "getRoutingStatus") return {
+        identity: about, session_id, baseline_model: "team-base", effective_model: "team-active",
+        active_turn_override: { target_model: "team-override" }, pending_switch_turn: { target_model: "team-next" },
+      };
+      if (command === "getResolvedTools") return { identity: about, session_id, tools_source: "live", tools: ["team-search"] };
+    }
     if (!about || params.name !== about || !by?.automatic) throw new Error("expected one member and a no-wake call");
     if (command === "getAgentRecord") {
       reads.push(about);
@@ -34,8 +43,10 @@ function fixture(refreshWork?: (names: string[]) => Promise<void>) {
       const spec_digest = (saved.has(about) ? "saved-" : "digest-") + about;
       const spec_revision = saved.has(about) ? 3 : 2;
       return {
-        name: about, profile: "worker", spec_digest, spec_revision, readiness: "live",
-        instructions: about === "same" || saved.has(about) ? [replacement] : ["First", "Second"],
+        name: about, profile: about === "other-profile" ? "editor" : "worker", spec_digest, spec_revision, readiness: "live",
+        instructions: about === "same" ? [replacement] : ["First", "Second"],
+        ...changes.get(about),
+        ...(saved.has(about) && about === "mismatch" ? { presentation_group: "Other" } : {}),
         instruction_status: {
           mob_id: "team", identity: about, session_id: about + "-session", spec_digest, spec_revision,
           revision: 1, state: "effective", recorded_revision: 1, effective_revision: 1,
@@ -53,10 +64,11 @@ function fixture(refreshWork?: (names: string[]) => Promise<void>) {
       if (about === "stale") throw { rpcError: { code: -32058, data: { kind: "stale_spec" } } };
       if (about === "held") return { outcome: "pending_decision", decision_id: "decision-3", deadline_ms: Date.now() + 60_000 };
       saved.add(about);
+      changes.set(about, params.set as Record<string, unknown>);
       return {
         outcome: "done", agents: [{
           name: about, state: "committed", spec_digest: "saved-" + about, spec_revision: 3,
-          instructions: { kind: "applies_at_next_session", reason: "body_too_large" },
+          ...(changes.get(about)?.instructions ? { instructions: { kind: "applies_at_next_session", reason: "body_too_large" } } : {}),
         }],
       };
     }
@@ -65,7 +77,7 @@ function fixture(refreshWork?: (names: string[]) => Promise<void>) {
   function Roster({ agents, canChange = true }: { agents: ConsoleAgent[]; canChange?: boolean }) {
     const identityChanges = useIdentityChanges({
       flags: { available: true, canChange, canCreate: false, canRemove: false },
-      readable: true, run, refreshWork, onChanged: () => {}, workIds: (name) => work.get(name),
+      readable: true, routingReadable: true, resolvedReadable: true, run, refreshWork, onChanged: () => {}, workIds: (name) => work.get(name),
     });
     return (
       <AgentDirectoryProvider directory={createAgentDirectory(agents.map(agentDirectoryEntry))}>
@@ -74,7 +86,7 @@ function fixture(refreshWork?: (names: string[]) => Promise<void>) {
       </AgentDirectoryProvider>
     );
   }
-  return { Roster, writes, plans, work, reads, pause: (promise: Promise<void>) => { wait = promise; } };
+  return { Roster, writes, changes, plans, work, reads, pause: (promise: Promise<void>) => { wait = promise; } };
 }
 
 const open = () => fireEvent.click(screen.getByTestId("roster-team-instructions"));
@@ -92,6 +104,87 @@ async function preview(...names: string[]) {
 }
 
 describe("Team instructions in the roster", () => {
+  it("verifies saved group and context separately from effective instructions and live session checks", async () => {
+    const { Roster, plans, writes, reads, changes } = fixture();
+    render(<Roster agents={[member("one")]} />);
+    open();
+    fireEvent.click(screen.getByTestId("team-member:one"));
+    fireEvent.change(screen.getByLabelText("Display group"), { target: { value: "Shift A" } });
+    fireEvent.change(screen.getByLabelText("Replacement context (JSON)"), { target: { value: "{" } });
+    expect(screen.getByText(/valid JSON/)).toBeTruthy();
+    expect((screen.getByText("Preview changes") as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(screen.getByLabelText("Replacement context (JSON)"), { target: { value: '{"batch":7}' } });
+    fireEvent.click(screen.getByText("Preview changes"));
+    await screen.findByRole("button", { name: /Apply reviewed/ });
+    expect(plans).toEqual(["one"]);
+    expect(writes).toEqual([]);
+    expect(row("one").getByText("Shift A")).toBeTruthy();
+    expect(row("one").getByText(/Current context/)).toBeTruthy();
+    review("one");
+    fireEvent.click(apply());
+    await row("one").findByText("Saved settings verified");
+    expect([...changes.values()]).toEqual([{ presentation_group: "Shift A", context: { batch: 7 } }]);
+    expect(row("one").getByText("Effective")).toBeTruthy();
+    fireEvent.click(row("one").getByText("Check model and tools"));
+    for (const fact of ["team-active", "team-override", "team-next", "team-search"]) {
+      await row("one").findByText(fact);
+    }
+    const n = reads.length;
+    fireEvent.click(screen.getByText("Verify again"));
+    await waitFor(() => expect(reads.length).toBeGreaterThan(n));
+    expect(screen.queryByText("team-active")).toBeNull();
+    expect(writes).toEqual(["one"]);
+  });
+
+  it("reports an unverified setting when the saved value differs even at the expected revision", async () => {
+    const { Roster, writes } = fixture();
+    render(<Roster agents={[member("mismatch")]} />);
+    open();
+    fireEvent.click(screen.getByTestId("team-member:mismatch"));
+    fireEvent.change(screen.getByLabelText("Display group"), { target: { value: "Shift A" } });
+    fireEvent.click(screen.getByText("Preview changes"));
+    await screen.findByRole("button", { name: /Apply reviewed/ });
+    review("mismatch");
+    fireEvent.click(apply());
+    const panel = row("mismatch");
+    await panel.findByText("Saved revision 3");
+    await waitFor(() => expect(panel.queryByText("Checking instructions…")).toBeNull());
+    expect(panel.getByText("Saved settings · Unknown")).toBeTruthy();
+    expect(panel.queryByText("Effective")).toBeNull();
+    expect(panel.queryByText("Check model and tools")).toBeNull();
+    expect(writes).toEqual(["mismatch"]);
+  });
+
+  it("discards models and live tools that answer for another session", async () => {
+    const { Roster, writes } = fixture();
+    render(<Roster agents={[member("wrong-session")]} />);
+    await preview("wrong-session");
+    const panel = row("wrong-session");
+    fireEvent.click(await panel.findByText("Check model and tools"));
+    await panel.findByText("Live tools");
+    await waitFor(() => expect(panel.queryByText("Checking…")).toBeNull());
+    expect(screen.queryByText(/team-(active|override|next|search)/)).toBeNull();
+    expect(writes).toEqual([]);
+  });
+
+  it("allows other eligible members while deferring every field of a disruptive member change", async () => {
+    const { Roster, writes, plans } = fixture();
+    render(<Roster agents={[member("one"), member("other-profile")]} />);
+    open();
+    for (const name of ["one", "other-profile"]) fireEvent.click(screen.getByTestId("team-member:" + name));
+    fireEvent.change(screen.getByLabelText("Replacement instructions"), { target: { value: replacement } });
+    fireEvent.change(screen.getByLabelText("Profile"), { target: { value: "worker" } });
+    fireEvent.click(screen.getByText("Preview changes"));
+    await screen.findByRole("button", { name: /Apply reviewed/ });
+    expect(plans).toEqual(["one", "other-profile"]);
+    expect(row("other-profile").getByText(/Deferred/)).toBeTruthy();
+    expect(screen.queryByTestId("team-reviewed:other-profile")).toBeNull();
+    review("one");
+    fireEvent.click(apply());
+    await waitFor(() => expect(writes).toEqual(["one"]));
+    expect(row("other-profile").getByText(/Deferred/)).toBeTruthy();
+  });
+
   it("only offers the action and checkboxes where the caller may edit", () => {
     const { Roster } = fixture();
     const agents = [member("read-only", false), member("editor")];

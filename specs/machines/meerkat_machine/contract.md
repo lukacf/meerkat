@@ -21808,7 +21808,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `generation_binding_matches`
   - `tail_run_is_the_exact_cursor_range`
   - `head_row_is_the_batch_append`
-  - `every_tail_row_is_a_queued_heard_speech_replay`
+  - `every_batch_row_is_queued_for_the_channel`
+  - `heard_speech_run_or_unsuperseded_text_chat_pair`
   - `channel_has_no_pending_append`
   - `channel_accepts_context_delivery`
   - `safe_provider_turn_boundary`
@@ -21828,7 +21829,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `generation_binding_matches`
   - `tail_run_is_the_exact_cursor_range`
   - `head_row_is_the_batch_append`
-  - `every_tail_row_is_a_queued_heard_speech_replay`
+  - `every_batch_row_is_queued_for_the_channel`
+  - `heard_speech_run_or_unsuperseded_text_chat_pair`
   - `channel_has_no_pending_append`
   - `channel_accepts_context_delivery`
   - `safe_provider_turn_boundary`
@@ -21848,7 +21850,8 @@ _Generated from the Rust machine catalog. Do not edit by hand._
   - `generation_binding_matches`
   - `tail_run_is_the_exact_cursor_range`
   - `head_row_is_the_batch_append`
-  - `every_tail_row_is_a_queued_heard_speech_replay`
+  - `every_batch_row_is_queued_for_the_channel`
+  - `heard_speech_run_or_unsuperseded_text_chat_pair`
   - `channel_has_no_pending_append`
   - `channel_accepts_context_delivery`
   - `safe_provider_turn_boundary`

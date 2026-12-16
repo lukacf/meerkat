@@ -501,6 +501,26 @@ impl<H: WorkGraphFlowHost + ?Sized> WorkGraphFlowBridge<'_, H> {
         &self,
         request: LaunchWorkGraphFlowRequest,
     ) -> Result<WorkGraphFlowLaunchResult, WorkGraphFlowBridgeError> {
+        self.launch(request, None).await
+    }
+
+    /// Cite a ruling when binding an attempt. The host supplies the citation
+    /// separately from the launch request. It grants no execution authority.
+    /// On replay this method checks the supplied citation against the one
+    /// recorded at binding. It cannot add a citation to an existing attempt.
+    pub async fn launch_workgraph_flow_citing(
+        &self,
+        request: LaunchWorkGraphFlowRequest,
+        citation: meerkat::WorkExecutionCitation<'_>,
+    ) -> Result<WorkGraphFlowLaunchResult, WorkGraphFlowBridgeError> {
+        self.launch(request, Some(citation)).await
+    }
+
+    async fn launch(
+        &self,
+        request: LaunchWorkGraphFlowRequest,
+        citation: Option<meerkat::WorkExecutionCitation<'_>>,
+    ) -> Result<WorkGraphFlowLaunchResult, WorkGraphFlowBridgeError> {
         let workgraph = self
             .host
             .workgraph_execution_bridge()
@@ -564,6 +584,11 @@ impl<H: WorkGraphFlowHost + ?Sized> WorkGraphFlowBridge<'_, H> {
                     "execution binding {} was admitted under a different principal or Flow configuration",
                     existing.binding_id
                 )));
+            }
+            if let Some(citation) = citation {
+                workgraph
+                    .check_execution_citation(&existing, citation)
+                    .await?;
             }
             let reconciled = self.drive_work_execution(existing).await?;
             return Ok(WorkGraphFlowLaunchResult {
@@ -639,10 +664,19 @@ impl<H: WorkGraphFlowHost + ?Sized> WorkGraphFlowBridge<'_, H> {
             created_at: workgraph.store().get_store_time_utc().await?,
         };
 
-        let binding = workgraph
-            .bind_execution(candidate, request.expected_item_revision)
-            .await?
-            .binding;
+        let binding = match citation {
+            Some(citation) => {
+                workgraph
+                    .bind_execution_citing(candidate, request.expected_item_revision, citation)
+                    .await?
+            }
+            None => {
+                workgraph
+                    .bind_execution(candidate, request.expected_item_revision)
+                    .await?
+            }
+        }
+        .binding;
 
         let reconciled = self.drive_work_execution(binding).await?;
         Ok(WorkGraphFlowLaunchResult {

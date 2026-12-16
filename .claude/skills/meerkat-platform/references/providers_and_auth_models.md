@@ -168,11 +168,16 @@ contains dots), it runs as a model id with no catalog row, without the
 | `gpt-live-1.1`, `gpt-live-1` | S | not published | - |
 | `gpt-live-1-codex` (experimental) | S | not published | - |
 
+[Gemini API change, December 15, 2026](https://aistudio.google.com/docs/changelog#12-15-2026):
+Google routes Argon requests from existing projects to `gemini-4-carbon` at
+Carbon rates; new projects cannot call Argon. Use Carbon directly on a paid
+tier. A catalog entry does not establish access. This notice does not describe Vertex AI.
+
 Gemini (all 1,048,576 / 65,536 tokens, thinking via `thinking_level`):
 `gemini-4-carbon` (0.9.12, R; Google's strongest Gemini 4 reasoning model;
 paid Gemini API tiers only; levels `low`, `medium`, `high`, default
-`medium`), `gemini-4-argon` (R; paid Gemini API tiers only; levels
-`low`, `medium`, `high`, default `medium`), `gemini-4-hydrogen` (0.9.15, R;
+`medium`), `gemini-4-argon` (catalog tier R, deprecated on the Gemini API),
+`gemini-4-hydrogen` (0.9.15, R;
 Google's fast Gemini 4 model, on the free tier and the paid Gemini API
 tiers; levels `low`, `medium`, `high`, and from 0.9.23 `xhigh` through
 `reasoning_effort`; Google's default for it is `high`,

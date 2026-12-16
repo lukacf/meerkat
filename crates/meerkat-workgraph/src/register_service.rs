@@ -67,11 +67,16 @@
 //!
 //! A refused input writes nothing: no record, no key, no ledger entry.
 
+#[path = "execution_decision.rs"]
+mod execution_decision;
+pub use execution_decision::{WorkExecutionCitation, WorkExecutionDecision, WorkExecutionReview};
+
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
+use meerkat_core::lifecycle::TurnRequestContext;
 use meerkat_core::{
     InstructionActiveRef, InstructionEffect, InstructionSlot, InstructionTargetOwner, Session,
     SessionId,
@@ -328,6 +333,120 @@ impl Writes {
     }
 }
 
+/// What the host must verify against the original record. On a read,
+/// `principal` is the current reader, who may differ from the proposer.
+pub struct WorkInstructionOriginRequest<'a> {
+    /// The host-bound party asking to propose or cite.
+    pub principal: &'a WorkOwnerKey,
+    /// The register realm.
+    pub realm_id: &'a str,
+    /// The register namespace within this realm.
+    pub namespace: &'a WorkNamespace,
+    /// The responsibility whose readers may see the proposed words.
+    pub responsibility: &'a WorkResponsibilityId,
+    /// Absent on proposal, present on citation.
+    pub proposal: Option<&'a WorkProposalId>,
+    /// The session whose owner has authorized this operation.
+    pub session_id: &'a SessionId,
+    /// The exact applied entry in that session.
+    pub instruction: &'a InstructionActiveRef,
+}
+
+/// A host's evidence of who wrote this instruction, scoped to one local
+/// session revision. The host retains the original. The register commits
+/// a digest. Ordinary readers see the words in the proposal. The author
+/// and original message metadata stay with the host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkInstructionOrigin {
+    /// The session named by the host's original binding.
+    pub session_id: SessionId,
+    /// The entry bound to the original message when it was recorded.
+    pub instruction: InstructionActiveRef,
+    /// The authenticated author, identified within this host.
+    pub speaker: WorkOwnerKey,
+    /// Stable channel identifier, qualified by the host.
+    pub channel: String,
+    /// Stable message identifier within the channel.
+    pub message_id: String,
+    /// Exact version of the original message.
+    pub message_revision: String,
+    /// Time the author sent this revision.
+    pub authored_at: DateTime<Utc>,
+    /// Verbatim text. The entire message must match the instruction.
+    pub words: String,
+}
+
+impl WorkInstructionOriginRequest<'_> {
+    fn resolve(
+        &self,
+        source: &dyn WorkInstructionSource,
+        words: &str,
+    ) -> Result<Option<WorkInstructionOrigin>, WorkInstructionCitationError> {
+        use crate::register::{WORK_REGISTER_REF_MAX_BYTES, canonical_text};
+        use WorkInstructionCitationError::Unavailable;
+        let Some(origin) = source.original_message(self) else {
+            return Ok(None);
+        };
+        if &origin.session_id != self.session_id
+            || &origin.instruction != self.instruction
+            || origin.words != words
+            || origin.speaker.kind != WorkOwnerKind::Principal
+        {
+            return Err(Unavailable);
+        }
+        for field in [
+            &origin.speaker.id,
+            &origin.channel,
+            &origin.message_id,
+            &origin.message_revision,
+        ] {
+            if field.len() > WORK_REGISTER_REF_MAX_BYTES {
+                return Err(Unavailable);
+            }
+            canonical_text(
+                "instruction origin",
+                field.clone(),
+                WORK_REGISTER_REF_MAX_BYTES,
+            )
+            .map_err(|_| Unavailable)?;
+        }
+        Ok(Some(origin))
+    }
+}
+
+/// A host's separately authorized archive of original messages. A host
+/// that retains no such archive need not implement this interface. There
+/// is no fallback to the current session or to matching text.
+pub trait WorkInstructionHistory: Sync {
+    /// Check disclosure for this principal and exact proposal now. Return
+    /// only the independently retained record linked to that proposal.
+    /// Return None if the record is gone or access cannot be established.
+    fn original_for_history(
+        &self,
+        principal: &WorkOwnerKey,
+        realm_id: &str,
+        namespace: &WorkNamespace,
+        responsibility: &WorkResponsibilityId,
+        proposal: &WorkProposalId,
+    ) -> Option<WorkInstructionOrigin>;
+}
+
+/// A host's current assessment of an exact instruction revision for
+/// citation. This concerns the source only. It cannot change a ruling,
+/// modify a session or confer permission to act.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WorkInstructionValidity {
+    /// The source owner confirms the entry with no additional time limit.
+    Current,
+    /// The source owner supplied an exclusive UTC deadline.
+    Until(DateTime<Utc>),
+    /// The owner explicitly withdrew this revision.
+    Withdrawn,
+    /// The owner cannot establish validity or disclose it to this reader.
+    Unavailable,
+}
+
 /// The host's source for one session. Bind this to the session owner and
 /// the current authenticated request, never to a caller-supplied document.
 /// A register role is not session access. The owner must enforce its own
@@ -360,6 +479,35 @@ pub trait WorkInstructionSource: Sync {
         proposal: &WorkProposalId,
         slot: &InstructionSlot,
     ) -> Option<&Session>;
+
+    /// Check the owner's current validity record after the session,
+    /// approval and source commitment have been verified. The default
+    /// relies on the current entry supplied by [Self::for_citation].
+    /// Hosts with deadlines or external withdrawals must consult their
+    /// own record on each read, including after restart. Return
+    /// [WorkInstructionValidity::Unavailable] if that record is missing.
+    /// Never derive validity from an interpretation or the message text.
+    fn citation_validity(
+        &self,
+        _request: &WorkInstructionOriginRequest<'_>,
+    ) -> WorkInstructionValidity {
+        WorkInstructionValidity::Current
+    }
+
+    /// Supply a verified original only from a binding the host recorded
+    /// for this exact instruction revision. Independently authorize use
+    /// of the source on proposal and disclosure to the current reader on
+    /// citation. Never infer authorship from a requester or matching text.
+    /// Keep this evidence current under the same guard as the session.
+    ///
+    /// Returning `None` permits an unattributed proposal. Once a message
+    /// has been committed, missing evidence prevents citation.
+    fn original_message(
+        &self,
+        _request: &WorkInstructionOriginRequest<'_>,
+    ) -> Option<WorkInstructionOrigin> {
+        None
+    }
 }
 
 /// Obtain a fresh source for a service that outlives one request. The host
@@ -384,6 +532,28 @@ pub trait WorkInstructionReader: Send + Sync {
     ) -> Option<Arc<dyn WorkInstructionSource + Send>>;
 }
 
+/// The exact decision a host wants to reference in a foreground request.
+/// The session is the intended destination. It never selects the source.
+/// Supply the work and topic of the action being considered, independently
+/// of the proposal the host is checking.
+#[derive(Clone, Copy)]
+pub struct WorkInstructionContextRequest<'a> {
+    /// The session making the model request.
+    pub session: &'a SessionId,
+    /// The operator instruction already in that session.
+    pub slot: &'a InstructionSlot,
+    /// The responsibility under which it was proposed.
+    pub responsibility: &'a WorkResponsibilityId,
+    /// The proposal that recorded the source.
+    pub proposal: &'a WorkProposalId,
+    /// The particular approval the host intends to cite.
+    pub ruling: &'a WorkRulingId,
+    /// The action's work item.
+    pub work: &'a WorkItemId,
+    /// The action's topic.
+    pub topic: &'a crate::WorkDecisionTopic,
+}
+
 /// Original authorship as recorded by the operator instruction itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -401,6 +571,7 @@ pub struct WorkInstructionCitation {
     instruction: InstructionActiveRef,
     proposal: WorkProposal,
     approval: WorkRuling,
+    expires_at: Option<DateTime<Utc>>,
 }
 
 impl WorkInstructionCitation {
@@ -414,13 +585,20 @@ impl WorkInstructionCitation {
         &self.instruction
     }
 
+    /// The exclusive deadline the source owner supplied at read time.
+    /// None gives no assurance about future validity.
+    pub fn expires_at(&self) -> Option<DateTime<Utc>> {
+        self.expires_at
+    }
+
     /// The exact instruction, not the decider's statement or an interpretation.
     pub fn words(&self) -> &str {
         &self.proposal.question
     }
 
-    /// Neither the proposer nor the decider identifies who originally
-    /// wrote the instruction. Only the operator record can say that.
+    /// The session entry alone does not identify its author. For a
+    /// separately verified message, use
+    /// [`WorkRegisterService::cite_operator_instruction_with_origin`].
     pub const fn original_speaker(&self) -> WorkInstructionSpeaker {
         WorkInstructionSpeaker::Unavailable
     }
@@ -452,10 +630,20 @@ pub enum WorkInstructionCitationError {
     /// No applied, session-owned instruction matches the recorded target.
     #[error("the operator instruction is not available for citation")]
     Unavailable,
+    /// The register clock reached the source owner's exclusive deadline.
+    #[error("the operator instruction has expired")]
+    Expired,
+    /// The owner explicitly withdrew the verified revision.
+    #[error("the operator instruction was withdrawn")]
+    Withdrawn,
     /// The session could not validate its target or instruction entries.
     #[error(transparent)]
     InvalidSource(#[from] meerkat_core::InstructionStateError),
-    /// No stored proposal receipt binds these words to this exact source.
+    /// The requested reference cannot be represented within the turn budget.
+    #[error("the operator instruction reference exceeds the request context limit")]
+    ContextTooLarge,
+    /// No stored proposal receipt binds these words to this exact source,
+    /// or the requested destination, work, topic or ruling does not match.
     #[error("the proposal does not attest to this operator instruction")]
     Unrelated,
     /// Silence, answers, a rejection, exceptions or a superseded ruling do
@@ -465,6 +653,43 @@ pub enum WorkInstructionCitationError {
     /// The register refused the input or read, or the store failed.
     #[error(transparent)]
     Register(#[from] WorkRegisterError),
+}
+
+// Write into a fixed slice: a long or heavily escaped identifier must
+// never allocate an unbounded prompt or result in a partial reference.
+fn instruction_reference(
+    value: &impl serde::Serialize,
+) -> Result<TurnRequestContext, WorkInstructionCitationError> {
+    use WorkInstructionCitationError::{ContextTooLarge, Unavailable};
+
+    const LIMIT: usize = 2048;
+    let mut buffer = vec![0; LIMIT];
+    let mut remaining = buffer.as_mut_slice();
+    serde_json::to_writer(&mut remaining, value).map_err(|e| {
+        if e.is_io() {
+            ContextTooLarge
+        } else {
+            Unavailable
+        }
+    })?;
+    let written = LIMIT - remaining.len();
+    buffer.truncate(written);
+    let text = String::from_utf8(buffer).map_err(|_| Unavailable)?;
+    TurnRequestContext::new(text).map_err(|_| Unavailable)
+}
+
+#[test]
+fn instruction_reference_counts_encoded_bytes_and_never_truncates() {
+    // Two quotes around the string and two bytes for every escaped quote.
+    let exact = "\"".repeat(1023);
+    assert_eq!(
+        instruction_reference(&exact).map(|c| c.as_str().len()).ok(),
+        Some(2048)
+    );
+    assert!(matches!(
+        instruction_reference(&format!("{exact}x")),
+        Err(WorkInstructionCitationError::ContextTooLarge)
+    ));
 }
 
 /// Require both the current target and the verified origin-local entry. A
@@ -506,6 +731,54 @@ fn current_instruction(
         },
         body.to_owned(),
     ))
+}
+
+fn unconditional_approval(ruling: &WorkRuling) -> bool {
+    ruling.verdict == WorkVerdict::Approved
+        && ruling.superseded_by.is_none()
+        && ruling.exceptions.is_empty()
+}
+
+fn host_proposal(proposal: &WorkProposal) -> bool {
+    proposal.proposer.source == WorkActorSource::HostPrincipal
+        && proposal
+            .proposer
+            .party
+            .owner_key()
+            .is_some_and(|key| key.kind == WorkOwnerKind::Principal)
+}
+
+// Count every ruling on the action before testing eligibility. A rejection,
+// exception or inherited ruling can never be discarded to break a tie.
+fn sole_instruction_approval<'a>(
+    read: &'a WorkRegisterReadback,
+    work: &WorkItemId,
+    topic: &crate::WorkDecisionTopic,
+) -> Result<&'a WorkRuling, WorkInstructionCitationError> {
+    use WorkInstructionCitationError::NotApproved;
+
+    let mut matches = read.operative_for_action(work, topic);
+    let row = matches.next().ok_or(NotApproved)?;
+    let ruling = &row.ruling;
+    if matches.next().is_some()
+        || row.inherited_from.is_some()
+        || &read.responsibility.work != work
+        || ruling.responsibility != read.responsibility.id
+        || ruling.affects.as_slice() != std::slice::from_ref(work)
+        || !unconditional_approval(ruling)
+        || read.ruling_by_id(&ruling.id).is_none()
+    {
+        return Err(NotApproved);
+    }
+    let mut proposals = read.proposals.iter().filter(|p| p.id == ruling.proposal);
+    let proposal = proposals.next().ok_or(NotApproved)?;
+    if proposals.next().is_some()
+        || !host_proposal(proposal)
+        || proposal.ruling.as_ref() != Some(&ruling.id)
+    {
+        return Err(NotApproved);
+    }
+    Ok(ruling)
 }
 
 /// The responsibility register of one WorkGraph realm and namespace.
@@ -828,11 +1101,21 @@ impl WorkRegisterService {
             .for_proposal(principal, &realm, &namespace, &responsibility, &scope, slot)
             .ok_or(WorkInstructionCitationError::Unavailable)?;
         let (instruction, words) = current_instruction(session, slot)?;
+        let origin = WorkInstructionOriginRequest {
+            principal,
+            realm_id: &realm,
+            namespace: &namespace,
+            responsibility: &responsibility,
+            proposal: None,
+            session_id: session.id(),
+            instruction: &instruction,
+        }
+        .resolve(source, &words)?;
         let input = WorkRegisterInput::propose(responsibility, expected_version, scope, words);
         Ok(self
             .submit(
                 WorkRegisterRequest::new(key, input),
-                Some((session.id(), &instruction)),
+                Some((session.id(), &instruction, origin.as_ref())),
             )
             .await?)
     }
@@ -848,7 +1131,11 @@ impl WorkRegisterService {
     async fn submit(
         &self,
         request: WorkRegisterRequest,
-        source: Option<(&SessionId, &InstructionActiveRef)>,
+        source: Option<(
+            &SessionId,
+            &InstructionActiveRef,
+            Option<&WorkInstructionOrigin>,
+        )>,
     ) -> Result<WorkRegisterOutcome, WorkRegisterError> {
         let actor = self.actor()?.clone();
         request.input.validate()?;
@@ -938,13 +1225,17 @@ impl WorkRegisterService {
                 expected_version,
                 proposal,
                 text,
+                interpretation,
             } => {
                 self.answer(
                     &actor,
                     &responsibility,
                     expected_version,
                     &proposal,
-                    text,
+                    Answered {
+                        text,
+                        interpretation,
+                    },
                     now,
                 )
                 .await?
@@ -955,6 +1246,7 @@ impl WorkRegisterService {
                 proposal,
                 verdict,
                 statement,
+                reason,
                 exceptions,
                 supersedes,
             } => {
@@ -966,6 +1258,7 @@ impl WorkRegisterService {
                     Ruled {
                         verdict,
                         statement,
+                        reason,
                         exceptions,
                         supersedes,
                     },
@@ -1714,7 +2007,7 @@ impl WorkRegisterService {
         id: &WorkResponsibilityId,
         expected_version: u64,
         proposal: &WorkProposalId,
-        text: String,
+        answer: Answered,
         now: DateTime<Utc>,
     ) -> Result<Writes, WorkRegisterError> {
         let stored = self.taken_part_in(id, actor).await?;
@@ -1748,10 +2041,21 @@ impl WorkRegisterService {
                 "the ruling lifecycle recorded an answer of no party or to no proposal",
             ));
         };
+        // The caller interprets the proposal. Only check that the quotation
+        // is verbatim, after the ordinary participation and version checks.
+        if let Some(reading) = &answer.interpretation
+            && !proposal.question.contains(&reading.quote)
+        {
+            return Err(crate::WorkGraphError::InvalidInput(
+                "interpretation.quote must be an exact passage from the proposal".into(),
+            )
+            .into());
+        }
         proposal.answers.push(WorkProposalAnswer {
             by: actor.record(),
             role,
-            text,
+            text: answer.text,
+            interpretation: answer.interpretation,
             at: now,
         });
         responsibility.version = register_lifecycle::version_after_proposal_step(&responsibility)?;
@@ -1952,6 +2256,7 @@ impl WorkRegisterService {
             affects: proposal.affects.clone(),
             verdict: ruled.verdict,
             statement: ruled.statement,
+            reason: ruled.reason,
             exceptions: ruled.exceptions,
             supersedes: ruled.supersedes.clone(),
             superseded_by: None,
@@ -2317,13 +2622,111 @@ impl WorkRegisterService {
         responsibility: &WorkResponsibilityId,
         proposal: &WorkProposalId,
     ) -> Result<WorkInstructionCitation, WorkInstructionCitationError> {
+        self.cite_current_operator_instruction_with_origin(slot, responsibility, proposal)
+            .await
+            .map(|(citation, _)| citation)
+    }
+
+    /// Reopen the committed session and check both the approved citation
+    /// and its optional original message under one host guard. The host
+    /// must authorize the current reader on every call, including after a
+    /// restart. A missing committed original fails the read. Only proposals
+    /// admitted without a message can return a citation with no origin.
+    pub async fn cite_current_operator_instruction_with_origin(
+        &self,
+        slot: &InstructionSlot,
+        responsibility: &WorkResponsibilityId,
+        proposal: &WorkProposalId,
+    ) -> Result<
+        (WorkInstructionCitation, Option<WorkInstructionOrigin>),
+        WorkInstructionCitationError,
+    > {
+        let source = self
+            .open_instruction_source(slot, responsibility, proposal)
+            .await?;
+        self.cite_operator_instruction_with_origin(source.as_ref(), slot, responsibility, proposal)
+            .await
+    }
+
+    /// Prepare one [request-only reference](Self::operator_instruction_context)
+    /// using the host's [reader](Self::with_instruction_reader). Each call
+    /// reopens the source and keeps its guard through validation. The host
+    /// selects the exact decision and separately authorizes sharing the
+    /// identifiers with the model. Call again for each new turn.
+    pub async fn current_operator_instruction_context(
+        &self,
+        request: &WorkInstructionContextRequest<'_>,
+    ) -> Result<TurnRequestContext, WorkInstructionCitationError> {
+        let source = self
+            .open_instruction_source(request.slot, request.responsibility, request.proposal)
+            .await?;
+        self.operator_instruction_context(source.as_ref(), request)
+            .await
+    }
+
+    /// Discover a request-only reference for an action with exactly one
+    /// operative ruling. It must be a local, unconditional approval of an
+    /// instruction for this work alone. A competing ruling prevents
+    /// discovery even if only one proposal matches the instruction.
+    ///
+    /// The host must authorize sharing the discovered identifiers with the
+    /// model for this session and action. The reference grants no permission.
+    /// To check a particular ruling, use [Self::current_operator_instruction_context].
+    pub async fn current_operator_instruction_context_for_action(
+        &self,
+        session: &SessionId,
+        slot: &InstructionSlot,
+        work: &WorkItemId,
+        topic: &crate::WorkDecisionTopic,
+    ) -> Result<TurnRequestContext, WorkInstructionCitationError> {
+        self.instruction_principal()?;
+        // Discover only the IDs needed to ask the host for one source.
+        let (responsibility, proposal, ruling) = {
+            let read = self.readback_for_work(work).await?;
+            let approval = sole_instruction_approval(&read, work, topic)?;
+            (
+                approval.responsibility.clone(),
+                approval.proposal.clone(),
+                approval.id.clone(),
+            )
+        };
+        let request = WorkInstructionContextRequest {
+            session,
+            slot,
+            responsibility: &responsibility,
+            proposal: &proposal,
+            ruling: &ruling,
+            work,
+            topic,
+        };
+        let source = self
+            .open_instruction_source(slot, &responsibility, &proposal)
+            .await?;
+        let (citation, _) = self
+            .verify_instruction(
+                source.as_ref(),
+                slot,
+                &responsibility,
+                &proposal,
+                Some(&request),
+            )
+            .await?;
+        Self::instruction_context(&citation, &request)
+    }
+
+    async fn open_instruction_source(
+        &self,
+        slot: &InstructionSlot,
+        responsibility: &WorkResponsibilityId,
+        proposal: &WorkProposalId,
+    ) -> Result<Arc<dyn WorkInstructionSource + Send>, WorkInstructionCitationError> {
         let principal = self.instruction_principal()?;
         let (realm, namespace) = self.scope()?;
         let reader = self
             .instruction_reader
             .as_ref()
             .ok_or(WorkInstructionCitationError::Unavailable)?;
-        let source = reader
+        reader
             .open(
                 principal,
                 &realm,
@@ -2333,9 +2736,7 @@ impl WorkRegisterService {
                 slot,
             )
             .await
-            .ok_or(WorkInstructionCitationError::Unavailable)?;
-        self.cite_operator_instruction(source.as_ref(), slot, responsibility, proposal)
-            .await
+            .ok_or(WorkInstructionCitationError::Unavailable)
     }
 
     /// Resolve a proposal on this responsibility for a participating host
@@ -2351,14 +2752,34 @@ impl WorkRegisterService {
         responsibility: &WorkResponsibilityId,
         proposal_id: &WorkProposalId,
     ) -> Result<WorkInstructionCitation, WorkInstructionCitationError> {
-        use WorkInstructionCitationError::{NotApproved, Unavailable, Unrelated};
+        self.cite_operator_instruction_with_origin(source, slot, responsibility, proposal_id)
+            .await
+            .map(|(citation, _)| citation)
+    }
 
-        let principal = self.instruction_principal()?;
+    async fn instruction_proposal(
+        &self,
+        responsibility: &WorkResponsibilityId,
+        proposal_id: &WorkProposalId,
+        discovered: Option<&WorkInstructionContextRequest<'_>>,
+    ) -> Result<
+        (WorkProposal, WorkProposalCommitment, Vec<WorkRulingRead>),
+        WorkInstructionCitationError,
+    > {
+        use WorkInstructionCitationError::Unrelated;
         self.bound_seat_stands().await?;
         let (owner, role) = self.load(responsibility).await?;
         let (read, recorded) = self
             .read_with_commitment(owner, role, Some(proposal_id))
             .await?;
+        // Opening the guard can race a new ruling. Check uniqueness against
+        // the same read that supplied the proposal's admission commitment.
+        if let Some(request) = discovered {
+            let approval = sole_instruction_approval(&read, request.work, request.topic)?;
+            if &approval.id != request.ruling || &approval.proposal != proposal_id {
+                return Err(Unrelated);
+            }
+        }
         let recorded = recorded.ok_or(Unrelated)?;
         let proposal = read
             .proposals
@@ -2371,8 +2792,101 @@ impl WorkRegisterService {
         {
             return Err(Unrelated);
         }
+        Ok((proposal, recorded, read.operative))
+    }
+
+    fn original_instruction_input(
+        proposal: &WorkProposal,
+        recorded: &WorkProposalCommitment,
+    ) -> Result<WorkRegisterInput, WorkInstructionCitationError> {
+        use WorkInstructionCitationError::Unrelated;
+        // RecordProposalStep advanced the version once. Rebuild the original
+        // request (implicit own work), not the version after answers or rulings.
+        Ok(WorkRegisterInput::propose(
+            proposal.responsibility.clone(),
+            recorded
+                .responsibility_version
+                .checked_sub(1)
+                .ok_or(Unrelated)?,
+            proposal.scope.clone(),
+            proposal.question.clone(),
+        ))
+    }
+
+    /// Verify the original message committed with a proposal, even after
+    /// withdrawal or replacement. A principal must have current access to
+    /// both the register record and the host's archive. This returns only
+    /// historical evidence. It never produces a current citation, checks
+    /// a verdict, or supplies context to a model.
+    pub async fn historical_instruction_origin(
+        &self,
+        history: &dyn WorkInstructionHistory,
+        responsibility: &WorkResponsibilityId,
+        proposal_id: &WorkProposalId,
+    ) -> Result<WorkInstructionOrigin, WorkInstructionCitationError> {
+        use WorkInstructionCitationError::{Unavailable, Unrelated};
+        let principal = self.instruction_principal()?;
+        let (proposal, recorded, _) = self
+            .instruction_proposal(responsibility, proposal_id, None)
+            .await?;
+        let (realm, namespace) = self.scope()?;
+        let origin = history
+            .original_for_history(principal, &realm, &namespace, responsibility, proposal_id)
+            .ok_or(Unavailable)?;
+        if origin.words != proposal.question || origin.speaker.kind != WorkOwnerKind::Principal {
+            return Err(Unrelated);
+        }
+        let input = Self::original_instruction_input(&proposal, &recorded)?;
+        let digest = input.scoped_digest(
+            &realm,
+            &namespace,
+            &proposal.proposer.party,
+            Some((&origin.session_id, &origin.instruction, Some(&origin))),
+        );
+        if recorded.request_digest != digest {
+            return Err(Unrelated);
+        }
+        Ok(origin)
+    }
+
+    /// Recheck the citation and, when committed, its original message.
+    /// An older proposal remains unattributed even if the host later
+    /// supplies a message with identical text. The source is evidence
+    /// of authorship only and conveys no grant or decision authority.
+    pub async fn cite_operator_instruction_with_origin(
+        &self,
+        source: &dyn WorkInstructionSource,
+        slot: &InstructionSlot,
+        responsibility: &WorkResponsibilityId,
+        proposal_id: &WorkProposalId,
+    ) -> Result<
+        (WorkInstructionCitation, Option<WorkInstructionOrigin>),
+        WorkInstructionCitationError,
+    > {
+        self.verify_instruction(source, slot, responsibility, proposal_id, None)
+            .await
+    }
+
+    async fn verify_instruction(
+        &self,
+        source: &dyn WorkInstructionSource,
+        slot: &InstructionSlot,
+        responsibility: &WorkResponsibilityId,
+        proposal_id: &WorkProposalId,
+        discovered: Option<&WorkInstructionContextRequest<'_>>,
+    ) -> Result<
+        (WorkInstructionCitation, Option<WorkInstructionOrigin>),
+        WorkInstructionCitationError,
+    > {
+        use WorkInstructionCitationError::{NotApproved, Unavailable, Unrelated};
+
+        let principal = self.instruction_principal()?;
+        let (proposal, recorded, operative) = self
+            .instruction_proposal(responsibility, proposal_id, discovered)
+            .await?;
         // The source owner answers for the current reader, never the
-        // recorded proposer or decider. No further register reads follow.
+        // recorded proposer or decider. Only a time-limited source
+        // requires a further clock read under this guard.
         let (realm, namespace) = self.scope()?;
         let session = source
             .for_citation(
@@ -2388,28 +2902,36 @@ impl WorkRegisterService {
         if proposal.question != words {
             return Err(Unrelated);
         }
-        // RecordProposalStep advanced the version once. Rebuild the original
-        // request (implicit own work), not the version after answers or rulings.
-        let input = WorkRegisterInput::propose(
-            proposal.responsibility.clone(),
-            recorded
-                .responsibility_version
-                .checked_sub(1)
-                .ok_or(Unrelated)?,
-            proposal.scope.clone(),
-            words,
-        );
-        let digest = input.scoped_digest(
-            &realm,
-            &namespace,
-            &proposal.proposer.party,
-            Some((session.id(), &instruction)),
-        );
-        if recorded.request_digest != digest {
-            return Err(Unrelated);
-        }
-        let approval = read
-            .operative
+        let input = Self::original_instruction_input(&proposal, &recorded)?;
+        let digest = |origin: Option<&WorkInstructionOrigin>| {
+            input.scoped_digest(
+                &realm,
+                &namespace,
+                &proposal.proposer.party,
+                Some((session.id(), &instruction, origin)),
+            )
+        };
+        let request = WorkInstructionOriginRequest {
+            principal,
+            realm_id: &realm,
+            namespace: &namespace,
+            responsibility,
+            proposal: Some(proposal_id),
+            session_id: session.id(),
+            instruction: &instruction,
+        };
+        let origin = if recorded.request_digest == digest(None) {
+            None
+        } else {
+            let origin = request
+                .resolve(source, &proposal.question)?
+                .ok_or(Unrelated)?;
+            if recorded.request_digest != digest(Some(&origin)) {
+                return Err(Unrelated);
+            }
+            Some(origin)
+        };
+        let approval = operative
             .into_iter()
             .find(|row| {
                 row.inherited_from.is_none() && Some(&row.ruling.id) == proposal.ruling.as_ref()
@@ -2420,18 +2942,114 @@ impl WorkRegisterService {
         if approval.responsibility != proposal.responsibility
             || approval.scope != proposal.scope
             || approval.affects != proposal.affects
-            || approval.verdict != WorkVerdict::Approved
-            || approval.superseded_by.is_some()
-            || !approval.exceptions.is_empty()
+            || !unconditional_approval(&approval)
         {
             return Err(NotApproved);
         }
-        Ok(WorkInstructionCitation {
-            session_id: session.id().clone(),
-            instruction,
-            proposal,
-            approval,
-        })
+        let expires_at = match source.citation_validity(&request) {
+            WorkInstructionValidity::Current => None,
+            WorkInstructionValidity::Unavailable => return Err(Unavailable),
+            WorkInstructionValidity::Withdrawn => {
+                return Err(WorkInstructionCitationError::Withdrawn);
+            }
+            WorkInstructionValidity::Until(deadline) => {
+                let now = self
+                    .store
+                    .register_time_utc()
+                    .await
+                    .map_err(WorkRegisterError::from)?;
+                if now >= deadline {
+                    return Err(WorkInstructionCitationError::Expired);
+                }
+                Some(deadline)
+            }
+        };
+        Ok((
+            WorkInstructionCitation {
+                session_id: session.id().clone(),
+                instruction,
+                proposal,
+                approval,
+                expires_at,
+            },
+            origin,
+        ))
+    }
+
+    /// Prepare a point-in-time reference for the source session's own turn.
+    /// The host must separately permit sharing these identifiers with its
+    /// model. Put the result in `RuntimeTurnMetadata::request_only_context`
+    /// for that session only. Resolve again on each new or resumed turn and
+    /// before relying on the decision. This grants no permission to act.
+    ///
+    /// The complete JSON reference fits in 2048 UTF-8 bytes or the call
+    /// fails. It never copies instruction bodies, statements or answers into
+    /// the request. A host without a current source cannot use a historical
+    /// readback to reconstruct it.
+    pub async fn operator_instruction_context(
+        &self,
+        source: &dyn WorkInstructionSource,
+        request: &WorkInstructionContextRequest<'_>,
+    ) -> Result<TurnRequestContext, WorkInstructionCitationError> {
+        let citation = self
+            .cite_operator_instruction(
+                source,
+                request.slot,
+                request.responsibility,
+                request.proposal,
+            )
+            .await?;
+        Self::instruction_context(&citation, request)
+    }
+
+    fn instruction_context(
+        citation: &WorkInstructionCitation,
+        request: &WorkInstructionContextRequest<'_>,
+    ) -> Result<TurnRequestContext, WorkInstructionCitationError> {
+        use WorkInstructionCitationError::Unrelated;
+
+        let approval = citation.approval();
+        if citation.session_id() != request.session
+            || &approval.id != request.ruling
+            || approval.affects.as_slice() != std::slice::from_ref(request.work)
+            || !approval.scope.topics().any(|topic| topic == request.topic)
+        {
+            return Err(Unrelated);
+        }
+
+        // Only the operator entry supplies the instruction. In particular,
+        // do not promote either the decider or the proposer to its author.
+        #[derive(serde::Serialize)]
+        struct Reference<'a> {
+            origin: &'static str,
+            original_speaker: &'static str,
+            instruction: &'a InstructionActiveRef,
+            responsibility_id: &'a WorkResponsibilityId,
+            proposal_id: &'a WorkProposalId,
+            ruling_id: &'a WorkRulingId,
+            work_id: &'a WorkItemId,
+            topic: &'a crate::WorkDecisionTopic,
+            verdict_at_read: WorkVerdict,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            expires_at: Option<DateTime<Utc>>,
+            grants_permission: bool,
+        }
+        let reference = Reference {
+            origin: "session_operator_instruction",
+            original_speaker: match citation.original_speaker() {
+                WorkInstructionSpeaker::Unavailable => "unavailable",
+            },
+            instruction: citation.instruction(),
+            responsibility_id: &approval.responsibility,
+            proposal_id: &approval.proposal,
+            ruling_id: &approval.id,
+            work_id: request.work,
+            topic: request.topic,
+            verdict_at_read: approval.verdict,
+            expires_at: citation.expires_at(),
+            grants_permission: false,
+        };
+        instruction_reference(&reference)
     }
 
     async fn read(
@@ -2534,12 +3152,7 @@ impl WorkRegisterService {
         let recorded = if let Some(id) = lookup
             && let Some(proposal) = proposals.iter().find(|p| &p.id == id)
             && proposal.responsibility == responsibility.id
-            && proposal.proposer.source == WorkActorSource::HostPrincipal
-            && proposal
-                .proposer
-                .party
-                .owner_key()
-                .is_some_and(|key| key.kind == WorkOwnerKind::Principal)
+            && host_proposal(proposal)
         {
             self.store
                 .proposal_commitment(
@@ -2593,6 +3206,12 @@ fn ruling_work(ruling: &WorkRuling) -> impl Iterator<Item = &WorkItemId> {
 struct Ruled {
     verdict: WorkVerdict,
     statement: String,
+    reason: Option<String>,
     exceptions: Vec<WorkRulingException>,
     supersedes: Option<WorkRulingId>,
+}
+
+struct Answered {
+    text: String,
+    interpretation: Option<crate::WorkDecisionInterpretation>,
 }

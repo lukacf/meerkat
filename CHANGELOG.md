@@ -68,6 +68,37 @@ them.
   save a wait reason and resume condition alongside an item's targets.
 - Hosts can set a default duration for new claims and an interval for
   reviewing claims without recent progress. Existing claims keep their terms.
+- Rust, Python and TypeScript can find rulings for a work item and topic
+  and look up the original decision by ID after a replacement. Rust hosts
+  can attach a verified ruling reference to an applied session instruction
+  in a model request.
+- Participants can include an exact quote, strength, confidence, duration
+  and context in a structured answer. The deciding agent can record its
+  own reason with a ruling. Python and TypeScript preserve both fields.
+  Back up the store before a downgrade. Older writers may discard the
+  added fields when updating a proposal or replacing a ruling.
+- Rust hosts can check an instruction’s deadline or withdrawal when
+  rebuilding a model reference after restart. An expired source cannot
+  supply a fresh citation. Historical records remain available to
+  authorized readers.
+- Rust hosts can select a ruling by session and input ID when a fresh
+  turn starts. The persistent executor verifies it and shows the agent
+  a reference that survives compaction for that turn. A failed check
+  leaves the reference out. No register tools are required.
+- A Rust host that knows the instruction slot, work item and topic can
+  find the applicable approval without storing decision IDs. If several
+  rulings apply, the agent receives no automatic reference.
+- Rust hosts can cite an approval when launching a WorkGraph Flow.
+  An authorized reader can trace that attempt to the original decision,
+  its author and stated reason even after another decision replaces it.
+  When resuming, the host can review that citation alongside the current
+  rulings for the next action, including any rejection.
+- A Rust host that retains the authenticated original message can bind
+  its author and exact revision to a new instruction proposal. Older
+  proposals stay unattributed. A host with separate archive access can
+  verify authorship after withdrawal without restoring the instruction.
+  Older servers can still read the proposal
+  but cannot verify a citation that depends on the new message digest.
 - WorkGraph supports atomic consolidation, supersession and cancellation of
   a reviewed group, with revision checks and an operator receipt. Memory
   and SQLite retain the receipt. SQLite uses a separate
@@ -95,6 +126,10 @@ them.
 
 ### Fixed
 
+- During a Live call, a typed message and its reply committed together now
+  reach the voice model in one quiet update. Starting to speak while that
+  update is being acknowledged can no longer leave the reply waiting for
+  another turn.
 - Member status reads and waits ask the host store again after a
   refusal. `preview_unavailable: "store_refused"` now describes the
   current read. Once the store serves the scope, the next read can

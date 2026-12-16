@@ -1,5 +1,5 @@
 import * as React from "react";
-import { usePendingPages } from "./pending-pages";
+import { usePendingPages, useReceiptFocus } from "./pending-pages";
 import {
   ALERT_REFUSAL_WORDS,
   alertEntries,
@@ -11,6 +11,7 @@ import type {
   AlertNoticeKind,
   AlertSnapshot,
   AlertEntry,
+  ClosedAlert,
 } from "../../../console-core/src/pending-alerts";
 import {
   AgentAvatar,
@@ -22,6 +23,7 @@ import {
   agentDisplayName,
   agentOpenable,
   formatAbsoluteTime,
+  formatClockTime,
   formatDuration,
   useAgentDirectory,
   useConsoleNavigation,
@@ -310,6 +312,8 @@ type AlertListProps = {
   view?: AlertsView;
   /** Only the alerts this agent raised. */
   identity?: string;
+  /** Chat places confirmed acknowledgements among the messages. */
+  open?: boolean;
   /** The host's own read-only mode, on top of the snapshot's. */
   readOnly?: boolean;
   className?: string;
@@ -320,11 +324,11 @@ type AlertListProps = {
   onContent?(shows: boolean): void;
 };
 
-function ScopedAlertList({ view, identity, readOnly = false, className, testId, onContent }: AlertListProps): React.JSX.Element | null {
+function ScopedAlertList({ view, identity, open = false, readOnly = false, className, testId, onContent }: AlertListProps): React.JSX.Element | null {
   const snapshot = view?.snapshot;
   const entries = React.useMemo(() => snapshot
-    ? alertEntries(snapshot, identity)
-    : [], [snapshot, identity]);
+    ? alertEntries(snapshot, identity).filter(entry => !open || !entry.closed)
+    : [], [snapshot, identity, open]);
   const page = usePendingPages(entries, snapshot?.notices, alertOf, describeAlert, {
     size: 6, label: "alerts", testId: "alert-search",
   });
@@ -394,16 +398,29 @@ function ScopedAlertList({ view, identity, readOnly = false, className, testId, 
   );
 }
 
-/** The alerts the conversation's agent raised, from the provider: placed
- * where the conversation shows its agent's question sets, above them, with
- * the card the inbox shows. The open ones come first, then the ones this
- * console acknowledged, which stay as their own cards: an alert has no
- * answers to keep, so it leaves no receipt among the turns. */
+/** Only open alerts belong with the outstanding questions below the chat. */
 export function ConversationAlerts({ identity }: {
   /** Canonical host-authorized target, never a label or actor ID. */
   identity?: string;
 }): React.JSX.Element | null {
   const view = useAlertsView();
   if (!view || !identity) return null;
-  return <AlertList view={view} identity={identity} />;
+  return <AlertList view={view} identity={identity} open />;
+}
+
+/** Read-only chat entry for a confirmed acknowledgement. */
+export function AlertReceipt({ alert, closedAtMs, decidedAtMs }: ClosedAlert & { decidedAtMs?: number }) {
+  const agent = agentDisplayName(alert.origin.identity, useAgentDirectory()) || "an agent";
+  const line = useReceiptFocus(closedAtMs);
+  const time = decidedAtMs ?? closedAtMs;
+  return (
+    <details className="cc-question-set__receipt" data-outcome="acknowledged" data-testid={`alert-receipt:${alert.pendingId}`}>
+      <summary ref={line} className="cc-question-set__receipt-line" title={formatAbsoluteTime(time)}>
+        <span className="cc-question-set__receipt-state">Acknowledged</span>
+        <span className="cc-question-set__receipt-title">Alert from {agent}</span>
+        <time dateTime={new Date(time).toISOString()} aria-label={formatAbsoluteTime(time)}>{formatClockTime(time)}</time>
+      </summary>
+      <p className="cc-alert__text">{alert.text}</p>
+    </details>
+  );
 }

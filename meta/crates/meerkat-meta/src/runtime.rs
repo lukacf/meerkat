@@ -1155,6 +1155,9 @@ pub struct GatingDecider {
 pub(crate) struct GatingDecisionEvidence {
     pub(crate) assurance: meerkat_core::ApprovalAssurance,
     pub(crate) login_scope_digest: String,
+    /// Public credential identifier for a personal MCP decision. Never
+    /// the secret or the interactive login that issued it.
+    pub(crate) mcp_token_id: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

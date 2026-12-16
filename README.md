@@ -131,13 +131,16 @@ The catalog defaults are `gpt-6.3-astra` (OpenAI, and the global default;
 OpenAI routes keep as their own default) and `claude-opus-5-5` (Anthropic).
 The Gemini default is `gemini-4-argon` from
 0.9.1 through 0.9.17; 0.9.18 changes it to `gemini-4-neon`.
-Both Gemini defaults require paid Gemini API access; on the free tier select
+Since December 15, 2026, the [Gemini API](https://aistudio.google.com/docs/changelog#12-15-2026)
+routes Argon requests from existing projects to `gemini-4-carbon` at Carbon
+rates. New projects cannot call Argon. Carbon and Neon require paid Gemini
+API access; on the free tier select
 `gemini-3.8-flash` or `gemini-4-hydrogen` (available from 0.9.15).
 Neon support, from 0.9.18, includes `low`/`medium`/`high`; Meerkat does not
 send Google's `xhigh` for Neon. Hydrogen takes `xhigh` from 0.9.23, through
 `reasoning_effort`, on the Gemini API and on Vertex AI (for Vertex AI:
 documented for the model on Google Cloud's model page; not confirmed by a
-live request). Argon and Hydrogen remain explicitly selectable.
+live request).
 Catalog support does not guarantee access for an API organization or through
 Azure, Copilot or custom backends, so select an available model explicitly
 when needed:

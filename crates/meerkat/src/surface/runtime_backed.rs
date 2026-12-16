@@ -1650,7 +1650,121 @@ pub fn default_persistent_executor_with_workgraph_service<B: SessionAgentBuilder
     ))
 }
 
+/// A host's selection for one action. The register must be bound to the
+/// participant and have a current instruction reader. The executor supplies
+/// the destination session independently of the selection.
+#[derive(Clone)]
+pub struct WorkInstructionSelection {
+    /// Register authorized to read this instruction for this participant.
+    pub register: crate::WorkRegisterService,
+    /// Applied operator instruction in the destination session.
+    pub slot: meerkat_core::InstructionSlot,
+    /// Responsibility under which the instruction was proposed.
+    pub responsibility: crate::WorkResponsibilityId,
+    /// Proposal recording that instruction.
+    pub proposal: crate::WorkProposalId,
+    /// Particular approval to verify.
+    pub ruling: crate::WorkRulingId,
+    /// Work item the action affects.
+    pub work: crate::WorkItemId,
+    /// Topic of the action.
+    pub topic: crate::WorkDecisionTopic,
+}
+
+/// An action whose sole applicable ruling the model may see. The executor
+/// supplies the session. The register verifies the current instruction in
+/// that session and rejects ambiguity before delivering any reference.
+#[derive(Clone)]
+pub struct WorkInstructionAction {
+    /// Participant-bound register with an authorized current reader.
+    pub register: crate::WorkRegisterService,
+    /// Applied operator instruction in the destination session.
+    pub slot: meerkat_core::InstructionSlot,
+    /// Work item the action affects.
+    pub work: crate::WorkItemId,
+    /// Topic of this particular action.
+    pub topic: crate::WorkDecisionTopic,
+}
+
+enum InstructionLookup {
+    Exact(WorkInstructionSelection),
+    Action(WorkInstructionAction),
+}
+
+type InstructionSelector = dyn Fn(&SessionId, &meerkat_core::lifecycle::InputId) -> Option<InstructionLookup>
+    + Send
+    + Sync;
+
+fn fresh_instruction_input(
+    first: Option<meerkat_core::lifecycle::RunFirstDispatch>,
+    primitive: &RunPrimitive,
+) -> Option<&meerkat_core::lifecycle::InputId> {
+    use meerkat_core::lifecycle::run_primitive::{RunApplyBoundary, RuntimeExecutionKind};
+    let [input] = primitive.contributing_input_ids() else {
+        return None;
+    };
+    if primitive.apply_boundary() != RunApplyBoundary::RunStart
+        || super::WorkGraphAttentionTurnDispatch::of(first, primitive)
+            != super::WorkGraphAttentionTurnDispatch::First
+        || matches!(
+            primitive
+                .turn_metadata()
+                .and_then(|metadata| metadata.execution_kind),
+            Some(RuntimeExecutionKind::ResumePending)
+        )
+    {
+        return None;
+    }
+    Some(input)
+}
+
+impl InstructionLookup {
+    async fn attach_current(&self, session: &SessionId, request: &mut StartTurnRequest) {
+        let reference = match self {
+            Self::Exact(selection) => {
+                selection
+                    .register
+                    .current_operator_instruction_context(&crate::WorkInstructionContextRequest {
+                        session,
+                        slot: &selection.slot,
+                        responsibility: &selection.responsibility,
+                        proposal: &selection.proposal,
+                        ruling: &selection.ruling,
+                        work: &selection.work,
+                        topic: &selection.topic,
+                    })
+                    .await
+            }
+            Self::Action(action) => {
+                action
+                    .register
+                    .current_operator_instruction_context_for_action(
+                        session,
+                        &action.slot,
+                        &action.work,
+                        &action.topic,
+                    )
+                    .await
+            }
+        };
+        // This optional reference is informational. An unavailable or
+        // unrelated citation gives the model nothing and grants nothing.
+        let Ok(reference) = reference else {
+            return;
+        };
+        let contexts = &mut request
+            .runtime
+            .turn_metadata
+            .get_or_insert_with(Default::default)
+            .request_only_context;
+        if !contexts.contains(&reference) {
+            contexts.push(reference);
+        }
+    }
+}
+
 pub struct PersistentRuntimeExecutor<B: SessionAgentBuilder> {
+    instruction_selector: Option<Box<InstructionSelector>>,
     service: Arc<PersistentSessionService<B>>,
     adapter: Arc<MeerkatMachine>,
     session_id: SessionId,
@@ -2213,6 +2327,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentRuntimeExecutor<B> {
             attachment_witness: None,
             workgraph_service: None,
             publication_actor: None,
+            instruction_selector: None,
             stated_first_dispatch: super::StatedRunFirstDispatch::default(),
         }
     }
@@ -2230,6 +2345,7 @@ impl<B: SessionAgentBuilder + 'static> PersistentRuntimeExecutor<B> {
             attachment_witness: None,
             workgraph_service: Some(workgraph_service),
             publication_actor: None,
+            instruction_selector: None,
             stated_first_dispatch: super::StatedRunFirstDispatch::default(),
         }
     }
@@ -2257,8 +2373,58 @@ impl<B: SessionAgentBuilder + 'static> PersistentRuntimeExecutor<B> {
                 expected_session_id: session_id,
                 slot: actor_witness_slot,
             }),
+            instruction_selector: None,
             stated_first_dispatch: super::StatedRunFirstDispatch::default(),
         }
+    }
+
+    /// Select a standing instruction for a fresh, single-input content turn.
+    ///
+    /// The host must authorize sharing the reference with the model for
+    /// this exact session and input. Return `None` for unknown inputs. Do
+    /// no blocking work in the selector. The executor reads the current
+    /// citation asynchronously before applying the turn. Reinstall this
+    /// selector when materializing a new executor.
+    ///
+    /// A failed read omits the reference. A successful one is request-only
+    /// for this turn, including after compaction. It carries no permission
+    /// and is not refreshed mid-turn. Never use it to authorize an action.
+    #[must_use]
+    pub fn with_instruction_selector(
+        mut self,
+        select: impl Fn(
+            &SessionId,
+            &meerkat_core::lifecycle::InputId,
+        ) -> Option<WorkInstructionSelection>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.instruction_selector = Some(Box::new(move |session, input| {
+            select(session, input).map(InstructionLookup::Exact)
+        }));
+        self
+    }
+
+    /// Look up one applicable ruling without preselecting decision IDs.
+    ///
+    /// Use the same fresh-input and disclosure requirements as
+    /// [`Self::with_instruction_selector`]. Only supply an action if the
+    /// model may see a verified reference for the specified work, topic
+    /// and slot. If more than one ruling applies, the executor delivers
+    /// none. Installing either selector replaces the previous one.
+    #[must_use]
+    pub fn with_instruction_action_selector(
+        mut self,
+        select: impl Fn(&SessionId, &meerkat_core::lifecycle::InputId) -> Option<WorkInstructionAction>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.instruction_selector = Some(Box::new(move |session, input| {
+            select(session, input).map(InstructionLookup::Action)
+        }));
+        self
     }
 
     /// Bind terminal publication to one exact service-minted actor witness.
@@ -2513,6 +2679,12 @@ impl<B: SessionAgentBuilder + 'static> CoreExecutor for PersistentRuntimeExecuto
         let boundary = primitive.apply_boundary();
         let contributing_input_ids = primitive.contributing_input_ids().to_vec();
         let mut req = start_turn_request_from_primitive(&primitive)?;
+        if let Some(select) = &self.instruction_selector
+            && let Some(input) = fresh_instruction_input(first_dispatch, &primitive)
+            && let Some(selection) = select(&self.session_id, input)
+        {
+            selection.attach_current(&self.session_id, &mut req).await;
+        }
         let attention_turn = super::inject_checked_workgraph_attention_turn_overlay(
             attention_checked,
             self.service.as_ref(),
@@ -2723,6 +2895,51 @@ fn ensure_materialized_session_id_matches(
 mod typed_transcript_contract_tests {
     use super::*;
     use meerkat_core::lifecycle::run_primitive::CoreRenderable;
+
+    #[test]
+    fn instruction_selector_requires_one_fresh_input() {
+        use meerkat_core::lifecycle::run_primitive::{
+            RunApplyBoundary, RuntimeExecutionKind, StagedRunInput,
+        };
+        use meerkat_core::lifecycle::{InputId, RunFirstDispatch};
+
+        let input = InputId::new();
+        let mut staged = StagedRunInput {
+            boundary: RunApplyBoundary::RunStart,
+            appends: vec![],
+            contributing_input_ids: vec![input.clone()],
+            turn_metadata: None,
+        };
+        let shown = Some(RunFirstDispatch::Shown);
+        let selected = |first, staged: &StagedRunInput| {
+            fresh_instruction_input(first, &RunPrimitive::StagedInput(staged.clone())).cloned()
+        };
+        assert_eq!(selected(shown, &staged), Some(input));
+        assert_eq!(selected(None, &staged), None);
+        assert_eq!(selected(Some(RunFirstDispatch::NotShown), &staged), None);
+        for kind in [
+            RuntimeExecutionKind::ResumeRun,
+            RuntimeExecutionKind::ResumePending,
+        ] {
+            staged.turn_metadata = Some(RuntimeTurnMetadata {
+                execution_kind: Some(kind),
+                ..Default::default()
+            });
+            assert_eq!(selected(shown, &staged), None);
+        }
+        staged.turn_metadata = Some(RuntimeTurnMetadata {
+            execution_kind: Some(RuntimeExecutionKind::ContentTurn),
+            ..Default::default()
+        });
+        assert!(selected(shown, &staged).is_some());
+        staged.boundary = RunApplyBoundary::RunCheckpoint;
+        assert_eq!(selected(shown, &staged), None);
+        staged.boundary = RunApplyBoundary::RunStart;
+        staged.contributing_input_ids.push(InputId::new());
+        assert_eq!(selected(shown, &staged), None);
+        staged.contributing_input_ids.clear();
+        assert_eq!(selected(shown, &staged), None);
+    }
 
     #[test]
     fn start_turn_request_carries_typed_turn_appends() {

@@ -1,5 +1,7 @@
 import React from "react";
-import { PersonalMcpToken, type McpTokenOwner } from "./PersonalMcpToken";
+import { PersonalMcpToken } from "./PersonalMcpToken";
+import { McpAccessDialog } from "./mcp/McpAccessDialog";
+import { mcpEndpoint, type McpTokenOwner } from "../lib/personal-mcp";
 import { Chip } from "../../../packages/console-components/src/panel-kit/chip";
 import { Button, IconButton } from "../../../packages/console-components/src/panel-kit/button";
 import { Popover } from "../../../packages/console-components/src/panel-kit/popover";
@@ -260,6 +262,9 @@ function IdentityChip({ identity }: { identity: TopbarIdentity }): React.JSX.Ele
   const triggerRef = React.useRef<HTMLButtonElement | null>(null);
   const popoverId = `${React.useId()}-identity`;
   const signOut = identity.signOut;
+  const [mcpOpen, setMcpOpen] = React.useState<string>();
+  const mcp = identity.kind === "person" ? identity.personalMcp : undefined;
+  const mcpKey = mcp && JSON.stringify([mcp.baseUrl, mcp.callerScope, mcp.availability]);
   const [leaving, setLeaving] = React.useState(false);
   const warningId = React.useId();
   function signOutThen(event: React.SyntheticEvent, leave: () => void) {
@@ -303,8 +308,16 @@ function IdentityChip({ identity }: { identity: TopbarIdentity }): React.JSX.Ele
       >
         <p className="meta-topbar__identity-name">{identity.label}</p>
         <p className="meta-topbar__identity-detail">{identity.detail}</p>
-        {open && !leaving && identity.kind === "person" && identity.personalMcp ? (
-          <PersonalMcpToken key={identity.personalMcp.callerScope} {...identity.personalMcp} />
+        {open && !leaving && mcp ? (
+          !mcp.availability || mcp.availability === "legacy" ?
+            <PersonalMcpToken key={mcp.callerScope} {...mcp} /> :
+            <div className="meta-topbar__mcp">
+              <Button icon={<Icon name="i-terminal" />} aria-haspopup="dialog" onClick={() => {
+                setOpen(false);
+                triggerRef.current?.focus({ preventScroll: true });
+                setMcpOpen(mcpKey);
+              }}>MCP access</Button>
+            </div>
         ) : null}
         {signOut && identity.onSignOut ? (
           <p id={warningId} className="meta-topbar__identity-warning">
@@ -334,6 +347,10 @@ function IdentityChip({ identity }: { identity: TopbarIdentity }): React.JSX.Ele
           </a>
         ) : null}
       </Popover>
+      {mcp && mcpOpen && mcpOpen === mcpKey && !leaving ? (
+        <McpAccessDialog key={mcpKey} owner={mcp} user={identity.label} endpoint={mcpEndpoint(mcp.baseUrl)}
+          onClose={() => setMcpOpen(undefined)} />
+      ) : null}
     </div>
   );
 }

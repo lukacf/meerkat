@@ -10,6 +10,8 @@
 //! filters in the final model catalog. The ordinary named call goes through
 //! Core review and the live owner again, even after publication.
 
+mod recovery;
+pub use recovery::RecoveryError;
 mod requirements;
 pub use requirements::{PlanError, ReadIntent, ReadPlan, ReadResolver, valid_member_identity};
 
@@ -28,6 +30,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 pub use toolkit_package::Id;
+pub use toolkit_store::{SqliteStore, ToolkitStore};
 use uuid::Uuid;
 
 const REQUEST: &str = "tools_request";
@@ -85,8 +88,10 @@ enum Exposure {
 /// A session-local proposal for the host's approval owner. Only the exact
 /// dispatcher that surfaced a proposal can settle it. Nothing in this value
 /// authorizes a read. The owner retains the account and its durable decision.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PendingRead {
+    pub call_id: String,
     pub session: SessionId,
     pub access: ServiceAccess,
     pub purpose: Id,
@@ -97,6 +102,8 @@ pub struct PendingRead {
 }
 
 /// An approval must reference the owner's actual live binding generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub enum ReviewDecision {
     Approve { revision: u64 },
     Deny,
@@ -159,7 +166,12 @@ impl Entry {
         }
     }
 
-    fn stage(&self, access: ServiceAccess, context: &ToolDispatchContext) -> Option<Slot> {
+    fn stage(
+        &self,
+        access: ServiceAccess,
+        call_id: &str,
+        context: &ToolDispatchContext,
+    ) -> Option<Slot> {
         if !self.owner.permits(context) {
             return None;
         }
@@ -191,6 +203,7 @@ impl Entry {
         *slot = Some(match &self.exposure {
             Exposure::Required(_) => return None,
             Exposure::Review(purpose) => Slot::Pending(Arc::new(PendingRead {
+                call_id: call_id.to_owned(),
                 session: context.origin_session_id()?.clone(),
                 access,
                 purpose: purpose.clone(),
@@ -231,6 +244,8 @@ struct StatusQuery {
 /// A session-local Core dispatcher. Dropping it forgets projections. On
 /// restore the host builds it again from current authority and asks anew.
 pub struct EmbeddedConnect {
+    plan_identity: Option<(Id, Id)>,
+    reviews: Option<recovery::Journal>,
     session: SessionId,
     controls: Vec<Arc<ToolDef>>,
     entries: BTreeMap<ServiceAccess, Entry>,
@@ -341,6 +356,8 @@ impl EmbeddedConnect {
         };
         Ok(Self {
             session,
+            plan_identity: None,
+            reviews: None,
             controls,
             entries,
             names,
@@ -367,6 +384,9 @@ impl EmbeddedConnect {
     /// cannot publish the tool without this acknowledgment and a catalog poll.
     #[must_use]
     pub fn settle_review(&self, pending: &PendingRead, decision: ReviewDecision) -> bool {
+        if self.reviews.is_some() {
+            return false;
+        }
         let Some(entry) = self.entries.get(&pending.access) else {
             return false;
         };
@@ -429,6 +449,11 @@ impl AgentToolDispatcher for EmbeddedConnect {
     }
 
     fn tool_mutation_class(&self, name: &str) -> ToolMutationClass {
+        if name == REQUEST && !self.controls.is_empty() && self.reviews.is_some() {
+            // Persisting a proposal writes outside the session even if the
+            // service behind it is a read. Respect Core's read-only filter.
+            return ToolMutationClass::Mutating;
+        }
         if (!self.controls.is_empty() && matches!(name, REQUEST | STATUS))
             || self.named(name).is_some()
         {
@@ -439,7 +464,7 @@ impl AgentToolDispatcher for EmbeddedConnect {
     }
 
     fn review_entry_support(&self, name: &str) -> ReviewEntrySupport {
-        if self.tool_mutation_class(name) == ToolMutationClass::ReadOnly {
+        if self.tool_mutation_class(name) != ToolMutationClass::Unknown {
             ReviewEntrySupport::ConsumesAtEntry
         } else {
             ReviewEntrySupport::Unsupported
@@ -487,11 +512,23 @@ impl AgentToolDispatcher for EmbeddedConnect {
                     .filter(|e| e.requestable())
                     .ok_or_else(denied)?;
                 let entered = context.enter_reviewed_effect(call, None)?;
-                entry.report(
-                    entry
-                        .stage(scope, entered.as_ref().unwrap_or(context))
-                        .ok_or_else(denied)?,
-                )
+                let caller = entered.as_ref().unwrap_or(context);
+                let proposal = if let Some(journal) = &self.reviews {
+                    if !entry.owner.permits(caller) {
+                        return Err(denied());
+                    }
+                    journal
+                        .request(entry, scope, call.id, caller)
+                        .await
+                        .map_err(|_| {
+                            ToolError::execution_failed(
+                                "Cannot confirm the read request. Reconcile with the host.",
+                            )
+                        })?
+                } else {
+                    entry.stage(scope, call.id, caller)
+                };
+                entry.report(proposal.ok_or_else(denied)?)
             }
             STATUS => {
                 let query = call.parse_args::<StatusQuery>().map_err(invalid)?;

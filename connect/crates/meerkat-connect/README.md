@@ -95,13 +95,36 @@ This resolver supports reads only.
   state unchanged. A successful approval stages visibility for the next
   catalog poll. A denial remains terminal for this scope in this dispatcher.
 
-The request list is local to this dispatcher. No separate worker or
+By default the request list is local to this dispatcher. No separate worker or
 automatic wake is installed. The application must arrange the next turn.
 A rebuild discards pending projections and the new dispatcher rejects an
 old acknowledgment. Durable reviews and recovery remain with the host.
 
 [Example declaration](../meerkat-toolkit/tests/data/launch-brief.json) ·
 [Host and decision tests](../meerkat-toolkit/tests/embedded_catalog.rs)
+
+### Recover delayed decisions
+
+A host can opt into persistence on a freshly resolved plan. Pass an approved
+`Arc<dyn ToolkitStore>`, realm and stable generation UUID to
+`leaf.with_review_store(store, realm, generation).await`. On restart reopen
+the same store with `SqliteStore::open_existing`, rebuild the leaf from
+current policy and use the same generation. Fence earlier builds and rotate
+the generation when the deployment, session incarnation, principal, policy
+or account changes. Use a new generation to replace a settled request.
+
+With this option `tools_request` writes a proposal before returning an ID.
+Core classifies it as mutating, so a read-only profile cannot use that path.
+The business operation and status query remain reads. The host verifies
+the operator's decision and calls
+`leaf.settle_persisted_review(&pending, decision).await`. Concurrent
+decisions compete for a single commit. Reopen and reconcile an uncertain
+write before taking any further action. The stored receipt never starts an
+operation or schedules a turn. An approved adapter must still match the
+recorded revision and pass a fresh catalog poll and live authority checks.
+
+See the [SQLite recovery tests](../meerkat-toolkit/tests/embedded_recovery.rs)
+for approval races and recovery after closing all handles.
 
 ## Native conversation
 

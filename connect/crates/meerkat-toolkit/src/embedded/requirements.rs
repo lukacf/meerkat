@@ -289,7 +289,9 @@ impl ReadPlan {
             };
             operations.push((access.clone(), owner, exposure));
         }
-        Ok(Some(EmbeddedConnect::register(session, operations)?))
+        let mut leaf = EmbeddedConnect::register(session, operations)?;
+        leaf.plan_identity = Some((self.project.clone(), member));
+        Ok(Some(leaf))
     }
 }
 

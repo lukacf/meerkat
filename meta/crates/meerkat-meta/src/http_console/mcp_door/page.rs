@@ -50,6 +50,7 @@ pub(super) fn delivery_metadata(result: &mut Value) -> Result<(), ErrorData> {
 pub(super) fn tools(
     tools: &[&DoorTool],
     cursor: Option<String>,
+    access: &super::Access,
 ) -> Result<ListToolsResult, ErrorData> {
     let start = match cursor {
         None => 0,
@@ -73,6 +74,17 @@ pub(super) fn tools(
             .take(TOOL_PAGE)
             .map(|tool| {
                 let mut descriptor = tool.descriptor.clone();
+                for (field, _) in access.restricted_fields(tool.method) {
+                    let schema = std::sync::Arc::make_mut(&mut descriptor.input_schema);
+                    let fields = if tool.method == "meta/identity/create" {
+                        &mut schema["properties"]["agents"]["items"]["properties"]
+                    } else {
+                        &mut schema["properties"]
+                    };
+                    if let Some(fields) = fields.as_object_mut() {
+                        fields.remove(field);
+                    }
+                }
                 if tool.method == super::SEND_METHOD && !uploads {
                     let schema = std::sync::Arc::make_mut(&mut descriptor.input_schema);
                     schema["properties"]["content"] =

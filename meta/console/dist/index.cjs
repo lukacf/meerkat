@@ -110301,7 +110301,8 @@ function ScopeNotes({ permissions }) {
       has("memory_read") ? "see quarantined memories and other requests." : "find requests and see the evidence needed to decide them."
     ] }) : null,
     has("schedules_write") && !has("messages_send") ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "mcp-caution", children: "Add Send and stop to create, edit or resume schedules. This selection allows pausing and deleting them." }) : null,
-    has("agents_manage") && !has("messages_send") ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "mcp-note", children: "Starting a new agent with a message also needs Send and stop." }) : null
+    has("agents_manage") && !has("messages_send") ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "mcp-note", children: "Starting a new agent with a message also needs Send and stop." }) : null,
+    has("agents_manage") && !has("topology_write") ? /* @__PURE__ */ (0, import_jsx_runtime154.jsx)("p", { className: "mcp-note", children: "Connecting agents during creation or editing also needs Change links." }) : null
   ] });
 }
 function Permissions({ preset, permissions, onChange }) {
@@ -121039,7 +121040,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "a4d7fb93f644".trim() : "";
+  const named = true ? "7135332ed1f5".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

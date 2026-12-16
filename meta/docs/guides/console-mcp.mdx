@@ -140,7 +140,7 @@ one permission.
 
 | Area | Read | Actions |
 | --- | --- | --- |
-| Agents | `agents_read` | `agents_manage` for lifecycle, settings and peers. A first message also needs `messages_send`. Forking a conversation needs `conversations_read` too. |
+| Agents | `agents_read` | `agents_manage` for lifecycle and settings. Setting or changing peers also needs `topology_write`. A first message needs `messages_send`. Forking a conversation needs `conversations_read` too. |
 | Conversations | `conversations_read` | `messages_send` for sending, recovery, uploads, stopping turns and dismissing attention items. |
 | WorkGraph | `workgraph_read` | `workgraph_write` for items, assignments, goals and orders. Confirmation requires `workgraph_read` and `approvals_decide`. |
 | Approvals | `approvals_read` | `approvals_decide` for decisions and authorized withdrawals. Usually grant both so the client can review what it decides. |

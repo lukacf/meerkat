@@ -464,6 +464,40 @@ pub(super) fn mounted(state: &ConsoleJsonState) -> bool {
 }
 
 impl Access {
+    // Agent changes can also send a message or edit the peer graph. Keep
+    // field-level discovery and enforcement tied to the same explicit list.
+    fn restricted_fields(&self, method: &str) -> impl Iterator<Item = (&'static str, Permission)> {
+        use Permission::{MessagesSend, TopologyWrite};
+        let fields: &'static [_] = match method {
+            "meta/identity/create" => &[("first_message", MessagesSend), ("peers", TopologyWrite)],
+            "meta/identity/update" => &[
+                ("peers_add", TopologyWrite),
+                ("peers_remove", TopologyWrite),
+            ],
+            _ => &[],
+        };
+        fields.iter().copied().filter(|(_, permission)| {
+            matches!(self, Self::Scoped(granted) if !granted.contains(permission))
+        })
+    }
+
+    fn check_fields(&self, method: &str, arguments: &JsonObject) -> Result<(), ErrorData> {
+        for (field, permission) in self.restricted_fields(method) {
+            let present = if method == "meta/identity/create" {
+                arguments
+                    .get("agents")
+                    .and_then(Value::as_array)
+                    .is_some_and(|agents| agents.iter().any(|agent| agent.get(field).is_some()))
+            } else {
+                arguments.contains_key(field)
+            };
+            if present {
+                return Err(scope_error(&[permission]));
+            }
+        }
+        Ok(())
+    }
+
     // A delivery can carry a message or approval prompt. Remove the
     // MCP-only switch so it cannot change the underlying RPC.
     fn delivery_metadata_only(
@@ -812,7 +846,11 @@ impl ServerHandler for ConsoleTools {
     ) -> Result<ListToolsResult, ErrorData> {
         let tools = self.listed(current_caller(&context)?).await?;
         current_caller(&context)?;
-        page::tools(&tools, request.and_then(|params| params.cursor))
+        page::tools(
+            &tools,
+            request.and_then(|params| params.cursor),
+            &self.access,
+        )
     }
 
     async fn call_tool(
@@ -838,24 +876,9 @@ impl ServerHandler for ConsoleTools {
             ));
         }
         let scoped = matches!(self.access, Access::Scoped(_));
-        if let Access::Scoped(permissions) = &self.access {
+        if scoped {
             arguments = tool.validate(arguments)?;
-            if tool.method == "meta/identity/create"
-                && !permissions.contains(&Permission::MessagesSend)
-                && arguments
-                    .get("agents")
-                    .and_then(Value::as_array)
-                    .is_some_and(|agents| {
-                        agents.iter().any(|agent| {
-                            !agent.is_object()
-                                || agent
-                                    .get("first_message")
-                                    .is_some_and(|message| !message.is_null())
-                        })
-                    })
-            {
-                return Err(scope_error(&[Permission::MessagesSend]));
-            }
+            self.access.check_fields(tool.method, &arguments)?;
         }
         let delivery_metadata_only = self
             .access

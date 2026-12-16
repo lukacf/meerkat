@@ -102,6 +102,10 @@ describe("MCP access", () => {
     expect(screen.getByText(/Add Read approvals to see quarantined memories/)).toBeVisible();
     fireEvent.click(screen.getByLabelText("Read approvals"));
     expect(screen.queryByText(/Add Read approvals/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByLabelText("Change links"));
+    expect(screen.getByText(/Connecting agents/)).toBeVisible();
+    fireEvent.click(screen.getByLabelText("Change links"));
+    expect(screen.queryByText(/Connecting agents/)).not.toBeInTheDocument();
     click("Review access");
     expect(screen.getByText("Research")).toBeVisible();
     expect(screen.getByText(/approve or reject requests/)).toBeVisible();

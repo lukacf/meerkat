@@ -2796,6 +2796,19 @@ async fn scoped_calls_do_not_reach_privileged_or_indirect_operations() {
             "meta_create_agents",
             json!({"request_id":"r","agents":[{"name":"new","profile":"worker","first_message":"run"}]}),
         ),
+        (
+            "meta_create_agents",
+            json!({"request_id":"r","agents":[{"name":"one","profile":"worker"},
+                {"name":"two","profile":"worker","peers":["one"]}]}),
+        ),
+        (
+            "meta_update_agent",
+            json!({"request_id":"u","name":"two","expected_spec_digest":"read","peers_add":["one"]}),
+        ),
+        (
+            "meta_update_agent",
+            json!({"request_id":"u","name":"two","expected_spec_digest":"read","peers_remove":["one"]}),
+        ),
         ("meta_create_schedule", json!({})),
         ("meta_resume_schedule", json!({})),
         ("meta_update_schedule", json!({})),

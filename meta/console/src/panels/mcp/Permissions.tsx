@@ -37,6 +37,8 @@ export function ScopeNotes({ permissions }: { permissions: readonly McpPermissio
         <p className="mcp-caution">Add Send and stop to create, edit or resume schedules. This selection allows pausing and deleting them.</p> : null}
       {has("agents_manage") && !has("messages_send") ?
         <p className="mcp-note">Starting a new agent with a message also needs Send and stop.</p> : null}
+      {has("agents_manage") && !has("topology_write") ?
+        <p className="mcp-note">Connecting agents during creation or editing also needs Change links.</p> : null}
     </>
   );
 }

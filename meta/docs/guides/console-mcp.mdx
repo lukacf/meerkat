@@ -444,6 +444,20 @@ matching `run_started` frame and a reason. A stale ID returns
 `meta_fork_conversation` can open a side chat. Pass the original public
 identity as `source_member_id` and a new name as `agent_identity`.
 
+### Usage and cost in Today
+
+The [Today panel](/guides/console#today-and-logs-in-a-large-colony)
+calculates coordination trends and cost estimates locally. Use
+`meta_read_timeline` for the same visible `turn_completed` frames.
+Count each assistant message once per agent and session. The
+`run_completed` counters already sum the calls in a run.
+
+For each turn with complete counters, add `usage.accounting.presented_tokens`
+and `usage.output_tokens`. Reasoning already counts toward output. Use the
+documented rates only when provider, model, input convention and cache
+counters match. Report priced turns alongside all observed turns and keep
+gaps visible. An unavailable estimate is different from zero cost.
+
 ### Schedules
 
 A scheduled message runs as the schedule's sender. For example, to send a

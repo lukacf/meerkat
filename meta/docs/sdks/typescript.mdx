@@ -1080,6 +1080,10 @@ gateway: upgrade the gateway before the SDKs that call them.
 
 ### Group agents in the Console
 
+Use Meta 0.9.25 or later for presentation groups. **Before the first save,**
+stop writers and back up the store and configuration together. A 0.9.24
+gateway cannot read the new field. See the [rollback instructions](/guides/console#which-section-an-agent-is-listed-in).
+
 Prefer `presentationGroup` for display-only grouping. It sets the agent's
 `presentation_group` field independently of its labels. For example, you
 can list an editor under **News** while keeping its `group` label for

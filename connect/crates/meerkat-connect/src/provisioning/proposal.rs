@@ -1,11 +1,11 @@
 //! Optional handoff of an unverified lead to the host for software review.
 
+use super::lead::https;
 use async_trait::async_trait;
 use meerkat_core::{RunId, SessionId, ToolCallView, ToolDef, ToolDispatchContext, ToolError};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
-use url::Url;
 
 pub(super) const NAME: &str = "propose_connector";
 const MAX_SCHEMA_BYTES: usize = 16 * 1024;
@@ -113,25 +113,6 @@ pub(super) fn definition() -> Arc<ToolDef> {
     ))
 }
 
-fn https(source: &str) -> Option<Url> {
-    let url = Url::parse(source).ok()?;
-    (url.scheme() == "https"
-        && url.has_host()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.query().is_none()
-        && url.fragment().is_none())
-    .then_some(url)
-}
-
-pub(super) fn citation(source: &str) -> bool {
-    https(source).is_some_and(|url| {
-        // Reject ambiguous spellings the URL parser would silently rewrite.
-        url.as_str() == source
-            || (url.path() == "/" && url.as_str().strip_suffix('/') == Some(source))
-    })
-}
-
 pub(super) fn object_shape(value: &Value) -> bool {
     value.is_object() && value.get("bundle").is_none_or(Value::is_object)
 }
@@ -158,33 +139,13 @@ fn parse(call: ToolCallView<'_>) -> Result<Proposal, ToolError> {
 }
 
 pub(super) fn valid(proposal: &Proposal) -> bool {
-    for (text, limit) in [
-        (&proposal.need, 256),
-        (&proposal.provider, 128),
-        (&proposal.source, 2048),
-        (&proposal.operation, 128),
-        (&proposal.rationale, 1024),
-    ] {
-        if text.len() > limit || text.trim().is_empty() || text.chars().any(char::is_control) {
-            return false;
-        }
-    }
-    if !proposal.provider.starts_with(char::is_alphanumeric)
-        || !proposal
-            .provider
-            .chars()
-            .all(|c| c.is_alphanumeric() || " ._-()".contains(c))
-        || !proposal.operation.as_bytes()[0].is_ascii_alphanumeric()
-        || !proposal
-            .operation
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))
-        || !citation(&proposal.source)
-        || proposal.bundle.as_ref().is_some_and(|lead| !lead.valid())
-    {
-        return false;
-    }
-    true
+    super::lead::valid(
+        &proposal.need,
+        &proposal.provider,
+        &proposal.source,
+        &proposal.operation,
+        &proposal.rationale,
+    ) && proposal.bundle.as_ref().is_none_or(BundleLead::valid)
 }
 
 pub(super) async fn dispatch(

@@ -1,6 +1,10 @@
 //! A suggestion can be replaced up to the moment of approval. Keep its
 //! provenance in the interview, outside the durable destination document.
-use super::{Result, ask, choose_source, document_bytes, http_route, review_startup, save_private};
+use super::super::finder::Finder;
+use super::{
+    Result, ask, choose_endpoint, choose_source, document_bytes, http_route, review_startup,
+    save_private,
+};
 use meerkat_connect::{
     embedded::ReadRequirement,
     portable::{
@@ -14,6 +18,7 @@ use std::{collections::BTreeSet, io::BufRead, path::Path};
 enum Binding {
     Local(Value),
     Live(Value),
+    Found(Value),
     Proposed { route: Value, origin: String },
 }
 
@@ -25,6 +30,7 @@ struct Assignment<'a> {
 pub(in super::super) struct StartupDraft<'a> {
     project: &'a str,
     assignments: Vec<Assignment<'a>>,
+    finder: Option<Finder<'a>>,
 }
 
 fn describe(scope: ReadRequirement<'_>) {
@@ -34,15 +40,52 @@ fn describe(scope: ReadRequirement<'_>) {
     );
 }
 
-fn manual(scope: ReadRequirement<'_>, input: &mut impl BufRead) -> Result<Binding> {
+fn manual(
+    scope: ReadRequirement<'_>,
+    input: &mut impl BufRead,
+    finder: Option<Finder<'_>>,
+) -> Result<Binding> {
     let member = scope.member;
     let operation = &scope.access.operation;
     let resource = &scope.access.resource;
     let purpose = scope.purpose;
+    if finder.is_some() {
+        eprintln!("Type /find for help finding a hosted read from a public description.");
+    }
     let tool = ask(
         input,
         "Unique tool name (1 to 64 ASCII letters, digits, _ or -) or /http",
     )?;
+    if tool == "/find" {
+        let lead = finder
+            .ok_or("The host must enable --find-reads MODEL to offer /find")?
+            .find(input)?;
+        let source = choose_source(input, false)?;
+        let mut route = choose_endpoint(
+            input,
+            source,
+            json!({"member":member,"operation":operation,"resource":resource,"purpose":purpose}),
+        )?;
+        if ask(
+            input,
+            "Type the independently verified read-only operation to select this suggestion",
+        )? != lead.operation
+        {
+            return Err("Operation did not match. No authorization issued.".into());
+        }
+        let args = ask(
+            input,
+            "Check all public arguments. Type use to accept them or enter a corrected JSON object",
+        )?;
+        let arguments = match args.as_str() {
+            "use" => lead.public_arguments,
+            _ => serde_json::from_str(&args).map_err(|_| "Invalid fixed public arguments")?,
+        };
+        route["raw_operation"] = json!(lead.operation);
+        route["public_arguments"] = json!(arguments);
+        route["account"] = json!(ask(input, "Verified account subject ID only")?);
+        return Ok(Binding::Found(route));
+    }
     if tool == "/http" {
         eprintln!(
             "When used, this binding authorizes a live read at startup without a separate grant."
@@ -59,11 +102,23 @@ fn manual(scope: ReadRequirement<'_>, input: &mut impl BufRead) -> Result<Bindin
     })))
 }
 
+fn unique(names: &mut BTreeSet<String>, base: &str) -> String {
+    let mut candidate = base.to_owned();
+    let mut next = 2usize;
+    while !names.insert(candidate.clone()) {
+        let suffix = format!("_{next}");
+        candidate = format!("{}{}", &base[..base.len().min(64 - suffix.len())], suffix);
+        next += 1;
+    }
+    candidate
+}
+
 impl<'a> StartupDraft<'a> {
     pub(in super::super) fn collect(
         team: &'a PortableTeam,
         input: &mut impl BufRead,
         catalog: Option<&StartupCatalog>,
+        finder: Option<Finder<'a>>,
     ) -> Result<Self> {
         let project = team.definition.id.as_str();
         let required: Vec<_> = team
@@ -125,21 +180,62 @@ impl<'a> StartupDraft<'a> {
             }
             assignments.push(Assignment {
                 scope,
-                binding: manual(scope, input)?,
+                binding: manual(scope, input, finder)?,
             });
         }
         Ok(Self {
             project,
             assignments,
+            finder,
         })
     }
 
     pub(super) fn document(&self) -> Result<Vec<u8>> {
         let mut snapshots = Vec::new();
         let mut routes = Vec::new();
+        // Reserve all operator and catalog names first, including later
+        // assignments. The same resource may be needed by multiple members.
+        let mut tools = BTreeSet::new();
+        let mut servers = BTreeSet::new();
         for row in &self.assignments {
+            let binding = match &row.binding {
+                Binding::Found(_) => continue,
+                Binding::Local(v) | Binding::Live(v) | Binding::Proposed { route: v, .. } => v,
+            };
+            if let Some(name) = binding["tool"].as_str() {
+                tools.insert(name.to_owned());
+            }
+            if let Some(name) = binding["server"].as_str() {
+                servers.insert(name.to_owned());
+            }
+        }
+        for (index, row) in self.assignments.iter().enumerate() {
             match &row.binding {
-                Binding::Proposed { route, .. } | Binding::Live(route) => routes.push(route),
+                Binding::Found(data) => {
+                    let mut route = data.clone();
+                    let base: String = row
+                        .scope
+                        .access
+                        .resource
+                        .as_str()
+                        .bytes()
+                        .map(|b| {
+                            if b.is_ascii_alphanumeric() {
+                                b as char
+                            } else {
+                                '_'
+                            }
+                        })
+                        .take(64)
+                        .collect();
+                    route["server"] =
+                        json!(unique(&mut servers, &format!("connect-{}", index + 1)));
+                    route["tool"] = json!(unique(&mut tools, &base));
+                    routes.push(route);
+                }
+                Binding::Proposed { route, .. } | Binding::Live(route) => {
+                    routes.push(route.clone())
+                }
                 Binding::Local(data) => snapshots.push(data),
             }
         }
@@ -164,6 +260,13 @@ impl<'a> StartupDraft<'a> {
             validate(&bytes)?;
             review_startup(path, &serde_json::from_slice(&bytes)?)?;
             for (index, item) in self.assignments.iter().enumerate() {
+                if matches!(item.binding, Binding::Found(_)) {
+                    eprintln!(
+                        "  {} uses your /find selection. To replace it type /change {}.",
+                        item.scope.member,
+                        index + 1
+                    );
+                }
                 if let Binding::Proposed { route, origin } = &item.binding {
                     eprintln!(
                         "  {} gets server {} with its reviewed account from {origin}. To replace it type /change {}.",
@@ -178,17 +281,18 @@ impl<'a> StartupDraft<'a> {
                 "Type the exact project slug to authorize these startup reads, save privately and start setup",
             )?;
             if let Some(number) = answer.strip_prefix("/change ") {
-                let row = number
+                let index = number
                     .parse::<usize>()
                     .ok()
                     .and_then(|n| n.checked_sub(1))
-                    .and_then(|index| self.assignments.get_mut(index))
+                    .filter(|&index| index < self.assignments.len())
                     .ok_or("choose a listed number")?;
-                if !matches!(row.binding, Binding::Proposed { .. }) {
-                    return Err("choose a proposed catalog assignment".into());
+                let row = &mut self.assignments[index];
+                if !matches!(row.binding, Binding::Proposed { .. } | Binding::Found(_)) {
+                    return Err("choose a proposed assignment".into());
                 }
                 describe(row.scope);
-                row.binding = manual(row.scope, input)?;
+                row.binding = manual(row.scope, input, self.finder)?;
                 continue;
             }
             if answer != self.project {
@@ -202,5 +306,59 @@ impl<'a> StartupDraft<'a> {
             save_private(path, &bytes)?;
             return Ok(bytes);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserve_manual_and_catalog_names_before_naming_finder_routes() {
+        let team = PortableTeam::parse(
+            "launch-desk",
+            include_bytes!("../../../tests/fixtures/portable/briefing.json"),
+        )
+        .unwrap();
+        let scope = team
+            .plan
+            .requirements()
+            .unwrap()
+            .find(|r| r.access.resource.as_str() == "release-calendar")
+            .unwrap();
+        let found = || Assignment {
+            scope,
+            binding: Binding::Found(json!({"member":scope.member})),
+        };
+        let draft = StartupDraft {
+            project: "launch-desk",
+            assignments: vec![
+                found(),
+                found(),
+                Assignment {
+                    scope,
+                    binding: Binding::Proposed {
+                        route: json!({"server":"connect-1","tool":"release_calendar"}),
+                        origin: "previous".to_owned(),
+                    },
+                },
+                Assignment {
+                    scope,
+                    binding: Binding::Local(json!({"tool":"release_calendar_2"})),
+                },
+            ],
+            finder: None,
+        };
+        let data = draft.document().unwrap();
+        assert_eq!(draft.document().unwrap(), data);
+        let value: Value = serde_json::from_slice(&data).unwrap();
+        let live = &value["startup_http_reads"];
+        assert_eq!(live[0]["tool"], "release_calendar_3");
+        assert_eq!(live[0]["server"], "connect-1_2");
+        assert_eq!(live[1]["tool"], "release_calendar_4");
+        assert_eq!(live[1]["server"], "connect-2");
+        assert_eq!(live[2]["tool"], "release_calendar");
+        let max = "a".repeat(64);
+        assert_eq!(unique(&mut BTreeSet::from([max.clone()]), &max).len(), 64);
     }
 }

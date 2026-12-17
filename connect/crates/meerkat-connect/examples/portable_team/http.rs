@@ -423,6 +423,12 @@ mod tests {
             && std::env::var("CONNECT_GUIDED_INTERVIEW").as_deref() == Ok("1")
         {
             assert!(log.contains("Guide saved the accepted plan."));
+            if std::env::var("CONNECT_FIND_READ").as_deref() == Ok("1") {
+                assert!(log.contains("Verified disposable finder and selected calendar route."));
+                eprintln!(
+                    "Verified /find isolation, web search opt-in, argument correction and one live sign-in."
+                );
+            }
             eprintln!("Verified the downloaded Forge interview through the live read and restart.");
         }
         assert_eq!(

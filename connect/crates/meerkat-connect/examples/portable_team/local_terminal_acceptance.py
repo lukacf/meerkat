@@ -58,7 +58,8 @@ def exercise(operator, root):
         return data
 
     args = [sys.executable, "-B", "-m", "launchkit.local_team", "--operator", operator,
-            "--meerkat-config", config, "--port", str(port), "--read-catalog", catalog, pin]
+            "--meerkat-config", config, "--port", str(port), "--read-catalog", catalog, pin,
+            "--find-reads", "private-finder", "--web-search"]
     try:
         with subprocess.Popen(args, cwd=FORGE, env=env, stdin=slave, stdout=slave, stderr=slave,
                               start_new_session=True) as child, \
@@ -78,6 +79,7 @@ def exercise(operator, root):
                         time.sleep(0.1)
                 assert reply.status_code == 202, reply.text
                 assert pin not in reply.text and catalog.name not in reply.text
+                assert "private-finder" not in reply.text and "web-search" not in reply.text
                 marker = b"Type open launch-desk to approve this exact team and continue > "
                 assert digest.encode() in read_until(marker)
                 assert client.post(path, json=body).status_code == 409
@@ -103,7 +105,9 @@ def exercise(operator, root):
                 assert b"private.invalid" not in proposed and b"private-subject" not in proposed
                 assert not (root / ".local/state/meerkat/portable-teams").exists()
                 os.write(master, b"/change 1\nrelease_calendar\nFriday\n")
-                revised = read_until(approval).split(b"Review all startup reads")[-1]
+                edit = read_until(approval)
+                assert b"Type /find for help" in edit
+                revised = edit.split(b"Review all startup reads")[-1]
                 assert b"/change 1" not in revised and b"/change 2" in revised
                 os.write(master, b"/change 2\nlaunch_history\nThursday\n")
                 assert b"/change" not in read_until(approval).split(b"Review all startup reads")[-1]

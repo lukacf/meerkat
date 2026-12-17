@@ -12,6 +12,8 @@ pub mod download;
 pub mod http;
 #[cfg(all(feature = "agent-host", any(target_os = "linux", target_os = "macos")))]
 pub mod http_routes;
+#[cfg(any(feature = "meta-host", feature = "connector-research"))]
+pub mod lead;
 #[cfg(all(feature = "local-live", any(target_os = "linux", target_os = "macos")))]
 pub mod live;
 #[cfg(all(feature = "local-mcpb", any(target_os = "linux", target_os = "macos")))]

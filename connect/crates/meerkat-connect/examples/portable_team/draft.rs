@@ -73,12 +73,17 @@ fn choose_source(input: &mut impl BufRead, allow_text: bool) -> Result<Source> {
     })
 }
 
-fn http_route(input: &mut impl BufRead, source: Source, mut row: Value) -> Result<Value> {
+fn choose_endpoint(input: &mut impl BufRead, source: Source, mut row: Value) -> Result<Value> {
     match source {
         Source::Url => row["url"] = json!(ask(input, "Canonical MCP URL without secrets")?),
         Source::Hosted(pin) => row["hosted"] = json!(pin),
         Source::Text => return Err("expected an HTTP route".into()),
     }
+    Ok(row)
+}
+
+fn http_route(input: &mut impl BufRead, source: Source, row: Value) -> Result<Value> {
+    let mut row = choose_endpoint(input, source, row)?;
     row["tool"] = json!(ask(input, "Published tool name")?);
     eprintln!("Verify the service and the operation's read-only scope independently.");
     row["server"] = json!(ask(input, "Distinct MCP server name")?);
@@ -97,7 +102,7 @@ mod startup;
 pub(super) use startup::StartupDraft;
 
 pub(super) fn startup(team: &super::PortableTeam, input: &mut impl BufRead) -> Result<Vec<u8>> {
-    StartupDraft::collect(team, input, None)?.document()
+    StartupDraft::collect(team, input, None, None)?.document()
 }
 
 pub(super) fn collect(

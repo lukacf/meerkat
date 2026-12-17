@@ -143,6 +143,7 @@ async def test_daily_draft_takes_only_one_time_zone_and_workflow(client, termina
                   *({**DAILY, key: value} for key, value in [
                       ("params", {}), ("confirm", True), ("flow", "--help"), ("flow", "briefing other"),
                       ("playtest_runner", sys.executable), ("playtest", True),
+                      ("find_reads", "model"), ("web_search", True),
                       ("timezone", None), ("timezone", "A//B"), ("timezone", "A/"),
                       ("timezone", "--read-catalog"), ("timezone", "UTC\n/quit"),
                       ("timezone", "a" * 129), ("time", "8:30"), ("time", "24:00"), ("time", "00:60"),
@@ -245,7 +246,8 @@ async def test_only_strict_unambiguous_json_selection_is_accepted(client, termin
     for change in ({"version": True}, {"version": str(request["version"])}, {"sha256": "invalid"},
                    {"blueprint": accepted["blueprint"]}, {"project": "other"},
                    {"read_catalog": ["catalog.json", "a" * 64]},
-                   {"playtest_runner": sys.executable}, {"playtest": True}):
+                   {"playtest_runner": sys.executable}, {"playtest": True},
+                   {"find_reads": "model"}, {"web_search": True}):
         response = await client.post(path, json={**request, **change})
         assert response.status_code == 422 and terminal.pending is None
     raw = json.dumps(request)
@@ -314,8 +316,12 @@ def command_line(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("with_catalog", [False, True])
 @pytest.mark.parametrize("with_daily", [False, True])
-@pytest.mark.parametrize("with_runner", [False, True])
-def test_local_operator_arguments(command_line, tmp_path, proposal, monkeypatch, with_catalog, with_daily, with_runner):
+@pytest.mark.parametrize(("with_runner", "research"), [
+    (False, []), (True, []), (False, ["--find-reads", "local/private-model:v2"]),
+    (True, ["--find-reads", "local/private-model:v2", "--web-search"]),
+])
+def test_local_operator_arguments(command_line, tmp_path, proposal, monkeypatch, with_catalog, with_daily,
+                                  with_runner, research):
     import uvicorn
 
     config = tmp_path / "settings.toml"
@@ -331,6 +337,7 @@ def test_local_operator_arguments(command_line, tmp_path, proposal, monkeypatch,
     if with_runner:
         runner.touch(mode=0o700)
         command_line.extend(["--playtest-runner", str(runner)])
+    command_line.extend(research)
     monkeypatch.setattr(server, "STUDIO_ROOT", tmp_path)
     launched = []
     done = asyncio.Event()
@@ -360,6 +367,7 @@ def test_local_operator_arguments(command_line, tmp_path, proposal, monkeypatch,
             for reply in (result, preview, response):
                 assert catalog.name not in reply.text and pin not in reply.text
                 assert runner.name not in reply.text and "playtest_runner" not in reply.text
+                assert "local/private-model:v2" not in reply.text and "--web-search" not in reply.text
             await asyncio.wait_for(done.wait(), 2)
 
     monkeypatch.setattr(uvicorn.Server, "serve", select)
@@ -373,10 +381,27 @@ def test_local_operator_arguments(command_line, tmp_path, proposal, monkeypatch,
         expected.extend(["--read-catalog", catalog, pin])
     if with_runner:
         expected.extend(["--playtest-runner", runner.resolve()])
+    expected.extend(research)
     if with_daily:
         expected.extend(["--review-daily", "08:30", "Europe/Stockholm", "briefing"])
     assert launched == [tuple(expected)]
     assert runner.name.encode() not in retained.read_bytes()
+    assert b"local/private-model:v2" not in retained.read_bytes()
+
+
+@pytest.mark.parametrize("flags", [
+    ["--web-search"], ["--find-reads"], ["--find-reads", ""], ["--find-reads", "a b"],
+    ["--find-reads", "a\tb"], ["--find-reads", "model\n"], ["--find-reads", "a\x7fb"],
+    ["--find-reads", "m\u200bodel"], ["--find-reads", "é" * 129], ["--find-reads=--web-search"],
+    ["--find-reads", "model", "--find-reads", "other"],
+    ["--find-reads", "model", "--web-search", "--web-search"],
+])
+def test_cli_rejects_invalid_research_flags_before_serving(command_line, monkeypatch, flags):
+    command_line.extend(flags)
+    monkeypatch.setattr(local_team, "serve", lambda *args: pytest.fail("Unexpected server start"))
+    with pytest.raises(SystemExit) as stopped:
+        local_team.main()
+    assert stopped.value.code == 2
 
 
 @pytest.mark.parametrize("case", ["missing-argument", "relative", "absent", "directory", "non-executable", "repeat"])

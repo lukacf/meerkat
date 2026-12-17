@@ -33,6 +33,12 @@ pub(super) struct Open {
     /// Trusted absolute executable for separately confirmed tests of private releases.
     #[arg(long)]
     playtest_runner: Option<super::runner::Runner>,
+    /// Offer /find for a public description of a missing startup read.
+    #[arg(long, value_name="MODEL", value_parser=super::finder::model_id)]
+    find_reads: Option<String>,
+    /// Allow Core web search during a confirmed /find request.
+    #[arg(long, requires = "find_reads")]
+    web_search: bool,
     /// Private directory for this team. Defaults to a per-export directory under HOME.
     #[arg(long)]
     state_dir: Option<PathBuf>,
@@ -209,7 +215,16 @@ impl Open {
             }
             let catalog = load_catalog(&self.read_catalog)?;
             let mut input = io::stdin().lock();
-            let mut draft = draft::StartupDraft::collect(&team, &mut input, catalog.as_ref())?;
+            let finder = self
+                .find_reads
+                .as_deref()
+                .map(|model| super::finder::Finder {
+                    model,
+                    web_search: self.web_search,
+                    config: &config,
+                });
+            let mut draft =
+                draft::StartupDraft::collect(&team, &mut input, catalog.as_ref(), finder)?;
             let base = draft.authorize(&path, &mut input, |base| {
                 let records = super::catalog_with_additions(&team, Some(base), &[])?;
                 let (reads, _) = http::Accounts::attach(&records, None, &config)?;

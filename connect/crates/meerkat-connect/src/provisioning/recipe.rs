@@ -119,7 +119,7 @@ impl Recipe {
         self.validate_inputs()?;
         let source = PublicUrl::parse(&self.source)
             .ok()
-            .filter(|_| super::proposal::citation(&self.source))
+            .filter(|_| super::lead::citation(&self.source))
             .ok_or(RecipeError::Invalid("expected a public HTTPS citation"))?
             .fetch;
         let archive = super::download::archive_url(&self.archive_url)

@@ -2,6 +2,7 @@
 //! destination files. Never expose this stream to an agent or the network.
 mod daily;
 mod draft;
+mod finder;
 mod http;
 mod open;
 mod operator;

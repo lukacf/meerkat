@@ -197,7 +197,8 @@ async def _stop_operator(process: asyncio.subprocess.Process):
 
 
 async def operate(terminal: Terminal, root: Path, operator: Path, config: Path | None,
-                  read_catalog: tuple[Path, str] | None = None, playtest_runner: Path | None = None):
+                  read_catalog: tuple[Path, str] | None = None, playtest_runner: Path | None = None,
+                  find_reads: str | None = None, web_search: bool = False):
     """Only the local process owner supplies the executable, settings and terminal."""
     while True:
         team = await terminal.take()
@@ -210,6 +211,10 @@ async def operate(terminal: Terminal, root: Path, operator: Path, config: Path |
                 args.extend(["--read-catalog", *read_catalog])
             if playtest_runner is not None:
                 args.extend(["--playtest-runner", playtest_runner])
+            if find_reads is not None:
+                args.extend(["--find-reads", find_reads])
+                if web_search:
+                    args.append("--web-search")
             if team.daily is not None:
                 args.extend(["--review-daily", team.daily.time, team.daily.timezone, team.daily.flow])
             print(f"Forge setup {team.identity} · revision {team.version}\nTeam file {str(path)!r}", flush=True)
@@ -231,7 +236,7 @@ async def operate(terminal: Terminal, root: Path, operator: Path, config: Path |
 
 
 async def serve(operator: Path, config: Path | None, port: int, read_catalog: tuple[Path, str] | None = None,
-                playtest_runner: Path | None = None):
+                playtest_runner: Path | None = None, find_reads: str | None = None, web_search: bool = False):
     import uvicorn
     from .server import STUDIO_ROOT, app
 
@@ -240,7 +245,8 @@ async def serve(operator: Path, config: Path | None, port: int, read_catalog: tu
     http = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, proxy_headers=False,
                                          access_log=False, log_level="warning", timeout_graceful_shutdown=20))
     print(f"Open http://127.0.0.1:{port} and review a saved team. Leave this terminal open.", flush=True)
-    worker = asyncio.create_task(operate(terminal, STUDIO_ROOT, operator, config, read_catalog, playtest_runner))
+    worker = asyncio.create_task(operate(terminal, STUDIO_ROOT, operator, config, read_catalog, playtest_runner,
+                                         find_reads, web_search))
     # A failed receiver must never leave the browser offering a dead terminal.
     def receiver_stopped(_):
         http.should_exit = True
@@ -265,6 +271,10 @@ def main():
                         help="Local read catalog and its SHA-256. The operator verifies it for new deployments.")
     parser.add_argument("--playtest-runner", type=Path, action="append", metavar="ABSOLUTE_EXECUTABLE",
                         help="Trusted local playtest executable for the terminal operator.")
+    parser.add_argument("--find-reads", action="append", metavar="MODEL",
+                        help="Let the terminal operator request research on missing startup reads with this model.")
+    parser.add_argument("--web-search", action="count", default=0,
+                        help="Allow web search for terminal research requests. Requires --find-reads.")
     parser.add_argument("--port", type=int, default=8787)
     args = parser.parse_args()
     if not sys.stdin.isatty() or not sys.stdout.isatty() or not sys.stderr.isatty():
@@ -304,8 +314,20 @@ def main():
             parser.error("Choose an existing local playtest runner.")
         if not playtest_runner.is_file() or not os.access(playtest_runner, os.X_OK):
             parser.error("Choose an executable file for --playtest-runner.")
+    find_reads = None
+    if args.find_reads:
+        if len(args.find_reads) != 1:
+            parser.error("Supply only one --find-reads MODEL.")
+        find_reads = args.find_reads[0]
+        if (not find_reads or find_reads.startswith("-") or not find_reads.isprintable()
+                or any(char.isspace() for char in find_reads) or len(find_reads.encode("utf-8")) > 256):
+            parser.error("Use one visible model ID without whitespace, up to 256 UTF-8 bytes.")
+    if args.web_search > 1:
+        parser.error("Supply --web-search only once.")
+    if args.web_search and find_reads is None:
+        parser.error("--web-search requires --find-reads MODEL.")
     try:
-        asyncio.run(serve(operator, config, args.port, read_catalog, playtest_runner))
+        asyncio.run(serve(operator, config, args.port, read_catalog, playtest_runner, find_reads, bool(args.web_search)))
     except KeyboardInterrupt:
         pass
 

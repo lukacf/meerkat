@@ -68,6 +68,62 @@ pair in order on subsequent opens. After reviewing an interrupted
 addition, you can also supply `--apply-reads-at EPOCH` to `open` using
 the exact Meta epoch. See below for inspection and sign-out commands.
 
+## Find a missing startup read
+
+A new team might need to read a release calendar before anyone has
+configured a calendar tool. At the first startup you can ask Connect for
+a suggestion. This is optional. A manual route, a local excerpt and a
+[previous team's catalog](#reuse-live-reads-during-setup) all work without
+a finder model.
+
+On a standalone host, supply the model for this step separately from the
+team. For example, with a locally reviewed configuration, run
+
+```sh
+portable_team open path/to/launch-desk.team.json \
+  --meerkat-config "$MODEL_CONFIG" --find-reads "$MODEL"
+```
+
+The [Forge terminal launcher](../../../../../meta/installer/examples/capability-requirements/distribution.md#open-on-this-computer)
+accepts the same two options. Add `--web-search` only if the model and
+search provider may receive your public descriptions. The browser and
+team file cannot enable either option. The finder declines hosts with
+governance rules, confinement or preconfigured MCP servers.
+
+1. Review the team. At the tool name prompt for a missing required read,
+   type `/find`. Describe the public service and the data you need in
+   up to 256 bytes. For example, “Find a hosted MCP service for looking
+   up a public holiday in Sweden on 2027-01-01.” Keep private selectors,
+   project details, URLs with secrets and account data out of the question.
+2. Check the displayed question, model and web search setting. Enter
+   `find` to send it or press Enter to cancel setup. Each confirmed request
+   starts a fresh model session and can incur charges. The host supplies
+   the public question and research instructions. It omits the team,
+   destination files and earlier answers. Without web search the model
+   relies on prior knowledge. With search enabled it can use Core's web
+   search. A citation alone cannot establish that a search occurred.
+3. Check the suggested service, documentation, read-only operation and
+   fixed arguments independently. Connect treats the reply as unverified.
+   It never opens the citation. Choose a bundled endpoint by number or
+   type `url` and supply your own verified canonical MCP endpoint.
+   Confirm the operation by typing its exact name. The service must limit
+   access to the intended data and support the host's sign-in flow.
+4. Type `use` to accept the suggested arguments or enter a replacement
+   JSON object on one line. Use public identifier strings, booleans or
+   unsigned safe integers. Your correction stays out of the finder
+   session. **The member and its model can see the final arguments.**
+   Supply the verified account subject ID at the separate prompt.
+5. Review the assignments, including the generated tool and server names.
+   Use the displayed `/change N` to replace a selection. Type the project
+   slug to authorize the complete startup file. Sign in separately when
+   prompted. The selected member receives the fixed read at startup.
+   A restart uses the saved destination without another search.
+
+A blank line, missing evidence, malformed reply or mismatched operation
+stops setup. Restart with a more specific question or use `/http` to
+enter a known route manually. The finder covers required hosted reads.
+It cannot install local programs, grant optional access or publish builds.
+
 ## Reuse live reads during setup
 
 When the operator has already configured a service, Connect can prepare
@@ -1028,3 +1084,12 @@ This path transfers the browser selection and download to `open`. It also
 checks a changed team, mismatched project, cancelled setup and sign-in,
 and missing or changed destination files. The architect, model and
 external service are test fixtures.
+
+
+Add `CONNECT_FIND_READ=1` alongside `CONNECT_GUIDED_INTERVIEW=1` to
+exercise the finder instead of reusing a previous route. The scripted
+provider checks the public question, the absence of private team data,
+and the tool declarations with web search both off and on. No external
+search runs. The test rejects malformed replies and incorrect operations,
+corrects a proposed selector, signs in to the local MCP fixture and
+recovers the completed workflow after restart.

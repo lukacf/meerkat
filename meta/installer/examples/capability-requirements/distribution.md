@@ -39,6 +39,11 @@ cd meta/installer
 
 You can add `--meerkat-config /absolute/path/to/config.toml` to select the
 team's local model settings or `--port 8788` to choose another port.
+To [find a missing startup read](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#find-a-missing-startup-read),
+add `--find-reads MODEL` to the launcher command. At the terminal type
+`/find` and review the public description before sending it to that model.
+You can enable Core web search for these questions with `--web-search`.
+Only the terminal operator selects the endpoint, account and access.
 To [reuse live reads](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#reuse-live-reads-during-setup)
 from a previous team, add `--read-catalog /absolute/path/to/startup.json SHA256`
 with the previously reviewed digest. Connect proposes exact matches in the

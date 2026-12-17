@@ -5,7 +5,7 @@ mod http;
 mod operator;
 mod stdio;
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, Parser};
 use meerkat_connect::{
     embedded::{Id, ServiceAccess, SnapshotCatalog, SnapshotScope},
     portable::{
@@ -67,14 +67,25 @@ struct Destination {
     snapshots: Vec<Excerpt>,
     #[serde(default)]
     http_reads: Vec<http::Route>,
+    #[serde(default)]
+    hosted_discovery: Vec<Id>,
 }
 
 struct Sources {
     local: Arc<SnapshotCatalog>,
     routes: http::Routes,
+    hosted: Vec<Value>,
+    discovery: BTreeSet<Id>,
 }
 
 impl Sources {
+    fn host_reads(&self) -> HostReads {
+        self.discovery.iter().cloned().fold(
+            HostReads::new(self.local.clone()).allow_unconfigured_optional(),
+            HostReads::with_hosted_discovery,
+        )
+    }
+
     fn contains(&self, row: &meerkat_connect::embedded::ReadRequirement<'_>) -> bool {
         self.local.contains(row)
             || (row.operator_reviewed
@@ -113,6 +124,8 @@ fn catalog_with_additions(
 ) -> Result<Sources> {
     let mut local = SnapshotCatalog::default();
     let mut routes = http::Routes::new();
+    let mut hosted = Vec::new();
+    let mut discovery = BTreeSet::new();
     let mut names = BTreeSet::new();
     let base = source.into_iter().map(|bytes| (bytes, false));
     for (bytes, addition) in base.chain(additions.iter().map(|file| (file.as_slice(), true))) {
@@ -127,11 +140,23 @@ fn catalog_with_additions(
         {
             return Err("--add-reads requires one or more optional reads only".into());
         }
+        for member in input.hosted_discovery {
+            if addition || !discovery.insert(member) {
+                return Err(
+                    "list hosted discovery members once in the base destination only".into(),
+                );
+            }
+        }
         for row in input.http_reads {
             if !names.insert(row.tool.clone()) {
                 return Err("use a different tool name for every destination scope".into());
             }
             let member = row.member.clone();
+            if let Some(pin) = &row.hosted {
+                hosted.push(serde_json::json!({
+                    "identity": member, "tool": row.tool, "hosted":pin, "endpoint": pin.resolve()?,
+                }));
+            }
             let read = row.reviewed()?;
             if routes
                 .insert(read.request().server, (member, read))
@@ -168,6 +193,8 @@ fn catalog_with_additions(
     let catalog = Sources {
         local: Arc::new(local),
         routes,
+        hosted,
+        discovery,
     };
     let mut missing = Vec::new();
     let mut matched = 0;
@@ -183,6 +210,13 @@ fn catalog_with_additions(
     }
     if !missing.is_empty() {
         return Err(missing.join("\n").into());
+    }
+    if !catalog.discovery.is_empty()
+        && names
+            .iter()
+            .any(|n| meerkat_connect::RECIPE_TOOLS.contains(&n.as_str()))
+    {
+        return Err("a destination tool conflicts with hosted discovery".into());
     }
     if matched != names.len() {
         return Err("destination document contains unused or duplicate scopes".into());
@@ -236,9 +270,8 @@ async fn run(options: Options) -> Result<()> {
         .unwrap_or_default();
     // Validate all optional names and routes before creating any durable state.
     // The check uses a memory-only account service and starts no server.
-    let local = records.local.clone();
     let (reads, _) = http::Accounts::attach(
-        HostReads::new(local.clone()).allow_unconfigured_optional(),
+        records.host_reads(),
         project,
         &records.routes,
         None,
@@ -251,7 +284,10 @@ async fn run(options: Options) -> Result<()> {
             .requirements()?
             .filter(|row| !row.operator_reviewed)
         {
-            let name = local.tool_name(&row).ok_or("startup record unavailable")?;
+            let name = records
+                .local
+                .tool_name(&row)
+                .ok_or("startup record unavailable")?;
             startup.push(serde_json::json!({
                 "identity": row.member,
                 "operation": row.access.operation,
@@ -267,6 +303,8 @@ async fn run(options: Options) -> Result<()> {
             "snapshots_sha256": destination_digest.as_ref().map(ContentDigest::as_str),
             "destination_sha256": destination_digest.as_ref().map(ContentDigest::as_str),
             "add_reads_sha256": digests,
+            "hosted_recipes": records.hosted,
+            "hosted_discovery": records.discovery,
             "unconfigured_reads": prepared.unconfigured_reads.iter().map(|row| serde_json::json!({
                 "identity": row.identity, "operation": row.operation, "resource": row.resource,
                 "purpose": row.purpose,
@@ -328,7 +366,7 @@ async fn run(options: Options) -> Result<()> {
     dirs.create(&state)?;
     let state = fs::canonicalize(state)?;
     let (reads, accounts) = http::Accounts::attach(
-        HostReads::new(local).allow_unconfigured_optional(),
+        records.host_reads(),
         project,
         &records.routes,
         Some(&state),
@@ -352,7 +390,7 @@ async fn run(options: Options) -> Result<()> {
             &additions[..count],
         )?;
         let (reads, _) = http::Accounts::attach(
-            HostReads::new(sources.local).allow_unconfigured_optional(),
+            sources.host_reads(),
             project,
             &sources.routes,
             None,
@@ -410,7 +448,18 @@ async fn serve(
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
-    Box::pin(run(Options::parse())).await
+    let matches = Options::command()
+        .subcommand_negates_reqs(true)
+        .args_conflicts_with_subcommands(true)
+        .subcommand(clap::Command::new("hosted-reads").about(
+            "List bundled read-only MCP endpoint candidates for review, without a team or network",
+        ))
+        .get_matches();
+    if matches.subcommand_name() == Some("hosted-reads") {
+        println!("{}", serde_json::to_string_pretty(&http::candidates()?)?);
+        return Ok(());
+    }
+    Box::pin(run(Options::from_arg_matches(&matches)?)).await
 }
 
 #[cfg(test)]

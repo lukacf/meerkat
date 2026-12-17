@@ -6,8 +6,9 @@ use super::{
     http::{HttpPolicy, HttpRead, MemberHttp},
 };
 use crate::{
+    RecipeTools,
     embedded::{Id, McpRead, PlanError, ReadResolver, UnconfiguredRead},
-    fixed_http_read::FixedHttpRead,
+    fixed_http_read::{FixedHttpRead, PublicReadArguments},
     meta::{ReadPlanHook, ReadPlanHookError},
 };
 use async_trait::async_trait;
@@ -32,6 +33,7 @@ use std::{
 pub struct HostReads {
     http: Vec<HttpRead>,
     allow_unconfigured: bool,
+    discovery: BTreeSet<Id>,
     resolver: Arc<dyn ReadResolver + Send + Sync>,
 }
 
@@ -41,6 +43,7 @@ impl HostReads {
             resolver,
             http: vec![],
             allow_unconfigured: false,
+            discovery: BTreeSet::new(),
         }
     }
 
@@ -49,6 +52,14 @@ impl HostReads {
     /// target. Inspect [PreparedMetaTeam::unconfigured_reads] for setup.
     pub fn allow_unconfigured_optional(mut self) -> Self {
         self.allow_unconfigured = true;
+        self
+    }
+
+    /// Offer this member the public hosted read recipe inventory through
+    /// the two ordinary discovery tools. The member must have a declared
+    /// optional read. Discovery cannot install software or request a grant.
+    pub fn with_hosted_discovery(mut self, member: Id) -> Self {
+        self.discovery.insert(member);
         self
     }
 
@@ -82,6 +93,10 @@ pub enum HostError {
     UnresolvedGate,
     #[error("expected one distinct destination MCP server for an exact optional member scope")]
     InvalidHttpRead,
+    #[error("hosted discovery needs a member with an optional read")]
+    InvalidDiscoveryMember,
+    #[error(transparent)]
+    Hosted(#[from] crate::hosted_read::HostedReadError),
     #[error(transparent)]
     Hook(#[from] ReadPlanHookError),
 }
@@ -123,6 +138,8 @@ pub struct ReviewedRead {
     /// Native server grant, narrowed to the published name. Local reads
     /// have no server and use a single-tool grant.
     pub mcp_server: Option<Id>,
+    /// Public selectors for display and review. The grant target omits them.
+    pub public_arguments: PublicReadArguments,
 }
 
 impl ReviewedRead {
@@ -177,7 +194,11 @@ impl PortableTeam {
         let mut unconfigured_reads = Vec::new();
         let has_reads = self.plan.members().next().is_some();
         let mut builder = UnifiedRuntime::builder();
-        if has_reads || reads.as_ref().is_some_and(|r| !r.http.is_empty()) {
+        if has_reads
+            || reads
+                .as_ref()
+                .is_some_and(|r| !r.http.is_empty() || !r.discovery.is_empty())
+        {
             let reads = reads.ok_or(HostError::MissingReads)?;
             // Meta issues identity grants against the profile. Project the
             // destination's names there once, before Core builds its gate.
@@ -217,12 +238,38 @@ impl PortableTeam {
                     row.access.operation, row.access.resource, row.purpose
                 ));
             }
+            let mut discovery = BTreeMap::new();
+            if !reads.discovery.is_empty() {
+                let tools = Arc::new(RecipeTools::hosted_reads()?);
+                for member in reads.discovery {
+                    if !guided.contains(&member) {
+                        return Err(HostError::InvalidDiscoveryMember);
+                    }
+                    let (_, instructions) = members
+                        .get_mut(member.as_str())
+                        .ok_or(HostError::InvalidDiscoveryMember)?;
+                    instructions.push(
+                        "If a read is missing, you can look up public hosted candidates with list_integration_recipes and read_integration_recipe. Suggest a relevant candidate to the operator in your reply. A recipe does not prove availability or grant access.".into()
+                    );
+                    discovery.insert(member.to_string(), tools.clone());
+                }
+            }
             let mut http = BTreeMap::new();
             for route in reads.http {
                 let request = route.read.request();
                 self.plan
                     .take_mcp_read(&route.project, &route.member, &request)
                     .map_err(|_| HostError::InvalidHttpRead)?;
+                if !route.read.public_arguments().is_empty() {
+                    let (_, instructions) = members
+                        .get_mut(route.member.as_str())
+                        .ok_or(HostError::UnresolvedGate)?;
+                    instructions.push(format!(
+                        "For {} on {} for {}, when its tool is available, use exactly these public arguments {}.",
+                        request.access.operation, request.access.resource, request.purpose,
+                        serde_json::json!(route.read.public_arguments())
+                    ));
+                }
                 optional_reads.push(ReviewedRead {
                     identity: route.member.clone(),
                     operation: request.access.operation,
@@ -230,6 +277,7 @@ impl PortableTeam {
                     purpose: request.purpose,
                     name: request.tool.into(),
                     mcp_server: Some(request.server),
+                    public_arguments: route.read.public_arguments().clone(),
                 });
                 http.entry(route.member.to_string())
                     .or_insert_with(|| MemberHttp::new(route.auth.clone()))
@@ -253,6 +301,7 @@ impl PortableTeam {
                 purpose: row.purpose.clone(),
                 name: name.clone(),
                 mcp_server: None,
+                public_arguments: PublicReadArguments::default(),
             }));
             optional_reads.sort_by(|a, b| {
                 (&a.identity, &a.operation, &a.resource).cmp(&(
@@ -294,12 +343,13 @@ impl PortableTeam {
                 builder =
                     builder.mcp_call_context_provider(Arc::new(HttpPolicy::from_members(&http)?));
             }
-            let hook = ReadPlanHook::with_http(
+            let hook = ReadPlanHook::with_destinations(
                 self.definition.id.clone(),
                 &self.roster,
                 self.plan,
                 reads.resolver,
                 http,
+                discovery,
             )?;
             builder = builder.session_hook(Arc::new(hook));
         }

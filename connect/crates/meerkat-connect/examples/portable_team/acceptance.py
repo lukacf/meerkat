@@ -55,16 +55,18 @@ class Provider(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b"data: " + json.dumps(dict(type=kind, **fields)).encode() + b"\n\n")
 
         if index in self.server.reads:
+            selectors = getattr(self.server, "arguments", {}).get(index, {})
+            args = json.dumps(selectors(request) if callable(selectors) else selectors)
             item = dict(type="function_call", id=f"fc_{index}", call_id=f"call_{index}",
                         name=self.server.reads[index])
             event("response.output_item.added", output_index=0,
                   item=dict(item, status="in_progress", arguments=""))
             event("response.function_call_arguments.delta", output_index=0,
-                  item_id=item["id"], delta="{}")
+                  item_id=item["id"], delta=args)
             event("response.function_call_arguments.done", output_index=0,
-                  item_id=item["id"], arguments="{}")
+                  item_id=item["id"], arguments=args)
             event("response.output_item.done", output_index=0,
-                  item=dict(item, status="completed", arguments="{}"))
+                  item=dict(item, status="completed", arguments=args))
         else:
             reply = self.server.replies.get(index, f"Test reply {index}")
             event("response.output_text.delta", delta=reply)
@@ -131,6 +133,7 @@ def paired(binary, root, config, env, server):
         records["snapshots"].append(dict(
             **scope, operator_reviewed=True, tool=tool,
             description="Read " + resource, data={"text": "Meeting excerpt"}))
+    records["hosted_discovery"] = [researcher]
     team, snapshots = root / "desk.json", root / "desk-records.json"
     team.write_text(json.dumps(design))
     snapshots.write_text(json.dumps(records))
@@ -155,7 +158,9 @@ def paired(binary, root, config, env, server):
         turn(call, "Check your sources after revocation.", researcher)
         call("tool_grants/revoke", grant_id=other["grant"]["grant_id"], reason="Reviewed")
     before, peer, after, peer_after, revoked = server.calls[start:]
+    discovery = {"list_integration_recipes", "read_integration_recipe"}
     for request in (before, after, revoked):
+        assert discovery <= {t.get("name") for t in request["tools"]}
         prompt = json.dumps(request["input"])
         assert prompt.count("ask the operator in your reply") == 1
         for resource in ("agenda", "minutes"):
@@ -166,6 +171,8 @@ def paired(binary, root, config, env, server):
     assert "private_minutes" in {t.get("name") for t in after["tools"]}
     assert "private_minutes" not in {t.get("name") for t in revoked["tools"]}
     for request in (peer, peer_after):
+        assert discovery.isdisjoint(t.get("name") for t in request["tools"])
+        assert all(name not in json.dumps(request["input"]) for name in discovery)
         assert "documents.read on minutes for verify-dates" in json.dumps(request["input"])
         for marker in ("review-notes", "private_minutes", "private_agenda"):
             assert marker not in json.dumps(request)

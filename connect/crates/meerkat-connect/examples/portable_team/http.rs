@@ -5,7 +5,10 @@ use meerkat::{
     HostAuthService, HostConfinement, HostMcpAuthPhase, McpOAuthBrowserLaunch,
     McpOAuthLoopbackBegin, TokenStoreBackend,
 };
-use meerkat_connect::fixed_http_read::FixedHttpRead;
+use meerkat_connect::{
+    fixed_http_read::{FixedHttpRead, PublicReadArguments},
+    hosted_read::{self, HostedReadPin},
+};
 use meerkat_core::{
     McpServerConfig,
     mcp_config::{McpServerAccess, McpTransportConfig},
@@ -28,17 +31,44 @@ pub(super) struct Route {
     resource: Id,
     purpose: Id,
     server: Id,
-    url: String,
+    #[serde(default, deserialize_with = "present")]
+    url: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    pub hosted: Option<HostedReadPin>,
+    #[serde(default)]
+    public_arguments: PublicReadArguments,
     account: String,
     raw_operation: String,
     pub tool: String,
+}
+
+// An explicit null is never a way to drop one of two endpoint selectors.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    d: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+pub(super) fn candidates() -> Result<Vec<serde_json::Value>> {
+    hosted_read::candidates()?
+        .into_iter()
+        .map(|pin| {
+            let endpoint = pin.resolve()?;
+            Ok(serde_json::json!({"hosted":pin, "endpoint":endpoint}))
+        })
+        .collect()
 }
 
 impl Route {
     pub fn reviewed(self) -> Result<Arc<FixedHttpRead>> {
         // A destination config is reviewed data, never a place to put a
         // password or a signed URL. Allow local HTTP for loopback fixtures.
-        let endpoint = url::Url::parse(&self.url).map_err(|_| "invalid MCP endpoint")?;
+        let url = match (self.url, self.hosted) {
+            (Some(url), None) => url,
+            (None, Some(pin)) => pin.resolve()?,
+            _ => return Err("choose exactly one MCP URL or hosted recipe".into()),
+        };
+        let endpoint = url::Url::parse(&url).map_err(|_| "invalid MCP endpoint")?;
         let local = match endpoint.host() {
             Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
             Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
@@ -50,29 +80,32 @@ impl Route {
             || endpoint.password().is_some()
             || endpoint.query().is_some()
             || endpoint.fragment().is_some()
-            || endpoint.as_str() != self.url
+            || endpoint.as_str() != url
         {
             return Err(
                 "expected a canonical HTTPS MCP URL without user info, query or fragment".into(),
             );
         }
         let mut server =
-            McpServerConfig::streamable_http(self.server.to_string(), self.url, Default::default());
+            McpServerConfig::streamable_http(self.server.to_string(), url, Default::default());
         let McpTransportConfig::Http(http) = &mut server.transport else {
             return Err("expected HTTP transport".into());
         };
         http.oauth_account = Some(self.account);
         server.access = Some(McpServerAccess::allowing([self.raw_operation.as_str()]));
         server.tool_names.insert(self.raw_operation, self.tool);
-        Ok(Arc::new(FixedHttpRead::reviewed(
-            server,
-            ServiceAccess {
-                operation: self.operation,
-                resource: self.resource,
-            },
-            self.purpose,
-            Duration::from_secs(600),
-        )?))
+        Ok(Arc::new(
+            FixedHttpRead::reviewed(
+                server,
+                ServiceAccess {
+                    operation: self.operation,
+                    resource: self.resource,
+                },
+                self.purpose,
+                Duration::from_secs(600),
+            )?
+            .with_public_arguments(self.public_arguments),
+        ))
     }
 }
 
@@ -242,6 +275,71 @@ mod tests {
         other["tool"] = json!("history");
         required["http_reads"].as_array_mut().unwrap().push(other);
         assert!(check(&required).is_err());
+    }
+
+    #[test]
+    fn hosted_selection_requires_one_reviewed_endpoint_and_exact_public_arguments() {
+        let team = PortableTeam::parse(PROJECT, TEAM).unwrap();
+        let base = include_bytes!("launch-brief.discovery.json");
+        let file: Value =
+            serde_json::from_slice(include_bytes!("launch-brief.github.json")).unwrap();
+        let check = |extra: &Value| {
+            catalog_with_additions(
+                &team,
+                PROJECT,
+                Some(base),
+                &[serde_json::to_vec(extra).unwrap()],
+            )
+        };
+        let valid = check(&file).unwrap();
+        assert_eq!(valid.hosted.len(), 1);
+        assert_eq!(valid.hosted[0]["hosted"], file["http_reads"][0]["hosted"]);
+        let (_, read) = valid.routes.values().next().unwrap();
+        assert_eq!(read.public_arguments().as_map()["issue_number"], 42);
+        for (field, invalid) in [
+            ("hosted", json!(null)),
+            ("url", json!("https://other.example.org/mcp")),
+            ("url", Value::Null),
+            ("public_arguments", json!({"scope": ["other"]})),
+            ("public_arguments", json!(null)),
+            ("public_arguments", json!({"_meta": "other"})),
+        ] {
+            let mut wrong = file.clone();
+            wrong["http_reads"][0][field] = invalid;
+            assert!(check(&wrong).is_err(), "{field}");
+        }
+        let mut wrong = file.clone();
+        wrong["http_reads"][0]["hosted"]["library_digest"] = json!("0".repeat(64));
+        assert!(check(&wrong).is_err());
+        let mut extra = file.clone();
+        extra["hosted_discovery"] = json!(["researcher:main"]);
+        assert!(check(&extra).is_err());
+        let mut conflict = file;
+        conflict["http_reads"][0]["tool"] = json!("list_integration_recipes");
+        assert!(check(&conflict).is_err());
+    }
+
+    #[test]
+    fn discovery_members_must_be_declared_and_have_optional_reads() {
+        let team = || PortableTeam::parse(PROJECT, TEAM).unwrap();
+        let mut base: Value =
+            serde_json::from_slice(include_bytes!("launch-brief.discovery.json")).unwrap();
+        let load = |doc: &Value| catalog(&team(), PROJECT, Some(&serde_json::to_vec(doc).unwrap()));
+        base["hosted_discovery"] = json!(["researcher:main", "researcher:main"]);
+        assert!(load(&base).is_err());
+        base["hosted_discovery"] = json!(["absent:main"]);
+        let sources = load(&base).unwrap();
+        assert!(team().prepare_meta(Some(sources.host_reads())).is_err());
+        let mut design: Value = serde_json::from_slice(TEAM).unwrap();
+        design["requirements"]["may_request"] = json!([]);
+        let no_requests =
+            PortableTeam::parse(PROJECT, &serde_json::to_vec(&design).unwrap()).unwrap();
+        base["hosted_discovery"] = json!(["researcher:main"]);
+        assert!(
+            no_requests
+                .prepare_meta(Some(load(&base).unwrap().host_reads()))
+                .is_err()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

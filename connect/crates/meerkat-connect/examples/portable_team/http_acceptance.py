@@ -45,7 +45,22 @@ visit(callback)
     config = root / "loopback.toml"
     config.write_text(CONFIG.format(port=model.server_port))
     doc = json.loads((HERE / "launch-brief.destination.json").read_bytes())
-    doc["http_reads"][0].update(url=endpoint, account=account, raw_operation="echo")
+    example = HERE / "launch-brief.github.json"
+    read = json.loads(example.read_bytes())["http_reads"][0]
+    arguments = read["public_arguments"]
+
+    def select_recipe(request):
+        listed = next(item for item in request["input"] if item.get("call_id") == "call_0"
+                      and item.get("type") == "function_call_output")
+        block, = listed["output"]
+        page = json.loads(block["text"])
+        item, = [entry for entry in page["entries"] if entry["identity"] == read["hosted"]["identity"]]
+        assert item["library_digest"] == read["hosted"]["library_digest"]
+        return {key: item[key] for key in ("identity", "digest", "library_digest")}
+
+    model.arguments = {0: {"limit": 20}, 1: select_recipe, 5: arguments, 7: dict(reversed(list(arguments.items())))}
+    doc["http_reads"][0].update(url=endpoint, account=account, raw_operation="echo",
+                                public_arguments=arguments)
     other_account = "other-fixture-subject"
     decision = dict(identity=MEMBER, operation="documents.read", resource="project-documents",
                     purpose="decision-context")
@@ -71,7 +86,10 @@ visit(callback)
             "identity": MEMBER, "operation": "messages.history", "resource": "launch-channel",
             "purpose": "weekly-summary", "tool": "launch_history"}]
         assert report["unconfigured_reads"] == ([] if configured else [decision])
-        assert report["optional_reads"] == ([dict(decision, target=target)] if configured else [])
+        expected = json.loads(additions[-1].read_bytes()) if additions else json.loads(destination.read_bytes())
+        assert report["hosted_recipes"] == []
+        assert report["optional_reads"] == ([dict(decision, target=target,
+            public_arguments=expected["http_reads"][0]["public_arguments"])] if configured else [])
         return [*args, *pins, "--state-dir", root / "state", "--interactive"]
 
     def chat(command, *lines):
@@ -94,13 +112,25 @@ visit(callback)
 
     # The team can start and ask about a logical scope before a destination
     # supplies a route. Its ordinary reply survives the clean process exit.
-    base = root / "history.json"
-    base.write_text(json.dumps(dict(project=doc["project"], snapshots=doc["snapshots"])))
+    base = HERE / "launch-brief.discovery.json"
+    # Verify the shipped example against the compiled inventory offline.
+    candidates = json.loads(subprocess.check_output([binary, "hosted-reads"], env=env, cwd=root, timeout=15))
+    selected, = [entry for entry in candidates if entry["hosted"] == read["hosted"]]
+    preview = subprocess.check_output([binary, "--team", TEAM, "--approved-sha256", PIN,
+        "--project", doc["project"], "--destination", base, "--add-reads", example, "--check"],
+        env=env, cwd=root, timeout=15, text=True)
+    assert read["account"] not in preview
+    assert json.loads(preview)["hosted_discovery"] == [MEMBER]
+    assert json.loads(preview)["hosted_recipes"] == [dict(selected, identity=MEMBER, tool=read["tool"])]
+    assert json.loads(preview)["optional_reads"] == [dict(decision, target=target, public_arguments=arguments)]
+    assert not (root / "state").exists() and not model.calls
     initial = checked(base, configured=False)
     assert ASK in chat(initial, "What do you need?", "/quit")
-    request, = model.calls
+    request, listed, inspected = model.calls
+    assert selected["endpoint"] in json.dumps(inspected["input"])
+    assert read["hosted"]["library_digest"] in json.dumps(listed["input"])
     assert "documents.read on project-documents for decision-context" in json.dumps(request["input"])
-    assert "launch_decision" not in json.dumps(request)
+    assert "launch_decision" not in json.dumps(request) and "example-org" not in json.dumps(request)
 
     addition = root / "documents.json"
     routes = dict(project=doc["project"], http_reads=doc["http_reads"])
@@ -115,8 +145,11 @@ visit(callback)
     assert "Account sign-in required." in before and "Active direct grants   0" in before, first
     assert authorized and "Active direct grants   0" in after, first
     assert "next member build" in after and "on the same session" in after, first
-    recovered = json.dumps(model.calls[1]["input"])
+    recovered = json.dumps(model.calls[3]["input"])
     assert "What do you need?" in recovered and ASK in recovered
+    assert "Exact public arguments" in first and "example-org" in first
+    guidance = [message for message in model.calls[5]["input"] if message.get("role") == "system"]
+    assert "example-org" in json.dumps(guidance), "missing reviewed selectors on rebuild"
 
     # The original state now requires this exact addition. Even a valid,
     # separately reviewed change to its account cannot replace it.
@@ -125,6 +158,9 @@ visit(callback)
     addition.write_text(json.dumps(dict(routes, http_reads=other_routes)))
     rejected(cmd, "SHA-256")
     rejected(checked(base, addition))
+    moved = dict(doc["http_reads"][0], public_arguments=dict(arguments, issue_number=43))
+    addition.write_text(json.dumps(dict(routes, http_reads=[moved])))
+    rejected(checked(base, addition), "previously pinned")
     addition.write_text(json.dumps(routes))
     second = chat(cmd, "/account 1", "/reads", "Read it again.", "/revoke 1", "Check access.", "/quit")
     assert "Account authorized." in second and "Active direct grants   1" in second, second
@@ -151,19 +187,20 @@ visit(callback)
     restored = chat(original, "/account 1", "/reads", "/quit")
     assert "Account authorized." in restored and "Active direct grants   1" in restored, restored
 
-    assert len(model.calls) == 9, len(model.calls)
-    assert model.paths == ["/v1/responses"] * 9
+    assert len(model.calls) == 11, len(model.calls)
+    assert model.paths == ["/v1/responses"] * 11
     for index, call in enumerate(model.calls):
         names = {t.get("name") for t in call["tools"]}
         assert "launch_history" in names and "request_tool_grant" not in names
-        assert ("launch_decision" in names) == (index in (3, 4, 5, 6)), (index, names)
+        assert {"list_integration_recipes", "read_integration_recipe"} <= names
+        assert ("launch_decision" in names) == (index in (5, 6, 7, 8)), (index, names)
         payload = json.dumps(call)
         assert account not in payload and endpoint not in payload and "canary-" not in payload
-        if index in (4, 6):
+        if index in (6, 8):
             assert any(item.get("call_id") == f"call_{index-1}" and
                        item.get("type") == "function_call_output" and echo in json.dumps(item)
                        for item in call["input"])
-    assert "Test reply 4" in json.dumps(model.calls[5]["input"])
+    assert "Test reply 6" in json.dumps(model.calls[7]["input"])
 
 
 if __name__ == "__main__":
@@ -171,8 +208,9 @@ if __name__ == "__main__":
         raise SystemExit("Requires Linux and enabled assertions")
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), Provider) as model:
-        model.calls, model.paths, model.replies = [], [], {0: ASK}
-        model.reads = {3: "launch_decision", 5: "launch_decision"}
+        model.calls, model.paths, model.replies = [], [], {2: ASK}
+        model.reads = {0: "list_integration_recipes", 1: "read_integration_recipe",
+                       5: "launch_decision", 7: "launch_decision"}
         worker = threading.Thread(target=model.serve_forever)
         worker.start()
         try:

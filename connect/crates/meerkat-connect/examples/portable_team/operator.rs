@@ -13,8 +13,12 @@ fn target(row: &Read) -> Value {
 }
 
 pub(super) fn report(row: &Read) -> Value {
-    json!({"identity": row.identity, "operation": row.operation, "resource": row.resource,
-               "purpose": row.purpose, "target": target(row)})
+    let mut row_report = json!({"identity": row.identity, "operation": row.operation, "resource": row.resource,
+               "purpose": row.purpose, "target": target(row)});
+    if !row.public_arguments.is_empty() {
+        row_report["public_arguments"] = json!(row.public_arguments);
+    }
+    row_report
 }
 
 fn show(row: &Read, number: usize) {
@@ -24,6 +28,9 @@ fn show(row: &Read, number: usize) {
     );
     if let Some(server) = &row.mcp_server {
         println!("  MCP server   {server}");
+        if !row.public_arguments.is_empty() {
+            println!("  Exact public arguments   {}", json!(row.public_arguments));
+        }
     }
 }
 
@@ -402,6 +409,7 @@ mod tests {
             purpose: Id::new("check-dates").unwrap(),
             name: "minutes".into(),
             mcp_server: None,
+            public_arguments: Default::default(),
         }
     }
 

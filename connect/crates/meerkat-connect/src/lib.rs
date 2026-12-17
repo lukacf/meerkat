@@ -13,6 +13,8 @@ pub use meerkat_toolkit::embedded;
 
 #[cfg(any(feature = "setup", feature = "mcp-host"))]
 pub mod fixed_http_read;
+#[cfg(any(feature = "setup", feature = "mcp-host"))]
+pub mod hosted_read;
 
 #[cfg(all(feature = "console", unix))]
 pub mod application_acquisition;

@@ -8,9 +8,10 @@
 
 use crate::embedded::{PlanError, ReadPlan, ReadResolver};
 use crate::portable::http::MemberHttp;
+use crate::{RECIPE_TOOLS, RecipeTools};
 use async_trait::async_trait;
 use meerkat_core::{
-    RealmId, mob_realm_id,
+    DynamicToolComposite, RealmId, mob_realm_id,
     service::{CreateSessionRequest, SessionError},
 };
 use meerkat_mob::{MobId, ProfileName};
@@ -44,6 +45,7 @@ pub struct ReadPlanHook {
     members: BTreeMap<String, (AgentIdentity, ProfileName)>,
     plan: ReadPlan,
     http: BTreeMap<String, MemberHttp>,
+    discovery: BTreeMap<String, Arc<RecipeTools>>,
     resolver: Arc<dyn ReadResolver + Send + Sync>,
 }
 
@@ -56,15 +58,23 @@ impl ReadPlanHook {
         plan: ReadPlan,
         resolver: Arc<dyn ReadResolver + Send + Sync>,
     ) -> Result<Self, ReadPlanHookError> {
-        Self::with_http(mob_id, roster, plan, resolver, BTreeMap::new())
+        Self::with_destinations(
+            mob_id,
+            roster,
+            plan,
+            resolver,
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
     }
 
-    pub(crate) fn with_http(
+    pub(crate) fn with_destinations(
         mob_id: MobId,
         roster: &[DurableAgentSpec],
         plan: ReadPlan,
         resolver: Arc<dyn ReadResolver + Send + Sync>,
         http: BTreeMap<String, MemberHttp>,
+        discovery: BTreeMap<String, Arc<RecipeTools>>,
     ) -> Result<Self, ReadPlanHookError> {
         plan.validate_reads()?;
         let realm = mob_realm_id(mob_id.as_str()).map_err(|_| ReadPlanHookError::InvalidMob)?;
@@ -79,6 +89,7 @@ impl ReadPlanHook {
         for identity in plan
             .members()
             .chain(http.keys().map(String::as_str))
+            .chain(discovery.keys().map(String::as_str))
             .collect::<std::collections::BTreeSet<_>>()
         {
             let spec = by_identity
@@ -96,6 +107,7 @@ impl ReadPlanHook {
             members,
             plan,
             http,
+            discovery,
             resolver,
         })
     }
@@ -157,6 +169,35 @@ impl SessionHook for ReadPlanHook {
                 .or_default()
                 .insert(meerkat_core::tool_grant::REQUEST_TOOL_GRANT_TOOL);
         }
+        let discovery = self.discovery.get(identity.as_str());
+        if let Some(tools) = discovery {
+            let reserved = |name: &str| RECIPE_TOOLS.contains(&name);
+            if build
+                .mcp_servers
+                .iter()
+                .flat_map(|s| s.tool_names.values())
+                .any(|n| reserved(n))
+                || [build.host_tools.as_ref(), build.external_tools.as_ref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|dispatcher| {
+                        dispatcher
+                            .tool_catalog()
+                            .iter()
+                            .any(|entry| reserved(entry.tool.name.as_str()))
+                    })
+            {
+                return Err(SessionError::Unsupported(
+                    "hosted discovery tool name already in use".into(),
+                ));
+            }
+            build.host_tools = Some(match build.host_tools.take() {
+                Some(existing) => {
+                    Arc::new(DynamicToolComposite::new(vec![existing, tools.clone()]))
+                }
+                None => tools.clone(),
+            });
+        }
         let http = self.http.get(identity.as_str());
         if let Some(source) = http {
             source.install(build)?;
@@ -169,7 +210,7 @@ impl SessionHook for ReadPlanHook {
             Some(dispatcher) => dispatcher
                 .install(build)
                 .map_err(|err| SessionError::Unsupported(err.to_string())),
-            None if http.is_some() => Ok(()),
+            None if http.is_some() || discovery.is_some() => Ok(()),
             None => Err(SessionError::Unsupported(
                 "missing member read requirements".into(),
             )),

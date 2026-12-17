@@ -29,6 +29,14 @@ the same dispatcher chain. It exposes `list_integration_recipes` and
 public inventory. They cannot inspect private accounts, install anything
 or promise a member access. Offer this inventory only to members who need it.
 
+With `mcp-host`, use `RecipeTools::hosted_reads()?` for a narrower inventory.
+It offers complete retained bundles whose strategies all describe hosted,
+account-bound, read-only HTTP MCP services. The operator can compare a
+proposal to `hosted_read::candidates()?` and call `HostedReadPin::resolve`
+to get the endpoint from the reviewed bundle. Match the package identity,
+strategy and `library_digest`. The package digest alone omits the MCP
+configuration. The host must still verify the live service and operation.
+
 ### Install a scoped read in a session
 
 Use a `PreparedRead` when the host can already supply one operation on one
@@ -161,10 +169,23 @@ joins the original decision and that only one grant and one read occur.
 
 With default features off, enable `mcp-host` for
 [`FixedHttpRead`](src/fixed_http_read.rs). Use a dedicated host factory
-and a server whose operator has reviewed a single read with empty arguments.
+and a server whose operator has reviewed a single read.
 The descriptor must select the expected OAuth account, permit exactly that
 raw operation and give it one explicit published name. The service must
-fix the resource itself.
+limit the result to the intended scope given the exact reviewed arguments.
+
+By default the operation must accept `{}`. For a resource selected by
+public fields, bind the complete object before registering the read.
+
+```rust
+let document = document.with_public_arguments(serde_json::from_value(
+    serde_json::json!({"method":"get", "owner":"example-org", "repo":"trail-map", "issue_number":42})
+)?);
+```
+
+The destination must keep these values fixed for the lifetime of the
+mapping, including pending decisions and restored grants. The member and
+its model may see them before approval. Keep private data out.
 
 1. Construct `FixedHttpRead::reviewed` from the trusted destination config,
    service access, purpose and requested lifetime. Extend the session's
@@ -177,7 +198,7 @@ fix the resource itself.
 3. After Core approval, supply the same configuration from `read.server()`
    and the host's OAuth resolver on the next session build. Use the read
    as its MCP call context provider. It checks the descriptor, operation
-   and empty argument object before transport. It refuses other destinations,
+   and exact argument keys, types and values before transport. It refuses other destinations,
    so never replace a provider that owns other policies.
 
 The [HTTP test](tests/connected_read/onboarding.rs) exercises a local
@@ -356,8 +377,8 @@ can load a reviewed HTTP destination and handle sign-in. The
 same Forge declaration running with a local history and a remote document.
 
 Build a `FixedHttpRead` from the destination's reviewed configuration.
-The server must limit the operation to the intended resource and accept
-an empty argument object. Keep the URL, published name, account and scope
+Check the result scope for the exact argument object, which defaults to
+`{}`. Keep the arguments, URL, published name, account and scope
 fixed while sessions or decisions can refer to them. Forge supplies none
 of the connection settings. Use the destination's Core `HostAuthService`
 bound to the team's realm for both operator login and the MCP resolver.
@@ -382,6 +403,12 @@ Give each HTTP route a distinct server name. Clone the same resolver
 `Arc::new(SnapshotCatalog::default())` as its local resolver. The
 composition installs the MCP call context provider on the returned builder.
 Keep it in place alongside the roster, topology, definition and session hook.
+
+To let a member with a `may_request` entry research a missing service,
+use `reads.with_hosted_discovery(Id::new("researcher:main")?)` before
+preparing the team. The member can look up a public recipe and suggest it
+in a reply. The [operator walkthrough](examples/portable_team/README.md#find-a-hosted-recipe)
+shows how to review it and add a destination later.
 
 1. Show the operator the member's requested scope and the matching
    `prepared.optional_reads` entry. Check `document.identity()` through

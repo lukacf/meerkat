@@ -125,6 +125,46 @@ If the previous definition still matches, review the displayed changes
 and epoch again before declaring them. A pinned file remains required
 even if startup fails. Stop and inspect any unrelated definition drift.
 
+## Find a hosted recipe
+
+The [discovery destination](launch-brief.discovery.json) gives the
+researcher the launch discussion and two public lookup tools. Start with
+this file in place of the history file in the preceding walkthrough,
+review its own digest and use a fresh state directory. Ask the researcher
+to find a read-only service for a decision recorded in a GitHub issue.
+It can call `list_integration_recipes`, then `read_integration_recipe`
+for the exact candidate and describe its proposal in a reply. Neither
+lookup contacts the provider or changes the team's access.
+
+Choose members in the base file's `hosted_discovery` list. Each must have
+a `may_request` entry. Leave the list out to disable discovery.
+
+You can also exercise the operator review offline. Use the variables
+from the first example. List the bundled candidates, then check the
+[proposed addition](launch-brief.github.json) for issue 42.
+
+```sh
+./scripts/repo-cargo run --locked -p meerkat-connect --no-default-features \
+  --features meta-host --example portable_team -- hosted-reads
+./scripts/repo-cargo run --locked -p meerkat-connect --no-default-features \
+  --features meta-host --example portable_team -- \
+  --project launch-brief --team "$team" --approved-sha256 "$pin" \
+  --destination "$sample/launch-brief.discovery.json" \
+  --add-reads "$sample/launch-brief.github.json" --check
+```
+
+Compare the public endpoint and `hosted` record in `hosted_recipes`
+with the operator listing. Check the member, purpose, grant target and
+`public_arguments` in `optional_reads`. The account and repository are
+placeholders. The sample uses the [GitHub MCP server's issue tools](https://github.com/github/github-mcp-server#issues)
+as a schema example. The bundled GitHub and Linear entries are candidates.
+The offline check verifies the recipe, without testing live compatibility.
+
+For a real deployment, verify the service, sign-in support, account,
+operation schema and result scope independently. Prepare your own file,
+check it again and follow the preceding steps to add it at the current
+epoch. Authorize the read separately as described below.
+
 ## Use a document from an HTTP service
 
 The [mixed destination](launch-brief.destination.json) uses the same team
@@ -136,16 +176,26 @@ unreachable. Copy the file outside the repository and review these fields.
 | --- | --- |
 | `member`, `operation`, `resource`, `purpose` | Match one `may_request` row exactly. Startup reads still require local excerpts. |
 | `server`, `tool` | Give each server and published tool its own name. |
-| `url` | Supply the canonical HTTPS endpoint without user information, query or fragment. HTTP is accepted only on loopback IP addresses. |
+| `url` | For a direct route, supply the canonical HTTPS endpoint without user information, query or fragment. HTTP is accepted only on loopback IP addresses. |
+| `hosted` | For a bundled route, choose the exact identity, strategy and library digest from `hosted-reads`. Supply exactly one of `hosted` and `url`. |
 | `account` | Use the provider's stable subject ID. Keep passwords and tokens out of this file. |
-| `raw_operation` | Review the actual server operation. It must be read-only, accept `{}` and restrict the result to the declared resource at the server. |
+| `raw_operation` | Review the actual server operation. It must be read-only and restrict the result to the declared resource for the reviewed arguments. |
+| `public_arguments` | Pin all arguments, or omit for `{}`. The member and its model can see them before a grant. Never include secrets, private data or account details. |
+
+Use up to 16 distinct keys of up to 64 ASCII characters. Start each
+with a letter and use letters, digits, underscores or hyphens. Values
+can be Toolkit identifiers, booleans or integers from 0 through
+9007199254740991. Connect checks the entire object before sending a call.
+Reordering keys is fine. Changing issue 42 to 43, sending `"42"` as a
+string or adding a field fails.
 
 The server must support Core's browser login and account verification.
 Connect cannot verify what an arbitrary server does behind an operation
 name. Never use a general search or write operation here.
 
 With `team` and `pin` from the first example, check the entire
-destination before running it. The report omits the URL and account ID.
+destination before running it. The report omits direct URLs and account IDs.
+It includes public endpoints for bundled recipes.
 Compare the server and published name in the grant target with the file
 you reviewed. Keep the resulting `destination_sha256`.
 
@@ -321,7 +371,9 @@ profile and target directory.
   -- --ignored --exact
 ```
 
-The test adds an HTTP read to an existing team and checks status,
-login, a separate grant, same-session rebuild,
-two reads across process restarts, isolation after changing the account,
+The scripted researcher lists candidates and reads a recipe by its
+returned digest. The test checks the sample addition offline, then uses
+a local HTTP fixture with the same public selectors. It checks login,
+a separate grant, same-session rebuild, two reads across process restarts,
+refusal to retarget the issue, isolation after changing the account,
 revocation and local sign-out. No third-party provider is contacted.

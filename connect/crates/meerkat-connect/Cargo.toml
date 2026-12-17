@@ -31,14 +31,13 @@ doc = false
 default = ["cli"]
 cli = ["setup", "dep:clap"]
 console = ["setup", "meta-host", "dep:axum"]
-mcp-host = ["dep:meerkat-mcp", "dep:meerkat-auth-core"]
+mcp-host = ["dep:meerkat-mcp", "dep:meerkat-auth-core", "dep:serde"]
 meta-host = [
     "mcp-host",
     "dep:meerkat",
     "dep:toolkit-store",
     "dep:meerkat-mob",
     "dep:meerkat-mobkit",
-    "dep:serde",
     "dep:thiserror",
     "dep:uuid",
 ]

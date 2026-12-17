@@ -68,13 +68,12 @@ fn a_fixed_read_requires_an_account_and_one_matching_raw_operation() {
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_missing_http_read_joins_the_requesting_session_after_login_and_approval() {
-    let root = tempfile::tempdir().unwrap();
-    let session = SessionId::new();
-    let fixture = Fixture::open(root.path(), session.clone()).await;
-    let peer = McpOAuthFixture::spawn().await.unwrap();
-    let server = descriptor(&peer.mcp_url());
+async fn onboard(
+    fixture: &Fixture<'_>,
+    peer: &McpOAuthFixture,
+    read: &Arc<FixedHttpRead>,
+) -> (DynAgent, StoredDecision, HostAuthService, String) {
+    let session = fixture.bindings.session_id();
     let auth = HostAuthService::new(
         TokenStoreBackend::Ephemeral
             .open_with_refresh_authority()
@@ -82,7 +81,6 @@ async fn a_missing_http_read_joins_the_requesting_session_after_login_and_approv
         fixture.machine.provider_auth_runtime_authority(),
     )
     .with_mcp_realm(meerkat_core::RealmId::parse("onboarding").unwrap());
-    let read = Arc::new(reviewed(server).unwrap());
     let target = read.identity();
     assert_eq!(
         auth.mcp_status(target).await.unwrap().phase,
@@ -132,12 +130,23 @@ async fn a_missing_http_read_joins_the_requesting_session_after_login_and_approv
     build.mcp_servers.push(read.server().clone());
     build.mcp_auth_resolver = Some(Arc::new(auth.mcp_oauth_authority().unwrap()));
     build.wait_for_mcp = true;
-    let mut agent = factory
+    let agent = factory
         .mcp_call_context_provider(read.clone())
         .build_agent(build, &Config::default())
         .await
         .unwrap();
-    assert_eq!(agent.session().id(), &session);
+    assert_eq!(agent.session().id(), session);
+    (agent, held, auth, url)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_http_read_joins_the_requesting_session_after_login_and_approval() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::open(root.path(), SessionId::new()).await;
+    let peer = McpOAuthFixture::spawn().await.unwrap();
+    let read = Arc::new(reviewed(descriptor(&peer.mcp_url())).unwrap());
+    let (mut agent, held, auth, url) = onboard(&fixture, &peer, &read).await;
+    let target = read.identity();
     assert_eq!(turn(&mut agent, "Read").await, ECHO_REPLY);
     let transcript = serde_json::to_string(agent.session().messages()).unwrap();
     assert!(!transcript.contains(&url));
@@ -164,4 +173,74 @@ async fn a_missing_http_read_joins_the_requesting_session_after_login_and_approv
         auth.mcp_status(target).await.unwrap().phase,
         HostMcpAuthPhase::Authorized
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_exact_reviewed_selectors_reach_the_http_server_under_a_live_grant() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::open(root.path(), SessionId::new()).await;
+    let peer = McpOAuthFixture::spawn().await.unwrap();
+    let read = Arc::new(
+        reviewed(descriptor(&peer.mcp_url()))
+            .unwrap()
+            .with_public_arguments(
+                serde_json::from_value(json!({"project":"launch","ticket":42,"summary":true}))
+                    .unwrap(),
+            ),
+    );
+    let (mut agent, held, _auth, _) = onboard(&fixture, &peer, &read).await;
+    let before = peer.request_paths();
+    for (id, args) in [
+        (
+            "wrong-type",
+            json!({"project":"launch","ticket":"42","summary":true}),
+        ),
+        (
+            "changed",
+            json!({"project":"launch","ticket":43,"summary":true}),
+        ),
+        (
+            "extra",
+            json!({"project":"launch","ticket":42,"summary":true,"page":1}),
+        ),
+        ("missing", json!({"project":"launch","ticket":42})),
+        ("empty", json!({})),
+    ] {
+        let outcome = agent
+            .dispatch_external_tool_call(ToolCall::new(id.into(), TODAY.into(), args))
+            .await
+            .unwrap();
+        assert!(outcome.result.is_error, "{id}");
+        assert_eq!(peer.request_paths(), before, "{id}");
+    }
+
+    let valid = |id: &str| {
+        ToolCall::new(
+            id.into(),
+            TODAY.into(),
+            json!({"summary":true,"ticket":42,"project":"launch"}),
+        )
+    };
+    let outcome = agent
+        .dispatch_external_tool_call(valid("read"))
+        .await
+        .unwrap();
+    assert!(!outcome.result.is_error, "{:?}", outcome.result);
+    assert_eq!(outcome.result.text_content(), ECHO_REPLY);
+    let mut after = before;
+    after.push("/mcp".into());
+    assert_eq!(peer.request_paths(), after);
+
+    fixture.revoke(&held).await;
+    let revoked = agent
+        .dispatch_external_tool_call(valid("revoked"))
+        .await
+        .unwrap();
+    assert!(revoked.result.is_error);
+    let refusal: Value = serde_json::from_str(&revoked.result.text_content()).unwrap();
+    assert_eq!(
+        refusal["data"]["code"],
+        meerkat_core::TOOL_GRANT_REVOKED_CODE
+    );
+    assert_eq!(peer.request_paths(), after);
 }

@@ -561,6 +561,15 @@ export function ManualSetupExports({ plan, toolPlanExport, targetRef, showPackag
   </details>;
 }
 
+const localTeamMessages = {
+  ready: "Open on this computer sends the saved team to the Forge terminal for review. It grants no access.",
+  sending: "Sending to the Forge terminal…",
+  sent: "Sent to the Forge terminal. Review the team there before starting it. After canceling or closing the team, choose Review team JSON to open it again.",
+  conflict: "The terminal could not accept this request. Finish any terminal review or close the running team, then review the latest saved plan and try again.",
+  unavailable: "Use the local Forge address printed in your terminal or save the team JSON instead.",
+  unknown: "Delivery could not be confirmed. Check the Forge terminal before retrying.",
+};
+
 function GuideAvatar() {
   return (
     <span className="setup-avatar">
@@ -670,6 +679,7 @@ export function GuidedSetup({
   }
   const [validation, setValidation] = useState(null),
     [teamReview, setTeamReview] = useState(null),
+    [terminalStatus, setTerminalStatus] = useState(null),
     [downloaded, setDownloaded] = useState(false),
     [nativeDownloadedKey, setNativeDownloadedKey] = useState(null),
     [packageBusy, setPackageBusy] = useState(false);
@@ -703,6 +713,7 @@ export function GuidedSetup({
     sendRequests = useRef(new Map()),
     sendingToken = useRef(null),
     packagePreparing = useRef(false),
+    terminalOwner = useRef(null),
     countPreparing = useRef(null);
   const chatScroll = useRef(null),
     conversationRef = useRef(null),
@@ -1875,6 +1886,8 @@ export function GuidedSetup({
           buildKey(latestImplementation.current) === selectedBuildKey);
     };
     packagePreparing.current = true;
+    terminalOwner.current = null;
+    setTerminalStatus(null);
     setTeamReview(null);
     setPackageBusy(true);
     setError("");
@@ -1917,7 +1930,7 @@ export function GuidedSetup({
         const file = await verifiedPortableTeam(plan, result);
         if (!await stillCurrent()) return;
         if (!file) throw new Error("Forge could not verify portable team JSON for this plan. Use fixed members, service reads or operator-reviewed build.publish requests, and plain workflow prompts without double braces.");
-        setTeamReview({ file, ownsSelection });
+        setTeamReview({ file, ownsSelection, localTerminal: result.local_team_terminal === true });
         return;
       }
       if (toolsOnly) {
@@ -1954,6 +1967,32 @@ export function GuidedSetup({
       packagePreparing.current = false;
       setPackageBusy(false);
     }
+  }
+  async function openLocalTeam() {
+    const current = latestState.current;
+    if (!canOpenLocalTeam || !teamReview.ownsSelection() || terminalOwner.current === teamReview ||
+        packagePreparing.current || latestLifecycle.current?.flags?.packageBusy || latestManualNote.current ||
+        current.status !== "ready" || current.proposal != null || !current.blueprint) return;
+    terminalOwner.current = teamReview;
+    setTerminalStatus("sending");
+    let result = "unknown";
+    try {
+      const response = await fetch(`/api/guide/${encodeURIComponent(current.id)}/local-team`, {
+        method: "POST", mode: "same-origin", redirect: "error",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ version: current.version, sha256: teamReview.file.portable_team_sha256 }),
+        signal: AbortSignal.timeout(30000),
+      });
+      if (response.status === 409) result = "conflict";
+      else if (response.status === 403 || response.status === 404) result = "unavailable";
+      else if (response.status === 202 && (await response.json())?.status === "sent_to_terminal") result = "sent";
+    } catch {
+      // Delivery may have succeeded even if the reply was lost. Never retry automatically.
+    }
+    if (terminalOwner.current !== teamReview || !setupsMounted.current) return;
+    const currentReview = teamReview.ownsSelection();
+    if (!currentReview || result !== "sent") terminalOwner.current = null;
+    setTerminalStatus(currentReview ? result : null);
   }
   function downloadHandoff() {
     const current = latestState.current, flags = latestLifecycle.current?.flags;
@@ -2201,6 +2240,10 @@ export function GuidedSetup({
   const toolsPlan = nativeTeamPackagePlan(state);
   const hasRequirements = Object.keys(toolsPlan?.requirements || {}).length > 0;
   const reviewableTeam = canReviewPortableTeam(toolsPlan);
+  const hasSavedToolsGuide = typeof state.id === "string" && state.id.trim().length > 0;
+  const canOpenLocalTeam = ready && hasSavedToolsGuide && Number.isSafeInteger(state.version) && state.version > 0 &&
+    state.proposal == null && !!state.blueprint &&
+    !blocked && teamReview?.localTerminal === true && teamReview.ownsSelection();
   const toolPlanExport = toolsPlan && (hasRequirements || reviewableTeam) && !manualNote && (
     <div className="setup-review-card">
       <strong>{hasRequirements ? "Tools for" : "Read-only team for"} {toolsPlan.project.name}</strong>
@@ -2212,20 +2255,24 @@ export function GuidedSetup({
           onClick={() => inspectPackage(false, "requirements", state)}>
           Save tool plan <Icon name="download" size={16} />
         </button>}
-        {reviewableTeam && <button type="button" className="setup-action" disabled={blocked}
+        {reviewableTeam && <button type="button" className="setup-action" disabled={blocked || (canOpenLocalTeam && terminalStatus === "sending")}
           onClick={() => inspectPackage(false, "portable", state)}>Review team JSON</button>}
       </div>
       {reviewableTeam && teamReview?.ownsSelection() && (
         <PortableTeamReview plan={toolsPlan} validation={teamReview.file}>
-          <button type="button" className="setup-action primary" disabled={blocked} onClick={() => {
-            if (!blocked && !packagePreparing.current && teamReview.ownsSelection())
-              savePortableTeam(toolsPlan, teamReview.file);
-          }}>Save team JSON <Icon name="download" size={16} /></button>
+          <div className="portable-export-actions">
+            <button type="button" className="setup-action primary" disabled={blocked} onClick={() => {
+              if (!blocked && !packagePreparing.current && teamReview.ownsSelection())
+                savePortableTeam(toolsPlan, teamReview.file);
+            }}>Save team JSON <Icon name="download" size={16} /></button>
+            {canOpenLocalTeam && <button type="button" className="setup-action" onClick={openLocalTeam}
+              disabled={terminalStatus === "sending" || terminalStatus === "sent"}>Open on this computer</button>}
+          </div>
+          {canOpenLocalTeam && <p role="status">{localTeamMessages[terminalStatus ?? "ready"]}</p>}
         </PortableTeamReview>
       )}
     </div>
   );
-  const hasSavedToolsGuide = typeof state.id === "string" && state.id.trim().length > 0;
   const savedToolsOpen = hasSavedToolsGuide && savedToolsGuide === state.id;
   const consoleUrl = runtime?.browser_console_url ?? null;
   const messages = state.messages || [];

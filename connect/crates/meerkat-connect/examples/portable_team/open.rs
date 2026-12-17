@@ -2,12 +2,23 @@
 //! parameters, credentials or approvals are read from the team itself.
 use super::{ContentDigest, Options, PortableTeam, Result, ReviewedFile, draft, http};
 use meerkat_connect::portable::local::sole_destination_pin;
-use std::{fs, io, path::PathBuf};
+use std::{
+    fs,
+    io::{self, BufRead, Read, Write},
+    path::PathBuf,
+};
+
+// Match the operator stream's 1 MiB bound. Never ask for approval of a
+// truncated document. Larger teams can still be reviewed separately in Forge.
+const MAX_REVIEW_BYTES: u64 = 1024 * 1024;
 
 #[derive(clap::Args)]
 pub(super) struct Open {
-    /// Team JSON saved from Forge. Review it before using this command.
+    /// Team JSON saved from Forge.
     file: PathBuf,
+    /// Show a local Forge selection for terminal review. Requires explicit consent.
+    #[arg(long, num_args = 2, value_names = ["PROJECT", "SHA256"], action = clap::ArgAction::Set)]
+    review_local: Vec<String>,
     /// Private directory for this team. Defaults to a per-export directory under HOME.
     #[arg(long)]
     state_dir: Option<PathBuf>,
@@ -28,17 +39,62 @@ pub(super) struct Open {
 }
 
 impl Open {
-    pub(super) async fn prepare(self) -> Result<(Options, meerkat_core::Config)> {
-        let line = draft::ask(
-            &mut io::stdin().lock(),
-            "After reviewing the team in Forge, paste Project and SHA-256 to open it here",
-        )?;
-        let (project, digest) = line.split_once(' ').ok_or("expected project and SHA-256")?;
+    fn review(
+        &self,
+        input: &mut impl BufRead,
+        output: &mut impl Write,
+    ) -> Result<(String, ContentDigest, PortableTeam)> {
+        let line;
+        let (project, digest) = match self.review_local.as_slice() {
+            [] => {
+                line = draft::ask(
+                    input,
+                    "After reviewing the team in Forge, paste Project and SHA-256 to open it here",
+                )?;
+                line.split_once(' ').ok_or("expected project and SHA-256")?
+            }
+            [project, digest] => (project.as_str(), digest.as_str()),
+            _ => return Err("expected one project and SHA-256".into()),
+        };
         let approved = ContentDigest::parse(digest)?;
-        let bytes = fs::read(&self.file)?;
+        let bytes = if self.review_local.is_empty() {
+            fs::read(&self.file)?
+        } else {
+            let mut bytes = Vec::new();
+            fs::File::open(&self.file)?
+                .take(MAX_REVIEW_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_REVIEW_BYTES {
+                return Err("Team exceeds 1 MiB. Review it separately in Forge.".into());
+            }
+            bytes
+        };
         ReviewedFile::new(&bytes, &approved)
             .map_err(|_| "team does not match the approved SHA-256")?;
         let team = PortableTeam::parse(project, &bytes).map_err(|err| err.to_string())?;
+        if !self.review_local.is_empty() {
+            // Preserve original spelling, order and whitespace. Quote every line
+            // so even control characters in the export remain inert on a terminal.
+            writeln!(
+                output,
+                "Review the complete team selected by local Forge. Each line is quoted."
+            )?;
+            for line in std::str::from_utf8(&bytes)?.split_inclusive('\n') {
+                writeln!(output, "  | {line:?}")?;
+            }
+            writeln!(output, "Project {project}  SHA-256 {approved}")?;
+            output.flush()?;
+            let expected = format!("open {project}");
+            let prompt = format!("Type {expected} to approve this exact team and continue");
+            if draft::ask(input, &prompt)? != expected {
+                return Err("Team review cancelled.".into());
+            }
+        }
+        Ok((project.to_owned(), approved, team))
+    }
+
+    pub(super) async fn prepare(self) -> Result<(Options, meerkat_core::Config)> {
+        let (project, approved, team) = self.review(&mut io::stdin().lock(), &mut io::stderr())?;
         let root = match self.state_dir {
             Some(root) => root,
             None => {
@@ -53,8 +109,8 @@ impl Open {
         eprintln!("Opening {project} with private state in {root:?}.");
         let mut options = Options {
             team: self.file,
-            project: project.to_owned(),
-            approved_sha256: digest.to_owned(),
+            project: project.clone(),
+            approved_sha256: approved.to_string(),
             state_dir: Some(root.clone()),
             meerkat_config: self.meerkat_config,
             interactive: true,
@@ -80,7 +136,7 @@ impl Open {
         let pin = if path.try_exists()? {
             let pin = match self.destination_sha256 {
                 Some(pin) => ContentDigest::parse(pin)?,
-                None => sole_destination_pin(&root, project, &approved).await.map_err(|_| {
+                None => sole_destination_pin(&root, &project, &approved).await.map_err(|_| {
                     "Cannot recover a unique selection. Check the state directory. After independent review of startup.json, use --destination-sha256 DIGEST."
                 })?,
             };
@@ -115,5 +171,103 @@ impl Open {
         options.destination = Some(path);
         options.destination_sha256 = Some(pin.as_str().to_owned());
         Ok((options, config))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::{Args, Command, FromArgMatches};
+
+    const TEAM: &[u8] = include_bytes!("../../tests/fixtures/portable/team.json");
+    const PROJECT: &str = "launch-brief";
+
+    fn parse(dir: &tempfile::TempDir, flags: &[&str]) -> std::result::Result<Open, clap::Error> {
+        let path = dir.path().join("team.json");
+        let matches = Open::augment_args(Command::new("open")).try_get_matches_from(
+            ["open", path.to_str().unwrap()]
+                .into_iter()
+                .chain(flags.iter().copied()),
+        )?;
+        Open::from_arg_matches(&matches)
+    }
+
+    #[test]
+    fn local_selection_requires_exact_complete_consent_each_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let bytes = [b"\t\r\n".as_slice(), TEAM].concat();
+        let digest = ContentDigest::of_bytes(&bytes);
+        let mut open = parse(&dir, &["--review-local", PROJECT, digest.as_str()]).unwrap();
+        fs::write(&open.file, &bytes).unwrap();
+        let state = dir.path().join("state");
+        open.state_dir = Some(state.clone());
+        for answer in [
+            "",
+            "yes\n",
+            "open other\n",
+            "open launch-brief",
+            "open launch-brief \n",
+        ] {
+            assert!(
+                open.review(&mut answer.as_bytes(), &mut Vec::new())
+                    .is_err()
+            );
+        }
+        let mut input = b"open launch-brief\n/quit\n".as_slice();
+        let mut output = Vec::new();
+        let (project, approved, _) = open.review(&mut input, &mut output).unwrap();
+        assert_eq!(project, PROJECT);
+        assert_eq!(approved, digest);
+        assert_eq!(input, b"/quit\n");
+        let rendered = String::from_utf8(output).unwrap();
+        assert_eq!(rendered.matches(digest.as_str()).count(), 1);
+        let lines: Vec<_> = rendered.lines().filter(|l| l.starts_with("  | ")).collect();
+        assert!(!rendered.contains(['\t', '\r']));
+        let expected: Vec<_> = std::str::from_utf8(&bytes)
+            .unwrap()
+            .split_inclusive('\n')
+            .map(|line| format!("  | {line:?}"))
+            .collect();
+        assert_eq!(lines, expected);
+        assert!(!state.exists());
+    }
+
+    #[test]
+    fn mismatched_or_oversized_selection_never_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = ContentDigest::of_bytes(TEAM);
+        let mut oversized = TEAM.to_vec();
+        oversized.resize(MAX_REVIEW_BYTES as usize + 1, b' ');
+        let oversized_digest = ContentDigest::of_bytes(&oversized);
+        for (project, bytes, digest) in [
+            (PROJECT, [TEAM, b" "].concat(), pin.clone()),
+            ("other", TEAM.to_vec(), pin),
+            (PROJECT, oversized, oversized_digest),
+        ] {
+            let open = parse(&dir, &["--review-local", project, digest.as_str()]).unwrap();
+            fs::write(&open.file, bytes).unwrap();
+            let answer = b"open launch-brief\n";
+            let mut input = answer.as_slice();
+            let mut output = Vec::new();
+            assert!(open.review(&mut input, &mut output).is_err());
+            assert_eq!(input, answer);
+            assert!(output.is_empty());
+        }
+    }
+
+    #[test]
+    fn only_one_local_selection_and_the_original_manual_prompt_still_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let digest = ContentDigest::of_bytes(TEAM);
+        let flag = ["--review-local", PROJECT, digest.as_str()];
+        assert!(parse(&dir, &[flag, flag].concat()).is_err());
+        let open = parse(&dir, &[]).unwrap();
+        fs::write(&open.file, TEAM).unwrap();
+        let answer = format!("{PROJECT} {digest}\n/quit\n");
+        let mut input = answer.as_bytes();
+        let mut output = Vec::new();
+        assert_eq!(open.review(&mut input, &mut output).unwrap().1, digest);
+        assert!(output.is_empty());
+        assert_eq!(input, b"/quit\n");
     }
 }

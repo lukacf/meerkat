@@ -26,7 +26,11 @@ def publish(blueprint: Path, team: Path) -> str:
     from .blueprint import parse_blueprint_json
     from .portable_team import export_team
 
-    content = export_team(parse_blueprint_json(blueprint.read_bytes()))
+    return publish_bytes(export_team(parse_blueprint_json(blueprint.read_bytes())), team)
+
+
+def publish_bytes(content: bytes, team: Path) -> str:
+    """Publish an already compiled local export under a new private name."""
     digest = hashlib.sha256(content).hexdigest()
     with tempfile.NamedTemporaryFile(dir=team.parent, prefix=".team-") as stream:
         stream.write(content)

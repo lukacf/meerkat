@@ -22,6 +22,58 @@ For this example the command prints the following SHA-256 digest.
 [Launch desk](team-of-two/README.md) shows the same handoff for two peers
 with different read permissions.
 
+## Open on this computer
+
+This opt-in source launcher lets you go from a saved design to a running
+team without downloading JSON or pasting a digest. Use an interactive
+terminal on Mac or Linux. Prepare the [Forge source environment](../../DEVELOPMENT.md),
+including the built web application and a working Guide provider. From
+the Meerkat workspace root build the host, then supply its executable path.
+
+```sh
+./scripts/repo-cargo build --locked -p meerkat-connect --no-default-features \
+  --features meta-host --example portable_team
+cd meta/installer
+.venv/bin/python -m launchkit.local_team --operator /absolute/path/to/portable_team
+```
+
+You can add `--meerkat-config /absolute/path/to/config.toml` to select the
+team's local model settings or `--port 8788` to choose another port.
+The launcher uses the same saved Guide store as local Forge. Run one
+instance against that store. The standard launcher and packaged releases
+keep their existing controls.
+
+1. Open the printed address on this computer. Finish the interview and
+   choose **Use this plan**. Inspect **Review tools and exports** and
+   **Review team JSON**. Check the proposed tools, models, data transfers
+   and complete instructions.
+2. Choose **Open on this computer**. Forge rechecks the saved revision and
+   compiles the accepted design again. Only an exact match can proceed.
+   The browser cannot choose a program, path, model settings or permissions.
+3. Return to the terminal. Check the complete quoted team and digest.
+   Press Enter to cancel or type the displayed `open PROJECT` line. Supply
+   the requested startup reads and confirm their scopes separately. An
+   approval here starts setup for this export only. Keep credentials out
+   of excerpts and chat.
+4. When the team is ready, ask it a question or type `/flows`. Use `/quit`
+   to close it and keep Forge open. Choose **Review team JSON** again to
+   reopen a team. Ctrl-C stops the foreground group.
+
+One team can own the terminal at a time. If the browser loses the reply,
+check the terminal before retrying. The team file stays under
+`local-teams` in Forge’s private setup directory even after cancellation.
+The terminal prints its path. The host uses a separate state directory
+for each export digest. Editing the plan and opening a different digest
+starts a separate team. Saving a portable team omits custom application
+code and leaves outstanding package checks open.
+
+For exports over 1 MiB or a different computer, use the file handoff below.
+To run without Forge or resume a team that gained optional reads after
+launch, use [the local operator](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#open-a-team-from-forge)
+with the retained file, original model settings and every approved
+`--add-reads FILE --add-reads-sha256 PIN` pair in order. The browser
+cannot supply those local paths or approve additional reads.
+
 ## Export from the browser
 
 In the Advanced editor, import the Blueprint, open **Deployment** and

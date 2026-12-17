@@ -1,0 +1,261 @@
+"""The local terminal receives a single accepted, compiler-owned team."""
+import asyncio
+from contextlib import contextmanager
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from launchkit import local_team, server
+from launchkit.guide import GuideService
+from launchkit.guide_models import REVIEW_TOPICS, conversation_message, starter_state
+from launchkit.guide_store import GuideStore
+from launchkit.portable_team import export_team
+
+
+ORIGIN = "http://127.0.0.1:8787"
+EXAMPLE = Path(__file__).resolve().parents[1] / "examples/capability-requirements/team-of-two/briefing.json"
+
+
+def browser(peer="127.0.0.1"):
+    transport = httpx.ASGITransport(app=server.app, client=(peer, 1234))
+    return httpx.AsyncClient(transport=transport, base_url=ORIGIN)
+
+
+@pytest.fixture
+async def client():
+    async with browser() as client:
+        client.headers["Origin"] = ORIGIN
+        yield client
+
+
+@pytest.fixture
+def terminal(monkeypatch):
+    terminal = local_team.Terminal()
+    monkeypatch.setattr(server.app.state, "local_team_terminal", terminal, raising=False)
+    return terminal
+
+
+@pytest.fixture
+def proposal(tmp_path, monkeypatch):
+    store = GuideStore(tmp_path / "guide")
+    monkeypatch.setattr(server, "guide", GuideService(store, SimpleNamespace()))
+    monkeypatch.setattr("launchkit.guide.planner_capability", lambda: {"available": False})
+    state = starter_state({})
+    message = conversation_message("user", "Prepare launch briefings for me locally.", stage="purpose", action="answer")
+    state["messages"].append(message)
+    state["brief"]["facts"] = {
+        topic: {"summary": f"Launch briefing {topic}", "status": "confirmed", "source_message_ids": [message["id"]]}
+        for topic in REVIEW_TOPICS}
+    state.update(stage="review", status="review", question=None, proposal=json.loads(EXAMPLE.read_bytes()))
+    return store.create(state)
+
+
+@pytest.fixture
+async def accepted(client, proposal):
+    response = await client.post(f"/api/guide/{proposal['id']}/apply", json={"version": proposal["version"]})
+    assert response.status_code == 200, response.text
+    saved = server.guide.store.get(proposal["id"])
+    assert saved["status"] == "ready" and saved["proposal"] is None
+    return saved
+
+
+def endpoint(state):
+    return f"/api/guide/{state['id']}/local-team"
+
+
+def selection(state):
+    content = export_team(state["proposal"] or state["blueprint"])
+    return {"version": state["version"], "sha256": hashlib.sha256(content).hexdigest()}
+
+
+async def test_default_server_does_not_offer_a_terminal(client, accepted):
+    preview = await client.post("/api/blueprint/validate", json=accepted["blueprint"])
+    assert preview.status_code == 200 and "local_team_terminal" not in preview.json()
+    response = await client.post(endpoint(accepted), json=selection(accepted))
+    assert response.status_code == 404
+
+
+async def test_terminal_gets_exact_reviewed_bytes_before_admission_ends(client, terminal, accepted, monkeypatch):
+    preview = await client.post("/api/blueprint/validate", json=accepted["blueprint"])
+    assert preview.status_code == 200 and preview.json()["local_team_terminal"] is True
+    assert not preview.json()["package_availability"]["available"]
+    assert terminal.pending is None
+    store = server.guide.store
+    admit = store.build_admission
+    events = []
+
+    @contextmanager
+    def observe(identity):
+        with admit(identity) as current:
+            events.append("locked")
+            yield current
+            events.append(terminal.pending)
+
+    def compile_saved(plan):
+        assert plan == accepted["blueprint"]
+        events.append("compile")
+        return export_team(plan)
+
+    monkeypatch.setattr(store, "build_admission", observe)
+    monkeypatch.setattr(local_team, "export_team", compile_saved)
+    request = {"version": accepted["version"], "sha256": preview.json()["portable_team_sha256"]}
+    response = await client.post(endpoint(accepted), json=request)
+    assert response.status_code == 202 and response.json() == {"status": "sent_to_terminal"}
+    selected = terminal.pending
+    assert selected is not None and events == ["locked", "compile", selected]
+    assert (selected.identity, selected.version) == (accepted["id"], accepted["version"])
+    assert selected.project == "launch-desk" and selected.digest == request["sha256"]
+    assert selected.content == preview.json()["portable_team"].encode() == export_team(accepted["blueprint"])
+    assert store.get(accepted["id"]) == accepted
+
+
+async def test_terminal_size_limit_applies_to_both_preview_and_admission(client, terminal, accepted, monkeypatch):
+    plan = accepted["blueprint"]
+    monkeypatch.setattr(local_team, "MAX_TEAM_BYTES", len(export_team(plan)) - 1)
+    preview = await client.post("/api/blueprint/validate", json=plan)
+    assert preview.status_code == 200 and "local_team_terminal" not in preview.json()
+    assert preview.json()["portable_team_sha256"] == selection(accepted)["sha256"]
+    response = await client.post(endpoint(accepted), json=selection(accepted))
+    assert response.status_code == 409 and terminal.pending is None
+
+
+async def test_nonportable_saved_plan_cannot_reuse_an_older_review(client, terminal, accepted):
+    request = selection(accepted)
+    accepted["blueprint"]["agent_classes"][0]["tools"]["schedule"] = True
+    saved = server.guide.store.save(accepted, accepted["version"])
+    preview = await client.post("/api/blueprint/validate", json=saved["blueprint"])
+    assert preview.status_code == 200 and "portable_team" not in preview.json()
+    assert "local_team_terminal" not in preview.json()
+    response = await client.post(endpoint(saved), json={**request, "version": saved["version"]})
+    assert response.status_code == 409 and terminal.pending is None
+
+
+async def test_pending_and_open_team_exclude_another_guide_until_finished(client, terminal, accepted):
+    second = server.guide.store.create(accepted)
+
+    async def send(state):
+        return (await client.post(endpoint(state), json=selection(state))).status_code
+
+    assert await send(accepted) == 202
+    first = terminal.pending
+    assert await send(second) == 409 and terminal.pending is first
+    assert await asyncio.wait_for(terminal.take(), timeout=1) is first
+    assert await send(second) == 409 and terminal.pending is first
+    terminal.finish(first)
+    assert terminal.pending is None
+    assert await send(second) == 202 and terminal.pending.identity == second["id"]
+
+
+async def test_an_unaccepted_proposal_cannot_send(client, terminal, proposal):
+    response = await client.post(endpoint(proposal), json=selection(proposal))
+    assert response.status_code == 409 and terminal.pending is None
+
+
+async def test_new_proposal_blocks_even_a_matching_previously_accepted_team(client, terminal, accepted):
+    revised = server.guide.store.save({**accepted, "proposal": accepted["blueprint"]}, accepted["version"])
+    response = await client.post(endpoint(revised), json=selection(revised))
+    assert response.status_code == 409 and terminal.pending is None
+
+
+async def test_version_and_digest_each_bind_the_saved_design(client, terminal, accepted):
+    path = endpoint(accepted)
+    request = selection(accepted)
+    store = server.guide.store
+    changed = store.get(accepted["id"])
+    changed["blueprint"]["flows"][0]["steps"][0]["prompt"] = "Summarize only the latest updates."
+    current = store.save(changed, accepted["version"])
+    for stale in (request, {**request, "version": current["version"]},
+                  {**selection(current), "version": accepted["version"]}):
+        response = await client.post(path, json=stale)
+        assert response.status_code == 409 and terminal.pending is None
+    assert (await client.post(path, json=selection(current))).status_code == 202
+    assert terminal.pending.content == export_team(current["blueprint"])
+
+
+async def test_running_guide_or_contended_store_cannot_send(client, terminal, accepted):
+    store = server.guide.store
+    with sqlite3.connect(store.root / "guided-setups.sqlite3") as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        response = await client.post(endpoint(accepted), json=selection(accepted))
+        assert response.status_code == 409 and terminal.pending is None
+    store.save_operation(accepted["id"], {"status": "running"})
+    response = await client.post(endpoint(accepted), json=selection(accepted))
+    assert response.status_code == 409 and terminal.pending is None
+
+
+@pytest.mark.parametrize(("peer", "origin"), [
+    ("127.0.0.1", None), ("127.0.0.1", "http://127.0.0.1:5173"),
+    ("127.0.0.1", "http://localhost:8787"), ("192.0.2.1", ORIGIN),
+])
+async def test_handoff_needs_same_origin_and_loopback_peer(terminal, accepted, peer, origin):
+    async with browser(peer) as client:
+        headers = {"Origin": origin} if origin else {}
+        response = await client.post(endpoint(accepted), headers=headers, json=selection(accepted))
+        assert response.status_code == 403 and terminal.pending is None
+
+
+async def test_only_strict_unambiguous_json_selection_is_accepted(client, terminal, accepted):
+    request = selection(accepted)
+    path = endpoint(accepted)
+    for change in ({"version": True}, {"version": str(request["version"])}, {"sha256": "invalid"},
+                   {"blueprint": accepted["blueprint"]}, {"project": "other"}):
+        response = await client.post(path, json={**request, **change})
+        assert response.status_code == 422 and terminal.pending is None
+    raw = json.dumps(request)
+    response = await client.post(path, content=raw[:-1], headers={"Content-Type": "application/json"})
+    assert response.status_code == 422 and terminal.pending is None
+    for key in request:
+        duplicate = json.dumps({key: request[key]})[:-1] + "," + raw[1:]
+        response = await client.post(path, content=duplicate, headers={"Content-Type": "application/json"})
+        assert response.status_code == 422 and terminal.pending is None
+    response = await client.post(path, content=raw, headers={"Content-Type": "text/plain"})
+    assert response.status_code == 422 and terminal.pending is None
+
+
+async def test_release_failed_after_reservation_does_not_dispatch(client, terminal, accepted, monkeypatch):
+    from launchkit.projects import DraftConflict
+
+    original = server.guide.store.build_admission
+
+    @contextmanager
+    def broken(identity):
+        with original(identity) as state:
+            yield state
+            assert terminal.pending is not None
+            raise DraftConflict("Interrupted handoff.")
+
+    waiter = asyncio.create_task(terminal.take())
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(server.guide.store, "build_admission", broken)
+            result = await client.post(endpoint(accepted), json=selection(accepted))
+            assert result.status_code == 409 and terminal.pending is None
+            await asyncio.sleep(0)
+            assert not waiter.done()
+        result = await client.post(endpoint(accepted), json=selection(accepted))
+        assert result.status_code == 202
+        assert await asyncio.wait_for(waiter, 2) is terminal.pending
+    finally:
+        waiter.cancel()
+
+
+async def test_retained_review_is_private_and_cannot_replace_a_changed_file(tmp_path, client, terminal, accepted):
+    assert (await client.post(endpoint(accepted), json=selection(accepted))).status_code == 202
+    team = await terminal.take()
+    path = local_team.retained_file(tmp_path, team)
+    assert path.name == f"{team.digest}.team.json" and path.read_bytes() == team.content
+    assert path.stat().st_mode & 0o077 == path.parent.stat().st_mode & 0o077 == 0
+    inode = path.stat().st_ino
+    assert local_team.retained_file(tmp_path, team).stat().st_ino == inode
+    path.write_bytes(b"changed")
+    with pytest.raises(ValueError):
+        local_team.retained_file(tmp_path, team)
+    assert path.read_bytes() == b"changed"
+    path.parent.chmod(0o755)
+    with pytest.raises(ValueError, match="private"):
+        local_team.retained_file(tmp_path, team)

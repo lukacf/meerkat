@@ -68,7 +68,7 @@ async def scripted_message(prompt, blueprint, *, guide_context, command=None):
     return result
 
 
-async def exercise(root, node, studio):
+async def exercise(root, node, studio, operator=None):
     import uvicorn
     sys.path.insert(0, str(FORGE))
     from launchkit import planner
@@ -114,6 +114,11 @@ async def exercise(root, node, studio):
         server.architect.message = studio_message
     else:
         server.architect.message = scripted_message
+    if operator:
+        from launchkit.local_team import Terminal, operate
+
+        terminal = server.app.state.local_team_terminal = Terminal()
+        worker = asyncio.create_task(operate(terminal, server.STUDIO_ROOT, operator, root / "loopback.toml"))
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         origin = f"http://127.0.0.1:{listener.getsockname()[1]}"
@@ -126,14 +131,23 @@ async def exercise(root, node, studio):
                         raise RuntimeError("Forge did not start") from running.exception()
                     await asyncio.sleep(0.05)
             browser = await asyncio.create_subprocess_exec(
-                node, HERE / "guided_download.mjs", origin, root, "studio" if studio else "briefing")
+                node, HERE / "guided_download.mjs", origin, root, "local" if operator else "studio" if studio else "briefing")
             try:
                 assert await asyncio.wait_for(browser.wait(), 90) == 0, "Guided download failed"
             finally:
                 if browser.returncode is None:
                     browser.kill()
                     await browser.wait()
+            if operator:
+                async with asyncio.timeout(90):
+                    while terminal.pending is not None:
+                        if worker.done():
+                            worker.result()
+                        await asyncio.sleep(0.1)
         finally:
+            if operator:
+                worker.cancel()
+                await asyncio.gather(worker, return_exceptions=True)
             host.should_exit = True
             await running
 
@@ -155,6 +169,11 @@ async def exercise(root, node, studio):
     assert saved["status"] == "ready" and saved["proposal"] is None
     assert saved["blueprint"] == Blueprint.model_validate_json(PLAN.read_bytes()).model_dump(mode="json")
     assert [item["resource"] for item in saved["brief"]["service_requirements"]] == ["launch-channel", "release-calendar"]
+    if operator:
+        assert not (root / "launch-desk.team.json").exists() and not (root / "review.txt").exists()
+        [snapshot] = (root / "forge/local-teams").glob("*.team.json")
+        assert snapshot.read_bytes() == TEAM.read_bytes() and snapshot.stat().st_mode & 0o077 == 0
+        return
     assert (root / "launch-desk.team.json").read_bytes() == TEAM.read_bytes()
     print("Guide saved the accepted plan. The browser download matches the reviewed Connect fixture.")
 

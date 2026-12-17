@@ -18,6 +18,10 @@ for the application layer and its relationship to Core.
 
 ### Options for source hosts
 
+- [Open a reviewed team on this computer](examples/capability-requirements/distribution.md#open-on-this-computer)
+  in the foreground Forge terminal. The browser hands off the accepted
+  design without a download. You review it locally before any member starts.
+
 - [Run a local team with Meta alone](ORDINARY_META_HOST.md) for a fixed
   roster that needs no acquisition helper. The host selects its approved
   Meta SDK, gateway and dependencies. Existing paired archives keep their

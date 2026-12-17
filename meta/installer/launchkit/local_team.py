@@ -1,0 +1,245 @@
+"""Serve local Forge with a foreground terminal for opening accepted teams."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+from concurrent.futures import Future
+from dataclasses import dataclass
+import hashlib
+import os
+from pathlib import Path
+import re
+import signal
+import sys
+from threading import Lock
+
+from fastapi import HTTPException, Request
+
+from .blueprint import parse_blueprint_json
+from .portable_team import export_team
+from .projects import DraftConflict
+
+MAX_TEAM_BYTES = 1 << 20
+
+
+@dataclass(frozen=True)
+class SelectedTeam:
+    identity: str
+    version: int
+    project: str
+    digest: str
+    content: bytes
+
+
+class Terminal:
+    """One foreground operator. A selection conveys no approval."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._selection = Future()
+        self._pending: SelectedTeam | None = None
+
+    @property
+    def pending(self) -> SelectedTeam | None:
+        with self._lock:
+            return self._pending
+
+    def offer(self, selected: SelectedTeam):
+        with self._lock:
+            if self._pending is not None:
+                raise DraftConflict("Finish the current terminal review or close the running team first.")
+            self._pending = selected
+
+    def ready(self, selected: SelectedTeam):
+        with self._lock:
+            if self._pending is not selected:
+                raise RuntimeError("Unexpected terminal selection.")
+            self._selection.set_result(selected)
+
+    async def take(self) -> SelectedTeam:
+        with self._lock:
+            selection = self._selection
+        return await asyncio.shield(asyncio.wrap_future(selection))
+
+    def finish(self, selected: SelectedTeam):
+        with self._lock:
+            if self._pending is not selected:
+                raise RuntimeError("Unexpected terminal selection.")
+            self._pending = None
+            if self._selection.done():
+                self._selection = Future()
+
+
+def _select(store, terminal: Terminal, identity: str, version: int, digest: str):
+    # Never start a process under the saved Guide's writer reservation.
+    reserved = None
+    try:
+        with store.build_admission(identity) as state:
+            if (state.get("id") != identity or state.get("version") != version
+                    or state.get("status") != "ready" or state.get("proposal") is not None
+                    or (state.get("operation") or {}).get("status") == "running"):
+                raise DraftConflict("Apply your design and review the current team again.")
+            content = export_team(state["blueprint"])
+            if len(content) > MAX_TEAM_BYTES:
+                raise DraftConflict("This team exceeds the terminal review limit. Use the file handoff.")
+            if hashlib.sha256(content).hexdigest() != digest:
+                raise DraftConflict("This review no longer matches the saved team.")
+            project = state["blueprint"]["project"]["slug"]
+            team = SelectedTeam(identity, version, project, digest, content)
+            terminal.offer(team)
+            reserved = team
+    except BaseException:
+        if reserved is not None:
+            terminal.finish(reserved)
+        raise
+    terminal.ready(team)
+
+
+async def send_to_terminal(request: Request, identity: str, store):
+    terminal = getattr(request.app.state, "local_team_terminal", None)
+    if terminal is None:
+        raise HTTPException(404, "This Forge has no local team terminal.")
+    if (not request.client or request.client.host != "127.0.0.1"
+            or request.url.scheme != "http" or request.url.hostname != "127.0.0.1"
+            or request.headers.getlist("origin") != [f"http://{request.url.netloc}"]):
+        raise HTTPException(403, "Use the local Forge address printed in your terminal.")
+    try:
+        raw = await request.body()
+        if len(raw) > 512 or request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+            raise ValueError
+        body = parse_blueprint_json(raw)
+        if (set(body) != {"version", "sha256"} or type(body["version"]) is not int
+                or body["version"] < 1 or not isinstance(body["sha256"], str)
+                or not re.fullmatch("[0-9a-f]{64}", body["sha256"])):
+            raise ValueError
+        store.identity(identity)
+    except (ValueError, RecursionError):
+        raise HTTPException(422, "Expected a saved setup version and its reviewed team digest.") from None
+    try:
+        await asyncio.to_thread(_select, store, terminal, identity, body["version"], body["sha256"])
+    except DraftConflict as error:
+        raise HTTPException(409, str(error)) from None
+    except (ValueError, KeyError, TypeError, RecursionError):
+        raise HTTPException(409, "Review the accepted portable team again.") from None
+    return {"status": "sent_to_terminal"}
+
+
+def retained_file(root: Path, team: SelectedTeam) -> Path:
+    """Keep exact bytes so a later launch can run independently of Forge."""
+    from .portable_distribution import publish_bytes, verify
+
+    folder = root / "local-teams"
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if folder.is_symlink() or folder.stat().st_uid != os.getuid() or folder.stat().st_mode & 0o077:
+        raise ValueError("Expected a private local team directory.")
+    path = folder / f"{team.digest}.team.json"
+    try:
+        publish_bytes(team.content, path)
+    except FileExistsError:
+        verify(path, team.digest)
+    return path
+
+
+async def _stop_operator(process: asyncio.subprocess.Process):
+    # Ctrl-C normally reached this foreground child too. Give the native
+    # operator time to withdraw a hold and drain its scheduler. On a direct
+    # parent shutdown, request that cleanup before escalating.
+    for request, timeout in ((None, 3), (signal.SIGINT, 20), (signal.SIGTERM, 5)):
+        if process.returncode is not None:
+            return
+        if request is not None:
+            try:
+                process.send_signal(request)
+            except ProcessLookupError:
+                break
+        try:
+            await asyncio.wait_for(process.wait(), timeout)
+            return
+        except TimeoutError:
+            pass
+    if process.returncode is None:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+    await process.wait()
+
+
+async def operate(terminal: Terminal, root: Path, operator: Path, config: Path | None):
+    """Only the local process owner supplies the executable, settings and terminal."""
+    while True:
+        team = await terminal.take()
+        try:
+            path = await asyncio.to_thread(retained_file, root, team)
+            args = [operator, "open", path, "--review-local", team.project, team.digest]
+            if config is not None:
+                args.extend(["--meerkat-config", config])
+            print(f"Forge setup {team.identity} · revision {team.version}\nTeam file {str(path)!r}", flush=True)
+            process = await asyncio.create_subprocess_exec(*args)
+            try:
+                code = await process.wait()
+            except asyncio.CancelledError:
+                await _stop_operator(process)
+                raise
+            print(f"Team operator exited with status {code}. Choose Review team JSON in Forge to open again.", flush=True)
+            if code:
+                print("If you added reads after startup, reopen the team file directly with portable_team open "
+                      "and the original --add-reads and --add-reads-sha256 pairs.", flush=True)
+        except (OSError, ValueError) as error:
+            print(f"Could not open the local team. Check the selected operator and private team directory. {error!r}",
+                  file=sys.stderr, flush=True)
+        finally:
+            terminal.finish(team)
+
+
+async def serve(operator: Path, config: Path | None, port: int):
+    import uvicorn
+    from .server import STUDIO_ROOT, app
+
+    terminal = Terminal()
+    app.state.local_team_terminal = terminal
+    http = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, proxy_headers=False,
+                                         access_log=False, log_level="warning", timeout_graceful_shutdown=20))
+    print(f"Open http://127.0.0.1:{port} and review a saved team. Leave this terminal open.", flush=True)
+    worker = asyncio.create_task(operate(terminal, STUDIO_ROOT, operator, config))
+    # A failed receiver must never leave the browser offering a dead terminal.
+    def receiver_stopped(_):
+        http.should_exit = True
+
+    worker.add_done_callback(receiver_stopped)
+    try:
+        await http.serve()
+    finally:
+        del app.state.local_team_terminal
+        worker.cancel()
+        try:
+            await worker
+        except asyncio.CancelledError:
+            pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--operator", type=Path, required=True, help="Trusted portable_team executable.")
+    parser.add_argument("--meerkat-config", type=Path, help="Local model settings for the team operator.")
+    parser.add_argument("--port", type=int, default=8787)
+    args = parser.parse_args()
+    if not sys.stdin.isatty() or not sys.stdout.isatty() or not sys.stderr.isatty():
+        parser.error("Use a trusted interactive terminal for local team review.")
+    if not 1 <= args.port <= 65535:
+        parser.error("Choose a local TCP port from 1 to 65535.")
+    operator = args.operator.resolve()
+    config = args.meerkat_config.resolve() if args.meerkat_config else None
+    if not operator.is_file() or not os.access(operator, os.X_OK):
+        parser.error("Choose an executable portable_team file.")
+    if config is not None and not config.is_file():
+        parser.error("Choose a local model configuration file.")
+    try:
+        asyncio.run(serve(operator, config, args.port))
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

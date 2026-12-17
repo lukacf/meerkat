@@ -8,6 +8,7 @@ import { join } from 'node:path';
 const { chromium } = createRequire(new URL('../../../../../meta/console/package.json', import.meta.url))('playwright');
 const [origin, output, scenario] = process.argv.slice(2);
 const studio = scenario === 'studio';
+const local = scenario === 'local';
 const slug = studio ? 'daily-arcade' : 'launch-desk';
 const filename = slug + '.team.json';
 assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
@@ -30,7 +31,7 @@ await page.route('**/*', route => {
   if (request.method() !== 'GET') {
     actions.push(pathname);
     if (request.method() !== 'POST' ||
-        !/^\/api\/(guide\/(start|[a-f0-9-]+\/(respond|apply))|blueprint\/(import|validate))$/.test(pathname))
+        !/^\/api\/(guide\/(start|[a-f0-9-]+\/(respond|apply|local-team))|blueprint\/(import|validate))$/.test(pathname))
       return route.abort();
   }
   return route.continue();
@@ -99,21 +100,38 @@ try {
   await review.getByText('Inspect ' + filename, { exact: true }).click();
   await review.locator('pre').waitFor();
   assert.deepEqual(downloads, []);
-  const pending = page.waitForEvent('download');
-  await review.getByRole('button', { name: 'Save team JSON' }).click();
-  const file = join(output, filename);
-  await (await pending).saveAs(file);
-  const bytes = await readFile(file);
-  assert.equal(await review.locator('pre').textContent(), bytes.toString('utf8'));
-  assert.ok((await review.innerText()).includes(createHash('sha256').update(bytes).digest('hex')));
-  const handoff = review.getByRole('textbox', { name: 'Project and SHA-256', exact: true });
-  await handoff.click();
-  const line = await handoff.evaluate(field => field.value.slice(field.selectionStart, field.selectionEnd));
-  assert.equal(line, slug + ' ' + createHash('sha256').update(bytes).digest('hex'));
-  // Simulate the operator transferring the reviewed line separately from the download.
-  await writeFile(join(output, 'review.txt'), line, { flag: 'wx' });
-  assert.deepEqual(downloads, [filename]);
-  assert.deepEqual(actions.map(path => path.split('/').at(-1)), ['start', ...Array(studio ? 6 : 2).fill('respond'), 'apply', 'import', 'validate']);
+  const open = review.getByRole('button', { name: 'Open on this computer', exact: true });
+  if (local) {
+    const expected = createHash('sha256').update(await review.locator('pre').textContent()).digest('hex');
+    const sent = page.waitForResponse(r => r.url().endsWith('/local-team'));
+    await open.click();
+    const response = await sent;
+    assert.equal(response.status(), 202, await response.text());
+    const selection = response.request().postDataJSON();
+    assert.deepEqual(Object.keys(selection).sort(), ['sha256', 'version']);
+    assert.equal(selection.sha256, expected);
+    await review.getByText('Sent to the Forge terminal.', { exact: false }).waitFor();
+    assert.ok(await open.isDisabled());
+    assert.deepEqual(downloads, []);
+    assert.deepEqual(actions.map(path => path.split('/').at(-1)), ['start', 'respond', 'respond', 'apply', 'import', 'validate', 'local-team']);
+  } else {
+    assert.equal(await open.count(), 0);
+    const pending = page.waitForEvent('download');
+    await review.getByRole('button', { name: 'Save team JSON' }).click();
+    const file = join(output, filename);
+    await (await pending).saveAs(file);
+    const bytes = await readFile(file);
+    assert.equal(await review.locator('pre').textContent(), bytes.toString('utf8'));
+    assert.ok((await review.innerText()).includes(createHash('sha256').update(bytes).digest('hex')));
+    const handoff = review.getByRole('textbox', { name: 'Project and SHA-256', exact: true });
+    await handoff.click();
+    const line = await handoff.evaluate(field => field.value.slice(field.selectionStart, field.selectionEnd));
+    assert.equal(line, slug + ' ' + createHash('sha256').update(bytes).digest('hex'));
+    // Simulate the operator transferring the reviewed line separately from the download.
+    await writeFile(join(output, 'review.txt'), line, { flag: 'wx' });
+    assert.deepEqual(downloads, [filename]);
+    assert.deepEqual(actions.map(path => path.split('/').at(-1)), ['start', ...Array(studio ? 6 : 2).fill('respond'), 'apply', 'import', 'validate']);
+  }
   assert.deepEqual(errors, []);
 } catch (error) {
   console.error({ actions, downloads, errors }, (await page.locator('body').innerText()).slice(-2000));

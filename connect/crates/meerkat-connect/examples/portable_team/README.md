@@ -12,6 +12,17 @@ model configuration and supplies any local excerpts and reviewed HTTP
 routes separately. A model may receive read results during a turn and
 they can remain in history.
 
+## Open directly from a local Forge terminal
+
+With a trusted foreground operator and Forge on the same computer,
+[open an accepted team from the browser](../../../../../meta/installer/examples/capability-requirements/distribution.md#open-on-this-computer).
+The launcher supplies the reviewed snapshot, project and digest. The
+operator validates all three, displays each line quoted, and waits for
+you to type `open PROJECT` before starting setup. Enter alone cancels.
+The local command `portable_team open FILE --review-local PROJECT SHA256`
+offers the same review without Forge. The ordinary file handoff below
+works on another machine.
+
 ## Open a team from Forge
 
 1. In Forge, review the members, tool requirements, workflow transfers
@@ -794,6 +805,20 @@ checks cancellation, file protection, both members' actual tool lists,
 the research handoff and the result after reopening the host. The
 timeline and animation services stay offline. Omit the executable path
 to test only the interview and download.
+
+### Test the local Forge terminal
+
+With the browser interview prerequisites above, run both checks on Linux.
+
+```sh
+meta/installer/.venv/bin/python -B "$sample/local_acceptance.py" /path/to/portable_team
+meta/installer/.venv/bin/python -B "$sample/local_terminal_acceptance.py" /path/to/portable_team
+```
+
+The first check takes an accepted plan through Chromium to the operator
+without a download. It supplies two scoped reads and reopens the completed
+briefing after Forge exits. The second uses a fresh pseudo-terminal to
+test the actual launcher, cancellation, concurrent requests, retry and Ctrl-C.
 
 ### Test the studio interview and local release
 

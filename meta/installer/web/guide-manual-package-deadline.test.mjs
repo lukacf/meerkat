@@ -47,6 +47,8 @@ const { GuidedSetup } = await import(pathToFileURL(modulePath).href);
 
 async function manualExportRecovery(kind, scenario = null) {
   const portable = kind === 'portable';
+  const terminal = scenario === 'terminal' || scenario === 'terminal-departed';
+  const offers = [];
   const checkedApplication = kind === 'checked-application' || portable;
   const plan = name => ({ schema_version: 2, target: 'mac', provider: 'openai', model: 'gpt-6.1-sol',
     project: { name, slug: name.toLowerCase().replaceAll(' ', '-'), description: 'Prepare a useful workshop handover.' },
@@ -124,6 +126,8 @@ async function manualExportRecovery(kind, scenario = null) {
     validation.portable_team_sha256 = scenario === 'bad-digest' ? '0'.repeat(64)
       : createHash('sha256').update(validation.portable_team).digest('hex');
   }
+  if (terminal || serviceHold) validation.local_team_terminal = true;
+  if (scenario === 'valid') validation.local_team_terminal = 'true';
   const finalContent = checkedApplication ? 'exact checked Workshop A package' : 'exact Workshop A native package';
   const noteA = '  Ask about the next workshop step.\nKeep my exact context \u00e5\u{1f9ed}.  ';
   const noteB = '  This observing idea belongs only to B.  ';
@@ -160,6 +164,9 @@ async function manualExportRecovery(kind, scenario = null) {
     clearTimeout(token) { if (!deadlines.delete(token)) realClearTimeout(token); },
     async fetch(url, options = {}) {
       const method = options.method || 'GET'; calls.push({ url, method });
+      if (terminal && url === `/api/guide/${a.id}/local-team`) {
+        return new Promise(resolve => offers.push({ options, resolve }));
+      }
       if (method !== 'GET') {
         if (checkedApplication) assert.ok(scenario && url === validationUrl, 'A declaration export may request only plan validation');
         assert.equal(method, 'POST');
@@ -269,8 +276,56 @@ async function manualExportRecovery(kind, scenario = null) {
       if (portable) {
         const preview = () => document.querySelector('[aria-label="Portable team definition"]');
         assert.equal(downloads.length, 0, 'Review must never download a file automatically');
+        if (terminal) {
+          for (let tries = 0; tries < 30 && !preview(); tries++) await act(settle);
+          const open = action('Open on this computer');
+          assert.ok(open && !open.disabled && action('Save team JSON'));
+          assert.match(preview().textContent, /terminal for review/);
+          assert.equal(offers.length, 0);
+          await act(async () => { open.click(); open.click(); await settle(); });
+          assert.equal(offers.length, 1);
+          assert.ok(open.disabled);
+          const { options } = offers[0];
+          assert.equal(options.method, 'POST');
+          assert.equal(options.mode, 'same-origin');
+          assert.equal(options.redirect, 'error');
+          assert.equal(options.headers['Content-Type'], 'application/json');
+          assert.deepEqual(JSON.parse(options.body), { version: a.version, sha256: validation.portable_team_sha256 });
+          const reply = async (status, body = 'sent_to_terminal') => act(async () => {
+            offers.at(-1).resolve({ status, json: async () => ({ status: body }) });
+            await settle();
+          });
+          if (scenario === 'terminal-departed') {
+            await click(named('Your setups')); await click(named('Workshop B')); await act(settle);
+            await click(named('Your setups')); await click(named('Workshop A')); await act(settle);
+            manual().open = true;
+            await click(named('Review team JSON')); await observeRead(1); await finish(held[1]);
+            for (let tries = 0; tries < 30 && !preview(); tries++) await act(settle);
+            await reply(202);
+            assert.doesNotMatch(preview().textContent, /Sent to the Forge terminal/);
+            assert.equal(named('Open on this computer').disabled, false);
+            assert.equal(offers.length, 1);
+          } else {
+            await reply(409);
+            assert.match(preview().textContent, /latest saved plan/);
+            for (const [code, status] of [[200, 'sent_to_terminal'], [202, 'unexpected']]) {
+              assert.equal(open.disabled, false);
+              await click(open); await reply(code, status);
+              assert.match(preview().textContent, /Delivery could not be confirmed/);
+            }
+            await click(open); await reply(202);
+            assert.match(preview().textContent, /Sent to the Forge terminal\. Review the team there/);
+            assert.ok(open.disabled);
+            await click(open);
+            assert.equal(offers.length, 4);
+          }
+          assert.equal(downloads.length, 0);
+          assert.equal(packageReads, 0);
+          return;
+        }
         if (scenario === 'valid' || serviceHold || publication) {
           for (let tries = 0; tries < 30 && !preview(); tries++) await act(settle);
+          assert.ok(!action('Open on this computer'), 'The terminal requires both opt-in and an accepted guide');
           assert.equal(preview().querySelector('pre').textContent, validation.portable_team);
           assert.equal(preview().querySelector('.portable-team-pin').textContent, validation.portable_team_sha256);
           if (publication) {
@@ -385,6 +440,8 @@ async function manualExportRecovery(kind, scenario = null) {
 test('manual checked-application export recovers a held ZIP body without losing the guide draft or downloading a departed owner',
   () => manualExportRecovery('checked-application'));
 for (const [scenario, outcome] of [
+  ['terminal', 'sends one explicit saved version and digest to the terminal, with retry after refusal'],
+  ['terminal-departed', 'ignores a late terminal acknowledgement after reopening a guide'],
   ['valid', 'reviews workflow transfers before saving exact compiler bytes without a ZIP'],
   ['publication', 'keeps optional build publication separate from startup reads and saves v2 JSON'],
   ['service-hold', 'reviews the visible proposal with service checks unavailable'],

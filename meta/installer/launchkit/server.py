@@ -1928,6 +1928,12 @@ async def blueprint_schema():
     return Blueprint.model_json_schema()
 
 
+@app.post("/api/guide/{identity}/local-team", status_code=202)
+async def open_local_team(identity: str, request: Request):
+    from .local_team import send_to_terminal
+    return await send_to_terminal(request, identity, guide.store)
+
+
 @app.post("/api/blueprint/validate")
 async def validate_blueprint(value: dict):
     from .compiler import package_preview
@@ -1943,6 +1949,10 @@ async def validate_blueprint(value: dict):
             return preview
         preview["portable_team"] = team.decode("utf-8")
         preview["portable_team_sha256"] = hashlib.sha256(team).hexdigest()
+        if getattr(app.state, "local_team_terminal", None) is not None:
+            from .local_team import MAX_TEAM_BYTES
+            if len(team) <= MAX_TEAM_BYTES:
+                preview["local_team_terminal"] = True
         return preview
     except ValueError as error:
         raise HTTPException(422, str(error)) from None

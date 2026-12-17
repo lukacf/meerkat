@@ -293,6 +293,103 @@ def test_unsupported_media_is_not_downloadable_or_reply_authority(tmp_path):
         slack.attachment_source(verify(payload))
 
 
+@pytest.mark.parametrize(
+    "kind", ["success", "truncated", "oversize", "descriptor_limit", "unavailable"]
+)
+async def test_telegram_download_and_authorized_upload_fallback(tmp_path, kind):
+    from test_file_ingress import Host, IngressTarget
+    from test_telegram import local_transport, reply, server
+
+    host = Host(tmp_path / "in")
+    content = b"name,amount\n" + (b"alice,1\n" * 16384)
+    size = len(content)
+    event = telegram.normalize_update(
+        update(
+            document=file(mime_type="text/csv", file_name="statement.csv"),
+            caption="keep me",
+        )
+    )
+    source = telegram.attachment_source(event)
+    receipt = submit(host.inbox, source, PartPolicy(transport_limit=size), keep_caption=True)
+    target = IngressTarget.for_source(
+        source, receipt.provenance, part_id="0", agent_id="personal", account_id="user"
+    )
+
+    host.ingress.bind_channel(target)
+
+    def serve(handler, _):
+        if handler.path.endswith("/getFile"):
+            if kind == "unavailable":
+                reply(handler, 404, {"ok": False})
+            else:
+                reply(
+                    handler,
+                    body={
+                        "ok": True,
+                        "result": {
+                            "file_path": "documents/test.csv",
+                            "file_size": size + (kind == "descriptor_limit"),
+                        },
+                    },
+                )
+        else:
+            actual = {"oversize": content + b"x", "truncated": content[:-1]}.get(kind, content)
+            reply(handler, body=actual)
+
+    with server(serve) as (origin, calls):
+        transport = local_transport(origin)
+        host.authorized = False
+        with pytest.raises(PermissionError):
+            await telegram.ingest_attachment(
+                host.ingress, target, event, transport, max_bytes=LIMIT
+            )
+        assert not calls
+        host.authorized = True
+        changed = replace(event, media=(replace(event.media[0], provider_ref="another"),))
+        with pytest.raises(ValueError, match="source changed"):
+            await telegram.ingest_attachment(
+                host.ingress, target, changed, transport, max_bytes=LIMIT
+            )
+        assert not calls
+        host.reopen()
+        assert host.inbox.attachments.outstanding()[0].source.parts[0].fetch_id == "opaque"
+        assert host.ingress.target_for_part(receipt.parts[0]) == target
+        resolved = await telegram.ingest_attachment(
+            host.ingress,
+            target,
+            None,
+            transport,
+            max_bytes=LIMIT,
+            upload_url=lambda session: f"https://host.invalid/upload/{session}",
+            expires_at_ms=500,
+        )
+        assert resolved.source.caption == "keep me"
+        assert resolved.source.parts[0].fetch_id is None
+        (part,) = resolved.parts
+        if kind == "success":
+            assert part.reason == Observation.COMMITTED
+            assert resolved.notice is None
+            assert resolved.dispatch_id == target.key and host.files.frames == 3
+            assert part.file == host.files.version["file"]
+        elif kind in ("oversize", "descriptor_limit"):
+            assert part.reason == Observation.UPLOAD and part.limit_bytes == size
+            assert "https://host.invalid/upload/" in resolved.notice
+            assert not resolved.dispatch_id
+        else:
+            assert part.reason == Observation.DOWNLOAD_FAILED
+            assert resolved.notice and "https://" not in resolved.notice
+            assert not resolved.dispatch_id
+        host.reopen()
+        assert (
+            await telegram.ingest_attachment(
+                host.ingress, target, event, transport, max_bytes=LIMIT
+            )
+            == resolved
+        )
+        assert len(calls) == (1 if kind in ("unavailable", "descriptor_limit") else 2)
+        await transport.close()
+
+
 async def test_notice_commit_loss_rejoins_the_durable_output(tmp_path, monkeypatch):
     inbox = SQLiteChannelInbox(path=tmp_path / "in")
     source = telegram_source()

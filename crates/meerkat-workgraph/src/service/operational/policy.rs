@@ -65,9 +65,13 @@ impl WorkGraphService {
         self
     }
 
-    /// Carry only the two host intervals onto a newly scoped service.
+    /// Carry host intervals onto a newly scoped service. Within the same
+    /// realm, share its host file authority even if installed after binding.
     #[must_use]
     pub fn with_operational_policy_of(mut self, host: &Self) -> Self {
+        if self.default_realm_id == host.default_realm_id {
+            self.order_file_authority = host.order_file_authority.clone();
+        }
         self.default_claim_lease_seconds = host.default_claim_lease_seconds;
         self.work_staleness_seconds = host.work_staleness_seconds;
         self

@@ -1633,6 +1633,7 @@ rust_test(
         "//crates/meerkat-contracts:package_runfiles",
         "//crates/meerkat-copilot:package_runfiles",
         "//crates/meerkat-core:package_runfiles",
+        "//crates/meerkat-files:package_runfiles",
         "//crates/meerkat-gemini:package_runfiles",
         "//crates/meerkat-hooks:package_runfiles",
         "//crates/meerkat-jobs:package_runfiles",

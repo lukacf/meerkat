@@ -3,6 +3,7 @@
 mod alerts;
 pub(crate) mod audit;
 mod every_mob;
+mod files;
 mod mcp_apps;
 pub(crate) mod mcp_door;
 mod mcp_tokens;
@@ -16,6 +17,7 @@ pub(crate) mod schedules;
 mod scoped_memory;
 mod shared_panels;
 mod timeline_of_mobs;
+pub(crate) use files::send::{FILES_REQUIRE_AUTHENTICATED_SEND, misplaced_files};
 pub use mcp_apps::ConsoleToolApplicationIngress;
 pub(crate) use mobs_selector::MobsSelector;
 use mobs_selector::{MobsParameter, MobsSelectorRefusal};
@@ -2467,6 +2469,8 @@ fn console_json_router_with_state(state: ConsoleJsonState) -> Router {
         &state.allowed_origins,
         state.access.as_ref(),
     );
+    // Files belong to the authenticated caller at this gateway only.
+    let router = router.merge(files::routes());
     // Credential management is local to the issuing Console. Never give
     // listed remote gateways CORS access to newly issued bearer tokens.
     let router = if mcp_door::mounted(&state) {
@@ -2780,6 +2784,9 @@ async fn console_document_of(
         && let Some(auth) = caller
     {
         attach_console_storage_scope(&mut response.body, auth.principal.as_deref());
+        if members_mob.is_none() {
+            files::advertise(&mut response.body, state, auth);
+        }
     }
     if response.status == 200 && path == CONSOLE_EXPERIENCE_PATH {
         // Whether this console serves changes of the mob's long-term agents
@@ -6557,6 +6564,8 @@ async fn console_timeline_handler(
 /// made it for (`expected_caller_scope`), and the mob it is for (`mob_id`).
 #[derive(serde::Deserialize)]
 struct ConsoleSendBody {
+    #[serde(default, alias = "attachments")]
+    files: Option<Value>,
     #[serde(flatten)]
     request: ConsoleSendRequest,
     #[serde(default)]
@@ -6594,6 +6603,13 @@ async fn console_send_handler(
     };
     if body.member_mob_id.is_some() {
         return route_takes_no_member_mob_id();
+    }
+    if body.files.is_some() {
+        return console_json_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported",
+            FILES_REQUIRE_AUTHENTICATED_SEND,
+        );
     }
     if let Err(refusal) = route_mobs(&uri, MobsParameter::NotTaken) {
         return refusal.into_response();
@@ -7711,6 +7727,8 @@ pub(crate) struct ConsoleSendGovernance {
     /// records anything for the send. None for every send that is no
     /// schedule's fire.
     pub(crate) fire: Option<Arc<crate::schedule_wiring::ConsoleFire>>,
+    /// The current read check for a signed-in human's required file pins.
+    pub(crate) file_admission: Option<Arc<dyn crate::console_aggregator::ConsoleFileAdmission>>,
 }
 
 impl ConsoleSendGovernance {
@@ -7741,6 +7759,7 @@ impl ConsoleSendGovernance {
             operator_notice: ConsoleSendNotice::Unmarked,
             // A request's send is no schedule's fire.
             fire: None,
+            file_admission: None,
         }
     }
 
@@ -8177,6 +8196,16 @@ async fn console_send_member_lane(
     governance
         .refuse_unless_caller_current()
         .map_err(|_| CheckedConsoleSendError::CallerNotCurrent)?;
+    if let Some(files) = governance.file_admission.as_ref() {
+        return Ok(Box::pin(aggregator.send_with_files(
+            request,
+            governance.served_mob.stored.as_ref(),
+            &governance.scope,
+            governance.sender.as_ref(),
+            files,
+        ))
+        .await?);
+    }
     Ok(match operator_notice {
         Some(mark) => {
             Box::pin(aggregator.send_operator_notice_for_mob(
@@ -8641,6 +8670,18 @@ async fn console_send_identity_first_governed(
             "the fire of a scheduled send was not let through to the member it was read against",
         )
         .into());
+    }
+    if let Some(files) = governance.file_admission.as_ref() {
+        let (Some(member_id), Some(generation), Some(_)) = (
+            status.member_id.as_deref(),
+            status.generation,
+            runtime_member_id.as_ref(),
+        ) else {
+            return Err(ConsoleSendError::NotAddressable(identity.to_string()).into());
+        };
+        Arc::clone(files)
+            .check(&meerkat_mob::AgentIdentity::from(member_id), generation)
+            .await?;
     }
     // The caller is checked again after the reads above, right before the
     // send is reserved: a login that ended meanwhile sends nothing.
@@ -16359,6 +16400,12 @@ async fn console_rpc_multipart_answer(
     let absent: ConsoleAbsentNames;
     match parsed_request.method.as_str() {
         "meta/console/send" => {
+            if misplaced_files(&parsed_request.params) {
+                return (
+                    StatusCode::OK,
+                    invalid_params(response_id, FILES_REQUIRE_AUTHENTICATED_SEND),
+                );
+            }
             let Some(aggregator) = &state.console_aggregator else {
                 return (
                     StatusCode::OK,
@@ -19792,6 +19839,9 @@ async fn handle_console_aggregator_rpc(
             }
         }
         "meta/console/send" => {
+            if misplaced_files(&request.params) {
+                return invalid_params(response_id, FILES_REQUIRE_AUTHENTICATED_SEND);
+            }
             let send_request: ConsoleSendRequest =
                 match serde_json::from_value(request.params.clone()) {
                     Ok(request) => request,
@@ -21800,6 +21850,9 @@ async fn handle_console_runtime_rpc_with_visibility(
                 != governance.operator_notice
             {
                 return invalid_params(response_id, "this door carries no urgent notice");
+            }
+            if misplaced_files(&request.params) {
+                return invalid_params(response_id, FILES_REQUIRE_AUTHENTICATED_SEND);
             }
             let send_request: ConsoleSendRequest =
                 match serde_json::from_value(request.params.clone()) {
@@ -43503,6 +43556,7 @@ mod console_viewer_resolver_tests {
             bearer(subject),
             Uri::from_static("/console/send"),
             Json(ConsoleSendBody {
+                files: None,
                 request: crate::console_aggregator::ConsoleSendRequest {
                     identity: identity.to_string(),
                     content: json!("hello"),
@@ -44252,6 +44306,7 @@ mod console_human_admission_tests {
                 bearer_for(claims.clone()),
                 Uri::from_static("/console/send"),
                 Json(ConsoleSendBody {
+                    files: None,
                     request: send.clone(),
                     expected_caller_scope: None,
                     mob_id: None,

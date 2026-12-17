@@ -628,3 +628,36 @@ attachment acceptance. On restart, inspect `inbox.attachments.outstanding()`
 for pending transfers and unsubmitted notices. Recover submitted deliveries
 through egress. Retain the original provider account and host binding across
 replay. Do not resend a notice whose outcome is unknown.
+
+### Channel downloads, private uploads and provider sources
+
+Compose `frontend.file_ingress.FileIngress(inbox, authorize=...)` with the
+matching Meta Files SDK. The host callback checks current target, sender,
+account, audience and source permissions. It returns the authenticated
+`FileClient` or raises `PermissionError`. Create each `IngressTarget.for_source`
+from the verified source, provenance and host-selected part, agent and
+account IDs. For ordinary downloads call `ingress.bind_channel(target)`
+before acknowledging the input. For private upload use the offer below.
+After a restart, `ingress.target_for_part(part)` recovers the original
+authorized destination. If a finalization receipt was lost, call
+`await ingress.recover(target)` before requesting more bytes.
+
+- For Telegram call `await telegram_adapter.ingest_attachment(ingress, target,
+  event, transport, max_bytes=limit)`. On recovery pass `None` for the event
+  to use the retained pending file ID. The transport streams bounded blocks.
+  Other adapters supply a `FileStream` to `await ingress.channel(target, stream)`.
+- If a download exceeds the channel cap, an authorized host can issue
+  `ingress.offer(target, expires_at_ms=deadline, upload_url=build_url)` before
+  admission and pass `offer.url` to the part policy. For a limit first observed
+  during a Telegram download, pass the same deadline and URL builder to
+  `ingest_attachment`. The URL must lead to an authenticated host endpoint.
+  Resolve `ingress.target_for_session(session_id, account_id=..., sender_id=...)`
+  there from the signed-in caller. Then call `await ingress.upload(target,
+  session_id, stream)`. Use `restart=True` only to abandon a known partial
+  transfer. Call `await ingress.cancel(target, session_id)` on cancellation
+  and `await ingress.expire_pending()` during the host deadline sweep.
+- With an authorized provider resolver, use `await ingress.open_live(target,
+  source)` to recheck a pinned provider revision at each open. Use
+  `await ingress.snapshot(target, source)` for a committed copy only when
+  the host can enforce the applicable source restrictions. A resolver must
+  return a `ProviderRead` for the approved revision or refuse the read.

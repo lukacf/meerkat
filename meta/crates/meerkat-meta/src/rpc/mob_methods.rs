@@ -425,6 +425,18 @@ pub(super) async fn handle_host_send_message(
             },
         )
     };
+    // The stdio host has no verified human principal. Never silently
+    // dispatch just the caption of a file message on this route.
+    if crate::http_console::misplaced_files(params) {
+        return refused(
+            response_id,
+            JsonRpcError {
+                code: -32602,
+                message: crate::http_console::FILES_REQUIRE_AUTHENTICATED_SEND.into(),
+                data: Some(serde_json::json!({"code": "unsupported"})),
+            },
+        );
+    }
     let member_mob = match member_mob_param(params) {
         Ok(Some(member_mob)) if &member_mob != mob.mob_handle().mob_id() => member_mob,
         Ok(_) => {

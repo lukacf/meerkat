@@ -4428,6 +4428,7 @@ export interface WorkOrderRead {
   counterpart_order?: string | null;
   created_at: string;
   decisions?: Record<string, unknown>[];
+  files_unavailable?: boolean;
   id: string;
   kind: WorkOrderKind;
   namespace: string;

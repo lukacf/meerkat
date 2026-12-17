@@ -71,6 +71,10 @@
  */
 // errors.ts imports nothing, so this runtime import adds no cycle.
 import { ContractMismatchError, WORK_ORDER_REFUSAL_KINDS } from "./errors.js";
+import {
+  filePrincipalToWire, fileRevisionToWire, parseFilePrincipal, parseFileRevision,
+  type FilePrincipal, type FileRevision,
+} from "./files.js";
 
 /** An object as the wire carries it, under the wire's names. */
 export type WorkOrderWireObject = Readonly<Record<string, unknown>>;
@@ -298,6 +302,7 @@ const OFFER_NAMED: readonly string[] = [
   "subject",
   "parent",
   "terms",
+  "files",
   "supersedes",
   "protocol",
 ];
@@ -376,6 +381,66 @@ function acceptorToWire(acceptor: unknown): Record<string, unknown> {
   throw new TypeError("acceptor must be a member name or a designation object");
 }
 
+/** Exact inputs requested for a local assignment. Only the host can authorize access. */
+export interface WorkOrderFiles {
+  readonly inputs: readonly FileRevision[];
+  readonly rights: readonly ("read" | "derive")[];
+  readonly expiresAtMs: number;
+  readonly returnTo: FilePrincipal;
+  readonly purpose: string;
+  readonly resultRequired: boolean;
+  /** Explicitly request access for this order. Otherwise existing grants must suffice. */
+  readonly grantTemporary?: boolean;
+}
+
+/** Links an existing item evidence record and publication operation to a pinned result. */
+export interface WorkOrderFileResult {
+  readonly file: FileRevision;
+  readonly evidenceId: string;
+  readonly operationId: string;
+}
+
+function workOrderFilesToWire(files: WorkOrderFiles) {
+  if (!Number.isSafeInteger(files.expiresAtMs)) throw new TypeError("Invalid file expiry");
+  return {
+    inputs: files.inputs.map(fileRevisionToWire), rights: files.rights,
+    expires_at_ms: files.expiresAtMs, return_to: filePrincipalToWire(files.returnTo),
+    purpose: files.purpose, result_required: files.resultRequired,
+    ...(files.grantTemporary === undefined ? {} : { grant_temporary: files.grantTemporary }),
+  };
+}
+
+function readFiles(value: unknown): WorkOrderFiles {
+  const fields = answer(value, "order file terms");
+  const { inputs, rights, expires_at_ms, purpose, result_required, grant_temporary } = fields;
+  if (!Array.isArray(inputs) || !Array.isArray(rights) ||
+      typeof expires_at_ms !== "number" || !Number.isSafeInteger(expires_at_ms) ||
+      typeof purpose !== "string" || typeof result_required !== "boolean" ||
+      (grant_temporary !== undefined && typeof grant_temporary !== "boolean")) {
+    throw new ContractMismatchError("Invalid order file terms");
+  }
+  return {
+    inputs: inputs.map(parseFileRevision),
+    rights: rights.map((right: unknown) => {
+      if (right !== "read" && right !== "derive") {
+        throw new ContractMismatchError("Unknown order file right");
+      }
+      return right;
+    }),
+    expiresAtMs: expires_at_ms, returnTo: parseFilePrincipal(fields.return_to),
+    purpose, resultRequired: result_required,
+    ...(grant_temporary === undefined ? {} : { grantTemporary: grant_temporary }),
+  };
+}
+
+function readFileResult(value: unknown): WorkOrderFileResult {
+  const { file, evidence_id, operation_id } = answer(value, "order file result");
+  if (typeof evidence_id !== "string" || typeof operation_id !== "string") {
+    throw new ContractMismatchError("Invalid order file result");
+  }
+  return { file: parseFileRevision(file), evidenceId: evidence_id, operationId: operation_id };
+}
+
 /**
  * The content of an offer: Core's offer request, as the gateway reads it.
  *
@@ -407,6 +472,8 @@ export interface WorkOrderOffer {
   readonly subject: WorkOrderWireObject;
   readonly parent?: WorkOrderWireObject;
   readonly terms?: WorkOrderWireObject;
+  /** Serialized under terms.files. Supply this or a raw terms.files, never both. */
+  readonly files?: WorkOrderFiles;
   readonly supersedes?: string;
   readonly protocol?: number;
   readonly namespace?: string;
@@ -451,6 +518,7 @@ export function workOrderAssign(
   title: string,
   options: {
     readonly description?: string;
+    readonly files?: WorkOrderFiles;
     readonly parent?: WorkOrderWireObject;
     readonly terms?: WorkOrderWireObject;
     readonly supersedes?: string;
@@ -464,6 +532,7 @@ export function workOrderAssign(
     kind: "assign",
     acceptor,
     subject: { proposed },
+    ...(options.files !== undefined ? { files: options.files } : {}),
     ...(options.parent !== undefined ? { parent: options.parent } : {}),
     ...(options.terms !== undefined ? { terms: options.terms } : {}),
     ...(options.supersedes !== undefined ? { supersedes: options.supersedes } : {}),
@@ -513,6 +582,10 @@ export function workOrderOfferToDict(offer: WorkOrderOffer): Record<string, unkn
   };
   if (offer.parent !== undefined) params.parent = { ...offer.parent };
   if (offer.terms !== undefined) params.terms = { ...offer.terms };
+  if (offer.files !== undefined) {
+    if (offer.terms && "files" in offer.terms) throw new TypeError("File terms supplied twice");
+    params.terms = { ...offer.terms, files: workOrderFilesToWire(offer.files) };
+  }
   if (offer.supersedes !== undefined) params.supersedes = offer.supersedes;
   if (offer.protocol !== undefined) params.protocol = offer.protocol;
   if (offer.namespace !== undefined) params.namespace = offer.namespace;
@@ -605,6 +678,8 @@ export interface WorkOrderInputOptions {
  * sent).
  */
 export interface WorkOrderCloseOptions extends WorkOrderInputOptions {
+  /** A completed result must also name the existing evidence in evidence. */
+  readonly fileResult?: WorkOrderFileResult;
   readonly evidence?: readonly WorkOrderEvidenceInput[];
   readonly result?: string;
 }
@@ -650,6 +725,10 @@ export function workOrderInputToDict(
     params.outcome = outcome;
   }
   if (options.evidence !== undefined) params.evidence = evidenceToWire(options.evidence);
+  if (options.fileResult !== undefined) {
+    const { file, operationId, evidenceId } = options.fileResult;
+    params.file_result = { file: fileRevisionToWire(file), evidence_id: evidenceId, operation_id: operationId };
+  }
   if (options.reason !== undefined) params.reason = reasonToWire(options.reason);
   if (options.result !== undefined) {
     if (typeof options.result !== "string") throw new TypeError("result must be a string");
@@ -792,6 +871,7 @@ const ORDER_NAMED: readonly string[] = [
   "subject",
   "parent",
   "terms",
+  "files_unavailable",
   "state",
   "closure",
   "supersedes",
@@ -884,6 +964,10 @@ export interface WorkOrderRead {
   readonly parent: WorkOrderWireObject | null;
   readonly terms: WorkOrderWireObject | null;
   readonly closure: WorkOrderWireObject | null;
+  readonly files?: WorkOrderFiles;
+  readonly fileResult?: WorkOrderFileResult;
+  /** Set when the gateway withheld file references from this reader. */
+  readonly filesUnavailable?: boolean;
   readonly supersedes: string | null;
   readonly supersededBy: string | null;
   readonly counterpartOrder: string | null;
@@ -911,6 +995,11 @@ export function parseWorkOrderRead(raw: unknown): WorkOrderRead {
   const kind = text(d.kind) ?? "";
   const state = text(d.state) ?? "";
   const standing = text(d.standing) ?? "";
+  const terms = object(d.terms);
+  const closure = object(d.closure);
+  if (d.files_unavailable !== undefined && typeof d.files_unavailable !== "boolean") {
+    throw new ContractMismatchError("Invalid order file availability");
+  }
   const decisions: WorkOrderWireObject[] = [];
   for (const decision of Array.isArray(d.decisions) ? d.decisions : []) {
     const read = object(decision);
@@ -932,8 +1021,11 @@ export function parseWorkOrderRead(raw: unknown): WorkOrderRead {
     namespace: text(d.namespace),
     protocol: count(d.protocol),
     parent: object(d.parent),
-    terms: object(d.terms),
-    closure: object(d.closure),
+    terms,
+    closure,
+    ...(terms?.files !== undefined ? { files: readFiles(terms.files) } : {}),
+    ...(closure?.file_result !== undefined ? { fileResult: readFileResult(closure.file_result) } : {}),
+    ...(d.files_unavailable !== undefined ? { filesUnavailable: d.files_unavailable } : {}),
     supersedes: text(d.supersedes),
     supersededBy: text(d.superseded_by),
     counterpartOrder: text(d.counterpart_order),

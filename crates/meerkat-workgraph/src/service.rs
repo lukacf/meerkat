@@ -229,6 +229,8 @@ pub struct WorkGraphService {
     // about a new offer's acceptor (order_service.rs). Never set from a
     // request.
     pub(crate) order_actor: Option<crate::order::WorkActor>,
+    pub(crate) order_file_authority:
+        Arc<std::sync::OnceLock<Arc<dyn crate::WorkOrderFileAuthority>>>,
     pub(crate) order_host_facts: Option<Arc<dyn crate::order_service::WorkOrderHostFacts>>,
     // Whether the host marked the bound actor as an operator of work
     // orders (order_service.rs). Never set from a request.
@@ -524,6 +526,7 @@ impl WorkGraphService {
             store_audience_history: Arc::default(),
             order_actor: None,
             order_host_facts: None,
+            order_file_authority: Arc::default(),
             order_operator: false,
             order_sever_origin: None,
             order_carried_listing: false,
@@ -883,6 +886,7 @@ impl WorkGraphService {
             store_audience_history: Arc::default(),
             order_actor: None,
             order_host_facts: None,
+            order_file_authority: Arc::default(),
             order_operator: false,
             order_sever_origin: None,
             order_carried_listing: false,

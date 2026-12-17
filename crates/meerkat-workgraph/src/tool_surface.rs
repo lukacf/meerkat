@@ -672,7 +672,7 @@ impl AgentToolDispatcher for WorkGraphToolSurface {
             // ledger it appends name that caller, as a plain write's do.
             let result = handle_work_order_tools_call(service, call.name, &args)
                 .await
-                .map_err(|error| error.for_tool(tool))?;
+                .map_err(|error| error.for_tool(tool, &args))?;
             return Ok(ToolResult::new(call.id.to_string(), result.to_string(), false).into());
         }
         if let Some(register) = &self.register

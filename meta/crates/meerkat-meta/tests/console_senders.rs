@@ -6,6 +6,8 @@
 //! internal emitters.
 #![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 
+#[path = "console_senders/files.rs"]
+mod files;
 #[path = "support/state_directory.rs"]
 mod state_directory;
 use state_directory::{close_mob_state, new_state_directory, shutdown_runtime};

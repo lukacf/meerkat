@@ -46,6 +46,12 @@ describe("the views the console offers", () => {
     expect(consoleNavControls({ ...plainFixture, workgraph: null, workOrdersOffered: true })).toEqual([...STOCK, "memory", "workorders"]);
   });
 
+  it("offers Files only on eligible gateways and honors hidden controls", () => {
+    expect(consoleNavControls(plainFixture)).not.toContain("files");
+    expect(consoleNavControls({ ...plainFixture, filesOffered: true })).toContain("files");
+    expect(consoleNavControls({ ...plainFixture, filesOffered: true, sidebar: { hidden_controls: ["files"] } })).not.toContain("files");
+  });
+
   it("offers Schedules when the gateway lists them, and Access to administrators only", () => {
     expect(consoleNavControls({ ...plainFixture, schedulesListed: true }).at(-1)).toBe("schedules");
     expect(consoleNavControls({ ...plainFixture, access: { can_administer: true } })).toEqual([...STOCK, "access", "memory", "workgraph"]);

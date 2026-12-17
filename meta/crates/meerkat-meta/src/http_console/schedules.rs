@@ -1326,6 +1326,7 @@ impl ConsoleSendDoor {
                 // A scheduled send is ordinary work: it carries no urgent notice.
                 operator_notice: super::ConsoleSendNotice::Unmarked,
                 fire: fire.clone(),
+                file_admission: None,
             };
             let request = ConsoleSendRequest {
                 identity: send.identity.clone(),

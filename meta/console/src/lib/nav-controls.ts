@@ -21,6 +21,7 @@ export interface ConsoleNavControlsInput {
    * `work_orders.v1` of `meta/capabilities`, with its list reads). Only
    * `true` offers the view. */
   workOrdersOffered?: boolean;
+  filesOffered?: boolean;
 }
 
 /**
@@ -63,6 +64,7 @@ export function consoleNavControls(input: ConsoleNavControlsInput): NavKind[] {
     extras.push("workgraph");
   }
   if (input.workOrdersOffered === true && !hidden.has("workorders")) extras.push("workorders");
+  if (input.filesOffered === true && !hidden.has("files")) extras.push("files");
   if (input.schedulesListed && !hidden.has("schedules")) extras.push("schedules");
   const stock = configuredVisible.length > 0 ? configuredVisible : runtimeControls.filter((kind) => !hidden.has(kind));
   return [...stock, ...extras];

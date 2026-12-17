@@ -1,6 +1,6 @@
 //! A scripted agent requests one scoped read from a host snapshot or a real
 //! stdio MCP server. Core owns each approval, grant and revocation.
-#![cfg(all(unix, feature = "setup"))]
+#![cfg(all(unix, any(feature = "setup", feature = "mcp-host")))]
 
 use async_trait::async_trait;
 use meerkat::{AgentBuildConfig, AgentFactory, DynAgent};

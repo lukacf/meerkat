@@ -305,6 +305,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn starting_with_unreviewed_or_changed_excerpts_leaves_no_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let team = tmp.path().join("team.json");
+        let file = tmp.path().join("snapshots.json");
+        let state = tmp.path().join("state");
+        fs::write(&team, TEAM).unwrap();
+        // The same logical scopes and names would still resolve.
+        fs::write(&file, [EXCERPTS, b"\n"].concat()).unwrap();
+        let pin = ContentDigest::of_bytes(EXCERPTS).to_string();
+        for (snapshots_sha256, reason) in [
+            (None, "--snapshots-sha256"),
+            (Some(pin), "snapshot file differs"),
+        ] {
+            let options = Options {
+                project: PROJECT.into(),
+                team: team.clone(),
+                approved_sha256: ContentDigest::of_bytes(TEAM).to_string(),
+                snapshots: Some(file.clone()),
+                snapshots_sha256,
+                meerkat_config: None,
+                state_dir: Some(state.clone()),
+                check: false,
+            };
+            assert!(run(options).await.unwrap_err().to_string().contains(reason));
+            assert!(!state.exists());
+        }
+    }
+
+    #[tokio::test]
     async fn changed_bytes_stop_before_state_creation() {
         let tmp = tempfile::tempdir().unwrap();
         let file = tmp.path().join("team.json");

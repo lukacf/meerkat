@@ -185,6 +185,16 @@ OAuth callback, a scoped call and native revocation while the account
 stays connected. The [process-loss test](tests/connected_read/restart.rs)
 kills successive local hosts between committed steps of the stdio flow.
 
+Run the two host suites independently from the repository root on Unix.
+The connected-read fixtures use loopback and a local Python interpreter.
+
+```sh
+./scripts/repo-cargo test --locked -p meerkat-connect --no-default-features \
+  --features mcp-host --test connected_read
+./scripts/repo-cargo test --locked -p meerkat-connect --no-default-features \
+  --features meta-host --example portable_team
+```
+
 ### Resolve a team’s service requirements
 
 For a Rust host that already has a reviewed application, pass its portable

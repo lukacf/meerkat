@@ -118,9 +118,14 @@ toolkit-mobkit = { path = "../toolkit-mobkit", features = ["native-host"], optio
 [target.'cfg(unix)'.dev-dependencies]
 # Read-only recovery observation for the real Driver late-adoption child control.
 toolkit-mobkit = { path = "../toolkit-mobkit", features = ["test-support"] }
+# Exercise the MCP adapter and restart fixtures with setup disabled.
+meerkat-runtime = { workspace = true }
+meerkat-store = { workspace = true, features = ["sqlite"] }
+nix = "=0.31.3"
 
 [dev-dependencies]
 clap = { version = "4.5", features = ["derive"] }
+tempfile.workspace = true
 tokio.workspace = true
 # Canonical definitions for mandatory mob comms in the fresh SDK fixture.
 meerkat-comms = { workspace = true }

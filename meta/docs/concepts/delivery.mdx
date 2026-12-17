@@ -195,6 +195,21 @@ Delivery dispatch emits a unified module event with:
 
 Query bounded history with `meta/delivery/history`. The request supports optional `recipient` and `sink` filters plus a capped `limit`.
 
+## Shutdown
+
+Shutdown closes delivery intake, then waits for admitted dispatches
+within the shared drain deadline. A caller disconnect or a retired mob
+can end a wait before the adapter finishes. The dispatch still owns
+settlement and keeps its share of the state directory claim.
+
+Check `report.module_shutdown.outstanding_deliveries`. A positive count
+means an adapter may still send and `report.cleanup_completed()` is false.
+In a Rust host, `runtime.outstanding_deliveries().await` reports the live
+count. Keep the executor running to allow outstanding calls to settle.
+Dropping the runtime handle does not cancel the task. The shutdown report
+is a snapshot. Reconcile with the adapter if the process exits before it
+records an answer.
+
 ## Clock ordering
 
 Routing and delivery timestamps use a runtime-relative monotonic floor.

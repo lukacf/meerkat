@@ -1092,7 +1092,7 @@ pub enum GatewayRuntimeClosing {
     /// that did not reach their boundary, each as one fixed word.
     CleanupNotCompleted {
         /// `event_drain`, `mob_stop`, `identity_authority_release`,
-        /// `module_shutdown`, `retired_supervisor_cleanup`,
+        /// `delivery_settlement`, `module_shutdown`, `retired_supervisor_cleanup`,
         /// `member_mcp_settlement` or `child_mob_stand_down`.
         not_completed: Vec<&'static str>,
     },
@@ -1244,6 +1244,7 @@ async fn observe_runtime_shutdown(
                     mob_terminal_shutdown = %report.mob_terminal_shutdown.diagnostic_label(),
                     identity_authority_release = ?report.identity_authority_release,
                     orphan_processes = report.module_shutdown.orphan_processes,
+                    outstanding_deliveries = report.module_shutdown.outstanding_deliveries,
                     "gateway runtime shutdown completed without cleanup attestation"
                 );
             }

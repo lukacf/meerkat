@@ -722,6 +722,11 @@ pub struct RuntimeShutdownReport {
     /// Module processes whose termination was not confirmed by this shutdown.
     /// They stay owned by the runtime handle (see `physical_cleanup`).
     pub orphan_processes: u32,
+    /// Dispatches whose adapter calls had not settled when shutdown took
+    /// this snapshot. Their tasks retain the runtime and any state directory
+    /// claims until the adapter returns, including after caller cancellation.
+    #[serde(default)]
+    pub outstanding_deliveries: usize,
     /// The owners' own record of this shutdown: confirmed reaps, and every
     /// process still retained because its termination was not confirmed.
     #[serde(default = "ModuleCleanupObservation::settled")]

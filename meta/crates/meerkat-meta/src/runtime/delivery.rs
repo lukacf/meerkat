@@ -22,6 +22,9 @@ pub(super) struct Flight {
     request: Arc<DeliverySendRequest>,
     answer: watch::Sender<Option<SharedAnswer>>,
     retired: bool,
+    // Empty on the send path. At shutdown each unfinished call takes a
+    // share of the claims before the host can release its own.
+    shutdown_claims: Vec<Arc<crate::state_dir_claim::StateDirClaim>>,
 }
 
 enum Start {
@@ -105,6 +108,14 @@ fn decode_receipt(blocks: &[meerkat_core::ContentBlock]) -> DeliveryReceipt {
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     receipt
+}
+
+async fn wait_for_settlement(answers: Vec<watch::Receiver<Option<SharedAnswer>>>) {
+    for mut answer in answers {
+        // Retirement can notify joiners before the adapter finishes.
+        // Only settlement drops the flight's sole sender.
+        while answer.changed().await.is_ok() {}
+    }
 }
 
 impl MetaRuntimeHandle {
@@ -212,21 +223,30 @@ impl MetaRuntimeHandle {
         }
     }
 
-    /// Close intake and wait for the bounded set of dispatched calls.
-    /// The caller applies the normal shutdown deadline outside the lock.
-    pub(crate) async fn drain_deliveries(owner: &tokio::sync::Mutex<Self>) {
-        let answers = {
-            let mut runtime = owner.lock().await;
-            runtime.delivery_draining = true;
-            runtime
-                .delivery_flights
-                .values()
-                .map(|f| f.answer.subscribe())
-                .collect::<Vec<_>>()
-        };
-        for mut answer in answers {
-            let _ = answer.changed().await;
-        }
+    /// Outstanding adapter calls, including retired mobs and disconnected
+    /// senders. A task removes its flight only when it settles under the lock.
+    pub fn outstanding_deliveries(&self) -> usize {
+        self.delivery_flights.len()
+    }
+
+    /// Close intake and transfer custody before waiting. Dropping the wait
+    /// at a deadline never cancels a dispatch or releases its directory.
+    pub(crate) fn begin_delivery_drain(
+        &mut self,
+        claims: &[Arc<crate::state_dir_claim::StateDirClaim>],
+    ) -> impl std::future::Future<Output = ()> + Send + use<> {
+        self.delivery_draining = true;
+        let answers = self
+            .delivery_flights
+            .values_mut()
+            .map(|flight| {
+                if flight.shutdown_claims.is_empty() {
+                    flight.shutdown_claims.extend_from_slice(claims);
+                }
+                flight.answer.subscribe()
+            })
+            .collect::<Vec<_>>();
+        wait_for_settlement(answers)
     }
 
     fn prepare_delivery(
@@ -340,6 +360,7 @@ impl MetaRuntimeHandle {
                 request: Arc::clone(&request),
                 answer: watch::channel(None).0,
                 retired: false,
+                shutdown_claims: Vec::new(),
             },
         );
         Ok(Start::Invoke(Box::new(Dispatch {
@@ -570,5 +591,21 @@ impl MetaRuntimeHandle {
     }
     pub fn delivery_rate_window_count_entries(&self) -> usize {
         self.delivery_rate_window_counts.len()
+    }
+}
+
+#[cfg(test)]
+mod settlement_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn retirement_notifies_joiners_without_settling_the_dispatch() {
+        let (sender, receiver) = watch::channel(None);
+        let mut drain = std::pin::pin!(wait_for_settlement(vec![receiver]));
+        assert!(futures::poll!(drain.as_mut()).is_pending());
+        sender.send_replace(Some(Err(DeliverySendError::MobRetired)));
+        assert!(futures::poll!(drain.as_mut()).is_pending());
+        drop(sender);
+        assert!(futures::poll!(drain.as_mut()).is_ready());
     }
 }

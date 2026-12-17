@@ -2392,9 +2392,13 @@ fn one_observed_attempt_per_call_even_when_the_receipt_is_inconclusive() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn slow_dispatch_releases_the_owner_and_keeps_its_key_and_quota_after_disconnect() {
-    let scratch = tempfile::tempdir().unwrap();
+// Return only once the adapter has entered delivery.send and its caller
+// has gone away. Its log records the actual effect *after* the delay.
+async fn disconnected_delivery(
+    scratch: &tempfile::TempDir,
+    mob_id: &str,
+    drain_timeout: Duration,
+) -> (Arc<UnifiedRuntime>, DeliverySendRequest) {
     let log = scratch.path().join("calls");
     let config = routing_delivery_config(
         &[],
@@ -2404,14 +2408,16 @@ async fn slow_dispatch_releases_the_owner_and_keeps_its_key_and_quota_after_disc
             (DELAY_MS_ENV, "1600"),
         ],
     );
-    let definition = MobDefinition::from_toml(
-        "[mob]\nid = \"module-dispatch\"\n[profiles.lead]\nmodel = \"gpt-5.5\"\nexternal_addressable = true\n",
-    ).unwrap();
+    let definition = MobDefinition::from_toml(&format!(
+        "[mob]\nid = \"{mob_id}\"\n[profiles.lead]\nmodel = \"gpt-5.5\"\nexternal_addressable = true\n",
+    )).unwrap();
     let host = Arc::new(
         Box::pin(
             UnifiedRuntime::builder()
                 .definition(definition)
                 .module_config(config)
+                .persistent_state(scratch.path().join("state"))
+                .drain_timeout(drain_timeout)
                 .default_llm_client(Arc::new(TestClient::default()))
                 .timeout(Duration::from_secs(2))
                 .build(),
@@ -2453,6 +2459,92 @@ async fn slow_dispatch_releases_the_owner_and_keeps_its_key_and_quota_after_disc
     .unwrap();
     caller.abort();
     let _ = caller.await;
+    assert_eq!(host.outstanding_deliveries().await, 1);
+    (host, request)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_deadline_withholds_cleanup_and_keeps_custody_until_the_adapter_settles() {
+    use meerkat_meta::state_dir_claim::StateDirClaim;
+    use meerkat_meta::storage_layout::StorageLayoutError;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let (host, request) =
+        disconnected_delivery(&scratch, "delivery-short-drain", Duration::from_millis(5)).await;
+    let log = scratch.path().join("calls");
+    let state = scratch.path().join("state");
+    let report = Box::pin(host.shutdown()).await;
+    assert_eq!(
+        report.module_shutdown.outstanding_deliveries, 1,
+        "{report:?}"
+    );
+    assert!(!report.cleanup_completed());
+    assert!(!report.cleanup_retained_until_process_exit());
+    assert!(matches!(
+        host.send_delivery(request).await,
+        Err(DeliverySendError::DeliveryModuleNotLoaded)
+    ));
+    assert!(
+        !std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("delivery:call:delivery.send:")
+    );
+
+    // A caller can drop its last runtime handle immediately after shutdown.
+    // No successor can claim this directory while an external send is possible.
+    drop(host);
+    assert!(matches!(
+        StateDirClaim::acquire(&state),
+        Err(StorageLayoutError::StateDirInUse { .. })
+    ));
+    let _successor = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            match StateDirClaim::acquire(&state) {
+                Ok(claim) => break claim,
+                Err(StorageLayoutError::StateDirInUse { .. }) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("unexpected state claim error: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("the detached task releases custody after settlement");
+    assert_eq!(
+        std::fs::read_to_string(log)
+            .unwrap()
+            .matches("delivery:call:delivery.send:")
+            .count(),
+        1
+    );
+    assert!(
+        !report.cleanup_completed(),
+        "the snapshot cannot change retroactively"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_with_time_to_drain_waits_for_the_adapter_and_reports_no_outstanding_delivery() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (host, _) =
+        disconnected_delivery(&scratch, "delivery-long-drain", Duration::from_secs(5)).await;
+    let report = Box::pin(host.shutdown()).await;
+    assert!(report.cleanup_completed(), "{report:?}");
+    assert_eq!(report.module_shutdown.outstanding_deliveries, 0);
+    assert_eq!(host.outstanding_deliveries().await, 0);
+    assert_eq!(host_deliveries_of(&host, None).await.len(), 1);
+    drop(
+        meerkat_meta::state_dir_claim::StateDirClaim::acquire(&scratch.path().join("state"))
+            .expect("the settled runtime releases the state directory"),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_dispatch_releases_the_owner_and_keeps_its_key_and_quota_after_disconnect() {
+    let scratch = tempfile::tempdir().unwrap();
+    let log = scratch.path().join("calls");
+    let (host, request) =
+        disconnected_delivery(&scratch, "module-dispatch", Duration::from_secs(5)).await;
     let history = tokio::time::timeout(Duration::from_millis(800), host_deliveries_of(&host, None))
         .await
         .expect("a delayed adapter cannot stall history reads");

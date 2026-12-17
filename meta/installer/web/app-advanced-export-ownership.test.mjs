@@ -444,6 +444,28 @@ test('a superseded import cannot apply a blueprint or report an error to a new o
   });
 });
 
+test('opening Source keeps the reviewed requirements when an earlier file import finishes', async t => {
+  const state = capabilityFixture();
+  state.validationReply(() => pendingPreview(reviewedTeam));
+  await mountedApp(t, state, async ({ document, finish }) => {
+    await enterAdvanced(document);
+    await click(document, 'Review package');
+    const original = JSON.parse(state.values.get(DRAFT_KEY));
+    const obsolete = structuredClone(original);
+    obsolete.requirements['planner:main'].needs[0].resource = 'other-channel';
+    const waiting = deferred();
+    state.importReply(() => waiting.promise);
+    await upload(document, JSON.stringify(obsolete));
+    await click(document, 'Source');
+    await finish(waiting, jsonResponse({ blueprint: obsolete }));
+    const editor = document.querySelector('textarea[aria-label="Blueprint JSON"]');
+    assert.deepEqual(JSON.parse(editor.value), original);
+    assert.deepEqual(JSON.parse(state.values.get(DRAFT_KEY)), original);
+    await click(document, 'Cancel');
+    assert.ok(showsExport(document));
+  });
+});
+
 test('editing or dismissing the JSON source retires a pending import', async t => {
   const state = fixture();
   await mountedApp(t, state, async ({ document, finish }) => {

@@ -1166,7 +1166,11 @@ export function App() {
                 <Badge tone="green">Draft blueprint</Badge>
                 <button
                   className="text-button"
-                  onClick={() => setModal({ type: "json" })}
+                  onClick={() => {
+                    // Source takes a snapshot. An older upload must not replace the draft behind it.
+                    activeImport.current = null;
+                    setModal({ type: "json" });
+                  }}
                 >
                   <Icon name="code" size={15} /> Source
                 </button>

@@ -20,6 +20,10 @@ use rusqlite::Connection;
 use serde_json::Value;
 use tokio::sync::RwLock;
 
+mod approval_rows;
+#[doc(hidden)]
+pub use approval_rows::ApprovalRowWriter;
+
 /// Scope of a label set.
 ///
 /// Mob scope holds labels keyed by `mob_id`; run scope holds labels keyed by
@@ -1329,6 +1333,13 @@ pub trait PersistentMetadataStore: Send + Sync {
         None
     }
 
+    /// Optional incremental projection of the approval document for
+    /// stores that can atomically replace its head and changed rows.
+    #[doc(hidden)]
+    fn approval_row_writer(self: Arc<Self>) -> Option<ApprovalRowWriter> {
+        None
+    }
+
     /// The realm document `key`, `None` when the realm holds none.
     async fn realm_document(&self, _key: &str) -> Result<Option<String>, MetadataStoreError> {
         Ok(None)
@@ -1960,6 +1971,10 @@ impl SqliteMetadataStore {
 
 #[async_trait]
 impl PersistentMetadataStore for SqliteMetadataStore {
+    fn approval_row_writer(self: Arc<Self>) -> Option<ApprovalRowWriter> {
+        Some(ApprovalRowWriter(self))
+    }
+
     async fn bind_decision_event(
         &self,
         mob_id: &str,
@@ -2487,6 +2502,9 @@ impl PersistentMetadataStore for SqliteMetadataStore {
     }
 
     async fn realm_document(&self, key: &str) -> Result<Option<String>, MetadataStoreError> {
+        if key == crate::gating_persistence::GATING_STATE_DOCUMENT {
+            return approval_rows::document(self);
+        }
         self.identity_record_row(REALM_DOCUMENT_MOB_ID, &realm_document_row_key(key))
     }
 
@@ -2495,6 +2513,10 @@ impl PersistentMetadataStore for SqliteMetadataStore {
         key: &str,
         document: Option<&str>,
     ) -> Result<(), MetadataStoreError> {
+        if key == crate::gating_persistence::GATING_STATE_DOCUMENT {
+            return approval_rows::replace(self, approval_rows::Expected::Any, document)
+                .map(|_| ());
+        }
         let row_key = realm_document_row_key(key);
         let Some(document) = document else {
             let _fence = self.operation_fence()?;
@@ -2515,6 +2537,17 @@ impl PersistentMetadataStore for SqliteMetadataStore {
         expected: Option<std::sync::Arc<str>>,
         replacement: std::sync::Arc<str>,
     ) -> Result<bool, MetadataStoreError> {
+        if key == crate::gating_persistence::GATING_STATE_DOCUMENT {
+            return tokio::task::spawn_blocking(move || {
+                approval_rows::replace(
+                    &self,
+                    approval_rows::Expected::Exact(expected.as_deref()),
+                    Some(&replacement),
+                )
+            })
+            .await
+            .map_err(|err| MetadataStoreError::Io(format!("approval writer stopped: {err}")))?;
+        }
         let row_key = realm_document_row_key(key);
         // The fence and the SQLite busy timeout can both block. Keep
         // them on the blocking pool, outside the module owner.

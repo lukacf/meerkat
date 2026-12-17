@@ -229,6 +229,13 @@ runtime that keeps its gating state across restarts an observer is told of an
 end once the state that records it is written, in the order the ends were
 decided, and not inside the call that ended the gate.
 
+Read a stored approval snapshot with
+`PersistentMetadataStore::realm_document("gating/state")`. In SQLite the
+logical document spans multiple private rows. The store reads them at
+one committed version and returns the same JSON as a document backend.
+For a database backup, use a consistent SQLite backup of the entire file.
+Copying one physical metadata row leaves out the approvals and audit.
+
 A durable custom metadata store must provide an atomic
 `PersistentMetadataStore::compare_exchange_realm_document` for approvals.
 The default refuses replacement. Let the runtime produce

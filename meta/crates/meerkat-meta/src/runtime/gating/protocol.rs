@@ -3,6 +3,7 @@
 //! evidence together. The bounded audit is only consulted on v1/v2 import.
 
 mod encoding;
+pub(crate) mod rows;
 pub(crate) use encoding::Encoder;
 
 use super::machine::*;
@@ -125,6 +126,15 @@ fn request_digest(
 }
 
 impl Chain {
+    fn recent(&self) -> bool {
+        self.end.is_some()
+            && !self.promotion
+            && !self
+                .publication
+                .as_ref()
+                .is_some_and(Publication::unfinished)
+    }
+
     fn outcome(&self) -> GatingOutcome {
         match self.end {
             None => GatingOutcome::PendingApproval,
@@ -280,6 +290,7 @@ pub(crate) struct Ledger {
 /// All indexes are rebuilt once before a restored owner becomes visible.
 #[derive(Default, Debug)]
 pub(crate) struct Book {
+    edits: rows::Edits,
     ledger: Ledger,
     by_hop: BTreeMap<String, String>,
     deadlines: BTreeSet<(u64, String)>,
@@ -347,6 +358,7 @@ impl Book {
             if expected == chain.promotion {
                 continue;
             }
+            self.edits.changed(&action);
             if expected {
                 self.promotions += 1;
                 self.ledger.recent.retain(|id| id != &action);
@@ -433,6 +445,7 @@ impl Book {
     }
 
     fn insert_payload(&mut self, entry: GatingPendingEntry) {
+        self.edits.appended(&entry.action_id);
         let id = entry.pending_id.clone();
         self.deadlines.insert((entry.deadline_at_ms, id.clone()));
         self.order.push(id.clone());
@@ -585,6 +598,7 @@ impl Book {
             .remove(&(entry.deadline_at_ms, id.to_owned()));
         self.pending.remove(id);
         self.order.retain(|candidate| candidate != id);
+        self.edits.changed(&action);
         chain.end = end;
         if let Change::Superseded(next) = &change {
             self.insert_payload((**next).clone());
@@ -600,11 +614,13 @@ impl Book {
     }
 
     fn retain_recent(&mut self, action: String) {
+        self.edits.appended(&action);
         self.ledger.recent.push_back(action);
         if self.ledger.recent.len() > CLOSED_LIMIT
             && let Some(old) = self.ledger.recent.pop_front()
             && let Some(expired) = self.ledger.chains.remove(&old)
         {
+            self.edits.removed(&old);
             for id in expired.hops {
                 self.by_hop.remove(&id);
             }
@@ -619,6 +635,7 @@ impl Book {
         let Some(chain) = self.ledger.chains.get_mut(action) else {
             return false;
         };
+        self.edits.changed(action);
         let effect = chain.notice_step(
             NoticeInput::Commit {
                 pending: id.to_owned(),
@@ -663,6 +680,7 @@ impl Book {
             Err(_) => NoticeInput::NoEntry { pending },
         };
         let chain = self.ledger.chains.get_mut(action)?;
+        self.edits.changed(action);
         let disposition = match chain.notice_step(input, delivery.clone())? {
             NoticeEffect::Accepted => {
                 if let Some(entry) = self.pending.get_mut(id) {
@@ -697,6 +715,7 @@ impl Book {
         {
             return false;
         }
+        self.edits.changed(action);
         chain.promotion = false;
         self.promotions -= 1;
         if !chain
@@ -938,7 +957,7 @@ impl Book {
                 .publication
                 .as_ref()
                 .is_some_and(Publication::unfinished);
-            if recent.contains(action) != (chain.end.is_some() && !chain.promotion && !unfinished) {
+            if recent.contains(action) != chain.recent() {
                 return Err(InvalidSnapshot("inconsistent approval retention"));
             }
             if unfinished != chain.context.is_some()
@@ -1017,6 +1036,7 @@ impl Book {
             self.deadlines
                 .remove(&(entry.deadline_at_ms, id.to_owned()));
             entry.deadline_at_ms = deadline;
+            self.edits.changed(&entry.action_id);
             if let Some(chain) = self.ledger.chains.get_mut(&entry.action_id) {
                 chain.deadline_ms = deadline;
                 chain.request_digest =

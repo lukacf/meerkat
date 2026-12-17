@@ -91,8 +91,8 @@ pub(crate) use console_ingress::{
 };
 pub use event_transport::normalize_event_line;
 pub(crate) use gating::{
-    APPROVAL_NOTIFICATION_KIND, GATING_REQUEST_MOB_KEY, GatingRequestMob, GatingSnapshotEncoder,
-    MEMORY_CONFLICT_LOOKUP_FAILED_EVENT, gating_row_is_an_evaluations,
+    APPROVAL_NOTIFICATION_KIND, GATING_REQUEST_MOB_KEY, GatingDelta, GatingRequestMob,
+    GatingSnapshotEncoder, MEMORY_CONFLICT_LOOKUP_FAILED_EVENT, gating_row_is_an_evaluations,
     is_legacy_sequential_pending_id,
 };
 pub(crate) use memory::staged_ledger_path;
@@ -1360,22 +1360,17 @@ pub(crate) enum GatingRequestStanding {
     Ended {
         /// Typed resolution. Legacy evidence is classified at import.
         notice: GatingResolutionNotice,
-        /// For an approval, what the audit shows of who made it; `None` for
-        /// any other end.
+        /// Evidence of who made an approval. Other outcomes carry `None`.
         approval: Option<GatingRecordedApproval>,
     },
     /// No request or retained resolution under this ID.
     NotKnown,
 }
 
-/// What the gating audit shows of who approved a request, against the
-/// approver the request named when it was raised. The owner refuses a
-/// decision made as another approver than the one a request names, and a
-/// decision that names nobody, and records the approver of each decision,
-/// so the audit it writes shows [`Self::AsRequested`]. An earlier
-/// release's owner took a host decision under an empty approver id, which
-/// reads as [`Self::ApproverNotOnRecord`]. A component that applies an
-/// approval it did not hear, from the audit alone, checks this first.
+/// Evidence that a decision came from the requested approver. The
+/// current owner enforces that rule on the live hop and records
+/// [`Self::AsRequested`]. A v1 or v2 import classifies surviving audit
+/// evidence once, including incomplete records from older hosts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum GatingRecordedApproval {
     /// The row of the approval names who made it, and the request named

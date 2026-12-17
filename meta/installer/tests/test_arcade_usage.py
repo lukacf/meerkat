@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -92,3 +93,95 @@ def test_new_tied_counts_supersede_the_earlier_selection(publisher, tmp_path):
     result = json.loads(path.read_bytes())
     assert result["as_of_unix"] == 1235 and result["data"]["selected"] is None
     assert "source_html" not in path.read_text()
+
+
+@pytest.fixture
+def kiosk(publisher, monkeypatch):
+    usage, _, builds = publisher
+    monkeypatch.setitem(sys.modules, "arcade_usage", usage)
+    spec = importlib.util.spec_from_file_location("arcade", STUDIO / "arcade.py")
+    arcade = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(arcade)
+    files = []
+    for slug, path in builds:
+        pin = hashlib.sha256(path.read_bytes()).hexdigest()
+        files.append((slug, path.rename(path.with_name(pin + ".html"))))
+    return arcade, files
+
+
+def test_arcade_follows_player_choices_without_recording_players(kiosk, tmp_path, monkeypatch):
+    arcade, builds = kiosk
+    monkeypatch.setattr(arcade.time, "time", lambda: 1234)
+    screen = arcade.Arcade(tmp_path, builds)
+    path = tmp_path / "usage.json"
+    assert not path.exists()
+    first = dict(game="seeds", action="visit", next=screen.next)
+    content = builds[0][1].read_text()
+    builds[0][1].write_text("replaced after startup")
+    assert screen.choose(first)["html"] == content
+    for invalid in (first, dict(game="moon", action="replay", next=screen.next),
+                    dict(first, next=screen.next, player="id")):
+        with pytest.raises(ValueError):
+            screen.choose(invalid)
+    replay = dict(game="seeds", action="replay", next=screen.next)
+    assert screen.choose(replay)["html"] == content
+    with pytest.raises(ValueError):
+        screen.choose(dict(replay, next=screen.next))
+    report = json.loads(path.read_bytes())
+    assert report["as_of_unix"] == 1234
+    assert report["data"]["selected"]["source_html"] == content
+    assert report["data"]["games"][0] == dict(game="seeds", content_sha256=builds[0][1].stem,
+                                              visits=1, replays=1)
+    screen.choose(dict(game="moon", action="visit", next=screen.next))
+    assert json.loads(path.read_bytes())["data"]["selected"] is None
+    with pytest.raises(ValueError, match="filename"):
+        arcade.Arcade(tmp_path, builds)
+    builds[0][1].write_text(content)
+    before = path.read_bytes()
+    monkeypatch.setattr(arcade.time, "time", lambda: 2000)
+    reopened = arcade.Arcade(tmp_path, builds)
+    assert path.read_bytes() == before
+    assert reopened.counts == {"seeds": (1, 1), "moon": (1, 0)}
+    reopened.choose(dict(game="moon", action="visit", next=reopened.next))
+    assert json.loads(path.read_bytes())["data"]["selected"]["game"] == "moon"
+    with pytest.raises(ValueError, match="changed"):
+        screen.choose(dict(game="seeds", action="visit", next=screen.next))
+    assert json.loads(path.read_bytes())["data"]["selected"]["game"] == "moon"
+
+
+def test_only_one_request_advances_a_turn(kiosk, tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    arcade, builds = kiosk
+    screen = arcade.Arcade(tmp_path, builds)
+    visit = dict(game="moon", action="visit", next=screen.next)
+
+    def attempt(_):
+        try:
+            screen.choose(visit)
+            return True
+        except ValueError:
+            return False
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        assert sum(workers.map(attempt, range(8))) == 1
+    assert arcade.Arcade(tmp_path, builds).counts["moon"] == (1, 0)
+
+
+def test_arcade_refuses_to_mix_lineups_and_analytics_sources(kiosk, tmp_path):
+    arcade, builds = kiosk
+    screen = arcade.Arcade(tmp_path, builds)
+    screen.choose(dict(game="moon", action="visit", next=screen.next))
+    with pytest.raises(ValueError, match="hyphen"):
+        arcade.Arcade(tmp_path, [("moon-", builds[0][1]), builds[1]])
+    with pytest.raises(ValueError, match="Resume"):
+        arcade.Arcade(tmp_path, [("other", builds[0][1]), builds[1]])
+    path = tmp_path / "usage.json"
+    original = path.read_bytes()
+    report = json.loads(original)
+    del report["data"]["collection"]
+    with pytest.raises(ValueError, match="separate report directories"):
+        arcade.usage.publish(tmp_path, dict(report, as_of_unix=report["as_of_unix"] + 1))
+    assert path.read_bytes() == original
+    path.write_bytes(arcade.usage.encode(report))
+    with pytest.raises(ValueError, match="Resume"):
+        arcade.Arcade(tmp_path, builds)

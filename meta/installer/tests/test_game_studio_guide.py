@@ -43,6 +43,7 @@ class StudioGuide:
         assert "private_replay.source_html" in prompt and "Ask before including this option" in prompt
         assert "/report during startup setup" in prompt
         assert "analytics.read on" in prompt and "arcade-usage for game-improvement" in prompt
+        assert "Players choose freely" in prompt and "balanced A/B comparison" in prompt
         assert "Keep public upload" in prompt
         current = guide_context["current_user_message"]
         source = current["id"]

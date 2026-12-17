@@ -20,6 +20,7 @@ import time
 
 SCOPE = dict(operation="analytics.read", resource="arcade-usage", purpose="game-improvement")
 LIMIT = 64 * 1024
+NO_SNAPSHOT = object()
 HEADER = ["as_of_unix", "game", "content_sha256", "visits", "replays"]
 
 
@@ -43,6 +44,11 @@ def prepare(csv_file, builds, now):
     rows = csv.reader(io.StringIO(bounded(csv_file).decode("utf-8"), newline=""), strict=True)
     if next(rows, None) != HEADER:
         raise ValueError("Expected exactly " + ",".join(HEADER))
+    return prepare_rows(rows, builds, now, read=bounded)
+
+
+def prepare_rows(rows, builds, now, *, read=bytes):
+    """Validate and rank against the same immutable bytes the player saw."""
     games = {}
     fingerprints = set()
     as_of = None
@@ -71,8 +77,8 @@ def prepare(csv_file, builds, now):
     # Do not expose either source when there is no unique choice.
     leader = first["visits"] > 0 and (len(ranked) == 1 or first["visits"] > ranked[1]["visits"])
     selected = None
-    for game, path in builds:
-        content = bounded(path)
+    for game, source in builds:
+        content = read(source)
         pin = hashlib.sha256(content).hexdigest()
         if pin != games[game]["content_sha256"]:
             raise ValueError("Usage must refer to the exact approved build for each title.")
@@ -92,21 +98,34 @@ def encode(report):
     return json.dumps(report, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
-def publish(directory, report):
+def private_directory(directory):
     directory = directory.resolve(strict=True)
     info = directory.stat()
     if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
         raise ValueError("Use your own private directory with mode 0700.")
+    return directory
+
+
+def publish(directory, report, *, expected=NO_SNAPSHOT):
+    """Only a live collector replacing its exact snapshot can extend the same second."""
+    directory = private_directory(directory)
     path = directory / "usage.json"
     descriptor = os.open(directory, os.O_DIRECTORY | os.O_RDONLY)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX)
-        if path.is_symlink() or path.exists():
-            previous = json.loads(bounded(path))
+        current = bounded(path) if path.is_symlink() or path.exists() else None
+        if expected is not NO_SNAPSHOT and current != expected:
+            raise ValueError("The report changed. Stop and check the current publisher.")
+        if current is not None:
+            previous = json.loads(current)
             if not isinstance(previous, dict) or any(previous.get(k) != v for k, v in SCOPE.items()):
                 raise ValueError("The destination holds an unrelated report.")
+            data = previous.get("data")
+            if not isinstance(data, dict) or data.get("collection") != report["data"].get("collection"):
+                raise ValueError("Use separate report directories for different collections.")
             stamp = previous.get("as_of_unix")
-            if type(stamp) is not int or stamp >= report["as_of_unix"]:
+            if (type(stamp) is not int or stamp > report["as_of_unix"]
+                    or (stamp == report["as_of_unix"] and expected is NO_SNAPSHOT)):
                 raise ValueError("The destination already has this or a newer report.")
         with tempfile.NamedTemporaryFile(dir=directory, delete=False) as pending:
             try:

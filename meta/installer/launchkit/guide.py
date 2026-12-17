@@ -587,9 +587,14 @@ run should request current evidence and report a gap if unavailable.
 For a studio with aggregate usage, distinguish creating a new game from
 improving an existing one. Ask how to measure popularity and identify
 the exact version. The live-arcade example uses analytics.read on
-arcade-usage for game-improvement. Its operator supplies comparable
-visit counts and the matching reviewed source. No player tracking or
-hosting is included. Do not infer retention or a causal win from visits.
+arcade-usage for game-improvement. Offer a choice of existing aggregate
+analytics or a private arcade on one supervised Unix computer. With the
+arcade, the operator runs the separate example arcade.py with reviewed
+builds. Players choose freely. Each accepted launch and its first Replay
+update the totals and the report includes the unique leader's exact source.
+A tie has no selection. This is separate from a balanced A/B comparison.
+Keep the public service and its deployment explicit if requested. Never
+infer retention or a causal win from visits.
 For a private single-file HTML release with individual review, the producer
 may request build.publish with effect "write" and review "operator". Keep
 the producer's other tools off and make other profiles read-only. The portable

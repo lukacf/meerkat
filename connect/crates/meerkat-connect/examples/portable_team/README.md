@@ -1311,8 +1311,12 @@ The first exercise replaces an idea poll, rejects an expired one and
 recovers after restart. The second exports the Live arcade Blueprint,
 delivers two private games and changes their visit ranking while the
 team is running. Scripted loopback models exercise the tool calls and
-workflow transfers. The input counts are invented. On Linux, set
-`CONNECT_LIVE_STUDIO_SERVICE=1` for the second exercise to schedule an
+workflow transfers. By default the second exercise imports invented CSV
+counts. With the private playtest browser prerequisites, set
+`CONNECT_PLAYER_ARCADE=1` to have Chromium choose the delivered games
+on the private arcade instead. It plays both games, checks the tie
+between leaders, replays twice per visit and restarts the arcade between
+batches. On Linux, add `CONNECT_LIVE_STUDIO_SERVICE=1` to schedule an
 improvement at a real UTC minute. It switches the ranking after startup,
 checks the new proposal on restart and verifies no unattended delivery.
 

@@ -3,6 +3,7 @@ import hashlib
 import http.server
 import json
 import os
+import select
 import signal
 from pathlib import Path
 import subprocess
@@ -85,7 +86,35 @@ def exercise(binary, root, model):
         # same two agents are still running. Read only this call's output.
         epoch = int(time.time()) - 10
 
+        players = os.getenv("CONNECT_PLAYER_ARCADE") == "1"
+
+        def play(winner, visits):
+            launch = [sys.executable, "-B", STUDIO / "arcade.py", reports]
+            for name, path in files.items():
+                assert path.read_bytes() == GAMES[name].encode()
+                launch.extend(["--build", name, path])
+            with subprocess.Popen(launch, cwd=root, env=operator_environment(root),
+                                  stdout=subprocess.PIPE, text=True) as kiosk:
+                try:
+                    assert select.select([kiosk.stdout], [], [], 10)[0], "Arcade failed to open"
+                    address = kiosk.stdout.readline().strip()
+                    assert address.startswith("http://127.0.0.1:")
+                    data = dict(address=address, feed=str(feed), game=winner, visits=visits)
+                    subprocess.run(["node", Path(__file__).with_name("arcade_browser.mjs").resolve()],
+                                   input=json.dumps(data), text=True, check=True, timeout=40)
+                finally:
+                    kiosk.terminate()
+                    kiosk.wait(timeout=10)
+
         def refresh(winner, counts, timestamp):
+            if players:
+                play(winner, 1 if counts == (1, 0) else 2)
+                report = json.loads(feed.read_bytes())
+                data = report["data"]
+                assert data["selected"]["source_html"] == GAMES[winner]
+                assert {row["game"]: (row["visits"], row["replays"]) for row in data["games"]} == {
+                    game: (count, count) for game, count in zip(files, counts, strict=True)}
+                return report
             epoch = timestamp
             csv = root / "visits.csv"
             rows = ["as_of_unix,game,content_sha256,visits,replays"]
@@ -115,7 +144,8 @@ def exercise(binary, root, model):
             model.replies[index + 2] = "Check that the new hint helps the first tap."
             return index
 
-        for offset, (winner, counts) in enumerate([("moon", (370, 90)), ("garden", (78, 349))]):
+        rounds = [("moon", (1, 0)), ("garden", (1, 2))] if players else [("moon", (370, 90)), ("garden", (78, 349))]
+        for offset, (winner, counts) in enumerate(rounds):
             report = refresh(winner, counts, epoch + offset)
             index = next_revision(report, "Tap one answer to check it.")
             improved = completed(command, command("/run improve"), "improve")
@@ -153,7 +183,7 @@ def exercise(binary, root, model):
         model.proceed = threading.Event()
         with service([binary, "serve", profile, digest(profile.read_bytes())], root, model) as host:
             # Change the ranking *after* the service is ready.
-            report = refresh("moon", (400, 240), int(time.time()))
+            report = refresh("moon", (3, 2) if players else (400, 240), int(time.time()))
             hint = "Find the moon parcel."
             index = next_revision(report, hint)
             assert time.time() < due and index == 10

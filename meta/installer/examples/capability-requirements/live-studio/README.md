@@ -5,8 +5,9 @@ new game. **Improve** asks the producer to revise the most visited game
 from a fresh analytics report. A playtester reviews the proposed source
 in both workflows. Each delivery needs separate operator approval.
 
-The studio runs privately. Supply aggregate counts from your own analytics.
-There is no player tracking, external deployment or automatic publishing.
+The studio runs privately. Let people choose games on one supervised
+computer or use aggregate counts from your own analytics. The example
+keeps no player identities and makes no public or automatic deliveries.
 The producer's model can see all approved reports and the source of each
 selected game. Check your data sharing rules before using this example.
 
@@ -44,8 +45,47 @@ portable_team open live.team.json
 
 Choose two builds that you may share with the producer's model. In another
 terminal, set `A` and `B` to their exact paths. Use the same `studio` and
-`reports` paths as above. Prepare a UTF-8 CSV with this header and one row
-per game. The rows below show the field order with placeholder values.
+`reports` paths as above. Choose one source per report directory.
+
+### Let players choose
+
+Inspect the HTML and approve each game for local execution. Start with the
+original files from `/publish`, with their SHA-256 filenames intact. Run
+on a trusted, single-user computer in a disposable environment. Only let
+people you trust use this computer and choose games. The browser frame
+limits what a game can do. It cannot isolate untrusted code from the OS.
+
+```sh
+python "$studio/arcade.py" "$reports" --build moon-post "$A" --build sun-garden "$B"
+```
+
+Open the printed address in one tab on that computer. The server only
+listens on loopback. Keep the address private. Pick a game, try **Replay**
+and use **All games** to choose again. Ask the producer to improve a game
+with `/run improve` once one game leads. The report updates automatically
+while the colony runs. No CSV or browser automation is needed.
+
+- Choose 2 to 16 different builds. The arcade keeps a snapshot of their
+  bytes. Each game needs a distinct lowercase name with optional digits
+  and single hyphens between words, up to 48 characters.
+- The arcade counts accepted launches, even if the browser then fails to
+  display the game. The first accepted **Replay** per launch counts once.
+  Additional replays start the game over locally. Counts describe choices
+  on this screen. Layout and repeated visits by one person can affect them.
+- The report holds cumulative totals for this lineup. A tie removes the
+  selected source. The timestamp reflects the last counted action. Several
+  actions in a second can share a timestamp. Reload the full report on
+  each read. Opening the arcade never makes old data appear fresh.
+- Press Ctrl+C to stop. The same command resumes the totals, with no
+  game in progress. For a new period or lineup, stop the arcade and move
+  `usage.json` to private storage outside the directory before restarting.
+  An existing approval covers future reports at this path. Only supply
+  games you have approved for that same producer.
+
+### Use an existing analytics export
+
+Prepare a UTF-8 CSV with this header and one row per game. The rows below
+show the field order with placeholder values.
 
 ```csv
 as_of_unix,game,content_sha256,visits,replays

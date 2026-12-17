@@ -22,7 +22,9 @@ and sign in through the host browser. You can also
 and keep the same conversation. Let a selected member
 [find a hosted recipe](crates/meerkat-connect/examples/portable_team/README.md#find-a-hosted-recipe)
 and propose it in a reply. The operator can review the endpoint and
-restrict the read to one exact set of public arguments.
+restrict the read to one exact set of public arguments. The
+[guided setup](crates/meerkat-connect/examples/portable_team/README.md#prepare-a-missing-read-with-guided-setup)
+can create the destination file from that team's missing reads.
 This development path covers read-only teams. The published
 0.9.16 packages below use the original setup workflow.
 

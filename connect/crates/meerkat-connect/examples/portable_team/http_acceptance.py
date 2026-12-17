@@ -66,9 +66,12 @@ visit(callback)
                     purpose="decision-context")
     target = dict(kind="mcp_server", server="launch-documents", tools=["launch_decision"])
 
-    def checked(destination, *additions, configured=True):
-        args = [binary, "--team", TEAM, "--approved-sha256", PIN, "--project", doc["project"],
+    def command(destination):
+        return [binary, "--team", TEAM, "--approved-sha256", PIN, "--project", doc["project"],
                 "--destination", destination, "--meerkat-config", config]
+
+    def checked(destination, *additions, configured=True, draft_report=None):
+        args = command(destination)
         digest = hashlib.sha256(destination.read_bytes()).hexdigest()
         pins = ["--destination-sha256", digest]
         digests = []
@@ -80,6 +83,8 @@ visit(callback)
         output = subprocess.check_output([*args, "--check"], env=env, cwd=root, timeout=15, text=True)
         assert endpoint not in output and account not in output and other_account not in output
         report = json.loads(output)
+        if draft_report is not None:
+            assert report == draft_report
         assert report["destination_sha256"] == digest
         assert report["add_reads_sha256"] == digests
         assert report["startup_reads"] == [{
@@ -115,14 +120,44 @@ visit(callback)
     base = HERE / "launch-brief.discovery.json"
     # Verify the shipped example against the compiled inventory offline.
     candidates = json.loads(subprocess.check_output([binary, "hosted-reads"], env=env, cwd=root, timeout=15))
-    selected, = [entry for entry in candidates if entry["hosted"] == read["hosted"]]
-    preview = subprocess.check_output([binary, "--team", TEAM, "--approved-sha256", PIN,
-        "--project", doc["project"], "--destination", base, "--add-reads", example, "--check"],
-        env=env, cwd=root, timeout=15, text=True)
-    assert read["account"] not in preview
-    assert json.loads(preview)["hosted_discovery"] == [MEMBER]
-    assert json.loads(preview)["hosted_recipes"] == [dict(selected, identity=MEMBER, tool=read["tool"])]
-    assert json.loads(preview)["optional_reads"] == [dict(decision, target=target, public_arguments=arguments)]
+    (index, selected), = [(i, entry) for i, entry in enumerate(candidates, 1)
+                          if entry["hosted"] == read["hosted"]]
+
+    def draft(path, route, *, cancel=False):
+        source = [str(index)] if "hosted" in route else ["url", route["url"]]
+        lines = ["1", *source, route["tool"], route["server"], route["raw_operation"],
+                 json.dumps(route["public_arguments"]), route["account"],
+                 "cancel" if cancel else route["tool"]]
+        existing = path.read_bytes() if path.exists() else None
+        result = subprocess.run([*command(base), "--check", "--draft-read", path],
+                                env=env, cwd=root, timeout=15, capture_output=True,
+                                text=True, input="\n".join(lines) + "\n")
+        output = result.stdout + result.stderr
+        assert endpoint not in output and route["account"] not in output
+        if existing is not None:
+            assert result.returncode != 0 and path.read_bytes() == existing
+            return
+        if cancel:
+            assert not path.exists() and not result.stdout
+            return
+        assert result.returncode == 0, result.stderr
+        assert result.stderr.strip(), "expected operator prompts on stderr"
+        assert path.is_file() and path.stat().st_mode & 0o777 == 0o600
+        data = path.read_bytes()
+        assert json.loads(data) == dict(project=doc["project"], http_reads=[route])
+        report = json.loads(result.stdout)
+        assert report["add_reads_sha256"] == [hashlib.sha256(data).hexdigest()]
+        return report
+
+    hosted = root / "github.json"
+    preview = draft(hosted, read)
+    assert json.loads(hosted.read_bytes()) == json.loads(example.read_bytes())
+    assert preview == json.loads(subprocess.check_output(
+        [*command(base), "--add-reads", hosted, "--check"], env=env, cwd=root, timeout=15))
+    assert preview["hosted_discovery"] == [MEMBER]
+    assert preview["hosted_recipes"] == [dict(selected, identity=MEMBER, tool=read["tool"])]
+    assert preview["optional_reads"] == [dict(decision, target=target, public_arguments=arguments)]
+    draft(hosted, doc["http_reads"][0])  # A different draft cannot overwrite the first.
     assert not (root / "state").exists() and not model.calls
     initial = checked(base, configured=False)
     assert ASK in chat(initial, "What do you need?", "/quit")
@@ -133,9 +168,11 @@ visit(callback)
     assert "launch_decision" not in json.dumps(request) and "example-org" not in json.dumps(request)
 
     addition = root / "documents.json"
-    routes = dict(project=doc["project"], http_reads=doc["http_reads"])
-    addition.write_text(json.dumps(routes))
-    cmd = checked(base, addition)
+    draft(addition, doc["http_reads"][0], cancel=True)
+    report = draft(addition, doc["http_reads"][0])
+    original_bytes = addition.read_bytes()
+    routes = json.loads(original_bytes)
+    cmd = checked(base, addition, draft_report=report)
     rejected(cmd, "--apply-reads-at 1")
     rejected([*cmd, "--apply-reads-at", "2"], "--apply-reads-at 1")
     first = chat([*cmd, "--apply-reads-at", "1"], "Can you read it after configuration?", "/account 1", "/reads", "/login 1", "/reads",
@@ -161,7 +198,7 @@ visit(callback)
     moved = dict(doc["http_reads"][0], public_arguments=dict(arguments, issue_number=43))
     addition.write_text(json.dumps(dict(routes, http_reads=[moved])))
     rejected(checked(base, addition), "previously pinned")
-    addition.write_text(json.dumps(routes))
+    addition.write_bytes(original_bytes)
     second = chat(cmd, "/account 1", "/reads", "Read it again.", "/revoke 1", "Check access.", "/quit")
     assert "Account authorized." in second and "Active direct grants   1" in second, second
     assert "Revoked grant" in second, second

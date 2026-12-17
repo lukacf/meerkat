@@ -80,7 +80,9 @@ or sign-in is available for it. Finish outstanding turns and enter `/quit`.
 
 Review [the decision](launch-brief.decision.json) and its exact scope.
 This file supplies the missing read. The same format can include a
-reviewed HTTP read as described below.
+reviewed HTTP read as described below. To make your own file, use
+[guided setup](#prepare-a-missing-read-with-guided-setup) and set
+`decision` to that file instead.
 
 ```sh
 decision="$sample/launch-brief.decision.json"
@@ -124,6 +126,57 @@ specified epoch. After an interruption, run the same command **without**
 If the previous definition still matches, review the displayed changes
 and epoch again before declaring them. A pinned file remains required
 even if startup fails. Stop and inspect any unrelated definition drift.
+
+## Prepare a missing read with guided setup
+
+Use the `run_launch_brief` function from the preceding section. Choose
+a new file in a private directory. The parent directory must already exist.
+
+```sh
+decision="$HOME/.local/state/launch-brief-decision.json"
+run_launch_brief --check --draft-read "$decision"
+```
+
+The command checks the team, base destination and any earlier additions
+you supply. Include those files in the same order as at startup. The
+command does not consult live state. It offers only the declared optional
+reads that are still missing from those inputs. The operator selects a
+row directly. Agent messages never serve as setup instructions.
+
+For the example, enter these lines at the prompts. The last line confirms
+the tool name after you have reviewed the scope.
+
+```text
+1
+text
+launch_decision
+Read the trail map launch decision
+Publish the trail map on Friday morning.
+launch_decision
+```
+
+For a remote service, select the number of a reviewed hosted recipe
+or type `url` and enter a direct endpoint. Supply the published tool name,
+a distinct server name, the read-only operation, the exact public argument
+object and the verified account subject ID. Check the service and scope as
+described below. Use `{}` for an operation with no arguments. Keep all
+passwords and tokens out of this process. Input can be visible in your terminal.
+
+A blank line cancels. The host checks the proposed file with the ordinary
+destination parser and Meta builder before asking for confirmation. It
+creates the file without replacing an existing path. Prompts go to
+standard error. Standard output contains the same JSON report you can
+reproduce with the following command.
+
+```sh
+run_launch_brief --check --add-reads "$decision"
+```
+
+Inspect the saved file privately, including any excerpt or direct URL and
+account ID omitted from the report. The last digest in `add_reads_sha256`
+belongs to the new file. Use the addition and declaration steps above
+only after review. Saving the file starts no team, contacts no service
+and issues no grant.
 
 ## Find a hosted recipe
 
@@ -372,8 +425,9 @@ profile and target directory.
 ```
 
 The scripted researcher lists candidates and reads a recipe by its
-returned digest. The test checks the sample addition offline, then uses
-a local HTTP fixture with the same public selectors. It checks login,
+returned digest. The test recreates the hosted example through the guided
+prompts offline, then prepares a local HTTP fixture with the same public
+selectors. It checks cancellation, overwrite refusal, login,
 a separate grant, same-session rebuild, two reads across process restarts,
 refusal to retarget the issue, isolation after changing the account,
 revocation and local sign-out. No third-party provider is contacted.

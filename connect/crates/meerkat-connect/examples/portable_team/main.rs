@@ -1,6 +1,7 @@
 //! Small trusted single-operator host. The operator owns stdin and the
 //! destination files. Never expose this stream to an agent or the network.
 mod additions;
+mod draft;
 mod http;
 mod operator;
 mod stdio;
@@ -51,6 +52,9 @@ struct Options {
     /// Print the startup reads and optional grant targets as JSON without starting Meta.
     #[arg(long, conflicts_with = "state_dir")]
     check: bool,
+    /// Guide a trusted operator through creating one missing optional read in a new file.
+    #[arg(long, requires = "check", value_name = "NEW_FILE")]
+    draft_read: Option<PathBuf>,
     /// Offer local operator commands instead of raw Meta JSON-RPC.
     #[arg(long, conflicts_with = "check")]
     interactive: bool,
@@ -247,12 +251,12 @@ async fn run(options: Options) -> Result<()> {
     {
         return Err("supply one --add-reads-sha256 per --add-reads file, in order".into());
     }
-    let additions = options
+    let mut additions = options
         .add_reads
         .iter()
         .map(fs::read)
         .collect::<std::io::Result<Vec<_>>>()?;
-    let digests: Vec<_> = additions
+    let mut digests: Vec<_> = additions
         .iter()
         .map(|bytes| ContentDigest::of_bytes(bytes))
         .collect();
@@ -261,22 +265,46 @@ async fn run(options: Options) -> Result<()> {
             return Err("additional reads differ from the reviewed SHA-256".into());
         }
     }
-    let records = catalog_with_additions(&team, project, destination.as_deref(), &additions)?;
     let config = options
         .meerkat_config
         .as_deref()
         .map(meerkat_mobkit::gateway_composition::load_gateway_host_config)
         .transpose()?
         .unwrap_or_default();
+    let catalog = |team, additions: &[Vec<u8>]| {
+        catalog_with_additions(team, project, destination.as_deref(), additions)
+    };
+    let mut records = catalog(&team, &additions)?;
+    // Only offer scopes that the host would report as unconfigured. Validate
+    // the proposed bytes through exactly the same path as an --add-reads file.
+    let check_reads = |sources: &Sources| {
+        http::Accounts::attach(
+            sources.host_reads(),
+            project,
+            &sources.routes,
+            None,
+            &config,
+        )
+        .map(|(reads, _)| reads)
+    };
+    if options.draft_read.is_some() {
+        if !options.check {
+            return Err("--draft-read requires --check".into());
+        }
+        let current =
+            PortableTeam::parse(project, &bytes)?.prepare_meta(Some(check_reads(&records)?))?;
+        let draft = draft::collect(
+            project,
+            &current.unconfigured_reads,
+            &mut std::io::stdin().lock(),
+        )?;
+        digests.push(ContentDigest::of_bytes(&draft));
+        additions.push(draft);
+        records = catalog(&team, &additions)?;
+    }
     // Validate all optional names and routes before creating any durable state.
     // The check uses a memory-only account service and starts no server.
-    let (reads, _) = http::Accounts::attach(
-        records.host_reads(),
-        project,
-        &records.routes,
-        None,
-        &config,
-    )?;
+    let reads = check_reads(&records)?;
     if options.check {
         let mut startup = Vec::new();
         for row in team
@@ -313,7 +341,15 @@ async fn run(options: Options) -> Result<()> {
             "startup_reads": startup,
             "optional_reads": prepared.optional_reads.iter().map(operator::report).collect::<Vec<_>>(),
         });
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        let report = serde_json::to_string_pretty(&report)?;
+        if let Some(path) = options.draft_read.as_deref() {
+            draft::save(
+                path,
+                additions.last().ok_or("missing draft")?,
+                &mut std::io::stdin().lock(),
+            )?;
+        }
+        println!("{report}");
         return Ok(());
     }
 
@@ -736,6 +772,7 @@ mod tests {
                 meerkat_config: None,
                 state_dir: Some(state.clone()),
                 check: false,
+                draft_read: None,
                 interactive: false,
             };
             assert!(run(options).await.unwrap_err().to_string().contains(reason));
@@ -761,6 +798,7 @@ mod tests {
             meerkat_config: None,
             state_dir: Some(state.clone()),
             check: false,
+            draft_read: None,
             interactive: false,
         };
         assert!(

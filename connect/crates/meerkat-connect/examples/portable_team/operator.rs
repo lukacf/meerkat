@@ -342,7 +342,7 @@ pub(super) fn run(
                 }
                 if !missing.is_empty() {
                     println!(
-                        "Review a destination file with --check --add-reads FILE before restarting. Setup grants no access."
+                        "Use --check --draft-read NEW_FILE to prepare a missing read or --check --add-reads FILE to review one. Setup grants no access."
                     );
                 } else if reads.is_empty() {
                     println!("This team has no optional reads.");

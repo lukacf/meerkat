@@ -268,9 +268,36 @@ def late_read(binary, root, config, env, server, with_history):
     if with_history:
         args += ["--destination", base, "--destination-sha256",
                  hashlib.sha256(base.read_bytes()).hexdigest()]
+        # Exercise the ordinary operator path with a generated excerpt.
+        # Keep the separate no-startup case on the hand-written fixture.
+        addition = root / "excerpt.json"
+        draft = [*args, "--check", "--draft-read", addition.name]
+        text = "Publish the trail map on Friday morning."
+        def prepare(lines, *, command=draft):
+            result = subprocess.run(command, cwd=root, env=env, input=lines,
+                                    text=True, capture_output=True, timeout=15)
+            assert text not in result.stdout + result.stderr
+            return result
+
+        lines = f"1\ntext\nlaunch_decision\nRead the launch decision\n{text}\nlaunch_decision"
+        for invalid in ["0\n", "2\n", lines, "\n",
+                        lines.replace("launch_decision", "launch_history") + "\n",
+                        '1\n1\nread_it\nserver\nread\n{"a":1,"a":2}\naccount\nread_it\n']:
+            rejected = prepare(invalid)
+            assert rejected.returncode and not rejected.stdout and not addition.exists()
+        created = prepare(lines + "\n")
+        assert created.returncode == 0, created.stderr
+        row, = json.loads(addition.read_bytes())["snapshots"]
+        assert row["data"] == {"text": text} and row["operator_reviewed"] is True
+        second = root / "second.json"
+        rejected = prepare(lines + "\n", command=[*args, "--check", "--add-reads", addition,
+                                                    "--draft-read", second])
+        assert rejected.returncode and "no unconfigured" in rejected.stderr and not second.exists()
     extra = ["--add-reads", addition]
     state = ["--state-dir", root / "late"]
     report = json.loads(subprocess.check_output([*args, *extra, "--check"], env=env, cwd=root, timeout=15))
+    if with_history:
+        assert json.loads(created.stdout) == report
     assert "Friday morning" not in json.dumps(report)
     target = checked_target(report, MEMBER, "documents.read", "project-documents", "decision-context")
     digest, = report["add_reads_sha256"]

@@ -488,7 +488,7 @@ impl GatingStatePersistence {
 
     /// Write the owner's state now, when it changed since the last write.
     /// A failed write is logged; the next change writes again. Answers
-    /// whether the store holds the owner's state as this call read it.
+    /// whether the store has committed through the revision this call read.
     ///
     /// After the last write of a runtime that shuts down
     /// ([`Self::persist_last`]) nothing is written: a state that changed
@@ -534,7 +534,22 @@ impl GatingStatePersistence {
     }
 
     async fn write(&self, owner: &tokio::sync::Mutex<MetaRuntimeHandle>, last: bool) -> bool {
-        let mut written = self.written.lock().await;
+        // A burst can queue many callers behind one store write. Bind
+        // each waiter to its own revision before joining the queue. Once a
+        // preceding write covers it, unrelated newer work belongs to its
+        // own waiters. Chasing the newest revision on every wake would
+        // serialize one whole snapshot per caller under sustained load.
+        // Shutdown always drains the latest state under the writer lock.
+        let (mut written, required) = match self.written.try_lock() {
+            Ok(written) => (written, None),
+            Err(_) if last => (self.written.lock().await, None),
+            Err(_) => {
+                let Some(through) = owner.lock().await.gating_commit_revision() else {
+                    return false;
+                };
+                (self.written.lock().await, Some(through))
+            }
+        };
         // Read and set under `written`, which serializes the writes: a
         // write is before the last one or after it.
         let after_the_last = if last {
@@ -548,7 +563,10 @@ impl GatingStatePersistence {
             let Some(revision) = gate.gating_commit_revision() else {
                 return false;
             };
-            if written.revision == Some(revision) {
+            if written
+                .revision
+                .is_some_and(|stored| stored >= required.unwrap_or(revision))
+            {
                 return true;
             }
             (gate.gating_state_snapshot(), revision)
@@ -673,5 +691,86 @@ impl GatingStatePersistence {
     pub(crate) fn fail_writes_for_test(&self, fail: bool) {
         self.fail_writes
             .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+#[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::runtime::{GatingEvaluateRequest, GatingRiskTier, SqliteMetadataStore};
+
+    #[tokio::test]
+    async fn queued_waiters_do_not_depend_on_a_later_unrelated_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let db: Arc<dyn PersistentMetadataStore> =
+            Arc::new(SqliteMetadataStore::open(dir.path().join("approvals.sqlite")).unwrap());
+        let mut gate = crate::start_meta_runtime(
+            crate::MetaConfig {
+                modules: vec![],
+                discovery: crate::DiscoverySpec {
+                    namespace: "approval-burst".into(),
+                    modules: vec![],
+                },
+                pre_spawn: vec![],
+            },
+            vec![],
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        let writer = GatingStatePersistence::restore(&db, &mut gate)
+            .await
+            .unwrap();
+        let hold = |owner: &mut MetaRuntimeHandle| {
+            owner
+                .evaluate_gating_action(GatingEvaluateRequest {
+                    action: "Deploy".into(),
+                    actor_id: "worker".into(),
+                    risk_tier: GatingRiskTier::R3,
+                    rationale: None,
+                    requested_approver: Some("person:owner".into()),
+                    approval_recipient: None,
+                    approval_channel: None,
+                    approval_timeout_ms: None,
+                    entity: None,
+                    topic: None,
+                })
+                .pending_id
+                .expect("held action")
+        };
+        let one = hold(&mut gate);
+        let owner = Arc::new(tokio::sync::Mutex::new(gate));
+        let blocked = writer.hold_writes_for_test().await;
+        let first = writer.write(&owner, false);
+        let second = writer.write(&owner, false);
+        tokio::pin!(first, second);
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        let two = hold(&mut *owner.lock().await);
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        drop(blocked);
+
+        // The first snapshot includes both admissions. Before the second
+        // task can resume, accept a third request and fail all new writes.
+        assert!(first.await);
+        let _third = hold(&mut *owner.lock().await);
+        writer.fail_writes_for_test(true);
+        assert!(second.await);
+        assert!(!writer.persist(&owner).await);
+        assert!(!writer.persist_last(&owner).await);
+        writer.fail_writes_for_test(false);
+        assert!(!writer.persist(&owner).await);
+        let stored = db
+            .realm_document(GATING_STATE_DOCUMENT)
+            .await
+            .unwrap()
+            .unwrap();
+        let restored: GatingStateSnapshot = serde_json::from_str(&stored).unwrap();
+        let ids: Vec<_> = restored
+            .pending
+            .into_iter()
+            .map(|row| row.pending_id)
+            .collect();
+        assert_eq!(ids, [one, two]);
     }
 }

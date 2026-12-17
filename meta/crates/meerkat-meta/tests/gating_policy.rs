@@ -205,7 +205,7 @@ async fn durable_gate_precedes_the_external_notice_and_a_late_answer_cannot_reop
     );
     // The host remains usable during the adapter call.
     tokio::time::timeout(
-        Duration::from_millis(1000),
+        Duration::from_secs(1),
         host.decide_gating_action(GatingDecideRequest {
             pending_id: id.clone(),
             approver_id: "reviewer".into(),

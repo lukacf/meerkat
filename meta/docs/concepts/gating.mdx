@@ -86,6 +86,10 @@ Check `retention` on `meta/gating/audit`.
 | `process` | Only this process holds the approval. A host using the synchronous runtime can export `gating_state_snapshot` and arrange its own persistence. |
 | `durable` | The realm keeps pending requests, their escalation chains, notification evidence, resolution records and the latest audit page. R3 acceptance, decisions and withdrawals wait for the write. R0–R2 audit writes can be combined in the background. |
 
+Concurrent requests can share a durable write. Each caller waits for a
+commit that covers its own change. A later write failure cannot undo an
+earlier commitment. Shutdown flushes the latest state.
+
 Use `persistent_state` on `rpc_gateway`, `persistent_sessions: true` on
 `meta_gateway`, or a durable host realm. Custom durable metadata stores
 must implement `compare_exchange_realm_document` atomically. A stale

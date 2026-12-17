@@ -21,8 +21,9 @@ use super::{
     },
     dsl::{
         dsl_approval_lifecycle_machine, dsl_auth_machine, dsl_detached_job_machine,
-        dsl_forked_participant_lifecycle_machine, dsl_host_store_writer_fence_machine,
-        dsl_meerkat_machine, dsl_mob_hosted_set_lifecycle_machine, dsl_mob_machine,
+        dsl_file_upload_lifecycle_machine, dsl_forked_participant_lifecycle_machine,
+        dsl_host_store_writer_fence_machine, dsl_meerkat_machine,
+        dsl_mob_hosted_set_lifecycle_machine, dsl_mob_machine,
         dsl_mob_store_restore_lifecycle_machine, dsl_occurrence_lifecycle_machine,
         dsl_runtime_delivery_machine, dsl_schedule_lifecycle_machine, dsl_session_document_machine,
         dsl_session_turn_admission_machine, dsl_temporary_council_lifecycle_machine,
@@ -4025,6 +4026,52 @@ pub fn canonical_machine_coverage_manifests() -> Vec<MachineCoverageManifest> {
                             "ClassifyTerminalityTerminalFailed",
                         ])
                         .effects(&["Blocked", "LinkValidated"]),
+                ),
+            ],
+        ),
+        machine_manifest_from_schema(
+            &dsl_file_upload_lifecycle_machine(),
+            &[machine_anchor(
+                "file_upload_lifecycle",
+                "FileUploadLifecycleMachine",
+                "crates/meerkat-files/src/lifecycle.rs",
+                "FileUploadLifecycleMachine owns one upload's phase. advance restores its persisted snapshot and applies exactly one typed storage event.",
+                CoverageClaims::none()
+                    .transitions(&[
+                        "BeginUpload", "ReplayReservationStaging", "ReplayReservationVerifying",
+                        "ReplayReservationCommitted", "ReplayReservationCancelled",
+                        "ReplayReservationExpired", "ReplayReservationDeleted",
+                        "AppendChunk", "RestartUpload", "BeginVerification", "ResumeVerification",
+                        "PublishRevision", "ReplayReceipt", "CancelStaging", "CancelVerifying",
+                        "ReplayCancellation", "RejectVerification", "ExpireStaging", "ExpireVerifying",
+                        "ExpireCommitted", "DeleteRevision",
+                    ])
+                    .effects(&["Applied", "Replayed"]),
+            )],
+            &[
+                scenario(
+                    "file_upload_publication",
+                    "A reserved upload accepts chunks and restart until verification freezes the bytes. A matching retry resumes verification or replays the committed revision.",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "BeginUpload", "AppendChunk", "RestartUpload", "BeginVerification",
+                            "ResumeVerification", "PublishRevision", "ReplayReceipt",
+                        ])
+                        .effects(&["Applied", "Replayed"]),
+                ),
+                scenario(
+                    "file_upload_cleanup",
+                    "Cancellation, failed verification, expiry and deletion close access. Replaying a reservation keeps the original identity in every recorded phase.",
+                    CoverageClaims::none()
+                        .transitions(&[
+                            "ReplayReservationStaging", "ReplayReservationVerifying",
+                            "ReplayReservationCommitted", "ReplayReservationCancelled",
+                            "ReplayReservationExpired", "ReplayReservationDeleted",
+                            "CancelStaging", "CancelVerifying", "ReplayCancellation",
+                            "RejectVerification", "ExpireStaging", "ExpireVerifying",
+                            "ExpireCommitted", "DeleteRevision",
+                        ])
+                        .effects(&["Applied", "Replayed"]),
                 ),
             ],
         ),

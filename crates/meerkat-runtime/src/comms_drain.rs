@@ -134,6 +134,7 @@ pub fn spawn_comms_drain(
                 return;
             }
         };
+        comms_runtime.set_peer_file_access(adapter.peer_file_access());
         if let Err(error) = async {
             adapter
                 .stage_local_endpoint_for_comms_runtime(&session_id, comms_runtime.as_ref())
@@ -919,6 +920,17 @@ pub fn spawn_comms_drain(
                                 &message_marks,
                             )
                             .await;
+                            if message_marks.files.is_some() {
+                                let parties = candidate.from_peer_id().zip(comms_runtime.peer_id())
+                                    .filter(|_| sender_authentication == meerkat_core::PeerIngressSenderAuthentication::InProcess);
+                                crate::peer_attachments::attach_file_notices(
+                                    adapter.peer_file_access().as_ref(),
+                                    parties,
+                                    &mut input,
+                                    &message_marks,
+                                )
+                                .await;
+                            }
                         }
                         let governed = governed_comms_origin(
                             &candidate,

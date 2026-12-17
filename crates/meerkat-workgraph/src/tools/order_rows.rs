@@ -675,6 +675,13 @@ fn every_field_of_every_input() -> Vec<(&'static str, BTreeSet<String>)> {
         (
             "workgraph_order_close",
             field_names(&WorkOrderCloseArgs {
+                file_result: Some(
+                    serde_json::from_value(json!({
+                        "file":{"realm":"demo","artifact_id":"report","revision":1},
+                        "evidence_id":"ev", "operation_id":"61bb1c49-a849-4b16-a7e8-e654fdb41d13"
+                    }))
+                    .expect("file result"),
+                ),
                 realm_id: realm.clone(),
                 namespace: namespace.clone(),
                 order_id: order_id.clone(),
@@ -812,6 +819,7 @@ fn no_order_tool_has_an_argument_for_the_acting_party() {
                 "answer",
                 "evidence_ids",
                 "expected_version",
+                "file_result",
                 "input_key",
                 "namespace",
                 "order_id",
@@ -1921,7 +1929,7 @@ async fn whatever_is_wrong_with_the_other_party_is_one_answer_byte_for_byte() {
     assert_eq!(
         one,
         WorkOrderToolError::Refused(WorkOrderRefusal::AuthorityNotLive)
-            .for_tool(WorkOrderToolContract::Offer)
+            .for_tool(WorkOrderToolContract::Offer, &json!({}))
             .to_transcript_content()
     );
     // The whole of it, pinned: the refusal, fixed offer guidance, its typed
@@ -3181,5 +3189,96 @@ async fn a_committed_write_whose_read_is_refused_or_fails_is_answered_its_receip
         json!({
             "outcome": "conflict", "input_key": "k-offer", "order_id": order, "step": "offer"
         })
+    );
+}
+
+#[tokio::test]
+async fn local_file_assignment_through_tools_needs_the_registered_result_and_current_evidence() {
+    struct Files;
+    impl crate::WorkOrderFileAuthority for Files {
+        fn commit_while_authorized(
+            &self,
+            order: &crate::WorkOrder,
+            commit: &mut dyn FnMut(),
+        ) -> crate::WorkOrderHoldAnswer {
+            if let Some(result) = order
+                .closure
+                .as_ref()
+                .and_then(|closure| closure.file_result.as_ref())
+                && result.file.artifact_id.as_str() != "registered"
+            {
+                return crate::WorkOrderHoldAnswer::NotCurrent;
+            }
+            commit();
+            crate::WorkOrderHoldAnswer::Held
+        }
+        fn may_disclose(
+            &self,
+            _: &WorkActor,
+            _: &crate::WorkOrder,
+            _: &meerkat_core::artifact::FileRevision,
+        ) -> bool {
+            true
+        }
+    }
+
+    let rig = Rig::new();
+    let service = rig.service_of(principal_actor("alice"));
+    assert!(
+        service
+            .install_order_file_authority(Arc::new(Files))
+            .is_ok()
+    );
+    let bob = WorkGraphToolSurface::new(service.clone().bound_to(principal_actor("bob")))
+        .with_order_tools();
+    let alice = WorkGraphToolSurface::new(service).with_order_tools();
+    let files = json!({
+        "inputs":[{"realm":"test","artifact_id":"statement","revision":2}],
+        "rights":["read","derive"], "purpose":"total", "expires_at_ms":4102444800000_u64,
+        "result_required":true,"grant_temporary":true,
+        "return_to":{"kind":"personal_agent","id":"alice","qualification":{"kind":"qualified","trust_domain_id":"test"}}
+    });
+    let (id, version) = committed(
+        &answer(
+            &alice,
+            "workgraph_order_offer",
+            json!({
+                "kind":"assign", "acceptor":local(&principal_key("bob")), "input_key":"assign",
+                "subject":{"proposed":{"title":"produce totals"}}, "terms":{"files":files},
+            }),
+        )
+        .await,
+    );
+    let accepted = answer(
+        &bob,
+        "workgraph_order_accept",
+        full(accept_args(&id, version, "take")),
+    )
+    .await;
+    assert_eq!(accepted["order"]["terms"]["files"], files);
+    let item_id = &accepted["receipt"]["item"]["item_id"];
+    let item = answer(&bob, "workgraph_get", json!({"id":item_id})).await;
+    answer(&bob, "workgraph_add_evidence", json!({
+        "id":item_id, "expected_revision":item["item"]["revision"], "evidence":{"kind":"report","id":"ev"}
+    })).await;
+    let mut close = json!({
+        "order_id":id,"expected_version":accepted["receipt"]["order_version"],
+        "outcome":"completed","input_key":"done","evidence_ids":["ev"],
+        "file_result":{"file":{"realm":"test","artifact_id":"unregistered","revision":1},
+            "evidence_id":"ev","operation_id":uuid::Uuid::new_v4()}
+    });
+    let denied = error(&bob, "workgraph_order_close", close.clone()).await;
+    assert_eq!(refusal_code(&denied), "authority_not_live");
+    assert!(
+        denied
+            .to_transcript_content()
+            .contains("exact result registration")
+    );
+    close["file_result"]["file"]["artifact_id"] = json!("registered");
+    committed(&answer(&bob, "workgraph_order_close", close.clone()).await);
+    let received = answer(&alice, "workgraph_order_get", json!({"order_id":id})).await;
+    assert_eq!(
+        received["order"]["closure"]["file_result"],
+        close["file_result"]
     );
 }

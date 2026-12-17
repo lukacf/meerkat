@@ -52,7 +52,7 @@ def test_portable_media_record(kind):
 
 
 def test_page_cursor_is_only_returned_candidate_and_unsupported_is_distinct():
-    m=api();page=m.interpret_poll_page((message(),{'update_id':44,'edited_message':{}}),'40')
+    m=api();page=m.interpret_poll_page((message(),{'update_id':44,'callback_query':{}}),'40')
     assert len(page.events)==1
     assert page.next_cursor=='45'
     assert page.ignored_updates==1
@@ -61,7 +61,7 @@ def test_page_cursor_is_only_returned_candidate_and_unsupported_is_distinct():
     assert empty.events==() and empty.next_cursor=='00040'
 
 
-@pytest.mark.parametrize('bad',[{'update_id':True},{'update_id':42,'message':{}}])
+@pytest.mark.parametrize('bad',[{'update_id':True},{'update_id':42,'message':{}},{'update_id':42,'edited_message':{}}])
 def test_complete_page_refuses_later_invalid_record(bad):
     with pytest.raises(api().TelegramAdapterError):
         api().interpret_poll_page((message(),bad),'40')

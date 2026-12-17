@@ -133,8 +133,10 @@ fn model_rejects_malformed_enum_payload_and_set_members() {
 
 #[test]
 fn all_other_canonical_owners_keep_implicit_model_defaults() {
-    // The scoped tool grant machine declares an explicit model only to
-    // require every arm in its CI run; it samples no named domain.
+    // The file upload machine declares an explicit model only to
+    // require every arm in its CI run. It samples no named domain.
+    // The scoped tool grant machine samples two run identities and also
+    // requires every arm in its CI run.
     // The durable decision machine declares an explicit model to give its
     // two key types two values each and to require every arm in its CI run.
     // The continuity witness machine does the same for its ledger identity
@@ -152,6 +154,7 @@ fn all_other_canonical_owners_keep_implicit_model_defaults() {
             "MeerkatMachine",
             "GrantAuthorityMachine",
             "ToolGrantLifecycleMachine",
+            "FileUploadLifecycleMachine",
             "DurableDecisionMachine",
             "WorkAttentionContinuityWitnessMachine",
             "WorkOrderLifecycleMachine",

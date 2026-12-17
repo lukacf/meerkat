@@ -5465,6 +5465,27 @@ async fn handle_unified_rpc_json_inner(
                 }),
             })
         }
+        // Host RPCs have no authenticated human file principal. A required
+        // attachment on any of these sends must not silently become a
+        // caption-only dispatch. Inline image content stays on its own path.
+        "meta/send_message"
+        | "meta/send"
+        | "meta/interact"
+        | "meta/dispatch"
+        | "meta/cross_mob/send"
+            if crate::http_console::misplaced_files(&request.params) =>
+        {
+            JsonRpcResponse {
+                jsonrpc: JSONRPC_VERSION.to_string(),
+                id: response_id,
+                result: None,
+                error: Some(JsonRpcError {
+                    code: -32602,
+                    message: crate::http_console::FILES_REQUIRE_AUTHENTICATED_SEND.into(),
+                    data: Some(serde_json::json!({"code": "unsupported"})),
+                }),
+            }
+        }
         "meta/send_message" => {
             // The method carries no urgent notice: one is refused before
             // anything else, so its content is never sent as ordinary work.

@@ -12,8 +12,10 @@ import json
 import math
 import re
 import secrets
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
+from http.client import HTTPException
 from pathlib import PurePosixPath
 from typing import Any, BinaryIO, Literal, Protocol, TypeVar
 from urllib.error import HTTPError
@@ -389,6 +391,40 @@ class TelegramBotApiTransport:
             raise ValueError("max_bytes must be a positive integer")
         normalized = self._provider_file_path(file_path)
         return await self._run_thread(self._download_file_sync, normalized, max_bytes)
+
+    async def stream_file(self, file_path: str, max_bytes: int) -> AsyncGenerator[bytes, None]:
+        """Stream one authorized download, bounding actual bytes even without a size header.
+
+        The opener takes custody of the response before returning from the
+        worker. A cancellation racing open still joins that worker and closes
+        its response. Consumers must close the iterator on early return.
+        """
+        if type(max_bytes) is not int or max_bytes <= 0:
+            raise ValueError("max_bytes must be a positive integer")
+        path = self._provider_file_path(file_path)
+        request = Request(self._file_base + quote(path, safe="/"),
+                          headers={"User-Agent": "meerkat-toolkit/0.1.0"}, method="GET")
+        with ExitStack() as stack:
+            def open_stream() -> BinaryIO:
+                return stack.enter_context(self._open(request))
+
+            try:
+                response = await self._run_thread(open_stream)
+                remaining = max_bytes
+                while chunk := await self._run_thread(response.read, min(_READ_CHUNK_BYTES, remaining + 1)):
+                    if len(chunk) > remaining:
+                        raise TelegramMediaTooLarge("Telegram media exceeds the download limit")
+                    remaining -= len(chunk)
+                    yield chunk
+                return
+            except TelegramTransportError:
+                raise
+            except HTTPError as error:
+                error.close()
+            except (HTTPException, OSError, ValueError, RuntimeError):
+                # Keep provider URLs and diagnostics out of the channel record.
+                raise TelegramTransportError("Telegram media download failed") from None
+        raise TelegramTransportError("Telegram media download failed")
 
     async def send_message(
         self,

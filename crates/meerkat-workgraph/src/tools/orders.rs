@@ -212,10 +212,38 @@ impl WorkOrderToolError {
         self.with_message(message)
     }
 
-    /// Advice depends only on the operation and the public refusal code.
+    /// Advice depends only on the public request and refusal code.
     /// Never look up a profile, disclose candidates or distinguish a missing
     /// recipient from one the caller may not see.
-    pub(crate) fn for_tool(self, tool: WorkOrderToolContract) -> ToolError {
+    pub(crate) fn for_tool(self, tool: WorkOrderToolContract, args: &Value) -> ToolError {
+        if matches!(
+            self,
+            Self::Refused(
+                WorkOrderRefusal::AuthorityNotLive | WorkOrderRefusal::AuthorityNotInstalled
+            )
+        ) {
+            let guidance = match tool {
+                WorkOrderToolContract::Offer
+                    if args.pointer("/terms/files").is_some_and(Value::is_object) =>
+                {
+                    Some(
+                        "No offer or grant was recorded. Check the exact member identity, file support, pinned revisions, expiry, return principal and requested rights. Do not drop the files or offer again this turn.",
+                    )
+                }
+                WorkOrderToolContract::Close
+                    if args.get("file_result").is_some_and(Value::is_object) =>
+                {
+                    Some(
+                        "Completion was refused. Check the active assignment, exact result registration and current return access. Do not recreate the report or widen access.",
+                    )
+                }
+                _ => None,
+            };
+            if let Some(guidance) = guidance {
+                let message = format!("{self}. {guidance}");
+                return self.with_message(message);
+            }
+        }
         if tool == WorkOrderToolContract::Offer
             && matches!(self, Self::Refused(WorkOrderRefusal::AuthorityNotLive))
         {
@@ -639,6 +667,9 @@ pub struct WorkOrderCloseArgs {
     /// What the call answers with; the receipt where not stated.
     #[serde(default, skip_serializing_if = "WorkOrderWriteAnswer::is_receipt")]
     pub answer: WorkOrderWriteAnswer,
+    /// Output registration for a file assignment, linked to an evidence id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_result: Option<crate::WorkOrderFileResult>,
 }
 
 /// Arguments of `workgraph_order_get`.
@@ -868,8 +899,13 @@ pub async fn handle_work_order_tools_call(
                 .into_iter()
                 .map(WorkOrderEvidenceRef::item)
                 .collect();
-            let input =
-                WorkOrderInput::close_with(args.outcome, evidence, args.reason, args.result);
+            let input = WorkOrderInput::Close {
+                outcome: args.outcome,
+                evidence,
+                reason: args.reason,
+                result: args.result,
+                file_result: args.file_result.map(Box::new),
+            };
             order_input(
                 service,
                 (args.realm_id, args.namespace),
@@ -1139,6 +1175,7 @@ fn offer_schema() -> Value {
             json!({
                 "type": "object",
                 "properties": {
+                    "files": file_terms_schema(),
                     "offer_expires_at": {
                         "type": "string",
                         "format": "date-time",
@@ -1212,6 +1249,16 @@ fn close_schema() -> Value {
             ),
             ("reason", reason_schema()),
             (
+                "file_result",
+                json!({
+                    "type":"object",
+                    "description":"A completed report's committed output and registration. Cite its current subject evidence id in evidence_ids too.",
+                    "properties":{"file":file_revision_schema(),"evidence_id":{"type":"string"},"operation_id":{"type":"string","format":"uuid"}},
+                    "required":["file","evidence_id","operation_id"],
+                    "additionalProperties":false
+                }),
+            ),
+            (
                 "result",
                 json!({
                     "type": "string",
@@ -1221,6 +1268,37 @@ fn close_schema() -> Value {
         ],
         &["outcome"],
     )
+}
+
+fn file_revision_schema() -> Value {
+    json!({
+        "type":"object",
+        "properties":{"realm":{"type":"string"},"artifact_id":{"type":"string"},"revision":{"type":"integer","minimum":1,"maximum":9007199254740991_u64}},
+        "required":["realm","artifact_id","revision"],
+        "additionalProperties":false
+    })
+}
+
+fn file_terms_schema() -> Value {
+    json!({
+        "type":"object",
+        "description":"Local assignments only. Pin all required versions. Request [read] for a handoff or [read, derive] for a report, with an absolute expiry in UTC milliseconds and the host-qualified initiator for return. The offer grants nothing.",
+        "properties":{
+            "inputs":{"type":"array","minItems":1,"maxItems":meerkat_core::comms::MAX_PEER_ATTACHMENTS,"items":file_revision_schema()},
+            "rights":{"type":"array","items":{"type":"string","enum":["read","derive"]},"minItems":1,"maxItems":2},
+            "purpose":{"type":"string"},
+            "expires_at_ms":{"type":"integer","minimum":1,"maximum":9007199254740991_u64},
+            "result_required":{"type":"boolean"},
+            "grant_temporary":{"type":"boolean","description":"Set true only to request temporary access for the accepted holder. Omit or set false to require existing access."},
+            "return_to":{"type":"object","properties":{
+                "kind":{"type":"string","enum":["human","personal_agent","shared_agent","runtime_host","service_account"]},
+                "id":{"type":"string"},
+                "qualification":{"type":"object","properties":{"kind":{"type":"string","enum":["qualified"]},"trust_domain_id":{"type":"string"}},"required":["kind","trust_domain_id"],"additionalProperties":false}
+            },"required":["kind","id","qualification"],"additionalProperties":false}
+        },
+        "required":["inputs","rights","purpose","expires_at_ms","result_required","return_to"],
+        "additionalProperties":false
+    })
 }
 
 fn get_schema() -> Value {

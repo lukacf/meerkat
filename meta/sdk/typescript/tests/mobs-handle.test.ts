@@ -214,6 +214,7 @@ const RENAMED: Readonly<Record<string, readonly [string, string, string]>> = {
 // What stays the runtime's alone: its own lifecycle and wiring, the calls
 // that are the host's whichever mob is named, and a helper of its own.
 const RUNTIME_ONLY: readonly string[] = [
+  "files", // Console HTTP file routes address only the launch mob.
   "connect",
   "shutdown",
   "lastGatewayTermination",

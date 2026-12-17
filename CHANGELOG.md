@@ -35,6 +35,16 @@ them.
 
 ## [Unreleased]
 
+### Added
+
+- `meerkat-files` stores immutable file revisions with bounded transfers,
+  quota checks and range reads. Access follows the current grants for the
+  requested revision and its sources.
+- Local peers can send references to revisions both agents can read.
+  Work orders can pin inputs, grant temporary access on acceptance and
+  require a registered result linked to those inputs. Text-only orders
+  and messages keep their existing wire format.
+
 ## [0.9.26] - 2026-12-16
 
 ### Breaking

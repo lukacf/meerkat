@@ -83,7 +83,7 @@ impl CoordinatorDecision {
         }
     }
 
-    fn from_effect(effect: TxEffect) -> Result<Self, TopologyControlError> {
+    fn from_effect(effect: &TxEffect) -> Result<Self, TopologyControlError> {
         match effect {
             TxEffect::JournalThenApply => Ok(Self::Applying),
             TxEffect::JournalThenUndo => Ok(Self::RollingBack),
@@ -1187,7 +1187,7 @@ impl SameProcessTopologyCoordinator {
             created_at: created_at.clone(),
             reason: request.reason.clone(),
             operations: request.operations.clone(),
-            decision: CoordinatorDecision::from_effect(initial)?,
+            decision: CoordinatorDecision::from_effect(&initial)?,
             bindings: None,
             authority_revisions_before: authority_revisions_before.clone(),
             authority_revisions_after: authority_revisions_after.clone(),
@@ -1220,7 +1220,7 @@ impl SameProcessTopologyCoordinator {
             }
         }
         let outcome = transaction.pair_result(&request.operations, &bindings)?;
-        let decision = CoordinatorDecision::from_effect(outcome)?;
+        let decision = CoordinatorDecision::from_effect(&outcome)?;
         if outcome == TxEffect::JournalThenUndo {
             let error = failure.unwrap_or_else(|| invalid_transition().to_string());
             let mut rolling_back = self.inner.state.read().await.clone();
@@ -1233,7 +1233,8 @@ impl SameProcessTopologyCoordinator {
             *self.inner.state.write().await = rolling_back;
             let rollback_failures = rollback_physical_pair(first, second, &physical_before).await;
             let rollback = transaction.reconciled(rollback_failures.is_empty())?;
-            let status = if rollback == TxEffect::KeepPending {
+            let keep_pending = rollback == TxEffect::KeepPending;
+            let status = if keep_pending {
                 TopologyOperationStatus::PartialDegraded
             } else {
                 terminal(rollback)?
@@ -1258,7 +1259,7 @@ impl SameProcessTopologyCoordinator {
                 &authority_revisions_before,
                 Some(detail.clone()),
             );
-            if rollback != TxEffect::KeepPending {
+            if !keep_pending {
                 let coordinator = self.inner.state.read().await.clone();
                 self.commit_terminal_receipt(
                     coordinator,
@@ -1369,7 +1370,7 @@ impl SameProcessTopologyCoordinator {
                 .pending
                 .as_mut()
                 .ok_or_else(invalid_transition)?
-                .decision = CoordinatorDecision::from_effect(action)?;
+                .decision = CoordinatorDecision::from_effect(&action)?;
             self.persist(&rolling_back)?;
             *self.inner.state.write().await = rolling_back;
         }

@@ -43,7 +43,7 @@ _NATIVE_PATHS = frozenset({
     "toolkit-ui/vendor/entities/internal/decode-shared.js", "toolkit-ui/vendor/marked/LICENSE",
     "toolkit-ui/vendor/marked/package.json", "toolkit-ui/vendor/marked/marked.esm.js",
     "start.sh", "install.sh", "blueprint.json", "deployment.json", "requirements.txt", "requirements.sdk.txt",
-    "config/mob.toml",
+    "gateway-archives.sha256", "config/mob.toml",
     "config/console.toml", "config/connections.json", "README.md", ".gitignore", "workspace/START-HERE.txt",
     ".env.example", "deploy/deploy-gcp.sh", "deploy/install-service.sh", "deploy/tunnel-gcp.sh", "SHA256SUMS",
     "knowledge/settings.json", "knowledge/manage.py", "knowledge/README.md", "knowledge/.gitignore",

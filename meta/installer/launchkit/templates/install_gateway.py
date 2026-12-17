@@ -51,6 +51,13 @@ PROGRESS_BYTES = 8 * 1024 * 1024
 HEX_DIGEST = re.compile(r"^[0-9a-f]{64}$")
 BINARIES = ({"rpc_gateway": "meta-rpc-gateway", "meta_gateway": "meta-gateway"} if META
     else {"rpc_gateway": "mobkit-rpc-gateway", "mobkit_gateway": "mobkit-gateway"})
+# The SHA-256 this package pins for each gateway archive it can install, as
+# rows of the release's own checksum format. The release's checksum manifest
+# comes from the same place as the archives, so a package that carries its
+# own rows does not take the manifest's word alone. A package compiled before
+# the pins, and a MobKit package, carries no such file.
+PINS = "gateway-archives.sha256"
+PINS_SOURCE = "This package's gateway pins"
 
 
 def checksum_manifest(target):
@@ -267,13 +274,39 @@ class Bounded:
         return chunk
 
 
-def manifest_entry(name, target, manifest):
-    """The archive a binary comes from and the SHA-256 the release's manifest pins for it."""
+def checksum_rows(payload, refusal):
+    """The rows of a checksum manifest's bytes; `refusal` is said of bytes that are no such text."""
+    try:
+        return [line.split() for line in payload.decode("ascii").splitlines()]
+    except UnicodeDecodeError as error:
+        raise SystemExit(refusal) from error
+
+
+def manifest_entry(name, target, manifest, source="The release checksum manifest"):
+    """The archive a binary comes from and the SHA-256 that `manifest`'s one row for it names."""
     archive_name = f"{BINARIES[name]}-{VERSION}-{target}.tar.gz"
     matching = [row[0] for row in manifest if len(row) == 2 and row[1].lstrip("*") == archive_name]
     if len(matching) != 1 or not HEX_DIGEST.fullmatch(matching[0]):
-        raise SystemExit(f"The release checksum manifest must name {archive_name} exactly once.")
+        raise SystemExit(f"{source} must name {archive_name} exactly once.")
     return archive_name, matching[0]
+
+
+def pinned_digest(name, target):
+    """The SHA-256 this package pins for a binary's archive; None when the package carries no pins.
+
+    A package that carries pins and has no single row for the archive is
+    refused: its pins are not taken for absent.
+    """
+    try:
+        with (ROOT / PINS).open("rb") as handle:
+            payload = handle.read(MAX_MANIFEST_BYTES + 1)
+    except FileNotFoundError:
+        return None
+    except OSError as error:
+        raise SystemExit(f"{PINS_SOURCE} could not be read.") from error
+    if len(payload) > MAX_MANIFEST_BYTES:
+        raise SystemExit(f"{PINS_SOURCE} exceeded their size limit.")
+    return manifest_entry(name, target, checksum_rows(payload, f"{PINS_SOURCE} are invalid."), PINS_SOURCE)[1]
 
 
 def verified_binary(name, archive_name, expected, directory):
@@ -413,6 +446,14 @@ def verified_cache(directory, name, target):
                 or not HEX_DIGEST.fullmatch(str(data.get("archive_sha256", "")))
                 or not HEX_DIGEST.fullmatch(str(data.get("binary_sha256", "")))):
             return False
+        # A binary that came from another archive than the one this package
+        # pins is not this package's, whatever its receipt says of itself.
+        try:
+            pinned = pinned_digest(name, target)
+        except SystemExit:
+            return False
+        if pinned is not None and data["archive_sha256"] != pinned:
+            return False
         digest, size = hashlib.sha256(), 0
         with destination.open("rb") as handle:
             while chunk := handle.read(min(1024 * 1024, MAX_BINARY_BYTES + 1 - size)):
@@ -439,6 +480,9 @@ def install():
         # Said before anything is requested; the copy below counts its bytes again.
         if not 0 < selected.stat().st_size <= MAX_BINARY_BYTES:
             raise SystemExit("The explicitly selected gateway has an invalid size.")
+    # What this package pins for its archives is read before anything is
+    # requested, also for a binary that is reused or explicitly selected.
+    pinned = {name: pinned_digest(name, target) for name in BINARIES}
     for name in BINARIES:
         if not (selected is not None and name == "rpc_gateway") and verified_cache(directory, name, target):
             reused.add(name)
@@ -457,12 +501,19 @@ def install():
                     "Apple silicon Mac or Linux, or retry after they are published.")
         if len(checksum_bytes) > MAX_MANIFEST_BYTES:
             raise SystemExit("The release checksum manifest exceeded its size limit.")
-        try:
-            manifest = [line.split() for line in checksum_bytes.decode("ascii").splitlines()]
-        except UnicodeDecodeError as error:
-            raise SystemExit("The release checksum manifest is invalid.") from error
-        # Every archive's pin is read before anything is received or written.
-        archives = {name: manifest_entry(name, target, manifest) for name in required}
+        manifest = checksum_rows(checksum_bytes, "The release checksum manifest is invalid.")
+        # Every archive's digest is settled before anything is received or written.
+        for name in required:
+            archive_name, listed = manifest_entry(name, target, manifest)
+            # The package's row is the digest the archive must have: the
+            # release's manifest has to name the same one, and a difference is
+            # said here, before an archive is received.
+            if pinned[name] is not None:
+                if listed != pinned[name]:
+                    raise SystemExit(f"The release lists another SHA-256 for {archive_name} than this package "
+                                     "pins. No binary was installed.")
+                print(f"The release lists the SHA-256 this package pins for {archive_name}.", flush=True)
+            archives[name] = (archive_name, listed)
     # Staged files live in a folder of this install's own in the private .bin,
     # where nobody else can touch them: received, verified, and not yet in
     # place. Each is renamed into place below or removed with the folder.

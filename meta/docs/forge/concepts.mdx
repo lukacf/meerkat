@@ -106,8 +106,9 @@ application builder.
 The package installs the published Meta release it pins: the Meta release of
 the Meerkat release Forge is built from, not a separately selected older one.
 That is the `meerkat-meta` SDK from PyPI by its fixed SHA-256, and the official
-`meta-rpc-gateway` and `meta-gateway` archives, each checked against the
-release's published checksums. A model that release does not list is refused
+`meta-rpc-gateway` and `meta-gateway` archives, each by the SHA-256 the package
+carries for it, which the release's published checksums have to name too. A
+model that release does not list is refused
 before export or installation, and the message names models it does list.
 
 An installed agent team keeps the definition it was installed with. To change

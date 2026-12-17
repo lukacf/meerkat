@@ -202,13 +202,33 @@ within the shared drain deadline. A caller disconnect or a retired mob
 can end a wait before the adapter finishes. The dispatch still owns
 settlement and keeps its share of the state directory claim.
 
-Check `report.module_shutdown.outstanding_deliveries`. A positive count
-means an adapter may still send and `report.cleanup_completed()` is false.
+Check `report.module_shutdown.delivery_settlement`. Only `Drained` permits
+`report.cleanup_completed()` to be true. `Outstanding { count }` identifies
+calls that may still send. Missing settlement evidence yields `Unknown`.
 In a Rust host, `runtime.outstanding_deliveries().await` reports the live
 count. Keep the executor running to allow outstanding calls to settle.
 Dropping the runtime handle does not cancel the task. The shutdown report
 is a snapshot. Reconcile with the adapter if the process exits before it
 records an answer.
+
+### Authority and verification
+
+Core owns mob and member lifecycle and delivery of native runtime work.
+The MCP library owns its connections. Meta's `AdapterCallsMachine` owns
+the interval from reservation to return of a configured external module
+call. A host withdrawal revokes the old reply address. It cannot release
+a slot, record a receipt for the replacement or attest cleanup. Closing
+intake refuses new dispatches. Only the task holding the reservation
+returns the call outcome to the owner.
+
+The `meta_machines` integration test renders the production declaration
+and checks its fingerprint. With `META_MACHINE_TLC=1`, TLC checks safety,
+exclusive transitions and action coverage with two concurrent call IDs
+and up to nine steps. A negative control permits closure on withdrawal
+and must produce a counterexample. Rust tests exercise the full 32-call
+limit. Separate process tests hold an adapter inside `tools/call` and
+observe the shutdown report and directory lock. The bounded model checks
+the protocol. It makes no promise that an external provider will respond.
 
 ## Clock ordering
 

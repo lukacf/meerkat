@@ -1244,7 +1244,7 @@ async fn observe_runtime_shutdown(
                     mob_terminal_shutdown = %report.mob_terminal_shutdown.diagnostic_label(),
                     identity_authority_release = ?report.identity_authority_release,
                     orphan_processes = report.module_shutdown.orphan_processes,
-                    outstanding_deliveries = report.module_shutdown.outstanding_deliveries,
+                    delivery_settlement = ?report.module_shutdown.delivery_settlement,
                     "gateway runtime shutdown completed without cleanup attestation"
                 );
             }

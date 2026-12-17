@@ -693,9 +693,9 @@ Before a bookend at WARN, the gateway's own warning says more: `gateway
 runtime shutdown completed without cleanup attestation` carries the stop's
 result and what became of the mob's terminal teardown, and a wait that ran
 out or a task that failed has a warning of its own. When
-`delivery_settlement` is incomplete, `outstanding_deliveries` counts
-dispatches that may still send. Reconcile with the adapter before
-retrying those deliveries.
+`delivery_settlement` is incomplete, the `Outstanding` count identifies
+dispatches that may still send. `Unknown` means the host has no settlement
+evidence. Reconcile with the adapter before retrying those deliveries.
 
 Panics are reported through the same stream at ERROR, with `thread`, `file`,
 `line`, `column` and `payload` fields, before the standard panic message

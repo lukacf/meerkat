@@ -2558,7 +2558,8 @@ async fn shutdown_deadline_withholds_cleanup_and_keeps_custody_until_the_adapter
     let state = scratch.path().join("state");
     let report = Box::pin(host.shutdown()).await;
     assert_eq!(
-        report.module_shutdown.outstanding_deliveries, 1,
+        report.module_shutdown.delivery_settlement,
+        meerkat_meta::DeliverySettlement::Outstanding { count: 1 },
         "{report:?}"
     );
     assert!(!report.cleanup_completed());
@@ -2613,7 +2614,7 @@ async fn shutdown_with_time_to_drain_waits_for_the_adapter_and_reports_no_outsta
         disconnected_delivery(&scratch, "delivery-long-drain", Duration::from_secs(5)).await;
     let report = Box::pin(host.shutdown()).await;
     assert!(report.cleanup_completed(), "{report:?}");
-    assert_eq!(report.module_shutdown.outstanding_deliveries, 0);
+    assert!(report.module_shutdown.delivery_settlement.is_drained());
     assert_eq!(host.outstanding_deliveries().await, 0);
     assert_eq!(host_deliveries_of(&host, None).await.len(), 1);
     drop(

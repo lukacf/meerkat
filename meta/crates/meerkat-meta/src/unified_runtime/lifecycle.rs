@@ -655,9 +655,9 @@ impl UnifiedRuntime {
 
         // Phase 4: Shutdown modules
         let module_shutdown = self.module_runtime.lock().await.shutdown();
-        if module_shutdown.outstanding_deliveries != 0 {
+        if !module_shutdown.delivery_settlement.is_drained() {
             tracing::warn!(
-                outstanding_deliveries = module_shutdown.outstanding_deliveries,
+                delivery_settlement = ?module_shutdown.delivery_settlement,
                 "delivery tasks retain custody after the shutdown deadline"
             );
         }
@@ -2138,8 +2138,19 @@ comms = true
             ),
             (
                 "delivery_settlement",
-                &[|report| report.module_shutdown.outstanding_deliveries = 1],
-                &[|report| report.module_shutdown.outstanding_deliveries = 0],
+                &[
+                    |report| {
+                        report.module_shutdown.delivery_settlement =
+                            crate::DeliverySettlement::Outstanding { count: 1 }
+                    },
+                    |report| {
+                        report.module_shutdown.delivery_settlement =
+                            crate::DeliverySettlement::Unknown
+                    },
+                ],
+                &[|report| {
+                    report.module_shutdown.delivery_settlement = crate::DeliverySettlement::Drained
+                }],
             ),
             (
                 "module_shutdown",

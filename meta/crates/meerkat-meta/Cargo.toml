@@ -190,6 +190,11 @@ futures = "0.3"
 fs2 = "0.4"
 object_store = { version = "0.13", features = ["fs"] }
 meerkat-core = { workspace = true }
+# Meta owns the calls to its delivery module. The generated set
+# operations refer directly to indexmap.
+meerkat-machine-dsl.workspace = true
+meerkat-machine-schema.workspace = true
+indexmap.workspace = true
 meerkat-client = { workspace = true, default-features = true }
 # The raw client wrappers carry the wrapped client's controller surface and
 # prepared (governed) dispatch, whose types meerkat-client does not re-export.
@@ -351,6 +356,9 @@ name = "access_control_console"
 path = "../../examples/005-access-control-pack/server.rs"
 
 [dev-dependencies]
+# Rendering models is a test dependency only.
+meerkat-machine-codegen.workspace = true
+syn = { version = "2", features = ["full", "visit"] }
 serde_json = "1.0.157"
 # Process CPU-time deltas (never wall clock) for the idle-CPU regression
 # gate (tests/idle_cpu_gate.rs); safe wrapper because unsafe_code is forbidden.

@@ -522,7 +522,7 @@ impl UnifiedRuntimeShutdownReport {
         ) {
             phases.push("identity_authority_release");
         }
-        if self.module_shutdown.outstanding_deliveries != 0 {
+        if !self.module_shutdown.delivery_settlement.is_drained() {
             phases.push("delivery_settlement");
         }
         if self.module_shutdown.orphan_processes != 0
@@ -555,7 +555,7 @@ impl UnifiedRuntimeShutdownReport {
                 IdentityAuthorityReleaseOutcome::NotConfigured
                     | IdentityAuthorityReleaseOutcome::Released { .. }
             )
-            && self.module_shutdown.outstanding_deliveries == 0
+            && self.module_shutdown.delivery_settlement.is_drained()
             && self.module_shutdown.orphan_processes == 0
             && self.module_shutdown.physical_cleanup.phase
                 == crate::runtime::ModuleCleanupPhase::Settled
@@ -1299,7 +1299,7 @@ mod tests {
             module_shutdown: RuntimeShutdownReport {
                 terminated_modules: vec!["router".to_string()],
                 orphan_processes: 0,
-                outstanding_deliveries: 0,
+                delivery_settlement: crate::DeliverySettlement::Drained,
                 physical_cleanup: crate::runtime::ModuleCleanupObservation::settled(),
             },
             mob_stop: Ok(()),

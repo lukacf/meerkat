@@ -7,9 +7,12 @@ use super::module_boundary::{
 use super::*;
 use tokio::sync::watch;
 
-// Bound subprocesses and the number of keys awaiting receipts independently
-// from completed deliveries. A busy owner refuses before entry.
-const MAX_DISPATCHES: usize = 32;
+mod calls;
+mod machine;
+
+pub(super) use calls::Calls;
+use machine::CallEffect;
+
 // Each mob keeps the last 200 keyed results, whatever passed through the UI
 // history since. No unkeyed traffic can evict a replay.
 const REPLAY_KEYS_PER_MOB: usize = 200;
@@ -18,10 +21,9 @@ type Answer = Result<DeliveryRecord, DeliverySendError>;
 type SharedAnswer = Result<Arc<DeliveryRecord>, DeliverySendError>;
 
 #[derive(Debug)]
-pub(super) struct Flight {
+struct Flight {
     request: Arc<DeliverySendRequest>,
     answer: watch::Sender<Option<SharedAnswer>>,
-    retired: bool,
     // Empty on the send path. At shutdown each unfinished call takes a
     // share of the claims before the host can release its own.
     shutdown_claims: Vec<Arc<crate::state_dir_claim::StateDirClaim>>,
@@ -233,7 +235,7 @@ impl MetaRuntimeHandle {
     /// Outstanding adapter calls, including retired mobs and disconnected
     /// senders. A task removes its flight only when it settles under the lock.
     pub fn outstanding_deliveries(&self) -> usize {
-        self.delivery_flights.len()
+        self.delivery_calls.outstanding()
     }
 
     /// Close intake and transfer custody before waiting. Dropping the wait
@@ -242,18 +244,7 @@ impl MetaRuntimeHandle {
         &mut self,
         claims: &[Arc<crate::state_dir_claim::StateDirClaim>],
     ) -> impl std::future::Future<Output = ()> + Send + use<> {
-        self.delivery_draining = true;
-        let answers = self
-            .delivery_flights
-            .values_mut()
-            .map(|flight| {
-                if flight.shutdown_claims.is_empty() {
-                    flight.shutdown_claims.extend_from_slice(claims);
-                }
-                flight.answer.subscribe()
-            })
-            .collect::<Vec<_>>();
-        wait_for_settlement(answers)
+        wait_for_settlement(self.delivery_calls.close(claims))
     }
 
     fn prepare_delivery(
@@ -271,7 +262,7 @@ impl MetaRuntimeHandle {
                 request_mob_id: request.mob_id,
             });
         }
-        if self.delivery_draining || !self.is_module_loaded("delivery") {
+        if !self.delivery_calls.accepting() || !self.is_module_loaded("delivery") {
             return Err(DeliverySendError::DeliveryModuleNotLoaded);
         }
         if let Some(idempotency_key) = request.idempotency_key.as_ref()
@@ -291,11 +282,10 @@ impl MetaRuntimeHandle {
                 }
                 return Ok(Start::Replay(Arc::clone(&entry.record)));
             }
-            if let Some(active) = self.delivery_flights.values().find(|f| {
-                !f.retired
-                    && f.request.resolution.route_id == request.resolution.route_id
-                    && f.request.idempotency_key.as_deref() == Some(key)
-            }) {
+            if let Some(active) = self
+                .delivery_calls
+                .matching(&request.resolution.route_id, key)
+            {
                 if active.request.resolution != request.resolution {
                     return Err(DeliverySendError::ForgedResolution);
                 }
@@ -318,9 +308,6 @@ impl MetaRuntimeHandle {
             return Err(DeliverySendError::InvalidSink);
         }
 
-        if self.delivery_flights.len() >= MAX_DISPATCHES {
-            return Err(DeliverySendError::DispatchBusy);
-        }
         let Some((module, pre_spawn)) = self
             .module_and_prespawn("delivery")
             .filter(|(module, pre)| module_uses_mcp(module, *pre))
@@ -354,21 +341,14 @@ impl MetaRuntimeHandle {
             });
         }
         let sequence = self.delivery_sequence;
-        self.delivery_sequence = sequence
+        let next = sequence
             .checked_add(1)
             .ok_or(DeliverySendError::DispatchBusy)?;
+        let request = Arc::new(request);
+        self.delivery_calls.start(sequence, &request)?;
+        self.delivery_sequence = next;
         self.delivery_rate_window_counts
             .insert(rate_key.clone(), current_count + 1);
-        let request = Arc::new(request);
-        self.delivery_flights.insert(
-            sequence,
-            Flight {
-                request: Arc::clone(&request),
-                answer: watch::channel(None).0,
-                retired: false,
-                shutdown_claims: Vec::new(),
-            },
-        );
         Ok(Start::Invoke(Box::new(Dispatch {
             sequence,
             request,
@@ -384,20 +364,13 @@ impl MetaRuntimeHandle {
         dispatch: Dispatch,
         receipt: Result<DeliveryReceipt, RuntimeBoundaryError>,
     ) -> SharedAnswer {
-        let Some(flight) = self.delivery_flights.remove(&dispatch.sequence) else {
+        let Some((flight, effect)) = self.delivery_calls.finish(&dispatch, receipt.is_ok()) else {
             return Err(DeliverySendError::MobRetired);
         };
-        if flight.retired {
-            // A late answer from an old incarnation must never be
-            // published into its replacement's history.
-            return Err(DeliverySendError::MobRetired);
-        }
-        // The reservation no longer needs the payload. Move it into
-        // history without copying the JSON tree under the owner lock.
         drop(flight.request);
-        let answer = match receipt {
-            Ok(receipt) => Ok(self.record_dispatch(dispatch, receipt)),
-            Err(error) => {
+        let answer = match (effect, receipt) {
+            (CallEffect::Record, Ok(receipt)) => Ok(self.record_dispatch(dispatch, receipt)),
+            (CallEffect::ReleaseQuota, Err(error)) => {
                 // No tools/call was attempted.
                 if let Some(n) = self.delivery_rate_window_counts.get_mut(&dispatch.rate_key) {
                     *n = n.saturating_sub(1);
@@ -407,6 +380,10 @@ impl MetaRuntimeHandle {
                 }
                 Err(DeliverySendError::DeliveryBoundary(error))
             }
+            // The revoked address can never receive late evidence. An
+            // unrecognized effect must not commit to history either.
+            (CallEffect::SuppressReply, _) => return Err(DeliverySendError::MobRetired),
+            _ => Err(DeliverySendError::DispatchBusy),
         };
         flight.answer.send_replace(Some(answer.clone()));
         answer
@@ -529,18 +506,7 @@ impl MetaRuntimeHandle {
         {
             self.delivery_idempotency.remove(&key);
         }
-        // Continue counting actual dispatches against the process budget
-        // until they return. The new incarnation cannot join them.
-        for flight in self
-            .delivery_flights
-            .values_mut()
-            .filter(|flight| flight.request.mob_id.as_ref() == Some(mob_id))
-        {
-            flight.retired = true;
-            flight
-                .answer
-                .send_replace(Some(Err(DeliverySendError::MobRetired)));
-        }
+        self.delivery_calls.withdraw(mob_id);
         self.routing_resolutions
             .retain(|_, resolution| resolution.mob_id.as_ref() != Some(mob_id));
         let kept = &self.routing_resolutions;

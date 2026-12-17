@@ -5,8 +5,8 @@
 //! is about to build against its own approved adapters. All lookups are
 //! read-only. Other members' adapters are never requested.
 
-use super::{EmbeddedConnect, Id, PreparedRead, RegistrationError, ServiceAccess};
-use meerkat_core::SessionId;
+use super::{Admission, EmbeddedConnect, Id, PreparedRead, RegistrationError, ServiceAccess};
+use meerkat_core::{SessionId, types::ToolName};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, HashMap},
@@ -162,7 +162,24 @@ pub enum PlanError {
 struct Requirement {
     purpose: Id,
     effect: DeclaredEffect,
-    requestable: bool,
+    admission: Admission,
+}
+
+impl Requirement {
+    fn view<'a>(
+        &'a self,
+        project: &'a Id,
+        member: &'a Id,
+        access: &'a ServiceAccess,
+    ) -> ReadRequirement<'a> {
+        ReadRequirement {
+            project,
+            member,
+            access,
+            purpose: &self.purpose,
+            operator_reviewed: matches!(self.admission, Admission::Optional { .. }),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -221,7 +238,13 @@ impl ReadPlan {
                 let requirement = Requirement {
                     purpose: row.purpose,
                     effect: row.effect,
-                    requestable,
+                    admission: if requestable {
+                        Admission::Optional {
+                            reviewed_name: None,
+                        }
+                    } else {
+                        Admission::Required
+                    },
                 };
                 if count >= MAX_PER_BUCKET || member.scopes.insert(access, requirement).is_some() {
                     return Err(PlanError::InvalidDeclaration);
@@ -264,14 +287,49 @@ impl ReadPlan {
         Ok(self.members.iter().flat_map(move |(member, rows)| {
             rows.scopes
                 .iter()
-                .map(move |(access, row)| ReadRequirement {
-                    project: &self.project,
-                    member,
-                    access,
-                    purpose: &row.purpose,
-                    operator_reviewed: row.requestable,
-                })
+                .map(move |(access, row)| row.view(&self.project, member, access))
         }))
+    }
+
+    /// Bind each optional scope to one destination name before projecting
+    /// the member gates. Session builds must publish exactly that name.
+    /// A pin carries no approval and cannot be changed on the same plan.
+    pub fn with_reviewed_names(mut self, resolver: &dyn ReadResolver) -> Result<Self, PlanError> {
+        self.validate_reads()?;
+        for (member, rows) in &mut self.members {
+            for (access, row) in &mut rows.scopes {
+                let Admission::Optional { reviewed_name } = &row.admission else {
+                    continue;
+                };
+                let name = resolver
+                    .reviewed_tool_name(row.view(&self.project, member, access))
+                    .filter(|n| super::valid_tool_name(n.as_str()))
+                    .ok_or(PlanError::Unresolved)?;
+                if reviewed_name.as_ref().is_some_and(|old| old != &name) {
+                    return Err(RegistrationError::ReviewedNameMismatch.into());
+                }
+                row.admission = Admission::Optional {
+                    reviewed_name: Some(name),
+                };
+            }
+        }
+        Ok(self)
+    }
+
+    /// The destination names captured by [Self::with_reviewed_names], in
+    /// requirement order. Unbound plans have no reviewed names.
+    pub fn reviewed_tools(&self) -> impl Iterator<Item = (ReadRequirement<'_>, &ToolName)> {
+        self.members.iter().flat_map(move |(member, rows)| {
+            rows.scopes.iter().filter_map(move |(access, row)| {
+                let Admission::Optional {
+                    reviewed_name: Some(name),
+                } = &row.admission
+                else {
+                    return None;
+                };
+                Some((row.view(&self.project, member, access), name))
+            })
+        })
     }
 
     /// Check the entire declaration before starting a read-only team.
@@ -315,13 +373,12 @@ impl ReadPlan {
                 access,
                 purpose: &row.purpose,
             };
-            let owner = if row.requestable {
-                resolver.operator_reviewed(intent)
-            } else {
-                resolver.required(intent)
+            let owner = match row.admission {
+                Admission::Optional { .. } => resolver.operator_reviewed(intent),
+                Admission::Required => resolver.required(intent),
             }
             .ok_or(PlanError::Unresolved)?;
-            operations.push((access.clone(), owner, row.requestable));
+            operations.push((access.clone(), owner, row.admission.clone()));
         }
         Ok(Some(EmbeddedConnect::register(session, operations)?))
     }

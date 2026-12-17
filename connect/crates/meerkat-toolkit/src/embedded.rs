@@ -76,6 +76,8 @@ pub enum RegistrationError {
     MissingMemberGate,
     #[error("expected a current binding for the declared read")]
     UnavailableRead,
+    #[error("adapter name differs from the reviewed tool for this scope")]
+    ReviewedNameMismatch,
     #[error("invalid operation or resource identifier")]
     InvalidScope,
     #[error("expected a nonempty set of distinct operations and model-visible tool names")]
@@ -108,6 +110,14 @@ pub struct EmbeddedConnect {
     gated: GrantGatedTools,
 }
 
+#[derive(Clone)]
+enum Admission {
+    Required,
+    Optional {
+        reviewed_name: Option<meerkat_core::types::ToolName>,
+    },
+}
+
 impl EmbeddedConnect {
     /// A required operation already authorized by the host.
     pub fn new(
@@ -132,18 +142,18 @@ impl EmbeddedConnect {
             session,
             operations
                 .into_iter()
-                .map(|(scope, owner)| (scope, owner, false)),
+                .map(|(scope, owner)| (scope, owner, Admission::Required)),
         )
     }
 
     fn register(
         session: SessionId,
-        operations: impl IntoIterator<Item = (ServiceAccess, Arc<dyn PreparedRead>, bool)>,
+        operations: impl IntoIterator<Item = (ServiceAccess, Arc<dyn PreparedRead>, Admission)>,
     ) -> Result<Self, RegistrationError> {
         let mut entries = BTreeMap::new();
         let mut scopes = BTreeSet::new();
         let mut gated = GrantGatedTools::default();
-        for (access, owner, needs_grant) in operations {
+        for (access, owner, admission) in operations {
             let revision = owner
                 .current_revision()
                 .ok_or(RegistrationError::UnavailableRead)?;
@@ -156,7 +166,12 @@ impl EmbeddedConnect {
             {
                 return Err(RegistrationError::InvalidCatalog);
             }
-            if needs_grant {
+            if let Admission::Optional { reviewed_name } = admission {
+                // Compare the same definition we publish. Gate membership alone
+                // cannot distinguish a permutation of two optional resources.
+                if reviewed_name.is_some_and(|expected| expected != definition.name) {
+                    return Err(RegistrationError::ReviewedNameMismatch);
+                }
                 gated = gated.with_tool(name);
             }
             entries.insert(

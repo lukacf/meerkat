@@ -313,10 +313,20 @@ that member's build.
 
 For optional reads the destination supplies `ReadResolver::reviewed_tool_name`
 before the member exists. The builder adds these names to the native
-member profiles. On every build the hook checks that the resolved optional
-tools are covered by that member's gate. `SnapshotCatalog` derives the name
-from the same record it uses for the read. A custom host installing
-`ReadPlanHook` directly must declare the gate on the profile itself.
+member profiles. The read plan binds each name to its exact scope.
+Every fresh or resumed build checks the adapter's published name against
+that binding and the member's gate. Swapping two names on one member
+fails even when the set of gated tools stays the same.
+
+Use `team.prepare_meta(Some(reads))?` to get the builder, entrypoint and
+`optional_reads` together. Display that mapping to operators. Query Meta
+for current grants. Keep mappings stable across boots while a decision or
+grant can survive. The in-memory check covers one prepared plan.
+
+A custom host installing `ReadPlanHook` directly must declare the gate on
+the profile itself. Call `plan.with_reviewed_names(resolver)?` before
+installing the hook to check each scope at registration. With an unbound
+plan the host owns the mapping and the hook checks gate membership.
 
 Portable v1 profiles are read-only. Filing a durable grant request writes
 a decision, so these profiles hide `request_tool_grant` through the native

@@ -3,11 +3,11 @@
 
 use super::PortableTeam;
 use crate::{
-    embedded::ReadResolver,
+    embedded::{Id, PlanError, ReadResolver},
     meta::{ReadPlanHook, ReadPlanHookError},
 };
 use async_trait::async_trait;
-use meerkat_core::tool_grant::REQUEST_TOOL_GRANT_TOOL;
+use meerkat_core::{tool_grant::REQUEST_TOOL_GRANT_TOOL, types::ToolName};
 use meerkat_mobkit::{
     UnifiedRuntime, UnifiedRuntimeBuilder,
     identity_first::{
@@ -68,6 +68,23 @@ impl TopologyProvider for Peers {
     }
 }
 
+/// An optional scope and the exact destination tool Core gates for it.
+/// This is operator review information. It carries no grant or provider data.
+pub struct ReviewedRead {
+    pub identity: Id,
+    pub operation: Id,
+    pub resource: Id,
+    pub purpose: Id,
+    pub name: ToolName,
+}
+
+/// A Meta builder and the operator view derived from the same read plan.
+pub struct PreparedMetaTeam {
+    pub builder: UnifiedRuntimeBuilder,
+    pub entrypoint: AgentIdentity,
+    pub optional_reads: Vec<ReviewedRead>,
+}
+
 impl PortableTeam {
     /// Consume the unchanged result of [`PortableTeam::parse`] or
     /// [`super::selection::TeamSelector::recover`] and return a fresh builder
@@ -83,9 +100,17 @@ impl PortableTeam {
     /// this composition. Replacing them can remove required checks. For a
     /// custom session hook chain, compose [`ReadPlanHook`] directly instead.
     pub fn into_meta_builder(
-        mut self,
+        self,
         reads: Option<HostReads>,
     ) -> Result<(UnifiedRuntimeBuilder, AgentIdentity), HostError> {
+        let team = self.prepare_meta(reads)?;
+        Ok((team.builder, team.entrypoint))
+    }
+
+    /// Assemble as in [Self::into_meta_builder] and retain the mapping for
+    /// operator review. Each session checks the exact same names at registration.
+    pub fn prepare_meta(mut self, reads: Option<HostReads>) -> Result<PreparedMetaTeam, HostError> {
+        let mut optional_reads = Vec::new();
         let has_reads = self.plan.members().next().is_some();
         let mut builder = UnifiedRuntime::builder();
         if has_reads {
@@ -103,16 +128,14 @@ impl PortableTeam {
                     )
                 })
                 .collect();
-            for row in self
+            self.plan = self
                 .plan
-                .requirements()
-                .map_err(ReadPlanHookError::from)?
-                .filter(|r| r.operator_reviewed)
-            {
-                let name = reads
-                    .resolver
-                    .reviewed_tool_name(row)
-                    .ok_or(HostError::UnresolvedGate)?;
+                .with_reviewed_names(reads.resolver.as_ref())
+                .map_err(|error| match error {
+                    PlanError::Unresolved => HostError::UnresolvedGate,
+                    other => ReadPlanHookError::from(other).into(),
+                })?;
+            for (row, name) in self.plan.reviewed_tools() {
                 let (id, instructions) = members
                     .get_mut(row.member.as_str())
                     .ok_or(HostError::UnresolvedGate)?;
@@ -139,9 +162,16 @@ impl PortableTeam {
                     "Optional read of {} on {} for {}.",
                     row.access.operation, row.access.resource, row.purpose
                 ));
-                if !profile.tools.grant_gated.tools.insert(name) {
+                if !profile.tools.grant_gated.tools.insert(name.clone()) {
                     return Err(HostError::UnresolvedGate);
                 }
+                optional_reads.push(ReviewedRead {
+                    identity: row.member.clone(),
+                    operation: row.access.operation.clone(),
+                    resource: row.access.resource.clone(),
+                    purpose: row.purpose.clone(),
+                    name: name.clone(),
+                });
             }
             let hook = ReadPlanHook::new(
                 self.definition.id.clone(),
@@ -155,7 +185,11 @@ impl PortableTeam {
             .definition(self.definition)
             .roster_provider(Arc::new(MutableRosterProvider::new(self.roster)))
             .topology_provider(Arc::new(Peers(self.edges)));
-        Ok((builder, self.entrypoint))
+        Ok(PreparedMetaTeam {
+            builder,
+            entrypoint: self.entrypoint,
+            optional_reads,
+        })
     }
 }
 

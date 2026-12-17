@@ -260,6 +260,140 @@ mod tests {
     const EXCERPTS: &[u8] = include_bytes!("launch-brief.snapshots.json");
     const PROJECT: &str = "launch-brief";
 
+    fn two_optional_reads() -> (PortableTeam, SnapshotCatalog, SnapshotCatalog) {
+        let mut export: Value = serde_json::from_slice(TEAM).unwrap();
+        let requests = export["requirements"]["may_request"]
+            .as_array_mut()
+            .unwrap();
+        let mut archive = requests[0].clone();
+        archive["resource"] = "archive".into();
+        requests.push(archive);
+        let team = PortableTeam::parse(PROJECT, &serde_json::to_vec(&export).unwrap()).unwrap();
+
+        let mut records: Value = serde_json::from_slice(EXCERPTS).unwrap();
+        let mut archive = records["snapshots"][1].clone();
+        archive["resource"] = "archive".into();
+        archive["tool"] = "archived_decision".into();
+        records["snapshots"].as_array_mut().unwrap().push(archive);
+        let load =
+            |doc: &Value| catalog(&team, PROJECT, Some(&serde_json::to_vec(doc).unwrap())).unwrap();
+        let reviewed = load(&records);
+        // Both resources still resolve and the member's set of gated names is unchanged.
+        records["snapshots"][1]["tool"] = "archived_decision".into();
+        records["snapshots"][2]["tool"] = "launch_decision".into();
+        let swapped = load(&records);
+        (team, reviewed, swapped)
+    }
+
+    #[test]
+    fn a_reviewed_name_stays_with_its_resource_on_every_member_build() {
+        use meerkat_connect::embedded::{PlanError, RegistrationError};
+        use meerkat_core::SessionId;
+
+        let (team, reviewed, swapped) = two_optional_reads();
+        let member = team.entrypoint.as_str();
+        let plan = team.plan.with_reviewed_names(&reviewed).unwrap();
+        assert!(
+            plan.reviewed_tools()
+                .map(|(row, name)| (row.access.resource.as_str(), name.as_str()))
+                .eq([
+                    ("archive", "archived_decision"),
+                    ("project-documents", "launch_decision")
+                ])
+        );
+        let session = SessionId::new();
+        assert!(
+            plan.for_member(session.clone(), member, &reviewed)
+                .unwrap()
+                .is_some()
+        );
+        for id in [session, SessionId::new()] {
+            assert!(matches!(
+                plan.for_member(id, member, &swapped),
+                Err(PlanError::Registration(
+                    RegistrationError::ReviewedNameMismatch
+                ))
+            ));
+        }
+        assert!(matches!(
+            plan.with_reviewed_names(&swapped),
+            Err(PlanError::Registration(
+                RegistrationError::ReviewedNameMismatch
+            ))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_direct_hook_still_uses_the_host_profile_without_preflight_names() {
+        use meerkat_connect::{
+            embedded::{PreparedRead, ReadIntent, ReadResolver},
+            meta::ReadPlanHook,
+        };
+        use meerkat_core::{
+            GrantGatedTools, MobMemberBinding, SessionId, mob_realm_id,
+            service::{
+                CreateSessionRequest, DeferredPromptPolicy, InitialTurnPolicy, SessionBuildOptions,
+            },
+        };
+        use meerkat_mobkit::{SessionHook, member_comms_id::roster_member_id_for_identity};
+
+        struct Direct(SnapshotCatalog);
+        impl ReadResolver for Direct {
+            fn required(&self, intent: ReadIntent<'_>) -> Option<Arc<dyn PreparedRead>> {
+                self.0.required(intent)
+            }
+            fn operator_reviewed(&self, intent: ReadIntent<'_>) -> Option<Arc<dyn PreparedRead>> {
+                self.0.operator_reviewed(intent)
+            }
+        }
+
+        let (team, _, local) = two_optional_reads();
+        let mut build = SessionBuildOptions {
+            realm_id: Some(mob_realm_id(PROJECT).unwrap()),
+            mob_member_binding: Some(MobMemberBinding {
+                mob_id: PROJECT.into(),
+                role: team.roster[0].profile.as_str().into(),
+                member: roster_member_id_for_identity(team.entrypoint.as_str()).to_string(),
+            }),
+            grant_gated_tools: Some(GrantGatedTools::default().with_tool("launch_decision")),
+            ..Default::default()
+        };
+        build.mint_session_with_id(SessionId::new());
+        let mut request = CreateSessionRequest {
+            model: "gpt-5.4".into(),
+            prompt: "Read the decision".into(),
+            injected_context: vec![],
+            system_prompt: Default::default(),
+            max_tokens: None,
+            event_tx: None,
+            initial_turn: InitialTurnPolicy::Defer,
+            deferred_prompt_policy: DeferredPromptPolicy::Discard,
+            build: Some(build),
+            labels: None,
+        };
+        let hook = ReadPlanHook::new(
+            team.definition.id,
+            &team.roster,
+            team.plan,
+            Arc::new(Direct(local)),
+        )
+        .unwrap();
+        assert!(hook.before_create(&mut request).await.is_err());
+        let build = request.build.as_mut().unwrap();
+        assert!(build.host_tools.is_none());
+        build
+            .grant_gated_tools
+            .as_mut()
+            .unwrap()
+            .tools
+            .insert("archived_decision");
+        hook.before_create(&mut request).await.unwrap();
+        let tools = request.build.unwrap().host_tools.unwrap().tools();
+        for name in ["launch_history", "launch_decision", "archived_decision"] {
+            assert!(tools.iter().any(|tool| tool.name == name));
+        }
+    }
+
     #[test]
     fn both_forge_examples_have_exact_destination_scopes() {
         for (project, source, records) in [

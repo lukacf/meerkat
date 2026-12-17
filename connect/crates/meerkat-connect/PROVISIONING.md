@@ -146,6 +146,20 @@ pinned package, activation and configuration documents can use the
 lower-level `local-mcpb` staging and recovery APIs and `local-live`
 attachment without enabling HTTPS acquisition.
 
+For one portable record of a local installation, call
+`ReviewedBundle::receipt` with the installation. Store the returned bytes
+outside the staged tree and retain their SHA-256 independently. The record
+includes the reviewed recipe, offer ID and Toolkit evidence. On a blocking
+worker, call `ReviewedBundle::reopen_receipt` with those bytes, the trusted
+digest, the installation root and the trusted Node path. A fresh session
+still needs its own grant. The [example host](examples/connect_agent/README.md#keep-installed-tools-for-another-session)
+also handles entry locking, library selection and incomplete shutdown.
+Exercise it with the built example and a local scripted model.
+
+```sh
+python3 -B connect/crates/meerkat-connect/examples/connect_agent/retained_acceptance.py /absolute/path/to/connect_agent
+```
+
 This local path supports one explicitly mapped operation per
 self-contained Node MCPB with public arguments and no account. It refuses
 governed attachment. Governed realms must use their native installation and

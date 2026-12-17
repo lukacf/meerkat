@@ -194,6 +194,49 @@ For suggestions that include a bundle, the archive URL, digest and canonical
 schema must also match. Review the operation, confirm staging and ask the
 agent to discover the new candidate. Review access and launch separately.
 
+## Keep installed tools for another session
+
+For the [workbook exercise](#try-the-workbook-exercise), add
+`--keep-installed "$HOME/my-connect-tools"` to the first invocation.
+The same flag works when starting empty and using `/prepare`. Choose an
+absolute path on a trusted local filesystem. Use a new directory or a
+private directory you own with mode 0700. Keep control of the whole path,
+the Node executable and the files there. The server runs as your OS user.
+
+After both installations, use `/list` and record the **Retained library
+SHA-256** value separately as `LIBRARY_PIN`. Use `/quit` and wait for
+shutdown. Set aside the first workbook so the writer has a free filename.
+Start a new session without the recipes or mirror.
+
+```sh
+mv -i "$demo/output/launch.xlsx" "$demo/output/first.xlsx"
+./scripts/repo-cargo run --profile test --locked -p meerkat-connect \
+  --no-default-features --features agent-example --example connect_agent -- \
+  --config "$MODEL_CONFIG" --model "$MODEL" --node "$(command -v node)" \
+  --library "$HOME/my-connect-tools" "$LIBRARY_PIN" --continue-after-approval
+```
+
+Ask for the workbook again. The agent can discover the two verified
+installations immediately. Each needs a new request and approval. Check
+the retained public settings, including the output path, before launch.
+Only local Node installations are saved. Conversations, access grants
+and connected accounts are outside this library.
+
+Each library digest selects a specific list of entries. Other directories
+are ignored. To choose just one, use `--installed ENTRY_DIRECTORY RECEIPT_SHA256`
+with the directory and receipt digest printed at installation. Repeat for
+more entries. To extend a library, use both `--library DIRECTORY OLD_PIN`
+and `--keep-installed DIRECTORY`. Save the new digest after adding tools.
+The old digest still selects the earlier list. On its own,
+`--keep-installed` loads no prior entries.
+
+One host at a time can hold an entry. If a crash leaves
+`launch-unconfirmed`, verify the previous host and server have stopped
+and reconcile any effects before retiring that marker manually. Leave
+the entry alone if you cannot confirm shutdown. Check the printed entry
+directory after a failed installation. A partial installation cannot be
+recovered by trusting a new digest from disk.
+
 ## Limits
 
 This is one disposable session with one trusted terminal. Use only software
@@ -207,7 +250,6 @@ workloads on their native hosts. For a team using a shared service see the
 
 On ordinary exit the host retires the session's grants, shuts down Core's
 router and removes its private temporary state. A crash can leave files
-or processes behind. The example has no restart or recovery interface.
-The [library](../../PROVISIONING.md) also supports retaining evidence and
-reopening a verified installation. No upstream contribution, external
-release or public deployment is performed here.
+or processes behind. A new session can reuse [verified installations](../../PROVISIONING.md)
+when requested. It cannot resume an interrupted turn. This exercise makes
+no upstream contribution, external release or public deployment.

@@ -27,6 +27,7 @@ use candidate::Candidate;
 mod cleanup;
 mod prepare;
 mod remote;
+mod retained;
 mod terminal;
 use terminal::Terminal;
 
@@ -51,6 +52,15 @@ struct Options {
     /// Publish a reviewed recipe for on-demand installation. Repeat for more offers.
     #[arg(long, requires = "node", num_args = 2, value_names = ["FILE", "SHA256"], action = clap::ArgAction::Append)]
     recipe: Vec<String>,
+    /// Retain new local installations in a private directory for later sessions.
+    #[arg(long, requires = "node", value_name = "DIRECTORY")]
+    keep_installed: Option<PathBuf>,
+    /// Reopen one installed entry under its independent receipt digest. Repeat for more.
+    #[arg(long, requires = "node", num_args = 2, value_names = ["ENTRY_DIRECTORY", "RECEIPT_SHA256"], action = clap::ArgAction::Append)]
+    installed: Vec<String>,
+    /// Discover a pinned set of installed connectors from a private local directory.
+    #[arg(long, requires = "node", num_args = 2, value_names = ["DIRECTORY", "LIBRARY_SHA256"], action = clap::ArgAction::Append)]
+    library: Vec<String>,
     /// Send a continuation turn after launching the last requested connector.
     #[arg(long)]
     continue_after_approval: bool,
@@ -122,6 +132,26 @@ impl<'a> Session<'a> {
                 Software::preapproved(Path::new(&pair[0]), &pair[1])?,
                 pair[1].clone(),
             ));
+        }
+        let uid = std::os::unix::fs::MetadataExt::uid(&root.metadata()?);
+        let mut selected = options
+            .installed
+            .chunks_exact(2)
+            .map(|pair| (PathBuf::from(&pair[0]), pair[1].clone()))
+            .collect::<Vec<_>>();
+        for pair in options.library.chunks_exact(2) {
+            selected.extend(retained::library::open(Path::new(&pair[0]), uid, &pair[1])?);
+        }
+        for (path, pin) in selected {
+            let node = options.node.clone().ok_or("Missing Node executable")?;
+            let candidate =
+                tokio::task::spawn_blocking(move || Candidate::reopen(&path, uid, pin, &node))
+                    .await??;
+            eprintln!(
+                "Reopened {} for discovery. No access restored.",
+                candidate.offer().server
+            );
+            candidates.push(candidate);
         }
         let accounts = Accounts::open(&grants.machine, &config)?;
         for pair in options.http_read.chunks_exact(2) {
@@ -318,6 +348,19 @@ impl<'a> Session<'a> {
                     return Err("Could not verify the Node version".into());
                 }
                 installation.staged().plan().check_node_version(version)?;
+                let verify = installation.clone();
+                if tokio::task::spawn_blocking(move || verify.staged().recheck())
+                    .await?
+                    .is_err()
+                {
+                    eprintln!(
+                        "Installation changed. No decision made. Check the reviewed entry before retrying."
+                    );
+                    return Ok(());
+                }
+                if let Some(entry) = &mut local.retained {
+                    entry.before_launch()?;
+                }
                 self.grants.decide(&held, true).await?;
                 installation.attach(session,&held,version).await
                     .map_err(|err| format!("Connector attachment failed for {name}. Check the reviewed tool and schema before retrying. {err}"))?;
@@ -354,6 +397,22 @@ impl<'a> Session<'a> {
             self.turn("Continue the original request using the tools now available. Respect any denials and do not repeat completed work.".to_owned(),terminal).await?;
         }
         Ok(())
+    }
+
+    fn save_library(&self) {
+        if let Some(root) = &self.options.keep_installed {
+            let entries = self.candidates.iter().filter_map(Candidate::retained);
+            let save = || -> Result<()> {
+                let uid = std::os::unix::fs::MetadataExt::uid(&self.root.metadata()?);
+                retained::library::save(root, uid, entries)
+            };
+            if let Err(err) = save() {
+                eprintln!(
+                    "Library not saved. Keep the individual receipt pins. {:?}",
+                    err.to_string()
+                );
+            }
+        }
     }
 
     async fn interact(&mut self, terminal: &Terminal) -> Result<()> {
@@ -397,7 +456,10 @@ impl<'a> Session<'a> {
                         return Ok(());
                     }
                 }
-                (Some("/list"), _, _) => self.list()?,
+                (Some("/list"), _, _) => {
+                    self.list()?;
+                    self.save_library();
+                }
                 (Some(word), _, _) if word.starts_with('/') => eprintln!(
                     "Type a task. /list shows suggestions and candidates. /http N prepares a hosted read from a suggestion. /account N checks an HTTP candidate. /logout N signs out and ends this session. /prepare N drafts a selection from a bundle lead. /install N stages a reviewed suggestion. /review N decides a candidate's open access request. /quit ends the session."
                 ),
@@ -425,6 +487,10 @@ impl<'a> Session<'a> {
             McpRouterShutdownObservation::Reported(report)
                 if clean && report.is_settled() && report.guards_completed() =>
             {
+                for entry in self.candidates.iter().filter_map(Candidate::retained) {
+                    entry.settled()?;
+                }
+                self.save_library();
                 Ok(())
             }
             _ => Err("Session cleanup incomplete. Inspect the retained directory.".into()),

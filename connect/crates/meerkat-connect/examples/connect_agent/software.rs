@@ -108,7 +108,11 @@ impl Software {
         Ok((bytes, expected))
     }
 
-    fn new(bundle: ReviewedBundle) -> Self {
+    pub(super) fn reviewed_bundle(&self) -> ReviewedBundle {
+        self.bundle.clone()
+    }
+
+    pub(super) fn new(bundle: ReviewedBundle) -> Self {
         Self {
             offer: bundle.offer().clone(),
             archive_digest: bundle.archive_digest().clone(),

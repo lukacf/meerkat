@@ -1,3 +1,4 @@
+use super::retained::Entry;
 use super::{Connector, HttpOffer, Installation, Options, Path, Result, Software, Terminal};
 use meerkat_connect::provisioning::ContentDigest;
 use std::{fs::File, io::Read, os::unix::fs::PermissionsExt, sync::Arc};
@@ -13,7 +14,25 @@ impl Candidate {
             software,
             pin,
             installed: None,
+            retained: None,
         }))
+    }
+
+    pub(super) fn reopen(path: &Path, uid: u32, pin: String, node: &Path) -> Result<Self> {
+        let (entry, software, installation) = Entry::reopen(path, uid, &pin, node)?;
+        Ok(Self::Local(Box::new(Local {
+            software,
+            pin,
+            installed: Some(Arc::new(installation)),
+            retained: Some(entry),
+        })))
+    }
+
+    pub(super) fn retained(&self) -> Option<&Entry> {
+        match self {
+            Self::Local(local) => local.retained.as_ref(),
+            Self::Http(_) => None,
+        }
     }
 
     pub(super) fn offer(&self) -> &Connector {
@@ -34,7 +53,24 @@ impl Candidate {
 
     pub(super) fn describe(&self) -> Result<()> {
         match self {
-            Self::Local(_) => eprintln!("This grant covers all arguments of the local operation."),
+            Self::Local(local) => {
+                eprintln!("This grant covers all arguments of the local operation.");
+                if local.retained.is_some() {
+                    let bundle = local.software.reviewed_bundle();
+                    let r = bundle.recipe();
+                    eprintln!(
+                        "Retained {} / {} version {:?} from {:?}\nArchive SHA-256 {}\nNode entry point {:?}\nArguments {:?}\nPublic settings {:?}",
+                        r.publisher,
+                        r.name,
+                        r.version,
+                        r.source,
+                        r.archive_digest,
+                        r.entrypoint,
+                        r.arguments,
+                        r.configuration
+                    );
+                }
+            }
             Self::Http(route) => {
                 let scope = route.read().request();
                 eprintln!(
@@ -55,7 +91,8 @@ impl Candidate {
 pub(super) struct Local {
     pin: String,
     software: Software,
-    pub(super) installed: Option<Installation>,
+    pub(super) installed: Option<Arc<Installation>>,
+    pub(super) retained: Option<Entry>,
 }
 
 impl Local {
@@ -88,20 +125,45 @@ impl Local {
             },
             serde_json::to_string(offer)?
         );
+        if let Some(dir) = &options.keep_installed {
+            eprintln!(
+                "Installation keeps the package and its public settings under {dir:?} after this session. It saves no grant."
+            );
+        }
         terminal
             .confirm(&format!("install {}", offer.server))
             .await?;
-        let slot = tempfile::Builder::new()
-            .prefix("connector-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in(root)?
-            .keep();
+        let entry = options
+            .keep_installed
+            .as_deref()
+            .map(|dir| Entry::new(dir, std::os::unix::fs::MetadataExt::uid(&root.metadata()?)))
+            .transpose()?;
+        let slot = match &entry {
+            Some(entry) => entry.artifact(),
+            None => tempfile::Builder::new()
+                .prefix("connector-")
+                .permissions(std::fs::Permissions::from_mode(0o700))
+                .tempdir_in(root)?
+                .keep(),
+        };
         let installation = self
             .software
             .install(&slot, node, mirror.as_deref())
             .await?;
         if installation.offer().id() != offer.id() {
             return Err("Installed offer differs from reviewed software".into());
+        }
+        let installation = Arc::new(installation);
+        if let Some(mut entry) = entry {
+            let bundle = self.software.reviewed_bundle();
+            let verified = installation.clone();
+            self.retained = Some(
+                tokio::task::spawn_blocking(move || -> Result<_> {
+                    entry.save(&bundle, &verified)?;
+                    Ok(entry)
+                })
+                .await??,
+            );
         }
         self.installed = Some(installation);
         Ok(())

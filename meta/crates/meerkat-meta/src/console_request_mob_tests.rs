@@ -6960,9 +6960,8 @@ async fn a_gating_request_with_no_origin_is_its_request_mobs() {
         )
         .expect("the host's module runtime")
     };
-    // Three requests with no origin, then the stored state as an owner
-    // keeps it: the rows of the first name the second mob, the rows of the
-    // third are gone.
+    // A legacy document only has audit rows to identify each request's
+    // mob. The first names the second mob. The third has no surviving row.
     let mut first = an_owner();
     let mut pend = || {
         let evaluated = first.evaluate_gating_action(
@@ -6985,6 +6984,7 @@ async fn a_gating_request_with_no_origin_is_its_request_mobs() {
     let (of_the_launch_mob, action_of_the_launch_mob) = pend();
     let (of_no_known_mob, action_of_no_known_mob) = pend();
     let mut stored = first.gating_state_snapshot();
+    stored.as_v2_for_test();
     stored
         .audit
         .retain(|entry| entry.action_id != action_of_no_known_mob);

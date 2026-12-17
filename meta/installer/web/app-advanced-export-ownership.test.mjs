@@ -282,9 +282,13 @@ test('Advanced saves the exact reviewed definition without offering installation
     assert.match(preview.textContent, /contains no installer and grants no access/);
     assert.match(preview.textContent, /Prepare the destination host/);
     assert.match(preview.textContent, /Configure every startup read before launch/);
+    assert.match(preview.textContent, /--check --draft-startup NEW_FILE/);
+    const reads = preview.querySelector('[aria-label="Requested reads"]');
+    assert.match(reads.textContent, /Required at startup.*planner:main needs to read launch-channel.*messages\.history/);
+    assert.doesNotMatch(reads.textContent, /may ask to read/);
     assert.doesNotMatch(preview.textContent, /\/prepare-read/);
     assert.doesNotMatch(preview.textContent, /asks for an optional read/);
-    assert.equal(preview.querySelector('code').textContent, reviewedDigest);
+    assert.equal(preview.querySelector('.portable-team-pin').textContent, reviewedDigest);
     assert.doesNotMatch(preview.textContent, /Validated|install\.sh/);
     assert.equal(preview.querySelector('pre').textContent, reviewedTeam);
     assert.equal(button(document, 'Download deployment').disabled, true);
@@ -323,8 +327,10 @@ test('Advanced reviews activation inputs and every cross-member output before sa
     await enterAdvanced(document);
     await click(document, 'Review package');
     const sharing = document.querySelector('[aria-label="Workflow data sharing"]');
-    assert.match(sharing.textContent, /planner:main receives all activation parameters/);
-    assert.match(sharing.textContent, /editor:main receives all activation parameters/);
+    assert.match(sharing.textContent, /planner:main receives all run inputs/);
+    assert.match(sharing.textContent, /editor:main receives all run inputs/);
+    assert.ok(sharing.textContent.includes('/run briefing'));
+    assert.ok(sharing.textContent.includes('/status RUN_ID'));
     assert.match(sharing.textContent, /planner:main shares the full output of step research with editor:main/);
     assert.match(sharing.textContent, /Check the date and summarize/);
     assert.equal(state.downloads.length, 0);
@@ -347,7 +353,7 @@ test('Fixed teams without service requests retain both reviewed JSON and their o
     await click(document, 'Review package');
     const preview = document.querySelector('[aria-label="Portable team definition"]');
     assert.match(preview.textContent, /A person must review/);
-    assert.equal(preview.querySelector('code').textContent, reviewedDigest);
+    assert.equal(preview.querySelector('.portable-team-pin').textContent, reviewedDigest);
     assert.match(document.querySelector('.file-browser').textContent, /Install the team/);
     await click(document, 'Save team JSON');
     const bytes = Buffer.from(await state.blobs.get(state.downloads[0].href).arrayBuffer());

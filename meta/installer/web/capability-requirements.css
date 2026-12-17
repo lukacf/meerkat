@@ -56,3 +56,13 @@
 .portable-team-review .portable-workflows p { margin: 4px 0; font-size: 14px; }
 .portable-workflows details { font-size: 13px; margin-top: 8px; }
 .portable-workflows details p { white-space: pre-wrap; }
+.portable-team-review .subheading h2 { margin: 0; }
+.portable-team-review > .subheading { margin-bottom: 8px; }
+.portable-team-review > p { font-size: 14px; line-height: 1.5; }
+.portable-team-pin { display: block; margin: 6px 0 12px; overflow-wrap: anywhere; user-select: all; }
+.portable-reads { margin: 16px 0; }
+.portable-reads h3 { margin: 0; font-size: 15px; }
+.portable-reads ul { margin: 4px 0 12px; padding: 0; list-style: none; }
+.portable-reads li { padding: 6px 0; font-size: 14px; line-height: 1.45; }
+.portable-reads small { display: block; font-size: 13px; color: var(--ep-muted, inherit); }
+.portable-workflows h4 code { margin-inline-start: 5px; }

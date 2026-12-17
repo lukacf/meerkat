@@ -260,9 +260,9 @@ async function manualExportRecovery(kind, scenario = null) {
         if (scenario === 'valid' || serviceHold) {
           for (let tries = 0; tries < 30 && !preview(); tries++) await act(settle);
           assert.equal(preview().querySelector('pre').textContent, validation.portable_team);
-          assert.equal(preview().querySelector('code').textContent, validation.portable_team_sha256);
+          assert.equal(preview().querySelector('.portable-team-pin').textContent, validation.portable_team_sha256);
           const sharing = preview().querySelector('[aria-label="Workflow data sharing"]').textContent;
-          assert.equal(sharing.match(/receives all activation parameters/g).length, 3);
+          assert.equal(sharing.match(/receives all run inputs/g).length, 3);
           assert.equal(sharing.match(/lead:main shares the full output of step research with editor:main/g).length, 2);
           assert.match(sharing, /editor:main also receives its own full output from step check/);
           assert.match(sharing, /Saving this file starts no workflow/);

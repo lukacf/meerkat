@@ -230,7 +230,7 @@ export function SetupProgressCard({ progress, primary = false, resume, onResume,
 }
 
 /** Keep the current receipt projection visible above the retained conversation. */
-export function SetupCurrentStatusAnchor({ progress, statusText, onNavigate, disabled, Icon, resume, onResume }) {
+export function SetupCurrentStatusAnchor({ progress, statusText, onNavigate, disabled, Icon, resume, onResume, onShowTools }) {
   if (!progress || statusText !== progress.title) return null;
   const action = progress.actions?.[0];
   return <>
@@ -248,6 +248,9 @@ export function SetupCurrentStatusAnchor({ progress, statusText, onNavigate, dis
         : <button type="button" disabled={disabled} onClick={event => {
           if (!disabled && event.currentTarget.isConnected) onNavigate(action);
         }}>{action.label} <Icon name="arrow" size={14} /></button>)}
+    {!action && onShowTools && <button type="button" disabled={disabled} onClick={onShowTools}>
+      Review tools and exports <Icon name="arrow" size={14} />
+    </button>}
     {(progress.actions.length > 1 || resume) && <details className="setup-status-options">
       <summary>More options</summary>
       {progress.actions.slice(1).map(item => item.target === "console"
@@ -525,9 +528,9 @@ export function NativeTeamPackage({ state, packageBusy, blocked, onPackage, onIn
   </details> : content;
 }
 
-export function ManualSetupExports({ plan, toolPlanExport, showPackage, checkedApplication, packageBusy, blocked,
+export function ManualSetupExports({ plan, toolPlanExport, targetRef, showPackage, checkedApplication, packageBusy, blocked,
   downloaded, saving, onPackage, onBrief, onSave, onAdjust, Icon, briefBlocked = blocked }) {
-  return <details className="setup-manual-export">
+  return <details className="setup-manual-export" ref={targetRef}>
     <summary>Manual exports and terminal setup (optional)</summary>
     <p>{showPackage ? "Inspect your setup files, save a revision or download the implementation brief here."
       : "Download the implementation brief to keep your current plan for reference."}</p>
@@ -595,6 +598,7 @@ export function GuidedSetup({
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [composerFocused, setComposerFocused] = useState(false);
   const [startingHelpEdit, setStartingHelpEdit] = useState(null);
+  const manualExports = useRef(null);
   const mobileMenuButton = useRef(null), deploymentsButton = useRef(null);
   const [savedToolsGuide, setSavedToolsGuide] = useState(null);
   const [deploymentNavigation, setDeploymentNavigation] = useState(null);
@@ -2258,6 +2262,15 @@ export function GuidedSetup({
   const primaryProgress = progress && !designConversationActive &&
     (hasLifecycle || applicationBuildRequired || progress.kind === "package-pending" ||
       buildObservation !== "known" || deploymentObservation !== "known" || remoteObservation !== "known") ? progress : null;
+  const showTools = primaryProgress?.kind === "package-pending" && toolPlanExport && plan &&
+    (ready || state.status === "handoff") ? () => {
+      const section = manualExports.current;
+      if (blocked || !section?.isConnected) return;
+      section.open = true;
+      const target = section.querySelector(".portable-export-actions button") || section.querySelector("summary");
+      target?.focus({ preventScroll: true });
+      target?.scrollIntoView({ block: "center" });
+    } : null;
   const guideResume = setupGuideResume(state, latestLifecycle.current.receipts,
     { ...latestLifecycle.current.flags, setupLoading: loadingSetup });
   const resumeGuide = (resume) => {
@@ -2556,7 +2569,7 @@ export function GuidedSetup({
           {timeline.authenticationRequired && !deploymentsOpen && <SignInRecovery key={state.id}
             className="setup-sign-in-anchor" onCheck={timeline.checkSignIn} />}
           {!journeyChat && !timeline.authenticationRequired && !busy && !error && !appError && !savedGuideFailure(state) &&
-            <SetupCurrentStatusAnchor progress={primaryProgress} statusText={statusText}
+            <SetupCurrentStatusAnchor progress={primaryProgress} statusText={statusText} onShowTools={showTools}
               disabled={blocked || loadingSetup || !active} onNavigate={navigateCurrentStatusAction} Icon={Icon}
               resume={guideResume} onResume={resumeGuide} />}
           {journeyChat && !timeline.authenticationRequired && <section className="setup-journey-now" aria-label="Current step">
@@ -2568,7 +2581,7 @@ export function GuidedSetup({
                 <div className="setup-journey-summary"><strong>{loadingSetup ? "Opening saved conversation"
                   : busyAction === "apply" ? "Saving your plan" : statusText}</strong></div>}
               {!busy && !loadingSetup && !error && !appError && !savedGuideFailure(state) && primaryProgress &&
-                <SetupCurrentStatusAnchor progress={primaryProgress} statusText={statusText}
+                <SetupCurrentStatusAnchor progress={primaryProgress} statusText={statusText} onShowTools={showTools}
                   disabled={blocked || loadingSetup || !active} onNavigate={navigateCurrentStatusAction} Icon={Icon}
                   resume={guideResume} onResume={resumeGuide} />}
               {!busy && !loadingSetup && (!primaryProgress || error || appError || savedGuideFailure(state)) && (
@@ -2848,7 +2861,7 @@ export function GuidedSetup({
               </div>
               </details>
             </details>}
-            {(ready || state.status === "handoff") && !busy && plan && <ManualSetupExports
+            {(ready || state.status === "handoff") && !busy && plan && <ManualSetupExports targetRef={manualExports}
               toolPlanExport={toolPlanExport} plan={plan} showPackage={ready && checkedApplication} checkedApplication={checkedApplication}
               packageBusy={packageBusy} blocked={blocked} briefBlocked={blocked || loadingSetup} downloaded={downloaded} saving={saving}
               onPackage={inspectPackage} onBrief={downloadHandoff} onSave={onSave} onAdjust={openDetails} Icon={Icon} />}

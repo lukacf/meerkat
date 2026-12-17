@@ -56,6 +56,11 @@ def keyless_member_gateway(tmp_path: Path, keyless_gateway_transport):
 
 
 _GATEWAY_CASES = {
+    "test_files_real_gateway.py": (
+        "test_private_upload_and_member_grant_restart",
+        "test_standard_binary_handles_and_cancellation",
+        "test_private_message_requires_a_grant_and_replays_once",
+    ),
     "test_agent_events_real_gateway.py": (
         "test_a_subscriber_receives_run_completed_with_nothing_sent_after_the_run",
         "test_a_subscriber_that_connects_after_the_run_receives_it_whole",

@@ -7,6 +7,7 @@ use crate::{
     meta::{ReadPlanHook, ReadPlanHookError},
 };
 use async_trait::async_trait;
+use meerkat_core::tool_grant::REQUEST_TOOL_GRANT_TOOL;
 use meerkat_mobkit::{
     UnifiedRuntime, UnifiedRuntimeBuilder,
     identity_first::{
@@ -92,10 +93,15 @@ impl PortableTeam {
             // Meta issues identity grants against the profile. Project the
             // destination's names there once, before Core builds its gate.
             // Portable v1 has one distinct inline profile per member.
-            let profiles: BTreeMap<_, _> = self
+            let mut members: BTreeMap<_, _> = self
                 .roster
-                .iter()
-                .map(|s| (s.identity.as_str(), &s.profile))
+                .iter_mut()
+                .map(|s| {
+                    (
+                        s.identity.as_str(),
+                        (&s.profile, &mut s.additional_instructions),
+                    )
+                })
                 .collect();
             for row in self
                 .plan
@@ -107,11 +113,32 @@ impl PortableTeam {
                     .resolver
                     .reviewed_tool_name(row)
                     .ok_or(HostError::UnresolvedGate)?;
-                let profile = profiles
-                    .get(row.member.as_str())
-                    .and_then(|id| self.definition.profiles.get_mut(*id))
+                let (id, instructions) = members
+                    .get_mut(row.member.as_str())
+                    .ok_or(HostError::UnresolvedGate)?;
+                let profile = self
+                    .definition
+                    .profiles
+                    .get_mut(*id)
                     .and_then(|binding| binding.as_inline_mut())
                     .ok_or(HostError::UnresolvedGate)?;
+                // A grant request writes a decision. The portable read-only
+                // profile can only ask its operator in an ordinary reply.
+                // Show logical scopes from this member's reviewed declaration,
+                // never the destination's private adapter inventory.
+                if profile.tools.grant_gated.tools.is_empty() {
+                    profile.tools.deny.push(REQUEST_TOOL_GRANT_TOOL.into());
+                    instructions.push(
+                        "These optional reads require operator review. Use a read only when its tool is available. \
+                         If you need a missing read, ask the operator in your reply. Include the operation, \
+                         resource and purpose. No request is filed automatically. A reply cannot grant access."
+                            .into(),
+                    );
+                }
+                instructions.push(format!(
+                    "Optional read of {} on {} for {}.",
+                    row.access.operation, row.access.resource, row.purpose
+                ));
                 if !profile.tools.grant_gated.tools.insert(name) {
                     return Err(HostError::UnresolvedGate);
                 }

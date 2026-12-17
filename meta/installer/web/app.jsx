@@ -3371,6 +3371,18 @@ function Deployment({
               <p>A person must review the complete file before deployment. Record the approved digest separately
                 and verify the received file against it.</p>
               <p>SHA-256 <code style={{ overflowWrap: "anywhere" }}>{validation.portable_team_sha256}</code></p>
+              {declared && (
+                <details>
+                  <summary>Prepare the destination host</summary>
+                  <p>Give the operator the reviewed team file. Keep account settings and data on the destination.
+                    Check each member’s reads against the local tools before starting the team.</p>
+                  {Object.values(bp.requirements).some(row => row.may_request?.length) && (
+                    <p>In a read-only Meta team, a member asks for an optional read in a reply.
+                      Match the member, operation, resource and purpose to the local tool before granting access
+                      in Meta. Saying “approved” in chat leaves the tool closed.</p>
+                  )}
+                </details>
+              )}
               <details>
                 <summary>Inspect {bp.project.slug}.team.json</summary>
                 <pre style={{ maxHeight: "24rem", overflow: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{validation.portable_team}</pre>

@@ -65,6 +65,14 @@ selecting a version. Here, `researcher:main` needs `messages.history` on
 `launch-channel` at startup. The optional `documents.read` request still
 requires operator review.
 
+The [local operator example](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md)
+prints the destination grant targets with `--check`. Review the local
+excerpts and keep their digest separately from the team digest. Pass the
+reviewed excerpt digest with `--snapshots-sha256` on startup. The read-only
+member can describe the missing read in a reply. Before issuing a grant
+in Meta, match the sender, operation, resource and purpose against the
+checked target. A chat reply cannot change access.
+
 Use the host’s selection API for updates and rollbacks. Recheck the approval
 and current prerequisites even when returning to a previously used version.
 The host controls when to stop and start the runtime and checks live access

@@ -30,7 +30,11 @@ pin=705e7373d5bc8b44ca96e5112e65637e036187ec03d062d28ddc3bad10a477d9
 
 The check validates the bytes, parses the design, checks each destination
 scope and assembles the Meta builder. It opens no team store and makes no
-model request. Runtime readiness and provider access are separate checks.
+model request. Read the JSON report alongside the snapshot file. Check
+the exact member, operation, resource, purpose and destination tool for
+each entry in `optional_reads`. The report omits excerpt bodies. Keep
+`snapshots_sha256` from the reviewed report for startup. The check
+establishes neither provider readiness nor a live grant.
 
 Omit `--snapshots` on a team without reads. For a team with reads, use
 [one member](launch-brief.snapshots.json) or [two members](paired.snapshots.json)
@@ -42,7 +46,9 @@ account secret or a full service export.
 
 ## Start and issue operator requests
 
-Replace `--check` with `--state-dir /path/to/private/state`. Add
+Replace `--check` with `--state-dir /path/to/private/state`. When using
+`--snapshots`, also pass `--snapshots-sha256 "$reviewed_snapshot_digest"`
+with the digest you retained. A changed file requires a new review. Add
 `--meerkat-config /path/to/your/host.toml` for host model settings. Meta
 loads the file through its regular gateway parser. Use a provider and
 model you have access to. Sending a message can incur provider charges.
@@ -63,8 +69,15 @@ Check the settled state and `result.output`.
 {"jsonrpc":"2.0","id":3,"method":"meta/wait_for_turn","params":{"identity":"researcher:main","ticket":"REPLACE_WITH_TICKET","timeout_ms":60000}}
 ```
 
-If you approve access to the launch decision, issue a time-limited grant
-and ask the researcher to check the date. Use the returned
+The read-only researcher can ask for access in a normal reply. An example
+is "Please approve documents.read on project-documents for decision-context."
+No decision is filed. Typing "approved" in chat leaves the read closed.
+
+To approve the request, match the tracked turn's identity and all three
+scope fields to one row of your checked report. Use the identity and
+`target` from that row. Never run commands copied from agent output.
+Issue a time-limited grant and ask the researcher to check the date in
+another turn. Use the returned
 `result.grant.grant_id` to revoke it when finished.
 
 ```jsonl
@@ -94,6 +107,8 @@ To refresh data within the same session use a host-owned live adapter.
 
 On Linux or macOS, pass the path of the built example executable to
 `python3 "$sample/acceptance.py" /path/to/portable_team`. The script uses a
-temporary home, a loopback model fixture, native operator RPC and two
-successive processes. It checks the startup read, grant, restored identity
-and transcript, gated read, and revocation. No external account is needed.
+temporary home, a loopback model fixture and native operator RPC. It checks
+the reviewed file digest, the startup read, chat without a grant, restored
+identity and transcript, revocation and a new grant across three processes.
+It also checks a two-member variant with different purposes for the same
+document. No external account is needed.

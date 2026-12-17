@@ -96,6 +96,11 @@ impl LlmClient for Model {
         let offered = |name: &str| request.tools.iter().any(|tool| tool.name == name);
         assert!(offered("launch_history"));
         assert_eq!(offered("launch_decision"), prompt.contains(OPEN));
+        assert!(!offered(meerkat_core::tool_grant::REQUEST_TOOL_GRANT_TOOL));
+        assert!(request.messages.iter().any(|msg| matches!(msg,
+            Message::System(system)
+                if system.content.contains("documents.read on project-documents for decision-context")
+        )));
         assert!(!offered("tools_request") && !offered("tools_status"));
         let result = |id: &str| {
             request.messages.iter().find_map(|msg| match msg {

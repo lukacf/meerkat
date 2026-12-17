@@ -1,5 +1,6 @@
 """Exercise the local example with a scripted Responses API on loopback."""
 import contextlib
+import hashlib
 import http.server
 import json
 import os
@@ -15,6 +16,8 @@ HERE = Path(__file__).resolve().parent
 TEAM = HERE.parents[1] / "tests/fixtures/portable/team.json"
 PIN = "705e7373d5bc8b44ca96e5112e65637e036187ec03d062d28ddc3bad10a477d9"
 MEMBER = "researcher:main"
+ASK = "Please approve documents.read on project-documents for decision-context."
+READS = {0: "launch_history", 3: "launch_decision", 5: "launch_decision", 9: "launch_decision"}
 CONFIG = """
 [realm.global]
 default_binding = "loopback"
@@ -51,9 +54,9 @@ class Provider(http.server.BaseHTTPRequestHandler):
         def event(kind, **fields):
             self.wfile.write(b"data: " + json.dumps(dict(type=kind, **fields)).encode() + b"\n\n")
 
-        if index in (0, 2):
+        if index in READS:
             item = dict(type="function_call", id=f"fc_{index}", call_id=f"call_{index}",
-                        name="launch_history" if index == 0 else "launch_decision")
+                        name=READS[index])
             event("response.output_item.added", output_index=0,
                   item=dict(item, status="in_progress", arguments=""))
             event("response.function_call_arguments.delta", output_index=0,
@@ -63,7 +66,8 @@ class Provider(http.server.BaseHTTPRequestHandler):
             event("response.output_item.done", output_index=0,
                   item=dict(item, status="completed", arguments="{}"))
         else:
-            event("response.output_text.delta", delta=f"Test reply {index}")
+            reply = ASK if index in (1, 2, 7, 8, 11) else f"Test reply {index}"
+            event("response.output_text.delta", delta=reply)
         event("response.completed", response=dict(status="completed", output=[],
               usage=dict(input_tokens=10, output_tokens=5)))
 
@@ -94,12 +98,80 @@ def boot(cmd, env):
                 raise
 
 
-def turn(call, text):
-    sent = call("send", identity=MEMBER, content=text, track_turn=True)
-    result = call("wait_for_turn", identity=MEMBER, ticket=sent["turn"]["ticket"], timeout_ms=20000)
+def turn(call, text, identity=MEMBER):
+    sent = call("send", identity=identity, content=text, track_turn=True)
+    result = call("wait_for_turn", identity=identity, ticket=sent["turn"]["ticket"], timeout_ms=20000)
     assert result["state"] == "completed", result
-    assert result["identity"] == MEMBER
+    assert result["identity"] == identity
     return result["output"]
+
+
+def checked_target(report, identity, operation, resource, purpose):
+    # Use the reviewed scope and the identity confirmed by wait_for_turn.
+    # A reply is never an operator command.
+    key = (identity, operation, resource, purpose)
+    row, = (r for r in report["optional_reads"]
+            if (r["identity"], r["operation"], r["resource"], r["purpose"]) == key)
+    return row["target"]
+
+
+def paired(binary, root, config, env, server):
+    """Both members can ask about minutes, with separate targets and purposes."""
+    researcher, editor = "research:main", "editor:main"
+    design = json.loads((TEAM.parent / "paired.json").read_bytes())
+    records = json.loads((HERE / "paired.snapshots.json").read_bytes())
+    for member, resource, purpose, tool in [
+        (researcher, "agenda", "review-notes", "private_agenda"),
+        (researcher, "minutes", "review-notes", "private_minutes"),
+        (editor, "minutes", "verify-dates", "editor_minutes"),
+    ]:
+        scope = dict(member=member, operation="documents.read", resource=resource, purpose=purpose)
+        design["requirements"]["may_request"].append(dict(
+            **scope, review="operator", effect="read", role="service_connector"))
+        records["snapshots"].append(dict(
+            **scope, operator_reviewed=True, tool=tool,
+            description="Read " + resource, data={"text": "Meeting excerpt"}))
+    team, snapshots = root / "desk.json", root / "desk-records.json"
+    team.write_text(json.dumps(design))
+    snapshots.write_text(json.dumps(records))
+    args = [binary, "--team", team, "--approved-sha256", hashlib.sha256(team.read_bytes()).hexdigest(),
+            "--project", "launch-desk", "--snapshots", snapshots, "--meerkat-config", config]
+    report = json.loads(subprocess.check_output([*args, "--check"], env=env, cwd=root, timeout=15))
+    cmd = [*args, "--state-dir", root / "desk-state", "--snapshots-sha256", report["snapshots_sha256"]]
+    start = len(server.calls)
+    with boot(cmd, env) as call:
+        turn(call, "Check your sources.", researcher)
+        target = checked_target(report, researcher, "documents.read", "minutes", "review-notes")
+        grant = call("tool_grants/grant", identity=researcher, target=target, duration_ms=600000)
+        assert grant["grant"]["status"] == "active"
+        turn(call, "Check your sources.", editor)
+        assert not call("tool_grants/list", identity=editor)["grants"]
+        turn(call, "Check your sources after approval.", researcher)
+        target = checked_target(report, editor, "documents.read", "minutes", "verify-dates")
+        other = call("tool_grants/grant", identity=editor, target=target, duration_ms=600000)
+        assert other["grant"]["status"] == "active"
+        call("tool_grants/revoke", grant_id=grant["grant"]["grant_id"], reason="Reviewed")
+        turn(call, "Check your sources after approval.", editor)
+        turn(call, "Check your sources after revocation.", researcher)
+        call("tool_grants/revoke", grant_id=other["grant"]["grant_id"], reason="Reviewed")
+    before, peer, after, peer_after, revoked = server.calls[start:]
+    for request in (before, after, revoked):
+        prompt = json.dumps(request["input"])
+        assert prompt.count("ask the operator in your reply") == 1
+        for resource in ("agenda", "minutes"):
+            assert f"documents.read on {resource} for review-notes" in prompt
+        for marker in ("private_agenda", "verify-dates", "editor_minutes"):
+            assert marker not in json.dumps(request)
+    assert "private_minutes" not in json.dumps(before)
+    assert "private_minutes" in {t.get("name") for t in after["tools"]}
+    assert "private_minutes" not in {t.get("name") for t in revoked["tools"]}
+    for request in (peer, peer_after):
+        assert "documents.read on minutes for verify-dates" in json.dumps(request["input"])
+        for marker in ("review-notes", "private_minutes", "private_agenda"):
+            assert marker not in json.dumps(request)
+    assert "editor_minutes" not in json.dumps(peer)
+    assert "editor_minutes" in {t.get("name") for t in peer_after["tools"]}
+    print("Passed two-member isolation for request guidance and grant visibility.")
 
 
 def run(binary, root, server):
@@ -107,37 +179,88 @@ def run(binary, root, server):
                OPENAI_API_KEY="fixture-only", RUST_MIN_STACK="16777216")
     config = root / "loopback.toml"
     config.write_text(CONFIG.format(port=server.server_port))
-    cmd = [binary, "--team", TEAM, "--approved-sha256", PIN, "--project", "launch-brief",
-           "--snapshots", HERE / "launch-brief.snapshots.json", "--meerkat-config", config,
-           "--state-dir", root / "state"]
+    snapshots = root / "launch-brief.snapshots.json"
+    original = (HERE / snapshots.name).read_bytes()
+    snapshots.write_bytes(original)
+    args = [binary, "--team", TEAM, "--approved-sha256", PIN, "--project", "launch-brief",
+            "--snapshots", snapshots, "--meerkat-config", config]
+    report = json.loads(subprocess.check_output([*args, "--check"], env=env, cwd=root, timeout=15))
+    assert report["team_sha256"] == PIN
+    digest = hashlib.sha256(snapshots.read_bytes()).hexdigest()
+    assert report["snapshots_sha256"] == digest
+    assert report["entrypoint"] == MEMBER
+    assert report["optional_reads"] == [{
+        "identity": MEMBER, "operation": "documents.read", "resource": "project-documents",
+        "purpose": "decision-context", "target": {"kind": "tool", "name": "launch_decision"},
+    }]
+    assert "Friday morning" not in json.dumps(report)
+    state = root / "state"
+    start = [*args, "--state-dir", state]
+    unpinned = subprocess.run(start, env=env, cwd=root, capture_output=True, timeout=15)
+    assert unpinned.returncode and b"--snapshots-sha256" in unpinned.stderr
+    assert not state.exists()
+    cmd = [*start, "--snapshots-sha256", digest]
+    snapshots.write_bytes(original.replace(b"Friday morning", b"Monday afternoon"))
+    changed = subprocess.run(cmd, env=env, cwd=root, capture_output=True, timeout=15)
+    assert changed.returncode and b"snapshot file differs" in changed.stderr
+    assert not state.exists() and not server.calls
+    snapshots.write_bytes(original)
+
+    def grant(call):
+        target = checked_target(report, MEMBER, "documents.read", "project-documents", "decision-context")
+        receipt = call("tool_grants/grant", identity=MEMBER, target=target,
+                       duration_ms=600000, reason="Read the launch date")
+        assert receipt["grant"]["status"] == "active"
+        return receipt["grant"]["grant_id"]
+
+    def revoke(call, grant_id):
+        revoked = call("tool_grants/revoke", grant_id=grant_id, reason="Done")
+        assert revoked["changed"] and revoked["grant"]["status"] == "revoked"
+
     with boot(cmd, env) as call:
         agents = call("identity/list")["agents"]
         assert [agent["name"] for agent in agents] == [MEMBER]
-        assert turn(call, "Read the launch discussion.") == "Test reply 1"
+        assert turn(call, "Read the launch discussion and confirm the date.") == ASK
         session = call("status_identity", identity=MEMBER)["session_id"]
         assert session
-        receipt = call("tool_grants/grant", identity=MEMBER,
-                       target=dict(kind="tool", name="launch_decision"),
-                       duration_ms=600000, reason="Read the launch date")
-        assert receipt["grant"]["status"] == "active"
+        assert turn(call, "Approved. What date did they choose?") == ASK
+        assert not call("tool_grants/list", identity=MEMBER)["grants"]
+        first = grant(call)
+        assert turn(call, "Check the decision now.") == "Test reply 4"
     with boot(cmd, env) as call:
-        assert turn(call, "Read the decision.") == "Test reply 3"
+        assert turn(call, "Read the decision again.") == "Test reply 6"
         assert call("status_identity", identity=MEMBER)["session_id"] == session
-        revoked = call("tool_grants/revoke", grant_id=receipt["grant"]["grant_id"], reason="Done")
-        assert revoked["changed"] and revoked["grant"]["status"] == "revoked"
-        assert turn(call, "Check available tools.") == "Test reply 4"
+        revoke(call, first)
+        assert turn(call, "Check the source again.") == ASK
+    with boot(cmd, env) as call:
+        assert turn(call, "Can you reread the source?") == ASK
+        assert call("status_identity", identity=MEMBER)["session_id"] == session
+        assert not call("tool_grants/list", identity=MEMBER)["grants"]
+        second = grant(call)
+        assert second != first
+        assert turn(call, "Check the current decision.") == "Test reply 10"
+        revoke(call, second)
+        assert turn(call, "Can you check it again?") == ASK
 
     requests = server.calls
-    assert server.paths == ["/v1/responses"] * 5, server.paths
+    assert server.paths == ["/v1/responses"] * 12, server.paths
     for i, request in enumerate(requests):
         names = {t.get("name") for t in request["tools"]}
         assert "launch_history" in names
-        assert ("launch_decision" in names) == (i in (2, 3))
+        assert "request_tool_grant" not in names
+        assert ("launch_decision" in names) == (i in (3, 4, 5, 6, 9, 10))
+        prompt = json.dumps([item for item in request["input"] if item.get("role") == "system"])
+        assert prompt.count("Optional read of documents.read on project-documents for decision-context.") == 1
+        assert "ask the operator in your reply" in prompt
     assert "All six routes" in json.dumps(requests[1]["input"])
-    assert "Test reply 1" in json.dumps(requests[2]["input"])
-    assert "Friday morning" not in json.dumps(requests[2]["input"])
-    assert "Friday morning" in json.dumps(requests[3]["input"])
-    print("Passed startup read, resumed operator-approved read, revocation and three attributed turns.")
+    assert "Friday morning" not in json.dumps(requests[3]["input"])
+    assert "Test reply 4" in json.dumps(requests[5]["input"])
+    for i in READS:
+        result = next(item for item in requests[i + 1]["input"]
+                      if item.get("type") == "function_call_output" and item["call_id"] == f"call_{i}")
+        assert ("All six routes" if i == 0 else "Friday morning") in json.dumps(result)
+    print("Passed checked targets, chat-only refusal, two grants, two revocations and eight tracked turns.")
+    paired(binary, root, config, env, server)
 
 
 if __name__ == "__main__":

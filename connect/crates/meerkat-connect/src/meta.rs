@@ -126,6 +126,20 @@ impl SessionHook for ReadPlanHook {
             ));
         }
         let session = carrier.id();
+        // The factory validates declared denials before it mounts the
+        // grant request tool. Name that stock tool in the host vocabulary
+        // so a portable profile can hide it through Core's own policy.
+        if let Some(restriction) = build.declared_tool_restriction.as_mut()
+            && restriction
+                .deny
+                .contains(meerkat_core::tool_grant::REQUEST_TOOL_GRANT_TOOL)
+        {
+            restriction
+                .vocabulary
+                .entry(meerkat_core::ToolVocabularySource::HostTools)
+                .or_default()
+                .insert(meerkat_core::tool_grant::REQUEST_TOOL_GRANT_TOOL);
+        }
         let dispatcher = self
             .plan
             .for_member(session.clone(), identity.as_str(), self.resolver.as_ref())

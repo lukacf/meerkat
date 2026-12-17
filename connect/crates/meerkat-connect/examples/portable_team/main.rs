@@ -4,7 +4,7 @@ mod stdio;
 
 use clap::Parser;
 use meerkat_connect::{
-    embedded::{Id, ServiceAccess, SnapshotCatalog, SnapshotScope},
+    embedded::{Id, ReadResolver, ServiceAccess, SnapshotCatalog, SnapshotScope},
     portable::{
         PortableTeam,
         host::HostReads,
@@ -36,10 +36,13 @@ struct Options {
     /// Trusted local excerpts scoped to specific members. Never from the team.
     #[arg(long)]
     snapshots: Option<PathBuf>,
+    /// Required with --snapshots at startup. Use the digest reviewed with --check.
+    #[arg(long, requires = "snapshots")]
+    snapshots_sha256: Option<String>,
     /// Trusted destination model settings, loaded by the Meta gateway parser.
     #[arg(long)]
     meerkat_config: Option<PathBuf>,
-    /// Validate the local inputs without opening stores or starting Meta.
+    /// Print the checked team and optional grant targets as JSON without starting Meta.
     #[arg(long, conflicts_with = "state_dir")]
     check: bool,
     /// Private directory reserved for this host, outside the Forge export.
@@ -138,6 +141,15 @@ async fn run(options: Options) -> Result<()> {
     let project = &options.project;
     let team = PortableTeam::parse(project, &bytes)?;
     let snapshots = options.snapshots.map(fs::read).transpose()?;
+    let snapshot_digest = snapshots.as_deref().map(ContentDigest::of_bytes);
+    if !options.check && snapshot_digest.is_some() && options.snapshots_sha256.is_none() {
+        return Err("review the snapshots with --check and supply --snapshots-sha256".into());
+    }
+    if let Some(pin) = options.snapshots_sha256
+        && snapshot_digest.as_ref() != Some(&ContentDigest::parse(pin)?)
+    {
+        return Err("snapshot file differs from the reviewed SHA-256".into());
+    }
     let records = Arc::new(catalog(&team, project, snapshots.as_deref())?);
     let config = options
         .meerkat_config
@@ -147,11 +159,30 @@ async fn run(options: Options) -> Result<()> {
         .unwrap_or_default();
     let reads = HostReads::new(records.clone());
     if options.check {
+        // Only the operator sees the mapping from logical reads to native
+        // targets. Keep excerpt bodies and model configuration out of it.
+        let mut optional_reads = Vec::new();
+        for row in team.plan.requirements()?.filter(|r| r.operator_reviewed) {
+            let name = records
+                .reviewed_tool_name(row)
+                .ok_or("missing grant target")?;
+            optional_reads.push(serde_json::json!({
+                "identity": row.member,
+                "operation": row.access.operation,
+                "resource": row.access.resource,
+                "purpose": row.purpose,
+                "target": {"kind": "tool", "name": name},
+            }));
+        }
         let (_, entry) = team.into_meta_builder(Some(reads))?;
-        println!(
-            "Checked {project} ({approved}), entrypoint {}",
-            entry.as_str()
-        );
+        let report = serde_json::json!({
+            "project": project,
+            "team_sha256": approved.as_str(),
+            "snapshots_sha256": snapshot_digest.as_ref().map(ContentDigest::as_str),
+            "entrypoint": entry.as_str(),
+            "optional_reads": optional_reads,
+        });
+        println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
 
@@ -161,7 +192,11 @@ async fn run(options: Options) -> Result<()> {
         .state_dir
         .ok_or("missing destination state directory")?
         .join(ContentDigest::of_bytes(project.as_bytes()).as_str())
-        .join(ContentDigest::of_bytes(snapshots.as_deref().unwrap_or_default()).as_str());
+        .join(
+            snapshot_digest
+                .unwrap_or_else(|| ContentDigest::of_bytes(&[]))
+                .as_str(),
+        );
     let mut dirs = fs::DirBuilder::new();
     dirs.recursive(true);
     #[cfg(unix)]
@@ -280,6 +315,7 @@ mod tests {
             team: file,
             approved_sha256: ContentDigest::of_bytes(TEAM).to_string(),
             snapshots: None,
+            snapshots_sha256: None,
             meerkat_config: None,
             state_dir: Some(state.clone()),
             check: false,

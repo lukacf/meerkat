@@ -278,6 +278,8 @@ test('Advanced saves the exact reviewed definition without offering installation
     assert.match(document.querySelector('.app-shell .capability-requirements').textContent,
       /planner:main.*messages\.history.*launch-channel/);
     assert.match(preview.textContent, /contains no installer and grants no access/);
+    assert.match(preview.textContent, /Prepare the destination host/);
+    assert.doesNotMatch(preview.textContent, /asks for an optional read/);
     assert.equal(preview.querySelector('code').textContent, reviewedDigest);
     assert.doesNotMatch(preview.textContent, /Validated|install\.sh/);
     assert.equal(preview.querySelector('pre').textContent, reviewedTeam);
@@ -518,6 +520,11 @@ test('Advanced authors, reviews and saves service reads, then invalidates the re
     await click(document, 'Deployment');
     assert.equal(showsExport(document), false);
     assert.equal(button(document, 'Download deployment').disabled, true);
+    await click(document, 'Review package');
+    const handoff = document.querySelector('[aria-label="Portable team definition"]');
+    assert.match(handoff.textContent, /member asks for an optional read in a reply/);
+    assert.match(handoff.textContent, /member, operation, resource and purpose/);
+    assert.match(handoff.textContent, /in chat leaves the tool closed/);
     await click(document, 'Connections');
     await action('Undo last change');
     assert.deepEqual(requirements()['planner:main'].needs, [startup]);

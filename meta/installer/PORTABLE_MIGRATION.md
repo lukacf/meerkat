@@ -53,8 +53,9 @@ instructions, which can include sensitive text. The portable compiler uses
 read-only collaboration guidance and omits reusable application profiles.
 The destination must independently approve the candidate digest and supply
 its own models, account bindings and policy. Running this JSON requires a
-separate compatible Connect host with the portable team APIs described in
-[Connect PR #3881](https://github.com/lukacf/meerkat/pull/3881). The Forge
+separate compatible host with the [Connect portable team APIs](../../connect/crates/meerkat-connect/README.md#run-a-portable-team-on-meta).
+The [local Meta example](../../connect/crates/meerkat-connect/examples/portable_team/README.md)
+can check the candidate without starting a runtime. The Forge
 export command only creates the review file. See the
 [portable handoff](examples/capability-requirements/distribution.md).
 

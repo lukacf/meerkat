@@ -308,6 +308,15 @@ tools are covered by that member's gate. `SnapshotCatalog` derives the name
 from the same record it uses for the read. A custom host installing
 `ReadPlanHook` directly must declare the gate on the profile itself.
 
+Portable v1 profiles are read-only. Filing a durable grant request writes
+a decision, so these profiles hide `request_tool_grant` through the native
+tool policy. Each member gets its own optional operations, resources and
+purposes with guidance to ask the operator in a reply. This creates no
+pending decision. The operator can match the attributed request against
+the [checked destination report](examples/portable_team/README.md) and
+grant the named tool through Meta. Chat cannot open a gate. An ordinary
+host that permits durable requests can still offer Core's request tool.
+
 The [two-member test](tests/mobkit_setup_member/paired.rs) starts the
 [launch desk](tests/fixtures/portable/paired.json) and checks the live peer
 link. The researcher can read the discussion and the editor can read the

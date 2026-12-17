@@ -1196,11 +1196,14 @@ class CiWorkflowTests(unittest.TestCase):
         # The record's adapter is the module's answer, and the example's
         # start fails on a delivery its modules do not serve.
         delivery = (ROOT / "crates/meerkat-meta/src/runtime/delivery.rs").read_text()
-        self.assertIn('payload.get("adapter").and_then(Value::as_str)', delivery)
-        self.assertIn("outcome.sink_adapter = Some(adapter.to_string());", delivery)
+        self.assertIn("Ok(blocks) => Ok(decode_receipt(&blocks))", delivery)
+        self.assertIn("sink_adapter: receipt.adapter,", delivery)
+        self.assertIn('assert.equal(record.status, "sent",', check)
+        self.assertIn('assert.deepEqual(record.attempts, [{ attempt: 1, status: "sent", backoff_ms: 0 }])', check)
         example = (pack / "incident_command_center.rs").read_text()
         seed = example[example.index("pub async fn seed_runtime("):example.index("async fn wait_for_scenario_wiring(")]
         self.assertIn('.with_context(|| format!("seed delivery {}", delivery.idempotency_key))?;', seed)
+        self.assertIn("if record.status != DeliveryStatus::Sent {", seed)
 
     def test_the_acceptance_job_refuses_a_binary_console_backends_did_not_build(self):
         """The pack and digest steps of console-backends and the unpack step

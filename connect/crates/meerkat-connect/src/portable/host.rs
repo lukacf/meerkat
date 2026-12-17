@@ -6,7 +6,7 @@ use super::{
     http::{HttpPolicy, HttpRead, MemberHttp},
 };
 use crate::{
-    embedded::{Id, McpRead, PlanError, ReadResolver},
+    embedded::{Id, McpRead, PlanError, ReadResolver, UnconfiguredRead},
     fixed_http_read::FixedHttpRead,
     meta::{ReadPlanHook, ReadPlanHookError},
 };
@@ -31,6 +31,7 @@ use std::{
 /// tool grant, including when Meta rebuilds the member after a restart.
 pub struct HostReads {
     http: Vec<HttpRead>,
+    allow_unconfigured: bool,
     resolver: Arc<dyn ReadResolver + Send + Sync>,
 }
 
@@ -39,7 +40,16 @@ impl HostReads {
         Self {
             resolver,
             http: vec![],
+            allow_unconfigured: false,
         }
+    }
+
+    /// Let members ask about declared optional reads even when the host
+    /// cannot yet supply them. A missing read creates no tool or grant
+    /// target. Inspect [PreparedMetaTeam::unconfigured_reads] for setup.
+    pub fn allow_unconfigured_optional(mut self) -> Self {
+        self.allow_unconfigured = true;
+        self
     }
 
     /// Select a dedicated, already scoped HTTP operation for one optional
@@ -128,9 +138,13 @@ impl ReviewedRead {
 
 /// A Meta builder and the operator view derived from the same read plan.
 pub struct PreparedMetaTeam {
+    /// The proposed profile gates for native definition review. The
+    /// runtime's event log remains authoritative on resume.
+    pub definition: meerkat_mob::MobDefinition,
     pub builder: UnifiedRuntimeBuilder,
     pub entrypoint: AgentIdentity,
     pub optional_reads: Vec<ReviewedRead>,
+    pub unconfigured_reads: Vec<UnconfiguredRead>,
 }
 
 impl PortableTeam {
@@ -160,6 +174,7 @@ impl PortableTeam {
     /// operator review. Each session checks the exact same names at registration.
     pub fn prepare_meta(mut self, reads: Option<HostReads>) -> Result<PreparedMetaTeam, HostError> {
         let mut optional_reads = Vec::new();
+        let mut unconfigured_reads = Vec::new();
         let has_reads = self.plan.members().next().is_some();
         let mut builder = UnifiedRuntime::builder();
         if has_reads || reads.as_ref().is_some_and(|r| !r.http.is_empty()) {
@@ -177,6 +192,31 @@ impl PortableTeam {
                     )
                 })
                 .collect();
+            // Give each member its own logical requests, including the
+            // ones that still need setup. Never describe private adapters.
+            let mut guided = BTreeSet::new();
+            for row in self
+                .plan
+                .requirements()
+                .map_err(ReadPlanHookError::from)?
+                .filter(|r| r.operator_reviewed)
+            {
+                let (_, instructions) = members
+                    .get_mut(row.member.as_str())
+                    .ok_or(HostError::UnresolvedGate)?;
+                if guided.insert(row.member) {
+                    instructions.push(
+                        "These optional reads require operator review. Use a read only when its tool is available. \
+                         If you need a missing read, ask the operator in your reply. Include the operation, \
+                         resource and purpose. No request is filed automatically. A reply cannot grant access."
+                            .into(),
+                    );
+                }
+                instructions.push(format!(
+                    "Optional read of {} on {} for {}.",
+                    row.access.operation, row.access.resource, row.purpose
+                ));
+            }
             let mut http = BTreeMap::new();
             for route in reads.http {
                 let request = route.read.request();
@@ -195,13 +235,17 @@ impl PortableTeam {
                     .or_insert_with(|| MemberHttp::new(route.auth.clone()))
                     .add(route)?;
             }
-            self.plan = self
-                .plan
-                .with_reviewed_names(reads.resolver.as_ref())
-                .map_err(|error| match error {
-                    PlanError::Unresolved => HostError::UnresolvedGate,
-                    other => ReadPlanHookError::from(other).into(),
-                })?;
+            (self.plan, unconfigured_reads) = if reads.allow_unconfigured {
+                self.plan.with_available_names(reads.resolver.as_ref())
+            } else {
+                self.plan
+                    .with_reviewed_names(reads.resolver.as_ref())
+                    .map(|plan| (plan, vec![]))
+            }
+            .map_err(|error| match error {
+                PlanError::Unresolved => HostError::UnresolvedGate,
+                other => ReadPlanHookError::from(other).into(),
+            })?;
             optional_reads.extend(self.plan.reviewed_tools().map(|(row, name)| ReviewedRead {
                 identity: row.member.clone(),
                 operation: row.access.operation.clone(),
@@ -222,8 +266,8 @@ impl PortableTeam {
                 if !names.insert((&row.identity, &row.name)) {
                     return Err(HostError::UnresolvedGate);
                 }
-                let (id, instructions) = members
-                    .get_mut(row.identity.as_str())
+                let (id, _) = members
+                    .get(row.identity.as_str())
                     .ok_or(HostError::UnresolvedGate)?;
                 let profile = self
                     .definition
@@ -231,23 +275,9 @@ impl PortableTeam {
                     .get_mut(*id)
                     .and_then(|binding| binding.as_inline_mut())
                     .ok_or(HostError::UnresolvedGate)?;
-                // A grant request writes a decision. The portable read-only
-                // profile can only ask its operator in an ordinary reply.
-                // Show logical scopes from this member's reviewed declaration,
-                // never the destination's private adapter inventory.
                 if profile.tools.grant_gated.is_empty() {
                     profile.tools.deny.push(REQUEST_TOOL_GRANT_TOOL.into());
-                    instructions.push(
-                        "These optional reads require operator review. Use a read only when its tool is available. \
-                         If you need a missing read, ask the operator in your reply. Include the operation, \
-                         resource and purpose. No request is filed automatically. A reply cannot grant access."
-                            .into(),
-                    );
                 }
-                instructions.push(format!(
-                    "Optional read of {} on {} for {}.",
-                    row.operation, row.resource, row.purpose
-                ));
                 if let Some(server) = &row.mcp_server {
                     let read = http
                         .get(row.identity.as_str())
@@ -274,13 +304,15 @@ impl PortableTeam {
             builder = builder.session_hook(Arc::new(hook));
         }
         let builder = builder
-            .definition(self.definition)
+            .definition(self.definition.clone())
             .roster_provider(Arc::new(MutableRosterProvider::new(self.roster)))
             .topology_provider(Arc::new(Peers(self.edges)));
         Ok(PreparedMetaTeam {
+            definition: self.definition,
             builder,
             entrypoint: self.entrypoint,
             optional_reads,
+            unconfigured_reads,
         })
     }
 }

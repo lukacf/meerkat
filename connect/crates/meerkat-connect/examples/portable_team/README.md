@@ -38,13 +38,92 @@ purpose and destination target for each entry in `optional_reads`. The report om
 `snapshots_sha256` from the reviewed report for startup. The check
 establishes neither provider readiness nor a live grant.
 
-Omit `--snapshots` on a team without reads. For a team with reads, use
+Missing `needs` entries stop startup. A missing `may_request` entry appears in
+`unconfigured_reads` without a tool or grant target. You can omit the
+destination entirely if the team has no required reads and you plan to
+configure optional reads later. For examples, use
 [one member](launch-brief.snapshots.json) or [two members](paired.snapshots.json)
 as a guide. Each record binds an exact member, operation, resource and
 purpose to one named tool. The operator review flag must agree with the
 team. It places a native grant gate on that member. Keep the JSON data
 limited to the record that member may see. No record may contain an
 account secret or a full service export.
+
+## Add a read after the team asks for it
+
+An operator can provide a missing optional read without giving the team
+a new identity. Try the Launch brief example with just
+[the history](launch-brief.history.json). Use the variables from the
+first example and a fresh private state directory.
+
+```sh
+run_launch_brief() {
+  ./scripts/repo-cargo run --locked -p meerkat-connect --no-default-features \
+    --features meta-host --example portable_team -- \
+    --project launch-brief --team "$team" --approved-sha256 "$pin" \
+    --destination "$sample/launch-brief.history.json" "$@"
+}
+run_launch_brief --check
+```
+
+Review the history file. Set `history_pin` to its `destination_sha256` from
+the report. Start the team.
+
+```sh
+desk="$HOME/.local/state/launch-brief-late"
+run_launch_brief --destination-sha256 "$history_pin" --state-dir "$desk" --interactive
+```
+
+Ask for the launch date. The researcher can explain the missing read in
+a reply. Enter `/reads` to see the unnumbered setup row. No tool, grant
+or sign-in is available for it. Finish outstanding turns and enter `/quit`.
+
+Review [the decision](launch-brief.decision.json) and its exact scope.
+This file supplies the missing read. The same format can include a
+reviewed HTTP read as described below.
+
+```sh
+decision="$sample/launch-brief.decision.json"
+run_launch_brief --destination-sha256 "$history_pin" --add-reads "$decision" --check
+```
+
+Set `decision_pin` to the first value in `add_reads_sha256`. Check the new
+`optional_reads` target. Keep the original destination and state directory.
+
+```sh
+run_with_decision() {
+  run_launch_brief --destination-sha256 "$history_pin" --state-dir "$desk" \
+    --add-reads "$decision" --add-reads-sha256 "$decision_pin" --interactive "$@"
+}
+run_with_decision
+```
+
+The first attempt stops and prints the changed definition fields and the
+current Meta epoch. If those fields match the intended new gate, declare
+the update at the displayed epoch. A freshly created team starts at 1.
+
+```sh
+run_with_decision --apply-reads-at 1
+```
+
+Check `/reads`. The same conversation continues. Adding a file grants
+nothing. Use `/grant` only after reviewing the numbered row and confirming
+the tool name. Row numbers can change after an addition. On subsequent
+starts run `run_with_decision` without the one-time update flag.
+
+Keep every added file unchanged. Supply each `--add-reads` and matching
+`--add-reads-sha256` in their original order on each restart. Append one
+file per update to an existing team. A file can cover several missing
+optional scopes. It cannot replace a route, reuse a tool or server name,
+add a startup requirement or expand the approved team's requests.
+
+Meta holds the state directory during the update. The host first pins the
+reviewed file bytes, then asks Meta to commit the definition at the
+specified epoch. After an interruption, run the same command **without**
+`--apply-reads-at` first. If the update landed, the team can resume.
+If the previous definition still matches, review the displayed changes
+and epoch again before declaring them. A pinned file remains required
+even if startup fails. Stop and inspect any unrelated definition drift.
 
 ## Use a document from an HTTP service
 
@@ -209,7 +288,7 @@ generation and its Meta history. A different team digest for that project
 and snapshot set is refused. Use a new state directory for a new design,
 or integrate the library's reviewed update and rollback API.
 
-Changing even one byte of the destination file uses separate state. This
+Changing even one byte of the base destination file uses separate state. This
 isolates grants when a tool name could acquire a new meaning. Restoring
 the earlier bytes reopens their original state, including any saved
 accounts and grants still live there. Revoke old access explicitly before changing destinations.
@@ -225,7 +304,9 @@ identity and transcript, revocation and a new grant across three processes.
 It also checks a two-member variant with different purposes for the same
 document. Two interactive sessions check explicit confirmation, restart
 and revocation, including an agent reply that resembles a command.
-No external account is needed.
+It adds a read to teams with and without a startup read, tests competing
+hosts, then checks two successive updates, including wrong file order and
+stale epochs. No external account is needed.
 
 On Linux, also exercise the compiled operator with a temporary local
 browser fixture and Core's OAuth and MCP test server. The test needs the
@@ -240,6 +321,7 @@ profile and target directory.
   -- --ignored --exact
 ```
 
-The test checks status, login, a separate grant, same-session rebuild,
+The test adds an HTTP read to an existing team and checks status,
+login, a separate grant, same-session rebuild,
 two reads across process restarts, isolation after changing the account,
 revocation and local sign-out. No third-party provider is contacted.

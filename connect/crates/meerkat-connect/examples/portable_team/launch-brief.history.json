@@ -1,0 +1,20 @@
+{
+  "project": "launch-brief",
+  "snapshots": [
+    {
+      "member": "researcher:main",
+      "operation": "messages.history",
+      "resource": "launch-channel",
+      "purpose": "weekly-summary",
+      "operator_reviewed": false,
+      "tool": "launch_history",
+      "description": "Read the launch channel discussion",
+      "data": {
+        "messages": [
+          "The new trail map is ready. All six routes now have distance labels.",
+          "The parks team recorded the publication date in the launch decision."
+        ]
+      }
+    }
+  ]
+}

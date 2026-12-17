@@ -327,7 +327,7 @@ mod tests {
                 .iter()
                 .filter(|p| p.as_str() == "/authorize")
                 .count(),
-            1
+            2
         );
     }
 }

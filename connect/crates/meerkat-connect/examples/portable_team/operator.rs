@@ -2,6 +2,7 @@
 //! supplies the current gate and grant IDs, and Core adjudicates every use.
 
 use super::{http::AccountAction, stdio::read_line};
+use meerkat_connect::embedded::UnconfiguredRead;
 pub(super) use meerkat_connect::portable::host::ReviewedRead as Read;
 use meerkat_mobkit::identity_first::TurnTicket;
 use serde_json::{Value, json};
@@ -290,9 +291,15 @@ const HELP: &str = "Write a message to the entrypoint or use /ask MEMBER MESSAGE
 Commands   /members   /wait MEMBER TICKET   /reads   /grant NUMBER   /revoke NUMBER   /help   /quit
 HTTP reads   /account NUMBER   /login NUMBER   /logout NUMBER   /respawn NUMBER";
 
+pub(super) struct Review {
+    pub available: Vec<Read>,
+    pub missing: Vec<UnconfiguredRead>,
+}
+
 pub(super) fn run(
     entry: &str,
     reads: &[Read],
+    missing: &[UnconfiguredRead],
     input: &mut impl BufRead,
     send: impl Fn(String) -> io::Result<String>,
     account: impl Fn(&Read, AccountAction) -> io::Result<()>,
@@ -320,7 +327,17 @@ pub(super) fn run(
                 }
             }
             "/reads" => {
-                if reads.is_empty() {
+                for row in missing {
+                    println!(
+                        "Needs setup   {} may request {} on {} for {}",
+                        row.identity, row.operation, row.resource, row.purpose
+                    );
+                }
+                if !missing.is_empty() {
+                    println!(
+                        "Review a destination file with --check --add-reads FILE before restarting. Setup grants no access."
+                    );
+                } else if reads.is_empty() {
                     println!("This team has no optional reads.");
                 }
                 for (index, row) in reads.iter().enumerate() {
@@ -480,6 +497,7 @@ mod turn_tests {
         run(
             MEMBER,
             &[super::tests::reviewed_read()],
+            &[],
             &mut transcript,
             |line| {
                 let request: Value = serde_json::from_str(&line)?;
@@ -552,6 +570,7 @@ mod http_tests {
         let result = run(
             MEMBER,
             &[http()],
+            &[],
             &mut text.as_bytes(),
             |line| {
                 let request: Value = serde_json::from_str(&line)?;
@@ -582,6 +601,7 @@ mod http_tests {
         run(
             MEMBER,
             &[reviewed_read(), http()],
+            &[],
             &mut input,
             |_| panic!("unexpected RPC"),
             |row, login| {

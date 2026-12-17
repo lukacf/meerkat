@@ -115,6 +115,17 @@ pub struct ReadRequirement<'a> {
     pub operator_reviewed: bool,
 }
 
+/// An optional declaration with no destination adapter. It has no published
+/// name, server or grant target. Configuring it requires a new preparation
+/// of the original plan. This is diagnostic information only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnconfiguredRead {
+    pub identity: Id,
+    pub operation: Id,
+    pub resource: Id,
+    pub purpose: Id,
+}
+
 /// The complete scope of a read for the host to match against its own policy.
 pub struct ReadIntent<'a> {
     pub project: &'a Id,
@@ -130,7 +141,9 @@ pub struct ReadIntent<'a> {
 /// or create an approval as a side effect of reading a declaration.
 pub trait ReadResolver {
     /// A stable, host-selected name for the member profile before a session
-    /// exists. Portable Meta teams require it for every optional operation.
+    /// exists. Portable Meta teams require it for each configured local
+    /// optional operation. Returning None leaves no target in an explicitly
+    /// partial plan and fails a strict plan.
     /// Standalone sessions can use the name on their prepared adapter.
     fn reviewed_tool_name(
         &self,
@@ -326,17 +339,50 @@ impl ReadPlan {
     /// Bind each optional scope to one destination name before projecting
     /// the member gates. Session builds must publish exactly that name.
     /// A pin carries no approval and cannot be changed on the same plan.
-    pub fn with_reviewed_names(mut self, resolver: &dyn ReadResolver) -> Result<Self, PlanError> {
+    pub fn with_reviewed_names(self, resolver: &dyn ReadResolver) -> Result<Self, PlanError> {
+        self.bind_names(resolver, false).map(|(plan, _)| plan)
+    }
+
+    /// Bind all available optional names and return absent optional scopes
+    /// separately. Never downgrade a missing prerequisite, invalid adapter
+    /// name or lost pin to an unconfigured read.
+    pub fn with_available_names(
+        self,
+        resolver: &dyn ReadResolver,
+    ) -> Result<(Self, Vec<UnconfiguredRead>), PlanError> {
+        self.bind_names(resolver, true)
+    }
+
+    fn bind_names(
+        mut self,
+        resolver: &dyn ReadResolver,
+        allow_missing: bool,
+    ) -> Result<(Self, Vec<UnconfiguredRead>), PlanError> {
         self.validate_reads()?;
+        let mut missing = Vec::new();
         for (member, rows) in &mut self.members {
             for (access, row) in &mut rows.scopes {
                 let Admission::Optional { reviewed_name } = &row.admission else {
                     continue;
                 };
-                let name = resolver
-                    .reviewed_tool_name(row.view(&self.project, member, access))
-                    .filter(|n| super::valid_tool_name(n.as_str()))
-                    .ok_or(PlanError::Unresolved)?;
+                let Some(name) =
+                    resolver.reviewed_tool_name(row.view(&self.project, member, access))
+                else {
+                    if !allow_missing || reviewed_name.is_some() {
+                        return Err(PlanError::Unresolved);
+                    }
+                    rows.request_count -= 1;
+                    missing.push(UnconfiguredRead {
+                        identity: member.clone(),
+                        operation: access.operation.clone(),
+                        resource: access.resource.clone(),
+                        purpose: row.purpose.clone(),
+                    });
+                    continue;
+                };
+                if !super::valid_tool_name(name.as_str()) {
+                    return Err(PlanError::Unresolved);
+                }
                 if reviewed_name.as_ref().is_some_and(|old| old != &name) {
                     return Err(RegistrationError::ReviewedNameMismatch.into());
                 }
@@ -344,8 +390,17 @@ impl ReadPlan {
                     reviewed_name: Some(name),
                 };
             }
+            rows.scopes.retain(|_, row| {
+                !matches!(
+                    row.admission,
+                    Admission::Optional {
+                        reviewed_name: None
+                    }
+                )
+            });
         }
-        Ok(self)
+        self.members.retain(|_, rows| !rows.scopes.is_empty());
+        Ok((self, missing))
     }
 
     /// The destination names captured by [Self::with_reviewed_names], in

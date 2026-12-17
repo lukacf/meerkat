@@ -1,5 +1,6 @@
 //! Small trusted single-operator host. The operator owns stdin and the
 //! destination files. Never expose this stream to an agent or the network.
+mod additions;
 mod http;
 mod operator;
 mod stdio;
@@ -15,13 +16,7 @@ use meerkat_connect::{
 };
 use serde::Deserialize;
 use serde_json::Value;
-use std::{
-    collections::BTreeSet,
-    fs,
-    num::NonZeroU64,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::{collections::BTreeSet, fs, num::NonZeroU64, path::PathBuf, sync::Arc};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -41,6 +36,15 @@ struct Options {
     /// Required with --destination at startup. Use the digest reviewed with --check.
     #[arg(long, requires = "destination", visible_alias = "snapshots-sha256")]
     destination_sha256: Option<String>,
+    /// Append a file of previously unconfigured optional reads. Repeat in order.
+    #[arg(long)]
+    add_reads: Vec<PathBuf>,
+    /// Reviewed SHA-256 for each --add-reads file, in the same order.
+    #[arg(long, requires = "add_reads")]
+    add_reads_sha256: Vec<String>,
+    /// Declare a reviewed addition against this exact stored Meta definition epoch.
+    #[arg(long, requires = "add_reads", conflicts_with = "check")]
+    apply_reads_at: Option<NonZeroU64>,
     /// Trusted destination model settings, loaded by the Meta gateway parser.
     #[arg(long)]
     meerkat_config: Option<PathBuf>,
@@ -96,15 +100,32 @@ struct Excerpt {
     data: serde_json::Map<String, Value>,
 }
 
+#[cfg(test)]
 fn catalog(team: &PortableTeam, project: &str, source: Option<&[u8]>) -> Result<Sources> {
+    catalog_with_additions(team, project, source, &[])
+}
+
+fn catalog_with_additions(
+    team: &PortableTeam,
+    project: &str,
+    source: Option<&[u8]>,
+    additions: &[Vec<u8>],
+) -> Result<Sources> {
     let mut local = SnapshotCatalog::default();
     let mut routes = http::Routes::new();
     let mut names = BTreeSet::new();
-    if let Some(bytes) = source {
+    let base = source.into_iter().map(|bytes| (bytes, false));
+    for (bytes, addition) in base.chain(additions.iter().map(|file| (file.as_slice(), true))) {
         let input: Destination =
             serde_json::from_slice(bytes).map_err(|_| "invalid destination document")?;
         if input.project.as_str() != project {
             return Err("destination project differs from the reviewed project".into());
+        }
+        if addition
+            && ((input.snapshots.is_empty() && input.http_reads.is_empty())
+                || input.snapshots.iter().any(|row| !row.operator_reviewed))
+        {
+            return Err("--add-reads requires one or more optional reads only".into());
         }
         for row in input.http_reads {
             if !names.insert(row.tool.clone()) {
@@ -149,28 +170,21 @@ fn catalog(team: &PortableTeam, project: &str, source: Option<&[u8]>) -> Result<
         routes,
     };
     let mut missing = Vec::new();
-    let mut expected = 0;
+    let mut matched = 0;
     for row in team.plan.requirements()? {
-        expected += 1;
-        if !catalog.contains(&row) {
+        if catalog.contains(&row) {
+            matched += 1;
+        } else if !row.operator_reviewed {
             missing.push(format!(
-                "{} requires {} on {} for {} ({})",
-                row.member,
-                row.access.operation,
-                row.access.resource,
-                row.purpose,
-                if row.operator_reviewed {
-                    "operator review"
-                } else {
-                    "startup"
-                }
+                "{} requires {} on {} for {} at startup",
+                row.member, row.access.operation, row.access.resource, row.purpose,
             ));
         }
     }
     if !missing.is_empty() {
         return Err(missing.join("\n").into());
     }
-    if expected != names.len() {
+    if matched != names.len() {
         return Err("destination document contains unused or duplicate scopes".into());
     }
     Ok(catalog)
@@ -194,7 +208,26 @@ async fn run(options: Options) -> Result<()> {
     {
         return Err("destination or snapshot file differs from the reviewed SHA-256".into());
     }
-    let records = catalog(&team, project, destination.as_deref())?;
+    if options.add_reads.len() != options.add_reads_sha256.len()
+        && !(options.check && options.add_reads_sha256.is_empty())
+    {
+        return Err("supply one --add-reads-sha256 per --add-reads file, in order".into());
+    }
+    let additions = options
+        .add_reads
+        .iter()
+        .map(fs::read)
+        .collect::<std::io::Result<Vec<_>>>()?;
+    let digests: Vec<_> = additions
+        .iter()
+        .map(|bytes| ContentDigest::of_bytes(bytes))
+        .collect();
+    for (digest, pin) in digests.iter().zip(options.add_reads_sha256) {
+        if digest != &ContentDigest::parse(pin)? {
+            return Err("additional reads differ from the reviewed SHA-256".into());
+        }
+    }
+    let records = catalog_with_additions(&team, project, destination.as_deref(), &additions)?;
     let config = options
         .meerkat_config
         .as_deref()
@@ -205,7 +238,7 @@ async fn run(options: Options) -> Result<()> {
     // The check uses a memory-only account service and starts no server.
     let local = records.local.clone();
     let (reads, _) = http::Accounts::attach(
-        HostReads::new(local.clone()),
+        HostReads::new(local.clone()).allow_unconfigured_optional(),
         project,
         &records.routes,
         None,
@@ -233,6 +266,11 @@ async fn run(options: Options) -> Result<()> {
             "team_sha256": approved.as_str(),
             "snapshots_sha256": destination_digest.as_ref().map(ContentDigest::as_str),
             "destination_sha256": destination_digest.as_ref().map(ContentDigest::as_str),
+            "add_reads_sha256": digests,
+            "unconfigured_reads": prepared.unconfigured_reads.iter().map(|row| serde_json::json!({
+                "identity": row.identity, "operation": row.operation, "resource": row.resource,
+                "purpose": row.purpose,
+            })).collect::<Vec<_>>(),
             "entrypoint": prepared.entrypoint.as_str(),
             "startup_reads": startup,
             "optional_reads": prepared.optional_reads.iter().map(operator::report).collect::<Vec<_>>(),
@@ -257,8 +295,13 @@ async fn run(options: Options) -> Result<()> {
     dirs.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
-    dirs.create(&root)?;
-    let store = toolkit_store::SqliteStore::open(root.join("selection.sqlite"))?;
+    let file = root.join("selection.sqlite");
+    let store = if options.apply_reads_at.is_some() {
+        toolkit_store::SqliteStore::open_existing(file)?
+    } else {
+        dirs.create(&root)?;
+        toolkit_store::SqliteStore::open(file)?
+    };
     let selector = TeamSelector::new(&store, "local", project)?;
     // The operator reviewed the complete design including model choices.
     // This check covers static inputs only. Boot still needs provider access.
@@ -266,9 +309,12 @@ async fn run(options: Options) -> Result<()> {
         candidate
             .plan
             .requirements()
-            .is_ok_and(|mut rows| rows.all(|row| records.contains(&row)))
+            .is_ok_and(|mut rows| rows.all(|row| row.operator_reviewed || records.contains(&row)))
     };
     let selected = match selector.current().await? {
+        None if options.apply_reads_at.is_some() => {
+            return Err("no existing team selection to update".into());
+        }
         None => selector.activate(None, &approved, &bytes, ready).await?,
         Some(current) => current,
     };
@@ -276,47 +322,81 @@ async fn run(options: Options) -> Result<()> {
         .recover(selected.revision, &approved, &bytes, ready)
         .await?;
     let state = root.join(selected.generation.to_string());
+    if options.apply_reads_at.is_some() && !state.is_dir() {
+        return Err("no existing team state to update".into());
+    }
     dirs.create(&state)?;
+    let state = fs::canonicalize(state)?;
     let (reads, accounts) = http::Accounts::attach(
-        HostReads::new(local),
+        HostReads::new(local).allow_unconfigured_optional(),
         project,
         &records.routes,
         Some(&state),
         &config,
     )?;
-    Box::pin(serve(
-        team.prepare_meta(Some(reads))?,
-        accounts,
+    let mut prepared = team.prepare_meta(Some(reads))?;
+    // Use Meta's own state claim and startup checks across review, update
+    // and resume. An ordinary Meta host competes for the same claim.
+    prepared.builder = prepared
+        .builder
+        .session_identity_config_root(&state)
+        .persistent_state(&state)
+        .continuity_from_state_dir(&state)
+        .await?;
+    let previous = |count| -> Result<_> {
+        let base_team = PortableTeam::parse(project, &bytes)?;
+        let sources = catalog_with_additions(
+            &base_team,
+            project,
+            destination.as_deref(),
+            &additions[..count],
+        )?;
+        let (reads, _) = http::Accounts::attach(
+            HostReads::new(sources.local).allow_unconfigured_optional(),
+            project,
+            &sources.routes,
+            None,
+            &config,
+        )?;
+        Ok(base_team.prepare_meta(Some(reads))?.definition)
+    };
+    if let Some((storage, provenance)) = Box::pin(additions::configure(
+        &store,
+        selected.generation,
+        &digests,
         &state,
-        config,
-        options.interactive,
+        &prepared.definition,
+        options.apply_reads_at,
+        previous,
     ))
-    .await
+    .await?
+    {
+        prepared.builder = prepared.builder.mob_storage(storage, provenance);
+    }
+    prepared.builder = prepared.builder.meerkat_config(config);
+    Box::pin(serve(prepared, accounts, options.interactive)).await
 }
 
 async fn serve(
     team: PreparedMetaTeam,
     accounts: Option<http::Accounts>,
-    state: &Path,
-    config: meerkat_core::Config,
     interactive: bool,
 ) -> Result<()> {
     let PreparedMetaTeam {
+        definition: _,
         builder,
         entrypoint,
         optional_reads,
+        unconfigured_reads,
     } = team;
-    let builder = builder
-        .meerkat_config(config)
-        .session_identity_config_root(state)
-        .persistent_state(state)
-        .continuity_from_state_dir(state)
-        .await?;
     let runtime = Box::pin(builder.build()).await?;
     let result = Box::pin(stdio::serve(
         &runtime,
         entrypoint.as_str(),
-        interactive.then_some(optional_reads),
+        interactive.then_some(operator::Review {
+            available: optional_reads,
+            missing: unconfigured_reads,
+        }),
         accounts.as_ref(),
     ))
     .await;
@@ -493,12 +573,74 @@ mod tests {
     }
 
     #[test]
-    fn missing_scope_diagnostic_covers_startup_and_optional_reads() {
+    fn missing_scope_diagnostic_only_blocks_required_reads() {
         let team = PortableTeam::parse(PROJECT, TEAM).unwrap();
         let err = catalog(&team, PROJECT, None).err().unwrap().to_string();
         assert!(err.contains("messages.history on launch-channel"));
-        assert!(err.contains("documents.read on project-documents"));
-        assert!(err.contains("operator review"));
+        assert!(!err.contains("documents.read"));
+    }
+
+    #[test]
+    fn additions_are_disjoint_optional_scopes_and_cannot_change_a_pin() {
+        use meerkat_connect::embedded::PlanError;
+        let team = PortableTeam::parse(PROJECT, TEAM).unwrap();
+        let base = include_bytes!("launch-brief.history.json");
+        let extra = include_bytes!("launch-brief.decision.json").to_vec();
+        let load =
+            |additional: &[Vec<u8>]| catalog_with_additions(&team, PROJECT, Some(base), additional);
+        let partial = load(&[]).unwrap();
+        let complete = load(std::slice::from_ref(&extra)).unwrap();
+        for invalid in [
+            vec![base.to_vec()],
+            vec![extra.clone(), extra.clone()],
+            vec![br#"{"project":"launch-brief"}"#.to_vec()],
+        ] {
+            assert!(load(&invalid).is_err());
+        }
+        for (key, value) in [
+            ("tool", Value::from("launch_history")),
+            ("purpose", Value::from("different")),
+            ("operator_reviewed", Value::Bool(false)),
+        ] {
+            let mut doc: Value = serde_json::from_slice(&extra).unwrap();
+            doc["snapshots"][0][key] = value;
+            assert!(load(&[serde_json::to_vec(&doc).unwrap()]).is_err(), "{key}");
+        }
+        let pinned = team
+            .plan
+            .with_reviewed_names(complete.local.as_ref())
+            .unwrap();
+        assert!(matches!(
+            pinned.with_available_names(partial.local.as_ref()),
+            Err(PlanError::Unresolved)
+        ));
+    }
+
+    #[test]
+    fn a_missing_optional_read_has_no_grant_target_and_needs_explicit_opt_in() {
+        let parse = || PortableTeam::parse(PROJECT, TEAM).unwrap();
+        let local = catalog(
+            &parse(),
+            PROJECT,
+            Some(include_bytes!("launch-brief.history.json")),
+        )
+        .unwrap()
+        .local;
+        assert!(
+            parse()
+                .prepare_meta(Some(HostReads::new(local.clone())))
+                .is_err()
+        );
+        let partial = parse()
+            .prepare_meta(Some(HostReads::new(local).allow_unconfigured_optional()))
+            .unwrap();
+        assert!(partial.optional_reads.is_empty());
+        assert_eq!(partial.unconfigured_reads.len(), 1);
+        assert_eq!(
+            partial.unconfigured_reads[0].resource.as_str(),
+            "project-documents"
+        );
+        assert_eq!(partial.definition, parse().definition);
     }
 
     #[test]
@@ -539,6 +681,9 @@ mod tests {
                 approved_sha256: ContentDigest::of_bytes(TEAM).to_string(),
                 destination: Some(file.clone()),
                 destination_sha256: snapshots_sha256,
+                add_reads: vec![],
+                add_reads_sha256: vec![],
+                apply_reads_at: None,
                 meerkat_config: None,
                 state_dir: Some(state.clone()),
                 check: false,
@@ -561,6 +706,9 @@ mod tests {
             approved_sha256: ContentDigest::of_bytes(TEAM).to_string(),
             destination: None,
             destination_sha256: None,
+            add_reads: vec![],
+            add_reads_sha256: vec![],
+            apply_reads_at: None,
             meerkat_config: None,
             state_dir: Some(state.clone()),
             check: false,

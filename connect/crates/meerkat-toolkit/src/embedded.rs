@@ -11,7 +11,8 @@ pub use snapshots::{SnapshotCatalog, SnapshotScope};
 mod requirements;
 use requirements::Object;
 pub use requirements::{
-    PlanError, ReadIntent, ReadPlan, ReadRequirement, ReadResolver, valid_member_identity,
+    PlanError, ReadIntent, ReadPlan, ReadRequirement, ReadResolver, UnconfiguredRead,
+    valid_member_identity,
 };
 
 pub use crate::binding::ServiceAccess;

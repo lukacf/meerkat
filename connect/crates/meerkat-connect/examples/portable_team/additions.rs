@@ -1,0 +1,431 @@
+//! Ordered file pins for one team selection. The caller holds Meta’s state claim
+//! and has already checked the files and their scopes. A pin grants no access.
+
+use super::{ContentDigest, Result};
+use meerkat_mob::{MobDefinition, MobStorage};
+use meerkat_mobkit::{
+    mob_composition_manifest::{
+        MobStorageProvenance, persistent_mob_storage, verify_before_resume,
+    },
+    mob_handle_runtime::auto_mark_declared_resume_overrides,
+    spec_update_ceremony::{commit_spec_update, propose_spec_update},
+    storage_layout::EVENT_LOG_DB_FILE_NAME,
+};
+use std::collections::BTreeSet;
+use std::{num::NonZeroU64, path::Path};
+use toolkit_store::{
+    AdmissionOutcome, AdmissionRequest, RecordData, StoreError, StoreKey, StoredRecord,
+    ToolkitStore, Transition,
+};
+use uuid::Uuid;
+
+const SCHEMA: &str = "portable-team-additions";
+const INVALID: &str = "invalid stored destination file pins";
+const CONFLICT: &str = "destination file pins changed during startup";
+const UNKNOWN: &str =
+    "destination pin write outcome is unknown. Inspect the selection store before retrying.";
+
+fn key(generation: Uuid) -> StoreKey {
+    StoreKey {
+        realm: "local".into(),
+        owner: SCHEMA.into(),
+        id: generation.to_string(),
+    }
+}
+
+fn encode(generation: Uuid, revision: u64, digests: &[ContentDigest]) -> RecordData {
+    // Bind the store revision into the checksum. One append can add many
+    // files, so the list length alone cannot detect a replayed record.
+    RecordData {
+        schema: SCHEMA.into(),
+        version: 1,
+        body: serde_json::json!({
+            "generation": generation, "revision": revision, "digests": digests
+        }),
+    }
+}
+
+fn distinct(digests: &[ContentDigest]) -> bool {
+    digests.iter().collect::<BTreeSet<_>>().len() == digests.len()
+}
+
+fn decode(generation: Uuid, record: &StoredRecord) -> Result<Vec<ContentDigest>> {
+    let digests: Vec<ContentDigest> =
+        serde_json::from_value(record.data.body["digests"].clone()).map_err(|_| INVALID)?;
+    if record.key != key(generation)
+        || record.revision == 0
+        || record.revision > digests.len() as u64
+        || !distinct(&digests)
+        || record.data != encode(generation, record.revision, &digests)
+        || record.data.digest().map_err(|_| INVALID)? != record.content_digest
+    {
+        return Err(INVALID.into());
+    }
+    Ok(digests)
+}
+
+fn write_error(error: StoreError) -> &'static str {
+    match error {
+        StoreError::Conflict | StoreError::AdmissionConflict | StoreError::AlreadyExists => {
+            CONFLICT
+        }
+        _ => UNKNOWN,
+    }
+}
+
+// Connect pins the exact input bytes. Only Meta's declared update can
+// change a running team's definition. Verify the complete predecessor before
+// accepting an append. An interruption after pinning leaves the same inputs
+// eligible for explicit retry at the original epoch.
+pub(super) async fn configure(
+    store: &dyn ToolkitStore,
+    generation: Uuid,
+    digests: &[ContentDigest],
+    state: &Path,
+    supplied: &MobDefinition,
+    apply_at: Option<NonZeroU64>,
+    previous: impl FnOnce(usize) -> Result<MobDefinition>,
+) -> Result<Option<(MobStorage, MobStorageProvenance)>> {
+    let pins = existing(store, generation, digests).await?;
+    let old_len = pins.as_ref().map_or(0, |(_, old)| old.len());
+    if digests.is_empty() {
+        return Ok(None);
+    }
+    let path = state.join(EVENT_LOG_DB_FILE_NAME);
+    let snapshot = if path.try_exists()? {
+        MobStorage::read_definition_snapshot(&path).await?
+    } else {
+        None
+    };
+    let Some(snapshot) = snapshot else {
+        if apply_at.is_some() {
+            return Err("no existing team definition at this destination".into());
+        }
+        pin(store, generation, digests).await?;
+        return Ok(None);
+    };
+    let mut desired = supplied.clone();
+    auto_mark_declared_resume_overrides(&mut desired);
+    if snapshot.definition() == &desired {
+        if old_len != digests.len() {
+            return Err("stored team already has these gates without matching file pins".into());
+        }
+        if apply_at.is_some() {
+            return Err("definition already matches. Restart without --apply-reads-at".into());
+        }
+        return Ok(None);
+    }
+    // One additional file may bind many reads in a single declaration.
+    let prefix = digests.len() - 1;
+    if old_len < prefix {
+        return Err("append one file per definition update".into());
+    }
+    let mut prior = previous(prefix)?;
+    auto_mark_declared_resume_overrides(&mut prior);
+    verify_before_resume(&path, snapshot.definition(), &prior)?;
+    let (storage, provenance) = persistent_mob_storage(path)?;
+    let proposal = propose_spec_update(&storage, &desired).await?;
+    let epoch = snapshot.epoch();
+    if proposal.observed_revision() != epoch {
+        return Err("the stored definition changed during review".into());
+    }
+    if apply_at.map(NonZeroU64::get) != Some(epoch) {
+        return Err(format!(
+            "review changes to {} and supply --apply-reads-at {epoch} to declare this addition",
+            proposal.diverged_fields().join(", ")
+        )
+        .into());
+    }
+    pin(store, generation, digests).await?;
+    let receipt = commit_spec_update(&storage, proposal).await?;
+    eprintln!(
+        "Meta updated the team definition from epoch {} to {}.",
+        receipt.previous_revision, receipt.committed_revision
+    );
+    Ok(Some((storage, provenance)))
+}
+
+async fn existing(
+    store: &dyn ToolkitStore,
+    generation: Uuid,
+    digests: &[ContentDigest],
+) -> Result<Option<(StoredRecord, Vec<ContentDigest>)>> {
+    store.capabilities().require_durable_contract()?;
+    if generation.is_nil() {
+        return Err("missing team selection generation".into());
+    }
+    if !distinct(digests) {
+        return Err("duplicate destination file digest".into());
+    }
+    let current = store.get(&key(generation)).await?;
+    let prior = current
+        .as_ref()
+        .map(|r| decode(generation, r))
+        .transpose()?
+        .unwrap_or_default();
+    if !digests.starts_with(&prior) {
+        return Err("supply all previously pinned destination files unchanged and in order before new files".into());
+    }
+    Ok(current.map(|record| (record, prior)))
+}
+
+async fn pin(store: &dyn ToolkitStore, generation: Uuid, digests: &[ContentDigest]) -> Result<()> {
+    let old = existing(store, generation, digests).await?;
+    if digests.len() == old.as_ref().map_or(0, |(_, prior)| prior.len()) {
+        return Ok(());
+    }
+    append(store, generation, old.map(|(record, _)| record), digests).await
+}
+
+async fn append(
+    store: &dyn ToolkitStore,
+    generation: Uuid,
+    current: Option<StoredRecord>,
+    digests: &[ContentDigest],
+) -> Result<()> {
+    let key = key(generation);
+    let revision = current
+        .as_ref()
+        .map_or(0, |r| r.revision)
+        .checked_add(1)
+        .ok_or(INVALID)?;
+    let data = encode(generation, revision, digests);
+    data.validate()?;
+    let written = if let Some(prior) = current {
+        store
+            .compare_and_swap(Transition {
+                key,
+                expected_revision: prior.revision,
+                expected_digest: Some(prior.content_digest),
+                claim: None,
+                data,
+                events: vec![],
+                effects: vec![],
+            })
+            .await
+            .map_err(write_error)?
+    } else {
+        match store
+            .admit(AdmissionRequest {
+                admission_key: key.id.clone(),
+                key,
+                data,
+                events: vec![],
+                effects: vec![],
+            })
+            .await
+            .map_err(write_error)?
+        {
+            AdmissionOutcome::Created(record) => record,
+            AdmissionOutcome::Existing(_) => return Err(CONFLICT.into()),
+        }
+    };
+    if written.revision != revision || decode(generation, &written).ok().as_deref() != Some(digests)
+    {
+        return Err(UNKNOWN.into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use toolkit_store::SqliteStore;
+
+    fn files() -> [ContentDigest; 3] {
+        [b"a", b"b", b"c"].map(|bytes| ContentDigest::of_bytes(bytes))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pinned_inputs_after_interruption_require_the_original_definition_and_explicit_update()
+    {
+        use meerkat_mobkit::UnifiedRuntime;
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("team");
+        let path = temp.path().join("selection.sqlite");
+        let generation = Uuid::new_v4();
+        let pins = &files()[..1];
+        let prior = MobDefinition::from_toml(
+            "[mob]\nid = \"brief\"\n[profiles.writer]\nmodel = \"gpt-5.4\"",
+        )
+        .unwrap();
+        let mut desired = prior.clone();
+        desired
+            .profiles
+            .values_mut()
+            .next()
+            .unwrap()
+            .as_inline_mut()
+            .unwrap()
+            .tools
+            .grant_gated
+            .tools
+            .insert("document");
+        let runtime = Box::pin(
+            UnifiedRuntime::builder()
+                .definition(prior.clone())
+                .persistent_state(&state)
+                .build(),
+        )
+        .await
+        .unwrap();
+        assert!(Box::pin(runtime.shutdown()).await.cleanup_completed());
+        drop(runtime);
+        {
+            let store = SqliteStore::open(&path).unwrap();
+            // Simulate a process exit between accepting the bytes and declaring the update.
+            pin(&store, generation, pins).await.unwrap();
+        }
+        let store = SqliteStore::open_existing(&path).unwrap();
+        let retry = |at, old: MobDefinition| {
+            configure(&store, generation, pins, &state, &desired, at, move |_| {
+                Ok(old)
+            })
+        };
+        assert!(retry(None, prior.clone()).await.is_err());
+        assert!(retry(NonZeroU64::new(2), prior.clone()).await.is_err());
+        assert!(retry(NonZeroU64::new(1), desired.clone()).await.is_err());
+        assert!(
+            retry(NonZeroU64::new(1), prior.clone())
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(retry(None, prior.clone()).await.unwrap().is_none());
+        assert!(retry(NonZeroU64::new(1), prior).await.is_err());
+        let snapshot = MobStorage::read_definition_snapshot(state.join(EVENT_LOG_DB_FILE_NAME))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.epoch(), 2);
+        auto_mark_declared_resume_overrides(&mut desired);
+        assert_eq!(snapshot.definition(), &desired);
+    }
+
+    #[tokio::test]
+    async fn reopen_allows_only_the_same_ordered_prefix_and_preserves_noops() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("selection.sqlite");
+        let id = Uuid::new_v4();
+        let pins = files();
+        let first = {
+            let store = SqliteStore::open(&path).unwrap();
+            pin(&store, id, &[]).await.unwrap();
+            assert!(pin(&store, Uuid::nil(), &pins).await.is_err());
+            assert!(
+                pin(&store, id, &[pins[0].clone(), pins[0].clone()])
+                    .await
+                    .is_err()
+            );
+            assert!(store.get(&key(id)).await.unwrap().is_none());
+            pin(&store, id, &pins[..2]).await.unwrap();
+            store.get(&key(id)).await.unwrap().unwrap()
+        };
+        let store = SqliteStore::open_existing(&path).unwrap();
+        pin(&store, id, &pins[..2]).await.unwrap();
+        let reordered = [pins[1].clone(), pins[0].clone()];
+        let changed = [pins[0].clone(), pins[2].clone()];
+        for invalid in [&pins[..0], &pins[..1], &reordered, &changed] {
+            assert!(pin(&store, id, invalid).await.is_err());
+        }
+        assert_eq!(store.get(&key(id)).await.unwrap().unwrap(), first);
+        pin(&store, id, &pins).await.unwrap();
+        let other = Uuid::new_v4();
+        pin(&store, other, &reordered).await.unwrap();
+        let saved = store.get(&key(id)).await.unwrap().unwrap();
+        assert_eq!(saved.revision, 2);
+        assert_eq!(decode(id, &saved).unwrap(), pins);
+    }
+
+    #[tokio::test]
+    async fn stale_admissions_and_transitions_cannot_replace_a_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("selection.sqlite");
+        let left = SqliteStore::open(&path).unwrap();
+        let right = SqliteStore::open_existing(&path).unwrap();
+        let id = Uuid::new_v4();
+        let pins = files();
+        pin(&left, id, &pins[..1]).await.unwrap();
+        for attempted in [&pins[..1], &pins[..2]] {
+            assert_eq!(
+                append(&right, id, None, attempted)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                CONFLICT
+            );
+        }
+        let prior = right.get(&key(id)).await.unwrap();
+        let mut wrong_digest = prior.clone().unwrap();
+        wrong_digest.content_digest = pins[2].to_string();
+        assert_eq!(
+            append(&right, id, Some(wrong_digest), &pins[..2])
+                .await
+                .unwrap_err()
+                .to_string(),
+            CONFLICT
+        );
+        pin(&left, id, &pins[..2]).await.unwrap();
+        let rival = [pins[0].clone(), pins[2].clone()];
+        assert_eq!(
+            append(&right, id, prior, &rival)
+                .await
+                .unwrap_err()
+                .to_string(),
+            CONFLICT
+        );
+        let winner = right.get(&key(id)).await.unwrap().unwrap();
+        assert_eq!(decode(id, &winner).unwrap(), pins[..2]);
+        right.release_custody().await.unwrap();
+        assert_eq!(
+            append(&right, id, Some(winner), &pins)
+                .await
+                .unwrap_err()
+                .to_string(),
+            UNKNOWN
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupt_or_replayed_records_cannot_be_reused_or_extended() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(dir.path().join("selection.sqlite")).unwrap();
+        let id = Uuid::new_v4();
+        let pins = files();
+        pin(&store, id, &pins[..2]).await.unwrap();
+        let mut record = store.get(&key(id)).await.unwrap().unwrap();
+        let original = record.clone();
+        record.content_digest.clear();
+        assert!(decode(id, &record).is_err());
+        for field in ["generation", "digests", "unexpected"] {
+            record.data.body[field] = serde_json::Value::Null;
+            record.content_digest = record.data.digest().unwrap();
+            assert!(decode(id, &record).is_err());
+            record = original.clone();
+        }
+        record.data.version += 1;
+        record.content_digest = record.data.digest().unwrap();
+        assert!(decode(id, &record).is_err());
+        record.data = encode(id, 1, &[pins[0].clone(), pins[0].clone()]);
+        record.content_digest = record.data.digest().unwrap();
+        assert!(decode(id, &record).is_err());
+        store
+            .compare_and_swap(Transition {
+                key: key(id),
+                expected_revision: original.revision,
+                expected_digest: Some(original.content_digest),
+                claim: None,
+                data: original.data,
+                events: vec![],
+                effects: vec![],
+            })
+            .await
+            .unwrap();
+        for list in [&pins[..2], &pins[..]] {
+            assert_eq!(
+                pin(&store, id, list).await.unwrap_err().to_string(),
+                INVALID
+            );
+        }
+    }
+}

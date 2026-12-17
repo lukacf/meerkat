@@ -245,6 +245,123 @@ def interactive(args, digest, root, env, server):
     print("Passed interactive chat, safe replies, exact confirmation, restart and revocation.")
 
 
+def late_read(binary, root, config, env, server, with_history):
+    start = len(server.calls)
+    base = HERE / "launch-brief.history.json"
+    addition = HERE / "launch-brief.decision.json"
+    team = TEAM
+    if not with_history:
+        design = json.loads(TEAM.read_bytes())
+        design["requirements"]["needs"] = []
+        team = root / "no-startup.json"
+        team.write_text(json.dumps(design))
+    args = [binary, "--project", "launch-brief", "--team", team,
+            "--approved-sha256", hashlib.sha256(team.read_bytes()).hexdigest(),
+            "--meerkat-config", config]
+    if with_history:
+        args += ["--destination", base, "--destination-sha256",
+                 hashlib.sha256(base.read_bytes()).hexdigest()]
+    extra = ["--add-reads", addition]
+    state = ["--state-dir", root / "late"]
+    report = json.loads(subprocess.check_output([*args, *extra, "--check"], env=env, cwd=root, timeout=15))
+    assert "Friday morning" not in json.dumps(report)
+    target = checked_target(report, MEMBER, "documents.read", "project-documents", "decision-context")
+    digest, = report["add_reads_sha256"]
+    extended = [*args, *extra, "--add-reads-sha256", digest, *state]
+    apply = [*extended, "--apply-reads-at", "1"]
+
+    def refused(cmd, message):
+        child = subprocess.run(cmd, env=env, cwd=root, input="", capture_output=True, text=True, timeout=20)
+        assert child.returncode and message in child.stderr, child.stderr
+
+    unused = root / "no-selection"
+    refused([*args, *extra, "--add-reads-sha256", digest, "--state-dir", unused,
+             "--apply-reads-at", "1"], "Error:")
+    assert not unused.exists()
+    refused([*args, *extra, *state], "--add-reads-sha256")
+    refused([*args, *extra, "--add-reads-sha256", "0" * 64, *state], "SHA-256")
+    output = subprocess.check_output([*args, *state, "--interactive"], env=env, cwd=root,
+                                     input="/reads\n/grant 1\n/quit\n", text=True, timeout=30)
+    assert "Needs setup" in output and "Choose a number" in output
+    assert "launch_decision" not in output and "project-documents" in output
+    server.replies[start] = ASK
+    server.reads[start + 2] = "launch_decision"
+    with boot([*args, *state], env) as call:
+        assert turn(call, "What would help?") == ASK
+        session = call("status_identity", identity=MEMBER)["session_id"]
+        assert session
+        refused(apply, "StateDir")
+    # Neither the competing host nor this preview may pin the new file.
+    refused(extended, "--apply-reads-at 1")
+    with boot([*args, *state], env) as call:
+        assert call("identity/list")["agents"][0]["name"] == MEMBER
+    with boot(apply, env) as call:
+        turn(call, "Is that read available?")
+        assert call("status_identity", identity=MEMBER)["session_id"] == session
+        assert not call("tool_grants/list", identity=MEMBER)["grants"]
+        grant = call("tool_grants/grant", identity=MEMBER, target=target,
+                     duration_ms=600000, reason="Read the decision")["grant"]
+        assert grant["status"] == "active"
+        turn(call, "Read the decision.")
+        assert call("tool_grants/revoke", grant_id=grant["grant_id"], reason="Done")["changed"]
+    refused(apply, "already matches")
+    refused([*args, *state], "previously pinned")
+    with boot(extended, env) as call:
+        turn(call, "Is it still available?")
+        assert call("status_identity", identity=MEMBER)["session_id"] == session
+    initial, configured, granted, result, revoked = server.calls[start:]
+    assert ASK in json.dumps(configured["input"])
+    for req in [initial, configured, granted, result, revoked]:
+        names = {tool.get("name") for tool in req.get("tools", [])}
+        assert ("launch_history" in names) == with_history
+        assert "request_tool_grant" not in names, names
+        assert ("launch_decision" in names) == (req is granted or req is result), names
+    assert "Friday morning" in json.dumps(result["input"])
+    print("Passed late local read, exclusive update, transcript, grant and revocation. Startup read", with_history)
+
+
+def successive_reads(binary, root, config, env):
+    design = json.loads(TEAM.read_bytes())
+    requests = design["requirements"]["may_request"]
+    requests.append(dict(requests[0], resource="archive"))
+    team = root / "two-optional.json"
+    team.write_text(json.dumps(design))
+    base = HERE / "launch-brief.history.json"
+    first = HERE / "launch-brief.decision.json"
+    second = root / "archive.json"
+    archive = json.loads(first.read_bytes())
+    archive["snapshots"][0].update(resource="archive", tool="archived_decision")
+    second.write_text(json.dumps(archive))
+    state = root / "successive"
+
+    def host(*files, epoch=None, error=None):
+        args = [binary, "--team", team, "--approved-sha256", hashlib.sha256(team.read_bytes()).hexdigest(),
+                "--project", "launch-brief", "--meerkat-config", config, "--state-dir", state,
+                "--destination", base, "--destination-sha256", hashlib.sha256(base.read_bytes()).hexdigest(),
+                "--interactive"]
+        for file in files:
+            args.extend(["--add-reads", file, "--add-reads-sha256", hashlib.sha256(file.read_bytes()).hexdigest()])
+        if epoch:
+            args.extend(["--apply-reads-at", str(epoch)])
+        child = subprocess.run(args, env=env, cwd=root, input="/reads\n/quit\n",
+                               capture_output=True, text=True, timeout=30)
+        if error:
+            assert child.returncode and error in child.stderr, child.stderr
+        else:
+            assert child.returncode == 0, child.stderr
+        return child.stdout
+
+    assert host().count("Needs setup") == 2
+    host(first, second, epoch=1, error="one file per definition update")
+    assert host(first, epoch=1).count("Needs setup") == 1
+    host(first, second, epoch=1, error="--apply-reads-at 2")
+    assert host(first, second, epoch=2).count("Active direct grants   0") == 2
+    host(second, first, error="previously pinned")
+    host(first, error="previously pinned")
+    assert host(first, second).count("Active direct grants   0") == 2
+    print("Passed successive declarations, stale revision, reorder and omission checks.")
+
+
 def run(binary, root, server):
     env = dict(HOME=str(root), PATH=os.defpath, XDG_CONFIG_HOME=str(root / "config"),
                OPENAI_API_KEY="fixture-only", RUST_MIN_STACK="16777216")
@@ -333,6 +450,9 @@ def run(binary, root, server):
     print("Passed checked targets, chat-only refusal, two grants, two revocations and eight tracked turns.")
     paired(binary, root, config, env, server)
     interactive(args, digest, root, env, server)
+    for with_history in (True, False):
+        late_read(binary, root, config, env, server, with_history)
+    successive_reads(binary, root, config, env)
 
 
 if __name__ == "__main__":

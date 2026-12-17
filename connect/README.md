@@ -17,7 +17,9 @@ Start with the [portable team example](crates/meerkat-connect/examples/portable_
 Use `--check` to inspect the team without calling a model. With reviewed
 inputs, use `--interactive` to talk to members and manage their optional
 reads. You can [use a local excerpt alongside a reviewed HTTP read](crates/meerkat-connect/examples/portable_team/README.md#use-a-document-from-an-http-service)
-and sign in through the host browser. This development path covers read-only teams. The published
+and sign in through the host browser. You can also
+[add a missing read after the team asks](crates/meerkat-connect/examples/portable_team/README.md#add-a-read-after-the-team-asks-for-it)
+and keep the same conversation. This development path covers read-only teams. The published
 0.9.16 packages below use the original setup workflow.
 
 ## Install and use

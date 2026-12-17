@@ -323,6 +323,16 @@ Use `team.prepare_meta(Some(reads))?` to get the builder, entrypoint and
 for current grants. Keep mappings stable across boots while a decision or
 grant can survive. The in-memory check covers one prepared plan.
 
+By default an optional read without an adapter name fails preparation.
+Use `HostReads::new(resolver).allow_unconfigured_optional()` to start with
+those reads listed in `prepared.unconfigured_reads`. The member can ask
+for them in a reply. They have no tool or grant target. Required reads
+still have to resolve. Prepare the original team again with the added
+adapters. For a persistent team, compare the proposed `prepared.definition`
+to the current definition and use Meta's native declaration procedure.
+The [operator example](examples/portable_team/README.md#add-a-read-after-the-team-asks-for-it)
+shows how to keep earlier bindings stable while adding a scope.
+
 A custom host installing `ReadPlanHook` directly must declare the gate on
 the profile itself. Call `plan.with_reviewed_names(resolver)?` before
 installing the hook to check each scope at registration. With an unbound

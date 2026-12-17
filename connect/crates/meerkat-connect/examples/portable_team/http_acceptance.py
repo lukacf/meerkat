@@ -9,7 +9,7 @@ import tempfile
 import threading
 from urllib.parse import urlsplit
 
-from acceptance import CONFIG, HERE, MEMBER, PIN, TEAM, Provider
+from acceptance import ASK, CONFIG, HERE, MEMBER, PIN, TEAM, Provider
 
 
 def run(root, model, binary, endpoint, account, echo):
@@ -46,72 +46,124 @@ visit(callback)
     config.write_text(CONFIG.format(port=model.server_port))
     doc = json.loads((HERE / "launch-brief.destination.json").read_bytes())
     doc["http_reads"][0].update(url=endpoint, account=account, raw_operation="echo")
-    destination = root / "destination.json"
-    destination.write_text(json.dumps(doc))
-    args = [binary, "--team", TEAM, "--approved-sha256", PIN, "--project", "launch-brief",
-            "--destination", destination, "--meerkat-config", config]
-    report = json.loads(subprocess.check_output([*args, "--check"], env=env, cwd=root, timeout=15))
-    digest = hashlib.sha256(destination.read_bytes()).hexdigest()
-    assert report["destination_sha256"] == digest
-    assert report["startup_reads"] == [{
-        "identity": MEMBER, "operation": "messages.history", "resource": "launch-channel",
-        "purpose": "weekly-summary", "tool": "launch_history"}]
-    assert report["optional_reads"][0]["target"] == {
-        "kind": "mcp_server", "server": "launch-documents", "tools": ["launch_decision"]}
-    assert endpoint not in json.dumps(report) and account not in json.dumps(report)
-    cmd = [*args, "--state-dir", root / "state", "--destination-sha256", digest, "--interactive"]
+    other_account = "other-fixture-subject"
+    decision = dict(identity=MEMBER, operation="documents.read", resource="project-documents",
+                    purpose="decision-context")
+    target = dict(kind="mcp_server", server="launch-documents", tools=["launch_decision"])
 
-    def chat(*lines, command=cmd):
+    def checked(destination, *additions, configured=True):
+        args = [binary, "--team", TEAM, "--approved-sha256", PIN, "--project", doc["project"],
+                "--destination", destination, "--meerkat-config", config]
+        digest = hashlib.sha256(destination.read_bytes()).hexdigest()
+        pins = ["--destination-sha256", digest]
+        digests = []
+        for addition in additions:
+            args.extend(["--add-reads", addition])
+            pin = hashlib.sha256(addition.read_bytes()).hexdigest()
+            digests.append(pin)
+            pins.extend(["--add-reads-sha256", pin])
+        output = subprocess.check_output([*args, "--check"], env=env, cwd=root, timeout=15, text=True)
+        assert endpoint not in output and account not in output and other_account not in output
+        report = json.loads(output)
+        assert report["destination_sha256"] == digest
+        assert report["add_reads_sha256"] == digests
+        assert report["startup_reads"] == [{
+            "identity": MEMBER, "operation": "messages.history", "resource": "launch-channel",
+            "purpose": "weekly-summary", "tool": "launch_history"}]
+        assert report["unconfigured_reads"] == ([] if configured else [decision])
+        assert report["optional_reads"] == ([dict(decision, target=target)] if configured else [])
+        return [*args, *pins, "--state-dir", root / "state", "--interactive"]
+
+    def chat(command, *lines):
         child = subprocess.run(command, cwd=root, env=env, input="\n".join(lines) + "\n",
                                capture_output=True, text=True, timeout=60)
         output = child.stdout + child.stderr
-        assert "/authorize" not in output and account not in output and "canary-" not in output
+        assert "/authorize" not in output and "canary-" not in output
+        assert account not in output and other_account not in output and endpoint not in output
         assert child.returncode == 0, output
         return output
 
-    first = chat("What do you need?", "/account 1", "/login 1", "/reads",
+    def rejected(command, message=None):
+        result = subprocess.run(command, cwd=root, env=env, input="/quit\n",
+                                capture_output=True, text=True, timeout=15)
+        assert result.returncode == 1 and "Error:" in result.stderr
+        assert "Team ready." not in result.stdout
+        assert account not in result.stderr and other_account not in result.stderr
+        if message:
+            assert message in result.stderr, result.stderr
+
+    # The team can start and ask about a logical scope before a destination
+    # supplies a route. Its ordinary reply survives the clean process exit.
+    base = root / "history.json"
+    base.write_text(json.dumps(dict(project=doc["project"], snapshots=doc["snapshots"])))
+    initial = checked(base, configured=False)
+    assert ASK in chat(initial, "What do you need?", "/quit")
+    request, = model.calls
+    assert "documents.read on project-documents for decision-context" in json.dumps(request["input"])
+    assert "launch_decision" not in json.dumps(request)
+
+    addition = root / "documents.json"
+    routes = dict(project=doc["project"], http_reads=doc["http_reads"])
+    addition.write_text(json.dumps(routes))
+    cmd = checked(base, addition)
+    rejected(cmd, "--apply-reads-at 1")
+    rejected([*cmd, "--apply-reads-at", "2"], "--apply-reads-at 1")
+    first = chat([*cmd, "--apply-reads-at", "1"], "Can you read it after configuration?", "/account 1", "/reads", "/login 1", "/reads",
                  "Did login alone grant access?", "/grant 1", "launch_decision",
                  "/respawn 1", MEMBER, "Check the document.", "/quit")
-    assert "Account sign-in required." in first and "Account authorized." in first, first
-    assert "Active direct grants   0" in first and "next member build" in first, first
-    assert "on the same session" in first, first
-    # A different account on the same URL, server and tool must inherit
-    # neither an authorized account nor a grant for the original mapping.
-    original = destination.read_bytes()
-    doc["http_reads"][0]["account"] = "other-fixture-subject"
-    destination.write_text(json.dumps(doc))
-    rejected = subprocess.run(cmd, cwd=root, env=env, input="/quit\n",
-                              capture_output=True, text=True, timeout=15)
-    assert rejected.returncode and "SHA-256" in rejected.stderr
-    other = cmd.copy()
-    other[other.index("--destination-sha256") + 1] = hashlib.sha256(destination.read_bytes()).hexdigest()
-    isolated = chat("/account 1", "/reads", "/quit", command=other)
-    assert "Account sign-in required." in isolated and "Active direct grants   0" in isolated, isolated
-    destination.write_bytes(original)
+    before, authorized, after = first.partition("Account authorized.")
+    assert "Account sign-in required." in before and "Active direct grants   0" in before, first
+    assert authorized and "Active direct grants   0" in after, first
+    assert "next member build" in after and "on the same session" in after, first
+    recovered = json.dumps(model.calls[1]["input"])
+    assert "What do you need?" in recovered and ASK in recovered
 
-    second = chat("/account 1", "/reads", "Read it again.", "/revoke 1", "Check access.", "/quit")
+    # The original state now requires this exact addition. Even a valid,
+    # separately reviewed change to its account cannot replace it.
+    rejected(initial)
+    other_routes = [dict(doc["http_reads"][0], account=other_account)]
+    addition.write_text(json.dumps(dict(routes, http_reads=other_routes)))
+    rejected(cmd, "SHA-256")
+    rejected(checked(base, addition))
+    addition.write_text(json.dumps(routes))
+    second = chat(cmd, "/account 1", "/reads", "Read it again.", "/revoke 1", "Check access.", "/quit")
     assert "Account authorized." in second and "Active direct grants   1" in second, second
     assert "Revoked grant" in second, second
-    third = chat("/account 1", "/reads", "Can you still read it?",
+    third = chat(cmd, "/account 1", "/reads", "Can you still read it?",
                  "/logout 1", "launch-documents", "/quit")
     assert "Account authorized." in third and "Active direct grants   0" in third, third
     assert "Signed out locally." in third, third
-    fourth = chat("/account 1", "/quit")
+    fourth = chat(cmd, "/account 1", "/quit")
     assert "Account sign-in required." in fourth, fourth
 
-    assert len(model.calls) == 8, len(model.calls)
-    assert model.paths == ["/v1/responses"] * 8
+    # A complete destination has its own state. A different account on the
+    # same URL, server and tool inherits neither login nor grant.
+    full = root / "destination.json"
+    full.write_text(json.dumps(doc))
+    original = checked(full)
+    signed_in = chat(original, "/login 1", "/grant 1", "launch_decision", "/quit")
+    assert "Account authorized." in signed_in and "next member build" in signed_in, signed_in
+    full.write_text(json.dumps(dict(doc, http_reads=other_routes)))
+    rejected(original, "SHA-256")
+    isolated = chat(checked(full), "/account 1", "/reads", "/quit")
+    assert "Account sign-in required." in isolated and "Active direct grants   0" in isolated, isolated
+    full.write_text(json.dumps(doc))
+    restored = chat(original, "/account 1", "/reads", "/quit")
+    assert "Account authorized." in restored and "Active direct grants   1" in restored, restored
+
+    assert len(model.calls) == 9, len(model.calls)
+    assert model.paths == ["/v1/responses"] * 9
     for index, call in enumerate(model.calls):
         names = {t.get("name") for t in call["tools"]}
         assert "launch_history" in names and "request_tool_grant" not in names
-        assert ("launch_decision" in names) == (index in (2, 3, 4, 5)), (index, names)
+        assert ("launch_decision" in names) == (index in (3, 4, 5, 6)), (index, names)
         payload = json.dumps(call)
         assert account not in payload and endpoint not in payload and "canary-" not in payload
-        if index in (3, 5):
+        if index in (4, 6):
             assert any(item.get("call_id") == f"call_{index-1}" and
                        item.get("type") == "function_call_output" and echo in json.dumps(item)
                        for item in call["input"])
-    assert "Test reply 3" in json.dumps(model.calls[4]["input"])
+    assert "Test reply 4" in json.dumps(model.calls[5]["input"])
 
 
 if __name__ == "__main__":
@@ -119,8 +171,8 @@ if __name__ == "__main__":
         raise SystemExit("Requires Linux and enabled assertions")
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), Provider) as model:
-        model.calls, model.paths, model.replies = [], [], {}
-        model.reads = {2: "launch_decision", 4: "launch_decision"}
+        model.calls, model.paths, model.replies = [], [], {0: ASK}
+        model.reads = {3: "launch_decision", 5: "launch_decision"}
         worker = threading.Thread(target=model.serve_forever)
         worker.start()
         try:

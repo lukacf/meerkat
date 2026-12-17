@@ -36,7 +36,7 @@ pub(super) fn read_line(input: &mut impl BufRead) -> io::Result<Option<String>> 
 fn exchange(
     requests: mpsc::Sender<Request>,
     entry: String,
-    interactive: Option<Vec<operator::Read>>,
+    interactive: Option<operator::Review>,
 ) -> io::Result<()> {
     let mut input = io::stdin().lock();
     let submit = |command| {
@@ -50,18 +50,25 @@ fn exchange(
     };
     let send = |line| submit(Command::Rpc(line));
     if let Some(reads) = interactive {
-        return operator::run(&entry, &reads, &mut input, send, |row, action| {
-            let Some(server) = row.mcp_server.clone() else {
-                return Ok(());
-            };
-            if action == AccountAction::Login {
-                println!("Checking the account. Complete any sign-in in your local browser.");
-                io::stdout().flush()?;
-            }
-            let result = submit(Command::Account { server, action })?;
-            println!("{result}");
-            Ok(())
-        });
+        return operator::run(
+            &entry,
+            &reads.available,
+            &reads.missing,
+            &mut input,
+            send,
+            |row, action| {
+                let Some(server) = row.mcp_server.clone() else {
+                    return Ok(());
+                };
+                if action == AccountAction::Login {
+                    println!("Checking the account. Complete any sign-in in your local browser.");
+                    io::stdout().flush()?;
+                }
+                let result = submit(Command::Account { server, action })?;
+                println!("{result}");
+                Ok(())
+            },
+        );
     }
     while let Some(line) = read_line(&mut input)? {
         let response = send(line)?;
@@ -78,7 +85,7 @@ fn exchange(
 pub(super) async fn serve(
     runtime: &UnifiedRuntime,
     entry: &str,
-    interactive: Option<Vec<operator::Read>>,
+    interactive: Option<operator::Review>,
     accounts: Option<&Accounts>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let live = runtime

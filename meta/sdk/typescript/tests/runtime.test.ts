@@ -2315,6 +2315,8 @@ describe("MobHandle.sendDelivery()", () => {
     const { handle, calls, setResponse } = createMockRuntime();
     setResponse(() => ({
       status: "sent",
+      receipt_contract: "adapter_receipt_v1",
+      attempts: [{ attempt: 1, status: "sent", backoff_ms: 0 }],
       delivery_id: "dlv-1",
     }));
 

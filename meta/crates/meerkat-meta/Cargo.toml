@@ -190,8 +190,8 @@ futures = "0.3"
 fs2 = "0.4"
 object_store = { version = "0.13", features = ["fs"] }
 meerkat-core = { workspace = true }
-# Meta owns the R3 chain and publication obligation. The generated set
-# operations refer directly to indexmap.
+# Meta owns external adapter calls, the R3 chain and publication.
+# Generated set operations refer directly to indexmap.
 meerkat-machine-dsl.workspace = true
 meerkat-machine-schema.workspace = true
 indexmap.workspace = true

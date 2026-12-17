@@ -180,6 +180,7 @@ async function main() {
       record,
       `seeded delivery ${idempotencyKey} is not in the delivery history: the fixture's modules did not serve it: ${JSON.stringify(deliveryHistory)}`,
     );
+    assert.equal(record.receipt_contract, "adapter_receipt_v1");
     assert.equal(record.status, "sent", `missing receipt for ${idempotencyKey}`);
     assert.deepEqual(record.attempts, [{ attempt: 1, status: "sent", backoff_ms: 0 }]);
     assert.equal(

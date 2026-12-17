@@ -1843,6 +1843,92 @@ async fn settling_detached_writes_lands_the_cursor_writes_in_flight() {
     );
 }
 
+/// A host that atomically replaces documents must observe the same v3
+/// state as a SQLite ledger, even if a stale owner tries to publish next.
+#[tokio::test]
+async fn approval_documents_survive_a_stale_writer_and_a_host_failover() {
+    use crate::gating_persistence::{GATING_STATE_DOCUMENT, GatingStatePersistence};
+    use crate::runtime::{GatingEvaluateRequest, GatingRiskTier, GatingWithdrawRequest};
+    let runtime = || {
+        crate::start_meta_runtime(
+            crate::MetaConfig {
+                modules: vec![],
+                discovery: crate::DiscoverySpec {
+                    namespace: "host-approval".into(),
+                    modules: vec![],
+                },
+                pre_spawn: vec![],
+            },
+            vec![],
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap()
+    };
+    let request = || GatingEvaluateRequest {
+        action: "Publish report".into(),
+        actor_id: "worker".into(),
+        risk_tier: GatingRiskTier::R3,
+        rationale: Some("review".into()),
+        requested_approver: Some("owner".into()),
+        approval_recipient: None,
+        approval_channel: None,
+        approval_timeout_ms: Some(600_000),
+        entity: None,
+        topic: None,
+    };
+    let fixture = Fixture::new();
+    let expected = {
+        let provider = fixture.open(&fixture.process()).await.unwrap();
+        let db: Arc<dyn PersistentMetadataStore> =
+            Arc::new(SpiMetadataStore::new(provider.realm.documents().clone()));
+        let mut live = runtime();
+        let writer = GatingStatePersistence::restore(&db, &mut live)
+            .await
+            .unwrap();
+        let first = live.evaluate_gating_action(request()).pending_id.unwrap();
+        let owner = Arc::new(tokio::sync::Mutex::new(live));
+        assert!(writer.persist(&owner).await);
+        let mut old = runtime();
+        let competing = GatingStatePersistence::restore(&db, &mut old)
+            .await
+            .unwrap();
+        assert_eq!(old.list_gating_pending()[0].pending_id, first);
+        {
+            let mut gate = owner.lock().await;
+            let _second = gate.evaluate_gating_action(request()).pending_id.unwrap();
+            gate.withdraw_gating_action(GatingWithdrawRequest {
+                pending_id: first,
+                reason: None,
+            })
+            .unwrap();
+        }
+        assert!(writer.persist(&owner).await);
+        let _third = old.evaluate_gating_action(request()).pending_id.unwrap();
+        let stale = Arc::new(tokio::sync::Mutex::new(old));
+        assert!(!competing.persist(&stale).await);
+        assert!(stale.lock().await.gating_commit_revision().is_none());
+        let state = owner.lock().await.gating_state_snapshot();
+        assert_eq!(
+            db.realm_document(GATING_STATE_DOCUMENT)
+                .await
+                .unwrap()
+                .unwrap(),
+            serde_json::to_string(&state).unwrap()
+        );
+        state
+    };
+    fixture.lapse();
+    let provider = fixture.open(&fixture.process()).await.unwrap();
+    let db: Arc<dyn PersistentMetadataStore> =
+        Arc::new(SpiMetadataStore::new(provider.realm.documents().clone()));
+    let mut new = runtime();
+    let _writer = GatingStatePersistence::restore(&db, &mut new)
+        .await
+        .unwrap();
+    assert_eq!(new.list_gating_pending(), expected.pending);
+    assert_eq!(new.gating_state_snapshot().audit, expected.audit);
+}
+
 /// Realm documents (the console audit log's pages, a runtime's kept gating
 /// state) are documents of the host store realm: written, listed by prefix
 /// and removed, and read again after a failover.

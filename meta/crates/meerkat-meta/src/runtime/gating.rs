@@ -12,8 +12,9 @@ mod notice;
 mod protocol;
 
 pub(crate) use protocol::Encoder as GatingSnapshotEncoder;
+pub(crate) use protocol::rows::{Delta as GatingDelta, Edits as GatingEdits};
 use protocol::{Admission, Change, Command};
-pub(super) use protocol::{Book, Ledger};
+pub(super) use protocol::{Book, Ledger, rows};
 
 pub(crate) struct ApprovalIntent {
     pub(crate) entry: GatingPendingEntry,
@@ -342,11 +343,21 @@ impl MetaRuntimeHandle {
         &mut self,
         snapshot: GatingStateSnapshot,
     ) -> Result<(), GatingStateRestoreError> {
+        self.restore_gating_rows(snapshot, GatingEdits::default())
+    }
+
+    /// Only the SQLite read that supplied this snapshot knows the row
+    /// positions. A document import always starts a new projection.
+    pub(crate) fn restore_gating_rows(
+        &mut self,
+        snapshot: GatingStateSnapshot,
+        edits: GatingEdits,
+    ) -> Result<(), GatingStateRestoreError> {
         if self.gating_sequence != 0 || !self.gates.pristine() || !self.gating_audit.is_empty() {
             return Err(GatingStateRestoreError::RuntimeNotPristine);
         }
         validate_gating_snapshot(&snapshot)?;
-        self.gates = Book::restore(&snapshot, self.gating_frozen)?;
+        self.gates = Book::restore(&snapshot, self.gating_frozen, edits)?;
         self.gating_audit = snapshot.audit;
         for protocol::Interrupted {
             action,
@@ -757,6 +768,16 @@ impl MetaRuntimeHandle {
         self.refresh_gating_timeouts();
         self.flush_gating_notices();
         (!self.gating_store_unavailable).then_some(self.gating_revision)
+    }
+
+    pub(crate) fn gating_commit_rows(&mut self, prior: Option<u64>) -> rows::Delta {
+        self.gates.changed_rows(
+            prior,
+            self.gating_revision,
+            self.gating_epoch.clone(),
+            self.gating_sequence,
+            &self.gating_audit,
+        )
     }
 
     pub(crate) fn gating_writer(
@@ -2598,6 +2619,7 @@ mod notification_disposition_tests {
 
     fn record(status: DeliveryStatus) -> DeliveryRecord {
         DeliveryRecord {
+            receipt_contract: crate::runtime::DeliveryReceiptContract::AdapterReceiptV1,
             delivery_id: "delivery-000001".to_string(),
             route_id: "route-1".to_string(),
             mob_id: None,
@@ -2801,17 +2823,25 @@ mod withdraw_tests {
             ..Default::default()
         });
         let mut encoder = GatingSnapshotEncoder::default();
+        let mut prior = None;
         let mut check = |owner: &mut MetaRuntimeHandle| {
             let state = owner.gating_state_snapshot();
             let public = serde_json::to_string(&state).unwrap();
             for _ in 0..2 {
-                assert_eq!(encoder.encode(&state).unwrap(), public);
+                let delta = owner.gating_commit_rows(prior);
+                prior = owner.gating_commit_revision();
+                assert_eq!(encoder.encode(delta).unwrap(), public);
             }
         };
         check(&mut host);
         let first = pend(&mut host);
         let second = pend(&mut host);
         check(&mut host);
+        // Advance the cache and lose that write. A later capture must
+        // include both the omitted admission and the newer escalation.
+        let committed = host.gating_commit_revision();
+        let _third = pend(&mut host);
+        drop(host.gating_commit_rows(committed));
         let next = host
             .decide_gating_action(decide(&first, GatingDecision::Escalate))
             .unwrap()
@@ -2835,13 +2865,12 @@ mod withdraw_tests {
             .withdraw_gating_action(withdraw(&second, None))
             .unwrap();
         check(&mut restarted);
-        // Content is compared even when the row ID survives.
+        // A fresh import must replace cached content even if a row ID survives.
         let mut updated = restarted.gating_state_snapshot();
         updated.audit[0].detail = serde_json::json!({"upgrade":"format version"});
-        assert_eq!(
-            encoder.encode(&updated).unwrap(),
-            serde_json::to_string(&updated).unwrap()
-        );
+        let mut imported = owner();
+        imported.restore_gating_state(updated).unwrap();
+        check(&mut imported);
     }
 
     #[test]

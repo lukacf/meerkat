@@ -91,8 +91,8 @@ pub(crate) use console_ingress::{
 };
 pub use event_transport::normalize_event_line;
 pub(crate) use gating::{
-    APPROVAL_NOTIFICATION_KIND, GATING_REQUEST_MOB_KEY, GatingRequestMob, GatingSnapshotEncoder,
-    MEMORY_CONFLICT_LOOKUP_FAILED_EVENT, gating_row_is_an_evaluations,
+    APPROVAL_NOTIFICATION_KIND, GATING_REQUEST_MOB_KEY, GatingDelta, GatingEdits, GatingRequestMob,
+    GatingSnapshotEncoder, MEMORY_CONFLICT_LOOKUP_FAILED_EVENT, gating_row_is_an_evaluations,
     is_legacy_sequential_pending_id,
 };
 pub(crate) use memory::staged_ledger_path;
@@ -716,12 +716,38 @@ pub struct SupervisorReport {
     pub transitions: Vec<ModuleHealthTransition>,
 }
 
+/// Snapshot of external adapter calls at the module shutdown boundary.
+/// Old reports lacking evidence never imply successful settlement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DeliverySettlement {
+    Drained,
+    Outstanding {
+        count: u64,
+    },
+    /// An invocation returned without a settled close from the MCP owner.
+    UnsettledClose,
+    #[default]
+    Unknown,
+}
+
+impl DeliverySettlement {
+    pub fn is_drained(self) -> bool {
+        self == Self::Drained
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeShutdownReport {
     pub terminated_modules: Vec<String>,
     /// Module processes whose termination was not confirmed by this shutdown.
     /// They stay owned by the runtime handle (see `physical_cleanup`).
     pub orphan_processes: u32,
+    /// Dispatches whose adapter calls had not settled when shutdown took
+    /// this snapshot. Their tasks retain the runtime and any state directory
+    /// claims until the adapter returns, including after caller cancellation.
+    #[serde(default)]
+    pub delivery_settlement: DeliverySettlement,
     /// The owners' own record of this shutdown: confirmed reaps, and every
     /// process still retained because its termination was not confirmed.
     #[serde(default = "ModuleCleanupObservation::settled")]
@@ -849,7 +875,17 @@ pub struct DeliveryAttempt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeliveryReceiptContract {
+    /// Exactly one dispatch classified by the adapter receipt protocol.
+    /// Older gateways could synthesize even a one-attempt success.
+    #[serde(rename = "adapter_receipt_v1")]
+    AdapterReceiptV1,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryRecord {
+    /// Set by the gateway, never inferred from payload or adapter text.
+    pub receipt_contract: DeliveryReceiptContract,
     pub delivery_id: String,
     pub route_id: String,
     /// The mob the delivery was sent for, when it is not the host's default
@@ -1360,22 +1396,17 @@ pub(crate) enum GatingRequestStanding {
     Ended {
         /// Typed resolution. Legacy evidence is classified at import.
         notice: GatingResolutionNotice,
-        /// For an approval, what the audit shows of who made it; `None` for
-        /// any other end.
+        /// Evidence of who made an approval. Other outcomes carry `None`.
         approval: Option<GatingRecordedApproval>,
     },
     /// No request or retained resolution under this ID.
     NotKnown,
 }
 
-/// What the gating audit shows of who approved a request, against the
-/// approver the request named when it was raised. The owner refuses a
-/// decision made as another approver than the one a request names, and a
-/// decision that names nobody, and records the approver of each decision,
-/// so the audit it writes shows [`Self::AsRequested`]. An earlier
-/// release's owner took a host decision under an empty approver id, which
-/// reads as [`Self::ApproverNotOnRecord`]. A component that applies an
-/// approval it did not hear, from the audit alone, checks this first.
+/// Evidence that a decision came from the requested approver. The
+/// current owner enforces that rule on the live hop and records
+/// [`Self::AsRequested`]. A v1 or v2 import classifies surviving audit
+/// evidence once, including incomplete records from older hosts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum GatingRecordedApproval {
     /// The row of the approval names who made it, and the request named
@@ -1594,9 +1625,11 @@ pub struct MetaRuntimeHandle {
     /// By mob (none for the host's default mob) and route key.
     runtime_routes: BTreeMap<(Option<String>, String), RuntimeRoute>,
     delivery_sequence: u64,
-    delivery_runtime_epoch_ms: u64,
-    delivery_now_floor_ms: u64,
-    delivery_clock_ms: u64,
+    // Elapsed time controls quotas. Anchor it once to stamp real attempts
+    // in Unix milliseconds. Merged event ordering has a separate clock.
+    delivery_started_at: std::time::Instant,
+    delivery_epoch_ms: u64,
+    delivery_event_clock_ms: u64,
     /// The deliveries the host keeps, by mob (none for the host's default
     /// mob), each mob's oldest first. A mob keeps its newest
     /// `DELIVERY_HISTORY_LIMIT_MAX`: what one mob sends never drops another
@@ -1604,8 +1637,7 @@ pub struct MetaRuntimeHandle {
     delivery_history: BTreeMap<Option<String>, std::collections::VecDeque<Arc<DeliveryRecord>>>,
     delivery_idempotency: BTreeMap<String, DeliveryIdempotencyEntry>,
     delivery_replay_order: BTreeMap<Option<String>, std::collections::VecDeque<String>>,
-    delivery_flights: BTreeMap<u64, delivery::Flight>,
-    delivery_draining: bool,
+    delivery_calls: delivery::Calls,
     delivery_rate_window_counts: BTreeMap<DeliveryRateWindowKey, u32>,
     /// This owner's random epoch, carried by every gate identity it mints.
     /// `None` when entropy was unavailable at boot, and on a frozen owner

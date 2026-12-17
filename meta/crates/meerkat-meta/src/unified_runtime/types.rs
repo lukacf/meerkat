@@ -474,7 +474,9 @@ impl std::fmt::Display for McpCloseUnsettledClass {
 
 impl UnifiedRuntimeShutdownReport {
     /// True only when every shutdown phase that owns external authority or
-    /// child-process state completed successfully.
+    /// child-process state completed successfully. An adapter can still
+    /// perform an external send after the drain deadline. Even one such
+    /// dispatch withholds cleanup, independently of the event drain.
     ///
     /// A retired supervisor cleanup counts: a lease renewal or repair pass that
     /// the process cannot attest reached its release boundary is an
@@ -520,6 +522,9 @@ impl UnifiedRuntimeShutdownReport {
         ) {
             phases.push("identity_authority_release");
         }
+        if !self.module_shutdown.delivery_settlement.is_drained() {
+            phases.push("delivery_settlement");
+        }
         if self.module_shutdown.orphan_processes != 0
             || self.module_shutdown.physical_cleanup.phase
                 != crate::runtime::ModuleCleanupPhase::Settled
@@ -550,6 +555,7 @@ impl UnifiedRuntimeShutdownReport {
                 IdentityAuthorityReleaseOutcome::NotConfigured
                     | IdentityAuthorityReleaseOutcome::Released { .. }
             )
+            && self.module_shutdown.delivery_settlement.is_drained()
             && self.module_shutdown.orphan_processes == 0
             && self.module_shutdown.physical_cleanup.phase
                 == crate::runtime::ModuleCleanupPhase::Settled
@@ -1293,6 +1299,7 @@ mod tests {
             module_shutdown: RuntimeShutdownReport {
                 terminated_modules: vec!["router".to_string()],
                 orphan_processes: 0,
+                delivery_settlement: crate::DeliverySettlement::Drained,
                 physical_cleanup: crate::runtime::ModuleCleanupObservation::settled(),
             },
             mob_stop: Ok(()),

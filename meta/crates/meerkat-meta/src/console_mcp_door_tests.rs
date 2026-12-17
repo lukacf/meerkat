@@ -2822,13 +2822,13 @@ fn scoped_topology_pages_keep_one_revision_and_a_shared_budget() {
 #[test]
 fn scoped_delivery_metadata_omits_messages_approval_prompts_and_keys() {
     let history = json!({"deliveries":[{
-        "delivery_id":"01","recipient":"operator","status":"sent","idempotency_key":"secret",
+        "delivery_id":"01","receipt_contract":"adapter_receipt_v1","recipient":"operator","status":"sent","idempotency_key":"secret",
         "payload":{"text":"sensitive"}, "future_field":"sensitive"
     }],"other":"unknown"});
     let safe = mcp_door::test_page("meta/delivery/history", history, Default::default()).unwrap();
     assert_eq!(
         safe,
-        json!({"deliveries":[{"delivery_id":"01","recipient":"operator","status":"sent"}]})
+        json!({"deliveries":[{"delivery_id":"01","receipt_contract":"adapter_receipt_v1","recipient":"operator","status":"sent"}]})
     );
     assert!(
         mcp_door::test_page(

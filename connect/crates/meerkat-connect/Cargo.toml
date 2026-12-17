@@ -119,7 +119,7 @@ toolkit-mobkit = { path = "../toolkit-mobkit", features = ["native-host"], optio
 # Read-only recovery observation for the real Driver late-adoption child control.
 toolkit-mobkit = { path = "../toolkit-mobkit", features = ["test-support"] }
 # Exercise the MCP adapter and restart fixtures with setup disabled.
-meerkat-runtime = { workspace = true }
+meerkat-runtime = { workspace = true, features = ["sqlite-store"] }
 meerkat-store = { workspace = true, features = ["sqlite"] }
 nix = "=0.31.3"
 
@@ -136,7 +136,7 @@ rusqlite.workspace = true
 toolkit-store = { path = "../toolkit-store" }
 meerkat-workgraph = { workspace = true }
 # Native fault controls are available only to this crate's tests.
-meerkat = { workspace = true, default-features = true, features = ["test-support", "test-mcp-oauth-fixtures"] }
+meerkat = { workspace = true, default-features = true, features = ["mcp", "test-support", "test-mcp-oauth-fixtures"] }
 meerkat-client = { workspace = true, default-features = true }
 meerkat-mob = { workspace = true }
 axum = "0.8"

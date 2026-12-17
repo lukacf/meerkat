@@ -72,6 +72,12 @@ impl UnifiedRuntime {
         crate::runtime::MetaRuntimeHandle::send_on(&self.module_runtime, request).await
     }
 
+    /// Current outstanding adapter calls, even after a shutdown deadline.
+    /// The shutdown report itself remains a snapshot.
+    pub async fn outstanding_deliveries(&self) -> usize {
+        self.module_runtime.lock().await.outstanding_deliveries()
+    }
+
     pub async fn list_runtime_routes(&self) -> Vec<RuntimeRoute> {
         self.module_runtime.lock().await.list_runtime_routes()
     }

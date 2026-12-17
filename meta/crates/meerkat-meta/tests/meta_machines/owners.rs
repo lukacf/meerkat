@@ -16,6 +16,11 @@ struct Bridge {
 
 const BRIDGES: &[Bridge] = &[
     Bridge {
+        path: "runtime/delivery/calls.rs",
+        machines: &["AdapterCallsMachine"],
+        consumers: &[("command", 1)],
+    },
+    Bridge {
         path: "runtime/gating/protocol.rs",
         machines: &["ApprovalChainMachine", "ApprovalNoticeMachine"],
         consumers: &[("admit", 2), ("notice_step", 1), ("change", 1)],
@@ -49,6 +54,22 @@ struct Scan<'a> {
     // Method calls at each bridge, and the subset projected to effects.
     seen: BTreeMap<String, (usize, usize)>,
     errors: Vec<String>,
+}
+
+fn restores_book(expression: &Expr) -> bool {
+    let Expr::Try(attempt) = expression else {
+        return false;
+    };
+    let Expr::Call(call) = attempt.expr.as_ref() else {
+        return false;
+    };
+    let Expr::Path(name) = call.func.as_ref() else {
+        return false;
+    };
+    let mut parts = name.path.segments.iter();
+    parts.next().is_some_and(|s| s.ident == "Book")
+        && parts.next().is_some_and(|s| s.ident == "restore")
+        && parts.next().is_none()
 }
 
 fn projects_apply(mut expression: &Expr) -> bool {
@@ -142,10 +163,21 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         if let Expr::Field(field) = assign.left.as_ref()
             && let Member::Named(name) = &field.member
             && name == "gates"
-            && (self.path != "runtime/gating.rs" || self.function != "restore_gating_state")
+            && (self.path != "runtime/gating.rs"
+                || self.function != "restore_gating_rows"
+                || !restores_book(&assign.right))
         {
             self.errors.push(format!(
                 "{}::{} directly replaces the approval book",
+                self.path, self.function
+            ));
+        }
+        if let Expr::Field(field) = assign.left.as_ref()
+            && let Member::Named(name) = &field.member
+            && name == "delivery_calls"
+        {
+            self.errors.push(format!(
+                "{}::{} directly replaces the adapter call owner",
                 self.path, self.function
             ));
         }
@@ -169,6 +201,7 @@ fn inspect_tree(root: &Path, dir: &Path, paths: &mut Vec<String>) {
             if BRIDGES.iter().any(|bridge| bridge.path == relative) {
                 paths.push(relative.clone());
             } else if !source.contains(".gates")
+                && !source.contains(".delivery_calls")
                 && !BRIDGES
                     .iter()
                     .flat_map(|b| b.machines)
@@ -221,6 +254,12 @@ fn an_extra_writer_and_a_discarded_effect_fail_the_check() {
         "fn write(){self.gates=Book::default(); let _=ApprovalChainMachineAuthority::new();}",
     );
     assert_eq!(other.errors.len(), 2);
+    let mut bypass = Scan {
+        path: "runtime/gating.rs",
+        ..Default::default()
+    };
+    bypass.inspect("fn restore_gating_rows(){self.gates=Book::default();}");
+    assert_eq!(bypass.errors.len(), 1);
     let good = r"
         fn admit() {let x=m.apply(a).ok()?.into_effects();let y=m.apply(b).ok()?.into_effects();}
         fn notice_step(){let x=m.apply(c).ok()?.into_effects();}
@@ -238,5 +277,31 @@ fn an_extra_writer_and_a_discarded_effect_fail_the_check() {
     assert!(!check(&good.replace("let x=m.apply(d)", "let _=m.apply(d)")).is_empty());
     assert!(
         !check(&good.replace("m.apply(b).ok()?.into_effects()", "m.apply(b).ok()?")).is_empty()
+    );
+}
+
+#[test]
+fn an_extra_adapter_writer_and_a_discarded_effect_fail_the_check() {
+    let mut other = Scan {
+        path: "http_console.rs",
+        ..Default::default()
+    };
+    other.inspect(
+        "fn write(){self.delivery_calls=Calls::default(); let _=AdapterCallsMachineAuthority::new();}",
+    );
+    assert_eq!(other.errors.len(), 2);
+    let good = "fn command() {let x=m.apply(a).ok()?.into_effects();}";
+    let check = |src: &str| {
+        let mut scan = Scan {
+            path: "runtime/delivery/calls.rs",
+            ..Default::default()
+        };
+        scan.inspect(src);
+        scan.errors
+    };
+    assert!(check(good).is_empty());
+    assert!(!check(&good.replace("let x=m.apply(a)", "let _=m.apply(a)")).is_empty());
+    assert!(
+        !check(&good.replace("m.apply(a).ok()?.into_effects()", "m.apply(a).ok()?")).is_empty()
     );
 }

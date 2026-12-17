@@ -4642,13 +4642,12 @@ fn leave_work_for_the_next_start(state: &Path) -> String {
     let retirement = journaled_retirement(state);
     let metadata = rusqlite::Connection::open(state.join("meta_metadata.sqlite3"))
         .expect("open the metadata store");
-    let stored: String = metadata
-        .query_row(
-            "SELECT value FROM meta_metadata WHERE mob_id = '' \
-             AND key = 'realm_document/gating/state'",
-            [],
-            |row| row.get(0),
-        )
+    // Exercise the logical document across both SQLite representations.
+    use meerkat_meta::runtime::{PersistentMetadataStore, SqliteMetadataStore};
+    let store =
+        SqliteMetadataStore::open(state.join("meta_metadata.sqlite3")).expect("open the realm");
+    let stored = futures::executor::block_on(store.realm_document("gating/state"))
+        .expect("read the approval document")
         .expect("the launch left its gating state");
     let mut gating: Value = serde_json::from_str(&stored).expect("the gating state is JSON");
     // Model the previous release, where this deadline lived only on
@@ -4669,14 +4668,11 @@ fn leave_work_for_the_next_start(state: &Path) -> String {
         .as_str()
         .expect("a pending approval has an id")
         .to_string();
-    let rewritten = metadata
-        .execute(
-            "UPDATE meta_metadata SET value = ?1 WHERE mob_id = '' \
-             AND key = 'realm_document/gating/state'",
-            [gating.to_string()],
-        )
-        .expect("store the gating state");
-    assert_eq!(rewritten, 1);
+    futures::executor::block_on(
+        store.set_realm_document("gating/state", Some(&gating.to_string())),
+    )
+    .expect("store the legacy approval document");
+    drop(store);
     metadata
         .execute(
             "INSERT OR REPLACE INTO meta_metadata (mob_id, key, value) \

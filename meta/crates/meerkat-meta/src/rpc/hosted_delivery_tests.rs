@@ -76,6 +76,7 @@ fn delivery_record(
     mob_id: Option<&str>,
 ) -> crate::runtime::DeliveryRecord {
     let mut record = json!({
+        "receipt_contract": "adapter_receipt_v1",
         "delivery_id": delivery_id,
         "route_id": "route-000001",
         "recipient": recipient,

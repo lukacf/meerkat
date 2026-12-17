@@ -4839,6 +4839,7 @@ async fn runtime_administration_reads_name_no_member_hidden_from_their_caller() 
             rate_limit_per_minute: None,
         })?;
         owner.record_delivery_for_test(crate::runtime::DeliveryRecord {
+            receipt_contract: crate::runtime::DeliveryReceiptContract::AdapterReceiptV1,
             delivery_id: "delivery-1".to_string(),
             route_id: "route-1".to_string(),
             mob_id: None,
@@ -4846,8 +4847,12 @@ async fn runtime_administration_reads_name_no_member_hidden_from_their_caller() 
             sink: "mob_member".to_string(),
             target_module: "delivery".to_string(),
             payload: json!({ "text": "The salary review is due." }),
-            status: "delivered".to_string(),
-            attempts: Vec::new(),
+            status: crate::runtime::DeliveryStatus::Sent,
+            attempts: vec![crate::runtime::DeliveryAttempt {
+                attempt: 1,
+                status: crate::runtime::DeliveryStatus::Sent,
+                backoff_ms: 0,
+            }],
             first_attempt_ms: 1,
             final_attempt_ms: 1,
             idempotency_key: None,

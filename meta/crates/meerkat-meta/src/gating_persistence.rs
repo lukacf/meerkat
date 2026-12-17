@@ -26,7 +26,7 @@ use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
 use crate::runtime::{
     GatingResolutionNotice, GatingResolutionObserver, GatingStateSnapshot, MetaRuntimeHandle,
-    PersistentMetadataStore, RecordRetention,
+    MetadataStoreError, PersistentMetadataStore, RecordRetention,
 };
 
 /// The realm document the gating owner's state is kept in.
@@ -342,11 +342,35 @@ impl EndsToldOnceStored {
     }
 }
 
+/// The state a reader sees and the version its first write must replace.
+/// Document stores compare the whole body. SQLite compares the head of
+/// its private row representation, read in the same transaction.
+pub(crate) struct Stored {
+    pub(crate) snapshot: Option<GatingStateSnapshot>,
+    pub(crate) edits: crate::runtime::GatingEdits,
+    pub(crate) stamp: Option<Arc<str>>,
+}
+
+impl Stored {
+    pub(crate) fn from_document(document: Option<String>) -> Result<Self, MetadataStoreError> {
+        let snapshot = document
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|e| MetadataStoreError::Decode(e.to_string()))?;
+        Ok(Self {
+            snapshot,
+            stamp: document.map(Arc::from),
+            edits: crate::runtime::GatingEdits::default(),
+        })
+    }
+}
+
 /// The CAS preimage and corresponding revision advance together only
 /// on a successful commit. The encoder can be discarded at any time.
 #[derive(Default)]
 struct WriterState {
-    document: Option<Arc<str>>,
+    stamp: Option<Arc<str>>,
     revision: Option<u64>,
     encoder: crate::runtime::GatingSnapshotEncoder,
 }
@@ -354,8 +378,7 @@ struct WriterState {
 /// Writes the gating owner's state to the realm's metadata store.
 pub(crate) struct GatingStatePersistence {
     store: Arc<dyn PersistentMetadataStore>,
-    /// The document last written or restored, so an unchanged state is not
-    /// written again. Writes are serialized on it.
+    /// Writes are serialized on the last confirmed version.
     written: tokio::sync::Mutex<WriterState>,
     /// Ends the writer task ([`Self::spawn`]) between two writes.
     stop: tokio::sync::Notify,
@@ -375,21 +398,24 @@ impl std::fmt::Debug for GatingStatePersistence {
 }
 
 impl GatingStatePersistence {
-    /// The gating state `store` holds, `Some(None)` where it holds none
-    /// yet. `None` where there is nothing to go by: the store keeps no realm
-    /// documents across restarts, or the state could not be read, which is
-    /// logged and leaves the stored state as it is.
-    async fn stored(store: &Arc<dyn PersistentMetadataStore>) -> Option<Option<String>> {
+    /// A snapshot and the CAS preimage from the same read. A store with
+    /// no document yet returns an empty snapshot and an absent version.
+    async fn stored(store: &Arc<dyn PersistentMetadataStore>) -> Option<Stored> {
         if store.realm_document_retention() != Some(RecordRetention::Durable) {
             return None;
         }
-        match store.realm_document(GATING_STATE_DOCUMENT).await {
-            Ok(document) => Some(document),
+        let result = if let Some(rows) = Arc::clone(store).approval_row_writer() {
+            rows.stored().await
+        } else {
+            store
+                .realm_document(GATING_STATE_DOCUMENT)
+                .await
+                .and_then(Stored::from_document)
+        };
+        match result {
+            Ok(stored) => Some(stored),
             Err(error) => {
-                tracing::error!(
-                    %error,
-                    "the stored approval ledger could not be read, changes are disabled"
-                );
+                tracing::error!(%error,"the stored approval ledger could not be read, changes are disabled");
                 None
             }
         }
@@ -408,19 +434,12 @@ impl GatingStatePersistence {
             }
             return None;
         };
-        if let Some(stored) = document.as_deref() {
-            let restored = serde_json::from_str::<GatingStateSnapshot>(stored)
-                .map_err(|error| error.to_string())
-                .and_then(|snapshot| {
-                    owner
-                        .restore_gating_state(snapshot)
-                        .map_err(|error| error.to_string())
-                });
-            if let Err(error) = restored {
-                owner.mark_gating_store_unavailable();
-                tracing::error!(%error, "cannot restore the approval ledger, changes are disabled");
-                return None;
-            }
+        if let Some(snapshot) = document.snapshot
+            && let Err(error) = owner.restore_gating_rows(snapshot, document.edits)
+        {
+            owner.mark_gating_store_unavailable();
+            tracing::error!(%error, "cannot restore the approval ledger, changes are disabled");
+            return None;
         }
         // From here on the owner's state is kept across restarts, and its
         // audit reads say so.
@@ -428,7 +447,7 @@ impl GatingStatePersistence {
         Some(Arc::new(Self {
             store: Arc::clone(store),
             written: tokio::sync::Mutex::new(WriterState {
-                document: document.map(Arc::from),
+                stamp: document.stamp,
                 ..Default::default()
             }),
             stop: tokio::sync::Notify::new(),
@@ -456,30 +475,15 @@ impl GatingStatePersistence {
         store: &Arc<dyn PersistentMetadataStore>,
         owner: &mut MetaRuntimeHandle,
     ) -> Option<usize> {
-        let past_deadline = match Self::stored(store).await? {
-            // The store holds no gating state: none is past its deadline.
+        let past_deadline = match Self::stored(store).await?.snapshot {
             None => 0,
-            Some(stored) => {
-                let restored = serde_json::from_str::<GatingStateSnapshot>(&stored)
-                    .map_err(|error| error.to_string())
-                    .and_then(|snapshot| {
-                        let past_deadline = snapshot.pending_past_deadline();
-                        owner
-                            .restore_gating_state(snapshot)
-                            .map(|()| past_deadline)
-                            .map_err(|error| error.to_string())
-                    });
-                match restored {
-                    Ok(past_deadline) => past_deadline,
-                    Err(error) => {
-                        tracing::error!(
-                            %error,
-                            "the stored gating state could not be restored; gating stays in \
-                             memory in this process, and the stored state is left as it is"
-                        );
-                        return None;
-                    }
+            Some(snapshot) => {
+                let past_deadline = snapshot.pending_past_deadline();
+                if let Err(error) = owner.restore_gating_state(snapshot) {
+                    tracing::error!(%error, "the stored gating state could not be restored, leaving it intact");
+                    return None;
                 }
+                past_deadline
             }
         };
         owner.set_gating_retention(RecordRetention::Durable);
@@ -558,42 +562,14 @@ impl GatingStatePersistence {
         } else {
             self.has_made_its_last_write()
         };
-        let (snapshot, revision) = {
-            let mut gate = owner.lock().await;
-            let Some(revision) = gate.gating_commit_revision() else {
-                return false;
-            };
-            if written
-                .revision
-                .is_some_and(|stored| stored >= required.unwrap_or(revision))
-            {
-                return true;
-            }
-            (gate.gating_state_snapshot(), revision)
+        let mut gate = owner.lock().await;
+        let Some(revision) = gate.gating_commit_revision() else {
+            return false;
         };
-        // Serialization and durable I/O run outside the module owner.
-        let mut encoder = std::mem::take(&mut written.encoder);
-        let document: Arc<str> = match tokio::task::spawn_blocking(move || {
-            let encoded = encoder.encode(&snapshot).map(Arc::from);
-            (encoder, encoded)
-        })
-        .await
+        if written
+            .revision
+            .is_some_and(|stored| stored >= required.unwrap_or(revision))
         {
-            Ok((encoder, Ok(document))) => {
-                written.encoder = encoder;
-                document
-            }
-            Ok((_, Err(error))) => {
-                tracing::warn!(%error, "the gating state could not be encoded");
-                return false;
-            }
-            Err(error) => {
-                tracing::warn!(%error,"approval encoder stopped");
-                return false;
-            }
-        };
-        if written.document.as_deref() == Some(document.as_ref()) {
-            written.revision = Some(revision);
             return true;
         }
         if after_the_last {
@@ -604,22 +580,20 @@ impl GatingStatePersistence {
             tracing::warn!("the gating state was not written: a test made the write fail");
             return false;
         }
-        match self
-            .store
-            .clone()
-            .compare_exchange_realm_document(
-                GATING_STATE_DOCUMENT,
-                written.document.clone(),
-                Arc::clone(&document),
-            )
-            .await
-        {
-            Ok(true) => {
-                written.document = Some(document);
+        let delta = gate.gating_commit_rows(written.revision);
+        drop(gate);
+        let result = if let Some(rows) = Arc::clone(&self.store).approval_row_writer() {
+            rows.write(written.stamp.clone(), delta).await
+        } else {
+            self.write_snapshot(&mut written, delta).await
+        };
+        match result {
+            Ok(Some(stamp)) => {
+                written.stamp = Some(stamp);
                 written.revision = Some(revision);
                 true
             }
-            Ok(false) => {
+            Ok(None) => {
                 owner.lock().await.mark_gating_store_unavailable();
                 tracing::error!("approval writer superseded, changes are disabled");
                 false
@@ -632,6 +606,43 @@ impl GatingStatePersistence {
                 false
             }
         }
+    }
+
+    async fn write_snapshot(
+        &self,
+        written: &mut WriterState,
+        delta: crate::runtime::GatingDelta,
+    ) -> Result<Option<Arc<str>>, MetadataStoreError> {
+        // Serialization and durable I/O run outside the module owner.
+        let mut encoder = std::mem::take(&mut written.encoder);
+        let document: Arc<str> = match tokio::task::spawn_blocking(move || {
+            let encoded = encoder.encode(delta).map(Arc::from);
+            (encoder, encoded)
+        })
+        .await
+        {
+            Ok((encoder, Ok(document))) => {
+                written.encoder = encoder;
+                document
+            }
+            Ok((_, Err(error))) => return Err(MetadataStoreError::Decode(error.to_string())),
+            Err(error) => {
+                return Err(MetadataStoreError::Io(format!(
+                    "approval encoder stopped: {error}"
+                )));
+            }
+        };
+        if written.stamp.as_deref() == Some(document.as_ref()) {
+            return Ok(Some(document));
+        }
+        let committed = Arc::clone(&self.store)
+            .compare_exchange_realm_document(
+                GATING_STATE_DOCUMENT,
+                written.stamp.clone(),
+                Arc::clone(&document),
+            )
+            .await?;
+        Ok(committed.then_some(document))
     }
 
     /// Write the owner's state at once and after every gating change, until
@@ -701,12 +712,8 @@ mod tests {
     use super::*;
     use crate::runtime::{GatingEvaluateRequest, GatingRiskTier, SqliteMetadataStore};
 
-    #[tokio::test]
-    async fn queued_waiters_do_not_depend_on_a_later_unrelated_write() {
-        let dir = tempfile::tempdir().unwrap();
-        let db: Arc<dyn PersistentMetadataStore> =
-            Arc::new(SqliteMetadataStore::open(dir.path().join("approvals.sqlite")).unwrap());
-        let mut gate = crate::start_meta_runtime(
+    fn fixture() -> MetaRuntimeHandle {
+        crate::start_meta_runtime(
             crate::MetaConfig {
                 modules: vec![],
                 discovery: crate::DiscoverySpec {
@@ -718,27 +725,36 @@ mod tests {
             vec![],
             std::time::Duration::from_secs(1),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    fn hold(owner: &mut MetaRuntimeHandle) -> String {
+        owner
+            .evaluate_gating_action(GatingEvaluateRequest {
+                action: "Deploy".into(),
+                actor_id: "worker".into(),
+                risk_tier: GatingRiskTier::R3,
+                rationale: None,
+                requested_approver: Some("person:owner".into()),
+                approval_recipient: None,
+                approval_channel: None,
+                approval_timeout_ms: Some(600_000),
+                entity: None,
+                topic: None,
+            })
+            .pending_id
+            .expect("held action")
+    }
+
+    #[tokio::test]
+    async fn queued_waiters_do_not_depend_on_a_later_unrelated_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let db: Arc<dyn PersistentMetadataStore> =
+            Arc::new(SqliteMetadataStore::open(dir.path().join("approvals.sqlite")).unwrap());
+        let mut gate = fixture();
         let writer = GatingStatePersistence::restore(&db, &mut gate)
             .await
             .unwrap();
-        let hold = |owner: &mut MetaRuntimeHandle| {
-            owner
-                .evaluate_gating_action(GatingEvaluateRequest {
-                    action: "Deploy".into(),
-                    actor_id: "worker".into(),
-                    risk_tier: GatingRiskTier::R3,
-                    rationale: None,
-                    requested_approver: Some("person:owner".into()),
-                    approval_recipient: None,
-                    approval_channel: None,
-                    approval_timeout_ms: None,
-                    entity: None,
-                    topic: None,
-                })
-                .pending_id
-                .expect("held action")
-        };
         let one = hold(&mut gate);
         let owner = Arc::new(tokio::sync::Mutex::new(gate));
         let blocked = writer.hold_writes_for_test().await;
@@ -772,5 +788,230 @@ mod tests {
             .map(|row| row.pending_id)
             .collect();
         assert_eq!(ids, [one, two]);
+    }
+
+    async fn persisted(db: &Arc<dyn PersistentMetadataStore>) -> GatingStateSnapshot {
+        let body = db
+            .realm_document(GATING_STATE_DOCUMENT)
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn sqlite_updates_only_changed_approval_rows_and_rebuilds_after_a_failed_transaction() {
+        use crate::runtime::{GatingDecideRequest, GatingDecision};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approvals.sqlite");
+        let db: Arc<dyn PersistentMetadataStore> =
+            Arc::new(SqliteMetadataStore::open(&path).unwrap());
+        let mut gate = fixture();
+        let writer = GatingStatePersistence::restore(&db, &mut gate)
+            .await
+            .unwrap();
+        let ids: Vec<_> = (0..512).map(|_| hold(&mut gate)).collect();
+        let owner = Arc::new(tokio::sync::Mutex::new(gate));
+        assert!(writer.persist(&owner).await);
+        assert_eq!(
+            persisted(&db).await,
+            owner.lock().await.gating_state_snapshot()
+        );
+        // Count physical changes on the existing table. One rejection
+        // touches one action, one circular audit slot and one head, even
+        // with 512 pending requests. Nothing else may be rewritten.
+        let inspector = rusqlite::Connection::open(&path).unwrap();
+        inspector.execute_batch("
+            CREATE TABLE observed (key TEXT);
+            CREATE TRIGGER counted_update AFTER UPDATE ON meta_metadata BEGIN INSERT INTO observed VALUES (NEW.key); END;
+            CREATE TRIGGER counted_insert AFTER INSERT ON meta_metadata BEGIN INSERT INTO observed VALUES (NEW.key); END;
+            CREATE TRIGGER counted_delete AFTER DELETE ON meta_metadata BEGIN INSERT INTO observed VALUES (OLD.key); END;
+        ").unwrap();
+        // Simulate an ordinary restart. A new writer must claim the
+        // previous version, but it must not rewrite 512 live actions
+        // and a full audit ring just to take ownership.
+        let mut restarted = fixture();
+        let writer = GatingStatePersistence::restore(&db, &mut restarted)
+            .await
+            .unwrap();
+        let owner = Arc::new(tokio::sync::Mutex::new(restarted));
+        assert!(writer.persist(&owner).await);
+        let changed: Vec<String> = inspector
+            .prepare("SELECT key FROM observed")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(changed, ["realm_document/gating/state"]);
+        inspector.execute("DELETE FROM observed", []).unwrap();
+        let reject = |id: &str| GatingDecideRequest {
+            pending_id: id.into(),
+            approver_id: "person:owner".into(),
+            decision: GatingDecision::Reject,
+            reason: None,
+        };
+        owner
+            .lock()
+            .await
+            .decide_gating_action(reject(&ids[11]))
+            .unwrap();
+        assert!(writer.persist(&owner).await);
+        let count: usize = inspector
+            .query_row("SELECT count(*) FROM observed", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(count, 3);
+        let stored = persisted(&db).await;
+        assert_eq!(stored, owner.lock().await.gating_state_snapshot());
+        assert_eq!(
+            db.realm_document_keys("").await.unwrap(),
+            [GATING_STATE_DOCUMENT]
+        );
+        // Fail after the row edits. The old head AND old rows must
+        // survive. Accept another edit before retrying the first one.
+        inspector.execute_batch("
+            CREATE TRIGGER refuse_head BEFORE UPDATE ON meta_metadata
+              WHEN NEW.key='realm_document/gating/state' BEGIN SELECT RAISE(ABORT,'test failure'); END;
+        ").unwrap();
+        owner
+            .lock()
+            .await
+            .decide_gating_action(reject(&ids[4]))
+            .unwrap();
+        assert!(!writer.persist(&owner).await);
+        assert_eq!(persisted(&db).await, stored);
+        inspector
+            .execute_batch("DROP TRIGGER refuse_head;")
+            .unwrap();
+        hold(&mut *owner.lock().await);
+        assert!(writer.persist(&owner).await);
+        assert_eq!(
+            persisted(&db).await,
+            owner.lock().await.gating_state_snapshot()
+        );
+
+        // Change more than an audit window between commits. The full
+        // tail replaces the old one, and an evicted closed chain stays gone.
+        let mut gate = owner.lock().await;
+        for id in ids.iter().skip(12) {
+            gate.decide_gating_action(reject(id)).unwrap();
+        }
+        for _ in 0..17 {
+            let id = hold(&mut gate);
+            gate.decide_gating_action(reject(&id)).unwrap();
+        }
+        drop(gate);
+        assert!(writer.persist(&owner).await);
+        let mut recovered = fixture();
+        let reopened: Arc<dyn PersistentMetadataStore> =
+            Arc::new(SqliteMetadataStore::open(&path).unwrap());
+        let snapshot = persisted(&reopened).await;
+        assert_eq!(snapshot, owner.lock().await.gating_state_snapshot());
+        let resumed = GatingStatePersistence::restore(&reopened, &mut recovered)
+            .await
+            .unwrap();
+        assert_eq!(
+            recovered.list_gating_pending(),
+            owner.lock().await.list_gating_pending()
+        );
+        // Gaps in both ordinal sequences, plus a wrapped audit. Commit
+        // immediately on restart, before the initial head exchange.
+        recovered.decide_gating_action(reject(&ids[1])).unwrap();
+        hold(&mut recovered);
+        let next = Arc::new(tokio::sync::Mutex::new(recovered));
+        assert!(resumed.persist(&next).await);
+        assert_eq!(
+            persisted(&db).await,
+            next.lock().await.gating_state_snapshot()
+        );
+        inspector
+            .execute(
+                "DELETE FROM meta_metadata WHERE key='approval_rows/audit/0'",
+                [],
+            )
+            .unwrap();
+        let mut invalid = fixture();
+        assert!(
+            GatingStatePersistence::restore(&reopened, &mut invalid)
+                .await
+                .is_none()
+        );
+        assert!(invalid.gating_commit_revision().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_competing_approval_writer_or_an_import_invalidates_the_exact_row_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approvals.sqlite");
+        let open = || -> Arc<dyn PersistentMetadataStore> {
+            Arc::new(SqliteMetadataStore::open(&path).unwrap())
+        };
+        let first = open();
+        let mut gate = fixture();
+        let writer = GatingStatePersistence::restore(&first, &mut gate)
+            .await
+            .unwrap();
+        hold(&mut gate);
+        let active = Arc::new(tokio::sync::Mutex::new(gate));
+        assert!(writer.persist(&active).await);
+
+        let other = open();
+        let mut recovered = fixture();
+        let stale = GatingStatePersistence::restore(&other, &mut recovered)
+            .await
+            .unwrap();
+        hold(&mut *active.lock().await);
+        assert!(writer.persist(&active).await);
+        hold(&mut recovered);
+        let loser = Arc::new(tokio::sync::Mutex::new(recovered));
+        assert!(!stale.persist(&loser).await);
+        assert!(loser.lock().await.gating_commit_revision().is_none());
+        assert_eq!(
+            persisted(&other).await,
+            active.lock().await.gating_state_snapshot()
+        );
+
+        let body = first
+            .realm_document(GATING_STATE_DOCUMENT)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            !Arc::clone(&other)
+                .compare_exchange_realm_document(
+                    GATING_STATE_DOCUMENT,
+                    None,
+                    Arc::from("unrelated")
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            Arc::clone(&other)
+                .compare_exchange_realm_document(
+                    GATING_STATE_DOCUMENT,
+                    Some(Arc::from(body.as_str())),
+                    Arc::from(body.as_str())
+                )
+                .await
+                .unwrap()
+        );
+        hold(&mut *active.lock().await);
+        assert!(!writer.persist(&active).await);
+        assert_eq!(
+            first.realm_document(GATING_STATE_DOCUMENT).await.unwrap(),
+            Some(body)
+        );
+        other
+            .set_realm_document(GATING_STATE_DOCUMENT, None)
+            .await
+            .unwrap();
+        assert!(
+            first
+                .realm_document(GATING_STATE_DOCUMENT)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 }

@@ -455,7 +455,7 @@ impl MetaRuntimeHandle {
         };
         self.remember_routing_resolution(resolution.clone());
         let event_id = format!("evt-routing-{route_sequence:06}");
-        let resolved_timestamp_ms = self.next_route_resolved_timestamp_ms();
+        let resolved_timestamp_ms = self.next_delivery_event_timestamp_ms();
         insert_event_sorted(
             &mut self.merged_events,
             EventEnvelope {

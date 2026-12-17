@@ -68,9 +68,13 @@ instance against that store. The standard launcher and packaged releases
 keep their existing controls.
 
 1. Open the printed address on this computer. Finish the interview and
-   choose **Use this plan**. Inspect **Review tools and exports** and
-   **Review team JSON**. Check the proposed tools, models, data transfers
-   and complete instructions.
+   choose **Use this plan**. When the saved design is waiting for tool
+   setup, choose **Set up this colony**. Check the members, who to talk
+   to first, which tools each needs and what data they share. Expand the
+   team file to inspect the models and complete instructions. You can
+   close this review without starting anything. For other plans, look
+   under manual exports for **Review team JSON**. Only compatible teams
+   can open here.
 2. For a recurring workflow, select **Review a daily start time in the
    terminal**. Choose the workflow, its start time and time zone. For
    example, if you want a game ready by 09:00, choose an earlier start

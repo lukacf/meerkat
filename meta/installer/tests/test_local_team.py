@@ -76,6 +76,7 @@ def selection(state):
 
 
 async def test_default_server_does_not_offer_a_terminal(client, accepted):
+    assert "local_team_terminal" not in (await client.get("/api/workbench")).json()
     preview = await client.post("/api/blueprint/validate", json=accepted["blueprint"])
     assert preview.status_code == 200 and "local_team_terminal" not in preview.json()
     response = await client.post(endpoint(accepted), json=selection(accepted))
@@ -83,6 +84,7 @@ async def test_default_server_does_not_offer_a_terminal(client, accepted):
 
 
 async def test_terminal_gets_exact_reviewed_bytes_before_admission_ends(client, terminal, accepted, monkeypatch):
+    assert (await client.get("/api/workbench")).json()["local_team_terminal"] is True
     preview = await client.post("/api/blueprint/validate", json=accepted["blueprint"])
     assert preview.status_code == 200 and preview.json()["local_team_terminal"] is True
     assert not preview.json()["package_availability"]["available"]

@@ -66,16 +66,41 @@ try {
     await page.getByText('Which sources should the two members read?', { exact: true }).first().waitFor();
     await answer('On my Mac, run only when I ask. Keep both read-only. Have the researcher read launch-channel and hand the summary to the editor to check release-calendar. I will publish. No shared knowledge service.');
   }
+  const shortcut = page.getByRole('button', { name: 'Set up this colony', exact: true });
+  assert.equal(await shortcut.count(), 0);
   await page.getByRole('button', { name: 'Use this plan' }).click();
   const manual = page.locator('.setup-manual-export').filter({ hasText: 'Review team JSON' });
   await manual.waitFor();
-  // Reopen from the server's saved interview before asking for compiler bytes.
+  const dialog = page.getByRole('dialog', { name: 'Set up this colony' });
+  if (local) {
+    await shortcut.click();
+    await dialog.waitFor();
+    assert.ok(await dialog.evaluate(el => el.matches(':modal') && el.contains(document.activeElement)));
+    assert.equal(await dialog.getByText('Save team JSON').count(), 0);
+    assert.equal(await manual.evaluate(el => el.open), false);
+    const team = await dialog.getByLabel('Colony members').innerText();
+    for (const member of studio ? ['producer:main', 'tester:main'] : ['research:main', 'editor:main'])
+      assert.ok(team.includes(member), team);
+    assert.ok(team.includes('Start here') && !actions.some(path => path.endsWith('/local-team')));
+    await page.setViewportSize({ width: 390, height: 820 });
+    assert.ok(await dialog.evaluate(el => el.clientWidth >= el.scrollWidth && el.getBoundingClientRect().width <= 390));
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.keyboard.press('Escape');
+    await dialog.waitFor({ state: 'hidden' });
+    assert.ok(!actions.some(path => path.endsWith('/local-team')));
+  }
+  // Both paths must also work directly from the saved interview.
   await page.reload({ waitUntil: 'domcontentloaded' });
-  await page.getByRole('button', { name: 'Review tools and exports' }).click();
-  assert.ok(await manual.evaluate(element => element.open && element.contains(document.activeElement)));
+  if (local) {
+    await shortcut.click();
+  } else {
+    await page.getByRole('button', { name: 'Review tools and exports' }).click();
+    assert.equal(await shortcut.count(), 0);
+    assert.ok(await manual.evaluate(element => element.open && element.contains(document.activeElement)));
+    await manual.getByRole('button', { name: 'Review team JSON' }).click();
+  }
   assert.deepEqual(downloads, []);
-  await manual.getByRole('button', { name: 'Review team JSON' }).click();
-  const review = manual.getByLabel('Portable team definition');
+  const review = (local ? dialog : manual).getByLabel('Portable team definition');
   const reads = await review.getByLabel('Requested reads').innerText();
   if (studio) {
     assert.ok(reads.includes('producer:main needs to read studio-ideas'));
@@ -87,10 +112,15 @@ try {
     assert.ok(reads.includes('research:main needs to read launch-channel'));
     assert.ok(reads.includes('editor:main needs to read release-calendar'));
   }
-  await review.getByText('Prepare the destination host', { exact: true }).click();
-  const instructions = await review.innerText();
-  assert.ok(instructions.includes('--check --draft-startup NEW_FILE'));
-  assert.ok(instructions.includes('/http') && instructions.includes('--startup-login SERVER'));
+  if (local) {
+    assert.ok((await review.innerText()).includes('Connect will ask you'));
+    assert.equal(await review.getByText('Prepare the destination host').count(), 0);
+  } else {
+    await review.getByText('Prepare the destination host', { exact: true }).click();
+    const instructions = await review.innerText();
+    assert.ok(instructions.includes('--check --draft-startup NEW_FILE'));
+    assert.ok(instructions.includes('/http') && instructions.includes('--startup-login SERVER'));
+  }
   const sharing = await review.getByLabel('Workflow data sharing').innerText();
   if (studio) {
     assert.ok(sharing.includes('producer:main shares the full output of step build with tester:main.'));
@@ -131,7 +161,7 @@ try {
     await review.getByText('Sent to the Forge terminal.', { exact: false }).waitFor();
     assert.ok(await open.isDisabled());
     assert.deepEqual(downloads, []);
-    assert.deepEqual(actions.map(path => path.split('/').at(-1)), ['start', ...Array(studio ? 7 : 2).fill('respond'), 'apply', 'import', 'validate', 'local-team']);
+    assert.deepEqual(actions.map(path => path.split('/').at(-1)), ['start', ...Array(studio ? 7 : 2).fill('respond'), 'apply', 'validate', 'import', 'validate', 'local-team']);
   } else {
     assert.equal(await open.count(), 0);
     const pending = page.waitForEvent('download');

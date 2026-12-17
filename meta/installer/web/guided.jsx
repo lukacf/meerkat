@@ -230,7 +230,7 @@ export function SetupProgressCard({ progress, primary = false, resume, onResume,
 }
 
 /** Keep the current receipt projection visible above the retained conversation. */
-export function SetupCurrentStatusAnchor({ progress, statusText, onNavigate, disabled, Icon, resume, onResume, onShowTools }) {
+export function SetupCurrentStatusAnchor({ progress, statusText, onNavigate, disabled, Icon, resume, onResume, onShowTools, onSetupColony }) {
   if (!progress || statusText !== progress.title) return null;
   const action = progress.actions?.[0];
   return <>
@@ -248,8 +248,8 @@ export function SetupCurrentStatusAnchor({ progress, statusText, onNavigate, dis
         : <button type="button" disabled={disabled} onClick={event => {
           if (!disabled && event.currentTarget.isConnected) onNavigate(action);
         }}>{action.label} <Icon name="arrow" size={14} /></button>)}
-    {!action && onShowTools && <button type="button" disabled={disabled} onClick={onShowTools}>
-      Review tools and exports <Icon name="arrow" size={14} />
+    {!action && onShowTools && <button type="button" disabled={disabled} onClick={onSetupColony ?? onShowTools}>
+      {onSetupColony ? "Set up this colony" : "Review tools and exports"} <Icon name="arrow" size={14} />
     </button>}
     {(progress.actions.length > 1 || resume) && <details className="setup-status-options">
       <summary>More options</summary>
@@ -561,10 +561,27 @@ export function ManualSetupExports({ plan, toolPlanExport, targetRef, showPackag
   </details>;
 }
 
+function LocalColonyReview({ title, sending, onDismiss, children }) {
+  const dialog = useRef(null);
+  React.useLayoutEffect(() => {
+    const element = dialog.current;
+    element.showModal();
+    return () => element.close();
+  }, []);
+  return <dialog className="local-colony-review" ref={dialog} aria-label="Set up this colony"
+    onCancel={event => { event.preventDefault(); if (!sending) onDismiss(); }}>
+    <header>
+      <h2>{title}</h2>
+      <button type="button" className="setup-action" disabled={sending} onClick={onDismiss}>Close review</button>
+    </header>
+    {children}
+  </dialog>;
+}
+
 const localTeamMessages = {
   ready: "Open on this computer sends the saved team to the Forge terminal for review. It grants no access.",
   sending: "Sending to the Forge terminal…",
-  sent: "Sent to the Forge terminal. Review the team there before starting it. After canceling or closing the team, choose Review team JSON to open it again.",
+  sent: "Sent to the Forge terminal. Review the team there before starting it. After canceling or closing the team, review the team again to reopen it.",
   conflict: "The terminal could not accept this request. Finish any terminal review or close the running team, then review the latest saved plan and try again.",
   unavailable: "Use the local Forge address printed in your terminal or save the team JSON instead.",
   unknown: "Delivery could not be confirmed. Check the Forge terminal before retrying.",
@@ -1908,7 +1925,7 @@ export function GuidedSetup({
   async function inspectPackage(download = false, scope = "selected", displayed = state) {
     const current = latestState.current, flags = latestLifecycle.current?.flags;
     const toolsOnly = scope === "requirements";
-    const portable = scope === "portable";
+    const portable = scope === "portable" || scope === "local";
     const teamPlan = toolsOnly || portable || scope === "native";
     const selectedPlan = guide => teamPlan ? nativeTeamPackagePlan(guide)
       : guide?.status === "ready" && guide.blueprint;
@@ -1984,7 +2001,9 @@ export function GuidedSetup({
         const file = await verifiedPortableTeam(plan, result);
         if (!await stillCurrent()) return;
         if (!file) throw new Error("Forge could not verify portable team JSON for this plan. Use fixed members, service reads or operator-reviewed build.publish requests, and plain workflow prompts without double braces.");
-        setTeamReview({ file, ownsSelection, localTerminal: result.local_team_terminal === true });
+        if (scope === "local" && result.local_team_terminal !== true)
+          throw new Error("Local setup is unavailable for this team. Review the saved team under manual exports.");
+        setTeamReview({ file, ownsSelection, localTerminal: result.local_team_terminal === true, localSetup: scope === "local" });
         return;
       }
       if (toolsOnly) {
@@ -2296,11 +2315,29 @@ export function GuidedSetup({
   const hasRequirements = Object.keys(toolsPlan?.requirements || {}).length > 0;
   const reviewableTeam = canReviewPortableTeam(toolsPlan);
   const hasSavedToolsGuide = typeof state.id === "string" && state.id.trim().length > 0;
-  const canOpenLocalTeam = ready && hasSavedToolsGuide && Number.isSafeInteger(state.version) && state.version > 0 &&
-    state.proposal == null && !!state.blueprint &&
-    !blocked && teamReview?.localTerminal === true && teamReview.ownsSelection();
+  const acceptedTeam = ready && hasSavedToolsGuide && Number.isSafeInteger(state.version) && state.version > 0 &&
+    state.proposal == null && !!state.blueprint;
+  const canOpenLocalTeam = acceptedTeam && !blocked && teamReview?.localTerminal === true && teamReview.ownsSelection();
   const terminalLocked = terminalStatus === "sending" || terminalStatus === "sent";
   const dailyError = dailyStartError(dailyStart, toolsPlan?.flows);
+  const setupColony = acceptedTeam && reviewableTeam && config?.local_team_terminal === true
+    ? () => inspectPackage(false, "local", state) : null;
+  const reviewedTeam = reviewableTeam && teamReview?.ownsSelection() && (
+    <PortableTeamReview plan={toolsPlan} validation={teamReview.file} localSetup={teamReview.localSetup}>
+      {canOpenLocalTeam && toolsPlan.flows?.length > 0 &&
+        <LocalTeamDaily flows={toolsPlan.flows} daily={dailyStart} onChange={setDailyStart}
+          error={dailyError} locked={terminalLocked} />}
+      <div className="portable-export-actions">
+        {!teamReview.localSetup && <button type="button" className="setup-action primary" disabled={blocked} onClick={() => {
+          if (!blocked && !packagePreparing.current && teamReview.ownsSelection())
+            savePortableTeam(toolsPlan, teamReview.file);
+        }}>Save team JSON <Icon name="download" size={16} /></button>}
+        {canOpenLocalTeam && <button type="button" className={teamReview.localSetup ? "setup-action primary" : "setup-action"} onClick={openLocalTeam}
+          disabled={terminalLocked || !!dailyError}>Open on this computer</button>}
+      </div>
+      {canOpenLocalTeam && <p role="status">{localTeamMessages[terminalStatus ?? "ready"]}</p>}
+    </PortableTeamReview>
+  );
   const toolPlanExport = toolsPlan && (hasRequirements || reviewableTeam) && !manualNote && (
     <div className="setup-review-card">
       <strong>{hasRequirements ? "Tools for" : "Read-only team for"} {toolsPlan.project.name}</strong>
@@ -2315,22 +2352,7 @@ export function GuidedSetup({
         {reviewableTeam && <button type="button" className="setup-action" disabled={blocked || (canOpenLocalTeam && terminalStatus === "sending")}
           onClick={() => inspectPackage(false, "portable", state)}>Review team JSON</button>}
       </div>
-      {reviewableTeam && teamReview?.ownsSelection() && (
-        <PortableTeamReview plan={toolsPlan} validation={teamReview.file}>
-          {canOpenLocalTeam && toolsPlan.flows?.length > 0 &&
-            <LocalTeamDaily flows={toolsPlan.flows} daily={dailyStart} onChange={setDailyStart}
-              error={dailyError} locked={terminalLocked} />}
-          <div className="portable-export-actions">
-            <button type="button" className="setup-action primary" disabled={blocked} onClick={() => {
-              if (!blocked && !packagePreparing.current && teamReview.ownsSelection())
-                savePortableTeam(toolsPlan, teamReview.file);
-            }}>Save team JSON <Icon name="download" size={16} /></button>
-            {canOpenLocalTeam && <button type="button" className="setup-action" onClick={openLocalTeam}
-              disabled={terminalLocked || !!dailyError}>Open on this computer</button>}
-          </div>
-          {canOpenLocalTeam && <p role="status">{localTeamMessages[terminalStatus ?? "ready"]}</p>}
-        </PortableTeamReview>
-      )}
+      {!teamReview?.localSetup && reviewedTeam}
     </div>
   );
   const savedToolsOpen = hasSavedToolsGuide && savedToolsGuide === state.id;
@@ -2672,10 +2694,13 @@ export function GuidedSetup({
               </a>
             )}
           </div>
+          {teamReview?.localSetup && reviewedTeam && canOpenLocalTeam && !timeline.authenticationRequired &&
+            <LocalColonyReview title={toolsPlan.project.name} sending={terminalStatus === "sending"}
+              onDismiss={() => setTeamReview(null)}>{reviewedTeam}</LocalColonyReview>}
           {timeline.authenticationRequired && !deploymentsOpen && <SignInRecovery key={state.id}
             className="setup-sign-in-anchor" onCheck={timeline.checkSignIn} />}
           {!journeyChat && !timeline.authenticationRequired && !busy && !error && !appError && !savedGuideFailure(state) &&
-            <SetupCurrentStatusAnchor progress={primaryProgress} statusText={statusText} onShowTools={showTools}
+            <SetupCurrentStatusAnchor progress={primaryProgress} statusText={statusText} onShowTools={showTools} onSetupColony={showTools && setupColony}
               disabled={blocked || loadingSetup || !active} onNavigate={navigateCurrentStatusAction} Icon={Icon}
               resume={guideResume} onResume={resumeGuide} />}
           {journeyChat && !timeline.authenticationRequired && <section className="setup-journey-now" aria-label="Current step">
@@ -2687,7 +2712,7 @@ export function GuidedSetup({
                 <div className="setup-journey-summary"><strong>{loadingSetup ? "Opening saved conversation"
                   : busyAction === "apply" ? "Saving your plan" : statusText}</strong></div>}
               {!busy && !loadingSetup && !error && !appError && !savedGuideFailure(state) && primaryProgress &&
-                <SetupCurrentStatusAnchor progress={primaryProgress} statusText={statusText} onShowTools={showTools}
+                <SetupCurrentStatusAnchor progress={primaryProgress} statusText={statusText} onShowTools={showTools} onSetupColony={showTools && setupColony}
                   disabled={blocked || loadingSetup || !active} onNavigate={navigateCurrentStatusAction} Icon={Icon}
                   resume={guideResume} onResume={resumeGuide} />}
               {!busy && !loadingSetup && (!primaryProgress || error || appError || savedGuideFailure(state)) && (

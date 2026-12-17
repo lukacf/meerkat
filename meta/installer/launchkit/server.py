@@ -1918,7 +1918,8 @@ def blueprint_or_error(value):
 @app.get("/api/workbench")
 async def workbench():
     from .blueprint import starter_blueprint
-    return {"blueprint": starter_blueprint().model_dump(mode="json"), "capabilities": await capabilities(),
+    return {**({"local_team_terminal": True} if getattr(app.state, "local_team_terminal", None) is not None else {}),
+            "blueprint": starter_blueprint().model_dump(mode="json"), "capabilities": await capabilities(),
             "architect": architect.status(), "presets": [], "projects": await asyncio.to_thread(projects.list)}
 
 

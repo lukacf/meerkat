@@ -94,11 +94,11 @@ function BuildPublications({ requests, flows }) {
   </section>;
 }
 
-function WorkflowSharing({ plan }) {
+function WorkflowSharing({ plan, localSetup }) {
   if (!plan.flows?.length) return null;
   return <section className="portable-workflows" aria-label="Workflow data sharing">
     <h3>Workflow data sharing</h3>
-    <p>Saving this file starts no workflow. Each step sees everything you enter when starting a run.
+    <p>{!localSetup && "Saving this file starts no workflow. "}Each step sees everything you enter when starting a run.
       A result can include data the next member cannot read directly.</p>
     {plan.flows.map(flow => {
       const steps = new Map(flow.steps.map(step => [step.id, step]));
@@ -118,7 +118,7 @@ function WorkflowSharing({ plan }) {
           </li>)}
         </ul>
         <details>
-          <summary>Run {flow.name} on the example host</summary>
+          <summary>Run {flow.name} {localSetup ? "in the terminal" : "on the example host"}</summary>
           <p>After startup, enter <code>/run {flow.id}</code> for one run with empty inputs.
             Use <code>/status RUN_ID</code> with the ID it returns to check the result.</p>
         </details>
@@ -127,7 +127,7 @@ function WorkflowSharing({ plan }) {
   </section>;
 }
 
-export function PortableTeamReview({ plan, validation, children }) {
+export function PortableTeamReview({ plan, validation, localSetup = false, children }) {
   const team = React.useMemo(() => JSON.parse(validation.portable_team), [validation.portable_team]);
   const { project } = team.requirements;
   const publications = team.schema_version === 2
@@ -137,14 +137,30 @@ export function PortableTeamReview({ plan, validation, children }) {
   const optional = requirements.some(entry => entry.may_request?.some(row => row.effect === "read"));
   return (
     <section aria-label="Portable team definition" className="portable-team-review">
-      <div className="subheading">
-        <h2>{publications.length ? "Read-only team with publication requests" : "Read-only team definition"}</h2>
-      </div>
-      <p>Check what each member needs and what they share. The JSON contains no installer and grants no access.</p>
+      {localSetup ? <>
+        <p>You can run this team on your computer. Custom apps are separate.
+          Check the full instructions here or in the terminal before approving startup.</p>
+        <ul aria-label="Colony members" className="local-colony-members">
+          {team.roster.map(member => <li key={member.identity}>
+            <strong>{member.display_name || member.identity}</strong>
+            {member.identity === team.entrypoint && <span> · Start here</span>}
+            <code>{member.identity}</code>
+            {member.labels?.role && <p>{member.labels.role}</p>}
+          </li>)}
+        </ul>
+        {needs && <p>Connect will ask you in the terminal to set up the required reads.
+          Once approved, members can use them from their first turn. Their models can see the results.</p>}
+        {optional && <p>Optional reads stay off until you approve them separately.</p>}
+      </> : <>
+        <div className="subheading">
+          <h2>{publications.length ? "Read-only team with publication requests" : "Read-only team definition"}</h2>
+        </div>
+        <p>Check what each member needs and what they share. The JSON contains no installer and grants no access.</p>
+      </>}
       {(needs || optional) && <MemberReads plan={plan} />}
       {publications.length > 0 && <BuildPublications requests={publications} flows={plan.flows} />}
-      <WorkflowSharing plan={plan} />
-      {requirements.length > 0 && (
+      <WorkflowSharing plan={plan} localSetup={localSetup} />
+      {!localSetup && requirements.length > 0 && (
         <details>
           <summary>Prepare the destination host</summary>
           <p>Give the operator the reviewed team file. Keep account settings and data on the destination.</p>
@@ -173,19 +189,25 @@ export function PortableTeamReview({ plan, validation, children }) {
       )}
       <details>
         <summary>Inspect {plan.project.slug}.team.json</summary>
+        {localSetup && <p>Check the SHA-256 shown in the terminal against this value.
+          <code className="portable-team-pin">{validation.portable_team_sha256}</code></p>}
         <pre style={{ maxHeight: "24rem", overflow: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{validation.portable_team}</pre>
       </details>
-      <p>A person must review the complete file before deployment. Keep this SHA-256 separately to verify the file on the host.</p>
-      <code className="portable-team-pin">{validation.portable_team_sha256}</code>
+      {!localSetup && <>
+        <p>A person must review the complete file before deployment. Keep this SHA-256 separately to verify the file on the host.</p>
+        <code className="portable-team-pin">{validation.portable_team_sha256}</code>
+      </>}
       {children}
-      <p>After reviewing and saving the file, run <code>portable_team open FILE</code> on a trusted destination
-        with the Connect example installed. Replace <code>FILE</code> with the saved path. Paste the line below
-        at the operator prompt.{publications.length > 0 && " Opening the team grants no permission to publish."}</p>
-      <label className="portable-team-handoff">
-        Project and SHA-256
-        <input type="text" readOnly spellCheck={false} value={`${project} ${validation.portable_team_sha256}`}
-          onFocus={event => event.currentTarget.select()} onClick={event => event.currentTarget.select()} />
-      </label>
+      {!localSetup && <>
+        <p>After reviewing and saving the file, run <code>portable_team open FILE</code> on a trusted destination
+          with the Connect example installed. Replace <code>FILE</code> with the saved path. Paste the line below
+          at the operator prompt.{publications.length > 0 && " Opening the team grants no permission to publish."}</p>
+        <label className="portable-team-handoff">
+          Project and SHA-256
+          <input type="text" readOnly spellCheck={false} value={`${project} ${validation.portable_team_sha256}`}
+            onFocus={event => event.currentTarget.select()} onClick={event => event.currentTarget.select()} />
+        </label>
+      </>}
       {plan.flows?.length > 0 && <details>
         <summary>Run once or every day</summary>
         <p>At the destination operator prompt, use <code>/flows</code> to check the steps.

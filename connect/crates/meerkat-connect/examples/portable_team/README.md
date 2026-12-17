@@ -17,7 +17,10 @@ they can remain in history.
 
 With a trusted foreground operator and Forge on the same computer,
 [open an accepted team from the browser](../../../../../meta/installer/examples/capability-requirements/distribution.md#open-on-this-computer).
-The launcher supplies the reviewed snapshot, project and digest. The
+Choose **Set up this colony** when the saved plan is waiting for tools.
+Check the members, their reads and what they share. Choose **Open on this
+computer** to continue in the Forge terminal. The launcher supplies the
+reviewed snapshot, project and digest. The
 operator validates all three, displays each line quoted, and waits for
 you to type `open PROJECT` before starting setup. Enter alone cancels.
 The local command `portable_team open FILE --review-local PROJECT SHA256`
@@ -552,8 +555,8 @@ handoff because the team is busy, let the work finish and try again.
 If startup fails after the operator closes, check status and reopen the
 team. A late run can be skipped.
 
-To return, choose **Review team JSON** and open the same saved team in
-Forge. After team review you can confirm the stop or press Enter to
+To return, use **Set up this colony** or **Review team JSON** under
+manual exports and open the same saved team in Forge. After team review you can confirm the stop or press Enter to
 leave it running. Once the background host confirms shutdown, the
 operator opens on the same state. Use `/schedules` and `/status RUN_ID`
 to see results. To leave it running again, repeat `/background`.

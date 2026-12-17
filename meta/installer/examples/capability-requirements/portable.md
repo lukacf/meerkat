@@ -53,7 +53,9 @@ with the researcher's summary. The two members have different service tools.
 
 When a saved Guide design is waiting for service setup, select **Review
 tools and exports**, then **Review team JSON** beside **Save tool plan**.
-You can also find both under manual exports. In Advanced,
+With the [local launcher](distribution.md#open-on-this-computer),
+**Set up this colony** opens the review directly. You can still save
+files under manual exports. In Advanced,
 use **Prepare the destination host**. Check **Workflow data sharing** and
 open each step's instructions before saving. Each step receives all inputs
 from the person starting the workflow. A dependency passes the previous

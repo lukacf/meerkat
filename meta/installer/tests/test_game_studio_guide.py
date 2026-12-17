@@ -36,6 +36,9 @@ class StudioGuide:
         assert "depends directly on the producer" in prompt
         assert "\nPlease review build.publish on RESOURCE for PURPOSE (MEMBER).\n" in prompt
         assert "/publish NUMBER RUN_ID STEP" in prompt and "separate operator confirmation" in prompt
+        assert 'Playtest [{"tap":"Start"},{"expect":"Ready"}]' in prompt
+        assert "/playtest NUMBER RUN_ID STEP" in prompt
+        assert "No team member runs code." in prompt
         assert "Keep public upload" in prompt
         current = guide_context["current_user_message"]
         source = current["id"]

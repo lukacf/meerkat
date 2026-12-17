@@ -45,6 +45,11 @@ with the previously reviewed digest. Connect proposes exact matches in the
 terminal. Use the displayed `/change N` to replace a suggestion before
 authorizing the new assignments. Leave the flag out for a normal restart.
 
+For a game studio, you can also
+[play a private build and request a revision](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#play-a-private-build-and-request-a-revision).
+This optional browser test runs JavaScript. Enable it only for trusted
+builds in a disposable environment with a host-selected runner.
+
 The launcher uses the same saved Guide store as local Forge. Run one
 instance against that store. The standard launcher and packaged releases
 keep their existing controls.

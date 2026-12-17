@@ -5,10 +5,12 @@ mod draft;
 mod http;
 mod open;
 mod operator;
+mod playtest;
 mod release;
 mod release_gate;
 mod release_run;
 mod reload;
+mod runner;
 mod stdio;
 
 use clap::{CommandFactory, FromArgMatches, Parser};
@@ -70,6 +72,9 @@ struct Options {
     /// Offer local operator commands instead of raw Meta JSON-RPC.
     #[arg(long, conflicts_with = "check")]
     interactive: bool,
+    /// Trusted absolute executable for separately confirmed tests of private releases.
+    #[arg(long, requires = "interactive")]
+    playtest_runner: Option<runner::Runner>,
     // Only the local Forge handoff can propose this extra terminal review.
     #[arg(skip)]
     daily_draft: daily::Draft,
@@ -151,6 +156,15 @@ async fn run_with_config(
     config: meerkat_core::Config,
     guided: bool,
 ) -> Result<()> {
+    if options.playtest_runner.is_some()
+        && (!config.confinement.is_empty()
+            || config
+                .governance
+                .as_ref()
+                .is_some_and(|policy| !policy.is_empty()))
+    {
+        return Err("The local playtest example requires a standalone host without governance or process confinement rules".into());
+    }
     let mut expected = None;
     while let Some((change, selection)) =
         Box::pin(run_team(&options, &config, expected.as_ref(), guided)).await?
@@ -441,6 +455,7 @@ async fn serve(
         flows.binding = daily::binding(inputs);
         Some(Arc::new(operator::Review {
             daily_draft: inputs.options.daily_draft.clone(),
+            playtest_runner: inputs.options.playtest_runner.clone(),
             publications: publication_requests,
             available: optional_reads,
             missing: unconfigured_reads,
@@ -874,6 +889,7 @@ mod tests {
                 draft_startup: None,
                 startup: StartupAccount::default(),
                 interactive: false,
+                playtest_runner: None,
                 daily_draft: Default::default(),
             };
             assert!(run(options).await.unwrap_err().to_string().contains(reason));
@@ -903,6 +919,7 @@ mod tests {
             draft_startup: None,
             startup: StartupAccount::default(),
             interactive: false,
+            playtest_runner: None,
             daily_draft: Default::default(),
         };
         assert!(

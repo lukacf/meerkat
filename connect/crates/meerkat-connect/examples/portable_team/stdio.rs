@@ -3,7 +3,7 @@
 use super::{
     Id, daily,
     http::{AccountAction, Accounts},
-    operator, release, reload,
+    operator, playtest, release, reload,
 };
 use meerkat_mobkit::{UnifiedRuntime, handle_unified_rpc_json, rpc::IdentityFirstContext};
 use std::{
@@ -17,12 +17,18 @@ use tokio::sync::{mpsc, oneshot};
 const MAX_LINE_BYTES: u64 = 1024 * 1024;
 enum Command {
     Rpc(String),
+    Iterate(String),
     Account { server: Id, action: AccountAction },
 }
 
 enum Request {
     Operator(Command, oneshot::Sender<String>),
     Daily(daily::Action, oneshot::Sender<String>),
+    Playtest(release::Candidate, oneshot::Sender<Option<playtest::Test>>),
+    Trial(
+        playtest::Trial,
+        oneshot::Sender<Option<(String, serde_json::Value)>>,
+    ),
     Hold(release::Candidate, oneshot::Sender<Option<release::Prompt>>),
     Decide(bool, oneshot::Sender<String>),
     Preview(Vec<u8>, oneshot::Sender<Result<reload::Preview, String>>),
@@ -109,6 +115,48 @@ fn exchange(
                             ))?
                         );
                         return Ok(());
+                    }
+                    operator::Local::Playtest(candidate) => {
+                        let Some(runner) = reads.playtest_runner.as_ref() else {
+                            return Ok(());
+                        };
+                        let (reply, response) = oneshot::channel();
+                        requests
+                            .blocking_send(Request::Playtest(candidate, reply))
+                            .map_err(|_| io::Error::other("Meta stopped"))?;
+                        let Some(test) = response.blocking_recv().map_err(|_| {
+                            io::Error::other("Meta stopped during playtest selection")
+                        })?
+                        else {
+                            println!(
+                                "No matching private delivery for this completed workflow. No browser started."
+                            );
+                            return Ok(());
+                        };
+                        let Some(trial) = test.confirm(input, runner.path())? else {
+                            println!("Playtest cancelled. No browser started.");
+                            return Ok(());
+                        };
+                        let (reply, response) = oneshot::channel();
+                        requests
+                            .blocking_send(Request::Trial(trial, reply))
+                            .map_err(|_| io::Error::other("Meta stopped"))?;
+                        let Some((name, params)) = response
+                            .blocking_recv()
+                            .map_err(|_| io::Error::other("Meta stopped during playtest"))?
+                        else {
+                            println!(
+                                "Playtest unconfirmed. Check the deployment, delivered file, runner and browser before retrying."
+                            );
+                            return Ok(());
+                        };
+                        return operator::offer_iteration(
+                            &reads.flows,
+                            name,
+                            params,
+                            input,
+                            |line| submit(Command::Iterate(line)),
+                        );
                     }
                     operator::Local::Publish(candidate) => candidate,
                 };
@@ -329,6 +377,27 @@ async fn serve_commands(
         let response = async {
             let (command, reply) = match request {
                 Request::Operator(cmd, reply) => (cmd, reply),
+                Request::Playtest(candidate, reply) => {
+                    submitted = None;
+                    let test = match &review {
+                        Some(plan) if plan.playtest_runner.is_some() => {
+                            Box::pin(playtest::prepare(runtime, inputs, plan, candidate))
+                                .await
+                                .ok()
+                        }
+                        _ => None,
+                    };
+                    let _ = reply.send(test);
+                    return;
+                }
+                Request::Trial(trial, reply) => {
+                    let report = match &inputs.options.playtest_runner {
+                        Some(runner) => Box::pin(runner.run(runtime, inputs, trial)).await.ok(),
+                        None => None,
+                    };
+                    let _ = reply.send(report);
+                    return;
+                }
                 Request::Preview(bytes, reply) => {
                     let result = match &review {
                         Some(review) => Box::pin(inputs.preview(runtime, review, bytes))
@@ -342,7 +411,13 @@ async fn serve_commands(
                 Request::Decide(..) | Request::Daily(..) | Request::Hold(..) => unreachable!(),
             };
             let response = match command {
-                Command::Rpc(line) => {
+                Command::Iterate(_)
+                    if !runtime.speaks_for_composition() || !inputs.files_unchanged() =>
+                {
+                    let _ = reply.send(String::new());
+                    return;
+                }
+                Command::Rpc(line) | Command::Iterate(line) => {
                     let scope = match &review {
                         Some(review) if !review.publications.is_empty() => {
                             Box::pin(release::capture(runtime, review, &line, &mut submitted)).await

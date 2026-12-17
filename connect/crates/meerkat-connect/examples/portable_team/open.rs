@@ -30,6 +30,9 @@ pub(super) struct Open {
     /// Offer one daily workflow with empty inputs for separate terminal approval.
     #[arg(long, requires = "review_local", num_args = 3, value_names = ["HH:MM", "TIMEZONE", "FLOW"], action = clap::ArgAction::Set)]
     review_daily: Vec<String>,
+    /// Trusted absolute executable for separately confirmed tests of private releases.
+    #[arg(long)]
+    playtest_runner: Option<super::runner::Runner>,
     /// Private directory for this team. Defaults to a per-export directory under HOME.
     #[arg(long)]
     state_dir: Option<PathBuf>,
@@ -162,6 +165,7 @@ impl Open {
             state_dir: Some(root.clone()),
             meerkat_config: self.meerkat_config,
             interactive: true,
+            playtest_runner: self.playtest_runner,
             daily_draft,
             add_reads: self.add_reads,
             add_reads_sha256: self.add_reads_sha256,

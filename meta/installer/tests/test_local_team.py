@@ -142,6 +142,7 @@ async def test_daily_draft_takes_only_one_time_zone_and_workflow(client, termina
     for draft in (None, True, [], [DAILY], {}, {"flow": "briefing"},
                   *({**DAILY, key: value} for key, value in [
                       ("params", {}), ("confirm", True), ("flow", "--help"), ("flow", "briefing other"),
+                      ("playtest_runner", sys.executable), ("playtest", True),
                       ("timezone", None), ("timezone", "A//B"), ("timezone", "A/"),
                       ("timezone", "--read-catalog"), ("timezone", "UTC\n/quit"),
                       ("timezone", "a" * 129), ("time", "8:30"), ("time", "24:00"), ("time", "00:60"),
@@ -243,7 +244,8 @@ async def test_only_strict_unambiguous_json_selection_is_accepted(client, termin
     path = endpoint(accepted)
     for change in ({"version": True}, {"version": str(request["version"])}, {"sha256": "invalid"},
                    {"blueprint": accepted["blueprint"]}, {"project": "other"},
-                   {"read_catalog": ["catalog.json", "a" * 64]}):
+                   {"read_catalog": ["catalog.json", "a" * 64]},
+                   {"playtest_runner": sys.executable}, {"playtest": True}):
         response = await client.post(path, json={**request, **change})
         assert response.status_code == 422 and terminal.pending is None
     raw = json.dumps(request)
@@ -312,7 +314,8 @@ def command_line(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("with_catalog", [False, True])
 @pytest.mark.parametrize("with_daily", [False, True])
-def test_local_operator_arguments(command_line, tmp_path, proposal, monkeypatch, with_catalog, with_daily):
+@pytest.mark.parametrize("with_runner", [False, True])
+def test_local_operator_arguments(command_line, tmp_path, proposal, monkeypatch, with_catalog, with_daily, with_runner):
     import uvicorn
 
     config = tmp_path / "settings.toml"
@@ -324,6 +327,10 @@ def test_local_operator_arguments(command_line, tmp_path, proposal, monkeypatch,
     if with_catalog:
         catalog.write_text("operator input")
         command_line.extend(["--read-catalog", catalog.name, pin])
+    runner = tmp_path / "private playtest runner"
+    if with_runner:
+        runner.touch(mode=0o700)
+        command_line.extend(["--playtest-runner", str(runner)])
     monkeypatch.setattr(server, "STUDIO_ROOT", tmp_path)
     launched = []
     done = asyncio.Event()
@@ -352,6 +359,7 @@ def test_local_operator_arguments(command_line, tmp_path, proposal, monkeypatch,
             assert response.status_code == 202
             for reply in (result, preview, response):
                 assert catalog.name not in reply.text and pin not in reply.text
+                assert runner.name not in reply.text and "playtest_runner" not in reply.text
             await asyncio.wait_for(done.wait(), 2)
 
     monkeypatch.setattr(uvicorn.Server, "serve", select)
@@ -363,9 +371,31 @@ def test_local_operator_arguments(command_line, tmp_path, proposal, monkeypatch,
                 "--meerkat-config", config]
     if with_catalog:
         expected.extend(["--read-catalog", catalog, pin])
+    if with_runner:
+        expected.extend(["--playtest-runner", runner.resolve()])
     if with_daily:
         expected.extend(["--review-daily", "08:30", "Europe/Stockholm", "briefing"])
     assert launched == [tuple(expected)]
+    assert runner.name.encode() not in retained.read_bytes()
+
+
+@pytest.mark.parametrize("case", ["missing-argument", "relative", "absent", "directory", "non-executable", "repeat"])
+def test_cli_rejects_invalid_playtest_runner_before_serving(command_line, tmp_path, monkeypatch, case):
+    runner = tmp_path / "runner"
+    runner.touch(mode=0o600 if case == "non-executable" else 0o700)
+    arguments = {
+        "missing-argument": [],
+        "relative": [runner.name],
+        "absent": [str(tmp_path / "missing")],
+        "directory": [str(tmp_path)],
+        "non-executable": [str(runner)],
+        "repeat": [str(runner), "--playtest-runner", str(runner)],
+    }
+    command_line.extend(["--playtest-runner", *arguments[case]])
+    monkeypatch.setattr(local_team, "serve", lambda *args: pytest.fail("Unexpected server start"))
+    with pytest.raises(SystemExit) as stopped:
+        local_team.main()
+    assert stopped.value.code == 2
 
 
 @pytest.mark.parametrize("pair", [

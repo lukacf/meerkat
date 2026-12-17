@@ -142,15 +142,7 @@ pub(super) async fn hold(
         }
     };
     let content = ContentDigest::of_bytes(body.as_bytes());
-    let target = inputs
-        .options
-        .state_dir
-        .as_deref()
-        .ok_or("missing state directory")?
-        .canonicalize()?
-        .join("releases")
-        .join(request.resource.as_str())
-        .join(format!("{content}.html"));
+    let target = target(inputs, request, &content)?;
     let workflow = matches!(source, release_gate::Source::Run(_));
     let review = render(request, context, &content, &target, inputs)?;
     let challenge = ContentDigest::of_bytes(review.as_bytes());
@@ -174,6 +166,22 @@ pub(super) async fn hold(
             challenge,
         },
     ))
+}
+
+pub(super) fn target(
+    inputs: &reload::Inputs<'_>,
+    request: &PublicationRequest,
+    content: &ContentDigest,
+) -> Result<PathBuf> {
+    Ok(inputs
+        .options
+        .state_dir
+        .as_deref()
+        .ok_or("missing state directory")?
+        .canonicalize()?
+        .join("releases")
+        .join(request.resource.as_str())
+        .join(format!("{content}.html")))
 }
 
 fn render(

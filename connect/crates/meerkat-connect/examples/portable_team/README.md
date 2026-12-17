@@ -166,6 +166,83 @@ If interrupted, verify the file and its contents before asking again.
 Opening an HTML file can execute code. Review it in an appropriate
 isolated environment.
 
+## Play a private build and request a revision
+
+For example, a playtester might notice that the game offers two planets
+for a parcel addressed to the Moon. You can have Chromium tap **Moon**
+and check that **Delivered!** appears. If the game says **Wrong planet**,
+you can send the failed check back to the team.
+
+**This executes JavaScript.** Use only trusted, reviewed HTML and a trusted
+runner in a disposable environment. The example uses an offline browser
+context and a sandboxed frame. It provides no OS isolation. It only runs
+on standalone Unix hosts without governance or confinement rules. Keep
+those controls on where required and leave the runner disabled there.
+
+Prepare Node 24 on PATH and install the Playwright dependencies in
+`meta/console`. Set `CHROME_EXECUTABLE` to an absolute Chromium path or
+`PLAYWRIGHT_BROWSERS_PATH` to the absolute Playwright browser directory.
+The runner has a fresh home directory. From the repository root, try
+
+```sh
+sample=connect/crates/meerkat-connect/examples/portable_team
+portable_team open connect/crates/meerkat-connect/tests/fixtures/portable/studio.json \
+  --playtest-runner "$PWD/$sample/playtest.mjs"
+```
+
+For the Forge launcher, pass the same flag with an absolute path to
+`launchkit.local_team`. Only the host chooses the executable.
+
+1. Follow [Review a game build locally](#review-a-game-build-locally)
+   through private delivery of a workflow build. Use the publication
+   number from `/releases` and the producer step from `/flows`.
+2. Type `/playtest 1 RUN_ID build`. Check the runner, source and reviewer
+   responses. The file must match the recorded HTML byte for byte. Two
+   runs can produce the same file. The file alone cannot tell you which
+   run the operator approved.
+3. Type `suggested` to select the displayed reviewer's plan or supply
+   your own on one line. Press Enter to cancel.
+
+   ```text
+   plan [{"tap":"Start"},{"expect":"Route parcel"},{"tap":"Moon"},{"expect":"Delivered!"}]
+   ```
+
+   A single direct reviewer can suggest a plan by ending their response
+   with `Playtest ` followed by the array. Choose 2–12 actions beginning
+   with a tap and ending with an expectation. Each label can have up to
+   100 characters. Chromium emulates touch at 390 × 844. A tap needs a
+   unique visible text target. An expectation needs newly visible text
+   within 1.2 seconds. A pass covers only these actions in this browser.
+4. Check the selected actions and type the full displayed `playtest` line
+   to run them. The host rechecks the workflow, local file and script.
+5. Inspect the result and the number of actions completed. Three completed
+   actions followed by `expectation_missing` in this example means the
+   delivery message did not appear. Press Enter to finish, or type the
+   displayed `iterate` line to start a new run. This shares the listed
+   inputs, including your labels, the original run and step, file digest
+   and outcome, with every workflow step. It can incur model and tool
+   costs. Keep private data out of labels.
+6. Check the new run with `/status RUN_ID`. Review its proposed build
+   separately before delivery. Repeat the same plan with the new run ID
+   to check the fix. The original file stays in place.
+
+The host sends the runner one JSON object on stdin with `html`,
+`content_sha256`, `review_sha256` and `steps`. Within 60 seconds the
+runner must exit successfully and return one JSON object of up to 4096
+bytes on stdout. It must echo both digests and include only three other
+fields, `completed`, `result` and `reason`. See [the report
+validator](playtest.rs) for accepted values. A fresh review digest
+distinguishes two tests of the same build.
+
+To exercise both builds with scripted model replies, prepare the local
+Forge browser tests as described below and run
+
+```sh
+node --test "$sample/playtest.test.mjs"
+CONNECT_GUIDED_INTERVIEW=1 meta/installer/.venv/bin/python -B \
+  "$sample/playtest_acceptance.py" /path/to/portable_team
+```
+
 ## Check a team without starting it
 
 From the repository root, run the following with the checked-in Launch

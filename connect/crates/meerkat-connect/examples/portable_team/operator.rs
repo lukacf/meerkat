@@ -486,6 +486,7 @@ HTTP reads   /account NUMBER   /login NUMBER   /logout NUMBER   /respawn NUMBER"
 pub(super) struct Review {
     pub flows: Workflows,
     pub daily_draft: super::daily::Draft,
+    pub playtest_runner: Option<super::runner::Runner>,
     pub publications: Vec<meerkat_connect::portable::publication::PublicationRequest>,
     pub available: Vec<Read>,
     pub missing: Vec<UnconfiguredRead>,
@@ -519,7 +520,44 @@ pub(super) fn run<B: BufRead>(
     })
 }
 
+/// Send only explicit operator-selected observations through the normal
+/// reviewed workflow path. A failed test never triggers an automatic retry.
+pub(super) fn offer_iteration(
+    flows: &Workflows,
+    flow: String,
+    params: Value,
+    input: &mut impl BufRead,
+    send: impl Fn(String) -> io::Result<String>,
+) -> io::Result<()> {
+    let args = format!("{flow} {params}");
+    let Some((name, request)) = flows.request(&args) else {
+        println!("Playtest observations cannot be shared with this workflow.");
+        return Ok(());
+    };
+    let rendered = serde_json::to_string_pretty(&json!({
+        "review_id":uuid::Uuid::new_v4(),
+        "project":flows.project, "deployment":flows.binding,
+        "workflow":name, "inputs":params,
+    }))?;
+    println!("Playtest observations. Publication requires separate approval.\n{rendered}");
+    println!(
+        "Starting another run shares the inputs above with every workflow step and can incur model and tool costs."
+    );
+    let expected = format!(
+        "iterate {}",
+        super::ContentDigest::of_bytes(rendered.as_bytes())
+    );
+    print!("Type {expected} to run {name} again, or press Enter to finish > ");
+    if confirmed(input, &expected)? {
+        Client(send).start_flow(flows, name, request);
+    } else {
+        println!("No new workflow started.");
+    }
+    Ok(())
+}
+
 pub(super) enum Local {
+    Playtest(release::Candidate),
     Publish(release::Candidate),
     Daily(super::daily::Action),
 }
@@ -560,6 +598,9 @@ pub(super) fn run_local<B: BufRead>(
         println!("Local build proposals   /releases   Chat only   /publish NUMBER");
         if !review.flows.reviewed.is_empty() {
             println!("Original workflow build   /publish NUMBER RUN_ID STEP_ID");
+            if review.playtest_runner.is_some() {
+                println!("Test a privately delivered build   /playtest NUMBER RUN_ID STEP_ID");
+            }
         }
     }
     if !review.flows.reviewed.is_empty() {
@@ -588,7 +629,7 @@ pub(super) fn run_local<B: BufRead>(
         }
         let line = line.trim();
         let (command, args) = match line.split_once(char::is_whitespace) {
-            Some(pair @ ("/run" | "/daily", _)) => pair,
+            Some(pair @ ("/run" | "/daily" | "/playtest", _)) => pair,
             _ => line.split_once(' ').unwrap_or((line, "")),
         };
         // A workflow selection must never fall back to an older chat proposal.
@@ -600,6 +641,28 @@ pub(super) fn run_local<B: BufRead>(
             println!(
                 "Cleared the chat proposal. Use the run ID and step to review a workflow build."
             );
+        }
+        // Operator replies sometimes arrive after selection failed or a
+        // review was cancelled. A stale answer must never become a model turn.
+        let plan_reply = !review.publications.is_empty()
+            && line
+                .strip_prefix("plan")
+                .is_some_and(|rest| rest.trim_start().starts_with('['));
+        let mut fields = line.split_whitespace();
+        if plan_reply
+            || (!review.publications.is_empty() && line == "suggested")
+            || matches!((fields.next(),fields.next(),fields.next()),
+                (Some("playtest" | "iterate" | "publish" | "daily"), Some(digest), None)
+                if digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            println!("No matching operator prompt. Skipped this answer.");
+            if plan_reply
+                && !line.ends_with(']')
+                && !resume_after_rejection(input, "Playtest input rejected.")?
+            {
+                return Ok(None);
+            }
+            continue;
         }
         match command {
             "" => (),
@@ -616,7 +679,17 @@ pub(super) fn run_local<B: BufRead>(
                     );
                 }
             }
-            "/publish" => {
+            "/publish" | "/playtest" => {
+                let test = command == "/playtest";
+                if test {
+                    candidate = None;
+                    if review.playtest_runner.is_none() {
+                        println!(
+                            "Local playtesting is off. Only the host can set --playtest-runner."
+                        );
+                        continue;
+                    }
+                }
                 let mut parts = args.split_whitespace();
                 let index = parts
                     .next()
@@ -628,19 +701,34 @@ pub(super) fn run_local<B: BufRead>(
                     let (Some(index), Ok(id), Some(step), None) =
                         (index, run.parse::<RunId>(), parts.next(), parts.next())
                     else {
-                        println!("Use /publish NUMBER RUN_ID STEP_ID with a completed build.");
+                        println!("Use {command} NUMBER RUN_ID STEP_ID with a completed build.");
                         continue;
                     };
-                    act(
-                        Local::Publish(release::Candidate {
-                            index,
-                            selection: release::Selection::Run {
-                                id,
-                                step: step.to_owned(),
-                            },
-                        }),
-                        input,
-                    )?;
+                    let selected = release::Candidate {
+                        index,
+                        selection: release::Selection::Run {
+                            id,
+                            step: step.to_owned(),
+                        },
+                    };
+                    if test {
+                        if let Err(err) = act(Local::Playtest(selected), input) {
+                            if err.kind() != io::ErrorKind::InvalidData {
+                                return Err(err);
+                            }
+                            if !resume_after_rejection(input, "Playtest input rejected.")? {
+                                return Ok(None);
+                            }
+                        }
+                    } else {
+                        act(Local::Publish(selected), input)?;
+                    }
+                    continue;
+                }
+                if test {
+                    println!(
+                        "Use /playtest NUMBER RUN_ID STEP_ID with a privately delivered workflow build."
+                    );
                     continue;
                 }
                 match candidate.take() {
@@ -1028,6 +1116,33 @@ mod workflow_tests {
         run["status"] = json!("completed");
         run["flow_definition_digest"] = json!("stale");
         assert!(flows.summary(&id, &run, Some("edit")).is_none());
+    }
+
+    #[test]
+    fn queued_test_answers_never_start_a_turn() {
+        use super::super::Id;
+        let pin = "a".repeat(64);
+        let script = format!(
+            "/playtest\t1 bad build\nsuggested\nplan [{{\"tap\":\"private\"}}]\nplaytest {pin}\niterate {pin}\npublish {pin}\ndaily {pin}\nplan [\nprivate\n/resume-chat\n/quit\ntail\n"
+        );
+        let mut input = script.as_bytes();
+        run(
+            "producer:main",
+            &Review {
+                publications: vec![meerkat_connect::portable::publication::PublicationRequest {
+                    member: Id::new("producer:main").unwrap(),
+                    resource: Id::new("studio").unwrap(),
+                    purpose: Id::new("release").unwrap(),
+                }],
+                ..Default::default()
+            },
+            &mut input,
+            |_| panic!("unexpected RPC"),
+            |_, _| panic!("unexpected account change"),
+            |_, _, _| panic!("unexpected addition"),
+        )
+        .unwrap();
+        assert_eq!(input, b"tail\n");
     }
 
     #[test]

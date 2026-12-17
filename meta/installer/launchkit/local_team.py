@@ -197,7 +197,7 @@ async def _stop_operator(process: asyncio.subprocess.Process):
 
 
 async def operate(terminal: Terminal, root: Path, operator: Path, config: Path | None,
-                  read_catalog: tuple[Path, str] | None = None):
+                  read_catalog: tuple[Path, str] | None = None, playtest_runner: Path | None = None):
     """Only the local process owner supplies the executable, settings and terminal."""
     while True:
         team = await terminal.take()
@@ -208,6 +208,8 @@ async def operate(terminal: Terminal, root: Path, operator: Path, config: Path |
                 args.extend(["--meerkat-config", config])
             if read_catalog is not None:
                 args.extend(["--read-catalog", *read_catalog])
+            if playtest_runner is not None:
+                args.extend(["--playtest-runner", playtest_runner])
             if team.daily is not None:
                 args.extend(["--review-daily", team.daily.time, team.daily.timezone, team.daily.flow])
             print(f"Forge setup {team.identity} · revision {team.version}\nTeam file {str(path)!r}", flush=True)
@@ -228,7 +230,8 @@ async def operate(terminal: Terminal, root: Path, operator: Path, config: Path |
             terminal.finish(team)
 
 
-async def serve(operator: Path, config: Path | None, port: int, read_catalog: tuple[Path, str] | None = None):
+async def serve(operator: Path, config: Path | None, port: int, read_catalog: tuple[Path, str] | None = None,
+                playtest_runner: Path | None = None):
     import uvicorn
     from .server import STUDIO_ROOT, app
 
@@ -237,7 +240,7 @@ async def serve(operator: Path, config: Path | None, port: int, read_catalog: tu
     http = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, proxy_headers=False,
                                          access_log=False, log_level="warning", timeout_graceful_shutdown=20))
     print(f"Open http://127.0.0.1:{port} and review a saved team. Leave this terminal open.", flush=True)
-    worker = asyncio.create_task(operate(terminal, STUDIO_ROOT, operator, config, read_catalog))
+    worker = asyncio.create_task(operate(terminal, STUDIO_ROOT, operator, config, read_catalog, playtest_runner))
     # A failed receiver must never leave the browser offering a dead terminal.
     def receiver_stopped(_):
         http.should_exit = True
@@ -260,6 +263,8 @@ def main():
     parser.add_argument("--meerkat-config", type=Path, help="Local model settings for the team operator.")
     parser.add_argument("--read-catalog", nargs=2, action="append", metavar=("FILE", "SHA256"),
                         help="Local read catalog and its SHA-256. The operator verifies it for new deployments.")
+    parser.add_argument("--playtest-runner", type=Path, action="append", metavar="ABSOLUTE_EXECUTABLE",
+                        help="Trusted local playtest executable for the terminal operator.")
     parser.add_argument("--port", type=int, default=8787)
     args = parser.parse_args()
     if not sys.stdin.isatty() or not sys.stdout.isatty() or not sys.stderr.isatty():
@@ -286,8 +291,21 @@ def main():
         if not catalog.is_file():
             parser.error("Choose a regular file for the read catalog.")
         read_catalog = (catalog, digest)
+    playtest_runner = None
+    if args.playtest_runner:
+        if len(args.playtest_runner) != 1:
+            parser.error("Supply only one --playtest-runner ABSOLUTE_EXECUTABLE.")
+        runner = args.playtest_runner[0]
+        if not runner.is_absolute():
+            parser.error("Use an absolute path for --playtest-runner.")
+        try:
+            playtest_runner = runner.resolve(strict=True)
+        except (OSError, RuntimeError, ValueError):
+            parser.error("Choose an existing local playtest runner.")
+        if not playtest_runner.is_file() or not os.access(playtest_runner, os.X_OK):
+            parser.error("Choose an executable file for --playtest-runner.")
     try:
-        asyncio.run(serve(operator, config, args.port, read_catalog))
+        asyncio.run(serve(operator, config, args.port, read_catalog, playtest_runner))
     except KeyboardInterrupt:
         pass
 

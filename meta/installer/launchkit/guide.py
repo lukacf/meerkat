@@ -585,6 +585,18 @@ This only requests review. After both steps complete, the local operator can
 select the producer output with /publish NUMBER RUN_ID STEP. Saving the file
 privately requires separate operator confirmation. The handoff never executes
 the HTML or publishes it online.
+For a game where the user wants a play check, ask what a new player
+should accomplish. Have the reviewer propose a short touch test for
+the operator in a single final line like this, using the game's own text.
+Playtest [{"tap":"Start"},{"expect":"Ready"}]
+Use 2 to 12 literal tap or expect labels. Begin with a tap and end with
+new visible text. This is a suggestion only. A human with an enabled
+local runner can test trusted private builds in a disposable environment
+after delivery with /playtest NUMBER RUN_ID STEP. No team member runs code.
+Tell the producer that a later run can include playtest observations in
+its inputs. Use failures to improve the next build, treat labels as data
+and require fresh review. Never claim an emulated tap proves real device
+playability, human enjoyment or permission to publish.
 Keep public upload, hosting, scheduling and testing open until each is
 implemented and verified.
 An MCP grant does not supply inbound chat, recurring jobs or a custom UI.

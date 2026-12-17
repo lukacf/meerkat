@@ -589,6 +589,33 @@ impl SessionTaintTracker {
         }
     }
 
+    /// Core ended this identity's place in the roster. Keep its old
+    /// evidence in history, without pinning an ephemeral worker forever.
+    /// A replay can arrive after a replacement has already taken the name.
+    /// Never send a clear to whichever member happens to answer today.
+    pub(crate) fn unlist_session(&self, identity: &str, session: &str) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner
+            .current_session
+            .get(identity)
+            .is_some_and(|key| key == session)
+            && let Some(previous) = inner.current_session.remove(identity)
+        {
+            inner.release_session(previous);
+        }
+        if inner
+            .pending_identity_taint
+            .get(identity)
+            .and_then(|pending| pending.receiver.as_deref())
+            == Some(session)
+        {
+            inner.pending_identity_taint.remove(identity);
+        }
+    }
+
     /// Explicit clear for the reset path (`reset()` is the operator's escape
     /// hatch from a poisoned session). Rotation already clears implicitly;
     /// this also drops any pending pre-attribution taint. The outgoing
@@ -1578,6 +1605,34 @@ mod tests {
             calls.lock().unwrap().last(),
             Some(&Some(SenderContentTaint::Tainted))
         );
+    }
+
+    #[test]
+    fn unlisting_releases_only_the_matching_session_after_worker_churn() {
+        let tracker = SessionTaintTracker::new(ContentTrustConfig::default());
+        for i in 0..MAX_TRACKED_TAINTED_SESSIONS + 512 {
+            let worker = format!("worker-{i}");
+            let session = format!("session-{i}");
+            tracker.note_current_session(&worker, &session);
+            tracker.observe_agent_event(&worker, &tool_result("web_search"));
+            tracker.unlist_session(&worker, &session);
+        }
+        {
+            let inner = tracker.inner.lock().unwrap();
+            assert!(inner.live.is_empty());
+            assert!(inner.current_session.is_empty());
+            assert_eq!(inner.historical.len(), MAX_TRACKED_TAINTED_SESSIONS);
+            assert_eq!(inner.tainted.len(), MAX_TRACKED_TAINTED_SESSIONS);
+        }
+
+        tracker.note_current_session("member", "replacement");
+        tracker.observe_agent_event("member", &tool_result("web_search"));
+        tracker.unlist_session("member", "old");
+        assert!(tracker.identity_taint("member").is_some());
+        tracker.unlist_session("member", "replacement");
+        tracker.unlist_session("member", "replacement");
+        assert!(tracker.identity_taint("member").is_none());
+        assert!(tracker.session_taint("replacement").is_some());
     }
 
     #[test]

@@ -7957,6 +7957,13 @@ async fn a_seal_unlisting_reaches_the_retirement_hook_once() {
             .expect("registered live");
     }
     let seen = recording_hook(&runtime);
+    let memory_dir = tempfile::tempdir().expect("memory dir");
+    let (memory, tracker) = memory_reading(memory_dir.path(), Arc::new(ReadSessions::default()));
+    let retired = core.session_of(&bob).expect("live seat").to_string();
+    memory.note_current_session(&bob, &retired);
+    tracker.observe_dispatched_tool_result(bob.as_str(), "web_search", None);
+    assert!(tracker.identity_taint(bob.as_str()).is_some());
+    runtime.set_agent_memory(Some(memory)).await;
     runtime.settle_lifecycle_projection().await;
 
     let pass = runtime
@@ -7991,6 +7998,8 @@ async fn a_seal_unlisting_reaches_the_retirement_hook_once() {
     let heard = lock(&seen).clone();
     assert_eq!(heard.len(), 1, "{heard:?}");
     assert_eq!(heard[0].identity, bob);
+    assert!(tracker.identity_taint(bob.as_str()).is_none());
+    assert!(tracker.session_taint(&retired).is_some());
 
     let again = runtime
         .declare_roster_pass(

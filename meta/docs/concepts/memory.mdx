@@ -437,6 +437,12 @@ This can increase the review queue for senders that omit trust evidence.
 A delayed ingestion event for an old session stays with that session.
 A copied notice consumed by another session is checked there too.
 
+The in-process tracker keeps live sessions separate from its history of
+up to 4,096 tainted sessions and 4,096 reset boundaries. When Core removes
+an identity from the roster, the matching session moves into that history.
+Replaying the removal leaves a replacement session alone. Releasing a
+member that can wake on the same session preserves its live evidence.
+
 The bundled `rpc_gateway` with its SQLite agent-memory stack and
 `UnifiedRuntime`'s full-stack `persistent_agent_memory_stack` composition fill
 the `DispatchTaintSlot` and decorate member LLM clients. Incoming peer notices and recognized untrusted

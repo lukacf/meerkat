@@ -171,6 +171,7 @@ rust_test(
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
         "//crates/meerkat:meerkat_core_agent_factory_build",
+        "//crates/meerkat:meerkat_files_agent_factory_build",
         "//crates/meerkat:meerkat_machine_schema_agent_factory_build",
         "//crates/meerkat:meerkat_runtime_agent_factory_build_test_support",
         "//crates/meerkat:meerkat_schedule_agent_factory_build",
@@ -231,6 +232,7 @@ rust_test(
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
         "//crates/meerkat:meerkat_core_agent_factory_build",
+        "//crates/meerkat:meerkat_files_agent_factory_build",
         "//crates/meerkat:meerkat_machine_codegen_agent_factory_build",
         "//crates/meerkat:meerkat_machine_schema_agent_factory_build",
         "//crates/meerkat:meerkat_runtime_agent_factory_build_test_support",
@@ -292,6 +294,7 @@ rust_test(
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
         "//crates/meerkat:meerkat_core_agent_factory_build",
+        "//crates/meerkat:meerkat_files_agent_factory_build",
         "//crates/meerkat:meerkat_machine_codegen_agent_factory_build",
         "//crates/meerkat:meerkat_machine_schema_agent_factory_build",
         "//crates/meerkat:meerkat_runtime_agent_factory_build_test_support",
@@ -353,6 +356,7 @@ rust_test(
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
         "//crates/meerkat:meerkat_core_agent_factory_build",
+        "//crates/meerkat:meerkat_files_agent_factory_build",
         "//crates/meerkat:meerkat_machine_codegen_agent_factory_build",
         "//crates/meerkat:meerkat_machine_schema_agent_factory_build",
         "//crates/meerkat:meerkat_runtime_agent_factory_build_test_support",
@@ -414,6 +418,7 @@ rust_test(
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
         "//crates/meerkat:meerkat_core_agent_factory_build",
+        "//crates/meerkat:meerkat_files_agent_factory_build",
         "//crates/meerkat:meerkat_machine_codegen_agent_factory_build",
         "//crates/meerkat:meerkat_machine_schema_agent_factory_build",
         "//crates/meerkat:meerkat_runtime_agent_factory_build_test_support",
@@ -475,6 +480,7 @@ rust_test(
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
         "//crates/meerkat:meerkat_core_agent_factory_build",
+        "//crates/meerkat:meerkat_files_agent_factory_build",
         "//crates/meerkat:meerkat_machine_codegen_agent_factory_build",
         "//crates/meerkat:meerkat_machine_schema_agent_factory_build",
         "//crates/meerkat:meerkat_runtime_agent_factory_build_test_support",
@@ -537,6 +543,7 @@ rust_test(
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
         "//crates/meerkat:meerkat_core_agent_factory_build",
+        "//crates/meerkat:meerkat_files_agent_factory_build",
         "//crates/meerkat:meerkat_machine_codegen_agent_factory_build",
         "//crates/meerkat:meerkat_machine_schema_agent_factory_build",
         "//crates/meerkat:meerkat_runtime_agent_factory_build_test_support",
@@ -598,6 +605,7 @@ rust_test(
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
         "//crates/meerkat:meerkat_core_agent_factory_build",
+        "//crates/meerkat:meerkat_files_agent_factory_build",
         "//crates/meerkat:meerkat_machine_codegen_agent_factory_build",
         "//crates/meerkat:meerkat_machine_schema_agent_factory_build",
         "//crates/meerkat:meerkat_runtime_agent_factory_build_test_support",
@@ -665,6 +673,7 @@ rust_test(
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
         "//crates/meerkat:meerkat_core_agent_factory_build",
+        "//crates/meerkat:meerkat_files_agent_factory_build",
         "//crates/meerkat:meerkat_machine_codegen_agent_factory_build",
         "//crates/meerkat:meerkat_machine_schema_agent_factory_build",
         "//crates/meerkat:meerkat_runtime_agent_factory_build_test_support",
@@ -728,6 +737,7 @@ rust_test(
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
         "//crates/meerkat:meerkat_core_agent_factory_build",
+        "//crates/meerkat:meerkat_files_agent_factory_build",
         "//crates/meerkat:meerkat_machine_codegen_agent_factory_build",
         "//crates/meerkat:meerkat_machine_schema_agent_factory_build",
         "//crates/meerkat:meerkat_runtime_agent_factory_build_test_support",
@@ -793,6 +803,7 @@ rust_test(
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
         "//crates/meerkat:meerkat_core_agent_factory_build",
+        "//crates/meerkat:meerkat_files_agent_factory_build",
         "//crates/meerkat:meerkat_machine_codegen_agent_factory_build",
         "//crates/meerkat:meerkat_machine_schema_agent_factory_build",
         "//crates/meerkat:meerkat_runtime_agent_factory_build_test_support",
@@ -861,6 +872,7 @@ rust_test(
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
         "//crates/meerkat-schedule:meerkat_schedule_machine_schema_exports_agent_factory_build",
         "//crates/meerkat:meerkat_core_agent_factory_build",
+        "//crates/meerkat:meerkat_files_agent_factory_build",
         "//crates/meerkat:meerkat_machine_codegen_agent_factory_build",
         "//crates/meerkat:meerkat_machine_schema_agent_factory_build",
         "//crates/meerkat:meerkat_runtime_agent_factory_build_test_support",
@@ -921,6 +933,7 @@ rust_test(
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
         "//crates/meerkat:meerkat_core_agent_factory_build",
+        "//crates/meerkat:meerkat_files_agent_factory_build",
         "//crates/meerkat:meerkat_machine_codegen_agent_factory_build",
         "//crates/meerkat:meerkat_machine_schema_agent_factory_build",
         "//crates/meerkat:meerkat_runtime_agent_factory_build_test_support",
@@ -982,6 +995,7 @@ rust_test(
     deps = [
         "//crates/meerkat-mob:meerkat_mob_with_runtime_test_support",
         "//crates/meerkat:meerkat_core_agent_factory_build",
+        "//crates/meerkat:meerkat_files_agent_factory_build",
         "//crates/meerkat:meerkat_machine_codegen_agent_factory_build",
         "//crates/meerkat:meerkat_machine_schema_agent_factory_build",
         "//crates/meerkat:meerkat_runtime_agent_factory_build_test_support",

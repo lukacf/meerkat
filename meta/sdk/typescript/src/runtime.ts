@@ -20,6 +20,7 @@ import { randomUUID } from "node:crypto";
 
 import { GatingDecision, GatingMethod } from "./approval-operations.js";
 import type { MetaBuilderConfig } from "./builder.js";
+import { FilesClient } from "./files.js";
 import { RETENTION_KEYS as EVENT_LOG_RETENTION_KEYS } from "./config/event-log.js";
 import {
   CallbackDispatcher,
@@ -2647,6 +2648,14 @@ export class MetaRuntime {
       throw rpcErrorFromPayload(response.error as Record<string, unknown>, rid, method);
     }
     return response.result;
+  }
+
+  /** Authenticated file transfers for the launch mob over this gateway's HTTP origin. */
+  files(bearerToken: string): FilesClient {
+    if (MOB_VIEWS.has(this)) {
+      throw new NotConnectedError("File transfers require the launch mob");
+    }
+    return new FilesClient(() => this.rustHttpBaseUrl, bearerToken);
   }
 
   get rustHttpBaseUrl(): string | null {

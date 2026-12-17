@@ -50,6 +50,9 @@
 //! consumer. Records are read through their public fields; requests and the
 //! other caller-built types have constructors.
 
+mod files;
+pub use files::{WorkOrderFileAuthority, WorkOrderFileResult, WorkOrderFiles};
+
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -65,6 +68,11 @@ use crate::types::{
     MAX_WORK_CLAIM_LEASE_SECONDS, WorkAdmission, WorkAdmissionKey, WorkItemId, WorkNamespace,
     WorkOwnerKey, WorkOwnerKind, WorkStatus,
 };
+
+/// Host operation on an order and its current subject under the store's
+/// write exclusion. This callback must never re-enter the store.
+pub type WorkOrderSubjectVisit =
+    Box<dyn FnOnce(&WorkOrder, &crate::WorkItem, DateTime<Utc>) + Send>;
 
 /// The order contract version this release speaks and writes.
 ///
@@ -1833,12 +1841,23 @@ pub struct WorkOrderTerms {
     /// Free text for the acceptor. Untrusted content, never an instruction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Exact local assignment inputs. This field records no grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Box<WorkOrderFiles>>,
 }
 
 impl WorkOrderTerms {
-    /// No expiry, no lease, no note.
+    /// Attach a bounded set of pinned inputs to a local assignment.
+    #[must_use]
+    pub fn with_files(mut self, files: WorkOrderFiles) -> Self {
+        self.files = Some(Box::new(files));
+        self
+    }
+
+    /// No expiry, lease, file request or note.
     pub const fn is_empty(&self) -> bool {
-        self.offer_expires_at.is_none()
+        self.files.is_none()
+            && self.offer_expires_at.is_none()
             && self.holder_lease_seconds.is_none()
             && self.note.is_none()
     }
@@ -2133,6 +2152,9 @@ pub struct WorkOrderClosure {
     /// exchange; the evidence stays where it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result: Option<String>,
+    /// The pinned output registered for a completed file assignment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_result: Option<Box<WorkOrderFileResult>>,
 }
 
 /// Provenance of one decision on an order.
@@ -3095,6 +3117,18 @@ impl OfferWorkOrderRequest {
             }
         }
         self.terms.validate()?;
+        if let Some(files) = &self.terms.files {
+            if self.kind != WorkOrderKind::Assign
+                || !self.acceptor.is_local()
+                || self.counterpart_order.is_some()
+            {
+                return Err(WorkGraphError::InvalidInput(
+                    "file handoffs require a local assignment".into(),
+                )
+                .into());
+            }
+            files.validate()?;
+        }
         Ok(())
     }
 
@@ -3223,6 +3257,12 @@ impl OfferWorkOrderRequest {
     /// invalid input. An agent's tool has no argument for it.
     pub fn validate_for(&self, actor: &WorkActor) -> Result<(), WorkOrderError> {
         self.validate()?;
+        if self.terms.files.is_some() && !actor.party().is_local() {
+            return Err(WorkGraphError::InvalidInput(
+                "file handoffs require a local offerer".into(),
+            )
+            .into());
+        }
         if self.counterpart_order.is_some() && actor.source() != WorkActorSource::Counterpart {
             return Err(WorkGraphError::InvalidInput(
                 "only a counterpart's offer names the other side's order".to_string(),
@@ -3234,6 +3274,14 @@ impl OfferWorkOrderRequest {
 
     fn digest_body(&self, scope: &WorkOrderScope, actor: &WorkActor) -> Value {
         let mut terms = Map::new();
+        put_opt(
+            &mut terms,
+            "files",
+            self.terms
+                .files
+                .as_deref()
+                .map(WorkOrderFiles::digest_value),
+        );
         put_opt(
             &mut terms,
             "holder_lease_seconds",
@@ -3344,6 +3392,9 @@ pub enum WorkOrderInput {
     /// The holder closes the accepted order.
     #[non_exhaustive]
     Close {
+        /// A proposed link to the registered output of a file assignment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_result: Option<Box<WorkOrderFileResult>>,
         /// The outcome. [`WorkOrderCloseOutcome::HandedOver`] cannot be
         /// requested.
         outcome: WorkOrderCloseOutcome,
@@ -3417,6 +3468,7 @@ impl WorkOrderInput {
         evidence: Vec<WorkOrderEvidenceRef>,
     ) -> Self {
         Self::Close {
+            file_result: None,
             outcome,
             evidence,
             reason: None,
@@ -3431,6 +3483,7 @@ impl WorkOrderInput {
         reason: WorkOrderReason,
     ) -> Self {
         Self::Close {
+            file_result: None,
             outcome,
             evidence,
             reason: Some(reason),
@@ -3450,10 +3503,26 @@ impl WorkOrderInput {
         result: Option<String>,
     ) -> Self {
         Self::Close {
+            file_result: None,
             outcome,
             evidence,
             reason,
             result,
+        }
+    }
+
+    /// Complete a file assignment with the corresponding registration and evidence.
+    pub fn complete_with_file(
+        evidence: Vec<WorkOrderEvidenceRef>,
+        result: Option<String>,
+        file_result: WorkOrderFileResult,
+    ) -> Self {
+        Self::Close {
+            outcome: WorkOrderCloseOutcome::Completed,
+            evidence,
+            reason: None,
+            result,
+            file_result: Some(Box::new(file_result)),
         }
     }
 
@@ -3570,7 +3639,11 @@ impl WorkOrderInputRequest {
                 evidence,
                 reason,
                 result,
+                file_result,
             } => {
+                if let Some(file_result) = file_result {
+                    file_result.validate(*outcome, evidence)?;
+                }
                 if result.is_some() && *outcome != WorkOrderCloseOutcome::Completed {
                     return Err(WorkGraphError::InvalidInput(
                         "a result text is stated on a completed closure only; a closure without success states its reason"
@@ -3742,7 +3815,15 @@ impl WorkOrderInputRequest {
                 evidence,
                 reason: _,
                 result,
+                file_result,
             } => {
+                put_opt(
+                    &mut content,
+                    "file_result",
+                    file_result
+                        .as_deref()
+                        .map(WorkOrderFileResult::digest_value),
+                );
                 content.insert(
                     "evidence".into(),
                     Value::Array(evidence.iter().map(evidence_value).collect()),
@@ -4907,6 +4988,7 @@ mod tests {
         closed.version = 3;
         closed.state = WorkOrderState::Closed;
         closed.closure = Some(WorkOrderClosure {
+            file_result: None,
             outcome: WorkOrderCloseOutcome::Completed,
             evidence: vec![
                 WorkOrderEvidenceRef::item("ev-1"),
@@ -4938,6 +5020,7 @@ mod tests {
         // A hand-over names the order the item was handed on under.
         assert_fixed_json(
             &WorkOrderClosure {
+                file_result: None,
                 outcome: WorkOrderCloseOutcome::HandedOver,
                 evidence: Vec::new(),
                 successor: Some(WorkOrderId::new("order_0002").expect("successor")),
@@ -4950,6 +5033,7 @@ mod tests {
         // party: one more member, absent where none was stated.
         assert_fixed_json(
             &WorkOrderClosure {
+                file_result: None,
                 outcome: WorkOrderCloseOutcome::Completed,
                 evidence: vec![WorkOrderEvidenceRef::item("ev-1")],
                 successor: None,

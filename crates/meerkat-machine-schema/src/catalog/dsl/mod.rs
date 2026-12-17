@@ -36,6 +36,7 @@ pub mod approval_lifecycle;
 pub mod auth_machine;
 pub mod detached_job;
 pub mod durable_decision;
+pub mod file_upload_lifecycle;
 pub mod forked_participant_lifecycle;
 pub mod grant_authority;
 pub mod host_store_writer_fence;
@@ -225,6 +226,8 @@ pub const SESSION_PERSISTENCE_VERSION_AUTHORITY_PRODUCTION_RUST_MODULE: &str =
     "generated::session_persistence_version_authority";
 pub const WORKGRAPH_LIFECYCLE_PRODUCTION_RUST_CRATE: &str = "meerkat-workgraph";
 pub const WORKGRAPH_LIFECYCLE_PRODUCTION_RUST_MODULE: &str = "machines::workgraph_lifecycle";
+pub const FILE_UPLOAD_LIFECYCLE_PRODUCTION_RUST_CRATE: &str = "meerkat-files";
+pub const FILE_UPLOAD_LIFECYCLE_PRODUCTION_RUST_MODULE: &str = "lifecycle";
 pub const WORK_ITEM_ADMISSION_PRODUCTION_RUST_CRATE: &str = "meerkat-workgraph";
 pub const WORK_ITEM_ADMISSION_PRODUCTION_RUST_MODULE: &str = "machines::work_item_admission";
 pub const WORK_ATTENTION_LIFECYCLE_PRODUCTION_RUST_CRATE: &str = "meerkat-workgraph";
@@ -6211,6 +6214,54 @@ pub fn dsl_workgraph_lifecycle_machine() -> MachineSchema {
             crate::identity::FieldId::from_trusted_catalog_literal("revision"),
         )
         .attach_to(workgraph_lifecycle::WorkGraphLifecycleMachineState::schema())
+}
+
+pub fn dsl_file_upload_lifecycle_machine() -> MachineSchema {
+    file_upload_lifecycle_schema_metadata()
+        .attach_to(file_upload_lifecycle::FileUploadLifecycleMachineState::schema())
+}
+
+pub fn dsl_file_upload_lifecycle_machine_production_schema() -> MachineSchema {
+    with_production_rust_binding(
+        dsl_file_upload_lifecycle_machine(),
+        FILE_UPLOAD_LIFECYCLE_PRODUCTION_RUST_CRATE,
+        FILE_UPLOAD_LIFECYCLE_PRODUCTION_RUST_MODULE,
+    )
+}
+
+pub fn file_upload_lifecycle_schema_metadata() -> MachineSchemaMetadata {
+    machine_schema_metadata(
+        vec![NamedTypeBinding::string_enum(
+            "UploadPhase",
+            &[
+                "New",
+                "Staging",
+                "Verifying",
+                "Committed",
+                "Cancelled",
+                "Expired",
+                "Deleted",
+            ],
+        )],
+        vec![],
+    )
+    // The longest shortest path to an arm is reserve, verify, publish,
+    // delete, replay reservation. Check every arm, including every replay.
+    .with_tlc_model(crate::MachineTlcModel {
+        ci: crate::MachineTlcProfile {
+            named_values: Default::default(),
+        },
+        deep: crate::MachineTlcProfile {
+            named_values: Default::default(),
+        },
+        ci_limits: crate::MachineTlcStateLimits {
+            step_limit: 5,
+            seq_limit: 1,
+            set_limit: 1,
+            map_limit: 1,
+        },
+        require_ci_transition_coverage: true,
+    })
 }
 
 pub fn dsl_work_item_admission_machine() -> MachineSchema {

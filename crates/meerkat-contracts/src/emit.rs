@@ -3,23 +3,26 @@
 //! Enabled via `--features schema`. The `emit-schemas` binary writes
 //! schema files to `artifacts/schemas/`.
 
+/// Use the same stable formatting for schemas registered by optional
+/// features without linking those features into the contracts crate.
+pub fn write_schema_artifact(
+    path: std::path::PathBuf,
+    value: &serde_json::Value,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let mut body = serde_json::to_string_pretty(value)?;
+    body.push('\n');
+    std::fs::write(path, body)?;
+    Ok(())
+}
+
 #[cfg(feature = "schema")]
 pub fn emit_all_schemas(output_dir: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    use self::write_schema_artifact as write_pretty_json;
     use schemars::schema_for;
     use serde_json::{Map, Value};
     use std::fs;
 
     fs::create_dir_all(output_dir)?;
-
-    fn write_pretty_json(
-        path: std::path::PathBuf,
-        value: &Value,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut body = serde_json::to_string_pretty(value)?;
-        body.push('\n');
-        fs::write(path, body)?;
-        Ok(())
-    }
 
     fn unique_contract_values(groups: &[&[&'static str]]) -> Vec<&'static str> {
         let mut values = Vec::new();

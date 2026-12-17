@@ -82,6 +82,9 @@ pub mod durable_decisions;
 #[cfg(feature = "extension-state")]
 pub mod extension_state;
 pub(crate) mod fallback_wake;
+pub(crate) mod file_host;
+mod file_tools;
+mod file_workspace;
 pub(crate) mod flow_role_targets;
 pub mod fork;
 pub mod gateway_composition;
@@ -127,6 +130,7 @@ pub mod mocks;
 pub(crate) mod native_realm;
 pub mod native_startup;
 pub(crate) mod operator_notice;
+pub(crate) mod peer_files;
 pub mod personal_accounts;
 pub(crate) mod placed_member_limits;
 pub(crate) mod private_owners;

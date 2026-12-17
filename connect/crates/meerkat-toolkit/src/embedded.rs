@@ -119,7 +119,7 @@ pub struct EmbeddedConnect {
     gated: GrantGatedTools,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 enum Admission {
     Required,
     Optional {

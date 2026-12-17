@@ -15,11 +15,12 @@ use crate::{
     fixed_http_read::{FixedHttpRead, PublicReadArguments},
     hosted_read::{HostedReadError, HostedReadPin},
 };
+use meerkat_auth_core::mcp_oauth::McpAuthMode;
 use meerkat_core::{
     McpServerConfig, ToolDispatchContext,
     mcp_config::{McpServerAccess, McpTransportConfig},
 };
-use meerkat_mcp::McpAuthResolver;
+use meerkat_mcp::{HttpEgressProfile, McpAuthResolver, McpConnection, McpStdioLaunchProfile};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -32,6 +33,8 @@ use std::{
 /// Errors omit private record contents, destinations and account details.
 #[derive(Debug, thiserror::Error)]
 pub enum DestinationError {
+    #[error("required HTTP server {0} did not confirm its reviewed operation")]
+    StartupUnavailable(Id),
     #[error("invalid destination document")]
     Document,
     #[error("destination project differs from the reviewed project")]
@@ -81,6 +84,9 @@ struct Destination {
     snapshots: Vec<Object<Excerpt>>,
     #[serde(default)]
     http_reads: Vec<Object<Route>>,
+    // Presence is explicit: an addition cannot declare startup routes.
+    #[serde(default, deserialize_with = "present")]
+    startup_http_reads: Option<Vec<Object<Route>>>,
     #[serde(default)]
     hosted_discovery: Vec<Id>,
 }
@@ -117,7 +123,7 @@ struct Route {
     tool: String,
 }
 
-// An explicit null is never a way to drop one of two endpoint selectors.
+// An explicit null cannot stand in for an omitted field.
 fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> std::result::Result<Option<T>, D::Error> {
@@ -182,8 +188,8 @@ impl Route {
     }
 }
 
-/// One dedicated MCP server and the member allowed to request its read.
-/// The destination supplies the binding. Core grants still govern access.
+/// One dedicated MCP server and its member. The destination supplies the
+/// binding. Optional reads also require a Core grant.
 pub struct HttpBinding {
     pub member: Id,
     pub read: Arc<FixedHttpRead>,
@@ -196,6 +202,7 @@ pub struct DestinationReads {
     project: Id,
     local: Arc<SnapshotCatalog>,
     routes: BTreeMap<Id, HttpBinding>,
+    startup_servers: BTreeSet<Id>,
     hosted: Vec<HostedSelection>,
     discovery: BTreeSet<Id>,
 }
@@ -217,6 +224,7 @@ impl DestinationReads {
             Id::new(team.definition.id.as_str()).map_err(|_| DestinationError::Project)?;
         let mut local = SnapshotCatalog::default();
         let mut routes = BTreeMap::new();
+        let mut startup_servers = BTreeSet::new();
         let mut hosted = Vec::new();
         let mut discovery = BTreeSet::new();
         let mut names = BTreeSet::new();
@@ -232,7 +240,8 @@ impl DestinationReads {
                 return Err(DestinationError::Project);
             }
             if addition
-                && ((input.snapshots.is_empty() && input.http_reads.is_empty())
+                && (input.startup_http_reads.is_some()
+                    || (input.snapshots.is_empty() && input.http_reads.is_empty())
                     || input
                         .snapshots
                         .iter()
@@ -245,15 +254,24 @@ impl DestinationReads {
                     return Err(DestinationError::Discovery);
                 }
             }
-            for Object(row) in input.http_reads {
+            let startup = input.startup_http_reads.unwrap_or_default();
+            for (required, Object(row)) in startup
+                .into_iter()
+                .map(|row| (true, row))
+                .chain(input.http_reads.into_iter().map(|row| (false, row)))
+            {
                 if !names.insert(row.tool.clone()) {
                     return Err(DestinationError::ToolConflict);
                 }
                 let member = row.member.clone();
                 let (read, selection) = row.reviewed()?;
                 hosted.extend(selection);
+                let server = read.request().server;
+                if required {
+                    startup_servers.insert(server.clone());
+                }
                 if routes
-                    .insert(read.request().server, HttpBinding { member, read })
+                    .insert(server, HttpBinding { member, read })
                     .is_some()
                 {
                     return Err(DestinationError::ServerConflict);
@@ -288,6 +306,7 @@ impl DestinationReads {
             project,
             local: Arc::new(local),
             routes,
+            startup_servers,
             hosted,
             discovery,
         };
@@ -313,6 +332,8 @@ impl DestinationReads {
         {
             return Err(DestinationError::DiscoveryConflict);
         }
+        // Each declared scope counts at most once. Two routes, or a route and
+        // a snapshot for the same scope, leave a destination tool unmatched.
         if matched != names.len() {
             return Err(DestinationError::Scope);
         }
@@ -330,9 +351,15 @@ impl DestinationReads {
             HostReads::new(self.local.clone()),
             HostReads::with_hosted_discovery,
         );
-        for HttpBinding { member, read } in self.routes.values() {
+        for (server, HttpBinding { member, read }) in &self.routes {
             let resolver = auth.as_ref().ok_or(DestinationError::MissingResolver)?;
-            reads = reads.with_http_read(
+            let bind = if self.startup_servers.contains(server) {
+                HostReads::with_startup_http_read
+            } else {
+                HostReads::with_http_read
+            };
+            reads = bind(
+                reads,
                 self.project.clone(),
                 member.clone(),
                 read.clone(),
@@ -353,9 +380,75 @@ impl DestinationReads {
         &self.local
     }
 
-    /// Host-only mapping by MCP server name. Contains account identity.
+    /// Host-only mapping of all HTTP reads by server name. Contains account identity.
     pub fn http_reads(&self) -> &BTreeMap<Id, HttpBinding> {
         &self.routes
+    }
+
+    /// Server names from the operator's explicit startup authorizations.
+    pub fn startup_servers(&self) -> &BTreeSet<Id> {
+        &self.startup_servers
+    }
+
+    /// After the account owner confirms sign-in and before publishing a
+    /// host, ask Core to initialize and enumerate the required servers.
+    /// This contacts those servers, never invokes a tool or starts login.
+    /// Use the same resolver and HTTP egress policy as the runtime.
+    /// A successful check cannot guarantee availability on a later call.
+    pub async fn verify_startup_http(
+        &self,
+        resolver: Arc<dyn McpAuthResolver>,
+        egress: &HttpEgressProfile,
+    ) -> Result<(), DestinationError> {
+        for server in self.startup_servers() {
+            let unavailable = || DestinationError::StartupUnavailable(server.clone());
+            let config = self.routes[server].read.server();
+            // FixedHttpRead is HTTP only and has one reviewed operation.
+            let operation = config.tool_names.keys().next().ok_or_else(unavailable)?;
+            let (connection, tools) = McpConnection::connect_and_enumerate_with_profiles(
+                config,
+                McpAuthMode::Stored,
+                Some(resolver.clone()),
+                None,
+                &McpStdioLaunchProfile::trusted_host(),
+                egress,
+            )
+            .await
+            .map_err(|_| unavailable())?;
+            connection.close().await.map_err(|_| unavailable())?;
+            if tools
+                .iter()
+                .filter(|tool| tool.name.as_str() == operation.as_str())
+                .count()
+                != 1
+            {
+                return Err(unavailable());
+            }
+        }
+        Ok(())
+    }
+
+    /// The base destination's exact binding for a required HTTP read.
+    /// This is inventory only. The host still checks account readiness.
+    pub fn startup_http_read(&self, row: &ReadRequirement<'_>) -> Option<&HttpBinding> {
+        if row.operator_reviewed {
+            return None;
+        }
+        self.http_read(row)
+    }
+
+    fn http_read(&self, row: &ReadRequirement<'_>) -> Option<&HttpBinding> {
+        if row.project != &self.project {
+            return None;
+        }
+        let required = !row.operator_reviewed;
+        self.routes.iter().find_map(|(server, binding)| {
+            if &binding.member != row.member || self.startup_servers.contains(server) != required {
+                return None;
+            }
+            let request = binding.read.request();
+            (request.access == *row.access && request.purpose == *row.purpose).then_some(binding)
+        })
     }
 
     pub fn hosted_recipes(&self) -> &[HostedSelection] {
@@ -368,25 +461,259 @@ impl DestinationReads {
 
     /// Inventory only. This does not establish approval or account status.
     pub fn contains(&self, row: &ReadRequirement<'_>) -> bool {
-        row.project == &self.project
-            && (self.local.contains(row)
-                || (row.operator_reviewed
-                    && self.routes.values().any(|HttpBinding { member, read }| {
-                        let request = read.request();
-                        member == row.member
-                            && request.access == *row.access
-                            && request.purpose == *row.purpose
-                    })))
+        self.local.contains(row) || self.http_read(row).is_some()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     const TEAM: &[u8] = include_bytes!("../../tests/fixtures/portable/team.json");
     const BASE: &str = include_str!("../../examples/portable_team/launch-brief.history.json");
     const ADD: &str = include_str!("../../examples/portable_team/launch-brief.decision.json");
+
+    fn routes() -> Value {
+        let mut file: Value = serde_json::from_str(include_str!(
+            "../../examples/portable_team/launch-brief.destination.json"
+        ))
+        .unwrap();
+        file["snapshots"] = json!([]);
+        file["startup_http_reads"] = json!([{
+            "member":"researcher:main","operation":"messages.history",
+            "resource":"launch-channel","purpose":"weekly-summary",
+            "server":"history","tool":"launch_history","raw_operation":"channel_history",
+            "url":"https://messages.example.invalid/mcp","account":"test-reader",
+            "public_arguments":{"channel":"launch"}
+        }]);
+        file
+    }
+
+    fn parse(team: &PortableTeam, file: &Value) -> Result<DestinationReads, DestinationError> {
+        DestinationReads::parse(
+            team,
+            Some(&serde_json::to_vec(file).unwrap()),
+            [],
+            |_, _| true,
+        )
+    }
+
+    #[test]
+    fn required_and_optional_http_reads_remain_distinct_through_host_preparation() {
+        let team = PortableTeam::parse("launch-brief", TEAM).unwrap();
+        let catalog = parse(&team, &routes()).unwrap();
+        assert_eq!(catalog.http_reads().len(), 2);
+        for row in team.plan.requirements().unwrap() {
+            assert!(catalog.contains(&row));
+            let binding = catalog.startup_http_read(&row);
+            if row.operator_reviewed {
+                assert!(binding.is_none());
+            } else {
+                let read = &binding.unwrap().read;
+                assert_eq!(read.request().server.as_str(), "history");
+                assert_eq!(json!(read.public_arguments()), json!({"channel":"launch"}));
+            }
+            let other = ReadRequirement {
+                operator_reviewed: !row.operator_reviewed,
+                ..row
+            };
+            assert!(!catalog.contains(&other));
+            assert!(catalog.startup_http_read(&other).is_none());
+            let project = Id::new("another-project").unwrap();
+            let foreign = ReadRequirement {
+                project: &project,
+                ..row
+            };
+            assert!(!catalog.contains(&foreign));
+            assert!(catalog.startup_http_read(&foreign).is_none());
+        }
+        assert!(matches!(
+            catalog.host_reads(None),
+            Err(DestinationError::MissingResolver)
+        ));
+        let reads = catalog.host_reads(Some(account())).unwrap();
+        let prepared = team.prepare_meta(Some(reads)).unwrap();
+        assert_eq!(prepared.optional_reads.len(), 1);
+        assert_eq!(prepared.optional_reads[0].name.as_str(), "launch_decision");
+    }
+
+    fn account() -> Arc<dyn McpAuthResolver> {
+        let auth = meerkat::HostAuthService::new(
+            meerkat::TokenStoreBackend::Ephemeral
+                .open_with_refresh_authority()
+                .unwrap(),
+            meerkat_runtime::MeerkatMachine::ephemeral().provider_auth_runtime_authority(),
+        )
+        .with_mcp_realm(meerkat_core::mob_realm_id("launch-brief").unwrap());
+        Arc::new(auth.mcp_oauth_authority().unwrap())
+    }
+
+    #[test]
+    fn direct_host_bindings_cannot_exchange_required_and_optional_access() {
+        use super::super::host::HostError;
+
+        for startup in [false, true] {
+            let team = PortableTeam::parse("launch-brief", TEAM).unwrap();
+            let catalog = parse(&team, &routes()).unwrap();
+            let (_, binding) = catalog
+                .http_reads()
+                .iter()
+                .find(|(name, _)| catalog.startup_servers().contains(*name) == startup)
+                .unwrap();
+            let wrong = if startup {
+                HostReads::with_http_read
+            } else {
+                HostReads::with_startup_http_read
+            };
+            let reads = wrong(
+                HostReads::new(catalog.snapshots().clone()),
+                catalog.project().clone(),
+                binding.member.clone(),
+                binding.read.clone(),
+                account(),
+            );
+            assert!(matches!(
+                team.prepare_meta(Some(reads)),
+                Err(HostError::InvalidHttpRead)
+            ));
+        }
+    }
+
+    #[test]
+    fn member_build_requires_the_reviewed_server_gate_in_both_directions() {
+        use super::super::http::{HttpAdmission, HttpRead, MemberHttp};
+        use meerkat_core::service::SessionBuildOptions;
+
+        let team = PortableTeam::parse("launch-brief", TEAM).unwrap();
+        let catalog = parse(&team, &routes()).unwrap();
+        let auth = account();
+        let mut member = MemberHttp::new(auth.clone());
+        let mut profile = SessionBuildOptions::default();
+        let mut expected = meerkat_core::tool_grant::GrantGatedTools::default();
+        for (name, binding) in catalog.http_reads() {
+            let admission = if catalog.startup_servers().contains(name) {
+                HttpAdmission::Startup
+            } else {
+                expected.extend(&binding.read.gate());
+                HttpAdmission::OperatorGrant
+            };
+            member
+                .add(HttpRead {
+                    project: catalog.project().clone(),
+                    member: binding.member.clone(),
+                    read: binding.read.clone(),
+                    auth: auth.clone(),
+                    admission,
+                })
+                .unwrap();
+            profile.mcp_servers.push(binding.read.server().clone());
+        }
+        assert!(member.install(&mut profile).is_err());
+        assert!(profile.mcp_auth_resolver_override.is_none());
+        let mut both = expected.clone();
+        both.mcp_servers.insert("history".into());
+        profile.grant_gated_tools = Some(both);
+        assert!(member.install(&mut profile).is_err());
+        assert!(profile.mcp_auth_resolver_override.is_none());
+        profile.grant_gated_tools = Some(expected);
+        member.install(&mut profile).unwrap();
+        assert!(profile.mcp_auth_resolver_override.is_some());
+    }
+
+    #[test]
+    fn startup_routes_require_exact_scopes_and_reviewed_endpoints() {
+        let team = PortableTeam::parse("launch-brief", TEAM).unwrap();
+        for (key, value) in [
+            ("member", json!("other:main")),
+            ("operation", json!("messages.list")),
+            ("resource", json!("another-channel")),
+            ("purpose", json!("another-summary")),
+            ("operator_reviewed", json!(false)),
+            ("server", json!("launch-documents")),
+            ("tool", json!("launch_decision")),
+            ("url", json!("http://messages.example.invalid/mcp")),
+            (
+                "url",
+                json!("https://messages.example.invalid/mcp?extra=yes"),
+            ),
+            ("url", Value::Null),
+            ("public_arguments", json!({"channel":null})),
+        ] {
+            let mut wrong = routes();
+            wrong["startup_http_reads"][0][key] = value;
+            assert!(parse(&team, &wrong).is_err(), "{key}");
+        }
+        let original = routes();
+        let mut swapped = original.clone();
+        swapped["http_reads"] = original["startup_http_reads"].clone();
+        swapped["startup_http_reads"] = original["http_reads"].clone();
+        assert!(parse(&team, &swapped).is_err());
+
+        // A valid snapshot cannot make an optional route eligible at startup.
+        let mut wrong: Value = serde_json::from_str(BASE).unwrap();
+        wrong["startup_http_reads"] = original["http_reads"].clone();
+        assert!(matches!(parse(&team, &wrong), Err(DestinationError::Scope)));
+        let mut wrong = original.clone();
+        wrong["http_reads"] = original["startup_http_reads"].clone();
+        wrong["startup_http_reads"] = json!([]);
+        assert!(matches!(
+            parse(&team, &wrong),
+            Err(DestinationError::MissingStartup(_))
+        ));
+    }
+
+    #[test]
+    fn no_duplicate_startup_sources_or_undeclared_routes() {
+        let team = PortableTeam::parse("launch-brief", TEAM).unwrap();
+        let mut file: Value = serde_json::from_str(BASE).unwrap();
+        file["snapshots"][0]["tool"] = json!("local_history");
+        file["startup_http_reads"] = routes()["startup_http_reads"].clone();
+        assert!(matches!(parse(&team, &file), Err(DestinationError::Scope)));
+        for resource in ["launch-channel", "unused-channel"] {
+            let mut file = routes();
+            let mut extra = file["startup_http_reads"][0].clone();
+            extra["resource"] = json!(resource);
+            extra["server"] = json!("extra-server");
+            extra["tool"] = json!("extra_history");
+            file["startup_http_reads"]
+                .as_array_mut()
+                .unwrap()
+                .push(extra);
+            assert!(matches!(parse(&team, &file), Err(DestinationError::Scope)));
+        }
+    }
+
+    #[test]
+    fn startup_http_is_base_only_even_beside_a_valid_optional_addition() {
+        let team = PortableTeam::parse("launch-brief", TEAM).unwrap();
+        let mut addition: Value = serde_json::from_str(ADD).unwrap();
+        let mut base = routes();
+        base["http_reads"] = json!([]);
+        let base = serde_json::to_vec(&base).unwrap();
+        let catalog =
+            DestinationReads::parse(&team, Some(&base), [ADD.as_bytes()], |_, _| true).unwrap();
+        for row in team.plan.requirements().unwrap() {
+            assert_eq!(catalog.snapshots().contains(&row), row.operator_reviewed);
+            assert_eq!(
+                catalog.startup_http_read(&row).is_some(),
+                !row.operator_reviewed
+            );
+        }
+        for startup in [json!([]), routes()["startup_http_reads"].clone()] {
+            addition["startup_http_reads"] = startup;
+            let bytes = serde_json::to_vec(&addition).unwrap();
+            assert!(matches!(
+                DestinationReads::parse(
+                    &team,
+                    Some(BASE.as_bytes()),
+                    [bytes.as_slice()],
+                    |_, _| true
+                ),
+                Err(DestinationError::InvalidAddition)
+            ));
+        }
+    }
 
     #[test]
     fn ambiguous_destination_bytes_never_reach_the_member() {

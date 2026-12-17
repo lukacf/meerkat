@@ -342,23 +342,49 @@ impl ReadPlan {
         member: &Id,
         read: &super::McpRead,
     ) -> Result<(), PlanError> {
+        self.take_native_read(
+            project,
+            member,
+            read,
+            Admission::Optional {
+                reviewed_name: None,
+            },
+        )
+    }
+
+    /// Move one required read to a host-authorized native MCP profile.
+    /// Optional reads can never be consumed through this path. The host must
+    /// install the pinned server, account and call policy for this member.
+    pub fn take_startup_mcp_read(
+        &mut self,
+        project: &Id,
+        member: &Id,
+        read: &super::McpRead,
+    ) -> Result<(), PlanError> {
+        self.take_native_read(project, member, read, Admission::Required)
+    }
+
+    fn take_native_read(
+        &mut self,
+        project: &Id,
+        member: &Id,
+        read: &super::McpRead,
+        expected: Admission,
+    ) -> Result<(), PlanError> {
         let rows = self.members.get_mut(member).ok_or(PlanError::Unresolved)?;
         let row = rows.scopes.get(&read.access).ok_or(PlanError::Unresolved)?;
         if project != &self.project
             || row.purpose != read.purpose
             || row.effect != DeclaredEffect::Read
-            || !matches!(
-                row.admission,
-                Admission::Optional {
-                    reviewed_name: None
-                }
-            )
+            || row.admission != expected
             || !super::valid_tool_name(&read.tool)
         {
             return Err(PlanError::Unresolved);
         }
         rows.scopes.remove(&read.access);
-        rows.request_count -= 1;
+        if matches!(expected, Admission::Optional { .. }) {
+            rows.request_count -= 1;
+        }
         if rows.scopes.is_empty() {
             self.members.remove(member);
         }

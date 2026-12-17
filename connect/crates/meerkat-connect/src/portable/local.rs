@@ -120,6 +120,11 @@ impl<'a> LocalDeployment<'a> {
         })
     }
 
+    /// Validate account setup targets before acquiring any persistent state.
+    pub fn startup_servers(&self) -> &std::collections::BTreeSet<crate::embedded::Id> {
+        self.records.startup_servers()
+    }
+
     // Keep the original v1 layout. Changing the base destination must
     // never inherit another destination's grants.
     fn directory(&self, root: &Path) -> PathBuf {

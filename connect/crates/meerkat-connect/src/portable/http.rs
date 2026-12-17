@@ -14,7 +14,14 @@ use meerkat_mcp::{
 };
 use std::{collections::BTreeMap, sync::Arc};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HttpAdmission {
+    Startup,
+    OperatorGrant,
+}
+
 pub(crate) struct HttpRead {
+    pub admission: HttpAdmission,
     pub project: Id,
     pub member: Id,
     pub read: Arc<FixedHttpRead>,
@@ -22,7 +29,7 @@ pub(crate) struct HttpRead {
 }
 
 pub(crate) struct MemberHttp {
-    pub reads: BTreeMap<String, Arc<FixedHttpRead>>,
+    pub reads: BTreeMap<String, HttpRead>,
     auth: Arc<dyn McpAuthResolver>,
 }
 
@@ -38,7 +45,7 @@ impl MemberHttp {
         if !Arc::ptr_eq(&self.auth, &route.auth)
             || self
                 .reads
-                .insert(route.read.server().name.clone(), route.read)
+                .insert(route.read.server().name.clone(), route)
                 .is_some()
         {
             return Err(HostError::InvalidHttpRead);
@@ -50,12 +57,13 @@ impl MemberHttp {
         let servers: BTreeMap<_, _> = build.mcp_servers.iter().map(|s| (&s.name, s)).collect();
         if build.mcp_auth_resolver_override.is_some()
             || build.mcp_servers.len() != self.reads.len()
-            || !self.reads.iter().all(|(name, read)| {
-                servers.get(name).copied() == Some(read.server())
-                    && build
-                        .grant_gated_tools
-                        .as_ref()
-                        .is_some_and(|gate| gate.mcp_servers.contains(name))
+            || !self.reads.iter().all(|(name, route)| {
+                let gated = build
+                    .grant_gated_tools
+                    .as_ref()
+                    .is_some_and(|gate| gate.mcp_servers.contains(name));
+                servers.get(name).copied() == Some(route.read.server())
+                    && gated == (route.admission == HttpAdmission::OperatorGrant)
             })
         {
             return Err(SessionError::Unsupported(
@@ -76,8 +84,8 @@ pub(crate) struct HttpPolicy(BTreeMap<String, Arc<FixedHttpRead>>);
 impl HttpPolicy {
     pub fn from_members(members: &BTreeMap<String, MemberHttp>) -> Result<Self, HostError> {
         let mut servers = BTreeMap::new();
-        for (name, read) in members.values().flat_map(|member| &member.reads) {
-            if servers.insert(name.clone(), read.clone()).is_some() {
+        for (name, route) in members.values().flat_map(|member| &member.reads) {
+            if servers.insert(name.clone(), route.read.clone()).is_some() {
                 return Err(HostError::InvalidHttpRead);
             }
         }

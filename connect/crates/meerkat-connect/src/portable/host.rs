@@ -3,7 +3,7 @@
 
 use super::{
     PortableTeam,
-    http::{HttpPolicy, HttpRead, MemberHttp},
+    http::{HttpAdmission, HttpPolicy, HttpRead, MemberHttp},
 };
 use crate::{
     embedded::{Id, McpRead, PlanError, ReadResolver, UnconfiguredRead},
@@ -76,6 +76,27 @@ impl HostReads {
         auth: Arc<dyn meerkat_mcp::McpAuthResolver>,
     ) -> Self {
         self.http.push(HttpRead {
+            admission: HttpAdmission::OperatorGrant,
+            project,
+            member,
+            read,
+            auth,
+        });
+        self
+    }
+
+    /// Bind one required read that the destination operator explicitly
+    /// authorizes at startup. Only use an already scoped, reviewed account
+    /// and route. Use [Self::with_http_read] for requests needing a grant.
+    pub fn with_startup_http_read(
+        mut self,
+        project: Id,
+        member: Id,
+        read: Arc<FixedHttpRead>,
+        auth: Arc<dyn meerkat_mcp::McpAuthResolver>,
+    ) -> Self {
+        self.http.push(HttpRead {
+            admission: HttpAdmission::Startup,
             project,
             member,
             read,
@@ -91,7 +112,7 @@ pub enum HostError {
     MissingReads,
     #[error("each optional read requires a distinct destination tool name on its member profile")]
     UnresolvedGate,
-    #[error("expected one distinct destination MCP server for an exact optional member scope")]
+    #[error("expected one distinct destination MCP server for an exact member scope and admission")]
     InvalidHttpRead,
     #[error("hosted discovery needs a member with an optional read")]
     InvalidDiscoveryMember,
@@ -258,11 +279,23 @@ impl PortableTeam {
                 }
             }
             let mut http = BTreeMap::new();
+            let mut startup_reads = Vec::new();
             for route in reads.http {
                 let request = route.read.request();
-                self.plan
-                    .take_mcp_read(&route.project, &route.member, &request)
-                    .map_err(|_| HostError::InvalidHttpRead)?;
+                let selected = match route.admission {
+                    HttpAdmission::OperatorGrant => {
+                        self.plan
+                            .take_mcp_read(&route.project, &route.member, &request)
+                            .map_err(|_| HostError::InvalidHttpRead)?;
+                        &mut optional_reads
+                    }
+                    HttpAdmission::Startup => {
+                        self.plan
+                            .take_startup_mcp_read(&route.project, &route.member, &request)
+                            .map_err(|_| HostError::InvalidHttpRead)?;
+                        &mut startup_reads
+                    }
+                };
                 if !route.read.public_arguments().is_empty() {
                     let (_, instructions) = members
                         .get_mut(route.member.as_str())
@@ -273,7 +306,7 @@ impl PortableTeam {
                         serde_json::json!(route.read.public_arguments())
                     ));
                 }
-                optional_reads.push(ReviewedRead {
+                selected.push(ReviewedRead {
                     identity: route.member.clone(),
                     operation: request.access.operation,
                     resource: request.access.resource,
@@ -348,37 +381,49 @@ impl PortableTeam {
                 ))
             });
             let mut names = BTreeSet::new();
-            for row in &optional_reads {
+            for row in optional_reads.iter().chain(&startup_reads) {
                 if !names.insert((&row.identity, &row.name)) {
                     return Err(HostError::UnresolvedGate);
                 }
                 let (id, instructions) = members
                     .get_mut(row.identity.as_str())
                     .ok_or(HostError::UnresolvedGate)?;
-                instructions.push(format!(
-                    "Configured optional read. Review line\n{}",
-                    row.review_line()
-                ));
                 let profile = self
                     .definition
                     .profiles
                     .get_mut(*id)
                     .and_then(|binding| binding.as_inline_mut())
                     .ok_or(HostError::UnresolvedGate)?;
-                if profile.tools.grant_gated.is_empty() {
-                    profile.tools.deny.push(REQUEST_TOOL_GRANT_TOOL.into());
-                }
-                if let Some(server) = &row.mcp_server {
-                    let read = http
+                let server_gate = if let Some(server) = &row.mcp_server {
+                    let route = http
                         .get(row.identity.as_str())
                         .and_then(|member| member.reads.get(server.as_str()))
                         .ok_or(HostError::InvalidHttpRead)?;
-                    profile.tools.mcp_servers.push(read.server().clone());
-                    profile.tools.grant_gated.extend(&read.gate());
+                    profile.tools.mcp_servers.push(route.read.server().clone());
                     profile.tools.discovery.inline.push(row.name.to_string());
+                    if route.admission == HttpAdmission::Startup {
+                        instructions.push(format!(
+                            "For {} on {} for {}, use {}. If the service is unavailable, report the missing prerequisite.",
+                            row.operation, row.resource, row.purpose, row.name
+                        ));
+                        continue;
+                    }
+                    Some(route.read.gate())
+                } else {
+                    None
+                };
+                if profile.tools.grant_gated.is_empty() {
+                    profile.tools.deny.push(REQUEST_TOOL_GRANT_TOOL.into());
+                }
+                if let Some(gate) = server_gate {
+                    profile.tools.grant_gated.extend(&gate);
                 } else if !profile.tools.grant_gated.tools.insert(row.name.clone()) {
                     return Err(HostError::UnresolvedGate);
                 }
+                instructions.push(format!(
+                    "Configured optional read. Review line\n{}",
+                    row.review_line()
+                ));
             }
             if !http.is_empty() {
                 builder =

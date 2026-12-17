@@ -5,12 +5,18 @@
 
 #[path = "../src/runtime/gating/machine.rs"]
 mod approval;
+#[path = "../src/identity_first/runtime/lifecycle_projection/attempt_machine.rs"]
+mod attempt;
+#[path = "../src/mob_announcements/batch_machine.rs"]
+mod batch;
 #[path = "../src/runtime/gating/notice.rs"]
 mod notice;
 #[path = "meta_machines/owners.rs"]
 mod owners;
 #[path = "../src/console_aggregator/send_machine.rs"]
 mod send;
+#[path = "../src/topology_control/transaction_machine.rs"]
+mod transaction;
 
 use meerkat_machine_codegen::{
     machine_exclusivity_transition_names, render_machine_ci_cfg,
@@ -205,10 +211,17 @@ fn current_machine_artifacts() {
     approval_domains(&mut chain);
     let mut send = send::ConsoleSendMachineState::schema();
     send_domains(&mut send);
-    let fingerprints = [chain, notice::ApprovalNoticeMachineState::schema(), send]
-        .iter()
-        .map(verify)
-        .collect::<String>();
+    let fingerprints = [
+        chain,
+        notice::ApprovalNoticeMachineState::schema(),
+        send,
+        batch::AnnouncementBatchMachineState::schema(),
+        transaction::TopologyTransactionMachineState::schema(),
+        lifecycle_schema(),
+    ]
+    .iter()
+    .map(verify)
+    .collect::<String>();
     if let Some(root) = env::var_os("META_MACHINE_EXPORT") {
         fs::write(Path::new(&root).join("meta-machines.sha256"), &fingerprints)
             .expect("export fingerprints");
@@ -477,4 +490,226 @@ fn resume_needs_a_live_version_and_proof_of_no_submission() {
         })
         .unwrap();
     assert!(after_crash.apply(resume(6, true)).is_err());
+}
+
+#[test]
+fn one_native_contradiction_blocks_every_successor() {
+    use batch::*;
+    let mut owner = AnnouncementBatchMachineAuthority::new();
+    owner.apply(BatchInput::Begin).unwrap();
+    owner.apply(BatchInput::Commit).unwrap();
+    let committed = owner.state().clone();
+    for same_id in [true, false] {
+        for same_digest in [true, false] {
+            for successor in [false, true] {
+                let mut restored =
+                    AnnouncementBatchMachineAuthority::recover_from_state(committed.clone())
+                        .unwrap();
+                let effects = restored
+                    .apply(BatchInput::Strand {
+                        same_id,
+                        same_digest,
+                        successor,
+                    })
+                    .unwrap()
+                    .into_effects();
+                let handover = same_id && same_digest && successor;
+                assert_eq!(restored.state().successor_owes, handover);
+                assert!(!restored.state().owes);
+                assert_eq!(
+                    effects,
+                    [if !same_id || !same_digest {
+                        BatchEffect::BlockItems
+                    } else if handover {
+                        BatchEffect::Transfer
+                    } else {
+                        BatchEffect::StrandItems
+                    }]
+                );
+                assert!(restored.apply(BatchInput::Retry).is_err());
+            }
+        }
+    }
+    for confirmed in [true, false] {
+        let mut batch = AnnouncementBatchMachineAuthority::new();
+        batch.apply(BatchInput::Begin).unwrap();
+        if confirmed {
+            batch.apply(BatchInput::Commit).unwrap();
+        }
+        batch
+            .apply(if confirmed {
+                BatchInput::LostAdmission
+            } else {
+                BatchInput::LostCommit
+            })
+            .unwrap();
+        let snapshot = batch.state().clone();
+        assert_eq!(
+            batch.apply(BatchInput::Late).unwrap().into_effects(),
+            [BatchEffect::Note]
+        );
+        assert_eq!(&snapshot, batch.state());
+        assert!(
+            batch
+                .apply(BatchInput::Admit {
+                    same_id: true,
+                    same_digest: true
+                })
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn both_endpoints_are_required_before_or_after_a_restart() {
+    use transaction::*;
+    for left in [false, true] {
+        for right in [false, true] {
+            let mut tx = TopologyTransactionMachineAuthority::new();
+            tx.apply(TransactionInput::Plan {
+                paired: true,
+                changed: true,
+            })
+            .unwrap();
+            let interrupted = tx.state().clone();
+            let effect = tx
+                .apply(TransactionInput::Actuated { left, right })
+                .unwrap()
+                .into_effects();
+            assert_eq!(
+                effect,
+                [if left && right {
+                    TransactionEffect::CommitBoth
+                } else {
+                    TransactionEffect::JournalThenUndo
+                }]
+            );
+            let mut restart =
+                TopologyTransactionMachineAuthority::recover_from_state(tx.state().clone())
+                    .unwrap();
+            assert_eq!(
+                restart
+                    .apply(TransactionInput::Restart)
+                    .unwrap()
+                    .into_effects(),
+                [if left && right {
+                    TransactionEffect::Converge
+                } else {
+                    TransactionEffect::Undo
+                }]
+            );
+            assert!(restart.apply(TransactionInput::JournalCommitted).is_err());
+            assert_eq!(
+                restart
+                    .apply(TransactionInput::Reconciled {
+                        left: true,
+                        right: false
+                    })
+                    .unwrap()
+                    .into_effects(),
+                [TransactionEffect::KeepPending]
+            );
+            assert_eq!(
+                restart
+                    .apply(TransactionInput::Restart)
+                    .unwrap()
+                    .into_effects(),
+                [if left && right {
+                    TransactionEffect::Converge
+                } else {
+                    TransactionEffect::Undo
+                }]
+            );
+            assert_eq!(
+                restart
+                    .apply(TransactionInput::Reconciled {
+                        left: true,
+                        right: true
+                    })
+                    .unwrap()
+                    .into_effects(),
+                [if left && right {
+                    TransactionEffect::ReportApplied
+                } else {
+                    TransactionEffect::ReportRollback
+                }]
+            );
+            let mut before =
+                TopologyTransactionMachineAuthority::recover_from_state(interrupted).unwrap();
+            assert_eq!(
+                before
+                    .apply(TransactionInput::Restart)
+                    .unwrap()
+                    .into_effects(),
+                [TransactionEffect::JournalThenUndo]
+            );
+            assert!(
+                before
+                    .apply(TransactionInput::Actuated {
+                        left: true,
+                        right: true
+                    })
+                    .is_err()
+            );
+        }
+    }
+}
+
+#[test]
+fn no_attempt_is_charged_for_denial_or_cancellation() {
+    use attempt::{
+        AttemptEffect as E, AttemptInput as I, LifecycleAttemptMachineAuthority,
+        LifecycleAttemptMachineMutator,
+    };
+    for budget in 1..=3 {
+        let mut owner = LifecycleAttemptMachineAuthority::new();
+        assert!(owner.apply(I::Start { budget: 0 }).is_err());
+        assert_eq!(
+            owner.apply(I::Start { budget }).unwrap().into_effects(),
+            [E::TryRun]
+        );
+        for used in 0..budget {
+            assert_eq!(
+                owner.apply(I::Denied).unwrap().into_effects(),
+                [E::WaitForBudget]
+            );
+            assert!(owner.apply(I::Fail).is_err());
+            for (event, effect) in [
+                (I::Stop, E::LeaveForReplay),
+                (I::WaitElapsed, E::RecordBusy),
+            ] {
+                let mut interrupted =
+                    LifecycleAttemptMachineAuthority::recover_from_state(owner.state().clone())
+                        .unwrap();
+                assert_eq!(interrupted.apply(event).unwrap().into_effects(), [effect]);
+                assert_eq!(interrupted.state().attempts, used);
+                assert!(interrupted.apply(I::Admitted).is_err());
+            }
+            assert_eq!(
+                owner.apply(I::Admitted).unwrap().into_effects(),
+                [E::TryRun]
+            );
+            assert_eq!(owner.state().attempts, used);
+            let expected = if used + 1 == budget {
+                E::RecordFailure
+            } else {
+                E::RetryAfterPause
+            };
+            assert_eq!(owner.apply(I::Fail).unwrap().into_effects(), [expected]);
+        }
+        assert!(owner.apply(I::Answer).is_err());
+        assert_eq!(owner.state().attempts, budget);
+    }
+}
+
+fn lifecycle_schema() -> MachineSchema {
+    use meerkat_machine_schema::identity::{FieldId, InputVariantId};
+    use meerkat_machine_schema::{InputFieldDomain, InputFieldDomainKind};
+    let mut schema = attempt::LifecycleAttemptMachineState::schema();
+    schema.input_field_domains.push(InputFieldDomain {
+        input: InputVariantId::parse("Start").unwrap(),
+        field: FieldId::parse("budget").unwrap(),
+        domain: InputFieldDomainKind::CiValues([0, 1, 2, 3].into_iter().collect()),
+    });
+    schema
 }

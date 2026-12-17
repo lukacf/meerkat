@@ -20,6 +20,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use super::availability::SuspendMarker;
+use super::decision::{GapDisposition, Obligations};
 use super::declarations::{
     DeclarationRecordKind, DeclarationRefusal, DeclarationStatus,
     MAX_DECLARED_SUBSCRIPTION_ID_BYTES, PutRoleTemplate, ROLE_TEMPLATE_LIMIT, RoleTemplate,
@@ -49,16 +50,16 @@ use super::store::{
     TemplateChangeOutcome, TemplateChildren,
 };
 use super::types::{
-    AnnounceOutcome, AnnounceRequest, Announcement, AnnouncementStoreError, Announcer, Batch,
-    BatchEvent, BatchGap, BatchId, BatchItem, BatchPosition, BatchQuery, BatchState, BatchStateTag,
-    ChildMemberLimits, ExpiryReport, GapReason, LateOutcome, MAX_BACKFILL, MAX_ITEM_WIRE_BYTES,
-    MAX_PAGE, Member, MemberBacklog, MemberIdentity, MemberRoute, MemberRouteRecord, MobId,
-    MobLineage, OperationId, PruneReport, PutSubscription, Result, SOURCE_KEY_PREFIX,
-    SealingPolicy, Selector, SourceId, SourceKey, StartFrontier, Subscription, SubscriptionChange,
-    SubscriptionChangeOutcome, SubscriptionEnd, SubscriptionId, SubscriptionState, Topic,
-    content_digest, header_wire_bound, merge_gaps, quoted, render_batch_with_notice, render_gap,
-    render_item, render_redelivered_line, render_redelivery_header, request_fingerprint,
-    wire_budget, wire_len,
+    AfterCommit, AnnounceOutcome, AnnounceRequest, Announcement, AnnouncementStoreError, Announcer,
+    Batch, BatchEvent, BatchGap, BatchId, BatchItem, BatchPosition, BatchQuery, BatchState,
+    BatchStateTag, BatchVersion, ChildMemberLimits, CommittedBatch, ExpiryReport, GapReason,
+    LateOutcome, MAX_BACKFILL, MAX_ITEM_WIRE_BYTES, MAX_PAGE, Member, MemberBacklog,
+    MemberIdentity, MemberRoute, MemberRouteRecord, MobId, MobLineage, OperationId, PruneReport,
+    PutSubscription, Result, SOURCE_KEY_PREFIX, SealingPolicy, Selector, Settlement, SourceId,
+    SourceKey, StartFrontier, Subscription, SubscriptionChange, SubscriptionChangeOutcome,
+    SubscriptionEnd, SubscriptionId, SubscriptionState, Topic, content_digest, header_wire_bound,
+    merge_gaps, quoted, render_batch_with_notice, render_gap, render_item, render_redelivered_line,
+    render_redelivery_header, request_fingerprint, wire_budget, wire_len,
 };
 
 /// The mob announcement store's version 1 tables, frozen with the release
@@ -681,13 +682,23 @@ fn batches_from(
         .collect()
 }
 
-fn settle_owed(db: &Connection, batch: &BatchId, settlement: &str) -> Result<()> {
-    db.execute(
-        "UPDATE owed_announcements SET settlement = ?2
+fn settle_owed(db: &Connection, batch: &Batch, settlement: Settlement) -> Result<()> {
+    let count = db
+        .execute(
+            "UPDATE owed_announcements SET settlement = ?2
          WHERE batch_id = ?1 AND settlement IS NULL",
-        params![batch.as_str(), settlement],
-    )
-    .map_err(storage)?;
+            params![batch.id.as_str(), settlement.as_str()],
+        )
+        .map_err(storage)?;
+    verify_owed(count, batch)
+}
+
+fn verify_owed(count: usize, batch: &Batch) -> Result<()> {
+    if count != batch.items.len() {
+        return Err(AnnouncementStoreError::Storage(
+            "batch obligations changed before commit".into(),
+        ));
+    }
     Ok(())
 }
 
@@ -778,27 +789,21 @@ fn set_late_read(db: &Connection, id: &BatchId, at_ms: Option<u64>) -> Result<()
 fn record_late_read_in(
     db: &Connection,
     id: &BatchId,
+    expected: BatchVersion,
     late: Option<LateOutcome>,
     next_read_at_ms: Option<u64>,
 ) -> Result<Batch> {
     let mut batch = load_batch(db, id)?.ok_or(AnnouncementStoreError::UnknownBatch)?;
-    if !BatchStateTag::UNCONFIRMED.contains(&batch.state.tag()) {
-        return Err(AnnouncementStoreError::Invalid(format!(
-            "a {} batch keeps no late outcome",
-            batch.state.tag()
-        )));
-    }
-    if let Some(late) = late {
-        batch.state = batch.state.with_late(late)?;
-        // The batch stays settled when it settled: retention counts from
-        // then, not from a late read.
-        db.execute(
-            "UPDATE announcement_batches SET record = ?2 WHERE id = ?1",
-            params![id.as_str(), encode(&batch)?],
-        )
-        .map_err(storage)?;
-    }
-    set_late_read(db, id, next_read_at_ms)?;
+    batch.note_late_read(expected, late, next_read_at_ms)?;
+    db.execute(
+        "UPDATE announcement_batches SET record = ?2, late_read_at_ms = ?3 WHERE id = ?1",
+        params![
+            id.as_str(),
+            encode(&batch)?,
+            next_read_at_ms.map(int).transpose()?
+        ],
+    )
+    .map_err(storage)?;
     Ok(batch)
 }
 
@@ -1286,7 +1291,7 @@ fn unresolved_batches_of(db: &Connection, id: &SubscriptionId) -> Result<Vec<Bat
 /// that may have reached the native owner is never cancelled here.
 fn cancel_unwanted_sealed(db: &Connection, id: &SubscriptionId, now_ms: u64) -> Result<()> {
     for batch_id in unresolved_batches_of(db, id)? {
-        let Some(mut batch) = load_batch(db, &batch_id)? else {
+        let Some(batch) = load_batch(db, &batch_id)? else {
             continue;
         };
         if batch.state.tag() != BatchStateTag::Sealed {
@@ -1307,12 +1312,7 @@ fn cancel_unwanted_sealed(db: &Connection, id: &SubscriptionId, now_ms: u64) -> 
         if wanted {
             continue;
         }
-        batch.state = batch.state.apply(&BatchEvent::Cancel)?;
-        batch.updated_at_ms = now_ms;
-        update_batch(db, &batch)?;
-        settle_owed(db, &batch.id, "cancelled")?;
-        // Its gap lines reach the member's next batch instead.
-        add_gaps(db, &batch.member, &batch.gaps)?;
+        commit_loaded(db, batch, &BatchEvent::Cancel, now_ms)?;
     }
     Ok(())
 }
@@ -1790,19 +1790,10 @@ fn release_mob_in(db: &Connection, mob_id: &MobId, now_ms: u64) -> Result<MobRel
         mob,
     )?;
     for id in sealed {
-        let Some(mut batch) = load_batch(db, &BatchId::new(id)?)? else {
+        let Some(batch) = load_batch(db, &BatchId::new(id)?)? else {
             continue;
         };
-        batch.state = batch.state.apply(&BatchEvent::Cancel)?;
-        batch.updated_at_ms = now_ms;
-        add_gaps(db, &batch.member, &batch.gaps)?;
-        db.execute(
-            "UPDATE owed_announcements SET batch_id = NULL
-             WHERE batch_id = ?1 AND settlement IS NULL",
-            params![batch.id.as_str()],
-        )
-        .map_err(storage)?;
-        update_batch(db, &batch)?;
+        commit_loaded(db, batch, &BatchEvent::Release, now_ms)?;
     }
 
     // The mob leaves every live subscription that names it, and a
@@ -2341,6 +2332,7 @@ fn seal_batch_in(
         });
     }
     let batch = Batch {
+        revision: 0,
         id: batch_id.clone(),
         member: member.clone(),
         items: batch_items,
@@ -2513,94 +2505,105 @@ fn awaiting_turn(db: &Connection, member: &Member, now_ms: u64) -> Result<bool> 
 fn transition_batch_in(
     db: &Connection,
     id: &BatchId,
-    expected: BatchStateTag,
+    expected: BatchVersion,
     event: &BatchEvent,
     now_ms: u64,
-) -> Result<Batch> {
-    let mut batch = load_batch(db, id)?.ok_or(AnnouncementStoreError::UnknownBatch)?;
-    let current = batch.state.tag();
-    if current != expected {
-        return Err(AnnouncementStoreError::BatchMoved { current });
-    }
-    let next = batch.state.apply(event)?;
-    if let BatchEvent::NativeStranded {
-        successor: Some(successor),
-        ..
-    } = event
-    {
-        if load_batch(db, &successor.id)?.is_some() {
-            return Err(AnnouncementStoreError::Invalid(format!(
-                "batch id {} is already used",
-                successor.id
-            )));
-        }
-        let successor_batch = Batch {
-            id: successor.id.clone(),
-            member: batch.member.clone(),
-            items: batch.items.clone(),
-            gaps: successor.gaps.clone(),
-            route: batch.route,
-            body: successor.body.clone(),
-            content_digest: content_digest(&successor.body),
-            predecessor: Some(batch.id.clone()),
-            successor: None,
-            state: BatchState::Sealed,
-            sealed_at_ms: now_ms,
-            updated_at_ms: now_ms,
-        };
-        insert_batch(db, &successor_batch)?;
-        db.execute(
-            "UPDATE owed_announcements SET batch_id = ?2
-             WHERE batch_id = ?1 AND settlement IS NULL",
-            params![batch.id.as_str(), successor.id.as_str()],
+) -> Result<CommittedBatch> {
+    let batch = load_batch(db, id)?.ok_or(AnnouncementStoreError::UnknownBatch)?;
+    batch.check_version(expected)?;
+    commit_loaded(db, batch, event, now_ms)
+}
+
+// Called under the same transaction and writer fence as the fresh read.
+// Sealing, expiry and subscription changes already hold that fence.
+fn commit_loaded(
+    db: &Connection,
+    mut batch: Batch,
+    event: &BatchEvent,
+    now_ms: u64,
+) -> Result<CommittedBatch> {
+    let plan = batch.state.decide(event, || {
+        db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM owed_announcements m
+             JOIN member_subscriptions s ON s.id = m.subscription_id
+             WHERE m.batch_id = ?1 AND s.state IN ('active','paused'))",
+            params![batch.id.as_str()],
+            |row| row.get(0),
         )
-        .map_err(storage)?;
-        mark_sealed(db, &batch.member, now_ms)?;
-        // What the successor had no room for reaches the member's next batch.
-        add_gaps(db, &batch.member, &successor.deferred)?;
-        batch.successor = Some(successor.id.clone());
+        .map_err(storage)
+    })?;
+    batch.advance_revision()?;
+    match plan.gaps {
+        GapDisposition::Unchanged => {}
+        GapDisposition::Carry => add_gaps(db, &batch.member, &batch.gaps)?,
+        GapDisposition::CarryAndReport(reason) => {
+            let held = batch_gaps(db, &batch.id, reason)?;
+            add_gaps(db, &batch.member, &merge_gaps(&batch.gaps, &held))?;
+        }
     }
-    let held_as = match event {
-        BatchEvent::Expire | BatchEvent::ExpireNotCommitted => Some(GapReason::Expired),
-        BatchEvent::ExpireUnverified => Some(GapReason::DeliveryNotConfirmed),
-        BatchEvent::ExpireUnconfirmed => Some(GapReason::AdmissionNotConfirmed),
-        _ => None,
-    };
-    if let Some(reason) = held_as {
-        // The member learns of what this batch held, and of the gaps it was
-        // to report, from its next batch: a batch whose delivery was not
-        // confirmed may still have reached the member, so those lines may
-        // reach it twice, never not at all.
-        let held = batch_gaps(db, &batch.id, reason)?;
-        add_gaps(db, &batch.member, &merge_gaps(&batch.gaps, &held))?;
-    } else if matches!(
-        next.tag(),
-        BatchStateTag::Cancelled
-            | BatchStateTag::Refused
-            | BatchStateTag::Blocked
-            | BatchStateTag::Stranded
-    ) && batch.successor.is_none()
-    {
-        // A batch that reports nothing hands its gap lines to the member's
-        // next batch; a successor already carries them.
-        add_gaps(db, &batch.member, &batch.gaps)?;
+    match plan.items {
+        Obligations::Retain => {}
+        Obligations::Release => {
+            let count = db
+                .execute(
+                    "UPDATE owed_announcements SET batch_id = NULL
+                 WHERE batch_id = ?1 AND settlement IS NULL",
+                    params![batch.id.as_str()],
+                )
+                .map_err(storage)?;
+            verify_owed(count, &batch)?;
+        }
+        Obligations::Transfer(successor) => {
+            if load_batch(db, &successor.id)?.is_some() {
+                return Err(AnnouncementStoreError::Invalid(format!(
+                    "batch id {} is already used",
+                    successor.id
+                )));
+            }
+            let successor_batch = Batch {
+                revision: 0,
+                id: successor.id.clone(),
+                member: batch.member.clone(),
+                items: batch.items.clone(),
+                gaps: successor.gaps.clone(),
+                route: batch.route,
+                body: successor.body.clone(),
+                content_digest: content_digest(&successor.body),
+                predecessor: Some(batch.id.clone()),
+                successor: None,
+                state: BatchState::Sealed,
+                sealed_at_ms: now_ms,
+                updated_at_ms: now_ms,
+            };
+            insert_batch(db, &successor_batch)?;
+            let count = db
+                .execute(
+                    "UPDATE owed_announcements SET batch_id = ?2
+             WHERE batch_id = ?1 AND settlement IS NULL",
+                    params![batch.id.as_str(), successor.id.as_str()],
+                )
+                .map_err(storage)?;
+            verify_owed(count, &batch)?;
+            mark_sealed(db, &batch.member, now_ms)?;
+            // What the successor had no room for reaches the member's next batch.
+            add_gaps(db, &batch.member, &successor.deferred)?;
+            batch.successor = Some(successor.id.clone());
+        }
+        Obligations::Settle(settlement) => settle_owed(db, &batch, settlement)?,
     }
-    if let Some(settlement) = event.settlement() {
-        settle_owed(db, &batch.id, settlement.as_str())?;
-    }
-    batch.state = next;
-    batch.updated_at_ms = now_ms;
-    update_batch(db, &batch)?;
-    if BatchStateTag::UNCONFIRMED.contains(&batch.state.tag()) {
-        // What its delivery came to is read again, first at the end of the
-        // round that settled it.
+    if plan.schedule_late_read {
         set_late_read(db, &batch.id, Some(now_ms))?;
     }
-    if batch.state.tag() == BatchStateTag::Delivered {
-        // What became of the admitted input's turn is read next, at once.
+    batch.state = plan.next;
+    batch.updated_at_ms = now_ms;
+    update_batch(db, &batch)?;
+    if plan.after == AfterCommit::AuditAdmission {
         begin_handling(db, &batch, now_ms)?;
     }
-    Ok(batch)
+    Ok(CommittedBatch {
+        batch,
+        after: plan.after,
+    })
 }
 
 /// A mob's oldest retained announcement: (announced time, mob id,
@@ -2782,7 +2785,8 @@ fn expire_in(
         report.more = true;
     }
     for id in sealed {
-        transition_batch_in(db, &id, BatchStateTag::Sealed, &BatchEvent::Expire, now_ms)?;
+        let batch = load_batch(db, &id)?.ok_or(AnnouncementStoreError::UnknownBatch)?;
+        commit_loaded(db, batch, &BatchEvent::Expire, now_ms)?;
         report.batches += 1;
     }
     Ok(report)
@@ -5286,19 +5290,16 @@ fn members_with_holds_due_in(
 fn check_before_submission_in(
     db: &Connection,
     id: &BatchId,
-    expected: BatchStateTag,
+    expected: BatchVersion,
     facts: &RosterFacts,
     may_cancel: bool,
     now_ms: u64,
 ) -> Result<SubmissionCheck> {
-    let mut batch = load_batch(db, id)?.ok_or(AnnouncementStoreError::UnknownBatch)?;
-    let current = batch.state.tag();
-    if current != expected {
-        return Err(AnnouncementStoreError::BatchMoved { current });
-    }
-    let event = match expected {
-        BatchStateTag::Sealed => BatchEvent::Cancel,
-        BatchStateTag::Submitting => BatchEvent::CancelNotCommitted,
+    let batch = load_batch(db, id)?.ok_or(AnnouncementStoreError::UnknownBatch)?;
+    batch.check_version(expected)?;
+    let event = match expected.phase {
+        BatchStateTag::Sealed => BatchEvent::Release,
+        BatchStateTag::Submitting => BatchEvent::ReleaseNotCommitted,
         other => {
             return Err(AnnouncementStoreError::Invalid(format!(
                 "a {} batch has no check before a submission",
@@ -5313,21 +5314,10 @@ fn check_before_submission_in(
     if !may_cancel {
         return Ok(SubmissionCheck::Failed);
     }
-    let next = batch.state.apply(&event)?;
-    // The batch reports nothing: its gap lines go to the member's next one.
-    add_gaps(db, &batch.member, &batch.gaps)?;
-    db.execute(
-        "UPDATE owed_announcements SET batch_id = NULL
-         WHERE batch_id = ?1 AND settlement IS NULL",
-        params![batch.id.as_str()],
-    )
-    .map_err(storage)?;
+    let batch = commit_loaded(db, batch, &event, now_ms)?.batch;
     for (subscription_id, key, refusal) in &failing {
         hold_owed(db, subscription_id, key, &batch.member, refusal, now_ms)?;
     }
-    batch.state = next;
-    batch.updated_at_ms = now_ms;
-    update_batch(db, &batch)?;
     Ok(SubmissionCheck::Cancelled(Box::new(batch)))
 }
 
@@ -5977,7 +5967,7 @@ impl AnnouncementStore for SqliteAnnouncementStore {
     async fn check_before_submission(
         &self,
         id: &BatchId,
-        expected: BatchStateTag,
+        expected: BatchVersion,
         facts: Option<MemberFacts>,
         may_cancel: bool,
         now_ms: u64,
@@ -6149,13 +6139,13 @@ impl AnnouncementStore for SqliteAnnouncementStore {
         .await
     }
 
-    async fn transition_batch(
+    async fn advance_batch(
         &self,
         id: &BatchId,
-        expected: BatchStateTag,
+        expected: BatchVersion,
         event: BatchEvent,
         now_ms: u64,
-    ) -> Result<Batch> {
+    ) -> Result<CommittedBatch> {
         let id = id.clone();
         self.run(move |db| transition_batch_in(db, &id, expected, &event, now_ms))
             .await
@@ -6178,11 +6168,12 @@ impl AnnouncementStore for SqliteAnnouncementStore {
     async fn record_late_read(
         &self,
         id: &BatchId,
+        expected: BatchVersion,
         late: Option<LateOutcome>,
         next_read_at_ms: Option<u64>,
     ) -> Result<Batch> {
         let id = id.clone();
-        self.run(move |db| record_late_read_in(db, &id, late, next_read_at_ms))
+        self.run(move |db| record_late_read_in(db, &id, expected, late, next_read_at_ms))
             .await
     }
 
@@ -8852,4 +8843,18 @@ fn cancel_role_template_in(
         now_ms,
     )?
     .template)
+}
+
+#[cfg(test)]
+impl SqliteAnnouncementStore {
+    pub(super) async fn obligations_for_test(&self, id: &BatchId) -> Result<Vec<Option<String>>> {
+        let id = id.clone();
+        self.run(move |db|{
+            let mut query=db.prepare(
+                "SELECT settlement FROM owed_announcements WHERE batch_id=?1 ORDER BY subscription_id"
+            ).map_err(storage)?;
+            query.query_map(params![id.as_str()],|row|row.get(0)).map_err(storage)?
+                .collect::<std::result::Result<_,_>>().map_err(storage)
+        }).await
+    }
 }

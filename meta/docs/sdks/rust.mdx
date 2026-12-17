@@ -930,6 +930,29 @@ traceability document, including evidence for statuses that require it; it does
 not accept an array of status names. See [Governance](/reference/governance)
 for complete examples and the validators' limits.
 
+## Announcement stores
+
+The built-in store reads old batch records at revision zero. The transition
+and the obligations it changes share a single transaction. A change to an
+existing record increments its revision, even for a retry that stays in the
+same phase. Upgrade every writer before resuming dispatch.
+
+Custom implementations of `mob_announcements::AnnouncementStore` need to
+make these changes.
+
+1. Initialize new batches with `revision: 0`. Use `Batch::version()` for the
+   precondition of `advance_batch`, `check_before_submission` and
+   `record_late_read`. Reject a mismatch with `BatchMoved`.
+2. Replace `transition_batch` with `advance_batch`. Under the writer fence,
+   check the version and call `batch.state.decide(&event, still_owed)`. The
+   callback checks current subscription interest on a proposed transfer.
+   Apply the returned `BatchDecision` in full, including item ownership, gap
+   transfers, late observations and admission tracking. Advance the revision
+   and save the next state together. `BatchState::apply` only previews a state.
+3. Return `CommittedBatch` after commit. Only `AfterCommit::Submit`
+   authorizes native submission. Record late evidence and the next scheduled
+   read together using `Batch::note_late_read`, preserving the settlement time.
+
 ## Console log stores
 
 The stock memory and SQLite stores use the same generated send machine.

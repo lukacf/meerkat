@@ -1625,6 +1625,17 @@ Cross-authority JSON-RPC mutation currently fails closed. Same-process hosts
 that control both runtimes can use Meta's bilateral host API, which checks
 both runtime policies and endpoint grants before changing either side.
 
+For a change across runtimes the coordinator journals the operation and the
+previous wiring before it acts. Each operation needs evidence for both
+endpoints. A reconnect also needs the same member bindings on removal and
+restoration. A change of incarnation between those steps triggers rollback.
+
+After a restart, an unfinished apply rolls back. A recorded commit restores
+the intended wiring against the current members. The coordinator checks both
+ends again, including when it reads a journal written before endpoint
+receipts were recorded. A failed reconciliation leaves the operation pending.
+Keep its operation ID and inspect recovery before issuing another mutation.
+
 ---
 
 ## Mob events

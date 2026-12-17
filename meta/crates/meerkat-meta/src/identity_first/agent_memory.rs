@@ -1322,6 +1322,20 @@ impl AgentMemoryRuntimeInjector {
         }
     }
 
+    pub(super) async fn try_drop_retired_scope(
+        &self,
+        session_key: &str,
+        cause: crate::memory::distiller::DistillCause,
+    ) -> Result<(), String> {
+        if let Some(distiller) = self.distiller.as_ref() {
+            distiller
+                .try_drop_orphaned_session_scope(session_key, cause)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+
     /// §8.5 exit interviews: record a retired/deleted identity in the
     /// pending-harvest queue so the NEXT dream harvests its store. One
     /// fast local write, best-effort — rotation never fails on it. No-op

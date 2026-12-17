@@ -21,6 +21,10 @@ use crate::unified_runtime::edge_reconcile::reconcile_edges_over_members;
 use crate::unified_runtime::edge_types::{DesiredPeerEdge, EdgeDiscovery, EdgeMemberView};
 use crate::unified_runtime::types::UnifiedRuntimeReconcileEdgesReport;
 
+mod transaction;
+mod transaction_machine;
+use transaction::{Effect as TxEffect, Journal, Transaction, invalid_transition, terminal};
+pub(crate) use transaction::{EndpointBinding, PairReceipt};
 mod coordinator;
 pub use coordinator::*;
 
@@ -572,6 +576,21 @@ impl TopologyApplyScope {
 enum PendingTopologyPhase {
     Applying,
     RollingBack,
+}
+impl PendingTopologyPhase {
+    fn journal(self) -> Journal {
+        match self {
+            Self::Applying => Journal::Apply,
+            Self::RollingBack => Journal::Undo,
+        }
+    }
+    fn from_effect(effect: TxEffect) -> Result<Self, TopologyControlError> {
+        match effect {
+            TxEffect::JournalThenApply => Ok(Self::Applying),
+            TxEffect::JournalThenUndo => Ok(Self::RollingBack),
+            _ => Err(invalid_transition()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1514,13 +1533,14 @@ impl TopologyController {
         let Some(mut pending) = state.pending.clone() else {
             return Ok(());
         };
-        if pending.phase == PendingTopologyPhase::Applying {
+        let (_, effect) = Transaction::recovery(pending.phase.journal(), false)?;
+        if effect == TxEffect::JournalThenUndo {
             state.additions = pending.rollback_additions.clone();
             state.suppressions = pending.rollback_suppressions.clone();
             state.cross_additions = pending.rollback_cross_additions.clone();
             state.cross_suppressions = pending.rollback_cross_suppressions.clone();
             state.revision = pending.rollback_revision;
-            pending.phase = PendingTopologyPhase::RollingBack;
+            pending.phase = PendingTopologyPhase::from_effect(effect)?;
             pending.target_revision = pending.rollback_revision;
             state.pending = Some(pending);
             self.persist_candidate(&state)?;
@@ -1537,7 +1557,12 @@ impl TopologyController {
         let Some(mut pending) = state.pending.take() else {
             return Ok(());
         };
-        if !reconcile_complete {
+        let (mut owner, effect) = Transaction::recovery(pending.phase.journal(), false)?;
+        if effect != TxEffect::Undo {
+            return Err(invalid_transition());
+        }
+        let settled = owner.reconciled(reconcile_complete)?;
+        if settled == TxEffect::KeepPending {
             pending.recovery_attempts = pending.recovery_attempts.saturating_add(1);
             pending.last_recovery_error =
                 Some("topology recovery reconciliation was incomplete".to_string());
@@ -1558,7 +1583,7 @@ impl TopologyController {
             *self.inner.state.write().await = state;
             return Ok(());
         }
-        let status = TopologyOperationStatus::RolledBack;
+        let status = terminal(settled)?;
         let receipt = terminal_receipt_from_pending(&pending, status, None);
         if let Some(record) = state.operation_records.iter_mut().find(|record| {
             (!pending.audit_record_id.is_empty() && record.record_id == pending.audit_record_id)
@@ -2645,12 +2670,13 @@ impl TopologyRuntimeHandle {
             .iter()
             .any(|operation| operation.requires_physical_change);
         let changed = intent_changed || physical_expected;
-        if !changed {
+        let (mut transaction, initial) = Transaction::plan(false, changed)?;
+        if initial == TxEffect::NoChange {
             let receipt = TopologyOperationReceipt {
                 operation_id,
                 idempotency_key: request.idempotency_key,
                 actor,
-                status: TopologyOperationStatus::Noop,
+                status: terminal(initial)?,
                 base_revision: current.revision,
                 revision: current.revision,
                 created_at: chrono::Utc::now().to_rfc3339(),
@@ -2702,7 +2728,7 @@ impl TopologyRuntimeHandle {
             created_at: chrono::Utc::now().to_rfc3339(),
             reason: request.reason.clone(),
             operations: request.operations.clone(),
-            phase: PendingTopologyPhase::Applying,
+            phase: PendingTopologyPhase::from_effect(initial)?,
             rollback_additions: current.additions.clone(),
             rollback_suppressions: current.suppressions.clone(),
             rollback_cross_additions: current.cross_additions.clone(),
@@ -2814,14 +2840,16 @@ impl TopologyRuntimeHandle {
             }
         }
 
-        if let Some(error) = failed {
+        let applied = transaction.local_result(failed.is_none())?;
+        if applied == TxEffect::JournalThenUndo {
+            let error = failed.ok_or_else(invalid_transition)?;
             // Persist the pre-operation intent and a rolling-back journal
             // before issuing inverse physical operations. A crash now causes
             // restart reconciliation to finish the rollback, not resurrect
             // the failed requested topology.
             let mut rollback_state = current.clone();
             let mut rollback_pending = pending;
-            rollback_pending.phase = PendingTopologyPhase::RollingBack;
+            rollback_pending.phase = PendingTopologyPhase::from_effect(applied)?;
             rollback_pending.target_revision = current.revision;
             rollback_state.pending = Some(rollback_pending.clone());
             if let Some(record) = rollback_state
@@ -2856,7 +2884,8 @@ impl TopologyRuntimeHandle {
                     }
                 }
             }
-            if !rollback_failures.is_empty() {
+            let rollback = transaction.reconciled(rollback_failures.is_empty())?;
+            if rollback == TxEffect::KeepPending {
                 if let Some(pending) = rollback_state.pending.as_mut() {
                     pending.recovery_attempts = pending.recovery_attempts.saturating_add(1);
                     pending.last_recovery_error =
@@ -2884,7 +2913,7 @@ impl TopologyRuntimeHandle {
                 operation_id,
                 idempotency_key: request.idempotency_key,
                 actor,
-                status: TopologyOperationStatus::RolledBack,
+                status: terminal(rollback)?,
                 base_revision: current.revision,
                 revision: current.revision,
                 created_at: rollback_pending.created_at,
@@ -2922,7 +2951,7 @@ impl TopologyRuntimeHandle {
             operation_id,
             idempotency_key: request.idempotency_key,
             actor,
-            status: TopologyOperationStatus::Applied,
+            status: terminal(applied)?,
             base_revision: current.revision,
             revision: next.revision,
             created_at: pending.created_at,
@@ -4893,6 +4922,14 @@ mod tests {
             state.pending = Some(unscoped_pending("earlier-op", &reserved));
             controller.persist_candidate(&state).expect("persist");
         }
+        assert!(
+            controller.finalize_recovered_pending(true).await.is_err(),
+            "an applying journal cannot report a rollback"
+        );
+        controller
+            .prepare_pending_recovery()
+            .await
+            .expect("record compensation");
         controller
             .finalize_recovered_pending(true)
             .await
@@ -4928,6 +4965,14 @@ mod tests {
             state.pending = Some(unscoped_pending("pending-op", "pending-key"));
             controller.persist_candidate(&state).expect("persist");
         }
+        assert!(
+            controller.finalize_recovered_pending(true).await.is_err(),
+            "an applying journal cannot report a rollback"
+        );
+        controller
+            .prepare_pending_recovery()
+            .await
+            .expect("record compensation");
         controller
             .finalize_recovered_pending(true)
             .await

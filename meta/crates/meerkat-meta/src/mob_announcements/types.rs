@@ -1337,6 +1337,9 @@ pub enum BatchEvent {
     /// Native status reads "not committed" and no subscription wants the
     /// batch any more.
     CancelNotCommitted,
+    Release,
+    ReleaseNotCommitted,
+    ResumeEvidence,
     NativeCommitted {
         receipt: NativeReceipt,
     },
@@ -1388,6 +1391,9 @@ pub enum BatchEventTag {
     BeginSubmit,
     RetryNotCommitted,
     CancelNotCommitted,
+    Release,
+    ReleaseNotCommitted,
+    ResumeEvidence,
     NativeCommitted,
     NativeApplied,
     NativeRefused,
@@ -1407,6 +1413,9 @@ impl fmt::Display for BatchEventTag {
             Self::BeginSubmit => "begin_submit",
             Self::RetryNotCommitted => "retry_not_committed",
             Self::CancelNotCommitted => "cancel_not_committed",
+            Self::Release => "release",
+            Self::ReleaseNotCommitted => "release_not_committed",
+            Self::ResumeEvidence => "resume_evidence",
             Self::NativeCommitted => "native_committed",
             Self::NativeApplied => "native_applied",
             Self::NativeRefused => "native_refused",
@@ -1428,6 +1437,9 @@ impl BatchEvent {
             Self::BeginSubmit => BatchEventTag::BeginSubmit,
             Self::RetryNotCommitted => BatchEventTag::RetryNotCommitted,
             Self::CancelNotCommitted => BatchEventTag::CancelNotCommitted,
+            Self::Release => BatchEventTag::Release,
+            Self::ReleaseNotCommitted => BatchEventTag::ReleaseNotCommitted,
+            Self::ResumeEvidence => BatchEventTag::ResumeEvidence,
             Self::NativeCommitted { .. } => BatchEventTag::NativeCommitted,
             Self::NativeApplied { .. } => BatchEventTag::NativeApplied,
             Self::NativeRefused { .. } => BatchEventTag::NativeRefused,
@@ -1439,30 +1451,6 @@ impl BatchEvent {
             Self::SubmitRefused => BatchEventTag::SubmitRefused,
             Self::ExpireUnverified => BatchEventTag::ExpireUnverified,
             Self::ExpireUnconfirmed => BatchEventTag::ExpireUnconfirmed,
-        }
-    }
-
-    /// How a settling event settles the batch's announcements, or `None` when
-    /// the event leaves them owed.
-    pub fn settlement(&self) -> Option<Settlement> {
-        match self {
-            Self::NativeApplied { .. } => Some(Settlement::Delivered),
-            Self::NativeRefused { .. } => Some(Settlement::Refused),
-            Self::CancelNotCommitted | Self::Cancel => Some(Settlement::Cancelled),
-            Self::Block { .. } => Some(Settlement::Blocked),
-            Self::Expire | Self::ExpireNotCommitted => Some(Settlement::Expired),
-            Self::ExpireUnverified => Some(Settlement::DeliveryNotConfirmed),
-            Self::ExpireUnconfirmed => Some(Settlement::AdmissionNotConfirmed),
-            Self::NativeStranded {
-                successor: None, ..
-            } => Some(Settlement::Stranded),
-            Self::BeginSubmit
-            | Self::RetryNotCommitted
-            | Self::SubmitRefused
-            | Self::NativeCommitted { .. }
-            | Self::NativeStranded {
-                successor: Some(_), ..
-            } => None,
         }
     }
 }
@@ -1582,6 +1570,7 @@ impl BatchState {
     /// refused, since only a batch whose delivery was not confirmed keeps a
     /// late outcome.
     pub fn with_late(&self, late: LateOutcome) -> Result<Self> {
+        self.check_late()?;
         match self {
             Self::ExpiredUnverified { .. } => Ok(Self::ExpiredUnverified { late: Some(late) }),
             Self::CommittedUnconfirmed { receipt, .. } => Ok(Self::CommittedUnconfirmed {
@@ -1607,97 +1596,10 @@ impl BatchState {
         }
     }
 
-    /// The batch owner's transition table.
-    ///
-    /// Sealed batches may start a submission or be cancelled. A submitting
-    /// batch settles from native evidence: committed, applied, refused or
-    /// stranded, or "not committed" (retry the identical delivery, or cancel
-    /// it when nothing wants it); or as unverified, never submitted again,
-    /// once its outcome was not learned in time. A committed batch settles
-    /// only from evidence about its own delivery, where a status whose
-    /// receipt names another delivery blocks it; or as unconfirmed, keeping
-    /// its receipt, once its admission was not confirmed in time. Any
-    /// unsettled batch the native evidence contradicts is blocked. Settled
-    /// batches take no event.
-    ///
-    /// Nothing moves a committed batch but an event that settles or blocks
-    /// it, so a committed batch's last update is when it was committed, on
-    /// this gateway's clock: the bound on its admission counts from there.
+    /// Preview the state projection of a step. A writer must commit the
+    /// whole plan, including the disposition of the batch's obligations.
     pub fn apply(&self, event: &BatchEvent) -> Result<Self> {
-        let refuse = || {
-            Err(AnnouncementStoreError::IllegalTransition {
-                from: self.tag(),
-                event: event.tag(),
-            })
-        };
-        match (self, event) {
-            (Self::Sealed, BatchEvent::BeginSubmit) => Ok(Self::Submitting { attempt: 1 }),
-            (Self::Sealed, BatchEvent::Cancel) => Ok(Self::Cancelled),
-            (Self::Submitting { attempt }, BatchEvent::RetryNotCommitted) => Ok(Self::Submitting {
-                attempt: attempt.saturating_add(1),
-            }),
-            (Self::Submitting { .. }, BatchEvent::CancelNotCommitted) => Ok(Self::Cancelled),
-            (Self::Submitting { .. }, BatchEvent::SubmitRefused) => Ok(Self::Sealed),
-            (Self::Sealed, BatchEvent::Expire)
-            | (Self::Submitting { .. }, BatchEvent::ExpireNotCommitted) => Ok(Self::Expired),
-            (Self::Submitting { .. }, BatchEvent::ExpireUnverified) => {
-                Ok(Self::ExpiredUnverified { late: None })
-            }
-            (Self::Committed { receipt }, BatchEvent::ExpireUnconfirmed) => {
-                Ok(Self::CommittedUnconfirmed {
-                    receipt: receipt.clone(),
-                    late: None,
-                })
-            }
-            (Self::Submitting { .. }, BatchEvent::NativeCommitted { receipt }) => {
-                Ok(Self::Committed {
-                    receipt: receipt.clone(),
-                })
-            }
-            (
-                Self::Sealed | Self::Submitting { .. } | Self::Committed { .. },
-                BatchEvent::Block { cause },
-            ) => Ok(Self::Blocked {
-                cause: cause.clone(),
-            }),
-            (
-                Self::Committed { receipt: committed },
-                BatchEvent::NativeApplied { receipt, .. }
-                | BatchEvent::NativeStranded { receipt, .. }
-                | BatchEvent::NativeRefused {
-                    receipt: Some(receipt),
-                    ..
-                },
-            ) if !same_delivery(committed, receipt) => Ok(Self::Blocked {
-                cause: other_delivery_cause(committed, receipt),
-            }),
-            (
-                Self::Submitting { .. } | Self::Committed { .. },
-                BatchEvent::NativeApplied {
-                    receipt,
-                    session_id,
-                    input_id,
-                },
-            ) => Ok(Self::Delivered {
-                receipt: receipt.clone(),
-                session_id: session_id.clone(),
-                input_id: input_id.clone(),
-            }),
-            (
-                Self::Submitting { .. } | Self::Committed { .. },
-                BatchEvent::NativeRefused { reason, receipt },
-            ) => Ok(Self::Refused {
-                reason: reason.clone(),
-                receipt: receipt.clone(),
-            }),
-            (
-                Self::Submitting { .. } | Self::Committed { .. },
-                BatchEvent::NativeStranded { receipt, .. },
-            ) => Ok(Self::Stranded {
-                receipt: receipt.clone(),
-            }),
-            _ => refuse(),
-        }
+        Ok(self.decide(event, || Ok(true))?.next)
     }
 }
 
@@ -1709,7 +1611,7 @@ fn same_delivery(committed: &NativeReceipt, receipt: &NativeReceipt) -> bool {
 }
 
 /// Why a committed batch is blocked by a status about another delivery.
-fn other_delivery_cause(committed: &NativeReceipt, receipt: &NativeReceipt) -> String {
+pub(super) fn other_delivery_cause(committed: &NativeReceipt, receipt: &NativeReceipt) -> String {
     format!(
         "the native status names delivery {} ({}), not this batch's committed delivery {} ({})",
         receipt.delivery_id,
@@ -1739,8 +1641,102 @@ pub struct Batch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub successor: Option<BatchId>,
     pub state: BatchState,
+    /// Monotone compare token for this id. Existing batch documents
+    /// migrate to revision zero on first read.
+    #[serde(default)]
+    pub revision: u64,
     pub sealed_at_ms: u64,
     pub updated_at_ms: u64,
+}
+
+/// Optimistic precondition. A repeat submission can advance the
+/// revision while retaining its phase.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BatchVersion {
+    pub phase: BatchStateTag,
+    pub revision: u64,
+}
+
+impl Batch {
+    pub fn version(&self) -> BatchVersion {
+        BatchVersion {
+            phase: self.state.tag(),
+            revision: self.revision,
+        }
+    }
+
+    /// Reject observations that crossed a retry or another writer's settlement.
+    pub fn check_version(&self, expected: BatchVersion) -> Result<()> {
+        if self.version() != expected {
+            return Err(AnnouncementStoreError::BatchMoved {
+                current: self.state.tag(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Prepare a late observation and its timer change as one new version.
+    /// Leave the settlement timestamp and item ownership untouched.
+    pub fn note_late_read(
+        &mut self,
+        expected: BatchVersion,
+        late: Option<LateOutcome>,
+        next_read_at_ms: Option<u64>,
+    ) -> Result<()> {
+        self.check_version(expected)?;
+        if self.state.late().is_some_and(|previous| {
+            previous.is_final() || self.state.late_names_other_delivery(&previous.status)
+        }) {
+            return Err(AnnouncementStoreError::Invalid(
+                "this batch already has a final observation".into(),
+            ));
+        }
+        let next = match late {
+            Some(late) => {
+                if next_read_at_ms.is_some()
+                    && (late.is_final() || self.state.late_names_other_delivery(&late.status))
+                {
+                    return Err(AnnouncementStoreError::Invalid(
+                        "a final observation ends late reads".into(),
+                    ));
+                }
+                Some(self.state.with_late(late)?)
+            }
+            None => {
+                self.state.check_late()?;
+                None
+            }
+        };
+        self.advance_revision()?;
+        if let Some(next) = next {
+            self.state = next;
+        }
+        Ok(())
+    }
+
+    /// Advance once for each accepted command, including same-phase retries.
+    pub fn advance_revision(&mut self) -> Result<()> {
+        self.revision = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| AnnouncementStoreError::Invalid("batch revision exhausted".into()))?;
+        Ok(())
+    }
+}
+
+/// The only follow-up authorized by a committed step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterCommit {
+    Submit,
+    AuditAdmission,
+    Observe,
+}
+
+/// Receipt for the complete batch and item transaction.
+#[derive(Debug)]
+pub struct CommittedBatch {
+    pub batch: Batch,
+    pub after: AfterCommit,
 }
 
 /// A place in the dispatcher's walk over unsettled batches, which runs in

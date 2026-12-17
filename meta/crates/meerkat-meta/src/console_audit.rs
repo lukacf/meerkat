@@ -544,14 +544,23 @@ struct RecordSet {
     /// appends and reads are serialized on it, so a read never sees a
     /// prune half done.
     state: tokio::sync::Mutex<AppendState>,
+    // At most one page can wait in the log. Other writers wait for
+    // capacity or help commit, never discard a row on overflow.
+    submit: tokio::sync::mpsc::Sender<Append>,
 }
 
 impl RecordSet {
     fn new(set: ConsoleAuditSet, limits: ConsoleAuditLimits) -> Self {
+        let (submit, waiting) = tokio::sync::mpsc::channel(ROWS_PER_PAGE as usize);
         Self {
             set,
             limits,
-            state: tokio::sync::Mutex::new(AppendState::default()),
+            submit,
+            state: tokio::sync::Mutex::new(AppendState {
+                next_seq: None,
+                pruned_below: 0,
+                waiting,
+            }),
         }
     }
 
@@ -561,10 +570,14 @@ impl RecordSet {
     }
 }
 
-/// Where a record set stands: the next row's number and the pages it
-/// pruned.
-#[derive(Debug, Default)]
+struct Append {
+    row: ConsoleAuditRow,
+    reply: tokio::sync::oneshot::Sender<Result<ConsoleAuditRow, MetadataStoreError>>,
+}
+
+/// Cursor and pending appends share the set's original serialization lock.
 struct AppendState {
+    waiting: tokio::sync::mpsc::Receiver<Append>,
     /// The next row's number; `None` until it is read from the store.
     next_seq: Option<u64>,
     /// Every page below this one was pruned, or found removed, by this log.
@@ -796,24 +809,81 @@ impl ConsoleAuditLog {
             }
         };
         let records = self.records(set);
-        let mut state = records.state.lock().await;
-        let seq = self.next_seq(records, &mut state).await?;
-        let row = ConsoleAuditRow { seq, at_ms, fields };
+        let (reply, mut answer) = tokio::sync::oneshot::channel();
+        let offer = records.submit.send(Append {
+            row: ConsoleAuditRow {
+                seq: 0,
+                at_ms,
+                fields,
+            },
+            reply,
+        });
+        tokio::pin!(offer);
+        let mut submitted = false;
+        loop {
+            // An idle log writes immediately. During a burst, any caller
+            // can drain the next page, including a caller waiting for a
+            // queue slot. No timer, background worker or abandoned leader.
+            tokio::select! {
+                biased;
+                result = &mut answer => return result.map_err(|_| {
+                    MetadataStoreError::Io("audit page writer stopped".into())
+                })?,
+                queued = &mut offer, if !submitted => {
+                    queued.map_err(|_| MetadataStoreError::Io("audit log closed".into()))?;
+                    submitted = true;
+                }
+                mut state = records.state.lock() => {
+                    let Ok(first) = state.waiting.try_recv() else { continue };
+                    let mut batch = vec![first];
+                    let saved = self.append_page(records, &mut state, &mut batch).await;
+                    for item in batch {
+                        let _ = item.reply.send(saved.clone().map(|()| item.row));
+                    }
+                }
+            }
+        }
+    }
+
+    /// A batch never crosses a page or a record set. Each caller gets
+    /// only its own row and only once the whole page write has succeeded.
+    async fn append_page(
+        &self,
+        records: &RecordSet,
+        state: &mut AppendState,
+        batch: &mut Vec<Append>,
+    ) -> Result<(), MetadataStoreError> {
+        let seq = self.next_seq(records, state).await?;
         let page = page_of(seq);
         let mut rows = self.read_page(records, page).await?;
-        rows.push(row.clone());
+        let room = ROWS_PER_PAGE - (seq - 1) % ROWS_PER_PAGE;
+        while batch.len() < room as usize
+            && let Ok(next) = state.waiting.try_recv()
+        {
+            batch.push(next);
+        }
+        let mut next = seq;
+        let mut last_ms = 0;
+        for item in batch {
+            item.row.seq = next;
+            last_ms = item.row.at_ms;
+            rows.push(item.row.clone());
+            next = next
+                .checked_add(1)
+                .ok_or_else(|| MetadataStoreError::Io("audit sequence exhausted".into()))?;
+        }
+        // A failed or interrupted write may still have reached the store.
+        // Re-read its actual tail before assigning another number.
+        state.next_seq = None;
         self.write_page(records, page, rows).await?;
-        state.next_seq = Some(seq.saturating_add(1));
-        // A full page closes it: the bound is applied once per page.
+        state.next_seq = Some(next);
         if self.prunes
-            && seq % ROWS_PER_PAGE == 0
-            && let Err(error) = self
-                .prune(records, &mut state, page_of(seq.saturating_add(1)), at_ms)
-                .await
+            && page_of(next) != page
+            && let Err(error) = self.prune(records, state, page_of(next), last_ms).await
         {
             tracing::warn!(%error, "the console audit log could not be pruned");
         }
-        Ok(row)
+        Ok(())
     }
 
     /// Remove the oldest whole pages of `records` past its limits' count or
@@ -1462,6 +1532,96 @@ mod tests {
         .expect("the store keeps realm documents")
     }
 
+    #[tokio::test]
+    async fn queued_decisions_share_page_writes_but_each_receive_their_own_audit_row() {
+        use std::sync::atomic::Ordering;
+        let store = Arc::new(test_support::ListingStore::default());
+        let log = listing_log(&store, ConsoleAuditLimits::default());
+        append_rows(&log, ROWS_PER_PAGE - 3, 100).await;
+        let before = store.puts.load(Ordering::SeqCst);
+        let blocked = log.changes.state.lock().await;
+        let mut writes: Vec<_> = (0..17)
+            .map(|n| Box::pin(log.append(entry("meta/gating/decide"), 101 + n)))
+            .collect();
+        tokio::task::yield_now().await;
+        for task in &mut writes {
+            assert!(futures::poll!(task.as_mut()).is_pending());
+        }
+        drop(blocked);
+        let replied = futures::future::try_join_all(writes).await.unwrap();
+        // Three slots in the first page, then fourteen in the next.
+        assert_eq!(store.puts.load(Ordering::SeqCst) - before, 2);
+        for (n, row) in replied.iter().enumerate() {
+            assert_eq!(row.seq, ROWS_PER_PAGE - 2 + n as u64);
+            assert_eq!(row.at_ms, 101 + n as u64);
+        }
+        let reopened = listing_log(&store, ConsoleAuditLimits::default());
+        let page = reopened.page(Some(ROWS_PER_PAGE - 3), 50).await.unwrap();
+        assert_eq!(page.records, replied);
+    }
+
+    #[tokio::test]
+    async fn a_full_audit_queue_backpressures_the_next_writer_without_dropping_its_row() {
+        let store = Arc::new(test_support::ListingStore::default());
+        let log = listing_log(&store, ConsoleAuditLimits::default());
+        let blocked = log.changes.state.lock().await;
+        let mut jobs = Vec::new();
+        for n in 0..(3 * ROWS_PER_PAGE + 7) {
+            tokio::task::yield_now().await;
+            let mut task = Box::pin(log.append(entry("meta/gating/decide"), 100 + n));
+            assert!(futures::poll!(task.as_mut()).is_pending());
+            jobs.push(task);
+        }
+        assert_eq!(blocked.waiting.len(), ROWS_PER_PAGE as usize);
+        drop(blocked);
+        let completed =
+            tokio::time::timeout(Duration::from_secs(10), futures::future::try_join_all(jobs))
+                .await
+                .unwrap()
+                .unwrap();
+        for (i, row) in completed.iter().enumerate() {
+            assert_eq!(row.at_ms, 100 + i as u64);
+        }
+        let page = log.page(None, 500).await.unwrap();
+        assert_eq!(page.records.len(), completed.len());
+        for (i, row) in page.records.iter().enumerate() {
+            assert_eq!(row.seq, 1 + i as u64);
+        }
+        let mut ordered = completed;
+        ordered.sort_unstable_by_key(|row| row.seq);
+        assert_eq!(page.records, ordered);
+    }
+
+    #[tokio::test]
+    async fn an_uncertain_audit_batch_is_never_reported_as_saved_or_numbered_twice() {
+        use std::sync::atomic::Ordering;
+        let store = Arc::new(test_support::ListingStore::default());
+        let log = listing_log(&store, ConsoleAuditLimits::default());
+        let blocked = log.changes.state.lock().await;
+        let first = log.append(entry("meta/gating/decide"), 101);
+        let second = log.append(entry("meta/gating/decide"), 102);
+        tokio::pin!(first, second);
+        assert!(futures::poll!(first.as_mut()).is_pending());
+        assert!(futures::poll!(second.as_mut()).is_pending());
+        // Tool calls have a separate queue and sequence.
+        let tool = log
+            .append_in(ConsoleAuditSet::ToolCalls, entry("tool"), 103)
+            .await
+            .unwrap();
+        assert_eq!(tool.seq, 1);
+        store.lose_next_receipt.store(true, Ordering::SeqCst);
+        drop(blocked);
+        let (a, b) = tokio::join!(first, second);
+        assert!(a.is_err() && b.is_err());
+        let next = log.append(entry("meta/gating/decide"), 104).await.unwrap();
+        assert_eq!(next.seq, 3);
+        let page = log.page(None, 10).await.unwrap();
+        assert_eq!(
+            page.records.iter().map(|r| r.at_ms).collect::<Vec<_>>(),
+            [101, 102, 104]
+        );
+    }
+
     /// The age bound keeps pruning on a store that still lists the pages it
     /// removed, as a host store realm does in the process that removed them.
     #[tokio::test]
@@ -1660,6 +1820,8 @@ pub(crate) mod test_support {
         listed: Mutex<BTreeSet<String>>,
         removals: Mutex<BTreeMap<String, usize>>,
         write_delay: Option<Duration>,
+        pub(super) puts: std::sync::atomic::AtomicUsize,
+        pub(super) lose_next_receipt: std::sync::atomic::AtomicBool,
     }
 
     impl ListingStore {
@@ -1822,6 +1984,7 @@ pub(crate) mod test_support {
                 .unwrap_or_else(PoisonError::into_inner);
             match document {
                 Some(document) => {
+                    self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     documents.insert(key.to_string(), document.to_string());
                     self.listed
                         .lock()
@@ -1837,6 +2000,12 @@ pub(crate) mod test_support {
                         .entry(key.to_string())
                         .or_default() += 1;
                 }
+            }
+            if self
+                .lose_next_receipt
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(MetadataStoreError::Io("test: no receipt".into()));
             }
             Ok(())
         }

@@ -13,7 +13,7 @@ selected game. Check your data sharing rules before using this example.
 
 ## Open the studio
 
-Use the [local operator](../../../../../connect/crates/meerkat-connect/examples/portable_team/README.md)
+Use the [`meerkat-colony` host](../../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#build-the-local-host)
 and the [Forge development environment](../../../DEVELOPMENT.md) on Unix.
 From `meta/installer`, inspect the [Blueprint](blueprint.json), then export it.
 
@@ -23,7 +23,7 @@ mkdir -m 700 "$HOME/arcade-reports"
 reports=$(cd "$HOME/arcade-reports" && pwd -P)
 python -m launchkit.portable_distribution export "$studio/blueprint.json" live.team.json
 printf '%s\n' "$reports/usage.json"
-portable_team open live.team.json
+meerkat-colony open live.team.json
 ```
 
 1. Confirm the exported team's review line. For this version the line is

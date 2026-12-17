@@ -1,6 +1,6 @@
 """Compare two private games in Chromium and revise the older one.
 
-Run python3 -B replay_acceptance.py PATH_TO_PORTABLE_TEAM on a disposable
+Run python3 -B replay_acceptance.py PATH_TO_MEERKAT_COLONY on a disposable
 Linux host with the browser prerequisites in README.md. Set
 CONNECT_GUIDED_INTERVIEW=1 to start with the Forge interview.
 """
@@ -236,7 +236,7 @@ def exercise(binary, root, server):
 
 if __name__ == "__main__":
     if not __debug__ or len(sys.argv) != 2:
-        raise SystemExit("Run python3 -B replay_acceptance.py PATH_TO_PORTABLE_TEAM without -O.")
+        raise SystemExit("Run python3 -B replay_acceptance.py PATH_TO_MEERKAT_COLONY without -O.")
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), Provider) as server:
         worker = threading.Thread(target=server.serve_forever)

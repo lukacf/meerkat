@@ -217,7 +217,8 @@ mod tests {
 
     const TEAM: &[u8] = include_bytes!("../../tests/fixtures/portable/team.json");
     const PROJECT: &str = "launch-brief";
-    const DEST: &[u8] = include_bytes!("launch-brief.destination.json");
+    const DEST: &[u8] =
+        include_bytes!("../../examples/portable_team/launch-brief.destination.json");
 
     #[test]
     fn a_destination_must_assign_each_read_to_one_source() {
@@ -240,8 +241,10 @@ mod tests {
             wrong["http_reads"][0][key] = value;
             assert!(check(&wrong).is_err(), "{key}");
         }
-        let mut duplicate: Value =
-            serde_json::from_slice(include_bytes!("launch-brief.snapshots.json")).unwrap();
+        let mut duplicate: Value = serde_json::from_slice(include_bytes!(
+            "../../examples/portable_team/launch-brief.snapshots.json"
+        ))
+        .unwrap();
         duplicate["snapshots"][1]["tool"] = json!("other_decision");
         duplicate["http_reads"] = doc["http_reads"].clone();
         assert!(check(&duplicate).is_err());
@@ -260,9 +263,11 @@ mod tests {
     #[test]
     fn hosted_selection_requires_one_reviewed_endpoint_and_exact_public_arguments() {
         let team = PortableTeam::parse(PROJECT, TEAM).unwrap();
-        let base = include_bytes!("launch-brief.discovery.json");
-        let file: Value =
-            serde_json::from_slice(include_bytes!("launch-brief.github.json")).unwrap();
+        let base = include_bytes!("../../examples/portable_team/launch-brief.discovery.json");
+        let file: Value = serde_json::from_slice(include_bytes!(
+            "../../examples/portable_team/launch-brief.github.json"
+        ))
+        .unwrap();
         let check = |extra: &Value| {
             catalog_with_additions(&team, Some(base), &[serde_json::to_vec(extra).unwrap()])
         };
@@ -300,8 +305,10 @@ mod tests {
     #[test]
     fn discovery_members_must_be_declared_and_have_optional_reads() {
         let team = || PortableTeam::parse(PROJECT, TEAM).unwrap();
-        let mut base: Value =
-            serde_json::from_slice(include_bytes!("launch-brief.discovery.json")).unwrap();
+        let mut base: Value = serde_json::from_slice(include_bytes!(
+            "../../examples/portable_team/launch-brief.discovery.json"
+        ))
+        .unwrap();
         let load = |doc: &Value| catalog(&team(), Some(&serde_json::to_vec(doc).unwrap()));
         base["hosted_discovery"] = json!(["researcher:main", "researcher:main"]);
         assert!(load(&base).is_err());
@@ -379,21 +386,21 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "Run after building the portable_team example. Requires Python 3 and Linux."]
+    #[ignore = "Run after building meerkat-colony. Requires Python 3 and Linux."]
     async fn http_operator_processes() {
         operator_processes("http_acceptance.py", 2).await;
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "Run after building the portable_team example. Requires Python 3 and Linux."]
+    #[ignore = "Run after building meerkat-colony. Requires Python 3 and Linux."]
     async fn startup_http_operator_processes() {
         operator_processes("startup_acceptance.py", 1).await;
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore = "Requires the built portable_team example, Python 3 and Linux."]
+    #[ignore = "Requires the built meerkat-colony binary, Python 3 and Linux."]
     async fn connect_http_operator_processes() {
         operator_processes("connect_acceptance.py", 1).await;
     }
@@ -403,10 +410,14 @@ mod tests {
         let peer = McpOAuthFixture::spawn().await.unwrap();
         let binary = std::env::current_exe()
             .unwrap()
-            .with_file_name("portable_team");
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("meerkat-colony");
         assert!(
             binary.is_file(),
-            "Build the example before running the operator exercise"
+            "Build meerkat-colony before running the operator exercise"
         );
         let output = std::process::Command::new("python3")
             .arg("-B")

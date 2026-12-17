@@ -236,7 +236,7 @@ The connected-read fixtures use loopback and a local Python interpreter.
 ./scripts/repo-cargo test --locked -p meerkat-connect --no-default-features \
   --features mcp-host --test connected_read
 ./scripts/repo-cargo test --locked -p meerkat-connect --no-default-features \
-  --features meta-host --example portable_team
+  --features colony-host --bin meerkat-colony
 ```
 
 ### Resolve a team’s service requirements
@@ -323,9 +323,18 @@ both records and checks that a restart cannot grant optional access.
 
 ### Run a portable team on Meta
 
-The [local operator example](examples/portable_team/README.md) runs a Forge
-export with no custom Rust code. Use `--interactive` for chat and operator
-review, or drive Meta’s native JSON-RPC over trusted local stdio.
+The optional [`meerkat-colony` host](examples/portable_team/README.md) runs
+a Forge export with no custom Rust code. Build it from the workspace root
+with `colony-host`, which includes `meta-host`. This build needs no
+development dependencies. No release binary is published.
+
+```sh
+./scripts/repo-cargo build --locked -p meerkat-connect --no-default-features \
+  --features colony-host --bin meerkat-colony
+```
+
+Use `--interactive` for chat and operator review, or drive Meta’s native
+JSON-RPC over trusted local stdio.
 
 For repeat deployments, `portable::destination::StartupCatalog` can
 [suggest exact live reads](examples/portable_team/README.md#reuse-live-reads-during-setup)
@@ -376,7 +385,7 @@ requires checking the native ledger before retrying. Pass that ID and the
 targets and native state. See the [two-member run](tests/portable_http/flow.rs)
 or [try it locally](examples/portable_team/README.md#run-a-two-member-briefing).
 The host needs no Forge process or independent workflow scheduler.
-The interactive example can [run a reviewed workflow daily](examples/portable_team/README.md#set-a-daily-time).
+The interactive host can [run a reviewed workflow daily](examples/portable_team/README.md#set-a-daily-time).
 Core owns the calendar. Each occurrence uses its delivery key to start
 one Meta run with the reviewed role targets. The operator approves the
 schedule separately from any release. The [studio example](examples/portable_team/README.md#review-a-game-build-locally)
@@ -478,7 +487,7 @@ Supply the three digests from independent review. Use a private
 the resolver factory receives `None` for preflight. It receives the
 canonical generation directory only after Meta acquires the claim.
 Use the same host realm in both cases. Keep the live account service for
-operator actions. The [operator](examples/portable_team/main.rs) shows
+operator actions. The [host implementation](src/colony/main.rs) shows
 how to connect it. Preserve the prepared builder's storage and session
 hooks. Build it once, and wait for a clean shutdown before restarting.
 
@@ -518,7 +527,7 @@ for them in a reply. They have no tool or grant target. Required reads
 still have to resolve. Prepare the original team again with the added
 adapters. For a persistent team, compare the proposed `prepared.definition`
 to the current definition and use Meta's native declaration procedure.
-The [operator example](examples/portable_team/README.md#add-a-read-after-the-team-asks-for-it)
+The [local host](examples/portable_team/README.md#add-a-read-after-the-team-asks-for-it)
 shows how to keep earlier bindings stable while adding a scope.
 
 A custom host installing `ReadPlanHook` directly must declare the gate on
@@ -552,7 +561,7 @@ can ask an operator to review a build. No write enters the session read
 plan. Check the proposals before accepting a team. If you support them,
 bind each review to the original member session, tracked turn, exact
 destination and immutable artifact. Meta owns the approval decision.
-The [operator example](examples/portable_team/README.md#review-a-game-build-locally)
+The [local host](examples/portable_team/README.md#review-a-game-build-locally)
 stores the decision before writing one private HTML file. A raw JSON-RPC
 session does not implement this delivery step.
 
@@ -562,7 +571,7 @@ A Rust host can bind a `may_request` row to a dedicated HTTP MCP server
 using `with_http_read`. For a `needs` row, use `with_startup_http_read`
 only after independently authorizing that binding and checking readiness.
 Neither API can consume the other kind of declaration.
-The [operator example](examples/portable_team/README.md#use-a-document-from-an-http-service)
+The [local host](examples/portable_team/README.md#use-a-document-from-an-http-service)
 can load a reviewed HTTP destination and handle sign-in. The
 [HTTP integration test](tests/portable_http.rs) shows the
 same Forge declaration running with a local history and a remote document.

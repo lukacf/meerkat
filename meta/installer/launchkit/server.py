@@ -122,7 +122,8 @@ provider_settings = ProviderSettings(STUDIO_ROOT)
 architect = ArchitectService(STUDIO_ROOT)
 architect.provider_settings = provider_settings
 projects = ProjectStore(STUDIO_ROOT)
-guide = GuideService(GuideStore(STUDIO_ROOT), architect, organization=load_organization_plugin())
+guide = GuideService(GuideStore(STUDIO_ROOT), architect, organization=load_organization_plugin(),
+                     local_colony_available=lambda: getattr(app.state, "local_team_terminal", None) is not None)
 toolkit_saved_requests = ToolkitSavedRequests(STUDIO_ROOT / 'toolkit-saved-requests')
 
 
@@ -1938,22 +1939,29 @@ async def open_local_team(identity: str, request: Request):
 @app.post("/api/blueprint/validate")
 async def validate_blueprint(value: dict):
     from .compiler import package_preview
-    from .portable_team import export_team
+    from .portable_team import UnsupportedTeam, export_team
     spec = blueprint_or_error(value)
     try:
         preview = await asyncio.to_thread(package_preview, spec)
         # The portable definition and the installer have independent eligibility.
         # Keep the additional bytes in this review, outside the ZIP and Guide.
+        local = getattr(app.state, "local_team_terminal", None) is not None
         try:
             team = await asyncio.to_thread(export_team, spec)
+        except UnsupportedTeam as error:
+            if local:
+                preview["local_team_unavailable"] = str(error)
+            return preview
         except ValueError:
             return preview
         preview["portable_team"] = team.decode("utf-8")
         preview["portable_team_sha256"] = hashlib.sha256(team).hexdigest()
-        if getattr(app.state, "local_team_terminal", None) is not None:
+        if local:
             from .local_team import MAX_TEAM_BYTES
             if len(team) <= MAX_TEAM_BYTES:
                 preview["local_team_terminal"] = True
+            else:
+                preview["local_team_unavailable"] = "This team exceeds the terminal review limit. Use the file handoff."
         return preview
     except ValueError as error:
         raise HTTPException(422, str(error)) from None

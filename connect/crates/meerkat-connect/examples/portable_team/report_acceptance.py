@@ -1,4 +1,4 @@
-"""Run python3 -B report_acceptance.py PATH_TO_PORTABLE_TEAM on Unix.
+"""Run python3 -B report_acceptance.py PATH_TO_MEERKAT_COLONY on Unix.
 
 Drive the real studio workflow with a loopback model and a private popularity
 report. Only the local publisher replaces the report, never the agent.
@@ -141,7 +141,7 @@ def exercise(binary, root, server):
 
 if __name__ == "__main__":
     if not __debug__ or os.name != "posix" or len(sys.argv) != 2:
-        raise SystemExit("Run python3 -B report_acceptance.py PATH_TO_PORTABLE_TEAM on Unix without -O.")
+        raise SystemExit("Run python3 -B report_acceptance.py PATH_TO_MEERKAT_COLONY on Unix without -O.")
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), Provider) as server:
         worker = threading.Thread(target=server.serve_forever)

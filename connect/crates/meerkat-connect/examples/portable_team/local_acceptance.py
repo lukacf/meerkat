@@ -48,6 +48,9 @@ def open_from_browser(binary, root, node, server, daily, start, *, studio=False)
         env["CHROME_EXECUTABLE"] = os.environ["CHROME_EXECUTABLE"]
     if studio:
         env["CONNECT_LOCAL_STUDIO"] = "1"
+    if os.getenv("CONNECT_GUIDE_GATEWAY"):
+        env["CONNECT_GUIDE_GATEWAY"] = str(Path(os.environ["CONNECT_GUIDE_GATEWAY"]).resolve(strict=True))
+        env["CONNECT_GUIDE_REVISION"] = os.environ["CONNECT_GUIDE_REVISION"]
     if daily:
         env["CONNECT_DAILY_START"] = start
     schedules = []
@@ -102,6 +105,9 @@ def open_from_browser(binary, root, node, server, daily, start, *, studio=False)
                 child.stdin.flush()
             tail, _ = child.communicate(timeout=60 if closing else 30)
             assert child.returncode == 0 and b"operator exited with status 0" in tail, tail
+            if "CONNECT_GUIDE_GATEWAY" in env:
+                assert b"Native Guide completed" in tail, tail
+                print(f"Native Guide completed {7 if studio else 2} browser turns through the selected RPC gateway.")
             if closing:
                 assert b"Background team ready." in tail, tail
         finally:
@@ -150,7 +156,10 @@ def verify(binary, root, node, server):
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run without -O to enable acceptance assertions.")
-    if len(sys.argv) == 4:
+    if len(sys.argv) == 4 and os.getenv("CONNECT_GUIDE_GATEWAY"):
+        from native_guide import interview
+        interview(Path(sys.argv[2]), sys.argv[3], Path(sys.argv[1]))
+    elif len(sys.argv) == 4:
         asyncio.run(exercise(Path(sys.argv[2]), sys.argv[3], os.getenv("CONNECT_LOCAL_STUDIO") == "1",
                              Path(sys.argv[1]),
                              daily_start=os.getenv("CONNECT_DAILY_START", "")))
@@ -165,4 +174,4 @@ if __name__ == "__main__":
                 fixture.shutdown()
                 worker.join()
     else:
-        raise SystemExit("Usage: local_acceptance.py PATH_TO_PORTABLE_TEAM")
+        raise SystemExit("Usage: local_acceptance.py PATH_TO_MEERKAT_COLONY")

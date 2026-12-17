@@ -11,7 +11,7 @@ import stat
 import sys
 
 from .. import FORGE_ROOT, cli_pairing, port_number
-from ..client import GUIDE_RUNTIME_UNREPORTED, PAIR_RUNTIMES, pairing_report, runtime_text
+from ..client import default_port, GUIDE_RUNTIME_UNREPORTED, PAIR_RUNTIMES, pairing_report, runtime_text
 from ..errors import CliError, step
 
 # Provider credentials a caller's shell may hold. serve forwards none of them
@@ -60,6 +60,15 @@ def provider_needs(server_url):
 def register(commands, command_parser):
     serve = command_parser(commands, "serve", "Run Forge's launcher (start.sh) in this terminal.")
     serve.add_argument("--port", type=port_number, help="port for Forge (sets META_FORGE_PORT)")
+    serve.add_argument("--colony", action="store_true",
+                       help="build the Guide and local colony host together from this Meerkat checkout "
+                            "and offer colony setup in the browser")
+    serve.add_argument("--colony-config", metavar="FILE",
+                       help="use this local model configuration for the deployed colony only")
+    serve.add_argument("--find-reads", metavar="MODEL",
+                       help="with --colony, offer Connect research using this model after terminal review")
+    serve.add_argument("--web-search", action="store_true",
+                       help="allow web search for a confirmed --find-reads request")
     serve.add_argument("--prepare-only", action="store_true",
                        help="prepare Forge's environment without starting it (start.sh --prepare-only)")
     serve.add_argument("--inherit-provider-env", action="store_true",
@@ -89,6 +98,16 @@ async def serve_command(context):
     if context.output.mode != "text":
         raise CliError("usage", "serve runs Forge's launcher in this terminal; it has no JSON output.",
                        next=[step("meta-forge serve", "Run it without --json in its own terminal.")])
+    if args.colony_config is not None and (not args.colony or not args.colony_config):
+        raise CliError("usage", "Use --colony-config FILE with --colony.")
+    if (args.find_reads is not None or args.web_search) and not args.colony:
+        raise CliError("usage", "Use --colony for local Connect research.")
+    if args.web_search and not args.find_reads:
+        raise CliError("usage", "Use --web-search with --find-reads MODEL.")
+    if args.find_reads is not None:
+        from ...local_team import valid_model_id
+        if not valid_model_id(args.find_reads):
+            raise CliError("usage", "Use one visible model ID without whitespace, up to 256 UTF-8 bytes.")
     launcher = FORGE_ROOT / "start.sh"
     if not launcher.is_file():
         raise CliError("prerequisite_unavailable", f"{launcher} is missing. Unpack a complete Forge package.",
@@ -103,6 +122,20 @@ async def serve_command(context):
     if withheld and not args.inherit_provider_env:
         context.output.note("Not forwarding " + ", ".join(withheld) + " from this shell to Forge. Forge uses the "
                             "keys saved in its Guide settings; add --inherit-provider-env to forward them.")
+    if args.colony:
+        argv = [sys.executable, "-B", "-I", "-m", "launchkit.source_colony",
+                "--port", str(default_port(environment))]
+        if args.prepare_only:
+            argv.append("--prepare-only")
+        if args.colony_config:
+            argv.extend(["--colony-config", os.path.abspath(os.path.expanduser(args.colony_config))])
+        if args.find_reads:
+            argv.extend(["--find-reads", args.find_reads])
+        if args.web_search:
+            argv.append("--web-search")
+        context.output.finished = True
+        context.executor(sys.executable, argv, environment)
+        return 0
     bash = shutil.which("bash", path=environment.get("PATH")) or "/bin/bash"
     argv = [bash, str(launcher), *(["--prepare-only"] if args.prepare_only else [])]
     context.output.finished = True

@@ -137,6 +137,6 @@ def exercise(operator, root):
 
 if __name__ == "__main__":
     if not __debug__ or len(sys.argv) != 2:
-        raise SystemExit("Usage: python -B local_terminal_acceptance.py PATH_TO_PORTABLE_TEAM")
+        raise SystemExit("Usage: python -B local_terminal_acceptance.py PATH_TO_MEERKAT_COLONY")
     with tempfile.TemporaryDirectory() as tmp:
         exercise(Path(sys.argv[1]).resolve(), Path(tmp).resolve())

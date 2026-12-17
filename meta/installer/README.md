@@ -16,6 +16,31 @@ that runtime with identity, policy and Console. Forge guides design, authoring
 and packaging. See the [Meta/MobKit documentation](https://docs.rkat.ai/mobkit/introduction)
 for the application layer and its relationship to Core.
 
+## Start a local colony from source
+
+On a private Linux or macOS computer with a trusted Meerkat checkout,
+Python 3.11+, Node 20+, npm and the workspace Rust toolchain, run this
+from the repository root.
+
+```sh
+./meta/installer/meta-forge serve --colony
+```
+
+Open the printed address, choose a Guide provider and describe the job.
+For example, ask for a producer who makes a new private web game each day
+and a second agent who checks it. Tell the Guide you want the team to
+run on this computer. Review the plan, choose **Use this plan**, then
+**Set up this colony**. The terminal is where you approve starting the
+team, connecting its tools and scheduling work. Use `/flows` to see what
+you can run. The [local walkthrough](examples/capability-requirements/distribution.md#open-on-this-computer)
+explains model access, Connect discovery and how to keep the team running
+after closing Forge.
+
+The first run builds both executables locally and can take several minutes.
+This source option supports fixed teams, scoped reads and separately
+reviewed private HTML deliveries. It does not install a packaged application
+or publish a site.
+
 ### Options for source hosts
 
 - [Open a reviewed team on this computer](examples/capability-requirements/distribution.md#open-on-this-computer)
@@ -135,9 +160,13 @@ describes the commands, the JSON output and the exit codes.
 
 ### Maintainer preparation
 
-The Meta 0.9 source launcher stops before dependency preparation when the
-complete product manifest is absent. Installing a Python SDK or running a
-frontend build does not supply its original runtime selection.
+For the local colony launcher, run `./meta-forge serve --colony --prepare-only`
+from this folder to build and verify both executables without starting a
+team. If a previous Python or frontend setup was interrupted, run
+`bash start.sh --prepare-only` here before retrying. Commit any local
+Core and Meta runtime edits first so the Guide can identify its revision.
+
+For a distributable archive, prepare a complete product manifest.
 [The product packager](launchkit/product_distribution.py) assembles the exact
 Meta/Toolkit wheels, selected Connect product, the Guide's own gateway and
 client wheel (the published artifacts of the workspace's Meta release) and

@@ -47,6 +47,8 @@ const { GuidedSetup } = await import(pathToFileURL(modulePath).href);
 
 async function manualExportRecovery(kind, scenario = null) {
   const portable = kind === 'portable';
+  const unsupportedColony = scenario === 'terminal-unsupported';
+  const plainColony = scenario === 'terminal-plain' || unsupportedColony;
   const terminal = scenario?.startsWith('terminal');
   const offers = [];
   const checkedApplication = kind === 'checked-application' || portable;
@@ -91,6 +93,11 @@ async function manualExportRecovery(kind, scenario = null) {
   }
   const need = { role: 'service_connector', operation: 'issues.read', effect: 'read', resource: 'studio-ideas', purpose: 'game-design' };
   if (scenario) selectedPlan.requirements = { 'lead:main': { needs: [need] } };
+  if (plainColony) {
+    delete selectedPlan.requirements;
+    delete a.package_availability;
+    if (unsupportedColony) selectedPlan.agent_classes[0].tools.read_only = false;
+  }
   const publication = ['publication', 'omitted-publication', 'reassigned-publication'].includes(scenario) &&
     { role: 'service_connector', operation: 'build.publish',
     effect: 'write', review: 'operator', resource: 'daily-build', purpose: 'studio-preview' };
@@ -116,7 +123,7 @@ async function manualExportRecovery(kind, scenario = null) {
     validation.package_availability = { available: false, reason: 'This host cannot package the requested operations.' };
     validation.resolved = { requirements: { schema_version: 1,
       project: scenario === 'wrong-project' ? b.blueprint.project.slug : selectedPlan.project.slug,
-      needs: scenario === 'empty' ? [] : [{ member: 'lead:main', ...need }], may_request: [] } };
+      needs: scenario === 'empty' || plainColony ? [] : [{ member: 'lead:main', ...need }], may_request: [] } };
   }
   if (publication && scenario !== 'omitted-publication') {
     const member = scenario === 'reassigned-publication' ? 'lead:main' : 'editor:main';
@@ -131,7 +138,11 @@ async function manualExportRecovery(kind, scenario = null) {
     validation.portable_team_sha256 = scenario === 'bad-digest' ? '0'.repeat(64)
       : createHash('sha256').update(validation.portable_team).digest('hex');
   }
-  if (terminal || serviceHold) validation.local_team_terminal = true;
+  if (unsupportedColony) {
+    delete validation.portable_team;
+    delete validation.portable_team_sha256;
+    validation.local_team_unavailable = 'Every member without a build.publish request must declare read_only.';
+  } else if (terminal || serviceHold) validation.local_team_terminal = true;
   if (scenario === 'valid') validation.local_team_terminal = 'true';
   const finalContent = checkedApplication ? 'exact checked Workshop A package' : 'exact Workshop A native package';
   const noteA = '  Ask about the next workshop step.\nKeep my exact context \u00e5\u{1f9ed}.  ';
@@ -142,6 +153,11 @@ async function manualExportRecovery(kind, scenario = null) {
   const storage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value),
     removeItem: key => values.delete(key), key: index => [...values.keys()][index] ?? null, get length() { return values.size; } };
   const dom = new JSDOM('<div id="root"></div>', { url: 'http://offline.test/', pretendToBeVisual: true });
+  if (plainColony) {
+    // JSDOM has no modal dialog methods. Chromium covers the native modal.
+    dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+    dom.window.HTMLDialogElement.prototype.close = function () { this.open = false; };
+  }
   const document = dom.window.document, calls = [], downloads = [], urls = new Map(), revoked = new Set();
   const deadlines = new Map(), held = [];
   const realSetTimeout = globalThis.setTimeout, realClearTimeout = globalThis.clearTimeout;
@@ -203,7 +219,7 @@ async function manualExportRecovery(kind, scenario = null) {
       else {
         for (const owner of [a, b]) {
           const base = `/api/guide/${owner.id}`;
-          if (url === `${base}/implementation`) result = serviceHold ? null : build(owner);
+          if (url === `${base}/implementation`) result = serviceHold || plainColony ? null : build(owner);
           else if (url.startsWith(`${base}/implementation/timeline?`)) result = { build_id: build(owner).build_id, frames: [], next_cursor: null, has_more: false };
           else if (url.startsWith(`${base}/timeline?`)) result = { available: true, frames: [], bindings: [], next_cursor: null, latest_cursor: null, exhausted: true };
           else if (url === `${base}/gcp-deployment`) result = null;
@@ -256,8 +272,29 @@ async function manualExportRecovery(kind, scenario = null) {
     const { createRoot } = require('react-dom/client');
     root = createRoot(document.getElementById('root'));
     await act(async () => { root.render(React.createElement(GuidedSetup, { active: true, bp: null, Icon: () => null,
-      onBlueprint() {}, onSave() {}, config: { architect: { available: true, status: 'ready' } } })); await settle(); });
+      onBlueprint() {}, onSave() {}, config: { local_team_terminal: plainColony, architect: { available: true, status: 'ready' } } })); await settle(); });
     await act(settle);
+    if (plainColony) {
+      const button = named('Set up this colony');
+      assert.equal(button.disabled, false);
+      await click(button);
+      await observeRead(0);
+      await finish(held[0]);
+      if (unsupportedColony) {
+        await act(settle);
+        assert.match(document.querySelector('.setup-error')?.textContent || '', /must declare read_only/);
+        assert.equal(document.querySelector('dialog') === null, true);
+        assert.equal(offers.length, 0);
+        assert.equal(downloads.length, 0);
+        return;
+      }
+      for (let tries = 0; tries < 30 && !document.querySelector('dialog'); tries++) await act(settle);
+      assert.ok(document.querySelector('dialog[aria-label="Set up this colony"]'));
+      assert.ok(named('Open on this computer'));
+      assert.equal(offers.length, 0);
+      assert.equal(downloads.length, 0);
+      return;
+    }
     if (scenario) {
       const container = serviceHold
         ? [...document.querySelectorAll('[aria-label="Application build"] .implementation-warning')]
@@ -516,6 +553,8 @@ async function manualExportRecovery(kind, scenario = null) {
 test('manual checked-application export recovers a held ZIP body without losing the guide draft or downloading a departed owner',
   () => manualExportRecovery('checked-application'));
 for (const [scenario, outcome] of [
+  ['terminal-unsupported', 'shows the compiler reason when a local team cannot run'],
+  ['terminal-plain', 'offers local setup even without a missing tool or a pending package'],
   ['terminal', 'sends one explicit saved version and digest to the terminal, with retry after refusal'],
   ['terminal-daily', 'sends an optional daily workflow start for terminal review without changing the file'],
   ['terminal-no-flow', 'offers no daily start for a team without workflows'],

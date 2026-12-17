@@ -10,6 +10,7 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import shlex
 import signal
 import sys
 from threading import Lock
@@ -17,6 +18,7 @@ from threading import Lock
 from fastapi import HTTPException, Request
 
 from .blueprint import ID, parse_blueprint_json
+from .meta_host_startup import ExactFile
 from .portable_team import export_team
 from .projects import DraftConflict
 
@@ -196,7 +198,7 @@ async def _stop_operator(process: asyncio.subprocess.Process):
     await process.wait()
 
 
-async def operate(terminal: Terminal, root: Path, operator: Path, config: Path | None,
+async def operate(terminal: Terminal, root: Path, operator: Path | ExactFile, config: Path | None,
                   read_catalog: tuple[Path, str] | None = None, playtest_runner: Path | None = None,
                   find_reads: str | None = None, web_search: bool = False):
     """Only the local process owner supplies the executable, settings and terminal."""
@@ -204,7 +206,12 @@ async def operate(terminal: Terminal, root: Path, operator: Path, config: Path |
         team = await terminal.take()
         try:
             path = await asyncio.to_thread(retained_file, root, team)
-            args = [operator, "open", path, "--review-local", team.project, team.digest]
+            if isinstance(operator, ExactFile):
+                await asyncio.to_thread(operator.verify, executable=True)
+                executable = operator.path
+            else:
+                executable = operator
+            args = [executable, "open", path, "--review-local", team.project, team.digest]
             if config is not None:
                 args.extend(["--meerkat-config", config])
             if read_catalog is not None:
@@ -226,8 +233,9 @@ async def operate(terminal: Terminal, root: Path, operator: Path, config: Path |
                 raise
             print(f"Team operator exited with status {code}. Choose Review team JSON in Forge to open again.", flush=True)
             if code:
-                print("If you added reads after startup, reopen the team file directly with portable_team open "
-                      "and the original --add-reads and --add-reads-sha256 pairs.", flush=True)
+                print("To retry independently of Forge, use this command with your original reviewed settings "
+                      "and any external --add-reads and --add-reads-sha256 pairs.", flush=True)
+                print(shlex.join([str(executable), "open", str(path)]), flush=True)
         except (OSError, ValueError) as error:
             print(f"Could not open the local team. Check the selected operator and private team directory. {error!r}",
                   file=sys.stderr, flush=True)
@@ -235,7 +243,7 @@ async def operate(terminal: Terminal, root: Path, operator: Path, config: Path |
             terminal.finish(team)
 
 
-async def serve(operator: Path, config: Path | None, port: int, read_catalog: tuple[Path, str] | None = None,
+async def serve(operator: Path | ExactFile, config: Path | None, port: int, read_catalog: tuple[Path, str] | None = None,
                 playtest_runner: Path | None = None, find_reads: str | None = None, web_search: bool = False):
     import uvicorn
     from .server import STUDIO_ROOT, app
@@ -263,9 +271,14 @@ async def serve(operator: Path, config: Path | None, port: int, read_catalog: tu
             pass
 
 
+def valid_model_id(value: str) -> bool:
+    return (bool(value) and not value.startswith("-") and value.isprintable()
+            and not any(char.isspace() for char in value) and len(value.encode("utf-8")) <= 256)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--operator", type=Path, required=True, help="Trusted portable_team executable.")
+    parser.add_argument("--operator", type=Path, required=True, help="Trusted meerkat-colony executable.")
     parser.add_argument("--meerkat-config", type=Path, help="Local model settings for the team operator.")
     parser.add_argument("--read-catalog", nargs=2, action="append", metavar=("FILE", "SHA256"),
                         help="Local read catalog and its SHA-256. The operator verifies it for new deployments.")
@@ -284,7 +297,7 @@ def main():
     operator = args.operator.resolve()
     config = args.meerkat_config.resolve() if args.meerkat_config else None
     if not operator.is_file() or not os.access(operator, os.X_OK):
-        parser.error("Choose an executable portable_team file.")
+        parser.error("Choose an executable meerkat-colony file.")
     if config is not None and not config.is_file():
         parser.error("Choose a local model configuration file.")
     read_catalog = None
@@ -319,8 +332,7 @@ def main():
         if len(args.find_reads) != 1:
             parser.error("Supply only one --find-reads MODEL.")
         find_reads = args.find_reads[0]
-        if (not find_reads or find_reads.startswith("-") or not find_reads.isprintable()
-                or any(char.isspace() for char in find_reads) or len(find_reads.encode("utf-8")) > 256):
+        if not valid_model_id(find_reads):
             parser.error("Use one visible model ID without whitespace, up to 256 UTF-8 bytes.")
     if args.web_search > 1:
         parser.error("Supply --web-search only once.")

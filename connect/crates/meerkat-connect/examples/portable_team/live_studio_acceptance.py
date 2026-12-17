@@ -1,4 +1,4 @@
-"""Run with Forge's Python and the compiled portable_team host on Unix."""
+"""Run with Forge's Python and the compiled meerkat-colony host on Unix."""
 import hashlib
 import http.server
 import json
@@ -207,7 +207,7 @@ def exercise(binary, root, model):
 
 if __name__ == "__main__":
     if not __debug__ or os.name != "posix" or len(sys.argv) != 2:
-        raise SystemExit("Run with Forge Python -B live_studio_acceptance.py PATH_TO_PORTABLE_TEAM on Unix.")
+        raise SystemExit("Run with Forge Python -B live_studio_acceptance.py PATH_TO_MEERKAT_COLONY on Unix.")
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), Provider) as server:
         worker = threading.Thread(target=server.serve_forever)

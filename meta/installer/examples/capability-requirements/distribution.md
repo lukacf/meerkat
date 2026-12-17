@@ -24,21 +24,32 @@ with different read permissions.
 
 ## Open on this computer
 
-This opt-in source launcher lets you go from a saved design to a running
-team without downloading JSON or pasting a digest. Use an interactive
-terminal on Mac or Linux. Prepare the [Forge source environment](../../DEVELOPMENT.md),
-including the built web application and a working Guide provider. From
-the Meerkat workspace root build the host, then supply its executable path.
+From a trusted Meerkat checkout, run the following in an interactive
+terminal on a private Linux or macOS computer.
 
 ```sh
-./scripts/repo-cargo build --locked -p meerkat-connect --no-default-features \
-  --features meta-host --example portable_team
-cd meta/installer
-.venv/bin/python -m launchkit.local_team --operator /absolute/path/to/portable_team
+./meta/installer/meta-forge serve --colony
 ```
 
-You can add `--meerkat-config /absolute/path/to/config.toml` to select the
-team's local model settings or `--port 8788` to choose another port.
+Forge prepares the local Python environment and web UI, builds the Guide's
+Meta gateway and the [colony host](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#build-the-local-host)
+together, then starts the interview. The native build can take several
+minutes. Use `--prepare-only` with `--colony` to prepare the hosts in
+advance. It needs the workspace toolchain and committed Meta and Core
+sources. Keep the private copies in Forge's `colony-tools` directory.
+They let an existing background team keep using its original host while
+a newer checkout builds. An interrupted Python or UI installation can be
+retried with `bash start.sh --prepare-only` inside `meta/installer`.
+
+Choose a Guide provider in the browser. The destination colony uses its
+own model settings. Add `--colony-config /absolute/path/to/config.toml` to
+choose a local model configuration for it. The terminal launcher withholds
+provider keys from the shell by default. On a private computer you can
+explicitly pass them to the running Forge and colony with
+`--inherit-provider-env`. Avoid this on a shared computer. The web UI and
+Rust build steps for this command do not need those keys.
+Use `--port 8788` to change the local address.
+
 To [find a missing startup read](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#find-a-missing-startup-read),
 add `--find-reads MODEL` to the launcher command. At the terminal type
 `/find` and review the public description before sending it to that model.
@@ -48,6 +59,12 @@ On Unix, this also enables [finding a read for a running member](../../../../con
 Use `/reads` and `/connect N` for a declared optional read. The team can
 resume with the saved route after Forge exits. Account sign-in and a
 time-limited grant remain separate steps.
+For an existing design and a separately prepared host, the advanced
+command `.venv/bin/python -m launchkit.local_team --operator /absolute/path/to/meerkat-colony`
+from `meta/installer` accepts `--meerkat-config FILE`. It can open saved
+plans without preparing a new Guide interview. The read catalog and
+browser playtest runner options below apply to that advanced command.
+
 To [reuse live reads](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#reuse-live-reads-during-setup)
 from a previous team, add `--read-catalog /absolute/path/to/startup.json SHA256`
 with the previously reviewed digest. Connect proposes exact matches in the
@@ -68,8 +85,9 @@ instance against that store. The standard launcher and packaged releases
 keep their existing controls.
 
 1. Open the printed address on this computer. Finish the interview and
-   choose **Use this plan**. When the saved design is waiting for tool
-   setup, choose **Set up this colony**. Check the members, who to talk
+   choose **Use this plan**, then **Set up this colony**. If the local
+   host cannot run the plan, review the reason with the Guide before
+   changing the design. Check the members, who to talk
    to first, which tools each needs and what data they share. Expand the
    team file to inspect the models and complete instructions. You can
    close this review without starting anything. For other plans, look
@@ -166,7 +184,7 @@ selecting a version. Here, `researcher:main` needs `messages.history` on
 `launch-channel` at startup. The optional `documents.read` request still
 requires operator review.
 
-The [local operator example](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md)
+The [`meerkat-colony` host](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md)
 prints the destination grant targets with `--check`. Review the local
 excerpts and keep their digest separately from the team digest. Pass the
 reviewed excerpt digest with `--snapshots-sha256` on startup. The read-only

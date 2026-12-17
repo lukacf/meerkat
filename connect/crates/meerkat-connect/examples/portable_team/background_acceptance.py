@@ -1,4 +1,4 @@
-"""Linux only. Run python3 -B background_acceptance.py PATH_TO_PORTABLE_TEAM.
+"""Linux only. Run python3 -B background_acceptance.py PATH_TO_MEERKAT_COLONY.
 
 Exercise the real foreground handoff and detached host twice. The briefing is
 due six hours later, so neither a model request nor a workflow run is expected.
@@ -198,7 +198,7 @@ def own_children():
 
 if __name__ == "__main__":
     if not __debug__ or not sys.platform.startswith("linux") or len(sys.argv) != 2:
-        raise SystemExit("Run python3 -B background_acceptance.py PATH_TO_PORTABLE_TEAM on Linux without -O.")
+        raise SystemExit("Run python3 -B background_acceptance.py PATH_TO_MEERKAT_COLONY on Linux without -O.")
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), Provider) as server, own_children():
         server.calls, server.paths, server.reads, server.replies = [], [], {}, {}

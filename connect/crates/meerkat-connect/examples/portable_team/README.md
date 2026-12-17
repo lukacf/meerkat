@@ -1,10 +1,11 @@
 # Run a Forge team on the destination
 
-This Rust example embeds Connect in an ordinary Meta host. It accepts one
-trusted local operator on stdin or
+`meerkat-colony` embeds Connect in a local Meta host. It accepts one
+trusted operator on stdin or
 [runs an approved schedule without a terminal](#run-without-a-terminal).
-It starts no Forge process or setup agent and serves no public endpoint. An explicit HTTP sign-in opens a temporary
-loopback callback. You can use the same library from your own host. The example is a development tool and ships with no release binary.
+It starts no Forge process or setup agent and serves no public endpoint.
+An explicit HTTP sign-in opens a temporary loopback callback. You can also
+[embed the library in your own host](../../README.md#run-a-portable-team-on-meta).
 
 Use a private state directory and an independently reviewed team file.
 Inspect the roster, models, prompts, memory settings, links and declared
@@ -13,17 +14,41 @@ model configuration and supplies any local excerpts and reviewed HTTP
 routes separately. A model may receive read results during a turn and
 they can remain in history.
 
+## Build the local host
+
+Build the optional [`meerkat-colony` binary](../../src/colony/main.rs) from
+the workspace root. The `colony-host` feature includes `meta-host` and the
+binary builds without development dependencies. No release binary is published.
+
+```sh
+./scripts/repo-cargo build --locked -p meerkat-connect --no-default-features \
+  --features colony-host --bin meerkat-colony
+./scripts/repo-cargo --print-env
+```
+
+For a standard native build, look for `debug/meerkat-colony` under the
+printed `CARGO_TARGET_DIR`. Use the full path wherever this guide shows
+`meerkat-colony` if the binary is outside your `PATH`.
+
 ## Open directly from a local Forge terminal
+
+For a new interview, `./meta/installer/meta-forge serve --colony` builds
+the host and the Guide gateway from the same checkout. You can skip the
+manual build above. To exercise this path on Linux after preparation, run
+`meta/installer/.venv/bin/python -B connect/crates/meerkat-connect/examples/portable_team/source_colony_acceptance.py`.
+This starts the four Guide agents, uses a saved plan in a temporary home,
+then asks the colony a question through a loopback model. The test sends
+no Guide conversation to a provider.
 
 With a trusted foreground operator and Forge on the same computer,
 [open an accepted team from the browser](../../../../../meta/installer/examples/capability-requirements/distribution.md#open-on-this-computer).
-Choose **Set up this colony** when the saved plan is waiting for tools.
+Choose **Set up this colony** after accepting a local plan.
 Check the members, their reads and what they share. Choose **Open on this
 computer** to continue in the Forge terminal. The launcher supplies the
 reviewed snapshot, project and digest. The
 operator validates all three, displays each line quoted, and waits for
 you to type `open PROJECT` before starting setup. Enter alone cancels.
-The local command `portable_team open FILE --review-local PROJECT SHA256`
+The local command `meerkat-colony open FILE --review-local PROJECT SHA256`
 offers the same review without Forge. The ordinary file handoff below
 works on another machine.
 
@@ -33,7 +58,7 @@ works on another machine.
    and complete team JSON. Save the file and keep the **Project and
    SHA-256** line from the review separately.
 2. On the destination with a configured model, run
-   `portable_team open path/to/launch-desk.team.json`. To run from the
+   `meerkat-colony open path/to/launch-desk.team.json`. To run from the
    workspace, use the command below.
 3. Paste the review line at the prompt. A file or project mismatch stops
    setup. For each required read, enter a tool name and a fixed excerpt
@@ -49,7 +74,7 @@ works on another machine.
 
 ```sh
 ./scripts/repo-cargo run --locked -p meerkat-connect --no-default-features \
-  --features meta-host --example portable_team -- open path/to/launch-desk.team.json
+  --features colony-host --bin meerkat-colony -- open path/to/launch-desk.team.json
 ```
 
 The launch command uses the local host. Forge may already be shut down.
@@ -132,7 +157,7 @@ On a standalone host, supply the model for this step separately from the
 team. For example, with a locally reviewed configuration, run
 
 ```sh
-portable_team open path/to/launch-desk.team.json \
+meerkat-colony open path/to/launch-desk.team.json \
   --meerkat-config "$MODEL_CONFIG" --find-reads "$MODEL"
 ```
 
@@ -186,7 +211,7 @@ service, account subject, exact arguments and read-only operation still
 cover the intended resource. Never put the file in a Forge export.
 
 ```sh
-portable_team open ./launch-desk.team.json \
+meerkat-colony open ./launch-desk.team.json \
   --read-catalog "$previous/startup.json" "$approved_sha256"
 ```
 
@@ -226,7 +251,7 @@ itch.io.
    checkout, the reviewed line is
    `daily-arcade 25b04057f5ad9e792eee26e1e5430578d6a59a1ecf3a748513fd18fa371ffe02`.
    For your own export, use the line from Forge.
-2. Run `portable_team open connect/crates/meerkat-connect/tests/fixtures/portable/studio.json`
+2. Run `meerkat-colony open connect/crates/meerkat-connect/tests/fixtures/portable/studio.json`
    from the workspace root, or substitute the path to your export.
    Paste the line. For the required `issues.read` on `studio-ideas`,
    try `read_ideas` and an excerpt such as “Deliver the right parcel to
@@ -295,7 +320,7 @@ The runner has a fresh home directory. From the repository root, try
 
 ```sh
 sample=connect/crates/meerkat-connect/examples/portable_team
-portable_team open connect/crates/meerkat-connect/tests/fixtures/portable/studio.json \
+meerkat-colony open connect/crates/meerkat-connect/tests/fixtures/portable/studio.json \
   --playtest-runner "$PWD/$sample/playtest.mjs"
 ```
 
@@ -340,7 +365,7 @@ The host sends the runner one JSON object on stdin with `html`,
 runner must exit successfully and return one JSON object of up to 4096
 bytes on stdout. It must echo both digests and include only three other
 fields, `completed`, `result` and `reason`. See [the report
-validator](playtest.rs) for accepted values. A fresh review digest
+validator](../../src/colony/playtest.rs) for accepted values. A fresh review digest
 distinguishes two tests of the same build.
 
 To exercise both builds with scripted model replies, prepare the local
@@ -349,7 +374,7 @@ Forge browser tests as described below and run
 ```sh
 node --test "$sample/playtest.test.mjs"
 CONNECT_GUIDED_INTERVIEW=1 meta/installer/.venv/bin/python -B \
-  "$sample/playtest_acceptance.py" /path/to/portable_team
+  "$sample/playtest_acceptance.py" /path/to/meerkat-colony
 ```
 
 ## Compare two private games with players
@@ -370,7 +395,7 @@ producer step and publication request.
    latest 128 Meta audit entries. For an older pair, use
    `/compare 1 RUN_A RUN_B build` with the number from `/releases`.
 2. Save the blank [Playroom page](playroom.html) with
-   `portable_team playroom playroom.html` in a separate shell. Use a new
+   `meerkat-colony playroom playroom.html` in a separate shell. Use a new
    filename. This file contains neither the games nor any team data.
 3. **Only run code you have independently reviewed and trust.** On a
    disposable offline device, open the page in a browser and choose the
@@ -420,7 +445,7 @@ sample=$connect/examples/portable_team
 team=$connect/tests/fixtures/portable/team.json
 pin=705e7373d5bc8b44ca96e5112e65637e036187ec03d062d28ddc3bad10a477d9
 ./scripts/repo-cargo run --locked -p meerkat-connect --no-default-features \
-  --features meta-host --example portable_team -- \
+  --features colony-host --bin meerkat-colony -- \
   --project launch-brief --team "$team" --approved-sha256 "$pin" \
   --snapshots "$sample/launch-brief.snapshots.json" --check
 ```
@@ -462,7 +487,7 @@ connect=connect/crates/meerkat-connect
 sample=$connect/examples/portable_team
 run_launch_desk() {
   ./scripts/repo-cargo run --locked -p meerkat-connect --no-default-features \
-    --features meta-host --example portable_team -- \
+    --features colony-host --bin meerkat-colony -- \
     --project launch-desk --team "$connect/tests/fixtures/portable/briefing.json" \
     --approved-sha256 92d36f6226506f200ebbed74eeb52d8dccf66c5ca3a8a164c2edc07ce8e0d050 \
     "$@"
@@ -614,8 +639,8 @@ team digest shown during setup. This also works for direct `--interactive`
 launches. Add `--stop` to request a stop with terminal confirmation.
 
 ```sh
-portable_team background STATE_DIRECTORY TEAM_SHA256
-portable_team background STATE_DIRECTORY TEAM_SHA256 --stop
+meerkat-colony background STATE_DIRECTORY TEAM_SHA256
+meerkat-colony background STATE_DIRECTORY TEAM_SHA256 --stop
 ```
 
 * One background host can run per team digest and state directory. Use
@@ -652,7 +677,7 @@ directory. For example, the service section of a Linux user unit could be
 [Service]
 Type=simple
 WorkingDirectory=/home/alex/studio
-ExecStart=/home/alex/bin/portable_team serve /home/alex/studio/host.json REPLACE_WITH_PRINTED_SHA256
+ExecStart=/home/alex/bin/meerkat-colony serve /home/alex/studio/host.json REPLACE_WITH_PRINTED_SHA256
 TimeoutStopSec=15min
 ```
 
@@ -678,7 +703,7 @@ restart policy to the host operator.
 
 Suppose the researcher needs a document to confirm a launch date. The team
 already declares that it may request this read, but there is no tool for
-it yet. On Unix, use `portable_team open TEAM --find-reads MODEL` or pass
+it yet. On Unix, use `meerkat-colony open TEAM --find-reads MODEL` or pass
 `--find-reads MODEL` to the local Forge launcher. Add `--web-search` only
 if the question can go to a search provider. The same
 [host restrictions and disclosure rules](#find-a-missing-startup-read)
@@ -735,7 +760,7 @@ first example and a fresh private state directory.
 ```sh
 run_launch_brief() {
   ./scripts/repo-cargo run --locked -p meerkat-connect --no-default-features \
-    --features meta-host --example portable_team -- \
+    --features colony-host --bin meerkat-colony -- \
     --project launch-brief --team "$team" --approved-sha256 "$pin" \
     --destination "$sample/launch-brief.history.json" "$@"
 }
@@ -933,9 +958,9 @@ from the first example. List the bundled candidates, then check the
 
 ```sh
 ./scripts/repo-cargo run --locked -p meerkat-connect --no-default-features \
-  --features meta-host --example portable_team -- hosted-reads
+  --features colony-host --bin meerkat-colony -- hosted-reads
 ./scripts/repo-cargo run --locked -p meerkat-connect --no-default-features \
-  --features meta-host --example portable_team -- \
+  --features colony-host --bin meerkat-colony -- \
   --project launch-brief --team "$team" --approved-sha256 "$pin" \
   --destination "$sample/launch-brief.discovery.json" \
   --add-reads "$sample/launch-brief.github.json" --check
@@ -1014,7 +1039,7 @@ you reviewed. Keep the resulting `destination_sha256`.
 ```sh
 destination=/path/to/reviewed-destination.json
 ./scripts/repo-cargo run --locked -p meerkat-connect --no-default-features \
-  --features meta-host --example portable_team -- \
+  --features colony-host --bin meerkat-colony -- \
   --project launch-brief --team "$team" --approved-sha256 "$pin" \
   --destination "$destination" --check
 ```
@@ -1066,7 +1091,7 @@ you just checked. Use a private destination directory you control.
 
 ```sh
 ./scripts/repo-cargo run --locked -p meerkat-connect --no-default-features \
-  --features meta-host --example portable_team -- \
+  --features colony-host --bin meerkat-colony -- \
   --project launch-brief --team "$team" --approved-sha256 "$pin" \
   --snapshots "$sample/launch-brief.snapshots.json" \
   --snapshots-sha256 "$reviewed_snapshot_digest" \
@@ -1179,13 +1204,20 @@ the earlier bytes reopens their original state, including any saved
 accounts and grants still live there. Revoke old access explicitly before changing destinations.
 To refresh data within the same session use a host-owned live adapter.
 
-## Exercise the example locally
+## Exercise the local host
 
-On Linux or macOS, pass the path of the built example executable to
-`python3 "$sample/acceptance.py" /path/to/portable_team`. The script uses a
-temporary home, a loopback model fixture and native operator RPC. It checks
-the reviewed file digest, the startup read, chat without a grant, restored
-identity and transcript, revocation and a new grant across three processes.
+On Linux or macOS, pass the path of the [built host](#build-the-local-host)
+to the acceptance script from the workspace root.
+
+```sh
+sample=connect/crates/meerkat-connect/examples/portable_team
+python3 "$sample/acceptance.py" /path/to/meerkat-colony
+```
+
+The script uses a temporary home, a loopback model fixture and native
+operator RPC. It checks the reviewed file digest, the startup read, chat
+without a grant, restored identity and transcript, revocation and a new
+grant across three processes.
 It also checks a two-member variant with different purposes for the same
 document. Two interactive sessions check explicit confirmation, restart
 and revocation, including an agent reply that resembles a command.
@@ -1204,7 +1236,7 @@ of a Chromium executable. From the repository root, run
 
 ```sh
 sample=connect/crates/meerkat-connect/examples/portable_team
-meta/installer/.venv/bin/python "$sample/forge_acceptance.py" /path/to/portable_team
+meta/installer/.venv/bin/python "$sample/forge_acceptance.py" /path/to/meerkat-colony
 ```
 
 The test starts Forge on loopback in a temporary home. Chromium opens
@@ -1219,7 +1251,7 @@ it separately, reopens the conversation and revokes access.
 For the guided path, run the following with the same prerequisites.
 
 ```sh
-meta/installer/.venv/bin/python "$sample/guided_download.py" /path/to/portable_team
+meta/installer/.venv/bin/python "$sample/guided_download.py" /path/to/meerkat-colony
 ```
 
 A scripted architect answers a two-turn interview. Chromium accepts the
@@ -1235,8 +1267,8 @@ to test only the interview and download.
 With the browser interview prerequisites above, run both checks on Linux.
 
 ```sh
-meta/installer/.venv/bin/python -B "$sample/local_acceptance.py" /path/to/portable_team
-meta/installer/.venv/bin/python -B "$sample/local_terminal_acceptance.py" /path/to/portable_team
+meta/installer/.venv/bin/python -B "$sample/local_acceptance.py" /path/to/meerkat-colony
+meta/installer/.venv/bin/python -B "$sample/local_terminal_acceptance.py" /path/to/meerkat-colony
 ```
 
 The first check takes an accepted plan through Chromium to the operator
@@ -1247,11 +1279,38 @@ start and the resulting schedule count before and after restart.
 The second uses a fresh pseudo-terminal to
 test the actual launcher, cancellation, concurrent requests, retry and Ctrl-C.
 
+### Run the interviews through the native Guide
+
+On Linux you can also test the complete interview, including the Guide's
+own agents and tools. Use a fresh preparation directory in the same
+trusted checkout. The studio test uses the Forge test environment with
+`pytest` and both tests require Chromium as described above.
+
+```sh
+sample=connect/crates/meerkat-connect/examples/portable_team
+prepared=$(mktemp -d)
+export CONNECT_GUIDE_REVISION=$(git rev-parse HEAD)
+./meta/installer/meta-forge serve --colony --prepare-only --home "$prepared"
+export CONNECT_GUIDE_GATEWAY=$(realpath "$prepared"/colony-tools/rpc_gateway-*)
+operator=$(realpath "$prepared"/colony-tools/meerkat-colony-*)
+CONNECT_REVIEW_DAILY=approve meta/installer/.venv/bin/python -B "$sample/local_acceptance.py" "$operator"
+CONNECT_LOCAL_STUDIO=1 CONNECT_STUDIO_SERVICE=1 meta/installer/.venv/bin/python -B "$sample/studio_acceptance.py" "$operator"
+unset CONNECT_GUIDE_GATEWAY CONNECT_GUIDE_REVISION
+```
+
+One loopback server scripts the Guide's model and another scripts the
+deployed team. Chromium answers two questions for Launch desk or seven
+for Daily arcade. Each turn goes through the native blueprint inspection,
+reference, proposal and publication tools. The checks exercise the
+terminal handoff and run the accepted team after review. The studio case
+waits for a real scheduled run with Forge closed. Timeline display and
+animation requests stay offline during these checks.
+
 ### Test the studio interview and local release
 
 ```sh
 CONNECT_GUIDED_INTERVIEW=1 meta/installer/.venv/bin/python -B \
-  "$sample/release_acceptance.py" /path/to/portable_team
+  "$sample/release_acceptance.py" /path/to/meerkat-colony
 ```
 
 Chromium answers the scripted architect, selects individual release
@@ -1266,7 +1325,7 @@ checked-in team without Forge or Chromium.
 To exercise the two-member studio at a real calendar minute, run
 
 ```sh
-meta/installer/.venv/bin/python -B "$sample/studio_acceptance.py" /path/to/portable_team
+meta/installer/.venv/bin/python -B "$sample/studio_acceptance.py" /path/to/meerkat-colony
 ```
 
 This takes about two minutes. Set `CONNECT_LOCAL_STUDIO=1` to open the
@@ -1290,21 +1349,21 @@ abrupt interruption on Linux, set `CONNECT_DAILY_CRASH=1` instead. This
 kills only the temporary test host and checks member recovery separately
 from workflow cancellation.
 
-On Linux, run `python3 -B "$sample/service_acceptance.py" /path/to/portable_team`
+On Linux, run `python3 -B "$sample/service_acceptance.py" /path/to/meerkat-colony`
 to check the same briefing without stdin. This exercise restarts the
 service before the scheduled minute, requests shutdown during a model
 turn and verifies the completed run after two reopens. It also checks
 changed files, a competing host and removal of the last schedule.
-Run `python3 -B "$sample/background_acceptance.py" /path/to/portable_team`
+Run `python3 -B "$sample/background_acceptance.py" /path/to/meerkat-colony`
 to check two direct handoffs and a stale stop across host replacement.
 
 ### Test refreshing reports
 
-Use the Forge Python environment and the built example on Unix.
+On Unix, use the Forge Python environment and the built `meerkat-colony` host.
 
 ```sh
-meta/installer/.venv/bin/python -B "$sample/report_acceptance.py" /path/to/portable_team
-meta/installer/.venv/bin/python -B "$sample/live_studio_acceptance.py" /path/to/portable_team
+meta/installer/.venv/bin/python -B "$sample/report_acceptance.py" /path/to/meerkat-colony
+meta/installer/.venv/bin/python -B "$sample/live_studio_acceptance.py" /path/to/meerkat-colony
 ```
 
 The first exercise replaces an idea poll, rejects an expired one and
@@ -1327,7 +1386,7 @@ With the same browser prerequisites as the private playtest, run
 ```sh
 node --test "$sample/playroom.test.mjs"
 CONNECT_GUIDED_INTERVIEW=1 meta/installer/.venv/bin/python -B \
-  "$sample/replay_acceptance.py" /path/to/portable_team
+  "$sample/replay_acceptance.py" /path/to/meerkat-colony
 ```
 
 The scripted browser selects the comparison option in Forge. The host
@@ -1339,21 +1398,20 @@ separate decision for the third file.
 
 ### Test busy turns and HTTP reads
 
-On Linux, run `python3 "$sample/busy_acceptance.py" /path/to/portable_team`
+On Linux, run `python3 "$sample/busy_acceptance.py" /path/to/meerkat-colony`
 to hold a loopback model response through the 55-second ticket wait.
 The test checks that the operator can finish the pending turn after a
 refused update and then apply the read once the team is idle.
 
 On Linux, also exercise the compiled operator with a temporary local
-browser fixture and Core's OAuth and MCP test server. The test needs the
-executable beside its test harness, so build it first using the same
-profile and target directory.
+browser fixture and Core's OAuth and MCP test server. Build `meerkat-colony`
+first using the same profile and target directory as the test harness.
 
 ```sh
 ./scripts/repo-cargo build --locked -p meerkat-connect --no-default-features \
-  --features meta-host --example portable_team
+  --features colony-host --bin meerkat-colony
 ./scripts/repo-cargo test --locked -p meerkat-connect --no-default-features \
-  --features meta-host --example portable_team http_operator_processes \
+  --features colony-host --bin meerkat-colony http_operator_processes \
   -- --ignored
 ```
 
@@ -1376,12 +1434,12 @@ The startup test mixes a live MCP calendar with a local history excerpt,
 checks refusal before sign-in and after sign-out, runs both members and
 recovers the result after restart. For the full guided test, build the
 web assets first and make the installer Python and Chromium available
-as above. Run with the example executable beside the test harness.
+as above. Use the same profile and target directory as the host build.
 
 ```sh
 PATH="$PWD/meta/installer/.venv/bin:$PATH" CONNECT_GUIDED_INTERVIEW=1 \
   ./scripts/repo-cargo test --locked -p meerkat-connect --no-default-features \
-  --features meta-host --example portable_team startup_http_operator_processes \
+  --features colony-host --bin meerkat-colony startup_http_operator_processes \
   -- --ignored --nocapture
 ```
 

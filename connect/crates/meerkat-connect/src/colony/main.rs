@@ -650,7 +650,10 @@ async fn main() -> Result<()> {
             return Err("Choose a new .html file".into());
         }
         let mut page = fs::File::create_new(path)?;
-        std::io::Write::write_all(&mut page, include_bytes!("playroom.html"))?;
+        std::io::Write::write_all(
+            &mut page,
+            include_bytes!("../../examples/portable_team/playroom.html"),
+        )?;
         page.sync_all()?;
         println!(
             "Saved {path:?}. Open it offline with two trusted private games in a disposable environment."
@@ -674,7 +677,8 @@ mod tests {
     use meerkat_connect::{embedded::SnapshotCatalog, portable::host::HostReads};
 
     const TEAM: &[u8] = include_bytes!("../../tests/fixtures/portable/team.json");
-    const EXCERPTS: &[u8] = include_bytes!("launch-brief.snapshots.json");
+    const EXCERPTS: &[u8] =
+        include_bytes!("../../examples/portable_team/launch-brief.snapshots.json");
     const PROJECT: &str = "launch-brief";
 
     fn two_optional_reads() -> (PortableTeam, Arc<SnapshotCatalog>, Arc<SnapshotCatalog>) {
@@ -710,7 +714,7 @@ mod tests {
         let parse = |extra: &[&str]| {
             Options::try_parse_from(
                 [
-                    "portable_team",
+                    "meerkat-colony",
                     "--project",
                     "desk",
                     "--team",
@@ -751,7 +755,7 @@ mod tests {
         let parse = |draft: &str, extra: &[&str]| {
             Options::try_parse_from(
                 [
-                    "portable_team",
+                    "meerkat-colony",
                     "--project",
                     "desk",
                     "--team",
@@ -897,7 +901,7 @@ mod tests {
             (
                 "launch-desk",
                 include_bytes!("../../tests/fixtures/portable/paired.json").as_slice(),
-                include_bytes!("paired.snapshots.json").as_slice(),
+                include_bytes!("../../examples/portable_team/paired.snapshots.json").as_slice(),
             ),
         ] {
             let team = PortableTeam::parse(project, source).unwrap();
@@ -919,8 +923,9 @@ mod tests {
     fn additions_are_disjoint_optional_scopes_and_cannot_change_a_pin() {
         use meerkat_connect::embedded::PlanError;
         let team = PortableTeam::parse(PROJECT, TEAM).unwrap();
-        let base = include_bytes!("launch-brief.history.json");
-        let extra = include_bytes!("launch-brief.decision.json").to_vec();
+        let base = include_bytes!("../../examples/portable_team/launch-brief.history.json");
+        let extra =
+            include_bytes!("../../examples/portable_team/launch-brief.decision.json").to_vec();
         let load = |additional: &[Vec<u8>]| catalog_with_additions(&team, Some(base), additional);
         let partial = load(&[]).unwrap();
         let complete = load(std::slice::from_ref(&extra)).unwrap();
@@ -953,10 +958,15 @@ mod tests {
     #[test]
     fn a_missing_optional_read_has_no_grant_target_and_needs_explicit_opt_in() {
         let parse = || PortableTeam::parse(PROJECT, TEAM).unwrap();
-        let local = catalog(&parse(), Some(include_bytes!("launch-brief.history.json")))
-            .unwrap()
-            .snapshots()
-            .clone();
+        let local = catalog(
+            &parse(),
+            Some(include_bytes!(
+                "../../examples/portable_team/launch-brief.history.json"
+            )),
+        )
+        .unwrap()
+        .snapshots()
+        .clone();
         assert!(
             parse()
                 .prepare_meta(Some(HostReads::new(local.clone())))

@@ -209,8 +209,14 @@ impl Profile {
         #[cfg(unix)]
         fs::File::open(parent)?.sync_all()?;
         println!("Saved private profile. Stop this host with /quit before starting the service.");
+        let executable = std::env::current_exe()?;
+        let executable = executable
+            .to_str()
+            .filter(|s| !s.chars().any(char::is_control))
+            .ok_or("Cannot display the current executable path")?;
         println!(
-            "portable_team serve '{}' {digest}",
+            "'{}' serve '{}' {digest}",
+            executable.replace('\'', "'\\''"),
             display.replace('\'', "'\\''")
         );
         Ok(())

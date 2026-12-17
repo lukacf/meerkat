@@ -27,7 +27,7 @@ from forge_acceptance import operator_environment
 from guided_download import interview
 from local_acceptance import open_from_browser
 from release_acceptance import CONFIG, CONTENT, DIGEST, PROPOSAL, Provider, audit_entries, session
-from service_acceptance import SERVICE, digest as file_digest, service
+from service_acceptance import SERVICE, check_command, digest as file_digest, service
 
 
 FEEDBACK = "The two parcels are tap targets. Test their spacing on a phone before release."
@@ -43,7 +43,7 @@ def check_profile(review, team, state, config):
     return plan
 
 
-def approve_service(command, profile, team, state, config):
+def approve_service(command, profile, team, state, config, binary):
     review, answer = command(f"/service {profile}", challenge=SERVICE)
     assert answer and not profile.exists(), review
     plan = check_profile(review, team, state, config)
@@ -51,7 +51,7 @@ def approve_service(command, profile, team, state, config):
     assert profile.is_file() and profile.stat().st_mode & 0o077 == 0
     assert json.loads(profile.read_bytes()) == plan
     pin = file_digest(profile)
-    assert "portable_team serve" in saved and pin in saved, saved
+    check_command(saved, binary, profile, pin)
     return pin
 
 
@@ -145,7 +145,7 @@ def exercise(binary, root, server, *, unattended=False, background=False):
                     command(answer, exit_operator=True)
                 elif unattended:
                     profile = root / "studio-service.json"
-                    pin = approve_service(command, profile, team, state, config)
+                    pin = approve_service(command, profile, team, state, config, binary)
             print(f"Approved the studio start at {clock} UTC in the terminal. Forge has stopped.", flush=True)
             if background:
                 wait_for_first_turn(server, due)

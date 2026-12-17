@@ -1998,9 +1998,11 @@ export function GuidedSetup({
       });
       if (!await stillCurrent()) return;
       if (portable) {
+        if (scope === "local" && typeof result?.local_team_unavailable === "string")
+          throw new Error(`Local setup is unavailable. ${result.local_team_unavailable} You can ask the Guide to revise this plan before trying again.`);
         const file = await verifiedPortableTeam(plan, result);
         if (!await stillCurrent()) return;
-        if (!file) throw new Error("Forge could not verify portable team JSON for this plan. Use fixed members, service reads or operator-reviewed build.publish requests, and plain workflow prompts without double braces.");
+        if (!file || !canReviewPortableTeam(plan)) throw new Error("Forge could not verify portable team JSON for this plan. Use fixed members, service reads or operator-reviewed build.publish requests, and plain workflow prompts without double braces.");
         if (scope === "local" && result.local_team_terminal !== true)
           throw new Error("Local setup is unavailable for this team. Review the saved team under manual exports.");
         setTeamReview({ file, ownsSelection, localTerminal: result.local_team_terminal === true, localSetup: scope === "local" });
@@ -2320,7 +2322,7 @@ export function GuidedSetup({
   const canOpenLocalTeam = acceptedTeam && !blocked && teamReview?.localTerminal === true && teamReview.ownsSelection();
   const terminalLocked = terminalStatus === "sending" || terminalStatus === "sent";
   const dailyError = dailyStartError(dailyStart, toolsPlan?.flows);
-  const setupColony = acceptedTeam && reviewableTeam && config?.local_team_terminal === true
+  const setupColony = acceptedTeam && toolsPlan && config?.local_team_terminal === true
     ? () => inspectPackage(false, "local", state) : null;
   const reviewedTeam = reviewableTeam && teamReview?.ownsSelection() && (
     <PortableTeamReview plan={toolsPlan} validation={teamReview.file} localSetup={teamReview.localSetup}>
@@ -2694,6 +2696,17 @@ export function GuidedSetup({
               </a>
             )}
           </div>
+          {!primaryProgress && !hasLifecycle && !applicationBuildRequired && setupColony && !manualNote &&
+            !timeline.authenticationRequired && !busy && !loadingSetup && !error && !appError && !savedGuideFailure(state) &&
+            <section className="setup-current-status" aria-label="Local colony setup">
+              <div className="setup-current-status-copy">
+                <h2>Run your team on this computer</h2>
+                <p>Check the members and workflows here. Approve startup in the Forge terminal.</p>
+              </div>
+              <button type="button" disabled={blocked || !active} onClick={setupColony}>
+                Set up this colony <Icon name="arrow" size={14} />
+              </button>
+            </section>}
           {teamReview?.localSetup && reviewedTeam && canOpenLocalTeam && !timeline.authenticationRequired &&
             <LocalColonyReview title={toolsPlan.project.name} sending={terminalStatus === "sending"}
               onDismiss={() => setTeamReview(null)}>{reviewedTeam}</LocalColonyReview>}

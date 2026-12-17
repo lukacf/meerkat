@@ -1,4 +1,4 @@
-"""Run one real UTC occurrence with python3 -B daily_acceptance.py PATH_TO_PORTABLE_TEAM.
+"""Run one real UTC occurrence with python3 -B daily_acceptance.py PATH_TO_MEERKAT_COLONY.
 
 Set CONNECT_GUIDED_INTERVIEW=1 to take the briefing and review line from Forge.
 The operator exits and reopens before the chosen minute, normally 1–2 minutes away.

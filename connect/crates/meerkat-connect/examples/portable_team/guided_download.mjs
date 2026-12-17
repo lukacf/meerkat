@@ -26,8 +26,8 @@ page.on('response', response => {
 await page.route('**/*', route => {
   const request = route.request();
   const { origin: host, pathname } = new URL(request.url());
-  // The scripted model has no native agent timeline or animation renderer.
-  // Leave both offline, including on reload, to avoid starting native workers.
+  // These checks use the interview and the reviewed files as evidence.
+  // Keep timeline and animation requests offline, including on reload.
   if (host !== origin || pathname.startsWith('/api/visualization-intents/') ||
       /^\/api\/guide\/[a-f0-9-]+\/timeline$/.test(pathname)) return route.abort();
   if (request.method() !== 'GET') {

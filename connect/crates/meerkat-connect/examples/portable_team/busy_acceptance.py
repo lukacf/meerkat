@@ -1,4 +1,4 @@
-"""Opt-in Linux test: python3 busy_acceptance.py PATH_TO_PORTABLE_TEAM.
+"""Opt-in Linux test: python3 busy_acceptance.py PATH_TO_MEERKAT_COLONY.
 
 Waits for the operator's real 55-second pending ticket. Uses only loopback.
 """
@@ -109,7 +109,7 @@ def run(binary, root, server):
 
 if __name__ == "__main__":
     if not __debug__ or not sys.platform.startswith("linux") or len(sys.argv) != 2:
-        raise SystemExit("On Linux run python3 busy_acceptance.py PATH_TO_PORTABLE_TEAM without -O.")
+        raise SystemExit("On Linux run python3 busy_acceptance.py PATH_TO_MEERKAT_COLONY without -O.")
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), HeldProvider) as server:
         server.calls, server.paths = [], []

@@ -1,6 +1,6 @@
 """Exercise the local studio release operator with a loopback model.
 
-Run python3 -B release_acceptance.py PATH_TO_PORTABLE_TEAM.
+Run python3 -B release_acceptance.py PATH_TO_MEERKAT_COLONY.
 Set CONNECT_GUIDED_INTERVIEW=1 to use the team and review line from Forge.
 """
 import contextlib

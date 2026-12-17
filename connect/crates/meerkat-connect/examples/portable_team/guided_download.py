@@ -68,13 +68,14 @@ async def scripted_message(prompt, blueprint, *, guide_context, command=None):
     return result
 
 
-async def exercise(root, node, studio, operator=None, *, daily_start=""):
+async def exercise(root, node, studio, operator=None, *, daily_start="", native_model=None):
     import uvicorn
     sys.path.insert(0, str(FORGE))
     from launchkit import planner
 
-    planner.planner_capability = lambda: {"available": True, "provider": "openai",
-                                         "providers": ["openai"], "reason": "Scripted offline interview"}
+    if native_model is None:
+        planner.planner_capability = lambda: {"available": True, "provider": "openai",
+                                             "providers": ["openai"], "reason": "Scripted offline interview"}
     from launchkit import server
     from launchkit.blueprint import Blueprint
     from launchkit.guide_store import GuideStore
@@ -111,9 +112,11 @@ async def exercise(root, node, studio, operator=None, *, daily_start=""):
                 await asyncio.to_thread(command.result, result)
             return result
 
-        server.architect.message = studio_message
+    respond = studio_message if studio else scripted_message
+    if native_model is None:
+        server.architect.message = respond
     else:
-        server.architect.message = scripted_message
+        native_model.respond = respond
     if operator:
         from launchkit.local_team import Terminal, operate
 
@@ -202,7 +205,7 @@ if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run without -O so the acceptance checks execute.")
     if len(sys.argv) > 2:
-        raise SystemExit("Usage: guided_download.py [PATH_TO_PORTABLE_TEAM]")
+        raise SystemExit("Usage: guided_download.py [PATH_TO_MEERKAT_COLONY]")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         interview(root)

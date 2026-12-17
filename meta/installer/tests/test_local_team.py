@@ -163,6 +163,7 @@ async def test_terminal_size_limit_applies_to_both_preview_and_admission(client,
     preview = await client.post("/api/blueprint/validate", json=plan)
     assert preview.status_code == 200 and "local_team_terminal" not in preview.json()
     assert preview.json()["portable_team_sha256"] == selection(accepted)["sha256"]
+    assert "terminal review limit" in preview.json()["local_team_unavailable"]
     response = await client.post(endpoint(accepted), json=selection(accepted))
     assert response.status_code == 409 and terminal.pending is None
 
@@ -174,6 +175,7 @@ async def test_nonportable_saved_plan_cannot_reuse_an_older_review(client, termi
     preview = await client.post("/api/blueprint/validate", json=saved["blueprint"])
     assert preview.status_code == 200 and "portable_team" not in preview.json()
     assert "local_team_terminal" not in preview.json()
+    assert "native memory and declared service reads" in preview.json()["local_team_unavailable"]
     response = await client.post(endpoint(saved), json={**request, "version": saved["version"]})
     assert response.status_code == 409 and terminal.pending is None
 

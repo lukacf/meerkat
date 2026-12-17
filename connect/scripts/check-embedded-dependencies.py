@@ -23,7 +23,7 @@ def tree(*options: str) -> dict[str, set[str]]:
 
 
 def check() -> None:
-    for feature in ("embedded", "mcp-host", "local-mcpb", "local-live", "remote-mcpb", "connector-research", "meta-host", "default", "console"):
+    for feature in ("embedded", "mcp-host", "local-mcpb", "local-live", "remote-mcpb", "connector-research", "meta-host", "colony-host", "default", "console"):
         options = [] if feature == "default" else ["--no-default-features"]
         if feature not in ("embedded", "default"):
             options.extend(["--features", feature])
@@ -39,8 +39,12 @@ def check() -> None:
 
         required = {"meerkat-core"}
         forbidden = {"toolkit-catalog", "toolkit-mobkit"}
-        if feature == "meta-host":
+        if feature in ("meta-host", "colony-host"):
             required.update({"meerkat-meta", "meerkat-mcp"})
+            if feature == "colony-host":
+                required.add("meerkat-runtime")
+                if "cli" in graph["meerkat-connect"] or "test-support" in graph["meerkat"]:
+                    raise SystemExit("The colony host must run without Connect CLI or Core test support")
         else:
             forbidden.update({"meerkat-meta", "toolkit-store"})
             if feature in ("local-live", "remote-mcpb"):
@@ -57,7 +61,7 @@ def check() -> None:
             raise SystemExit(
                 f"{feature} missing packages {sorted(missing)}, unexpected packages {sorted(unexpected)}"
             )
-    print("Verified embedded, MCP, provisioning, research, Meta, default CLI and console dependency graphs.")
+    print("Verified embedded, MCP, provisioning, research, Meta, colony, default CLI and console dependency graphs.")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 """Run a real unattended UTC briefing on Linux, normally in 1–2 minutes.
 
-Run python3 -B service_acceptance.py PATH_TO_PORTABLE_TEAM. The only model
+Run python3 -B service_acceptance.py PATH_TO_MEERKAT_COLONY. The only model
 is a scripted loopback server. The service has no terminal or stdin.
 """
 import contextlib
@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import re
 import select
+import shlex
 import signal
 import subprocess
 import sys
@@ -31,6 +32,11 @@ READY = b"Service ready."
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def check_command(saved, binary, profile, pin):
+    line, = [line for line in saved.splitlines() if "' serve '" in line]
+    assert shlex.split(line) == [str(Path(binary).resolve()), "serve", str(profile.resolve()), pin]
 
 
 def roster(command):
@@ -80,7 +86,7 @@ def prepare(args, root, profile):
             saved = command(challenge())
             assert profile.is_file() and profile.stat().st_mode & 0o077 == 0
             pin = digest(profile)
-            assert "portable_team serve" in saved and pin in saved, saved
+            check_command(saved, args[0], profile, pin)
             send("/quit")
             assert child.wait(timeout=45) == 0
             print(f"Operator exited. Schedule {schedule} is due at {clock} UTC.", flush=True)
@@ -206,7 +212,7 @@ def exercise(binary, root, server):
 
 if __name__ == "__main__":
     if not __debug__ or not sys.platform.startswith("linux") or len(sys.argv) != 2:
-        raise SystemExit("Run python3 -B service_acceptance.py PATH_TO_PORTABLE_TEAM on Linux without -O.")
+        raise SystemExit("Run python3 -B service_acceptance.py PATH_TO_MEERKAT_COLONY on Linux without -O.")
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), TimedProvider) as server:
         server.started, server.proceed, server.crash = threading.Event(), threading.Event(), False

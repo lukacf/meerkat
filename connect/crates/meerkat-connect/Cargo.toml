@@ -24,6 +24,12 @@ path = "src/bin/toolkit_gateway.rs"
 required-features = ["console"]
 doc = false
 
+# The destination runs Meta directly. No Forge service or Connect CLI is required.
+[[bin]]
+name = "meerkat-colony"
+path = "src/colony/main.rs"
+required-features = ["colony-host"]
+
 [features]
 # Embedding hosts can use meerkat_connect::embedded with default features off.
 # The existing setup conversation shares Forge and the Unix native host across
@@ -38,6 +44,7 @@ remote-mcpb = ["local-live", "connector-research", "dep:reqwest", "dep:tempfile"
 local-live = ["local-mcpb", "dep:meerkat-runtime", "dep:tokio"]
 connector-research = ["mcp-host", "dep:meerkat-llm-core", "dep:url"]
 local-mcpb = ["mcp-host", "toolkit-package/local-artifacts", "dep:cap-std", "dep:thiserror"]
+colony-host = ["meta-host", "dep:clap", "dep:meerkat-runtime", "dep:nix", "dep:tempfile", "dep:tokio"]
 meta-host = [
     "mcp-host",
     "dep:meerkat",
@@ -281,13 +288,6 @@ test = false
 [[example]]
 name = "shared_driver_acceptance"
 required-features = ["setup"]
-
-# Local stdio operator host for a Forge export. No setup host or terminal.
-[[example]]
-name = "portable_team"
-path = "examples/portable_team/main.rs"
-required-features = ["meta-host"]
-test = true
 
 # A single local agent with no Forge or Meta dependency.
 [[example]]

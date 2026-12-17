@@ -988,9 +988,30 @@ def _revisit_question(group, fact):
             "options": [], "multiple": False, "allow_text": True}
 
 
+LOCAL_COLONY_GUIDANCE = """
+This Forge has a local colony terminal. Offer this computer as a possible
+destination for a running team. Confirm the person's intent and preserve
+everything they asked for, including needs beyond this destination.
+If they choose the local colony, use a mac or linux target, fixed members
+with at least one instance per class and api_key model authentication.
+Give each profile tools {"read_only":true} with native memory only. The
+only exception is a producer with its own reviewed build.publish request.
+Declare logical service reads in requirements. Keep MCP grants, connections,
+knowledge, setup helpers and extra tool categories out of this handoff.
+Use plain step prompts without double-brace templates. The operator can
+schedule a workflow after review. If the user's requirements need more,
+explain the gap before acceptance. Never silently drop them to make a
+plan fit. Local setup and ZIP packaging have separate eligibility checks.
+For an eligible plan, explain Use this plan, Set up this colony and the
+terminal review. A successful export grants no access and starts no team.
+"""
+
+
 class GuideService:
     def __init__(self, store, architect, implementation_evidence_provider=None, trial_evidence_provider=None,
-                 deployment_evidence_provider=None, remote_deployment_evidence_provider=None, *, organization=None):
+                 deployment_evidence_provider=None, remote_deployment_evidence_provider=None, *, organization=None,
+                 local_colony_available=None):
+        self.local_colony_available = local_colony_available
         from .organization import organization_snapshot
         self.organization = organization_snapshot(organization) if organization is not None else None
         self.store = store
@@ -1405,7 +1426,10 @@ class GuideService:
                 availability=state.get("package_availability"))
             if state.get("package_availability") is not None:
                 context["package_availability"] = copy.deepcopy(state["package_availability"])
-            prompt = (GUIDE_PROMPT + "\n\nRead the complete current guided_setup via inspect_blueprint with include_schema:false before substantive guidance or publication. "
+            instructions = GUIDE_PROMPT
+            if self.local_colony_available is not None and self.local_colony_available():
+                instructions += LOCAL_COLONY_GUIDANCE
+            prompt = (instructions + "\n\nRead the complete current guided_setup via inspect_blueprint with include_schema:false before substantive guidance or publication. "
                       "It contains the full brief, original evidence, selected option meanings, manual intent, "
                       "available actions and exact edit_base_token.\n\nCurrent setup turn:\n"
                       + json.dumps(_guide_request_context(context), ensure_ascii=True))

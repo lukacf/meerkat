@@ -1987,6 +1987,89 @@ fn phase10_rate_limit_cannot_be_bypassed_via_artificial_delivery_clock_advanceme
 }
 
 #[test]
+fn resuming_at_a_routing_checkpoint_includes_each_later_delivery_once() {
+    use meerkat_meta::{EventEnvelope, SubscribeRequest};
+
+    // Put the merged timeline well ahead of wall time, two ticks short of
+    // a rate-window boundary. No sleep or clock granularity assumptions.
+    const BOUNDARY_MS: u64 = 6_000_000_000_000;
+    let mut runtime = start_meta_runtime(
+        routing_delivery_config(&[], &[]),
+        vec![EventEnvelope {
+            event_id: "previous".into(),
+            source: "agent".into(),
+            timestamp_ms: BOUNDARY_MS - 2,
+            event: UnifiedEvent::Agent {
+                agent_id: "worker".into(),
+                event_type: "interaction_complete".into(),
+                payload: None,
+            },
+        }],
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let route = resolve_for_the_default_mob(&mut runtime, Some(2));
+    let initial = runtime
+        .subscribe_events(SubscribeRequest::default())
+        .unwrap();
+    let checkpoint = initial.events.last().expect("routing event");
+    assert!(checkpoint.event_id.starts_with("evt-routing-"));
+    assert_eq!(checkpoint.timestamp_ms, BOUNDARY_MS - 1);
+    let send = send_for(&mut runtime, None, &route, Some("first")).unwrap();
+    let attempt_ms = send["first_attempt_ms"].as_u64().unwrap();
+    assert!((1_000_000_000_000..BOUNDARY_MS - 2).contains(&attempt_ms));
+    assert_eq!(send["first_attempt_ms"], send["final_attempt_ms"]);
+    let resume = |runtime: &meerkat_meta::MetaRuntimeHandle, id: &str| {
+        runtime
+            .subscribe_events(SubscribeRequest {
+                last_event_id: Some(id.to_owned()),
+                ..SubscribeRequest::default()
+            })
+            .unwrap()
+    };
+    let first = resume(&runtime, &checkpoint.event_id);
+    // The protocol includes the checkpoint itself.
+    assert_eq!(first.events.len(), 2);
+    assert_eq!(first.events[0].event_id, checkpoint.event_id);
+    let event = &first.events[1];
+    assert!(event.timestamp_ms > checkpoint.timestamp_ms);
+    let UnifiedEvent::Module(module) = &event.event else {
+        panic!("expected a delivery event");
+    };
+    assert_eq!(module.module, "delivery");
+    assert_eq!(module.event_type, "send");
+    assert_eq!(module.payload["delivery_id"], send["delivery_id"]);
+    assert_eq!(module.payload["receipt_contract"], "adapter_receipt_v1");
+    assert_eq!(first.event_frames.len(), 2);
+
+    // Replay must not publish again. A second dispatch must advance even
+    // when wall time remains behind the entire merged timeline.
+    assert_eq!(
+        send_for(&mut runtime, None, &route, Some("first")).unwrap(),
+        send
+    );
+    assert_eq!(resume(&runtime, &event.event_id).events.len(), 1);
+    let second = send_for(&mut runtime, None, &route, Some("second")).unwrap();
+    let next = resume(&runtime, &event.event_id);
+    assert_eq!(next.events.len(), 2);
+    assert_eq!(next.events[0].event_id, event.event_id);
+    assert!(next.events[1].timestamp_ms > event.timestamp_ms);
+    let UnifiedEvent::Module(module) = &next.events[1].event else {
+        panic!("expected the second delivery");
+    };
+    assert_eq!(module.payload["delivery_id"], second["delivery_id"]);
+    assert!(matches!(
+        send_for(&mut runtime, None, &route, Some("third")),
+        Err(DeliverySendError::RateLimited {
+            window_start_ms: 0,
+            ..
+        })
+    ));
+    assert_eq!(delivery_send_events(&runtime), 2);
+    runtime.shutdown();
+}
+
+#[test]
 #[ignore]
 fn phase10_routing_resolved_timestamp_never_regresses_merged_timeline() {
     let mut runtime = routing_delivery_runtime();

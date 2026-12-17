@@ -119,21 +119,28 @@ async fn wait_for_settlement(answers: Vec<watch::Receiver<Option<SharedAnswer>>>
 }
 
 impl MetaRuntimeHandle {
-    fn refresh_delivery_clocks_from_now(&mut self) {
-        let observed_now_ms = current_time_ms().saturating_sub(self.delivery_runtime_epoch_ms);
-        self.delivery_now_floor_ms = self.delivery_now_floor_ms.max(observed_now_ms);
-        self.delivery_clock_ms = self.delivery_clock_ms.max(self.delivery_now_floor_ms);
+    fn delivery_elapsed_ms(&self) -> u64 {
+        u64::try_from(self.delivery_started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    pub(super) fn next_route_resolved_timestamp_ms(&mut self) -> u64 {
-        self.refresh_delivery_clocks_from_now();
-        let latest_merged_timestamp_ms = self
+    /// Stamp each publication under the owner lock, including settlements
+    /// that complete out of reservation order. Equal timestamps sort by ID,
+    /// which could put a later delivery behind an observed routing checkpoint.
+    /// Never feed this logical increment back into rate-window accounting.
+    pub(super) fn next_delivery_event_timestamp_ms(&mut self) -> u64 {
+        let latest = self
             .merged_events
             .last()
             .map_or(0, |event| event.timestamp_ms);
-        let timestamp_ms = self.delivery_clock_ms.max(latest_merged_timestamp_ms);
-        self.delivery_clock_ms = timestamp_ms;
-        timestamp_ms
+        self.delivery_event_clock_ms = self
+            .delivery_event_clock_ms
+            .max(latest)
+            .saturating_add(1)
+            .max(
+                self.delivery_epoch_ms
+                    .saturating_add(self.delivery_elapsed_ms()),
+            );
+        self.delivery_event_clock_ms
     }
 
     fn scoped_idempotency_key(route_id: &str, idempotency_key: &str) -> String {
@@ -325,8 +332,7 @@ impl MetaRuntimeHandle {
         };
         let module = module.clone();
         let pre_spawn = pre_spawn.cloned();
-        self.refresh_delivery_clocks_from_now();
-        let rate_window_now_ms = self.delivery_now_floor_ms;
+        let rate_window_now_ms = self.delivery_elapsed_ms();
         let window_start_ms = rate_window_now_ms - (rate_window_now_ms % DELIVERY_RATE_WINDOW_MS);
         self.prune_delivery_rate_window_counts(window_start_ms);
         let rate_key = DeliveryRateWindowKey {
@@ -369,7 +375,7 @@ impl MetaRuntimeHandle {
             module,
             pre_spawn,
             rate_key,
-            first_attempt_ms: self.delivery_clock_ms,
+            first_attempt_ms: self.delivery_epoch_ms.saturating_add(rate_window_now_ms),
         })))
     }
 
@@ -423,7 +429,7 @@ impl MetaRuntimeHandle {
             status,
             backoff_ms: 0,
         }];
-        self.refresh_delivery_clocks_from_now();
+        let timestamp_ms = self.next_delivery_event_timestamp_ms();
         let record = DeliveryRecord {
             receipt_contract: DeliveryReceiptContract::AdapterReceiptV1,
             delivery_id,
@@ -465,7 +471,7 @@ impl MetaRuntimeHandle {
             EventEnvelope {
                 event_id: format!("evt-delivery-{delivery_sequence:06}"),
                 source: "module".to_string(),
-                timestamp_ms: self.delivery_clock_ms,
+                timestamp_ms,
                 event: UnifiedEvent::Module(ModuleEvent {
                     module: "delivery".to_string(),
                     event_type: "send".to_string(),

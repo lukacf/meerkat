@@ -212,11 +212,14 @@ records an answer.
 
 ## Clock ordering
 
-Routing and delivery timestamps use a runtime-relative monotonic floor.
-Resolving a route advances the delivery clock to at least the latest
-merged-event timestamp. The gateway stamps the attempt when reserving
-dispatch and the send event on completion. Concurrent calls may complete
-out of order. Use the delivery ID to correlate their results.
+Each route resolution and delivery settlement advances the logical event
+clock past the latest merged event. Resuming from a routing checkpoint
+includes the checkpoint itself, followed by any later delivery in the
+replay window. The gateway stamps the attempt at reservation and publishes
+the send event on completion. Attempt timestamps are Unix milliseconds
+from the runtime's wall-clock start plus monotonic elapsed time. Only
+elapsed time advances rate-limit windows. Concurrent calls can finish
+out of order. Correlate by delivery ID.
 
 ## See also
 

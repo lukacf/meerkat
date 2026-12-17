@@ -1604,9 +1604,11 @@ pub struct MetaRuntimeHandle {
     /// By mob (none for the host's default mob) and route key.
     runtime_routes: BTreeMap<(Option<String>, String), RuntimeRoute>,
     delivery_sequence: u64,
-    delivery_runtime_epoch_ms: u64,
-    delivery_now_floor_ms: u64,
-    delivery_clock_ms: u64,
+    // Elapsed time controls quotas. Anchor it once to stamp real attempts
+    // in Unix milliseconds. Merged event ordering has a separate clock.
+    delivery_started_at: std::time::Instant,
+    delivery_epoch_ms: u64,
+    delivery_event_clock_ms: u64,
     /// The deliveries the host keeps, by mob (none for the host's default
     /// mob), each mob's oldest first. A mob keeps its newest
     /// `DELIVERY_HISTORY_LIMIT_MAX`: what one mob sends never drops another

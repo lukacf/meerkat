@@ -245998,6 +245998,149 @@
   },
   "WorkOrderRead": {
     "$defs": {
+      "ArtifactId": {
+        "description": "Stable realm-local artifact identifier.",
+        "type": "string"
+      },
+      "FileRevision": {
+        "additionalProperties": false,
+        "description": "Exact immutable input to an operation. A reference conveys no permission.\nThe revision belongs to this artifact in this realm, even if other artifacts\nshare the same physical bytes.",
+        "properties": {
+          "artifact_id": {
+            "$ref": "#/$defs/ArtifactId"
+          },
+          "realm": {
+            "$ref": "#/$defs/RealmId"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "realm",
+          "artifact_id",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "FileRight": {
+        "description": "Independently grantable operations on a pinned file. Deriving an output\ndoes not change the source or authorize release to another audience.",
+        "enum": [
+          "read",
+          "derive",
+          "reshare",
+          "deliver"
+        ],
+        "type": "string"
+      },
+      "PrincipalId": {
+        "description": "Stable, caller-visible principal id.\n\nLegacy deserialization preserves previously persisted strings, including\nthose rejected by [`Self::new`]. Qualified [`PrincipalRef`] deserialization\nvalidates the id; migrating unqualified persisted ids is a separate step.",
+        "type": "string"
+      },
+      "PrincipalKind": {
+        "description": "Generic principal categories. Product-specific role names belong outside\ncore and may be mapped to these typed categories by clients.",
+        "enum": [
+          "human",
+          "personal_agent",
+          "shared_agent",
+          "runtime_host",
+          "service_account"
+        ],
+        "type": "string"
+      },
+      "PrincipalQualification": {
+        "description": "Whether an identity has an explicit trust-domain namespace.\n\nUnqualified identity preserves trusted-embedded and legacy wire contracts;\nit must not be silently assigned a domain for governed use. Qualification\nis identity vocabulary, not proof of authentication or authorization.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "unqualified",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "qualified",
+                "type": "string"
+              },
+              "trust_domain_id": {
+                "$ref": "#/$defs/TrustDomainId"
+              }
+            },
+            "required": [
+              "kind",
+              "trust_domain_id"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "PrincipalRef": {
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "qualification": {
+                  "properties": {
+                    "kind": {
+                      "const": "qualified"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                }
+              },
+              "required": [
+                "qualification"
+              ]
+            },
+            "then": {
+              "properties": {
+                "id": {
+                  "allOf": [
+                    {
+                      "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]"
+                    },
+                    {
+                      "not": {
+                        "pattern": "[\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\u0008\\u0009\\u000a\\u000b\\u000c\\u000d\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\\u007f\\u0080\\u0081\\u0082\\u0083\\u0084\\u0085\\u0086\\u0087\\u0088\\u0089\\u008a\\u008b\\u008c\\u008d\\u008e\\u008f\\u0090\\u0091\\u0092\\u0093\\u0094\\u0095\\u0096\\u0097\\u0098\\u0099\\u009a\\u009b\\u009c\\u009d\\u009e\\u009f]"
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ],
+        "description": "Typed principal reference.\n\nPublic fields preserve the existing data contract, so an in-memory value\nis not proof of valid or authenticated identity. Governed admission must\ncall [`Self::validate_qualified`] and separately establish caller authority.",
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/PrincipalId"
+          },
+          "kind": {
+            "$ref": "#/$defs/PrincipalKind"
+          },
+          "qualification": {
+            "$ref": "#/$defs/PrincipalQualification"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
       "ProposedWorkItem": {
         "additionalProperties": false,
         "description": "The item an assign offer proposes.\n\nIt is content only. No item exists for it until the offer is accepted:\nan offer that is declined, withdrawn, superseded or runs out leaves\nnothing behind in the graph.\n\nBuild one with [`ProposedWorkItem::new`].",
@@ -246018,6 +246161,24 @@
           "title"
         ],
         "type": "object"
+      },
+      "RealmId": {
+        "description": "Opaque slug identifying a realm.",
+        "type": "string"
+      },
+      "TrustDomainId": {
+        "allOf": [
+          {
+            "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]"
+          },
+          {
+            "not": {
+              "pattern": "[\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\u0008\\u0009\\u000a\\u000b\\u000c\\u000d\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\\u007f\\u0080\\u0081\\u0082\\u0083\\u0084\\u0085\\u0086\\u0087\\u0088\\u0089\\u008a\\u008b\\u008c\\u008d\\u008e\\u008f\\u0090\\u0091\\u0092\\u0093\\u0094\\u0095\\u0096\\u0097\\u0098\\u0099\\u009a\\u009b\\u009c\\u009d\\u009e\\u009f]"
+            }
+          }
+        ],
+        "description": "Exact, opaque trust-domain namespace for a qualified principal id.\n\nDomain ids are not inferred from hostnames or normalized. Constructing one\nvalidates its syntax, not the caller's authority to assert that domain.",
+        "type": "string"
       },
       "WorkActorRecord": {
         "description": "What a record keeps of the actor that made a decision.\n\nProvenance only: it grants nothing, and no constructor turns it back into\na [`WorkActor`].",
@@ -246211,6 +246372,17 @@
             },
             "type": "array"
           },
+          "file_result": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkOrderFileResult"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The pinned output registered for a completed file assignment."
+          },
           "outcome": {
             "$ref": "#/$defs/WorkOrderCloseOutcome",
             "description": "The outcome."
@@ -246286,6 +246458,75 @@
             "type": "object"
           }
         ]
+      },
+      "WorkOrderFileResult": {
+        "additionalProperties": false,
+        "description": "A proposed link to a published result. Its identity is supplied by the\ncaller, but the file owner must witness that exact registration and the\nreturn audience at completion. The evidence id names current evidence on\nthe subject item. Neither an evidence label nor a digest is proof.",
+        "properties": {
+          "evidence_id": {
+            "type": "string"
+          },
+          "file": {
+            "$ref": "#/$defs/FileRevision"
+          },
+          "operation_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file",
+          "evidence_id",
+          "operation_id"
+        ],
+        "type": "object"
+      },
+      "WorkOrderFiles": {
+        "additionalProperties": false,
+        "description": "Required input revisions for a local assignment. Their order is part\nof the request. All must be readable to authorize the handoff.",
+        "properties": {
+          "expires_at_ms": {
+            "description": "Independent of the offer deadline and the holder's claim.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "grant_temporary": {
+            "description": "Explicitly request temporary, order-scoped access. By default\nthe assignee must already have independent rights on every input.",
+            "type": "boolean"
+          },
+          "inputs": {
+            "items": {
+              "$ref": "#/$defs/FileRevision"
+            },
+            "type": "array"
+          },
+          "purpose": {
+            "type": "string"
+          },
+          "result_required": {
+            "type": "boolean"
+          },
+          "return_to": {
+            "$ref": "#/$defs/PrincipalRef",
+            "description": "Qualified return audience, verified by the host against the requester."
+          },
+          "rights": {
+            "description": "Only read and, for a derived report, derive.",
+            "items": {
+              "$ref": "#/$defs/FileRight"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "inputs",
+          "rights",
+          "expires_at_ms",
+          "return_to",
+          "purpose",
+          "result_required"
+        ],
+        "type": "object"
       },
       "WorkOrderId": {
         "description": "Identity of one work order within its realm and namespace.\n\nMinted by the service with [`WorkOrderId::generated`] when an offer\ncommits. A caller never chooses it: an offer request has no id field,\nand a later input names the id the offer's receipt returned.",
@@ -246794,6 +247035,17 @@
         "additionalProperties": false,
         "description": "The terms an offer states.\n\nStart from [`WorkOrderTerms::default`].",
         "properties": {
+          "files": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkOrderFiles"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Exact local assignment inputs. This field records no grant."
+          },
           "holder_lease_seconds": {
             "description": "The lease the acceptor's claim receives at acceptance, in seconds;\n`None` for a claim without a lease. At most\n[`MAX_WORK_CLAIM_LEASE_SECONDS`].",
             "format": "uint64",
@@ -246898,6 +247150,10 @@
           "$ref": "#/$defs/WorkOrderReadDecision"
         },
         "type": "array"
+      },
+      "files_unavailable": {
+        "description": "The party's assignment has a required file or result that cannot\ncurrently be shown. No private file metadata is provided by this flag.",
+        "type": "boolean"
       },
       "id": {
         "$ref": "#/$defs/WorkOrderId",
@@ -247014,6 +247270,149 @@
   },
   "WorkOrdersResult": {
     "$defs": {
+      "ArtifactId": {
+        "description": "Stable realm-local artifact identifier.",
+        "type": "string"
+      },
+      "FileRevision": {
+        "additionalProperties": false,
+        "description": "Exact immutable input to an operation. A reference conveys no permission.\nThe revision belongs to this artifact in this realm, even if other artifacts\nshare the same physical bytes.",
+        "properties": {
+          "artifact_id": {
+            "$ref": "#/$defs/ArtifactId"
+          },
+          "realm": {
+            "$ref": "#/$defs/RealmId"
+          },
+          "revision": {
+            "format": "uint64",
+            "minimum": 1,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "realm",
+          "artifact_id",
+          "revision"
+        ],
+        "type": "object"
+      },
+      "FileRight": {
+        "description": "Independently grantable operations on a pinned file. Deriving an output\ndoes not change the source or authorize release to another audience.",
+        "enum": [
+          "read",
+          "derive",
+          "reshare",
+          "deliver"
+        ],
+        "type": "string"
+      },
+      "PrincipalId": {
+        "description": "Stable, caller-visible principal id.\n\nLegacy deserialization preserves previously persisted strings, including\nthose rejected by [`Self::new`]. Qualified [`PrincipalRef`] deserialization\nvalidates the id; migrating unqualified persisted ids is a separate step.",
+        "type": "string"
+      },
+      "PrincipalKind": {
+        "description": "Generic principal categories. Product-specific role names belong outside\ncore and may be mapped to these typed categories by clients.",
+        "enum": [
+          "human",
+          "personal_agent",
+          "shared_agent",
+          "runtime_host",
+          "service_account"
+        ],
+        "type": "string"
+      },
+      "PrincipalQualification": {
+        "description": "Whether an identity has an explicit trust-domain namespace.\n\nUnqualified identity preserves trusted-embedded and legacy wire contracts;\nit must not be silently assigned a domain for governed use. Qualification\nis identity vocabulary, not proof of authentication or authorization.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "unqualified",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "const": "qualified",
+                "type": "string"
+              },
+              "trust_domain_id": {
+                "$ref": "#/$defs/TrustDomainId"
+              }
+            },
+            "required": [
+              "kind",
+              "trust_domain_id"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "PrincipalRef": {
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "qualification": {
+                  "properties": {
+                    "kind": {
+                      "const": "qualified"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                }
+              },
+              "required": [
+                "qualification"
+              ]
+            },
+            "then": {
+              "properties": {
+                "id": {
+                  "allOf": [
+                    {
+                      "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]"
+                    },
+                    {
+                      "not": {
+                        "pattern": "[\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\u0008\\u0009\\u000a\\u000b\\u000c\\u000d\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\\u007f\\u0080\\u0081\\u0082\\u0083\\u0084\\u0085\\u0086\\u0087\\u0088\\u0089\\u008a\\u008b\\u008c\\u008d\\u008e\\u008f\\u0090\\u0091\\u0092\\u0093\\u0094\\u0095\\u0096\\u0097\\u0098\\u0099\\u009a\\u009b\\u009c\\u009d\\u009e\\u009f]"
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ],
+        "description": "Typed principal reference.\n\nPublic fields preserve the existing data contract, so an in-memory value\nis not proof of valid or authenticated identity. Governed admission must\ncall [`Self::validate_qualified`] and separately establish caller authority.",
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/PrincipalId"
+          },
+          "kind": {
+            "$ref": "#/$defs/PrincipalKind"
+          },
+          "qualification": {
+            "$ref": "#/$defs/PrincipalQualification"
+          }
+        },
+        "required": [
+          "kind",
+          "id"
+        ],
+        "type": "object"
+      },
       "ProposedWorkItem": {
         "additionalProperties": false,
         "description": "The item an assign offer proposes.\n\nIt is content only. No item exists for it until the offer is accepted:\nan offer that is declined, withdrawn, superseded or runs out leaves\nnothing behind in the graph.\n\nBuild one with [`ProposedWorkItem::new`].",
@@ -247034,6 +247433,24 @@
           "title"
         ],
         "type": "object"
+      },
+      "RealmId": {
+        "description": "Opaque slug identifying a realm.",
+        "type": "string"
+      },
+      "TrustDomainId": {
+        "allOf": [
+          {
+            "pattern": "[^\\u0009\\u000a\\u000b\\u000c\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000\\u2001\\u2002\\u2003\\u2004\\u2005\\u2006\\u2007\\u2008\\u2009\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]"
+          },
+          {
+            "not": {
+              "pattern": "[\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\u0008\\u0009\\u000a\\u000b\\u000c\\u000d\\u000e\\u000f\\u0010\\u0011\\u0012\\u0013\\u0014\\u0015\\u0016\\u0017\\u0018\\u0019\\u001a\\u001b\\u001c\\u001d\\u001e\\u001f\\u007f\\u0080\\u0081\\u0082\\u0083\\u0084\\u0085\\u0086\\u0087\\u0088\\u0089\\u008a\\u008b\\u008c\\u008d\\u008e\\u008f\\u0090\\u0091\\u0092\\u0093\\u0094\\u0095\\u0096\\u0097\\u0098\\u0099\\u009a\\u009b\\u009c\\u009d\\u009e\\u009f]"
+            }
+          }
+        ],
+        "description": "Exact, opaque trust-domain namespace for a qualified principal id.\n\nDomain ids are not inferred from hostnames or normalized. Constructing one\nvalidates its syntax, not the caller's authority to assert that domain.",
+        "type": "string"
       },
       "WorkActorRecord": {
         "description": "What a record keeps of the actor that made a decision.\n\nProvenance only: it grants nothing, and no constructor turns it back into\na [`WorkActor`].",
@@ -247227,6 +247644,17 @@
             },
             "type": "array"
           },
+          "file_result": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkOrderFileResult"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The pinned output registered for a completed file assignment."
+          },
           "outcome": {
             "$ref": "#/$defs/WorkOrderCloseOutcome",
             "description": "The outcome."
@@ -247302,6 +247730,75 @@
             "type": "object"
           }
         ]
+      },
+      "WorkOrderFileResult": {
+        "additionalProperties": false,
+        "description": "A proposed link to a published result. Its identity is supplied by the\ncaller, but the file owner must witness that exact registration and the\nreturn audience at completion. The evidence id names current evidence on\nthe subject item. Neither an evidence label nor a digest is proof.",
+        "properties": {
+          "evidence_id": {
+            "type": "string"
+          },
+          "file": {
+            "$ref": "#/$defs/FileRevision"
+          },
+          "operation_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "file",
+          "evidence_id",
+          "operation_id"
+        ],
+        "type": "object"
+      },
+      "WorkOrderFiles": {
+        "additionalProperties": false,
+        "description": "Required input revisions for a local assignment. Their order is part\nof the request. All must be readable to authorize the handoff.",
+        "properties": {
+          "expires_at_ms": {
+            "description": "Independent of the offer deadline and the holder's claim.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "grant_temporary": {
+            "description": "Explicitly request temporary, order-scoped access. By default\nthe assignee must already have independent rights on every input.",
+            "type": "boolean"
+          },
+          "inputs": {
+            "items": {
+              "$ref": "#/$defs/FileRevision"
+            },
+            "type": "array"
+          },
+          "purpose": {
+            "type": "string"
+          },
+          "result_required": {
+            "type": "boolean"
+          },
+          "return_to": {
+            "$ref": "#/$defs/PrincipalRef",
+            "description": "Qualified return audience, verified by the host against the requester."
+          },
+          "rights": {
+            "description": "Only read and, for a derived report, derive.",
+            "items": {
+              "$ref": "#/$defs/FileRight"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "inputs",
+          "rights",
+          "expires_at_ms",
+          "return_to",
+          "purpose",
+          "result_required"
+        ],
+        "type": "object"
       },
       "WorkOrderId": {
         "description": "Identity of one work order within its realm and namespace.\n\nMinted by the service with [`WorkOrderId::generated`] when an offer\ncommits. A caller never chooses it: an offer request has no id field,\nand a later input names the id the offer's receipt returned.",
@@ -247536,6 +248033,10 @@
               "$ref": "#/$defs/WorkOrderReadDecision"
             },
             "type": "array"
+          },
+          "files_unavailable": {
+            "description": "The party's assignment has a required file or result that cannot\ncurrently be shown. No private file metadata is provided by this flag.",
+            "type": "boolean"
           },
           "id": {
             "$ref": "#/$defs/WorkOrderId",
@@ -247974,6 +248475,17 @@
         "additionalProperties": false,
         "description": "The terms an offer states.\n\nStart from [`WorkOrderTerms::default`].",
         "properties": {
+          "files": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/WorkOrderFiles"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Exact local assignment inputs. This field records no grant."
+          },
           "holder_lease_seconds": {
             "description": "The lease the acceptor's claim receives at acceptance, in seconds;\n`None` for a claim without a lease. At most\n[`MAX_WORK_CLAIM_LEASE_SECONDS`].",
             "format": "uint64",

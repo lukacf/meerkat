@@ -1480,6 +1480,19 @@ impl WorkGraphStore for SqliteWorkGraphStore {
         .await
     }
 
+    async fn visit_order_subject_held(
+        &self,
+        scope: crate::WorkOrderScope,
+        id: WorkOrderId,
+        reader: crate::WorkGraphAudienceGrant,
+        visit: crate::WorkOrderSubjectVisit,
+    ) -> Result<bool, WorkGraphError> {
+        hand_over(self, move |store| {
+            answered(store.visit_order_subject_held(scope, id, reader, visit))
+        })
+        .await
+    }
+
     async fn get_order(
         &self,
         realm_id: &str,

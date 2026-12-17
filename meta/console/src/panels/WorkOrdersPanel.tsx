@@ -4,6 +4,7 @@ import { RangePager, pageRange } from "../../../packages/console-components/src/
 import { filterWords } from "./record-pages";
 import { handoffReport, type HandoffContext } from "../lib/handoff-standing";
 import { HandoffDetail, HandoffFlag, HandoffStanding } from "./HandoffStanding";
+import { useNavigationFocus } from "../lib/navigation-focus";
 import { createConsoleId } from "../lib/id";
 import {
   CLOSE_OUTCOMES,
@@ -254,6 +255,7 @@ function WorkOrderTitle({ order, titleOf, readTitles }: {
  */
 export function WorkOrdersPanel({
   api,
+  launchTeam,
   memberTitle = noTitle,
   itemTitle = noTitle,
   readTitles = PAGE_ITEM_TITLES,
@@ -265,6 +267,7 @@ export function WorkOrdersPanel({
   now,
 }: {
   api: WorkOrdersApi;
+  launchTeam?: boolean;
   /** A title for an owner's id, where the console has one. */
   memberTitle?: (ownerId: string) => string | undefined;
   /** A title for an item's id, where the console has one. */
@@ -678,6 +681,15 @@ export function WorkOrdersPanel({
     setSelected(orderId);
     setOpened(null);
   };
+
+  // File links belong to the launch team. Search only the same lists the
+  // caller can already read and never interrupt an action in progress.
+  useNavigationFocus("work-order", id => {
+    if (!launchTeam || busy || opened) return;
+    clearFilters();
+    setQuery(id);
+    select(id);
+  });
 
   // ── One order's actions ─────────────────────────────────────────────
   /** What the caller may do to an order at one place, with the second step

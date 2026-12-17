@@ -43,6 +43,8 @@ const REALM: &str = "realm.alpha";
 const INCARNATION: &str = "0190a7c8-1111-4222-8333-444455556666";
 
 #[cfg(not(target_arch = "wasm32"))]
+mod file_assignments;
+#[cfg(not(target_arch = "wasm32"))]
 mod held_inputs_on_a_file;
 
 type Between = Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -6902,6 +6904,7 @@ async fn a_reduced_read_holds_nothing_the_exchange_does_not_carry() {
     order.supersedes = Some(other_order.clone());
     order.superseded_by = Some(other_order.clone());
     order.closure = Some(WorkOrderClosure {
+        file_result: None,
         outcome: WorkOrderCloseOutcome::HandedOver,
         evidence: vec![WorkOrderEvidenceRef::item("evidence-1")],
         successor: Some(other_order),

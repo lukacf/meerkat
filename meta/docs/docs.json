@@ -71,6 +71,7 @@
               "guides/console-mcp",
               "guides/long-term-agents",
               "guides/work-orders",
+              "guides/shared-files",
               "guides/flow-editor",
               "guides/authentication",
               "guides/deployment",

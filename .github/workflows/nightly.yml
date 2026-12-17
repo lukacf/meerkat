@@ -882,6 +882,7 @@ jobs:
               - auth
               - detached_job
               - durable_decision
+              - file_upload_lifecycle
               - forked_participant_lifecycle
               - grant_authority
               - host_store_writer_fence

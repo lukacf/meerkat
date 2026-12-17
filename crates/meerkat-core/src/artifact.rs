@@ -19,6 +19,30 @@ use std::fmt;
 #[serde(transparent)]
 pub struct ArtifactId(String);
 
+/// Exact immutable input to an operation. A reference conveys no permission.
+/// The revision belongs to this artifact in this realm, even if other artifacts
+/// share the same physical bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct FileRevision {
+    pub realm: crate::connection::RealmId,
+    pub artifact_id: ArtifactId,
+    pub revision: std::num::NonZeroU64,
+}
+
+/// Independently grantable operations on a pinned file. Deriving an output
+/// does not change the source or authorize release to another audience.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum FileRight {
+    Read,
+    Derive,
+    Reshare,
+    Deliver,
+}
+
 impl ArtifactId {
     pub fn new(value: impl Into<String>) -> Result<Self, ArtifactError> {
         let value = value.into();

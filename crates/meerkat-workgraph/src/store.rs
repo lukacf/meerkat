@@ -1560,6 +1560,20 @@ pub trait WorkGraphStore: Send + Sync {
         self.commit_order_step_while(step, hold.as_ref()).await
     }
 
+    /// Run a bounded host operation under the same exclusion used by
+    /// order steps and item writes. The order, subject, reader's audience
+    /// (including ancestors) and clock come from that observation. A store
+    /// without this capability must leave the callback uncalled.
+    async fn visit_order_subject_held(
+        &self,
+        _scope: crate::WorkOrderScope,
+        _id: WorkOrderId,
+        _reader: crate::WorkGraphAudienceGrant,
+        _visit: crate::WorkOrderSubjectVisit,
+    ) -> Result<bool, WorkGraphError> {
+        Err(unsupported(self.kind()))
+    }
+
     /// Read one order by id in one realm and namespace; `None` when there
     /// is none. A plain read: it checks no party and no authority (the
     /// service does) and writes nothing.
@@ -5126,6 +5140,35 @@ impl WorkGraphStore for MemoryWorkGraphStore {
             Some(outcome) => Ok(crate::order_hold::WorkOrderHeldStepOutcome::Step(outcome?)),
             None => Ok(crate::order_hold::WorkOrderHeldStepOutcome::NotCurrent),
         }
+    }
+
+    async fn visit_order_subject_held(
+        &self,
+        scope: crate::WorkOrderScope,
+        id: WorkOrderId,
+        reader: crate::WorkGraphAudienceGrant,
+        visit: crate::WorkOrderSubjectVisit,
+    ) -> Result<bool, WorkGraphError> {
+        let guard = self.inner.read().await;
+        let realm = &scope.realm_id;
+        let namespace = &scope.namespace;
+        let Some(order) = guard.order(realm, namespace, &id) else {
+            return Ok(false);
+        };
+        crate::order_store::check_current_order_reader(
+            Some(&order),
+            Some(&reader),
+            |id, reader| Ok(guard.gives_item(realm, namespace, id, reader)),
+        )?;
+        let Some(item) = order
+            .subject
+            .item_id()
+            .and_then(|key| guard.items.get(&item_key(realm, namespace, key)))
+        else {
+            return Ok(false);
+        };
+        visit(&order, item, self.get_store_time_utc().await?);
+        Ok(true)
     }
 
     async fn get_order(
@@ -9778,6 +9821,40 @@ impl WorkGraphStore for OnThisThread<'_> {
         hold: &dyn crate::order_hold::WorkOrderCommitHold,
     ) -> Result<crate::order_hold::WorkOrderHeldStepOutcome, WorkGraphError> {
         self.commit_order_step_while_sqlite(step, hold)
+    }
+
+    async fn visit_order_subject_held(
+        &self,
+        scope: crate::WorkOrderScope,
+        id: WorkOrderId,
+        reader: crate::WorkGraphAudienceGrant,
+        visit: crate::WorkOrderSubjectVisit,
+    ) -> Result<bool, WorkGraphError> {
+        self.with_connection(|conn| {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|e| WorkGraphError::Store(e.to_string()))?;
+            let realm = &scope.realm_id;
+            let namespace = &scope.namespace;
+            let Some(order) = crate::order_store_sqlite::read_order(&tx, realm, namespace, &id)?
+            else {
+                return Ok(false);
+            };
+            crate::order_store::check_current_order_reader(
+                Some(&order),
+                Some(&reader),
+                |id, reader| sqlite_gives_item(&tx, realm, namespace, id, reader),
+            )?;
+            let Some(item_id) = order.subject.item_id() else {
+                return Ok(false);
+            };
+            let Some(item) = select_item(&tx, realm, namespace, item_id)? else {
+                return Ok(false);
+            };
+            // No graph write. Release the IMMEDIATE transaction by drop.
+            visit(&order, &item, Utc::now());
+            Ok(true)
+        })
     }
 
     async fn get_order(

@@ -3637,6 +3637,11 @@ if (section()) {
     "mob runs the codegen parity suite and the gpt-live replays",
   );
   assert.deepEqual(names(planFor(["crates/meerkat-machine-codegen/tests/runtime_alphabet_parity.rs"])), ["meerkat-machine-codegen"]);
+  assert.deepEqual(
+    names(planFor(["crates/meerkat-files/src/lifecycle.rs"])),
+    ["meerkat-machine-codegen"],
+    "the file upload lifecycle runs the runtime schema parity suite",
+  );
   // The store and cold-restart suites follow every store backend change.
   assert.deepEqual(names(planFor(["crates/meerkat-sqlite/src/lib.rs"])), ["meerkat"]);
   const store = planFor(["crates/meerkat-store/src/lib.rs"]);

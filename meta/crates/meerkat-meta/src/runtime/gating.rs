@@ -808,8 +808,9 @@ impl MetaRuntimeHandle {
         }
     }
 
-    pub(crate) fn promotion_depends_on(&self, id: &str) -> bool {
-        self.gates.promotion_depends_on(id)
+    /// Retained promotion lineage in re-key order, independent of audit pruning.
+    pub(crate) fn promotion_hops(&self, id: &str) -> Option<&[String]> {
+        self.gates.promotion_hops(id)
     }
 
     pub(crate) fn consume_promotion_end(&mut self, id: &str) {
@@ -2991,7 +2992,7 @@ mod withdraw_tests {
         let mut upgraded = owner();
         upgraded.restore_gating_state(legacy).unwrap();
         upgraded.reconcile_promotion_consumers(std::iter::once(prior.as_str()));
-        assert!(upgraded.promotion_depends_on(&prior));
+        assert!(upgraded.promotion_hops(&prior).is_some());
         upgraded
             .decide_gating_action(decide(&prior, GatingDecision::Approve))
             .unwrap();
@@ -3017,8 +3018,8 @@ mod withdraw_tests {
         let (fresh, _) = restarted.prepare_gating_action(r3(), None, None, true, None);
         let fresh = fresh.pending_id.unwrap();
         restarted.reconcile_promotion_consumers(std::iter::empty());
-        assert!(!restarted.promotion_depends_on(&prior));
-        assert!(restarted.promotion_depends_on(&fresh));
+        assert!(restarted.promotion_hops(&prior).is_none());
+        assert!(restarted.promotion_hops(&fresh).is_some());
         let another = pend(&mut restarted);
         restarted
             .withdraw_gating_action(withdraw(&another, None))
@@ -3027,7 +3028,7 @@ mod withdraw_tests {
         twice
             .restore_gating_state(restarted.gating_state_snapshot())
             .unwrap();
-        assert!(twice.promotion_depends_on(&fresh));
+        assert!(twice.promotion_hops(&fresh).is_some());
     }
 
     #[test]

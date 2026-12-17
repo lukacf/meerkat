@@ -347,6 +347,7 @@ impl EndsToldOnceStored {
 /// its private row representation, read in the same transaction.
 pub(crate) struct Stored {
     pub(crate) snapshot: Option<GatingStateSnapshot>,
+    pub(crate) edits: crate::runtime::GatingEdits,
     pub(crate) stamp: Option<Arc<str>>,
 }
 
@@ -360,6 +361,7 @@ impl Stored {
         Ok(Self {
             snapshot,
             stamp: document.map(Arc::from),
+            edits: crate::runtime::GatingEdits::default(),
         })
     }
 }
@@ -433,7 +435,7 @@ impl GatingStatePersistence {
             return None;
         };
         if let Some(snapshot) = document.snapshot
-            && let Err(error) = owner.restore_gating_state(snapshot)
+            && let Err(error) = owner.restore_gating_rows(snapshot, document.edits)
         {
             owner.mark_gating_store_unavailable();
             tracing::error!(%error, "cannot restore the approval ledger, changes are disabled");
@@ -825,6 +827,24 @@ mod tests {
             CREATE TRIGGER counted_insert AFTER INSERT ON meta_metadata BEGIN INSERT INTO observed VALUES (NEW.key); END;
             CREATE TRIGGER counted_delete AFTER DELETE ON meta_metadata BEGIN INSERT INTO observed VALUES (OLD.key); END;
         ").unwrap();
+        // Simulate an ordinary restart. A new writer must claim the
+        // previous version, but it must not rewrite 512 live actions
+        // and a full audit ring just to take ownership.
+        let mut restarted = fixture();
+        let writer = GatingStatePersistence::restore(&db, &mut restarted)
+            .await
+            .unwrap();
+        let owner = Arc::new(tokio::sync::Mutex::new(restarted));
+        assert!(writer.persist(&owner).await);
+        let changed: Vec<String> = inspector
+            .prepare("SELECT key FROM observed")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(changed, ["realm_document/gating/state"]);
+        inspector.execute("DELETE FROM observed", []).unwrap();
         let reject = |id: &str| GatingDecideRequest {
             pending_id: id.into(),
             approver_id: "person:owner".into(),
@@ -887,10 +907,22 @@ mod tests {
             Arc::new(SqliteMetadataStore::open(&path).unwrap());
         let snapshot = persisted(&reopened).await;
         assert_eq!(snapshot, owner.lock().await.gating_state_snapshot());
-        recovered.restore_gating_state(snapshot).unwrap();
+        let resumed = GatingStatePersistence::restore(&reopened, &mut recovered)
+            .await
+            .unwrap();
         assert_eq!(
             recovered.list_gating_pending(),
             owner.lock().await.list_gating_pending()
+        );
+        // Gaps in both ordinal sequences, plus a wrapped audit. Commit
+        // immediately on restart, before the initial head exchange.
+        recovered.decide_gating_action(reject(&ids[1])).unwrap();
+        hold(&mut recovered);
+        let next = Arc::new(tokio::sync::Mutex::new(recovered));
+        assert!(resumed.persist(&next).await);
+        assert_eq!(
+            persisted(&db).await,
+            next.lock().await.gating_state_snapshot()
         );
         inspector
             .execute(

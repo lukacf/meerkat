@@ -92,9 +92,11 @@ earlier commitment. Shutdown flushes the latest state.
 
 SQLite commits changed actions, audit entries and the ledger version in
 one transaction. For example, rejecting one of 512 open requests normally
-changes three rows. Startup and recovery after an interrupted write can
-rebuild the full set. Hosted document stores still commit one complete
-document. The request limits, decision rules and deadlines are the same.
+changes three rows. After a normal restart the new owner checks the stored
+version and updates only the head and any changes made during recovery.
+An import or failed write can trigger a full rebuild. Hosted document
+stores still commit one complete document. The request limits, decision
+rules and deadlines are the same.
 
 Use `persistent_state` on `rpc_gateway`, `persistent_sessions: true` on
 `meta_gateway`, or a durable host realm. Custom durable metadata stores

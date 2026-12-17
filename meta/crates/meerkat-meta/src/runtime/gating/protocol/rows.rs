@@ -9,11 +9,13 @@
 use super::*;
 
 #[derive(Default, Debug)]
-pub(super) struct Edits(Option<Tracking>);
+pub(crate) struct Edits(Option<Tracking>);
 
 #[derive(Debug, Default)]
 struct Tracking {
-    staged: u64,
+    // None while adopting a SQLite head from an earlier owner. The
+    // first commit must still exchange that head for our own epoch.
+    staged: Option<u64>,
     next_position: u64,
     positions: BTreeMap<String, u64>,
     touched: BTreeSet<String>,
@@ -43,7 +45,11 @@ impl Edits {
     pub(super) fn appended(&mut self, action: &str) {
         self.changed(action);
         if let Some(rows) = &mut self.0 {
-            rows.append(action);
+            if rows.next_position == u64::MAX {
+                self.0 = None;
+            } else {
+                rows.append(action);
+            }
         }
     }
 
@@ -97,7 +103,7 @@ impl Book {
             .edits
             .0
             .as_ref()
-            .is_none_or(|t| Some(t.staged) != prior);
+            .is_none_or(|t| t.staged != prior || t.audit_count > u64::MAX - AUDIT_ROWS);
         if replace {
             let mut rows = Tracking::default();
             for row in self.ordered() {
@@ -110,7 +116,7 @@ impl Book {
             self.edits.0 = Some(rows);
         }
         let rows = self.edits.0.get_or_insert_with(Tracking::default);
-        rows.staged = revision;
+        rows.staged = Some(revision);
         let actions = std::mem::take(&mut rows.touched)
             .into_iter()
             .map(|id| {
@@ -195,8 +201,15 @@ impl Delta {
 pub(crate) fn assemble(
     header: &str,
     parts: Vec<(String, String)>,
-) -> Result<GatingStateSnapshot, &'static str> {
+) -> Result<(GatingStateSnapshot, Edits), &'static str> {
     let head: Head = serde_json::from_str(header).map_err(|_| "unreadable approval header")?;
+    // Restore the private order and circular cursor from the exact
+    // same read as the snapshot. Reconstructing positions from list
+    // offsets would reuse ordinals after a deletion or escalation.
+    let mut tracking = Tracking {
+        audit_count: head.audit_count,
+        ..Tracking::default()
+    };
     let mut ledger = Ledger::default();
     let mut imports = None;
     let mut pending = BTreeMap::new();
@@ -225,6 +238,8 @@ pub(crate) fn assemble(
             {
                 return Err("inconsistent retained approval position");
             }
+            tracking.next_position = tracking.next_position.max(position);
+            tracking.positions.insert(id.to_owned(), position);
             if ledger.chains.insert(id.to_owned(), chain).is_some() {
                 return Err("duplicate approval row");
             }
@@ -249,12 +264,16 @@ pub(crate) fn assemble(
         return Err("incomplete approval rows");
     }
     ledger.recent = recent.into_values().collect();
-    Ok(GatingStateSnapshot {
+    tracking.last_audit = audit
+        .last_key_value()
+        .map(|(_, event)| event.audit_id.clone());
+    let snapshot = GatingStateSnapshot {
         version: 3,
         protocol: Some(ledger),
         owner_epoch: head.owner_epoch,
         next_sequence: head.next_sequence,
         pending: pending.into_values().collect(),
         audit: audit.into_values().collect(),
-    })
+    };
+    Ok((snapshot, Edits(Some(tracking))))
 }

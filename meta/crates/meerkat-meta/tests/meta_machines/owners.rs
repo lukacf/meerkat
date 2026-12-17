@@ -29,6 +29,22 @@ struct Scan<'a> {
     errors: Vec<String>,
 }
 
+fn restores_book(expression: &Expr) -> bool {
+    let Expr::Try(attempt) = expression else {
+        return false;
+    };
+    let Expr::Call(call) = attempt.expr.as_ref() else {
+        return false;
+    };
+    let Expr::Path(name) = call.func.as_ref() else {
+        return false;
+    };
+    let mut parts = name.path.segments.iter();
+    parts.next().is_some_and(|s| s.ident == "Book")
+        && parts.next().is_some_and(|s| s.ident == "restore")
+        && parts.next().is_none()
+}
+
 fn projects_apply(mut expression: &Expr) -> bool {
     loop {
         match expression {
@@ -120,7 +136,9 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         if let Expr::Field(field) = assign.left.as_ref()
             && let Member::Named(name) = &field.member
             && name == "gates"
-            && (self.path != "runtime/gating.rs" || self.function != "restore_gating_state")
+            && (self.path != "runtime/gating.rs"
+                || self.function != "restore_gating_rows"
+                || !restores_book(&assign.right))
         {
             self.errors.push(format!(
                 "{}::{} directly replaces the approval book",
@@ -199,6 +217,12 @@ fn an_extra_writer_and_a_discarded_effect_fail_the_check() {
         "fn write(){self.gates=Book::default(); let _=ApprovalChainMachineAuthority::new();}",
     );
     assert_eq!(other.errors.len(), 2);
+    let mut bypass = Scan {
+        path: "runtime/gating.rs",
+        ..Default::default()
+    };
+    bypass.inspect("fn restore_gating_rows(){self.gates=Book::default();}");
+    assert_eq!(bypass.errors.len(), 1);
     let good = r"
         fn admit() {let x=m.apply(a).ok()?.into_effects();let y=m.apply(b).ok()?.into_effects();}
         fn notice_step(){let x=m.apply(c).ok()?.into_effects();}

@@ -446,6 +446,10 @@ impl Book {
 
     fn insert_payload(&mut self, entry: GatingPendingEntry) {
         self.edits.appended(&entry.action_id);
+        self.index_payload(entry);
+    }
+
+    fn index_payload(&mut self, entry: GatingPendingEntry) {
         let id = entry.pending_id.clone();
         self.deadlines.insert((entry.deadline_at_ms, id.clone()));
         self.order.push(id.clone());
@@ -859,6 +863,7 @@ impl Book {
     pub(super) fn restore(
         snapshot: &GatingStateSnapshot,
         frozen: bool,
+        edits: rows::Edits,
     ) -> Result<Self, GatingStateRestoreError> {
         use GatingStateRestoreError::InvalidSnapshot;
         let ledger = match (snapshot.version, &snapshot.protocol) {
@@ -867,6 +872,7 @@ impl Book {
             _ => return Err(InvalidSnapshot("missing or unexpected approval ledger")),
         };
         let mut book = Self {
+            edits,
             ledger,
             ..Self::default()
         };
@@ -970,6 +976,7 @@ impl Book {
             }
             book.unsettled_notices += usize::from(unfinished && frozen);
             if unfinished && !frozen {
+                book.edits.changed(action);
                 let pending = chain
                     .hops
                     .first()
@@ -1024,7 +1031,9 @@ impl Book {
             {
                 return Err(InvalidSnapshot("inconsistent active approval"));
             }
-            book.insert_payload(entry.clone());
+            // The stored row already has a position. Only actual
+            // changes during recovery need a new write.
+            book.index_payload(entry.clone());
         }
         Ok(book)
     }

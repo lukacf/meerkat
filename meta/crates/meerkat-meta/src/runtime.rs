@@ -91,7 +91,7 @@ pub(crate) use console_ingress::{
 };
 pub use event_transport::normalize_event_line;
 pub(crate) use gating::{
-    APPROVAL_NOTIFICATION_KIND, GATING_REQUEST_MOB_KEY, GatingDelta, GatingRequestMob,
+    APPROVAL_NOTIFICATION_KIND, GATING_REQUEST_MOB_KEY, GatingDelta, GatingEdits, GatingRequestMob,
     GatingSnapshotEncoder, MEMORY_CONFLICT_LOOKUP_FAILED_EVENT, gating_row_is_an_evaluations,
     is_legacy_sequential_pending_id,
 };

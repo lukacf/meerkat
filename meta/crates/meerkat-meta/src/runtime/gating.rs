@@ -12,7 +12,7 @@ mod notice;
 mod protocol;
 
 pub(crate) use protocol::Encoder as GatingSnapshotEncoder;
-pub(crate) use protocol::rows::Delta as GatingDelta;
+pub(crate) use protocol::rows::{Delta as GatingDelta, Edits as GatingEdits};
 use protocol::{Admission, Change, Command};
 pub(super) use protocol::{Book, Ledger, rows};
 
@@ -343,11 +343,21 @@ impl MetaRuntimeHandle {
         &mut self,
         snapshot: GatingStateSnapshot,
     ) -> Result<(), GatingStateRestoreError> {
+        self.restore_gating_rows(snapshot, GatingEdits::default())
+    }
+
+    /// Only the SQLite read that supplied this snapshot knows the row
+    /// positions. A document import always starts a new projection.
+    pub(crate) fn restore_gating_rows(
+        &mut self,
+        snapshot: GatingStateSnapshot,
+        edits: GatingEdits,
+    ) -> Result<(), GatingStateRestoreError> {
         if self.gating_sequence != 0 || !self.gates.pristine() || !self.gating_audit.is_empty() {
             return Err(GatingStateRestoreError::RuntimeNotPristine);
         }
         validate_gating_snapshot(&snapshot)?;
-        self.gates = Book::restore(&snapshot, self.gating_frozen)?;
+        self.gates = Book::restore(&snapshot, self.gating_frozen, edits)?;
         self.gating_audit = snapshot.audit;
         for protocol::Interrupted {
             action,

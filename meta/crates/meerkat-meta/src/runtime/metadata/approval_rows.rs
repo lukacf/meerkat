@@ -66,10 +66,11 @@ impl Read {
             }
             return Stored::from_document(self.head);
         };
-        let state =
+        let (state, edits) =
             assemble(header, self.parts).map_err(|why| MetadataStoreError::Decode(why.into()))?;
         Ok(Stored {
             snapshot: Some(state),
+            edits,
             stamp: self.head.map(Arc::from),
         })
     }

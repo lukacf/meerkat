@@ -2317,7 +2317,8 @@ impl MetaConsoleAggregator {
                 Err(error) => {
                     tracing::warn!(
                         runtime_key = %runtime_key_for_replay,
-                        %error,
+                        error = %error.error,
+                        stream = %error.stream,
                         "console event replay unavailable, recovering session history"
                     )
                 }

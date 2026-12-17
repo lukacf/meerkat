@@ -167,7 +167,7 @@ impl BatchState {
                     event: event.tag(),
                 })?;
         use AfterCommit::{AuditAdmission, Observe, Submit};
-        let (next, items, after) = match (effect, event) {
+        let (next, items, after) = match (&effect, event) {
             (Effect::BlockItems, _) => {
                 let cause = match (event, self, observation) {
                     (Event::Block { cause }, ..) => cause.clone(),

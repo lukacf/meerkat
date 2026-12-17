@@ -567,17 +567,137 @@ impl MetaRuntimeHandle {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used)]
 mod settlement_tests {
     use super::*;
 
+    fn owner() -> MetaRuntimeHandle {
+        crate::start_meta_runtime(
+            crate::MetaConfig {
+                modules: vec![],
+                discovery: crate::DiscoverySpec {
+                    namespace: "delivery-settlement".into(),
+                    modules: vec![],
+                },
+                pre_spawn: vec![],
+            },
+            vec![EventEnvelope {
+                event_id: "checkpoint".into(),
+                source: "agent".into(),
+                timestamp_ms: 6_000_000_000_000,
+                event: UnifiedEvent::Agent {
+                    agent_id: "worker".into(),
+                    event_type: "interaction_complete".into(),
+                    payload: None,
+                },
+            }],
+            std::time::Duration::from_secs(1),
+        )
+        .expect("start module owner")
+    }
+
+    // Hold the single-use dispatch at the adapter boundary. The process
+    // tests run a real adapter. This fixture controls the exact return order.
+    fn reserve(owner: &mut MetaRuntimeHandle, sequence: u64, mob: Option<&str>) -> Dispatch {
+        let mob_id = mob.map(meerkat_mob::MobId::from);
+        let request = Arc::new(DeliverySendRequest {
+            mob_id: mob_id.clone(),
+            resolution: RoutingResolution {
+                mob_id,
+                route_id: "route".into(),
+                recipient: "desk".into(),
+                channel: "test".into(),
+                sink: "mail".into(),
+                target_module: "delivery".into(),
+                retry_max: 0,
+                backoff_ms: 0,
+                rate_limit_per_minute: 10,
+            },
+            payload: Value::Null,
+            idempotency_key: Some(sequence.to_string()),
+        });
+        owner
+            .delivery_calls
+            .start(sequence, &request)
+            .expect("reservation");
+        Dispatch {
+            sequence,
+            request,
+            module: crate::ModuleConfig {
+                id: "delivery".into(),
+                command: String::new(),
+                args: vec![],
+                restart_policy: crate::RestartPolicy::Never,
+            },
+            pre_spawn: None,
+            rate_key: DeliveryRateWindowKey {
+                route_id: "route".into(),
+                recipient: "desk".into(),
+                sink: "mail".into(),
+                window_start_ms: 0,
+            },
+            first_attempt_ms: 10,
+        }
+    }
+
     #[tokio::test]
     async fn retirement_notifies_joiners_without_settling_the_dispatch() {
-        let (sender, receiver) = watch::channel(None);
-        let mut drain = std::pin::pin!(wait_for_settlement(vec![receiver]));
+        let mut runtime = owner();
+        let dispatch = reserve(&mut runtime, 0, Some("retiring"));
+        let reply = runtime
+            .delivery_calls
+            .matching("route", "0")
+            .expect("join")
+            .answer
+            .subscribe();
+        let mut drain = std::pin::pin!(runtime.begin_delivery_drain(&[]));
         assert!(futures::poll!(drain.as_mut()).is_pending());
-        sender.send_replace(Some(Err(DeliverySendError::MobRetired)));
+        runtime.forget_mob(&meerkat_mob::MobId::from("retiring"));
+        assert!(matches!(
+            *reply.borrow(),
+            Some(Err(DeliverySendError::MobRetired))
+        ));
         assert!(futures::poll!(drain.as_mut()).is_pending());
-        drop(sender);
+        assert_eq!(
+            runtime.shutdown().delivery_settlement,
+            DeliverySettlement::Outstanding { count: 1 }
+        );
+        assert_eq!(
+            runtime.finish_delivery(dispatch, Ok(unconfirmed())),
+            Err(DeliverySendError::MobRetired)
+        );
         assert!(futures::poll!(drain.as_mut()).is_ready());
+        assert!(runtime.shutdown().delivery_settlement.is_drained());
+        assert_eq!(runtime.merged_events().len(), 1, "no late publication");
+    }
+
+    #[test]
+    fn reverse_completion_cannot_insert_behind_an_observed_delivery() {
+        let mut runtime = owner();
+        let first = reserve(&mut runtime, 0, None);
+        let second = reserve(&mut runtime, 1, None);
+        runtime
+            .finish_delivery(second, Ok(unconfirmed()))
+            .expect("second returns first");
+        let checkpoint = runtime
+            .merged_events()
+            .last()
+            .expect("second event")
+            .event_id
+            .clone();
+        runtime
+            .finish_delivery(first, Ok(unconfirmed()))
+            .expect("first returns last");
+        let replay = runtime
+            .subscribe_events(SubscribeRequest {
+                last_event_id: Some(checkpoint),
+                ..SubscribeRequest::default()
+            })
+            .expect("resume");
+        assert_eq!(replay.events.len(), 2);
+        assert_eq!(replay.events[0].event_id, "evt-delivery-000001");
+        assert_eq!(replay.events[1].event_id, "evt-delivery-000000");
+        assert!(replay.events[1].timestamp_ms > replay.events[0].timestamp_ms);
+        assert!(runtime.shutdown().delivery_settlement.is_drained());
     }
 }

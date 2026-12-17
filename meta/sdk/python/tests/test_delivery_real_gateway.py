@@ -38,6 +38,7 @@ async def test_delivery_receipts_and_audit_cursor(tmp_path, keyless_gateway_tran
             receipt = None if status == "unconfirmed" else {"status": status, "adapter": "local"}
             options = dict(resolution=route.route, payload={"fixture": receipt}, idempotency_key=status)
             sent = await mob.send_delivery(**options)
+            assert sent.receipt_contract == "adapter_receipt_v1"
             assert sent.status == status
             assert sent.route_id == route.route["route_id"]
             assert sent.first_attempt_ms == sent.final_attempt_ms

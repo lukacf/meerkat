@@ -434,7 +434,8 @@ test("normalize gating and routing payloads for the shared control-plane contrac
           recipient: "ops",
           sink: "slack",
           target_module: "routing",
-          status: "delivered",
+          receipt_contract: "adapter_receipt_v1",
+          status: "sent",
           first_attempt_ms: 1,
           final_attempt_ms: 2,
           attempts: [
@@ -460,7 +461,8 @@ test("normalize gating and routing payloads for the shared control-plane contrac
           recipient: "ops",
           sink: "slack",
           target_module: "routing",
-          status: "delivered",
+          receipt_contract: "adapter_receipt_v1",
+          status: "sent",
           first_attempt_ms: 1,
           final_attempt_ms: 2,
           attempts: [
@@ -470,6 +472,31 @@ test("normalize gating and routing payloads for the shared control-plane contrac
       ],
     },
   );
+});
+
+test("routing never presents legacy or unsupported delivery attempts as acceptance", () => {
+  const wire = {
+    delivery_id: "d", route_id: "r", recipient: "ops", sink: "mail",
+    target_module: "delivery", first_attempt_ms: 1, final_attempt_ms: 1,
+    status: "sent", attempts: [{ status: "sent", attempt: 1, backoff_ms: 0 }],
+    sink_adapter: "webhook",
+  };
+  const view = normalizeRoutingSectionView({
+    deliveries: [
+      wire,
+      { ...wire, receipt_contract: "other" },
+      { ...wire, receipt_contract: "adapter_receipt_v1", status: "failed" },
+      { ...wire, receipt_contract: "adapter_receipt_v1" },
+    ],
+  });
+  assert.deepEqual(view?.deliveries.map((row) => row.status), [
+    "unconfirmed", "unconfirmed", "unconfirmed", "sent",
+  ]);
+  for (const row of view!.deliveries.slice(0, 3)) {
+    assert.deepEqual(row.attempts, []);
+    assert.equal(row.sink_adapter, undefined);
+  }
+  assert.deepEqual(normalizeRoutingSectionView(view), view);
 });
 
 test("normalize tool-call accumulator state for pending and out-of-order results", () => {

@@ -185,6 +185,10 @@ fn phase0_contract_009_runtime_routes_and_delivery_history_project_without_host_
     );
     assert_eq!(history["result"]["deliveries"][0]["sink"], json!("sms"));
     assert_eq!(
+        history["result"]["deliveries"][0]["receipt_contract"],
+        json!("adapter_receipt_v1")
+    );
+    assert_eq!(
         history["result"]["deliveries"][0]["target_module"],
         json!("delivery")
     );
@@ -924,6 +928,7 @@ fn an_approval_notice_is_a_delivery_of_the_mob_its_action_came_from() {
                 "first_attempt_ms",
                 "idempotency_key",
                 "payload",
+                "receipt_contract",
                 "recipient",
                 "route_id",
                 "sink",
@@ -1229,6 +1234,10 @@ fn a_resolution_and_a_delivery_of_the_default_mob_have_the_members_they_always_h
     );
     assert_eq!(sent["result"]["status"], json!("sent"), "{sent}");
     assert_eq!(
+        sent["result"]["receipt_contract"],
+        json!("adapter_receipt_v1")
+    );
+    assert_eq!(
         members(&sent["result"]),
         [
             "attempts",
@@ -1237,6 +1246,7 @@ fn a_resolution_and_a_delivery_of_the_default_mob_have_the_members_they_always_h
             "first_attempt_ms",
             "idempotency_key",
             "payload",
+            "receipt_contract",
             "recipient",
             "route_id",
             "sink",
@@ -1977,6 +1987,89 @@ fn phase10_rate_limit_cannot_be_bypassed_via_artificial_delivery_clock_advanceme
 }
 
 #[test]
+fn resuming_at_a_routing_checkpoint_includes_each_later_delivery_once() {
+    use meerkat_meta::{EventEnvelope, SubscribeRequest};
+
+    // Put the merged timeline well ahead of wall time, two ticks short of
+    // a rate-window boundary. No sleep or clock granularity assumptions.
+    const BOUNDARY_MS: u64 = 6_000_000_000_000;
+    let mut runtime = start_meta_runtime(
+        routing_delivery_config(&[], &[]),
+        vec![EventEnvelope {
+            event_id: "previous".into(),
+            source: "agent".into(),
+            timestamp_ms: BOUNDARY_MS - 2,
+            event: UnifiedEvent::Agent {
+                agent_id: "worker".into(),
+                event_type: "interaction_complete".into(),
+                payload: None,
+            },
+        }],
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let route = resolve_for_the_default_mob(&mut runtime, Some(2));
+    let initial = runtime
+        .subscribe_events(SubscribeRequest::default())
+        .unwrap();
+    let checkpoint = initial.events.last().expect("routing event");
+    assert!(checkpoint.event_id.starts_with("evt-routing-"));
+    assert_eq!(checkpoint.timestamp_ms, BOUNDARY_MS - 1);
+    let send = send_for(&mut runtime, None, &route, Some("first")).unwrap();
+    let attempt_ms = send["first_attempt_ms"].as_u64().unwrap();
+    assert!((1_000_000_000_000..BOUNDARY_MS - 2).contains(&attempt_ms));
+    assert_eq!(send["first_attempt_ms"], send["final_attempt_ms"]);
+    let resume = |runtime: &meerkat_meta::MetaRuntimeHandle, id: &str| {
+        runtime
+            .subscribe_events(SubscribeRequest {
+                last_event_id: Some(id.to_owned()),
+                ..SubscribeRequest::default()
+            })
+            .unwrap()
+    };
+    let first = resume(&runtime, &checkpoint.event_id);
+    // The protocol includes the checkpoint itself.
+    assert_eq!(first.events.len(), 2);
+    assert_eq!(first.events[0].event_id, checkpoint.event_id);
+    let event = &first.events[1];
+    assert!(event.timestamp_ms > checkpoint.timestamp_ms);
+    let UnifiedEvent::Module(module) = &event.event else {
+        panic!("expected a delivery event");
+    };
+    assert_eq!(module.module, "delivery");
+    assert_eq!(module.event_type, "send");
+    assert_eq!(module.payload["delivery_id"], send["delivery_id"]);
+    assert_eq!(module.payload["receipt_contract"], "adapter_receipt_v1");
+    assert_eq!(first.event_frames.len(), 2);
+
+    // Replay must not publish again. A second dispatch must advance even
+    // when wall time remains behind the entire merged timeline.
+    assert_eq!(
+        send_for(&mut runtime, None, &route, Some("first")).unwrap(),
+        send
+    );
+    assert_eq!(resume(&runtime, &event.event_id).events.len(), 1);
+    let second = send_for(&mut runtime, None, &route, Some("second")).unwrap();
+    let next = resume(&runtime, &event.event_id);
+    assert_eq!(next.events.len(), 2);
+    assert_eq!(next.events[0].event_id, event.event_id);
+    assert!(next.events[1].timestamp_ms > event.timestamp_ms);
+    let UnifiedEvent::Module(module) = &next.events[1].event else {
+        panic!("expected the second delivery");
+    };
+    assert_eq!(module.payload["delivery_id"], second["delivery_id"]);
+    assert!(matches!(
+        send_for(&mut runtime, None, &route, Some("third")),
+        Err(DeliverySendError::RateLimited {
+            window_start_ms: 0,
+            ..
+        })
+    ));
+    assert_eq!(delivery_send_events(&runtime), 2);
+    runtime.shutdown();
+}
+
+#[test]
 #[ignore]
 fn phase10_routing_resolved_timestamp_never_regresses_merged_timeline() {
     let mut runtime = routing_delivery_runtime();
@@ -2189,9 +2282,10 @@ fn phase10_idempotent_replay_survives_routing_resolution_cache_eviction() {
         forged_replay_after_eviction["error"]["message"],
         json!("Invalid params: resolution does not match the trusted route for route_id")
     );
+    assert_eq!(replay_after_eviction["result"], first_send["result"]);
     assert_eq!(
-        replay_after_eviction["result"]["delivery_id"],
-        first_send["result"]["delivery_id"]
+        replay_after_eviction["result"]["receipt_contract"],
+        json!("adapter_receipt_v1")
     );
 }
 
@@ -2381,9 +2475,13 @@ fn one_observed_attempt_per_call_even_when_the_receipt_is_inconclusive() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn slow_dispatch_releases_the_owner_and_keeps_its_key_and_quota_after_disconnect() {
-    let scratch = tempfile::tempdir().unwrap();
+// Return only once the adapter has entered delivery.send and its caller
+// has gone away. Its log records the actual effect *after* the delay.
+async fn disconnected_delivery(
+    scratch: &tempfile::TempDir,
+    mob_id: &str,
+    drain_timeout: Duration,
+) -> (Arc<UnifiedRuntime>, DeliverySendRequest) {
     let log = scratch.path().join("calls");
     let config = routing_delivery_config(
         &[],
@@ -2393,14 +2491,16 @@ async fn slow_dispatch_releases_the_owner_and_keeps_its_key_and_quota_after_disc
             (DELAY_MS_ENV, "1600"),
         ],
     );
-    let definition = MobDefinition::from_toml(
-        "[mob]\nid = \"module-dispatch\"\n[profiles.lead]\nmodel = \"gpt-5.5\"\nexternal_addressable = true\n",
-    ).unwrap();
+    let definition = MobDefinition::from_toml(&format!(
+        "[mob]\nid = \"{mob_id}\"\n[profiles.lead]\nmodel = \"gpt-5.5\"\nexternal_addressable = true\n",
+    )).unwrap();
     let host = Arc::new(
         Box::pin(
             UnifiedRuntime::builder()
                 .definition(definition)
                 .module_config(config)
+                .persistent_state(scratch.path().join("state"))
+                .drain_timeout(drain_timeout)
                 .default_llm_client(Arc::new(TestClient::default()))
                 .timeout(Duration::from_secs(2))
                 .build(),
@@ -2442,6 +2542,93 @@ async fn slow_dispatch_releases_the_owner_and_keeps_its_key_and_quota_after_disc
     .unwrap();
     caller.abort();
     let _ = caller.await;
+    assert_eq!(host.outstanding_deliveries().await, 1);
+    (host, request)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_deadline_withholds_cleanup_and_keeps_custody_until_the_adapter_settles() {
+    use meerkat_meta::state_dir_claim::StateDirClaim;
+    use meerkat_meta::storage_layout::StorageLayoutError;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let (host, request) =
+        disconnected_delivery(&scratch, "delivery-short-drain", Duration::from_millis(5)).await;
+    let log = scratch.path().join("calls");
+    let state = scratch.path().join("state");
+    let report = Box::pin(host.shutdown()).await;
+    assert_eq!(
+        report.module_shutdown.delivery_settlement,
+        meerkat_meta::DeliverySettlement::Outstanding { count: 1 },
+        "{report:?}"
+    );
+    assert!(!report.cleanup_completed());
+    assert!(!report.cleanup_retained_until_process_exit());
+    assert!(matches!(
+        host.send_delivery(request).await,
+        Err(DeliverySendError::DeliveryModuleNotLoaded)
+    ));
+    assert!(
+        !std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("delivery:call:delivery.send:")
+    );
+
+    // A caller can drop its last runtime handle immediately after shutdown.
+    // No successor can claim this directory while an external send is possible.
+    drop(host);
+    assert!(matches!(
+        StateDirClaim::acquire(&state),
+        Err(StorageLayoutError::StateDirInUse { .. })
+    ));
+    let _successor = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            match StateDirClaim::acquire(&state) {
+                Ok(claim) => break claim,
+                Err(StorageLayoutError::StateDirInUse { .. }) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("unexpected state claim error: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("the detached task releases custody after settlement");
+    assert_eq!(
+        std::fs::read_to_string(log)
+            .unwrap()
+            .matches("delivery:call:delivery.send:")
+            .count(),
+        1
+    );
+    assert!(
+        !report.cleanup_completed(),
+        "the snapshot cannot change retroactively"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_with_time_to_drain_waits_for_the_adapter_and_reports_no_outstanding_delivery() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (host, _) =
+        disconnected_delivery(&scratch, "delivery-long-drain", Duration::from_secs(5)).await;
+    let report = Box::pin(host.shutdown()).await;
+    assert!(report.cleanup_completed(), "{report:?}");
+    assert!(report.module_shutdown.delivery_settlement.is_drained());
+    assert_eq!(host.outstanding_deliveries().await, 0);
+    assert_eq!(host_deliveries_of(&host, None).await.len(), 1);
+    drop(
+        meerkat_meta::state_dir_claim::StateDirClaim::acquire(&scratch.path().join("state"))
+            .expect("the settled runtime releases the state directory"),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_dispatch_releases_the_owner_and_keeps_its_key_and_quota_after_disconnect() {
+    let scratch = tempfile::tempdir().unwrap();
+    let log = scratch.path().join("calls");
+    let (host, request) =
+        disconnected_delivery(&scratch, "module-dispatch", Duration::from_secs(5)).await;
     let history = tokio::time::timeout(Duration::from_millis(800), host_deliveries_of(&host, None))
         .await
         .expect("a delayed adapter cannot stall history reads");

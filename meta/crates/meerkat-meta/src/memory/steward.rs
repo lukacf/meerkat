@@ -5175,12 +5175,10 @@ impl MemberAgentEventSink for StewardTriggers {
     }
 }
 
-/// The cause of the notice a gateway replays, at its start, for a promotion
-/// whose gate the gating owner neither holds nor kept an end of (a gate
-/// dropped at the owner's bound on pending requests, or one whose end has
-/// left its bounded audit): nobody can decide such a gate.
-/// [`StewardEngine::resolve_gating_notice`] settles it as a timeout: the
-/// promotion is expired, and its source may be proposed again.
+/// At startup, legacy records may name a request that no longer exists
+/// and has no surviving resolution. [`StewardEngine::resolve_gating_notice`]
+/// expires that promotion so its source can be proposed again. The v3
+/// ledger retains a waiting promotion's proof independently of the audit.
 pub(crate) const GATE_NOT_KNOWN_CAUSE: &str = "gate_not_known";
 
 /// Wires gating decisions back to staged promotion commits (§10.2). The

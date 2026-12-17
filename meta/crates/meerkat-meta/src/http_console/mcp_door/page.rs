@@ -28,7 +28,8 @@ pub(super) fn delivery_metadata(result: &mut Value) -> Result<(), ErrorData> {
             .retain(|key, _| {
                 matches!(
                     key.as_str(),
-                    "delivery_id"
+                    "receipt_contract"
+                        | "delivery_id"
                         | "route_id"
                         | "mob_id"
                         | "recipient"

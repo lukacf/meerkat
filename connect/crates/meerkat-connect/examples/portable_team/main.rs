@@ -9,16 +9,17 @@ mod stdio;
 
 use clap::{CommandFactory, FromArgMatches, Parser};
 use meerkat_connect::{
-    embedded::{Id, ServiceAccess, SnapshotCatalog, SnapshotScope},
+    embedded::Id,
     portable::{
         PortableTeam,
-        host::{HostReads, PreparedMetaTeam},
+        destination::DestinationReads,
+        host::PreparedMetaTeam,
         selection::{ContentDigest, TeamSelection, TeamSelector},
     },
 };
-use serde::Deserialize;
+#[cfg(test)]
 use serde_json::Value;
-use std::{collections::BTreeSet, fs, num::NonZeroU64, path::PathBuf, sync::Arc};
+use std::{fs, num::NonZeroU64, path::PathBuf, sync::Arc};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -64,169 +65,24 @@ struct Options {
     state_dir: Option<PathBuf>,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Destination {
-    project: Id,
-    #[serde(default)]
-    snapshots: Vec<Excerpt>,
-    #[serde(default)]
-    http_reads: Vec<http::Route>,
-    #[serde(default)]
-    hosted_discovery: Vec<Id>,
-}
-
-struct Sources {
-    local: Arc<SnapshotCatalog>,
-    routes: http::Routes,
-    hosted: Vec<Value>,
-    discovery: BTreeSet<Id>,
-}
-
-impl Sources {
-    fn host_reads(&self) -> HostReads {
-        self.discovery.iter().cloned().fold(
-            HostReads::new(self.local.clone()).allow_unconfigured_optional(),
-            HostReads::with_hosted_discovery,
-        )
-    }
-
-    fn contains(&self, row: &meerkat_connect::embedded::ReadRequirement<'_>) -> bool {
-        self.local.contains(row)
-            || (row.operator_reviewed
-                && self.routes.values().any(|(member, read)| {
-                    let request = read.request();
-                    member == row.member
-                        && request.access == *row.access
-                        && request.purpose == *row.purpose
-                }))
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Excerpt {
-    member: Id,
-    operation: Id,
-    resource: Id,
-    purpose: Id,
-    operator_reviewed: bool,
-    tool: String,
-    description: String,
-    data: serde_json::Map<String, Value>,
-}
-
 #[cfg(test)]
-fn catalog(team: &PortableTeam, project: &str, source: Option<&[u8]>) -> Result<Sources> {
-    catalog_with_additions(team, project, source, &[])
+fn catalog(team: &PortableTeam, source: Option<&[u8]>) -> Result<DestinationReads> {
+    catalog_with_additions(team, source, &[])
 }
 
 fn catalog_with_additions(
     team: &PortableTeam,
-    project: &str,
     source: Option<&[u8]>,
     additions: &[Vec<u8>],
-) -> Result<Sources> {
-    let mut local = SnapshotCatalog::default();
-    let mut routes = http::Routes::new();
-    let mut hosted = Vec::new();
-    let mut discovery = BTreeSet::new();
-    let mut names = BTreeSet::new();
-    let base = source.into_iter().map(|bytes| (bytes, false));
-    for (bytes, addition) in base.chain(additions.iter().map(|file| (file.as_slice(), true))) {
-        let input: Destination =
-            serde_json::from_slice(bytes).map_err(|_| "invalid destination document")?;
-        if input.project.as_str() != project {
-            return Err("destination project differs from the reviewed project".into());
-        }
-        if addition
-            && ((input.snapshots.is_empty() && input.http_reads.is_empty())
-                || input.snapshots.iter().any(|row| !row.operator_reviewed))
-        {
-            return Err("--add-reads requires one or more optional reads only".into());
-        }
-        for member in input.hosted_discovery {
-            if addition || !discovery.insert(member) {
-                return Err(
-                    "list hosted discovery members once in the base destination only".into(),
-                );
-            }
-        }
-        for row in input.http_reads {
-            if !names.insert(row.tool.clone()) {
-                return Err("use a different tool name for every destination scope".into());
-            }
-            let member = row.member.clone();
-            if let Some(pin) = &row.hosted {
-                hosted.push(serde_json::json!({
-                    "identity": member, "tool": row.tool, "hosted":pin, "endpoint": pin.resolve()?,
-                }));
-            }
-            let read = row.reviewed()?;
-            if routes
-                .insert(read.request().server, (member, read))
-                .is_some()
-            {
-                return Err("use a distinct MCP server name for each HTTP read".into());
-            }
-        }
-        for row in input.snapshots {
-            if !names.insert(row.tool.clone()) {
-                return Err("use a different tool name for every destination scope".into());
-            }
-            local.insert(
-                SnapshotScope {
-                    project: input.project.clone(),
-                    member: row.member,
-                    access: ServiceAccess {
-                        operation: row.operation,
-                        resource: row.resource,
-                    },
-                    purpose: row.purpose,
-                    operator_reviewed: row.operator_reviewed,
-                },
-                &row.tool,
-                &row.description,
-                NonZeroU64::MIN,
-                Value::Object(row.data),
-                // One trusted local operator. The plan resolves the exact member
-                // and the adapter checks the session. Core owns optional grants.
-                |_| true,
-            )?;
-        }
-    }
-    let catalog = Sources {
-        local: Arc::new(local),
-        routes,
-        hosted,
-        discovery,
-    };
-    let mut missing = Vec::new();
-    let mut matched = 0;
-    for row in team.plan.requirements()? {
-        if catalog.contains(&row) {
-            matched += 1;
-        } else if !row.operator_reviewed {
-            missing.push(format!(
-                "{} requires {} on {} for {} at startup",
-                row.member, row.access.operation, row.access.resource, row.purpose,
-            ));
-        }
-    }
-    if !missing.is_empty() {
-        return Err(missing.join("\n").into());
-    }
-    if !catalog.discovery.is_empty()
-        && names
-            .iter()
-            .any(|n| meerkat_connect::RECIPE_TOOLS.contains(&n.as_str()))
-    {
-        return Err("a destination tool conflicts with hosted discovery".into());
-    }
-    if matched != names.len() {
-        return Err("destination document contains unused or duplicate scopes".into());
-    }
-    Ok(catalog)
+) -> Result<DestinationReads> {
+    // A single trusted operator supplies the local records. Core checks
+    // the member session and grants. Other hosts can narrow local access.
+    Ok(DestinationReads::parse(
+        team,
+        source,
+        additions.iter().map(Vec::as_slice),
+        |_, _| true,
+    )?)
 }
 
 async fn run(mut options: Options) -> Result<()> {
@@ -293,14 +149,13 @@ async fn run_team(
         }
     }
     let catalog = |team, additions: &[Vec<u8>]| {
-        catalog_with_additions(team, project, destination.as_deref(), additions)
+        catalog_with_additions(team, destination.as_deref(), additions)
     };
     let mut records = catalog(&team, &additions)?;
     // Only offer scopes that the host would report as unconfigured. Validate
     // the proposed bytes through exactly the same path as an --add-reads file.
-    let check_reads = |sources: &Sources| {
-        http::Accounts::attach(sources.host_reads(), project, &sources.routes, None, config)
-            .map(|(reads, _)| reads)
+    let check_reads = |sources: &DestinationReads| {
+        http::Accounts::attach(sources, None, config).map(|(reads, _)| reads)
     };
     if options.draft_read.is_some() {
         if !options.check {
@@ -328,7 +183,7 @@ async fn run_team(
             .filter(|row| !row.operator_reviewed)
         {
             let name = records
-                .local
+                .snapshots()
                 .tool_name(&row)
                 .ok_or("startup record unavailable")?;
             startup.push(serde_json::json!({
@@ -346,8 +201,8 @@ async fn run_team(
             "snapshots_sha256": destination_digest.as_ref().map(ContentDigest::as_str),
             "destination_sha256": destination_digest.as_ref().map(ContentDigest::as_str),
             "add_reads_sha256": digests,
-            "hosted_recipes": records.hosted,
-            "hosted_discovery": records.discovery,
+            "hosted_recipes": records.hosted_recipes(),
+            "hosted_discovery": records.hosted_discovery(),
             "unconfigured_reads": prepared.unconfigured_reads.iter().map(|row| serde_json::json!({
                 "identity": row.identity, "operation": row.operation, "resource": row.resource,
                 "purpose": row.purpose,
@@ -420,13 +275,7 @@ async fn run_team(
     }
     dirs.create(&state)?;
     let state = fs::canonicalize(state)?;
-    let (reads, accounts) = http::Accounts::attach(
-        records.host_reads(),
-        project,
-        &records.routes,
-        Some(&state),
-        config,
-    )?;
+    let (reads, accounts) = http::Accounts::attach(&records, Some(&state), config)?;
     let mut prepared = team.prepare_meta(Some(reads))?;
     // Use Meta's own state claim and startup checks across review, update
     // and resume. An ordinary Meta host competes for the same claim.
@@ -438,14 +287,9 @@ async fn run_team(
         .await?;
     let previous = |count| -> Result<_> {
         let base_team = PortableTeam::parse(project, &bytes)?;
-        let sources = catalog_with_additions(
-            &base_team,
-            project,
-            destination.as_deref(),
-            &additions[..count],
-        )?;
-        let (reads, _) =
-            http::Accounts::attach(sources.host_reads(), project, &sources.routes, None, config)?;
+        let sources =
+            catalog_with_additions(&base_team, destination.as_deref(), &additions[..count])?;
+        let (reads, _) = http::Accounts::attach(&sources, None, config)?;
         Ok(base_team.prepare_meta(Some(reads))?.definition)
     };
     if let Some((storage, provenance)) = Box::pin(additions::configure(
@@ -475,7 +319,7 @@ async fn run_team(
 
 async fn serve(
     team: PreparedMetaTeam,
-    accounts: Option<http::Accounts>,
+    accounts: Option<http::Accounts<'_>>,
     interactive: bool,
     inputs: &reload::Inputs<'_>,
 ) -> Result<Option<reload::Change>> {
@@ -557,6 +401,7 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use meerkat_connect::{embedded::SnapshotCatalog, portable::host::HostReads};
 
     const TEAM: &[u8] = include_bytes!("../../tests/fixtures/portable/team.json");
     const EXCERPTS: &[u8] = include_bytes!("launch-brief.snapshots.json");
@@ -577,14 +422,17 @@ mod tests {
         archive["resource"] = "archive".into();
         archive["tool"] = "archived_decision".into();
         records["snapshots"].as_array_mut().unwrap().push(archive);
-        let load =
-            |doc: &Value| catalog(&team, PROJECT, Some(&serde_json::to_vec(doc).unwrap())).unwrap();
+        let load = |doc: &Value| catalog(&team, Some(&serde_json::to_vec(doc).unwrap())).unwrap();
         let reviewed = load(&records);
         // Both resources still resolve and the member's set of gated names is unchanged.
         records["snapshots"][1]["tool"] = "archived_decision".into();
         records["snapshots"][2]["tool"] = "launch_decision".into();
         let swapped = load(&records);
-        (team, reviewed.local, swapped.local)
+        (
+            team,
+            reviewed.snapshots().clone(),
+            swapped.snapshots().clone(),
+        )
     }
 
     #[test]
@@ -707,8 +555,8 @@ mod tests {
             ),
         ] {
             let team = PortableTeam::parse(project, source).unwrap();
-            let local = catalog(&team, project, Some(records)).unwrap();
-            team.into_meta_builder(Some(HostReads::new(local.local)))
+            let local = catalog(&team, Some(records)).unwrap();
+            team.into_meta_builder(Some(local.host_reads(None).unwrap()))
                 .unwrap();
         }
     }
@@ -716,7 +564,7 @@ mod tests {
     #[test]
     fn missing_scope_diagnostic_only_blocks_required_reads() {
         let team = PortableTeam::parse(PROJECT, TEAM).unwrap();
-        let err = catalog(&team, PROJECT, None).err().unwrap().to_string();
+        let err = catalog(&team, None).err().unwrap().to_string();
         assert!(err.contains("messages.history on launch-channel"));
         assert!(!err.contains("documents.read"));
     }
@@ -727,8 +575,7 @@ mod tests {
         let team = PortableTeam::parse(PROJECT, TEAM).unwrap();
         let base = include_bytes!("launch-brief.history.json");
         let extra = include_bytes!("launch-brief.decision.json").to_vec();
-        let load =
-            |additional: &[Vec<u8>]| catalog_with_additions(&team, PROJECT, Some(base), additional);
+        let load = |additional: &[Vec<u8>]| catalog_with_additions(&team, Some(base), additional);
         let partial = load(&[]).unwrap();
         let complete = load(std::slice::from_ref(&extra)).unwrap();
         for invalid in [
@@ -749,10 +596,10 @@ mod tests {
         }
         let pinned = team
             .plan
-            .with_reviewed_names(complete.local.as_ref())
+            .with_reviewed_names(complete.snapshots().as_ref())
             .unwrap();
         assert!(matches!(
-            pinned.with_available_names(partial.local.as_ref()),
+            pinned.with_available_names(partial.snapshots().as_ref()),
             Err(PlanError::Unresolved)
         ));
     }
@@ -760,13 +607,10 @@ mod tests {
     #[test]
     fn a_missing_optional_read_has_no_grant_target_and_needs_explicit_opt_in() {
         let parse = || PortableTeam::parse(PROJECT, TEAM).unwrap();
-        let local = catalog(
-            &parse(),
-            PROJECT,
-            Some(include_bytes!("launch-brief.history.json")),
-        )
-        .unwrap()
-        .local;
+        let local = catalog(&parse(), Some(include_bytes!("launch-brief.history.json")))
+            .unwrap()
+            .snapshots()
+            .clone();
         assert!(
             parse()
                 .prepare_meta(Some(HostReads::new(local.clone())))
@@ -798,7 +642,7 @@ mod tests {
             let mut doc: Value = serde_json::from_slice(EXCERPTS).unwrap();
             doc["snapshots"][1][key] = wrong;
             let bytes = serde_json::to_vec(&doc).unwrap();
-            assert!(catalog(&team, PROJECT, Some(&bytes)).is_err(), "{key}");
+            assert!(catalog(&team, Some(&bytes)).is_err(), "{key}");
         }
     }
 

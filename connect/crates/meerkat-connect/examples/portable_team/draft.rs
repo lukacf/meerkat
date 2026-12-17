@@ -187,17 +187,19 @@ mod tests {
         ];
         let mut input = "2\r\ntext\r\nread_minutes\r\nRead the minutes\r\nFriday\r\n".as_bytes();
         let bytes = collect("launch-desk", &rows, &mut input).unwrap();
-        let parsed: super::super::Destination = serde_json::from_slice(&bytes).unwrap();
-        assert!(parsed.hosted_discovery.is_empty() && parsed.http_reads.is_empty());
-        let [row] = parsed.snapshots.as_slice() else {
-            panic!("expected one excerpt")
-        };
-        assert_eq!(row.member, rows[1].identity);
-        assert_eq!(row.operation, rows[1].operation);
-        assert_eq!(row.resource, rows[1].resource);
-        assert_eq!(row.purpose, rows[1].purpose);
-        assert!(row.operator_reviewed);
-        assert_eq!(row.data["text"], "Friday");
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            parsed,
+            json!({
+                "project": "launch-desk",
+                "snapshots": [{
+                    "member": rows[1].identity, "operation": rows[1].operation,
+                    "resource": rows[1].resource, "purpose": rows[1].purpose,
+                    "operator_reviewed": true, "tool": "read_minutes",
+                    "description": "Read the minutes", "data":{"text":"Friday"}
+                }]
+            })
+        );
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("decision.json");
         for incomplete in ["", "\n", "read_minutes", "other\n", "read_minutes \n"] {

@@ -16,7 +16,11 @@ use meerkat::{
 use meerkat_connect::{
     embedded::{Id, ServiceAccess, SnapshotCatalog, SnapshotScope},
     fixed_http_read::FixedHttpRead,
-    portable::{PortableTeam, host::HostReads},
+    portable::{
+        PortableTeam,
+        destination::{DestinationError, DestinationReads, HttpBinding},
+        host::HostReads,
+    },
 };
 use meerkat_core::{
     McpServerConfig, Message, Provider, TOOL_GRANT_REVOKED_CODE,
@@ -38,6 +42,141 @@ const REQUEST: &str = "Please review documents.read on project-documents for dec
 const OPEN: &str = "Read the launch discussion and decision.";
 const CLOSED: &str = "Try the decision again after revocation.";
 const BOUND: Duration = Duration::from_secs(45);
+
+#[tokio::test]
+async fn embedded_snapshots_apply_the_hosts_policy_to_each_scope_and_session() {
+    use meerkat_connect::embedded::{ReadIntent, ReadResolver};
+    use meerkat_core::{SessionId, ToolCallView, ToolDispatchContext};
+
+    let team = PortableTeam::parse(PROJECT, include_bytes!("fixtures/portable/team.json")).unwrap();
+    let approved = SessionId::new();
+    let caller = approved.clone();
+    let destination = DestinationReads::parse(
+        &team,
+        Some(include_bytes!(
+            "../examples/portable_team/launch-brief.history.json"
+        )),
+        [include_bytes!("../examples/portable_team/launch-brief.decision.json").as_slice()],
+        move |scope, context| {
+            scope.purpose.as_str() == "weekly-summary"
+                && context.origin_session_id() == Some(&caller)
+        },
+    )
+    .unwrap();
+    let catalog = destination.snapshots();
+    let mut retained = None;
+    let args = serde_json::value::to_raw_value(&json!({})).unwrap();
+    for session in [approved.clone(), SessionId::new()] {
+        let context = ToolDispatchContext::default().with_runtime_identity(session.clone(), None);
+        for row in team.plan.requirements().unwrap() {
+            let intent = ReadIntent {
+                session: &session,
+                project: row.project,
+                member: row.member,
+                access: row.access,
+                purpose: row.purpose,
+            };
+            let read = if row.operator_reviewed {
+                catalog.operator_reviewed(intent)
+            } else {
+                catalog.required(intent)
+            }
+            .unwrap();
+            let allowed = session == approved && !row.operator_reviewed;
+            assert_eq!(read.permits(&context), allowed);
+            let name = read.definition().name;
+            let revision = read.current_revision().unwrap();
+            let call = ToolCallView {
+                id: "local",
+                name: name.as_str(),
+                args: &args,
+            };
+            let result = read.read(revision, call, &context).await;
+            if allowed {
+                assert_eq!(result.unwrap()["messages"].as_array().unwrap().len(), 2);
+                let scope = SnapshotScope {
+                    project: row.project.clone(),
+                    member: row.member.clone(),
+                    access: row.access.clone(),
+                    purpose: row.purpose.clone(),
+                    operator_reviewed: row.operator_reviewed,
+                };
+                retained = Some((scope, read, revision));
+            } else {
+                assert!(result.is_err());
+            }
+        }
+    }
+
+    let reads = destination.host_reads(None).unwrap();
+    let prepared = team.prepare_meta(Some(reads)).unwrap();
+    assert_eq!(prepared.optional_reads.len(), 1);
+    assert_eq!(
+        prepared.optional_reads[0].target(),
+        ToolGrantTarget::Tool {
+            name: DECISION.into()
+        }
+    );
+
+    // The prepared member still uses this catalog. Even a handle resolved
+    // before withdrawal cannot return the local record again.
+    let (scope, read, revision) = retained.unwrap();
+    assert!(catalog.revoke(&scope));
+    let context = ToolDispatchContext::default().with_runtime_identity(approved, None);
+    let call = ToolCallView {
+        id: "after",
+        name: "launch_history",
+        args: &args,
+    };
+    assert!(read.read(revision, call, &context).await.is_err());
+}
+
+#[tokio::test]
+async fn embedded_http_destination_requires_a_resolver_and_preserves_the_reviewed_route() {
+    let team = PortableTeam::parse(PROJECT, include_bytes!("fixtures/portable/team.json")).unwrap();
+    let destination = DestinationReads::parse(
+        &team,
+        Some(include_bytes!(
+            "../examples/portable_team/launch-brief.destination.json"
+        )),
+        [],
+        |_, context| context.read_only_execution_required(),
+    )
+    .unwrap();
+    assert!(matches!(
+        destination.host_reads(None),
+        Err(DestinationError::MissingResolver)
+    ));
+    let server = Id::new("launch-documents").unwrap();
+    let HttpBinding { member, read } = &destination.http_reads()[&server];
+    assert_eq!(member.as_str(), MEMBER);
+    assert_eq!(read.server().tool_names["read_launch_decision"], DECISION);
+
+    let auth = HostAuthService::new(
+        TokenStoreBackend::Ephemeral
+            .open_with_refresh_authority()
+            .unwrap(),
+        meerkat_runtime::MeerkatMachine::ephemeral().provider_auth_runtime_authority(),
+    )
+    .with_mcp_realm(meerkat_core::mob_realm_id(PROJECT).unwrap());
+    let resolver = Arc::new(auth.mcp_oauth_authority().unwrap());
+    let reads = destination.host_reads(Some(resolver)).unwrap();
+    let prepared = team.prepare_meta(Some(reads)).unwrap();
+    assert!(prepared.unconfigured_reads.is_empty());
+    assert_eq!(prepared.optional_reads.len(), 1);
+    let row = &prepared.optional_reads[0];
+    assert_eq!(row.identity.as_str(), MEMBER);
+    assert_eq!(row.operation.as_str(), "documents.read");
+    assert_eq!(row.resource.as_str(), "project-documents");
+    assert_eq!(row.purpose.as_str(), "decision-context");
+    assert_eq!(
+        row.target(),
+        ToolGrantTarget::McpServer {
+            server: server.to_string(),
+            tools: Some(BTreeSet::from([DECISION.into()])),
+        }
+    );
+}
 
 fn history(project: &str) -> SnapshotCatalog {
     let mut catalog = SnapshotCatalog::default();

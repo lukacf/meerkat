@@ -36,12 +36,14 @@ meta-host = [
     "mcp-host",
     "dep:meerkat",
     "dep:toolkit-store",
+    "dep:url",
     "dep:meerkat-mob",
     "dep:meerkat-mobkit",
     "dep:thiserror",
     "dep:uuid",
 ]
 setup = [
+    "meerkat-toolkit/setup",
     "dep:cookie",
     "dep:dbus-secret-service",
     "dep:futures-util",
@@ -74,6 +76,7 @@ setup = [
 ]
 
 [dependencies]
+url = { workspace = true, optional = true }
 toolkit-store = { path = "../toolkit-store", optional = true }
 meerkat-authorization = { workspace = true, optional = true }
 axum = { version = "0.8", optional = true }
@@ -100,7 +103,7 @@ sha2 = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 toolkit-package = { path = "../toolkit-package", default-features = false }
-meerkat-toolkit = { path = "../meerkat-toolkit" }
+meerkat-toolkit = { path = "../meerkat-toolkit", default-features = false }
 nix = { version = "=0.31.3", features = ["signal", "process", "term", "poll", "fs", "dir", "user"], optional = true }
 thiserror = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["signal"], optional = true }
@@ -126,7 +129,6 @@ meerkat-store = { workspace = true, features = ["sqlite"] }
 nix = "=0.31.3"
 
 [dev-dependencies]
-url.workspace = true
 meerkat-runtime = { workspace = true, features = ["sqlite-store"] }
 futures-util = "0.3"
 meerkat-llm-core.workspace = true

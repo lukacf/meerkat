@@ -16,10 +16,33 @@ use toolkit_package::{
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HostedReadPin {
+    #[serde(deserialize_with = "package_identity")]
     pub identity: PackageIdentity,
     pub strategy: Id,
     /// Digest of the complete retained bundle including the MCP configuration.
     pub library_digest: ContentDigest,
+}
+
+// Serde also accepts a struct as a positional array. Require the same
+// named identity fields that the operator reviews, and let PackageIdentity
+// decode the map directly so duplicate fields remain visible.
+fn package_identity<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<PackageIdentity, D::Error> {
+    struct Identity;
+    impl<'de> serde::de::Visitor<'de> for Identity {
+        type Value = PackageIdentity;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a package identity object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            map: A,
+        ) -> Result<PackageIdentity, A::Error> {
+            PackageIdentity::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+        }
+    }
+    input.deserialize_map(Identity)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -157,6 +180,13 @@ mod tests {
             let decoded: HostedReadPin = serde_json::from_value(wire.clone()).unwrap();
             assert_eq!(decoded, pin);
             assert_eq!(decoded.resolve().unwrap(), url);
+            let mut positional = wire.clone();
+            positional["identity"] = serde_json::json!([
+                pin.identity.publisher,
+                pin.identity.name,
+                pin.identity.version
+            ]);
+            assert!(serde_json::from_value::<HostedReadPin>(positional).is_err());
             wire["url"] = "https://other.example/mcp".into();
             assert!(serde_json::from_value::<HostedReadPin>(wire).is_err());
         }

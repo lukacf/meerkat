@@ -112,7 +112,7 @@ pub(super) async fn serve(
     entry: &str,
     interactive: Option<Arc<operator::Review>>,
     inputs: &reload::Inputs<'_>,
-    accounts: Option<&Accounts>,
+    accounts: Option<&Accounts<'_>>,
 ) -> super::Result<Option<reload::Change>> {
     let live = runtime
         .identity_first_context()

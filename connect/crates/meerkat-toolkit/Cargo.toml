@@ -19,28 +19,58 @@ unsafe_code = "forbid"
 todo = "deny"
 unimplemented = "deny"
 
+[features]
+# Existing Toolkit hosts use the setup workflow. Connect can also link
+# just the read adapters, which rely on the caller's Core session.
+default = ["setup"]
+setup = [
+    "dep:hex",
+    "dep:meerkat-authorization",
+    "dep:meerkat-authorization-contracts",
+    "dep:meerkat-runtime",
+    "dep:meerkat-workgraph",
+    "dep:rusqlite",
+    "dep:sha2",
+    "dep:tokio",
+    "dep:toolkit-catalog",
+    "dep:toolkit-store",
+    "dep:uuid",
+]
+
+[[test]]
+name = "authority_and_readiness"
+required-features = ["setup"]
+
+[[test]]
+name = "request_boundary"
+required-features = ["setup"]
+
 [dependencies]
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 thiserror.workspace = true
-sha2.workspace = true
-hex = "0.4"
-uuid.workspace = true
+sha2 = { workspace = true, optional = true }
+hex = { version = "0.4", optional = true }
+uuid = { workspace = true, optional = true }
 async-trait.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, optional = true }
 toolkit-package.workspace = true
-toolkit-store.workspace = true
-toolkit-catalog.workspace = true
-meerkat-workgraph.workspace = true
+toolkit-store = { workspace = true, optional = true }
+toolkit-catalog = { workspace = true, optional = true }
+meerkat-workgraph = { workspace = true, optional = true }
 meerkat-core.workspace = true
-meerkat-authorization-contracts.workspace = true
+meerkat-authorization-contracts = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-meerkat-authorization.workspace = true
+meerkat-authorization = { workspace = true, optional = true }
+meerkat-runtime = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 meerkat-runtime.workspace = true
-rusqlite.workspace = true
 
 [dev-dependencies]
+tokio.workspace = true
 meerkat.workspace = true
 chrono = "0.4"
 tempfile.workspace = true

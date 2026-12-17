@@ -15,7 +15,6 @@ pub use requirements::{
     valid_member_identity,
 };
 
-pub use crate::binding::ServiceAccess;
 use async_trait::async_trait;
 use meerkat_core::tool_catalog::{TOOL_CATALOG_LOAD_NAME, TOOL_CATALOG_SEARCH_NAME};
 use meerkat_core::{
@@ -31,6 +30,15 @@ use std::{
     sync::Arc,
 };
 pub use toolkit_package::Id;
+
+/// An operation and resource requested together for a service.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceAccess {
+    pub operation: Id,
+    pub resource: Id,
+}
+
 fn valid_tool_name(name: &str) -> bool {
     !matches!(
         name,

@@ -9,9 +9,12 @@ From the workspace root, use this dependency for `meerkat_connect::embedded`.
 meerkat-connect = { path = "connect/crates/meerkat-connect", default-features = false }
 ```
 
-The host keeps its own session and dispatcher. The library uses Core and the
-Toolkit acquisition types. It builds without the terminal, Meta or Forge.
-Check the embedding dependency graph with
+The host keeps its own session and dispatcher. The base library uses Core
+and the Toolkit read adapters. It leaves out Meerkat Runtime, Toolkit's
+setup catalog and store, the terminal, Meta and Forge. To check the
+normal and build dependencies of all five supported configurations, run
+`python3 connect/scripts/check-embedded-dependencies.py`. Inspect the
+base dependency graph with
 `./scripts/repo-cargo tree --locked -p meerkat-connect --no-default-features -e normal,build`.
 The crate's development dependencies include native host fixtures for tests.
 
@@ -331,6 +334,57 @@ The builder installs a fixed roster, symmetric peer links and the session
 hook. Keep those settings in place. The hook checks the runtime-assigned
 member, profile and realm at each build. A missing required operation stops
 that member's build.
+
+#### Use the operator's destination files in a Rust host
+
+With `meta-host`, the same library reads the [base destination](examples/portable_team/launch-brief.history.json)
+and [additional reads](examples/portable_team/launch-brief.decision.json)
+used by the operator. The host supplies the approved bytes and a check
+for each local excerpt. For example, a host serving one session can
+restrict every excerpt to that session.
+
+```rust
+use meerkat_connect::portable::{PortableTeam, destination::DestinationReads};
+
+let team = PortableTeam::parse("launch-brief", approved_team)?;
+let destination = DestinationReads::parse(
+    &team,
+    Some(reviewed_history),
+    [reviewed_decision],
+    move |_scope, caller| caller.origin_session_id() == Some(&allowed_session),
+)?;
+let reads = destination.host_reads(None)?;
+let prepared = team.prepare_meta(Some(reads))?;
+```
+
+The three inputs here are byte slices and `allowed_session` is a
+`meerkat_core::SessionId` obtained by the host. For a team with several
+sessions, check the supplied scope and dispatch context against the
+host's current policy. The callback runs when the record is used.
+Keep it fast and free of side effects. To withdraw a local record, use
+`destination.snapshots().revoke(&scope)`. Core still checks the member's
+session and any required grants.
+
+For an [HTTP destination](examples/portable_team/launch-brief.destination.json),
+pass `Some(resolver)` to `host_reads`. Use the same Core MCP resolver the
+operator uses for this project's realm. The local excerpt check only
+applies to snapshots. HTTP operations use the native MCP policy and grants.
+Keep `http_reads()` private to the host because its routes include account
+identity. Use `hosted_recipes()` and `prepared.optional_reads` for review.
+
+The parser checks the project and every supplied scope. The
+`prepare_meta` step checks the roster, profiles and grant targets. To
+start with just the history, supply `[]` for additional files and pass
+`reads.allow_unconfigured_optional()` to the preparation step. Inspect
+`prepared.unconfigured_reads` for what still needs setup.
+
+Verify the team and every destination file against independent review.
+Keep the same base and ordered additions on restart. Parsing and preparing
+are in-memory operations. An existing team also needs its selected
+generation, pinned inputs and Meta definition checked before resuming.
+See the [operator's update procedure](examples/portable_team/README.md#restart-and-recovery).
+
+#### Keep optional names stable
 
 For local optional reads the destination supplies `ReadResolver::reviewed_tool_name`
 before the member exists. The builder adds these names to the native

@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Check Connect's downstream Cargo graphs without unifying test features."""
+from pathlib import Path
+import subprocess
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def tree(*options: str) -> dict[str, set[str]]:
+    result = subprocess.run(
+        [
+            "./scripts/repo-cargo", "tree", "--locked", "-p", "meerkat-connect",
+            "--edges", "normal,build", "--prefix", "none", "--format", "{p}|{f}",
+            *options,
+        ],
+        check=True, cwd=ROOT, text=True, stdout=subprocess.PIPE,
+    )
+    graph: dict[str, set[str]] = {}
+    for line in result.stdout.splitlines():
+        package, features = line.removesuffix(" (*)").rsplit("|", 1)
+        graph.setdefault(package.split()[0], set()).update(filter(None, features.split(",")))
+    return graph
+
+
+def check() -> None:
+    for feature in ("embedded", "mcp-host", "meta-host", "default", "console"):
+        options = [] if feature == "default" else ["--no-default-features"]
+        if feature not in ("embedded", "default"):
+            options.extend(["--features", feature])
+        graph = tree(*options)
+        setup = feature in ("default", "console")
+        for name in ("meerkat-connect", "meerkat-toolkit"):
+            if name not in graph or ("setup" in graph[name]) != setup:
+                raise SystemExit(f"{feature} has unexpected {name} features {graph.get(name)}")
+        if feature == "default" and "cli" not in graph["meerkat-connect"]:
+            raise SystemExit("Default Connect must still build the standalone CLI")
+        if setup:
+            continue
+
+        required = {"meerkat-core"}
+        forbidden = {"toolkit-catalog", "toolkit-mobkit"}
+        if feature == "meta-host":
+            required.update({"meerkat-meta", "meerkat-mcp"})
+        else:
+            forbidden.update({"meerkat-meta", "meerkat-runtime", "toolkit-store"})
+            if feature == "mcp-host":
+                required.add("meerkat-mcp")
+            else:
+                forbidden.add("meerkat-mcp")
+        missing = required.difference(graph)
+        unexpected = forbidden.intersection(graph)
+        if missing or unexpected:
+            raise SystemExit(
+                f"{feature} missing packages {sorted(missing)}, unexpected packages {sorted(unexpected)}"
+            )
+    print("Verified embedded, MCP, Meta, default CLI and console dependency graphs.")
+
+
+if __name__ == "__main__":
+    check()

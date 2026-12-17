@@ -1,52 +1,18 @@
 //! Trusted destination configuration. The portable team and agent messages
 //! cannot supply routes, account names, server parameters or login callbacks.
-use super::{HostReads, Id, Result, ServiceAccess};
+use super::{DestinationReads, Id, Result};
 use meerkat::{
     HostAuthService, HostConfinement, HostMcpAuthPhase, McpOAuthBrowserLaunch,
     McpOAuthLoopbackBegin, TokenStoreBackend,
 };
-use meerkat_connect::{
-    fixed_http_read::{FixedHttpRead, PublicReadArguments},
-    hosted_read::{self, HostedReadPin},
-};
-use meerkat_core::{
-    McpServerConfig,
-    mcp_config::{McpServerAccess, McpTransportConfig},
-};
-use serde::Deserialize;
-use std::{collections::BTreeMap, path::Path, sync::Arc, time::Duration};
+use meerkat_connect::{hosted_read, portable::host::HostReads};
+use std::{path::Path, sync::Arc, time::Duration};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum AccountAction {
     Status,
     Login,
     Logout,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct Route {
-    pub member: Id,
-    operation: Id,
-    resource: Id,
-    purpose: Id,
-    server: Id,
-    #[serde(default, deserialize_with = "present")]
-    url: Option<String>,
-    #[serde(default, deserialize_with = "present")]
-    pub hosted: Option<HostedReadPin>,
-    #[serde(default)]
-    public_arguments: PublicReadArguments,
-    account: String,
-    raw_operation: String,
-    pub tool: String,
-}
-
-// An explicit null is never a way to drop one of two endpoint selectors.
-fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
-    d: D,
-) -> std::result::Result<Option<T>, D::Error> {
-    T::deserialize(d).map(Some)
 }
 
 pub(super) fn candidates() -> Result<Vec<serde_json::Value>> {
@@ -59,76 +25,25 @@ pub(super) fn candidates() -> Result<Vec<serde_json::Value>> {
         .collect()
 }
 
-impl Route {
-    pub fn reviewed(self) -> Result<Arc<FixedHttpRead>> {
-        // A destination config is reviewed data, never a place to put a
-        // password or a signed URL. Allow local HTTP for loopback fixtures.
-        let url = match (self.url, self.hosted) {
-            (Some(url), None) => url,
-            (None, Some(pin)) => pin.resolve()?,
-            _ => return Err("choose exactly one MCP URL or hosted recipe".into()),
-        };
-        let endpoint = url::Url::parse(&url).map_err(|_| "invalid MCP endpoint")?;
-        let local = match endpoint.host() {
-            Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-            Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-            _ => false,
-        };
-        if !(endpoint.scheme() == "https" || (endpoint.scheme() == "http" && local))
-            || endpoint.host().is_none()
-            || !endpoint.username().is_empty()
-            || endpoint.password().is_some()
-            || endpoint.query().is_some()
-            || endpoint.fragment().is_some()
-            || endpoint.as_str() != url
-        {
-            return Err(
-                "expected a canonical HTTPS MCP URL without user info, query or fragment".into(),
-            );
-        }
-        let mut server =
-            McpServerConfig::streamable_http(self.server.to_string(), url, Default::default());
-        let McpTransportConfig::Http(http) = &mut server.transport else {
-            return Err("expected HTTP transport".into());
-        };
-        http.oauth_account = Some(self.account);
-        server.access = Some(McpServerAccess::allowing([self.raw_operation.as_str()]));
-        server.tool_names.insert(self.raw_operation, self.tool);
-        Ok(Arc::new(
-            FixedHttpRead::reviewed(
-                server,
-                ServiceAccess {
-                    operation: self.operation,
-                    resource: self.resource,
-                },
-                self.purpose,
-                Duration::from_secs(600),
-            )?
-            .with_public_arguments(self.public_arguments),
-        ))
-    }
-}
-
-pub(super) type Routes = BTreeMap<Id, (Id, Arc<FixedHttpRead>)>;
-
 /// Only the host thread touches the account service. The member gets the
 /// resolver from this same owner. No login link travels over operator RPC.
-pub(super) struct Accounts {
+pub(super) struct Accounts<'a> {
     auth: HostAuthService,
-    routes: Routes,
+    sources: &'a DestinationReads,
     confinement: HostConfinement,
 }
 
-impl Accounts {
+impl<'a> Accounts<'a> {
     pub fn attach(
-        mut reads: HostReads,
-        project: &str,
-        routes: &Routes,
+        sources: &'a DestinationReads,
         state: Option<&Path>,
         config: &meerkat_core::Config,
     ) -> Result<(HostReads, Option<Self>)> {
-        if routes.is_empty() {
-            return Ok((reads, None));
+        if sources.http_reads().is_empty() {
+            return Ok((
+                sources.host_reads(None)?.allow_unconfigured_optional(),
+                None,
+            ));
         }
         let confinement =
             HostConfinement::resolve(&config.confinement, Some(&std::env::current_dir()?))?;
@@ -142,21 +57,16 @@ impl Accounts {
             backend.open_with_refresh_authority()?,
             meerkat_runtime::MeerkatMachine::ephemeral().provider_auth_runtime_authority(),
         )
-        .with_mcp_realm(meerkat_core::mob_realm_id(project)?);
+        .with_mcp_realm(meerkat_core::mob_realm_id(sources.project().as_str())?);
         let resolver = Arc::new(auth.mcp_oauth_authority()?);
-        for (member, read) in routes.values() {
-            reads = reads.with_http_read(
-                Id::new(project)?,
-                member.clone(),
-                read.clone(),
-                resolver.clone(),
-            );
-        }
+        let reads = sources
+            .host_reads(Some(resolver))?
+            .allow_unconfigured_optional();
         Ok((
             reads,
             Some(Self {
                 auth,
-                routes: routes.clone(),
+                sources,
                 confinement,
             }),
         ))
@@ -176,10 +86,10 @@ impl Accounts {
         action: AccountAction,
         open: impl FnOnce(String) -> std::io::Result<()> + Send + 'static,
     ) -> &'static str {
-        let Some((_, read)) = self.routes.get(server) else {
+        let Some(binding) = self.sources.http_reads().get(server) else {
             return "Unknown HTTP route.";
         };
-        let target = read.identity();
+        let target = binding.read.identity();
         if action == AccountAction::Logout {
             return if self.auth.mcp_logout(target).await.is_ok() {
                 "Signed out locally. Member grants and provider permissions are unchanged."
@@ -243,7 +153,7 @@ mod tests {
     fn a_destination_must_assign_each_read_to_one_source() {
         let team = PortableTeam::parse(PROJECT, TEAM).unwrap();
         let doc: Value = serde_json::from_slice(DEST).unwrap();
-        let check = |d: &Value| catalog(&team, PROJECT, Some(&serde_json::to_vec(d).unwrap()));
+        let check = |d: &Value| catalog(&team, Some(&serde_json::to_vec(d).unwrap()));
         assert!(check(&doc).is_ok());
         for (key, value) in [
             ("account", json!("")),
@@ -284,17 +194,15 @@ mod tests {
         let file: Value =
             serde_json::from_slice(include_bytes!("launch-brief.github.json")).unwrap();
         let check = |extra: &Value| {
-            catalog_with_additions(
-                &team,
-                PROJECT,
-                Some(base),
-                &[serde_json::to_vec(extra).unwrap()],
-            )
+            catalog_with_additions(&team, Some(base), &[serde_json::to_vec(extra).unwrap()])
         };
         let valid = check(&file).unwrap();
-        assert_eq!(valid.hosted.len(), 1);
-        assert_eq!(valid.hosted[0]["hosted"], file["http_reads"][0]["hosted"]);
-        let (_, read) = valid.routes.values().next().unwrap();
+        assert_eq!(valid.hosted_recipes().len(), 1);
+        assert_eq!(
+            json!(valid.hosted_recipes()[0].hosted),
+            file["http_reads"][0]["hosted"]
+        );
+        let read = &valid.http_reads().values().next().unwrap().read;
         assert_eq!(read.public_arguments().as_map()["issue_number"], 42);
         for (field, invalid) in [
             ("hosted", json!(null)),
@@ -324,12 +232,21 @@ mod tests {
         let team = || PortableTeam::parse(PROJECT, TEAM).unwrap();
         let mut base: Value =
             serde_json::from_slice(include_bytes!("launch-brief.discovery.json")).unwrap();
-        let load = |doc: &Value| catalog(&team(), PROJECT, Some(&serde_json::to_vec(doc).unwrap()));
+        let load = |doc: &Value| catalog(&team(), Some(&serde_json::to_vec(doc).unwrap()));
         base["hosted_discovery"] = json!(["researcher:main", "researcher:main"]);
         assert!(load(&base).is_err());
         base["hosted_discovery"] = json!(["absent:main"]);
         let sources = load(&base).unwrap();
-        assert!(team().prepare_meta(Some(sources.host_reads())).is_err());
+        assert!(
+            team()
+                .prepare_meta(Some(
+                    sources
+                        .host_reads(None)
+                        .unwrap()
+                        .allow_unconfigured_optional()
+                ))
+                .is_err()
+        );
         let mut design: Value = serde_json::from_slice(TEAM).unwrap();
         design["requirements"]["may_request"] = json!([]);
         let no_requests =
@@ -337,7 +254,13 @@ mod tests {
         base["hosted_discovery"] = json!(["researcher:main"]);
         assert!(
             no_requests
-                .prepare_meta(Some(load(&base).unwrap().host_reads()))
+                .prepare_meta(Some(
+                    load(&base)
+                        .unwrap()
+                        .host_reads(None)
+                        .unwrap()
+                        .allow_unconfigured_optional()
+                ))
                 .is_err()
         );
     }
@@ -351,18 +274,11 @@ mod tests {
         row["url"] = json!(peer.mcp_url());
         row["account"] = json!(SUBJECT);
         row["raw_operation"] = json!("echo");
-        let sources = catalog(&team, PROJECT, Some(&serde_json::to_vec(&doc).unwrap())).unwrap();
+        let sources = catalog(&team, Some(&serde_json::to_vec(&doc).unwrap())).unwrap();
         let state = tempfile::tempdir().unwrap();
         let server = Id::new("launch-documents").unwrap();
         let open = |state| {
-            let (_, owner) = http::Accounts::attach(
-                HostReads::new(sources.local.clone()),
-                PROJECT,
-                &sources.routes,
-                state,
-                &Default::default(),
-            )
-            .unwrap();
+            let (_, owner) = http::Accounts::attach(&sources, state, &Default::default()).unwrap();
             owner.unwrap()
         };
         let first = open(Some(state.path()));

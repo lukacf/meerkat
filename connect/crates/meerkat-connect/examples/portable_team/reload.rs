@@ -58,15 +58,8 @@ impl Inputs<'_> {
         let team = PortableTeam::parse(&self.options.project, self.team)?;
         let mut additions = self.additions.to_vec();
         additions.push(bytes);
-        let sources =
-            catalog_with_additions(&team, &self.options.project, self.destination, &additions)?;
-        let (reads, _) = http::Accounts::attach(
-            sources.host_reads(),
-            &self.options.project,
-            &sources.routes,
-            None,
-            self.config,
-        )?;
+        let sources = catalog_with_additions(&team, self.destination, &additions)?;
+        let (reads, _) = http::Accounts::attach(&sources, None, self.config)?;
         let prepared = team.prepare_meta(Some(reads))?;
         let targets = prepared
             .optional_reads
@@ -94,7 +87,7 @@ impl Inputs<'_> {
             .ok_or("no current definition epoch")?;
         Ok(Preview {
             epoch,
-            report: json!({"additional_reads":targets,"hosted_recipes":sources.hosted}),
+            report: json!({"additional_reads":targets,"hosted_recipes":sources.hosted_recipes()}),
         })
     }
 }

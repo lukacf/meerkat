@@ -103,6 +103,8 @@ pub mod stdio;
 pub mod terminal;
 #[cfg(feature = "setup")]
 pub mod terminal_connector;
+#[cfg(any(feature = "setup", feature = "meta-host"))]
+mod unique_json;
 // The scripted model peer the lib's tests share with the integration tests.
 #[cfg(all(feature = "setup", test))]
 #[path = "../tests/support/native_model_peer.rs"]

@@ -8,6 +8,7 @@
 //! This importer checks the resulting definition and rejects reported unknown
 //! profile keys. It never starts a runtime, resolves a credential or grants access.
 
+pub mod destination;
 pub mod host;
 pub(crate) mod http;
 pub mod selection;

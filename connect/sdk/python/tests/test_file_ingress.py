@@ -8,7 +8,7 @@ from dataclasses import replace
 from uuid import UUID
 
 import pytest
-from meerkat_meta.files import (
+from _files_sdk import (
     FileClient,
     FileIntegrityError,
     FileServiceError,

@@ -380,6 +380,8 @@ jobs:
         with:
           tool: nextest
       - run: python -m pip install 'sdk/python[dev]'
+      # Local channel fixtures for the joint shared-files tests.
+      - run: python -m pip install 'python-telegram-bot==22.7' 'httpx>=0.28.1,<0.29' 'anyio>=4.13,<5'
       # Gateway-backed structural tests materialize OpenAI profiles but never
       # issue provider requests. Meerkat resolves auth during construction, so
       # give those tests an explicit non-secret bootstrap credential instead of
@@ -388,6 +390,7 @@ jobs:
       - run: make test-python CARGO=../scripts/repo-cargo
         env:
           OPENAI_API_KEY: meta-ci-bootstrap-only-not-a-secret
+          META_TEST_SHARED_FILES: "1"
       # The SDK productization row: one ignored test of the integration
       # target sdk_productization. After TypeScript validate, it runs the
       # named keyless cases (the titles that runGatewayCases lists in

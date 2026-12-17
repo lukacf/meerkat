@@ -7,7 +7,7 @@ from dataclasses import replace
 from uuid import UUID
 
 import pytest
-from meerkat_meta.files import FileClient, FilePrincipal, FileRevision
+from _files_sdk import FileClient, FilePrincipal, FileRevision
 from test_file_ingress import CSV, REVISION, Files, Host, csv
 
 from meerkat_toolkit.frontend.attachments import AttachmentPart, AttachmentSource, PartPolicy

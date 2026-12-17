@@ -713,3 +713,25 @@ input revision. The sender needs current read and delivery rights.
 The sender installation, recipient, conversation and thread come from
 the admitted event. One reply key survives restart. FileEgress checks
 authority at delivery and preserves unknown outcomes for reconciliation.
+
+### Testing the file adapters
+
+From the root of a standalone Connect checkout, install its Telegram and
+Slack extras and the Python test dependencies in a test environment.
+
+```sh
+python -m pip install './sdk/python[telegram,slack]' pytest pytest-asyncio
+PYTHONPATH=sdk/python/src python -m pytest -q -rs \
+  sdk/python/tests/test_channel_attachments.py \
+  sdk/python/tests/test_file_ingress.py \
+  sdk/python/tests/test_file_handoff.py \
+  sdk/python/tests/test_file_egress.py
+```
+
+Install a matching Meta SDK with `meerkat_meta.files` to exercise the
+SDK integrations. A standalone run without it skips only those cases,
+including the Telegram transfer tests. A broken installed Files module
+fails collection. In the monorepo, run the same command from `connect/`.
+The tests require the sibling Meta SDK sources and exercise them directly.
+For the live gateway test, follow the invocation in
+`sdk/python/tests/test_files_joint_gateway.py` from the monorepo root.

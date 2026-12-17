@@ -45,46 +45,27 @@ struct FileAdmission {
     runtime: MobRuntime,
     identity: String,
     recipient: PrincipalRef,
-    session: meerkat_core::SessionId,
     files: Vec<FileRevision>,
 }
 
-#[async_trait::async_trait]
-impl crate::console_aggregator::ConsoleFileAdmission for FileAdmission {
-    async fn check(
-        self: Arc<Self>,
-        member: &AgentIdentity,
-        generation: Generation,
-    ) -> Result<(), ConsoleSendError> {
-        use ConsoleSendError::GovernedRefused;
-        let refused = || {
-            GovernedRefused("File handoff requires current read access for the sender and this member on every attached revision".into())
-        };
-        let unavailable = || ConsoleSendError::State("File authorization unavailable");
-        let host_error = move |error| match error {
-            FileHostError::Unavailable | FileHostError::File(FileError::Unavailable) => {
-                unavailable()
-            }
-            FileHostError::Denied | FileHostError::File(_) => refused(),
-        };
-        let handle = self.runtime.handle();
-        let (principal, actor) = self
-            .runtime
-            .file_host()
-            .ok_or_else(unavailable)?
-            .for_session(&handle, &self.session)
-            .await
-            .map_err(host_error)?;
-        if principal.id.as_str() != member.as_str()
-            || principal != self.recipient
-            || actor.party().seat()
-                != Some(meerkat::WorkMemberSeat::new(
-                    handle.incarnation(),
-                    generation.get(),
-                ))
-        {
-            return Err(refused());
+struct ReceivingSession {
+    admission: Arc<FileAdmission>,
+    session: meerkat_core::SessionId,
+}
+
+fn host_error(error: FileHostError) -> ConsoleSendError {
+    match error {
+        FileHostError::Unavailable | FileHostError::File(FileError::Unavailable) => {
+            ConsoleSendError::State("File authorization unavailable")
         }
+        FileHostError::Denied | FileHostError::File(_) => ConsoleSendError::GovernedRefused(
+            "File handoff requires current read access for both parties on every revision".into(),
+        ),
+    }
+}
+
+impl FileAdmission {
+    async fn authorize(self: Arc<Self>) -> Result<(), ConsoleSendError> {
         let admission = self;
         tokio::task::spawn_blocking(move || {
             let service = admission.runtime.file_service().map_err(host_error)?;
@@ -92,8 +73,9 @@ impl crate::console_aggregator::ConsoleFileAdmission for FileAdmission {
                 admission
                     .caller
                     .check(&admission.runtime)
-                    .map_err(|_| refused())?;
-                check_audience(&admission.caller, &admission.identity).map_err(|_| refused())?;
+                    .map_err(|_| host_error(FileHostError::Denied))?;
+                check_audience(&admission.caller, &admission.identity)
+                    .map_err(|_| host_error(FileHostError::Denied))?;
                 for file in &admission.files {
                     for reader in [&admission.caller.principal, &admission.recipient] {
                         service
@@ -105,7 +87,37 @@ impl crate::console_aggregator::ConsoleFileAdmission for FileAdmission {
             })
         })
         .await
-        .map_err(|_| unavailable())?
+        .map_err(|_| host_error(FileHostError::Unavailable))?
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::console_aggregator::ConsoleFileAdmission for ReceivingSession {
+    async fn check(
+        self: Arc<Self>,
+        member: &AgentIdentity,
+        generation: Generation,
+    ) -> Result<(), ConsoleSendError> {
+        let handle = self.admission.runtime.handle();
+        let (principal, actor) = self
+            .admission
+            .runtime
+            .file_host()
+            .ok_or_else(|| host_error(FileHostError::Unavailable))?
+            .for_session(&handle, &self.session)
+            .await
+            .map_err(host_error)?;
+        if principal.id.as_str() != member.as_str()
+            || principal != self.admission.recipient
+            || actor.party().seat()
+                != Some(meerkat::WorkMemberSeat::new(
+                    handle.incarnation(),
+                    generation.get(),
+                ))
+        {
+            return Err(host_error(FileHostError::Denied));
+        }
+        Arc::clone(&self.admission).authorize().await
     }
 }
 
@@ -132,13 +144,26 @@ pub(super) fn supported(state: &ConsoleJsonState) -> bool {
 }
 
 // File delivery requires a usable consumer. Check the visible tools on the
-// exact live session, without waking an unloaded agent or guessing from a
-// profile. The admission will check this same session against its seat.
+// exact live session. A newly seated agent or a gateway after restart can
+// have no local executor yet. Only after checking both parties' current
+// access, materialize that member via MobMachine. This runs no model turn.
+// Admission checks the session, seat and rights again before reservation.
 async fn receiving_session(
-    runtime: &MobRuntime,
+    admission: &Arc<FileAdmission>,
     target: &AgentIdentity,
-) -> Result<meerkat_core::SessionId, FileError> {
+) -> Result<meerkat_core::SessionId, Problem> {
+    let runtime = &admission.runtime;
     let handle = runtime.handle();
+    if handle.member_unmaterialized(target) {
+        Arc::clone(admission)
+            .authorize()
+            .await
+            .map_err(|error| refusal(AdmittedConsoleSendError::Send(error)))?;
+        handle
+            .ensure_member_live(target)
+            .await
+            .map_err(|_| FileError::Unavailable)?;
+    }
     let endpoint = handle
         .member_endpoint_status(target)
         .await
@@ -148,11 +173,11 @@ async fn receiving_session(
     if !matches!(
         endpoint,
         MobMemberEndpointStatus::Local(_) | MobMemberEndpointStatus::LocalUnavailable { .. }
-    ) || !runtime
+    ) || runtime
         .file_host()
-        .is_some_and(|host| host.file_tools.get().is_some())
+        .is_none_or(|host| host.file_tools.get().is_none())
     {
-        return Err(FileError::Unsupported);
+        return Err(FileError::Unsupported.into());
     }
     let session = handle
         .resolve_bridge_session_id(target)
@@ -175,7 +200,7 @@ async fn receiving_session(
         .iter()
         .any(|name| name == crate::file_tools::STAT)
     {
-        return Err(FileError::Unsupported);
+        return Err(FileError::Unsupported.into());
     }
     Ok(session)
 }
@@ -217,7 +242,6 @@ pub(super) async fn dispatch(
         .file_member_for_principal(&principal)
         .await
         .map_err(|_| FileError::NotFound)?;
-    let session = receiving_session(runtime, &target).await?;
     caller.check(runtime)?;
     check_audience(&caller, &identity)?;
     let request = ConsoleSendRequest {
@@ -232,14 +256,17 @@ pub(super) async fn dispatch(
     let mut governance =
         ConsoleSendGovernance::for_request(state, &caller.auth).serving_route(&route);
     let audience = caller.auth.audience.clone();
-    governance.file_admission = Some(Arc::new(FileAdmission {
+    let admission = Arc::new(FileAdmission {
         caller,
         runtime: runtime.clone(),
         identity,
         recipient: principal,
-        session,
         files,
-    }));
+    });
+    let session = receiving_session(&admission, &target).await?;
+    admission.caller.check(runtime)?;
+    check_audience(&admission.caller, &admission.identity)?;
+    governance.file_admission = Some(Arc::new(ReceivingSession { admission, session }));
     let path = ConsoleSendPath::of_state(state).of_route(&route);
     let accepted = Box::pin(send_as_admitted_console_caller(
         &path,

@@ -232,11 +232,7 @@ async fn a_restored_launch_reopens_one_store_and_a_recreated_seat_has_no_access(
         principal
     );
     assert!(files.stat(&principal, &revision).is_ok());
-    runtime
-        .handle()
-        .retire(finance.clone())
-        .await
-        .expect("retire");
+    runtime.handle().retire(finance).await.expect("retire");
     let next = seat(&runtime, "finance").await;
     assert_ne!(principal, next);
     assert!(runtime.file_member_for_principal(&principal).await.is_err());

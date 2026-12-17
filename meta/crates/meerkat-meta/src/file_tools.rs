@@ -334,7 +334,7 @@ impl Backend {
     ) -> Result<(PrincipalRef, WorkActor), FileHostError> {
         let caller = actor
             .owner_key()
-            .and_then(|key| key.as_mob_agent())
+            .and_then(meerkat::WorkOwnerKey::as_mob_agent)
             .ok_or(FileHostError::Denied)?;
         let target = crate::peer_files::local_member(&self.handle, peer)
             .await

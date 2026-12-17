@@ -9,7 +9,7 @@ from urllib.parse import parse_qs
 import httpx
 import pytest
 import pytest_asyncio
-from meerkat_meta.files import (
+from _files_sdk import (
     FileClient,
     FileLimits,
     FilePrincipal,

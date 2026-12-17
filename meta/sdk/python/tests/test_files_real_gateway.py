@@ -188,10 +188,11 @@ async def test_private_message_requires_a_grant_and_replays_once(tmp_path, keyle
             operation_id=str(uuid4()),
         )
         member = await files.member("scout")
-        with pytest.raises(FileServiceError):
+        with pytest.raises(FileServiceError) as refused:
             await files.send("scout", "Review this", [pin.file], str(uuid4()))
+        assert refused.value.code == "denied"
         assert await files.grants(pin.file) == ()
-        await files.share(
+        grant = await files.share(
             pin.file,
             member,
             rights=["read"],
@@ -203,3 +204,7 @@ async def test_private_message_requires_a_grant_and_replays_once(tmp_path, keyle
         replay = await files.send("scout", "Review this", [pin.file], op, expected_member=member)
         assert receipt.interaction_id == replay.interaction_id
         assert receipt.input_frame_id == replay.input_frame_id
+        await files.revoke(pin.file, grant.grant_id)
+        with pytest.raises(FileServiceError) as revoked:
+            await files.send("scout", "Review this", [pin.file], op, expected_member=member)
+        assert revoked.value.code == "denied"

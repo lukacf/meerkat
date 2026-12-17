@@ -14,6 +14,8 @@ import csv
 import hashlib
 import json
 import os
+import subprocess
+import sys
 import time
 from collections import Counter
 from contextlib import asynccontextmanager, closing
@@ -21,9 +23,32 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
-import httpx
 import pytest
-from meerkat_meta import FileRevision, FileServiceError, Meta
+
+# Standalone Connect runs do not need the Meta source tree. A named binary
+# means run the actual integration, even when its path is invalid.
+GATEWAY = os.environ.get("META_GATEWAY_BIN")
+if GATEWAY is None:
+    pytest.skip(
+        "Set META_GATEWAY_BIN for the local shared-files integration", allow_module_level=True
+    )
+
+import httpx
+from _files_sdk import FileRevision, FileServiceError
+from meerkat_meta import Meta
+from meta.sdk.python.tests import conftest as gateway_fixtures
+from meta.sdk.python.tests.test_console_mcp_real_gateway import (
+    _PERSON,
+    _SIGNING_KEY,
+    _sign_in_token,
+)
+from meta.sdk.python.tests.test_work_orders_real_gateway import (
+    _config_toml,
+    _is_the_refusal,
+    _mob_toml,
+    _SteppingModel,
+    _the_member_calls,
+)
 from test_egress_topics import binding
 from test_file_egress import Slack
 
@@ -38,28 +63,6 @@ from meerkat_toolkit.frontend.file_egress import FileAccess, FileEgress, SlackFi
 from meerkat_toolkit.frontend.file_handoff import FileHandoff
 from meerkat_toolkit.frontend.file_ingress import FileIngress, FileStream, IngressTarget
 from meerkat_toolkit.frontend.inbox import InboxSourceProvenance, SQLiteChannelInbox
-
-# Standalone Connect runs do not need the Meta source tree. A named binary
-# means run the actual integration, even when its path is invalid.
-GATEWAY = os.environ.get("META_GATEWAY_BIN")
-if GATEWAY is None:
-    pytest.skip(
-        "Set META_GATEWAY_BIN for the local shared-files integration", allow_module_level=True
-    )
-
-from meta.sdk.python.tests import conftest as gateway_fixtures
-from meta.sdk.python.tests.test_console_mcp_real_gateway import (
-    _PERSON,
-    _SIGNING_KEY,
-    _sign_in_token,
-)
-from meta.sdk.python.tests.test_work_orders_real_gateway import (
-    _config_toml,
-    _is_the_refusal,
-    _mob_toml,
-    _SteppingModel,
-    _the_member_calls,
-)
 
 transport_factory = gateway_fixtures.keyless_gateway_transport
 MOB = "connect-files"
@@ -89,8 +92,24 @@ async def chunks(data):
         yield data[pos : pos + (256 << 10)]
 
 
+async def enable_members(handle):
+    # Creating a member can itself prompt a tool-catalog update. Perform
+    # initial intake before provisioning, to measure it independently.
+    for name in ("personal", "finance", "unrelated"):
+        await handle.ensure_member(name, "worker")
+
+
+async def first_delivery(model, source, pin):
+    async with asyncio.timeout(30):
+        while not any(source.caption in turn for turn in model.requests):
+            await asyncio.sleep(0.05)
+    first = next(turn for turn in model.requests if source.caption in turn)
+    assert pin.artifact_id in first
+    return first
+
+
 @asynccontextmanager
-async def gateway(root, model, transport, *, crash):
+async def gateway(root, model, transport, *, crash, members=True):
     mob = root / "mob.toml"
     config = root / "config.toml"
     mob.write_text(_mob_toml(MOB) + 'rust_bundles = ["shared_files"]\n')
@@ -116,8 +135,8 @@ async def gateway(root, model, transport, *, crash):
     )
     try:
         handle = runtime.mob_handle()
-        for name in ("personal", "finance", "unrelated"):
-            await handle.ensure_member(name, "worker")
+        if members:
+            await enable_members(handle)
         yield (
             handle,
             runtime.files(bearer_token=_sign_in_token()),
@@ -130,6 +149,13 @@ async def gateway(root, model, transport, *, crash):
             assert process.poll() is None
             process.kill()
             assert await asyncio.to_thread(process.wait, 10) != 0
+            # The transport reports the lost handshake after reaping. The
+            # ordinary cleanup below must still succeed on the same runtime.
+            with pytest.raises(
+                RuntimeError, match="gateway shutdown failed after bounded cleanup"
+            ) as stop:
+                await runtime.shutdown()
+            assert str(stop.value.__cause__) == "gateway exited before shutdown handshake"
     finally:
         await runtime.shutdown()
 
@@ -311,10 +337,7 @@ async def delegate(handle, model, files, delivery, transfer, binary, expires):
     grant = dispatched.grant
     # Observe the actual first turn before a scripted tool request can
     # introduce any other reference into the transcript.
-    async with asyncio.timeout(30):
-        while not model.requests:
-            await asyncio.sleep(0.05)
-    assert source.caption in model.requests[0] and pin.artifact_id in model.requests[0]
+    await first_delivery(model, source, pin)
     visible = await invoke(handle, model, "personal", "mine", "file_list")
     assert visible["caller"] == caller.to_dict()
     assert [item["file"] for item in visible["files"]] == [pin.to_dict()]
@@ -411,6 +434,31 @@ async def finish(handle, model, accepted, result, summary):
     assert read["order"]["closure"]["result"] == evidence["summary"]
 
 
+def external_digest(path, output_dir):
+    """An ordinary child tool gets a path and prints only its checksum."""
+    child = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-S",
+            "-c",
+            (
+                "import hashlib, sys\n"
+                "with open(sys.argv[1], 'rb') as f:\n"
+                "    print(hashlib.file_digest(f, 'sha256').hexdigest())"
+            ),
+            str(path),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        check=True,
+        cwd=output_dir,
+        env={},
+        timeout=30,
+    )
+    return child.stdout.decode("ascii").strip()
+
+
 def finance_job(path, output_dir):
     """Example downstream program. The gateway knows nothing about its format."""
     amounts, counts = Counter(), Counter()
@@ -484,6 +532,7 @@ async def checkout(root, handle, model, pin, order, binary):
     assert data["file"] == pin.to_dict() and digest == data["sha256"]
     if binary:
         assert digest == hashlib.sha256(BINARY).hexdigest()
+        assert await asyncio.to_thread(external_digest, path, output_dir) == digest
         return None
     assert digest == STATEMENT_SHA
     await asyncio.to_thread(finance_job, path, output_dir)
@@ -526,11 +575,16 @@ async def test_shared_files_across_gateway_restarts(tmp_path, transport_factory,
         )
 
     with closing(_SteppingModel()) as model:
-        async with reopen() as (handle, files, stranger):
+        async with gateway(tmp_path, model, transport_factory, crash=False, members=False) as (
+            handle,
+            files,
+            stranger,
+        ):
             delivery = await accept_input(tmp_path, files, model, binary)
+            await enable_members(handle)
             source, target, pin = delivery.source, delivery.target, delivery.pin
             await inaccessible(stranger, pin)
-            assert not (await handle.workgraph_list()).items
+            assert not (await handle.workgraph_list(include_terminal=True)).items
             assert not (await handle.workgraph_orders_list()).orders
             transfer = handoff(tmp_path, files, target, pin)
             grant, accepted = await delegate(
@@ -652,11 +706,17 @@ async def test_shared_files_across_gateway_restarts(tmp_path, transport_factory,
                 assert not slack.admissions
 
             async with reopen() as (handle, files, stranger):
-                orders = (await handle.workgraph_orders_list()).orders
-                assert [(row.id, row.state) for row in orders] == [(order, "closed")]
-                assert [item.id for item in (await handle.workgraph_list()).items] == [
-                    accepted["item"]["item_id"]
-                ]
+                assert (await handle.workgraph_orders_get(order)).state == "closed"
+                # The SDK operator can inspect an order by ID. Only the
+                # offerer's own order page enumerates this assignment.
+                page = await invoke(
+                    handle, model, "personal", "orders", "workgraph_order_list", mine="offerer"
+                )
+                assert not page["truncated"]
+                assert [(row["id"], row["state"]) for row in page["rows"]] == [(order, "closed")]
+                assert [
+                    item.id for item in (await handle.workgraph_list(include_terminal=True)).items
+                ] == [accepted["item"]["item_id"]]
                 denied = await _the_member_calls(
                     handle,
                     model,
@@ -759,7 +819,7 @@ async def test_agent_loses_only_the_revoked_source_and_its_descendants(tmp_path,
             )
             assert shown["sources"] == [left.to_dict(), right.to_dict()]
             await inaccessible(stranger, report)
-            assert not (await handle.workgraph_list()).items
+            assert not (await handle.workgraph_list(include_terminal=True)).items
 
         async with gateway(tmp_path, model, transport_factory, crash=False) as (
             handle,
@@ -816,7 +876,7 @@ async def test_interrupted_channel_and_selected_utf8_ranges(tmp_path, transport_
 
     stream = FileStream("short.txt", "text/plain", len(data), interrupted())
     with closing(_SteppingModel()) as model:
-        async with gateway(tmp_path, model, transport_factory, crash=False) as (
+        async with gateway(tmp_path, model, transport_factory, crash=False, members=False) as (
             handle,
             files,
             stranger,
@@ -835,7 +895,7 @@ async def test_interrupted_channel_and_selected_utf8_ranges(tmp_path, transport_
                 await intake.channel(target, stream)
             assert not (await files.list()).files and not model.requests
 
-        async with gateway(tmp_path, model, transport_factory, crash=False) as (
+        async with gateway(tmp_path, model, transport_factory, crash=False, members=False) as (
             handle,
             files,
             stranger,
@@ -849,6 +909,7 @@ async def test_interrupted_channel_and_selected_utf8_ranges(tmp_path, transport_
             assert receipt.dispatch_id == target.key
             assert receipt.parts[1].file is None and receipt.parts[1].disposition == "rejected"
             assert receipt.notice and not model.requests
+            await enable_members(handle)
             pin = FileRevision.from_dict(receipt.parts[0].file)
             await inaccessible(stranger, pin)
             transfer = handoff(tmp_path, files, target, pin)
@@ -871,11 +932,8 @@ async def test_interrupted_channel_and_selected_utf8_ranges(tmp_path, transport_
                         policy_id="policy",
                     )
             assert len(observed) == 1
-            async with asyncio.timeout(30):
-                while not model.requests:
-                    await asyncio.sleep(0.05)
-            assert source.caption in model.requests[0] and pin.artifact_id in model.requests[0]
-            assert "declined.bin" not in model.requests[0]
+            first = await first_delivery(model, source, pin)
+            assert "declined.bin" not in first
 
         # Only the host's durable intake is available. Rejoin the exact
         # admitted interaction and grant, without minting new operations.
@@ -907,7 +965,7 @@ async def test_interrupted_channel_and_selected_utf8_ranges(tmp_path, transport_
             assert second["untrusted_data"] == "€x" and second["next_offset"] == 6
             assert not second["eof"]
             assert all("untouched_tail" not in request for request in model.requests)
-            assert not (await handle.workgraph_list()).items
+            assert not (await handle.workgraph_list(include_terminal=True)).items
             assert not (await handle.workgraph_orders_list()).orders
 
 

@@ -27,7 +27,7 @@ async function start(dir: string) {
   writeFileSync(mob, [
     "[mob]", 'id = "files-typescript"', "[profiles.analyst]",
     'model = "claude-haiku-5-5"', 'runtime_mode = "turn_driven"', "external_addressable = true",
-    "[profiles.analyst.tools]", 'rust_bundles = ["shared_files"]',
+    "[profiles.analyst.tools]", "comms = true", 'rust_bundles = ["shared_files"]',
   ].join("\n"));
   return Meta.builder()
     .gateway(gateway as string)
@@ -40,7 +40,7 @@ async function start(dir: string) {
           displayName: "Finance", labels: {}, context: null, additionalInstructions: [] }];
       },
     })
-    .auth({ provider: "jwt", shared_secret: key, email_allowlist: [person] })
+    .auth({ provider: "jwt", accounts: "personal", shared_secret: key, email_allowlist: [person] })
     .build();
 }
 
@@ -90,11 +90,13 @@ test("host file versions, handoff, grants and replay survive gateway replacement
       const handoff = {
         member: "finance", expectedMember: grant.grantee, message: "Review this input.", operationId: randomUUID(), files: [file],
       };
-      const delivered = await client.send(handoff);
-      assert.equal(delivered.identity, "finance");
-      assert.equal((await client.send(handoff)).interactionId, delivered.interactionId);
+      // No text turn before this handoff. A restored member may still be idle.
+      const sent = await client.send(handoff);
+      assert.equal(sent.identity, "finance");
+      assert.equal((await client.send(handoff)).interactionId, sent.interactionId);
       await client.revoke(file, grant.grantId);
-      await assert.rejects(client.send({ ...handoff, operationId: randomUUID() }), FileRequestError);
+      await assert.rejects(client.send({ ...handoff, operationId: randomUUID() }),
+        (error: unknown) => error instanceof FileRequestError && error.code === "denied");
       assert.deepEqual(await client.grants(file), []);
       await verifySmallDownload(client, file, data);
       const summary = Buffer.from("test output");
@@ -117,7 +119,8 @@ test("host file versions, handoff, grants and replay survive gateway replacement
       const usage = await client.usage();
       assert.ok(usage.logicalBytes !== null && usage.logicalBytes >= bytes.length);
       await client.delete(binary.file);
-      await assert.rejects(client.stat(binary.file), FileRequestError);
+      await assert.rejects(client.stat(binary.file),
+        (error: unknown) => error instanceof FileRequestError && error.code === "not_found");
     } finally {
       await second.shutdown();
     }

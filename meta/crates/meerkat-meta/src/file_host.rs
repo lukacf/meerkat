@@ -116,7 +116,7 @@ impl Binding {
     fn principal(&self, party: &WorkOrderParty) -> Result<PrincipalRef, FileHostError> {
         let member = party
             .owner_key()
-            .and_then(|key| key.as_mob_agent())
+            .and_then(meerkat::WorkOwnerKey::as_mob_agent)
             .ok_or(FileHostError::Denied)?;
         let seat = party.seat().ok_or(FileHostError::Denied)?;
         if seat.mob_incarnation != self.incarnation
@@ -278,7 +278,9 @@ impl FileHost {
 
     /// Only an already committed acceptance may activate scoped grants.
     /// The graph proves the bound actor, seat, lease and order standing
-    /// across the synchronous operation. No caller supplies a FileWork.
+    /// across one bounded operation. Leave this hold between chunks and
+    /// before any workspace copy or whole-file hash. No caller supplies
+    /// a FileWork.
     pub(crate) async fn with_file_work<T: Send + 'static>(
         self: &Arc<Self>,
         graph: &WorkGraphService,

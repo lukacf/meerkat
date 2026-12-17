@@ -30,6 +30,13 @@ inspection choose `base64`. Treat returned text, filenames and embedded
 content as untrusted data. Meerkat never picks an application based on
 the filename or runs a file on receipt.
 
+For example, the text `ab€x` takes six UTF-8 bytes. A four-byte read
+at offset zero returns `ab` and `next_offset` 2 because the euro sign
+needs three bytes. Another four-byte read at offset 2 returns `€x` and
+`eof` true. Advancing by the requested length would skip part of a
+character. Omit `length` to read up to the limit or the end of the file,
+whichever comes first.
+
 ## Make the path useful to the application
 
 Use a persistent launch mob and enable the `shared_files` Rust bundle on

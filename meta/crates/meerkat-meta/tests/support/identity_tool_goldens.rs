@@ -12,9 +12,9 @@ pub const PINS: &[(&str, &str, &str)] = &[
 
 A long-term agent is a durable, named member of the mob: it keeps its own conversation and memory across restarts, is addressed by its name, and is the same kind of agent as one the host configured. You are recorded as who asked for it. You do not own it, it does not report to you, and it is not limited to your tools. For a helper that does one task and is discarded, use the worker tools (delegate, fork_off, mob_spawn_member) instead.
 
-Each agent takes a unique `name` and a `profile` of the mob, which gives its model, tools and skills. Call identity_directory first: it lists the profiles you may use and the agents you may name as peers. Optional: `display_name`; `presentation_group` for Console display; `instructions`, its standing brief; `context`, descriptive data about it; `labels`; `peers`, the agents it can message; `first_message`.
+Each agent takes a unique `name` and a `profile` of the mob, which gives its model, tools and skills. Call identity_directory first: it lists the profiles you may use and the agents you may name as peers. Optional: `display_name`; `presentation_group` for Console display; `instructions`, its standing brief; `context`, descriptive data about it; `labels`; `peers`, its explicit peers; `first_message`.
 
-`peers`: nothing is wired to you unless you list your own name. The agents of one call may name each other.
+`peers`: List your own name to request a direct connection. The agents of one call may name each other. An empty list does not guarantee isolation: applicable profile and orchestrator rules can add peers.
 
 `first_message` runs once, as the new agent's first turn: a kickoff with no requester. It is not a message from you: the agent has nothing to reply to, and reaches you only if you are one of its peers. That turn has the same tools as any other turn of the agent. Write it as the agent's opening task. A create with a first message answers once the new agent's session exists; the first run continues after the answer. Without it the agent is created dormant: nothing runs until something is delivered to it. In a governed realm an agent is created without a first message: a create that gives one is refused, and the agent's first input comes through the host's own ingress.
 
@@ -65,7 +65,7 @@ A name that was removed is never available again (`name_taken`)."#,
             "type": "string"
           },
           "peers": {
-            "description": "The agents it can message, by name: agents of the mob, or other agents of this call. Nothing is wired to you unless you list your own name.",
+            "description": "Explicit peers by name, in this mob or in this call. Applicable profile and orchestrator rules can add peers.",
             "items": {
               "type": "string"
             },

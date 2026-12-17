@@ -4,7 +4,7 @@ description: "JSON-RPC 2.0 protocol for Meta runtime operations: gating, memory,
 icon: "plug"
 ---
 
-*Mirrored from Meerkat Meta main at [8e5a74e967a2](https://github.com/lukacf/meerkat/commit/8e5a74e967a29ff1f9938a0ac8f268fa0ce89698) on 2026-12-17; Meta version 0.9.26 at that commit.*
+*Mirrored from Meerkat Meta main at [a54a68bfc9d9](https://github.com/lukacf/meerkat/commit/a54a68bfc9d926d7b9c38f4c253898fbdd9d28f1) on 2026-12-17; Meta version 0.9.26 at that commit.*
 
 Meta exposes its operational API over JSON-RPC 2.0. SDK gateways use JSON lines over stdio, while the embedded console uses `POST /console/rpc` for console-specific methods and explicitly implemented runtime operations. The HTTP dispatcher is not a general stdio passthrough; check `meta/capabilities` on the surface you use.
 
@@ -3117,8 +3117,20 @@ is a list of strings, the agent's standing brief. `context` is any JSON,
 descriptive only. `labels` is a string map; an agent that gives
 `decision.approval_branch`, the label of Meerkat's approval branches, is
 refused `reserved_key` at `agents[i].labels`, and no agent of the request
-is created. `peers` lists the agents it can message, by name: agents of
-the mob, or other agents of the same create. Nothing else is wired to it.
+is created.
+
+`peers` names the explicit connections you request to existing agents in the
+mob or to other agents in this batch. **An empty list does not guarantee
+isolation.** When the mob seats a new agent, its definition can also connect
+members through `role_wiring` rules that pair their profiles or through
+`auto_wire_orchestrator`. A member exempt from definition wiring is neither
+a source nor a target of those rules. The exemption does not prevent wiring
+that an identity explicitly owns.
+
+To check recorded connections, read `wired_to` on `meta/get_member` or
+`meta/list_members`. For live connections, read `peer_connectivity` on
+`meta/member_status` when available. See [roster entries](/meta/concepts/roster#lightweight-roster-entries).
+
 `first_message` is its first turn, run once. `addressability`
 (`addressable`, the default, or `internal_only`) says who reaches it, and
 `runtime_mode_override` (`autonomous_host` or `turn_driven`; absent, the

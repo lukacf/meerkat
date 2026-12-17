@@ -2160,7 +2160,7 @@ fn the_descriptions_say_what_a_model_must_know() {
         "You are recorded as who asked for it. You do not own it, it does not report to you, \
          and it is not limited to your tools.",
         "a `profile` of the mob, which gives its model, tools and skills",
-        "nothing is wired to you unless you list your own name",
+        "An empty list does not guarantee isolation",
         "a kickoff with no requester",
         "That turn has the same tools as any other turn of the agent.",
         "A create with a first message answers once the new agent's session exists; the first \

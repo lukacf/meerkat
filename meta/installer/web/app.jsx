@@ -3384,8 +3384,10 @@ function Deployment({
           {validation.portable_team && !portable && <p role="alert">Forge could not verify the team JSON. Review the package again before saving it.</p>}
           {declared && !validation.portable_team && validation.valid === true && (
             <p>To save team JSON, use a local Mac or Linux target with fixed members and API key models.
-              Enable Native read-only policy in each class’s Tools tab. Keep only native memory and service reads,
-              without a setup helper, knowledge service or MCP connections. Workflows can use plain prompts.
+              Enable Native read-only policy in each class’s Tools tab unless every member of that class
+              may request operator review of build.publish. The exported profiles stay read-only.
+              Keep only native memory, service reads and those requests, without a setup helper,
+              knowledge service or MCP connections. Workflows can use plain prompts.
               Remove custom templates with double braces.</p>
           )}
           {portable && (

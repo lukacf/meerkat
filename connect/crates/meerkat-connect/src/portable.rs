@@ -12,6 +12,7 @@ pub mod destination;
 pub mod host;
 pub(crate) mod http;
 pub mod local;
+pub mod publication;
 pub mod selection;
 pub mod workflow;
 
@@ -41,11 +42,12 @@ pub struct PortableTeam {
     pub edges: Vec<ManagedPeerEdge>,
     pub entrypoint: AgentIdentity,
     pub plan: ReadPlan,
+    publications: Vec<publication::PublicationRequest>,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum PortableTeamError {
-    #[error("expected a version 1 portable team document")]
+    #[error("expected a version 1 or 2 portable team document")]
     Document,
     #[error("team definition does not match the host project")]
     Project,
@@ -133,12 +135,13 @@ impl PortableTeam {
     pub fn parse(project: &str, bytes: &[u8]) -> Result<Self, PortableTeamError> {
         let Object(team): Object<Team<'_>> =
             serde_json::from_slice(bytes).map_err(|_| PortableTeamError::Document)?;
-        if team.schema_version != 1 {
+        if !matches!(team.schema_version, 1 | 2) {
             return Err(PortableTeamError::Document);
         }
         let definition = parse_definition(project, &team.definition_toml)?;
         let plan = ReadPlan::parse(project, team.requirements.get().as_bytes())?;
-        plan.validate_reads()?;
+        // Check every declared member against the roster before separating
+        // inert proposals from the ordinary session adapters.
 
         // The v1 fixed roster and topology use Forge's blueprint limits.
         if !(1..=4096).contains(&team.roster.len())
@@ -192,6 +195,7 @@ impl PortableTeam {
             return Err(PortableTeamError::UnknownMember);
         }
 
+        let (plan, publications) = publication::partition(team.schema_version, plan)?;
         if !identities.contains(team.entrypoint.as_str()) || team.edges.len() > 131_072 {
             return Err(PortableTeamError::Topology);
         }
@@ -217,6 +221,7 @@ impl PortableTeam {
             edges,
             entrypoint: team.entrypoint,
             plan,
+            publications,
         })
     }
 }

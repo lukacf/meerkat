@@ -22,7 +22,7 @@ import {
   manualFeedback,
 } from "./guided-state.mjs";
 import { SetupPlan, ScopeDecisions, SetupRequirementGroups } from "./evolving-plan.jsx";
-import { compiledToolPlan, savePortableTeam, saveToolPlan, verifiedPortableTeam } from "./capability-requirements.mjs";
+import { canReviewPortableTeam, compiledToolPlan, savePortableTeam, saveToolPlan, verifiedPortableTeam } from "./capability-requirements.mjs";
 import { PortableTeamReview } from "./capability-requirements.jsx";
 import { guidePlan } from "./evolving-plan-state.mjs";
 import { NativeGuideChat, useGuideTimeline } from "./native-guide-chat.jsx";
@@ -1916,7 +1916,7 @@ export function GuidedSetup({
       if (portable) {
         const file = await verifiedPortableTeam(plan, result);
         if (!await stillCurrent()) return;
-        if (!file) throw new Error("Forge could not verify portable team JSON for this plan. Use fixed read-only members and plain workflow prompts without double braces.");
+        if (!file) throw new Error("Forge could not verify portable team JSON for this plan. Use fixed members, service reads or operator-reviewed build.publish requests, and plain workflow prompts without double braces.");
         setTeamReview({ file, ownsSelection });
         return;
       }
@@ -2200,23 +2200,22 @@ export function GuidedSetup({
   const blocked = busy || applyUnconfirmed || sendUnconfirmed || packageBusy || loadingSetup || !!manualNote;
   const toolsPlan = nativeTeamPackagePlan(state);
   const hasRequirements = Object.keys(toolsPlan?.requirements || {}).length > 0;
-  const readOnlyTeam = toolsPlan?.agent_classes?.length > 0 &&
-    toolsPlan.agent_classes.every(agent => agent.tools?.read_only === true);
-  const toolPlanExport = toolsPlan && (hasRequirements || readOnlyTeam) && !manualNote && (
+  const reviewableTeam = canReviewPortableTeam(toolsPlan);
+  const toolPlanExport = toolsPlan && (hasRequirements || reviewableTeam) && !manualNote && (
     <div className="setup-review-card">
       <strong>{hasRequirements ? "Tools for" : "Read-only team for"} {toolsPlan.project.name}</strong>
       {hasRequirements && <p>Save the {state.proposal ? "proposed" : "current"} requirements so Connect can find tools for each member.
         The plan separates startup needs from later requests. Saving it grants no access and leaves service checks unchanged.</p>}
-      {readOnlyTeam && <p>Review the {state.proposal ? "proposed" : "current"} team and its workflows for a compatible host. This file leaves out custom application code.</p>}
+      {reviewableTeam && <p>Review the {state.proposal ? "proposed" : "current"} team and its workflows for a compatible host. This file leaves out custom application code.</p>}
       <div className="portable-export-actions">
         {hasRequirements && <button type="button" className="setup-action" disabled={blocked}
           onClick={() => inspectPackage(false, "requirements", state)}>
           Save tool plan <Icon name="download" size={16} />
         </button>}
-        {readOnlyTeam && <button type="button" className="setup-action" disabled={blocked}
+        {reviewableTeam && <button type="button" className="setup-action" disabled={blocked}
           onClick={() => inspectPackage(false, "portable", state)}>Review team JSON</button>}
       </div>
-      {readOnlyTeam && teamReview?.ownsSelection() && (
+      {reviewableTeam && teamReview?.ownsSelection() && (
         <PortableTeamReview plan={toolsPlan} validation={teamReview.file}>
           <button type="button" className="setup-action primary" disabled={blocked} onClick={() => {
             if (!blocked && !packagePreparing.current && teamReview.ownsSelection())

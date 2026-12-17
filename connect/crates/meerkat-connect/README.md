@@ -521,6 +521,18 @@ hint. The local list provides the tool and destination details. Always
 query current access through Meta. After setup, Meta delivers the updated
 instructions in the same conversation.
 
+#### Handle a proposed build
+
+For portable version 2, `team.publication_requests()` and the
+`publication_requests` field of `PreparedMetaTeam` describe which members
+can ask an operator to review a build. No write enters the session read
+plan. Check the proposals before accepting a team. If you support them,
+bind each review to the original member session, tracked turn, exact
+destination and immutable artifact. Meta owns the approval decision.
+The [operator example](examples/portable_team/README.md#review-a-game-build-locally)
+stores the decision before writing one private HTML file. A raw JSON-RPC
+session does not implement this delivery step.
+
 #### Let a team request a reviewed HTTP read
 
 A Rust host can bind a `may_request` row to a dedicated HTTP MCP server

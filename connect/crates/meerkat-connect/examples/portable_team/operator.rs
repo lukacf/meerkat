@@ -1,7 +1,7 @@
 //! Local presentation only. The operator selects a reviewed scope, Meta
 //! supplies the current gate and grant IDs, and Core adjudicates every use.
 
-use super::{PortableTeam, http::AccountAction, stdio::read_line};
+use super::{PortableTeam, http::AccountAction, release, stdio::read_line};
 use meerkat_connect::embedded::UnconfiguredRead;
 pub(super) use meerkat_connect::portable::host::ReviewedRead as Read;
 use meerkat_connect::portable::workflow::ReviewedWorkflow;
@@ -235,10 +235,15 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
         }
     }
 
-    fn chat(&self, member: &str, text: &str, reads: &[Read]) -> io::Result<()> {
+    fn chat(
+        &self,
+        member: &str,
+        text: &str,
+        reads: &[Read],
+    ) -> io::Result<Option<(TurnTicket, String)>> {
         if text.is_empty() {
             println!("Enter a message.");
-            return Ok(());
+            return Ok(None);
         }
         let sent = self.call(
             "meta/send",
@@ -250,15 +255,20 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
                 Some(false) => println!("Meta did not deliver this message."),
                 None => println!("Delivery unknown. Inspect the conversation before retrying."),
             }
-            return Ok(());
+            return Ok(None);
         };
         self.wait(member, ticket, reads)
     }
 
-    fn wait(&self, member: &str, ticket: &str, reads: &[Read]) -> io::Result<()> {
+    fn wait(
+        &self,
+        member: &str,
+        ticket: &str,
+        reads: &[Read],
+    ) -> io::Result<Option<(TurnTicket, String)>> {
         let Ok(ticket) = TurnTicket::parse(ticket) else {
             println!("Expected a Meta turn ticket.");
-            return Ok(());
+            return Ok(None);
         };
         let turn = self.call(
             "meta/wait_for_turn",
@@ -278,11 +288,15 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
                 if let Some(reply) = turn["output"].as_str() {
                     // Untrusted text is one quoted line. Never route a reply back to stdin.
                     println!("Agent {member:?}  {reply:?}");
+                    if turn["output_status"] == "text" && turn["output_truncated"] == false {
+                        if let Some(index) = suggested_row(reads, member, &turn) {
+                            println!("Matching configured read. Check /reads for current access.");
+                            show(&reads[index], index + 1);
+                        }
+                        return Ok(Some((ticket, reply.to_owned())));
+                    }
                     if turn["output_truncated"] == true {
                         println!("Meta truncated this reply.");
-                    } else if let Some(index) = suggested_row(reads, member, &turn) {
-                        println!("Matching configured read. Check /reads for current access.");
-                        show(&reads[index], index + 1);
                     }
                 } else {
                     println!("Turn {ticket} completed without a text reply.");
@@ -290,7 +304,7 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
             }
             _ => println!("Unknown turn {ticket}. Inspect the conversation before retrying."),
         }
-        Ok(())
+        Ok(None)
     }
 
     fn members(&self) -> io::Result<Vec<String>> {
@@ -458,6 +472,7 @@ HTTP reads   /account NUMBER   /login NUMBER   /logout NUMBER   /respawn NUMBER"
 #[derive(Default)]
 pub(super) struct Review {
     pub flows: Workflows,
+    pub publications: Vec<meerkat_connect::portable::publication::PublicationRequest>,
     pub available: Vec<Read>,
     pub missing: Vec<UnconfiguredRead>,
     pub suggestions: meerkat_connect::hosted_read::HostedSuggestions,
@@ -476,6 +491,7 @@ fn resume_after_rejection(input: &mut impl BufRead, reason: &str) -> io::Result<
     }
 }
 
+#[cfg(test)]
 pub(super) fn run<B: BufRead>(
     entry: &str,
     review: &Review,
@@ -484,9 +500,43 @@ pub(super) fn run<B: BufRead>(
     account: impl Fn(&Read, AccountAction) -> io::Result<()>,
     update: impl Fn(&str, &str, &mut B) -> super::Result<Option<super::reload::Change>>,
 ) -> io::Result<Option<super::reload::Change>> {
+    run_with_release(entry, review, input, send, account, update, |_, _| {
+        panic!("unexpected publication")
+    })
+}
+
+pub(super) fn run_with_release<B: BufRead>(
+    entry: &str,
+    review: &Review,
+    input: &mut B,
+    send: impl Fn(String) -> io::Result<String>,
+    account: impl Fn(&Read, AccountAction) -> io::Result<()>,
+    update: impl Fn(&str, &str, &mut B) -> super::Result<Option<super::reload::Change>>,
+    publish: impl Fn(release::Candidate, &mut B) -> io::Result<()>,
+) -> io::Result<Option<super::reload::Change>> {
     let reads = &review.available;
     let missing = &review.missing;
     let client = Client(send);
+    let mut candidate: Option<release::Candidate> = None;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut observe = |member: &str, turn: Option<(TurnTicket, String)>| {
+        let (ticket, text) = turn?;
+        let index = review
+            .publications
+            .iter()
+            .position(|row| row.proposed_html(member, &text).is_some())?;
+        if !seen.insert(ticket.to_string()) {
+            return None;
+        }
+        println!(
+            "Build proposed. Use /publish {} to review before delivery.",
+            index + 1
+        );
+        Some(release::Candidate { index, ticket })
+    };
+    if !review.publications.is_empty() {
+        println!("Local build proposals   /releases   /publish NUMBER");
+    }
     println!("Team ready. Entrypoint {entry}.\n{HELP}");
     loop {
         print!("operator > ");
@@ -506,6 +556,28 @@ pub(super) fn run<B: BufRead>(
         match command {
             "" => (),
             "/quit" => return Ok(None),
+            "/releases" => {
+                for (i, row) in review.publications.iter().enumerate() {
+                    println!("{}. {}", i + 1, row.review_line());
+                }
+                if review.publications.is_empty() {
+                    println!("This team cannot propose builds.");
+                }
+            }
+            "/publish" => {
+                let index = args
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| i.checked_sub(1));
+                match candidate.take() {
+                    Some(proposal) if Some(proposal.index) == index => publish(proposal, input)?,
+                    other => {
+                        candidate = other;
+                        println!("No matching build in the latest reply. See /releases.");
+                    }
+                }
+            }
             "/flows" => {
                 if review.flows.reviewed.is_empty() {
                     println!("This team has no workflows.");
@@ -612,13 +684,15 @@ pub(super) fn run<B: BufRead>(
                     println!("Choose a current member from /members.");
                 }
                 Some((member, text)) if command == "/ask" => {
-                    client.chat(member, text.trim(), reads)?
+                    candidate = observe(member, client.chat(member, text.trim(), reads)?);
                 }
-                Some((member, ticket)) => client.wait(member, ticket.trim(), reads)?,
+                Some((member, ticket)) => {
+                    candidate = observe(member, client.wait(member, ticket.trim(), reads)?)
+                }
                 None => println!("{HELP}"),
             },
             _ if line.starts_with('/') => println!("{HELP}"),
-            _ => client.chat(entry, line, reads)?,
+            _ => candidate = observe(entry, client.chat(entry, line, reads)?),
         }
     }
 }

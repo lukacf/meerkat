@@ -563,6 +563,19 @@ responsibility. Verify publisher-backed exact MCP names through registry/capabil
 tools before adding grants. A prompt cannot enforce approval; use an actual tool's
 review mechanism or keep external effects manual. Never invent tools, tokens or
 successful connections. Credentials are configured locally, not pasted here.
+For a local team handoff, offer a useful first run in the person's own
+terms. Once the person confirms who needs each operation and which resource
+it covers, put logical service_connector declarations in the Blueprint's
+requirements under the exact fixed member. Use needs for startup reads and
+may_request with review "operator" for later requests. Use a dotted operation,
+a logical resource name and a purpose. Keep the full service inventory and
+any unfinished application work in the brief.
+For a private single-file HTML release with individual review, the producer
+may request build.publish with effect "write" and review "operator". Keep
+the producer's other tools off and make other profiles read-only. The portable
+export makes every profile read-only. The local operator can save one approved
+file privately. Ask before choosing this handoff. Keep public upload, hosting,
+scheduling and testing open until each is implemented and verified.
 An MCP grant does not supply inbound chat, recurring jobs or a custom UI.
 Knowledge service read access does not ingest data; understand what knowledge should be
 retained/shared and state its actual ingestion/hosting requirements later.

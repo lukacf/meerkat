@@ -1,16 +1,20 @@
 """Exercise the saved Forge interview with a scripted model and no live services."""
 
 from copy import deepcopy
+import hashlib
 import json
 from pathlib import Path
+import tomllib
 
 import pytest
 
 from launchkit.capability_requirements import compile_requirements
+from launchkit.compiler import build_archive
 from launchkit.guide import GuideService
 from launchkit.guide_store import GuideStore
 from launchkit.implementation import ImplementationService
-from launchkit.server import GuideResponse
+from launchkit.portable_team import export_team
+from launchkit.server import GuideResponse, validate_blueprint
 
 
 IDEA = ("Build me a studio that makes a new web game every day. Take ideas from GitHub "
@@ -27,6 +31,8 @@ class StudioGuide:
 
     async def message(self, prompt, blueprint, *, guide_context):
         assert "A daily goal alone never enables scheduling" in prompt
+        assert 'may request build.publish with effect "write" and review "operator"' in prompt
+        assert "Keep public upload" in prompt
         current = guide_context["current_user_message"]
         source = current["id"]
         brief = deepcopy(guide_context["brief"])
@@ -145,13 +151,23 @@ async def test_daily_studio_clarifies_success_release_and_scope_before_build(stu
     assert all(not row["tools"]["schedule"] and not row["tools"]["mcp"]
                for row in saved["proposal"]["agent_classes"])
     plan = compile_requirements(saved["proposal"])
-    from launchkit.server import validate_blueprint
     preview = await validate_blueprint(saved["proposal"])
-    assert preview["resolved"]["requirements"] == plan.model_dump(mode="json")
-    assert "portable_team" not in preview and not preview["package_availability"]["available"]
-    # Compare the same document that the standalone Rust consumer reads.
+    data = export_team(saved["proposal"])
+    assert preview["portable_team"].encode("utf-8") == data
+    assert preview["portable_team_sha256"] == hashlib.sha256(data).hexdigest()
+    team = json.loads(data)
+    assert team["schema_version"] == 2
+    assert team["requirements"] == preview["resolved"]["requirements"] == plan.model_dump(mode="json")
+    profiles = tomllib.loads(team["definition_toml"])["profiles"]
+    assert set(profiles) == {"producer", "tester"}
+    assert all(row["tools"]["read_only"] and not row["tools"]["schedule"] for row in profiles.values())
+    assert not preview["files"] and not preview["package_availability"]["available"]
+    with pytest.raises(ValueError, match="capability requirements"):
+        build_archive(saved["proposal"])
+    # The same saved interview supplies the standalone plan and the portable team.
     connect = Path(__file__).resolve().parents[3] / "connect/crates/meerkat-connect"
     if connect.is_dir():
+        assert data == (connect / "tests/fixtures/portable/studio.json").read_bytes()
         assert plan.model_dump(mode="json") == json.loads(
             (connect / "tests/provisioning/studio.json").read_text(encoding="utf-8"))
     assert [(row.member, row.operation, row.effect) for row in plan.needs] == [

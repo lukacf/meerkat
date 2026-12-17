@@ -69,11 +69,11 @@ on a host that supports portable workflows. Older hosts reject these files.
 
 ## What the file contains
 
-Version 1 has six fields.
+Both versions have six fields.
 
 | Field | Meaning |
 | --- | --- |
-| `schema_version` | Integer `1` |
+| `schema_version` | Integer `1` for reads or `2` for teams with build proposals |
 | `definition_toml` | Native Meta definition with project ID, inline instructions, provider, model and a read-only profile for each initial member and any declared workflows |
 | `roster` | Fixed `DurableAgentSpec` rows with exact identities, profiles, display names and labels |
 | `edges` | Resolved peer pairs with endpoints `a` and `b` |
@@ -90,7 +90,19 @@ desired topology. The read-only policy still governs tool calls.
 
 ## Supported plans
 
-Every class must have fixed members with `tools.read_only` set to `true`.
+Every class must have fixed members. Version 1 requires `tools.read_only`
+for every class. Version 2 requires at least one optional `build.publish`
+write with `review` set to `operator`. A class without the read-only flag
+must declare this request for every one of its members. Forge always
+emits read-only runtime profiles. All startup requirements and all other
+optional requests must be reads. The embedded service declaration still
+uses version 1.
+
+Review **Build publication requests** separately from **Requested reads**.
+The [studio walkthrough](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#review-a-game-build-locally)
+shows how an operator can approve one private HTML file. The handoff
+leaves public delivery and any required service checks open.
+
 Native memory may be enabled or disabled. The host must support each selected
 provider and model. Version 1 supports local Mac and Linux plans with the
 default model authentication mode and read-only service operations.

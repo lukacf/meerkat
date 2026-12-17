@@ -12,7 +12,7 @@ mod requirements;
 use requirements::Object;
 pub use requirements::{
     ConnectorNeed, PlanError, ReadIntent, ReadPlan, ReadRequirement, ReadResolver,
-    UnconfiguredRead, valid_member_identity,
+    UnconfiguredRead, WriteRequest, valid_member_identity,
 };
 
 use async_trait::async_trait;

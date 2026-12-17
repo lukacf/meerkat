@@ -117,6 +117,15 @@ pub struct ConnectorNeed<'a> {
     pub optional: bool,
 }
 
+/// A proposal a member can make to its operator. This declaration is
+/// never a grant and cannot install a writer in a session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WriteRequest {
+    pub member: Id,
+    pub access: ServiceAccess,
+    pub purpose: Id,
+}
+
 /// A declared read for host preflight. Inspection leaves live bindings unchecked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadRequirement<'a> {
@@ -319,6 +328,33 @@ impl ReadPlan {
                 optional: matches!(row.admission, Admission::Optional { .. }),
             })
         })
+    }
+
+    /// Separate operator-reviewed write proposals from the session read
+    /// plan. A host must handle all returned proposals or refuse import.
+    /// No mandatory action can be discarded to obtain a runnable plan.
+    pub fn into_reads_and_write_requests(mut self) -> Result<(Self, Vec<WriteRequest>), PlanError> {
+        let mut requests = Vec::new();
+        for (member, rows) in &mut self.members {
+            rows.scopes.retain(|access, row| {
+                if row.effect == DeclaredEffect::Write
+                    && matches!(row.admission, Admission::Optional { .. })
+                {
+                    requests.push(WriteRequest {
+                        member: member.clone(),
+                        access: access.clone(),
+                        purpose: row.purpose.clone(),
+                    });
+                    rows.request_count -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        self.members.retain(|_, rows| !rows.scopes.is_empty());
+        self.validate_reads()?;
+        Ok((self, requests))
     }
 
     /// Inspect the whole plan before creating sessions, ordered by member,

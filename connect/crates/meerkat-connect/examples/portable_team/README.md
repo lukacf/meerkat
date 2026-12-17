@@ -7,7 +7,7 @@ loopback callback. You can use the same library from your own host. The example 
 
 Use a private state directory and an independently reviewed team file.
 Inspect the roster, models, prompts, memory settings, links and declared
-reads before approving the exact file digest. The operator controls the
+reads and publication requests before approving the exact file digest. The operator controls the
 model configuration and supplies any local excerpts and reviewed HTTP
 routes separately. A model may receive read results during a turn and
 they can remain in history.
@@ -56,6 +56,54 @@ reads after launch, include each `--add-reads FILE --add-reads-sha256 PIN`
 pair in order on subsequent opens. After reviewing an interrupted
 addition, you can also supply `--apply-reads-at EPOCH` to `open` using
 the exact Meta epoch. See below for inspection and sign-out commands.
+
+## Review a game build locally
+
+The [Daily arcade team](../../tests/fixtures/portable/studio.json) has
+a producer and a playtester. The producer can read game ideas and propose
+an HTML file for private review. Every session stays read-only. The team
+has no standing permission to publish. The local host does not schedule
+daily runs, run a playtest, serve HTML or upload a game to itch.io.
+
+1. Inspect the team file. In Forge, check **Requested reads** and **Build
+   publication requests** separately. For the example file in this
+   checkout, the reviewed line is
+   `daily-arcade d01be0bbdd8351e7ad9695f62c3854299b78163e3a9d65a16f01c1ff0cf884e7`.
+   For your own export, use the line from Forge.
+2. Run `portable_team open connect/crates/meerkat-connect/tests/fixtures/portable/studio.json`
+   from the workspace root, or substitute the path to your export.
+   Paste the line. For the required `issues.read` on `studio-ideas`,
+   try `read_ideas` and an excerpt such as “Deliver the right parcel to
+   the moon in one tap.” Confirm the scopes by typing `daily-arcade`.
+3. Ask the producer to read the idea and propose a complete single-file
+   game for local review. Use `/releases` to see who can propose what.
+   A complete proposal starts with `<!doctype html>`, ends with `</html>`
+   and has this exact line after the document.
+
+   ```text
+   Please review build.publish on studio-daily for game-release (producer:main).
+   ```
+
+4. Use `/publish 1` on the proposed build. Check the project, member,
+   resource, destination, file digest and complete quoted HTML. Treat the
+   document as untrusted code. Nothing in the model reply can confirm a
+   release. Press Enter to reject or type the displayed `publish` command
+   with its review digest within ten minutes. Each decision consumes its
+   proposal. Request a new one to try again.
+
+The operator accepts only a tracked, complete reply from the current
+member session. Truncated output and documents over 128 KiB are refused.
+Meta holds the action for review and must confirm storage of an approval
+before the operator writes a file. Ctrl-C during review withdraws the hold.
+Restarting does not resume or replay a proposal. After a crash, an old
+pending review may remain until expiry.
+
+For this team, check `STATE/releases/studio-daily/CONTENT_SHA256.html`
+under the private state directory printed on startup. The host never
+replaces an existing file. Approval and file delivery are separate steps.
+If interrupted, verify the file and its contents before asking again.
+Opening an HTML file can execute code. Review it in an appropriate
+isolated environment.
 
 ## Check a team without starting it
 
@@ -687,6 +735,22 @@ checks cancellation, file protection, both members' actual tool lists,
 the research handoff and the result after reopening the host. The
 timeline and animation services stay offline. Omit the executable path
 to test only the interview and download.
+
+### Test the studio interview and local release
+
+```sh
+CONNECT_GUIDED_INTERVIEW=1 meta/installer/.venv/bin/python -B \
+  "$sample/release_acceptance.py" /path/to/portable_team
+```
+
+Chromium answers the scripted architect, selects individual release
+review, and confirms a private local handoff. The test reopens the plan,
+downloads the checked file and transfers its review line to the compiled
+host. A loopback model reads an idea and proposes a small HTML game.
+The test exercises rejection, stale confirmation, changed setup files,
+interruption, restart and delivery without overwriting the first file.
+Run with plain Python and omit `CONNECT_GUIDED_INTERVIEW` to use the
+checked-in team without Forge or Chromium.
 
 ### Test busy turns and HTTP reads
 

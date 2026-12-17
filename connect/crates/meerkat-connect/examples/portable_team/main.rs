@@ -4,6 +4,8 @@ mod draft;
 mod http;
 mod open;
 mod operator;
+mod release;
+mod release_gate;
 mod reload;
 mod stdio;
 
@@ -273,6 +275,16 @@ async fn run_team(
                 "tool": name,
             }));
         }
+        let publications = team
+            .publication_requests()
+            .iter()
+            .map(|row| {
+                serde_json::json!({
+                    "identity":row.member, "operation":"build.publish", "resource":row.resource,
+                    "purpose":row.purpose, "effect":"write", "review":"operator"
+                })
+            })
+            .collect::<Vec<_>>();
         let workflows = operator::Workflows::from_team(&team)?.report();
         let prepared = team.prepare_meta(Some(reads))?;
         let report = serde_json::json!({
@@ -290,6 +302,7 @@ async fn run_team(
             "entrypoint": prepared.entrypoint.as_str(),
             "startup_reads": startup,
             "workflows": workflows,
+            "publication_requests": publications,
             "optional_reads": prepared.optional_reads.iter().map(operator::report).collect::<Vec<_>>(),
         });
         let report = serde_json::to_string_pretty(&report)?;
@@ -397,19 +410,26 @@ async fn serve(
         definition: _,
         builder,
         entrypoint,
+        publication_requests,
         optional_reads,
         unconfigured_reads,
         hosted_suggestions,
     } = team;
+    // The trusted JSON-RPC host can inspect the same durable decision
+    // history on restart. Only interactive mode offers file delivery.
+    let builder = if publication_requests.is_empty() {
+        builder
+    } else {
+        builder.keep_gating_state(true)
+    };
     let review = if interactive {
+        let team = PortableTeam::parse(&inputs.options.project, inputs.team)?;
         Some(Arc::new(operator::Review {
+            publications: publication_requests,
             available: optional_reads,
             missing: unconfigured_reads,
             suggestions: hosted_suggestions,
-            flows: operator::Workflows::from_team(&PortableTeam::parse(
-                &inputs.options.project,
-                inputs.team,
-            )?)?,
+            flows: operator::Workflows::from_team(&team)?,
         }))
     } else {
         None

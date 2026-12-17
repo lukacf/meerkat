@@ -59,11 +59,10 @@ export function CapabilityRequirements({ plan, packageReason, editor }) {
 
 function MemberReads({ plan }) {
   const members = Object.entries(plan.requirements || {});
-  if (!members.length) return null;
   return <section className="portable-reads" aria-label="Requested reads">
     {requirementGroups.map(([group, title]) => {
       const rows = members.flatMap(([member, requirements]) =>
-        (requirements[group] || []).map(row => (
+        (requirements[group] || []).filter(row => row.effect === "read").map(row => (
           <li key={JSON.stringify([member, row.operation, row.resource])}>
             <strong>{member}</strong> {group === "needs" ? "needs to read" : "may ask to read"} <strong>{row.resource}</strong>
             <small>{row.operation} · {row.purpose}</small>
@@ -71,6 +70,22 @@ function MemberReads({ plan }) {
         )));
       return rows.length > 0 && <div key={group}><h3>{title}</h3><ul>{rows}</ul></div>;
     })}
+  </section>;
+}
+
+function BuildPublications({ requests }) {
+  return <section className="portable-publications" aria-label="Build publication requests">
+    <h3>Build publication requests</h3>
+    <ul>
+      {requests.map(row => (
+        <li key={JSON.stringify([row.member, row.resource])}>
+          <strong>{row.member}</strong> may ask to publish an HTML build for <strong>{row.resource}</strong>
+          <small>{row.operation} · {row.effect} · Purpose <strong>{row.purpose}</strong></small>
+        </li>
+      ))}
+    </ul>
+    <p>A person must review and approve each exact HTML build on the destination before it can go into the
+      local release directory. Chat messages and file downloads cannot publish a build.</p>
   </section>;
 }
 
@@ -108,18 +123,21 @@ function WorkflowSharing({ plan }) {
 }
 
 export function PortableTeamReview({ plan, validation, children }) {
-  const project = React.useMemo(() => JSON.parse(validation.portable_team).requirements.project,
-    [validation.portable_team]);
+  const team = React.useMemo(() => JSON.parse(validation.portable_team), [validation.portable_team]);
+  const { project } = team.requirements;
+  const publications = team.schema_version === 2
+    ? team.requirements.may_request.filter(row => row.effect === "write") : [];
   const requirements = Object.values(plan.requirements || {});
-  const needs = requirements.some(row => row.needs?.length);
-  const optional = requirements.some(row => row.may_request?.length);
+  const needs = requirements.some(entry => entry.needs?.some(row => row.effect === "read"));
+  const optional = requirements.some(entry => entry.may_request?.some(row => row.effect === "read"));
   return (
     <section aria-label="Portable team definition" className="portable-team-review">
       <div className="subheading">
-        <h2>Read-only team definition</h2>
+        <h2>{publications.length ? "Read-only team with publication requests" : "Read-only team definition"}</h2>
       </div>
       <p>Check what each member needs and what they share. The JSON contains no installer and grants no access.</p>
-      <MemberReads plan={plan} />
+      {(needs || optional) && <MemberReads plan={plan} />}
+      {publications.length > 0 && <BuildPublications requests={publications} />}
       <WorkflowSharing plan={plan} />
       {requirements.length > 0 && (
         <details>
@@ -155,8 +173,9 @@ export function PortableTeamReview({ plan, validation, children }) {
       <p>A person must review the complete file before deployment. Keep this SHA-256 separately to verify the file on the host.</p>
       <code className="portable-team-pin">{validation.portable_team_sha256}</code>
       {children}
-      <p>On a trusted destination with the Connect example installed, run <code>portable_team open FILE</code> using
-        the saved JSON file. After reviewing the file, copy the line below into the operator prompt.</p>
+      <p>After reviewing and saving the file, run <code>portable_team open FILE</code> on a trusted destination
+        with the Connect example installed. Replace <code>FILE</code> with the saved path. Paste the line below
+        at the operator prompt.{publications.length > 0 && " Opening the team grants no permission to publish."}</p>
       <label className="portable-team-handoff">
         Project and SHA-256
         <input type="text" readOnly spellCheck={false} value={`${project} ${validation.portable_team_sha256}`}

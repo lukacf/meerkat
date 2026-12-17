@@ -6,7 +6,10 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 
 const { chromium } = createRequire(new URL('../../../../../meta/console/package.json', import.meta.url))('playwright');
-const [origin, output] = process.argv.slice(2);
+const [origin, output, scenario] = process.argv.slice(2);
+const studio = scenario === 'studio';
+const slug = studio ? 'daily-arcade' : 'launch-desk';
+const filename = slug + '.team.json';
 assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
 const browser = await chromium.launch({ executablePath: process.env.CHROME_EXECUTABLE || undefined });
 const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
@@ -39,9 +42,24 @@ async function answer(text) {
 }
 try {
   await page.goto(origin, { waitUntil: 'networkidle' });
-  await answer('Give me a private launch briefing in chat. I coordinate the launch. Have a researcher collect updates and an editor flag conflicting dates and open questions.');
-  await page.getByText('Which sources should the two members read?', { exact: true }).first().waitFor();
-  await answer('On my Mac, run only when I ask. Keep both read-only. Have the researcher read launch-channel and hand the summary to the editor to check release-calendar. I will publish. No shared knowledge service.');
+  if (studio) {
+    await answer('Build me a studio that makes a new web game every day. Take ideas from GitHub issues and publish the games on itch.io.');
+    await page.getByText('What makes a game ready to show you?', { exact: true }).first().waitFor();
+    await answer('A new player must finish one round on a phone without instructions.');
+    await page.getByText('When should the daily build be ready?', { exact: true }).first().waitFor();
+    await answer('Every day at 9 am in Stockholm.');
+    await page.getByText('Who decides when a game goes public?', { exact: true }).first().waitFor();
+    await page.getByRole('button', { name: /I approve every release/ }).click();
+    await answer('Hold it overnight if I am away.');
+    await page.getByText('Which repository and game page may the team use?', { exact: true }).first().waitFor();
+    await answer('Only studio/ideas issues and my studio/daily game page.');
+    await page.getByText('How should I hand off the team?', { exact: true }).first().waitFor();
+    await answer('I am the studio owner. Give me the producer and playtester for private review in my local terminal. No shared knowledge service. Keep scheduling and public uploads pending.');
+  } else {
+    await answer('Give me a private launch briefing in chat. I coordinate the launch. Have a researcher collect updates and an editor flag conflicting dates and open questions.');
+    await page.getByText('Which sources should the two members read?', { exact: true }).first().waitFor();
+    await answer('On my Mac, run only when I ask. Keep both read-only. Have the researcher read launch-channel and hand the summary to the editor to check release-calendar. I will publish. No shared knowledge service.');
+  }
   await page.getByRole('button', { name: 'Use this plan' }).click();
   const manual = page.locator('.setup-manual-export').filter({ hasText: 'Review team JSON' });
   await manual.waitFor();
@@ -53,21 +71,31 @@ try {
   await manual.getByRole('button', { name: 'Review team JSON' }).click();
   const review = manual.getByLabel('Portable team definition');
   const reads = await review.getByLabel('Requested reads').innerText();
-  assert.ok(reads.includes('research:main needs to read launch-channel'));
-  assert.ok(reads.includes('editor:main needs to read release-calendar'));
+  if (studio) {
+    assert.ok(reads.includes('producer:main needs to read studio-ideas'));
+    assert.ok(!reads.includes('studio-daily'));
+    const requests = await review.getByLabel('Build publication requests').innerText();
+    for (const word of ['producer:main', 'studio-daily', 'game-release', 'build.publish'])
+      assert.ok(requests.includes(word), requests);
+  } else {
+    assert.ok(reads.includes('research:main needs to read launch-channel'));
+    assert.ok(reads.includes('editor:main needs to read release-calendar'));
+  }
   await review.getByText('Prepare the destination host', { exact: true }).click();
   const instructions = await review.innerText();
   assert.ok(instructions.includes('--check --draft-startup NEW_FILE'));
   assert.ok(instructions.includes('/http') && instructions.includes('--startup-login SERVER'));
-  const sharing = await review.getByLabel('Workflow data sharing').innerText();
-  assert.ok(sharing.includes('research:main shares the full output of step research with editor:main.'));
-  assert.ok(sharing.includes('editor:main receives all run inputs.'));
-  await review.getByText('Inspect launch-desk.team.json', { exact: true }).click();
+  if (!studio) {
+    const sharing = await review.getByLabel('Workflow data sharing').innerText();
+    assert.ok(sharing.includes('research:main shares the full output of step research with editor:main.'));
+    assert.ok(sharing.includes('editor:main receives all run inputs.'));
+  }
+  await review.getByText('Inspect ' + filename, { exact: true }).click();
   await review.locator('pre').waitFor();
   assert.deepEqual(downloads, []);
   const pending = page.waitForEvent('download');
   await review.getByRole('button', { name: 'Save team JSON' }).click();
-  const file = join(output, 'launch-desk.team.json');
+  const file = join(output, filename);
   await (await pending).saveAs(file);
   const bytes = await readFile(file);
   assert.equal(await review.locator('pre').textContent(), bytes.toString('utf8'));
@@ -75,11 +103,11 @@ try {
   const handoff = review.getByRole('textbox', { name: 'Project and SHA-256', exact: true });
   await handoff.click();
   const line = await handoff.evaluate(field => field.value.slice(field.selectionStart, field.selectionEnd));
-  assert.equal(line, 'launch-desk ' + createHash('sha256').update(bytes).digest('hex'));
+  assert.equal(line, slug + ' ' + createHash('sha256').update(bytes).digest('hex'));
   // Simulate the operator transferring the reviewed line separately from the download.
   await writeFile(join(output, 'review.txt'), line, { flag: 'wx' });
-  assert.deepEqual(downloads, ['launch-desk.team.json']);
-  assert.deepEqual(actions.map(path => path.split('/').at(-1)), ['start', 'respond', 'respond', 'apply', 'import', 'validate']);
+  assert.deepEqual(downloads, [filename]);
+  assert.deepEqual(actions.map(path => path.split('/').at(-1)), ['start', ...Array(studio ? 6 : 2).fill('respond'), 'apply', 'import', 'validate']);
   assert.deepEqual(errors, []);
 } catch (error) {
   console.error({ actions, downloads, errors }, (await page.locator('body').innerText()).slice(-2000));

@@ -249,20 +249,22 @@ test('Advanced export belongs to its exact editor and blueprint through preview,
   }
 });
 
+const launchRead = { operation: 'messages.history', role: 'service_connector',
+  resource: 'launch-channel', effect: 'read', purpose: 'weekly-summary' };
 function capabilityFixture() {
   const state = fixture(), draft = plan();
   draft.agent_classes[0].tools.read_only = true;
-  draft.requirements = { 'planner:main': { needs: [{ operation: 'messages.history', role: 'service_connector',
-    resource: 'launch-channel', effect: 'read', purpose: 'weekly-summary' }], may_request: [] } };
+  draft.requirements = { 'planner:main': { needs: [launchRead], may_request: [] } };
   state.values.set(DRAFT_KEY, JSON.stringify(draft));
   return state;
 }
-const reviewedTeam = JSON.stringify({ schema_version: 1, definition_toml: "Résumé 🚀",
+const teamSource = (needs = [], may_request = []) => JSON.stringify({ schema_version: 1, definition_toml: "Résumé 🚀",
   entrypoint: 'planner:main', roster: [{ identity: 'planner:main' }], edges: [],
-  requirements: { schema_version: 1, project: 'owned-export-draft', needs: [], may_request: [] } }, null, 2) + '\n';
+  requirements: { schema_version: 1, project: 'owned-export-draft', needs, may_request } }, null, 2) + '\n';
+const reviewedTeam = teamSource([{ member: 'planner:main', ...launchRead }]);
 const reviewedDigest = createHash('sha256').update(reviewedTeam).digest('hex');
 const pendingPreview = portable_team => jsonResponse({ files: [], valid: true, portable_team,
-  portable_team_sha256: reviewedDigest,
+  portable_team_sha256: typeof portable_team === 'string' ? createHash('sha256').update(portable_team).digest('hex') : null,
   package_availability: { available: false, reason: 'This host cannot resolve the declared operations.' } });
 const showsExport = document => !!document.querySelector('[aria-label="Portable team definition"]');
 const handoff = document => document.querySelector('.portable-team-handoff input');
@@ -317,6 +319,61 @@ test('Advanced saves the exact reviewed definition without offering installation
   });
 });
 
+test('Advanced lists each publication separately and downloads only the reviewed v2 bytes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const state = fixture(), draft = plan();
+  draft.agent_classes[0].tools.read_only = false;
+  draft.agent_classes.push({ ...structuredClone(draft.agent_classes[0]), id: 'editor', name: 'Editor' });
+  const request = (resource, purpose) => ({ operation: 'build.publish', role: 'service_connector',
+    effect: 'write', review: 'operator', resource, purpose });
+  draft.requirements = {
+    'planner:main': { may_request: [request('preview', 'daily-preview')] },
+    'editor:main': { may_request: [request('final', 'release')] },
+  };
+  state.values.set(DRAFT_KEY, JSON.stringify(draft));
+  const team = JSON.parse(teamSource());
+  team.schema_version = 2;
+  team.roster.push({ identity: 'editor:main' });
+  team.requirements.may_request = Object.entries(draft.requirements)
+    .map(([member, rows]) => ({ member, ...rows.may_request[0] })).reverse();
+  const reply = () => {
+    const portable_team = JSON.stringify(team, null, 2) + '\n';
+    return { valid: true, files: [], portable_team, portable_team_sha256: createHash('sha256').update(portable_team).digest('hex'),
+      package_availability: { available: false, reason: 'Resolve requirements on the destination.' } };
+  };
+  state.validationReply(() => jsonResponse(reply()));
+  await mountedApp(t, state, async ({ document }) => {
+    await enterAdvanced(document);
+    await click(document, 'Review package');
+    const preview = document.querySelector('[aria-label="Portable team definition"]');
+    const publications = preview.querySelector('[aria-label="Build publication requests"]');
+    const rows = publications.querySelectorAll('li');
+    assert.equal(rows.length, 2);
+    assert.match(rows[0].textContent, /editor:main.*final.*build\.publish.*write.*release/);
+    assert.match(rows[1].textContent, /planner:main.*preview.*build\.publish.*write.*daily-preview/);
+    assert.match(publications.textContent, /person must review and approve each exact HTML build on the destination/);
+    assert.match(publications.textContent, /Chat messages and file downloads cannot publish/);
+    assert.equal(preview.querySelector('[aria-label="Requested reads"]') === null, true);
+    assert.doesNotMatch(preview.textContent, /may ask to read|\/prepare-read|draft-startup/);
+    assert.equal(button(document, 'Download deployment').disabled, true);
+    assert.equal(preview.querySelector('pre').textContent, reply().portable_team);
+    assert.equal(handoff(preview).value, `owned-export-draft ${reply().portable_team_sha256}`);
+    assert.deepEqual(state.downloads, []);
+    const before = state.calls.length;
+    await click(document, 'Save team JSON');
+    assert.equal(state.calls.length, before);
+    assert.equal(state.downloads.length, 1);
+    const [{ name, href }] = state.downloads;
+    assert.equal(name, 'owned-export-draft.team.json');
+    assert.deepEqual(Buffer.from(await state.blobs.get(href).arrayBuffer()), Buffer.from(reply().portable_team));
+    team.requirements.may_request[0].resource = 'elsewhere';
+    await click(document, 'Review package');
+    assert.equal(showsExport(document), false, 'A fresh digest cannot authorize a different publication');
+    assert.equal(button(document, 'Download deployment').disabled, true);
+    assert.equal(state.calls.some(call => call.url === '/api/blueprint/package'), false);
+  });
+});
+
 test('Advanced reviews activation inputs and every cross-member output before saving workflows', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const state = capabilityFixture(), draft = JSON.parse(state.values.get(DRAFT_KEY));
@@ -329,7 +386,6 @@ test('Advanced reviews activation inputs and every cross-member output before sa
   const file = JSON.parse(reviewedTeam);
   file.definition_toml = '[mob]\nid = "owned-export-draft"\n[flows.briefing]\ndescription = "Launch briefing"\n';
   file.roster.push({ identity: 'editor:main' });
-  file.requirements.needs.push({ member: 'planner:main', ...draft.requirements['planner:main'].needs[0] });
   const source = JSON.stringify(file, null, 2) + '\n';
   state.validationReply(() => jsonResponse({ valid: true, files: [], portable_team: source,
     portable_team_sha256: createHash('sha256').update(source).digest('hex'),
@@ -354,6 +410,8 @@ test('Advanced reviews activation inputs and every cross-member output before sa
 test('Fixed teams without service requests retain both reviewed JSON and their ordinary ZIP', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const state = fixture(), draft = plan();
+  const reviewedTeam = teamSource();
+  const reviewedDigest = createHash('sha256').update(reviewedTeam).digest('hex');
   draft.agent_classes[0].tools.read_only = true;
   state.values.set(DRAFT_KEY, JSON.stringify(draft));
   const ready = digest => jsonResponse({ valid: true, files: [{ path: 'README.md', content: 'Install the team.' }],
@@ -603,6 +661,9 @@ test('Advanced authors, reviews and saves service reads, then invalidates the re
     assert.equal(showsExport(document), false);
     assert.equal(button(document, 'Download deployment').disabled, true);
     await click(document, 'Review package');
+    assert.equal(showsExport(document), false, 'A fresh digest for the old startup read cannot replace the optional request');
+    state.validationReply(() => pendingPreview(teamSource([], [{ member: 'planner:main', ...optional }])));
+    await click(document, 'Review package');
     const handoff = document.querySelector('[aria-label="Portable team definition"]');
     assert.match(handoff.textContent, /member asks for an optional read in a reply/);
     assert.doesNotMatch(handoff.textContent, /Configure every startup read/);
@@ -636,10 +697,18 @@ test('A mixed plan can go to Connect without exporting the team or installing an
   state.values.set(DRAFT_KEY, JSON.stringify(draft));
   const requirements = { schema_version: 1, project: draft.project.slug,
     needs: [{ ...rows.needs[0], member }], may_request: [{ ...upload, member }] };
-  state.validationReply(() => jsonResponse({ valid: true, files: [], resolved: { requirements },
-    package_availability: { available: false, reason: 'This host cannot resolve the declared operations.' } }));
+  const previewFor = result => jsonResponse({ valid: true, files: [], resolved: { requirements: result },
+    package_availability: { available: false, reason: 'This host cannot resolve the declared operations.' } });
   await mountedApp(t, state, async ({ document }) => {
     await enterAdvanced(document);
+    for (const may_request of [[], [{ ...upload, member: 'editor:main' }], [{ ...upload, member, effect: 'read' }]]) {
+      state.validationReply(() => previewFor({ ...requirements, may_request }));
+      await click(document, 'Review package');
+      assert.equal(document.querySelector('[aria-label="Connect tool plan"]') === null, true);
+      assert.equal(button(document, 'Download deployment').disabled, true);
+      assert.deepEqual(state.downloads, []);
+    }
+    state.validationReply(() => previewFor(requirements));
     await click(document, 'Review package');
     assert.equal(showsExport(document), false);
     assert.equal(button(document, 'Download deployment').disabled, true);

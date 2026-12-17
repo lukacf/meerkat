@@ -184,13 +184,15 @@ impl ReviewedRead {
     }
 }
 
-/// A Meta builder and the operator view derived from the same read plan.
+/// A Meta builder and the operator view derived from the same reviewed team.
 pub struct PreparedMetaTeam {
     /// The proposed profile gates for native definition review. The
     /// runtime's event log remains authoritative on resume.
     pub definition: meerkat_mob::MobDefinition,
     pub builder: UnifiedRuntimeBuilder,
     pub entrypoint: AgentIdentity,
+    /// Optional proposals for an operator. No session receives a write tool.
+    pub publication_requests: Vec<super::publication::PublicationRequest>,
     pub optional_reads: Vec<ReviewedRead>,
     pub unconfigured_reads: Vec<UnconfiguredRead>,
     /// Read-only choices for the operator, scoped to unconfigured reads.
@@ -233,6 +235,17 @@ impl PortableTeam {
         mut builder: UnifiedRuntimeBuilder,
         reads: Option<HostReads>,
     ) -> Result<PreparedMetaTeam, HostError> {
+        for request in &self.publications {
+            let publisher = self
+                .roster
+                .iter_mut()
+                .find(|row| row.identity.as_str() == request.member.as_str())
+                .ok_or(HostError::UnresolvedGate)?;
+            publisher.additional_instructions.push(format!(
+                "You cannot publish directly. To propose a local HTML build for {} ({}), reply to the operator with the complete standalone HTML, starting with <!doctype html> and ending with </html>. No code fences or commentary. On a new final line write exactly the following. This requests review only.\n{}",
+                request.resource, request.purpose, request.review_line()
+            ));
+        }
         let mut optional_reads = Vec::new();
         let mut unconfigured_reads = Vec::new();
         let mut hosted_suggestions = HostedSuggestions::default();
@@ -447,6 +460,7 @@ impl PortableTeam {
             definition: self.definition,
             builder,
             entrypoint: self.entrypoint,
+            publication_requests: self.publications,
             optional_reads,
             unconfigured_reads,
             hosted_suggestions,

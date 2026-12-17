@@ -3,7 +3,7 @@
 use super::{
     Id,
     http::{AccountAction, Accounts},
-    operator, reload,
+    operator, release, reload,
 };
 use meerkat_mobkit::{UnifiedRuntime, handle_unified_rpc_json, rpc::IdentityFirstContext};
 use std::{
@@ -22,6 +22,8 @@ enum Command {
 
 enum Request {
     Operator(Command, oneshot::Sender<String>),
+    Hold(release::Candidate, oneshot::Sender<Option<release::Prompt>>),
+    Decide(bool, oneshot::Sender<String>),
     Preview(Vec<u8>, oneshot::Sender<Result<reload::Preview, String>>),
 }
 
@@ -64,7 +66,7 @@ fn exchange(
     };
     let send = |line| submit(Command::Rpc(line));
     if let Some(reads) = interactive {
-        return operator::run(
+        return operator::run_with_release(
             &entry,
             &reads,
             &mut input,
@@ -91,6 +93,31 @@ fn exchange(
                         .blocking_recv()
                         .map_err(|_| "no preview received")??)
                 })
+            },
+            |candidate, input| {
+                let (reply, response) = oneshot::channel();
+                requests
+                    .blocking_send(Request::Hold(candidate, reply))
+                    .map_err(|_| io::Error::other("Meta stopped"))?;
+                let Some(prompt) = response
+                    .blocking_recv()
+                    .map_err(|_| io::Error::other("Meta stopped before review"))?
+                else {
+                    println!("Meta could not verify and hold this publication. No file delivered.");
+                    return Ok(());
+                };
+                let answer = prompt.confirm(input);
+                let (reply, response) = oneshot::channel();
+                requests
+                    .blocking_send(Request::Decide(matches!(answer, Ok(true)), reply))
+                    .map_err(|_| io::Error::other("Meta stopped"))?;
+                println!(
+                    "{}",
+                    response
+                        .blocking_recv()
+                        .map_err(|_| io::Error::other("Publication outcome unknown"))?
+                );
+                answer.map(|_| ())
             },
         );
     }
@@ -166,33 +193,115 @@ pub(super) async fn serve(
     let review = interactive.clone();
     let worker =
         thread::Builder::new().spawn(move || exchange(sender, entry, interactive, project))?;
-    tokio::select! {
-        biased;
-        interrupt = tokio::signal::ctrl_c() => {interrupt?; Ok(None)},
-        () = async {
-            while let Some(request) = requests.recv().await {
-                let (command,reply) = match request {
-                    Request::Operator(cmd, reply) => (cmd,reply),
-                    Request::Preview(bytes,reply) => {
-                        let result = match &review {
-                            Some(review) => Box::pin(inputs.preview(runtime,review,bytes)).await.map_err(|e| e.to_string()),
-                            None => Err("not an operator session".to_owned()),
-                        };
-                        let _ = reply.send(result);
-                        continue;
-                    }
-                };
-                let response = match command {
-                    Command::Rpc(line) => Box::pin(handle_unified_rpc_json(
-                        runtime, &line, Duration::from_secs(60), None, Some(&context),
-                    )).await,
-                    Command::Account { server, action } => match accounts {
-                        Some(owner) => Box::pin(owner.command(&server, action)).await.to_owned(),
-                        None => "No HTTP reads configured.".to_owned(),
-                    },
-                };
-                let _ = reply.send(response);
+    // Keep the held gate here. The terminal sees only its prompt, and
+    // interrupting the read cannot drop the sole handle to a pending gate.
+    let mut pending: Option<release::Held> = None;
+    let mut submitted = None;
+    let interrupt = tokio::signal::ctrl_c();
+    tokio::pin!(interrupt);
+    loop {
+        let request = tokio::select! {
+            biased;
+            signal = &mut interrupt => {
+                if let Some(held) = pending.take() {
+                    Box::pin(held.withdraw(runtime)).await?;
+                }
+                signal?;
+                return Ok(None);
             }
-        } => Ok(worker.join().map_err(|_| "operator stdio thread panicked")??),
+            request = requests.recv() => request,
+        };
+        let Some(request) = request else {
+            if let Some(held) = pending.take() {
+                Box::pin(held.withdraw(runtime)).await?;
+            }
+            return Ok(worker
+                .join()
+                .map_err(|_| "operator stdio thread panicked")??);
+        };
+        if let Some(held) = pending.take() {
+            let Request::Decide(approve, reply) = request else {
+                Box::pin(held.withdraw(runtime)).await?;
+                return Err("expected publication decision".into());
+            };
+            let status = Box::pin(held.settle(runtime, inputs, approve))
+                .await
+                .unwrap_or_else(|_| {
+                    "Meta could not confirm the decision. No file delivered.".to_owned()
+                });
+            let _ = reply.send(status);
+            continue;
+        }
+        if let Request::Hold(candidate, reply) = request {
+            let result = match &review {
+                Some(review) => Box::pin(release::hold(
+                    runtime,
+                    inputs,
+                    review,
+                    candidate,
+                    submitted.take(),
+                ))
+                .await
+                .ok(),
+                None => None,
+            };
+            let prompt = result.map(|(held, prompt)| {
+                pending = Some(held);
+                prompt
+            });
+            let _ = reply.send(prompt);
+            continue;
+        }
+        if matches!(request, Request::Decide(..)) {
+            return Err("no pending publication".into());
+        }
+        let response = async {
+            let (command, reply) = match request {
+                Request::Operator(cmd, reply) => (cmd, reply),
+                Request::Preview(bytes, reply) => {
+                    let result = match &review {
+                        Some(review) => Box::pin(inputs.preview(runtime, review, bytes))
+                            .await
+                            .map_err(|e| e.to_string()),
+                        None => Err("not an operator session".to_owned()),
+                    };
+                    let _ = reply.send(result);
+                    return;
+                }
+                Request::Decide(..) | Request::Hold(..) => unreachable!(),
+            };
+            let response = match command {
+                Command::Rpc(line) => {
+                    let scope = match &review {
+                        Some(review) if !review.publications.is_empty() => {
+                            Box::pin(release::capture(runtime, review, &line, &mut submitted)).await
+                        }
+                        _ => None,
+                    };
+                    let reply = Box::pin(handle_unified_rpc_json(
+                        runtime,
+                        &line,
+                        Duration::from_secs(60),
+                        None,
+                        Some(&context),
+                    ))
+                    .await;
+                    if let Some(scope) = scope {
+                        submitted = release::Submission::from_reply(scope, &reply);
+                    }
+                    reply
+                }
+                Command::Account { server, action } => match accounts {
+                    Some(owner) => Box::pin(owner.command(&server, action)).await.to_owned(),
+                    None => "No HTTP reads configured.".to_owned(),
+                },
+            };
+            let _ = reply.send(response);
+        };
+        tokio::select! {
+            biased;
+            signal = &mut interrupt => {signal?; return Ok(None)},
+            () = response => (),
+        }
     }
 }

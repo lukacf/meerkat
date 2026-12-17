@@ -68,7 +68,7 @@ async def scripted_message(prompt, blueprint, *, guide_context, command=None):
     return result
 
 
-async def exercise(root, node):
+async def exercise(root, node, studio):
     import uvicorn
     sys.path.insert(0, str(FORGE))
     from launchkit import planner
@@ -80,7 +80,40 @@ async def exercise(root, node):
     from launchkit.guide_store import GuideStore
 
     assert server.STUDIO_ROOT == root / "forge"
-    server.architect.message = scripted_message
+    if studio:
+        sys.path.insert(0, str(FORGE / "tests"))
+        from test_game_studio_guide import StudioGuide, question
+
+        architect = StudioGuide()
+
+        async def studio_message(prompt, blueprint, *, guide_context, command=None):
+            if guide_context["current_question"]["id"] == "handoff":
+                current = guide_context["current_user_message"]
+                assert "local" in current["text"]
+                brief = deepcopy(guide_context["brief"])
+                for key, text in (("ownership", "Producer and playtester."),
+                                  ("destination", "Local host for private review."),
+                                  ("audience", "The studio owner."),
+                                  ("interfaces", "Local terminal."),
+                                  ("knowledge", "No shared knowledge service.")):
+                    brief["facts"][key] = {"summary": text, "status": "confirmed",
+                                           "source_message_ids": [current["id"]]}
+                result = {"proposal": blueprint, "guide": {
+                    "brief": brief, "message": "Review the local team. Scheduling and public uploads remain open.",
+                    "question": None, "design_changed": False, "publication_mode": "refinement"}}
+            else:
+                result = await architect.message(prompt, blueprint, guide_context=guide_context)
+                if result["guide"]["question"] is None:
+                    result["guide"].update(publication_mode="advance", question=question(
+                        "connections", "handoff", "How should I hand off the team?",
+                        "Confirm roles, audience, destination and knowledge services."))
+            if command is not None:
+                await asyncio.to_thread(command.result, result)
+            return result
+
+        server.architect.message = studio_message
+    else:
+        server.architect.message = scripted_message
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         origin = f"http://127.0.0.1:{listener.getsockname()[1]}"
@@ -92,7 +125,8 @@ async def exercise(root, node):
                     if running.done():
                         raise RuntimeError("Forge did not start") from running.exception()
                     await asyncio.sleep(0.05)
-            browser = await asyncio.create_subprocess_exec(node, HERE / "guided_download.mjs", origin, root)
+            browser = await asyncio.create_subprocess_exec(
+                node, HERE / "guided_download.mjs", origin, root, "studio" if studio else "briefing")
             try:
                 assert await asyncio.wait_for(browser.wait(), 90) == 0, "Guided download failed"
             finally:
@@ -106,6 +140,18 @@ async def exercise(root, node):
     store = GuideStore(root / "forge")
     [entry] = store.list()
     saved = store.get(entry["id"])
+    if studio:
+        from launchkit.portable_team import export_team
+
+        facts = saved["brief"]["facts"]
+        assert "I approve every release" in facts["authority"]["summary"]
+        assert facts["authority"]["status"] == "confirmed"
+        assert "Stockholm" in facts["workflow"]["summary"]
+        data = export_team(saved["proposal"] or saved["blueprint"])
+        assert data == (root / "daily-arcade.team.json").read_bytes()
+        assert data == (TEAM.parent / "studio.json").read_bytes()
+        print("The browser saved the reviewed studio with its publication request and required read.")
+        return
     assert saved["status"] == "ready" and saved["proposal"] is None
     assert saved["blueprint"] == Blueprint.model_validate_json(PLAN.read_bytes()).model_dump(mode="json")
     assert [item["resource"] for item in saved["brief"]["service_requirements"]] == ["launch-channel", "release-calendar"]
@@ -113,7 +159,7 @@ async def exercise(root, node):
     print("Guide saved the accepted plan. The browser download matches the reviewed Connect fixture.")
 
 
-def interview(root):
+def interview(root, *, studio=False):
     node = shutil.which("node")
     if not node:
         raise SystemExit("Node is required")
@@ -121,8 +167,8 @@ def interview(root):
     if os.getenv("CHROME_EXECUTABLE"):
         env["CHROME_EXECUTABLE"] = os.environ["CHROME_EXECUTABLE"]
     with patch.dict(os.environ, env, clear=True):
-        asyncio.run(exercise(root, node))
-    return root / "launch-desk.team.json"
+        asyncio.run(exercise(root, node, studio))
+    return root / ("daily-arcade.team.json" if studio else "launch-desk.team.json")
 
 
 if __name__ == "__main__":

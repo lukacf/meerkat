@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import example from "../examples/capability-requirements/blueprint.json" with { type: "json" };
 import { blueprintDiff, canResizeClass, removeClass, resizeClass } from "./state.mjs";
-import { changeReadRequirement, connectionSummary } from "./capability-requirements.mjs";
+import { changeReadRequirement, compiledToolPlan, connectionSummary, verifiedPortableTeam } from "./capability-requirements.mjs";
 import { manualFeedback } from "./guided-state.mjs";
 import { loadTestModule } from "./test-support/bundle.mjs";
 
@@ -151,4 +152,98 @@ test("editor counts requirements separately from configured connections", () => 
   assert.equal(connectionSummary(mixed), "1 requirement · 1 MCP connection");
   mixed.requirements["editor:main"] = { needs: [{}] };
   assert.equal(connectionSummary(mixed), "2 requirements · 1 MCP connection");
+});
+
+test("standalone plans preserve nonportable effects, exact members and timing regardless of compiler order", () => {
+  const bp = plan(), member = "lead:main";
+  bp.agent_classes[0].tools = { read_only: false };
+  const operation = (effect, operation) => ({ effect, operation, role: "service_connector",
+    resource: "studio-daily", purpose: "demo" });
+  bp.requirements[member] = { needs: [operation("write", "documents.update")],
+    may_request: [operation("destructive", "drafts.remove"), operation("device_actuation", "lights.toggle")]
+      .map(row => ({ ...row, review: "operator" })) };
+  const flatten = group => Object.entries(bp.requirements)
+    .flatMap(([member, entry]) => entry[group].map(row => ({ member, ...row }))).reverse();
+  const requirements = { schema_version: 1, project: bp.project.slug, needs: flatten("needs"), may_request: flatten("may_request") };
+  const review = result => compiledToolPlan(bp, { valid: true, resolved: { requirements: result } });
+  assert.deepEqual(review(requirements), requirements);
+  for (const change of [
+    result => { result.needs.shift(); },
+    result => { result.may_request[0].effect = "read"; },
+    result => { result.may_request[0].member = "researcher:main"; },
+    result => { result.may_request.push(result.may_request[0]); },
+    result => { result.may_request.push({ ...result.needs.pop(), review: "operator" }); },
+  ]) {
+    const result = structuredClone(requirements);
+    change(result);
+    assert.equal(review(result), null, String(change));
+  }
+});
+
+test("version 2 verifies every declared read and publication against the selected plan and exact bytes", async () => {
+  const bp = plan();
+  bp.agent_classes[1].tools = { read_only: false };
+  bp.requirements["researcher:main"].may_request.push({
+    role: "service_connector", operation: "build.publish", effect: "write", review: "operator",
+    resource: "studio-daily", purpose: "daily-preview",
+  });
+  const compile = draft => {
+    const member = "researcher:main", rows = draft.requirements[member];
+    return { schema_version: 2, definition_toml: "[mob]\nid = \"launch-brief\"\n", edges: [],
+      entrypoint: draft.topology.entrypoint, roster: [{ identity: "lead:main" }, { identity: member }],
+      requirements: { schema_version: 1, project: draft.project.slug,
+        needs: rows.needs.map(row => ({ ...row, member })),
+        may_request: rows.may_request.map(row => ({ ...row, member })).reverse() } };
+  };
+  const preview = team => {
+    const portable_team = JSON.stringify(team, null, 2) + "\n";
+    return { valid: true, portable_team, portable_team_sha256: createHash("sha256").update(portable_team).digest("hex") };
+  };
+  const checked = preview(compile(bp));
+  assert.equal((await verifiedPortableTeam(bp, checked)).portable_team, checked.portable_team);
+  assert.equal(await verifiedPortableTeam(bp, { ...checked, portable_team: checked.portable_team.trim() }), null);
+  for (const change of [
+    file => { file.schema_version = 1; },
+    file => { file.schema_version = 3; },
+    file => { file.requirements.schema_version = 2; },
+    file => { file.requirements.project = "different"; },
+    file => { file.roster.pop(); },
+    file => { file.requirements.needs[0].purpose = "other"; },
+    file => { file.requirements.may_request[0].member = "lead:main"; },
+    file => { file.requirements.may_request[0].resource = "other"; },
+    file => { file.requirements.may_request[0].purpose = "other"; },
+    file => { file.requirements.may_request.pop(); },
+    file => { file.requirements.may_request.shift(); },
+    file => { file.requirements.may_request.push(file.requirements.may_request[0]); },
+  ]) {
+    const file = compile(bp);
+    change(file);
+    assert.equal(await verifiedPortableTeam(bp, preview(file)), null, String(change));
+  }
+  const old = compile(plan());
+  old.schema_version = 1;
+  assert.ok(await verifiedPortableTeam(plan(), preview(old)));
+  for (const change of [
+    file => { file.requirements.needs = []; },
+    file => { file.requirements.needs[0].member = "lead:main"; },
+    file => { file.requirements.may_request[0].purpose = "different"; },
+  ]) {
+    const file = structuredClone(old);
+    change(file);
+    assert.equal(await verifiedPortableTeam(plan(), preview(file)), null, String(change));
+  }
+  assert.equal(await verifiedPortableTeam(bp, preview(old)), null, "A v1 response cannot omit a publication");
+  assert.equal(await verifiedPortableTeam(plan(), preview(compile(plan()))), null, "A read-only declaration requires v1");
+  for (const patch of [{ operation: "documents.write" }, { effect: "destructive" }, { review: "automatic" },
+    { role: "frontend" }, { purpose: "" }]) {
+    const draft = structuredClone(bp);
+    Object.assign(draft.requirements["researcher:main"].may_request[1], patch);
+    assert.equal(await verifiedPortableTeam(draft, preview(compile(draft))), null, JSON.stringify(patch));
+  }
+  const startup = structuredClone(bp);
+  const rows = startup.requirements["researcher:main"];
+  const write = rows.may_request.pop();
+  delete write.review;
+  rows.needs.push(write);
+  assert.equal(await verifiedPortableTeam(startup, preview(compile(startup))), null);
 });

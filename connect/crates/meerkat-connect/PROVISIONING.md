@@ -130,6 +130,8 @@ Keep the two results separate.
 The [studio fixture](tests/provisioning/studio.json) comes from a guided
 conversation in Forge. The producer needs a read of the ideas repository
 and may later ask for a release upload. A read adapter cannot publish the
-build. The existing read-only team importer continues to refuse this mixed
-plan. The ordinary Forge deployment path still holds unresolved service
-checks. Discovery cannot clear that hold.
+build. Version 2 of the [portable team](tests/fixtures/portable/studio.json)
+carries the proposal separately from session reads. The
+[local operator](examples/portable_team/README.md#review-a-game-build-locally)
+can review and save one HTML build privately. This leaves public uploads
+and the ordinary Forge deployment checks unresolved.

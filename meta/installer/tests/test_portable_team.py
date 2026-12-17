@@ -111,6 +111,8 @@ def test_rust_consumer_uses_current_export(plan):
     if not CONNECT.is_dir():
         pytest.skip("The standalone Meta source does not ship Connect's Rust fixtures.")
     assert export_team(plan) == (CONNECT / "tests/fixtures/portable/team.json").read_bytes()
+    paired = json.loads((EXAMPLE.parent / "team-of-two/blueprint.json").read_bytes())
+    assert export_team(paired) == (CONNECT / "tests/fixtures/portable/paired.json").read_bytes()
     assert export_team(briefing_plan()) == (CONNECT / "tests/fixtures/portable/briefing.json").read_bytes()
 
 
@@ -273,6 +275,85 @@ def test_service_writes_cannot_enter_the_read_only_export(plan, bucket):
     plan["requirements"]["researcher:main"][bucket][0]["effect"] = "write"
     with pytest.raises(ValueError, match="read operations"):
         export_team(plan)
+
+
+@pytest.fixture
+def publication(plan):
+    plan["agent_classes"][0]["tools"]["read_only"] = False
+    plan["requirements"]["researcher:main"]["may_request"].append({
+        "role": "service_connector", "operation": "build.publish", "effect": "write",
+        "resource": "daily-page", "purpose": "release", "review": "operator"})
+    return plan
+
+
+def test_publication_changes_only_the_envelope_version_and_requests(publication):
+    original = deepcopy(publication)
+    spec = Blueprint.model_validate(publication)
+    before = spec.model_dump()
+    data = export_team(spec)
+    assert data == export_team(publication)
+    assert publication == original and spec.model_dump() == before
+    expected = json.loads(export_team(json.loads(EXAMPLE.read_bytes())))
+    expected["schema_version"] = 2
+    expected["requirements"] = compile_requirements(spec).model_dump(mode="json")
+    assert json.loads(data) == expected
+    assert not compiler.package_availability(spec)["available"]
+    with pytest.raises(ValueError, match="capability requirements"):
+        compiler.application_inventory_input(spec, member_classes=[])
+    with pytest.raises(ValueError, match="capability requirements"):
+        compiler.generate_runtime_refresh(spec, [])
+
+
+def test_publication_exception_is_per_identity_even_with_shared_class_tools(publication):
+    publication["agent_classes"][0]["instances"] = 2
+    publication["topology"]["entrypoint"] = "researcher:1"
+    rows = publication["requirements"].pop("researcher:main")
+    publication["requirements"] = {"researcher:1": rows, "researcher:2": {"needs": rows["needs"]}}
+    with pytest.raises(ValueError, match="read_only"):
+        export_team(publication)
+    publication["requirements"]["researcher:2"]["may_request"] = [
+        {**rows["may_request"][-1], "resource": "weekly-page"}]
+    team = json.loads(export_team(publication))
+    assert [(row["member"], row["resource"]) for row in team["requirements"]["may_request"]
+            if row["effect"] == "write"] == [
+        ("researcher:1", "daily-page"), ("researcher:2", "weekly-page")]
+    profiles = tomllib.loads(team["definition_toml"])["profiles"]
+    assert set(profiles) == {"researcher__1", "researcher__2"}
+    assert all(profile["tools"]["read_only"] for profile in profiles.values())
+
+
+@pytest.mark.parametrize(("change", "reason"), [
+    ({"operation": "build.publish.other"}, "operator-reviewed"),
+    ({"effect": "destructive"}, "operator-reviewed"),
+    ({"effect": "device_actuation"}, "operator-reviewed"),
+    ({"review": "automatic"}, "operator"),
+])
+def test_publication_rejects_other_effects_operations_and_review(publication, change, reason):
+    publication["requirements"]["researcher:main"]["may_request"][-1].update(change)
+    with pytest.raises(ValueError, match=reason):
+        export_team(publication)
+
+
+def test_publication_cannot_mask_another_write(publication):
+    publication["requirements"]["researcher:main"]["may_request"][0].update(
+        operation="documents.update", effect="write")
+    with pytest.raises(ValueError, match="operator-reviewed"):
+        export_team(publication)
+
+
+@pytest.mark.parametrize("effect", ["read", "write"])
+def test_publication_never_becomes_a_startup_requirement(publication, effect):
+    publication["requirements"]["researcher:main"]["needs"][0].update(
+        operation="build.publish", effect=effect)
+    with pytest.raises(ValueError, match="consistent declared effect|startup requirements"):
+        export_team(publication)
+
+
+@pytest.mark.parametrize("tool", ["schedule", "shell", "workspace", "builtins", "workgraph"])
+def test_publication_does_not_enable_other_tools(publication, tool):
+    publication["agent_classes"][0]["tools"][tool] = True
+    with pytest.raises(ValueError, match="service reads"):
+        export_team(publication)
 
 
 def test_unknown_application_hooks_are_refused(plan):

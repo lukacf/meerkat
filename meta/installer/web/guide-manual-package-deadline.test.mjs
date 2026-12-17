@@ -85,6 +85,14 @@ async function manualExportRecovery(kind, scenario = null) {
   }
   const need = { role: 'service_connector', operation: 'issues.read', effect: 'read', resource: 'studio-ideas', purpose: 'game-design' };
   if (scenario) selectedPlan.requirements = { 'lead:main': { needs: [need] } };
+  const publication = ['publication', 'omitted-publication', 'reassigned-publication'].includes(scenario) &&
+    { role: 'service_connector', operation: 'build.publish',
+    effect: 'write', review: 'operator', resource: 'daily-build', purpose: 'studio-preview' };
+  if (publication) {
+    if (!portable) selectedPlan.agent_classes.push({ ...structuredClone(selectedPlan.agent_classes[0]), id: 'editor', name: 'Editor' });
+    selectedPlan.agent_classes[1].tools.read_only = false;
+    selectedPlan.requirements['editor:main'] = { may_request: [publication] };
+  }
   const build = owner => ({ guide_id: owner.id, guide_version: owner.version, current: true, status: 'completed',
     build_id: `accepted-${owner.id}`, source_digest: (owner.id === a.id ? 'a' : 'b').repeat(64),
     package_sha256: (owner.id === a.id ? 'c' : 'd').repeat(64), ready_to_package: true,
@@ -104,8 +112,12 @@ async function manualExportRecovery(kind, scenario = null) {
       project: scenario === 'wrong-project' ? b.blueprint.project.slug : selectedPlan.project.slug,
       needs: scenario === 'empty' ? [] : [{ member: 'lead:main', ...need }], may_request: [] } };
   }
+  if (publication && scenario !== 'omitted-publication') {
+    const member = scenario === 'reassigned-publication' ? 'lead:main' : 'editor:main';
+    validation.resolved.requirements.may_request.push({ member, ...publication });
+  }
   if (portable && scenario !== 'unsupported') {
-    validation.portable_team = JSON.stringify({ schema_version: 1, entrypoint: 'lead:main',
+    validation.portable_team = JSON.stringify({ schema_version: publication ? 2 : 1, entrypoint: 'lead:main',
       definition_toml: '[mob]\nid = "workshop-a"\n[flows.briefing]\ndescription = "Launch briefing 🚀"\n',
       roster: [{ identity: 'lead:main' }, { identity: 'editor:main' }], edges: [],
       requirements: validation.resolved.requirements }, null, 2) + '\n';
@@ -257,10 +269,18 @@ async function manualExportRecovery(kind, scenario = null) {
       if (portable) {
         const preview = () => document.querySelector('[aria-label="Portable team definition"]');
         assert.equal(downloads.length, 0, 'Review must never download a file automatically');
-        if (scenario === 'valid' || serviceHold) {
+        if (scenario === 'valid' || serviceHold || publication) {
           for (let tries = 0; tries < 30 && !preview(); tries++) await act(settle);
           assert.equal(preview().querySelector('pre').textContent, validation.portable_team);
           assert.equal(preview().querySelector('.portable-team-pin').textContent, validation.portable_team_sha256);
+          if (publication) {
+            const reads = preview().querySelector('[aria-label="Requested reads"]');
+            assert.match(reads.textContent, /lead:main.*studio-ideas/);
+            assert.doesNotMatch(reads.textContent, /editor:main|build\.publish|daily-build/);
+            const requests = preview().querySelector('[aria-label="Build publication requests"]');
+            assert.match(requests.textContent, /editor:main.*daily-build.*build\.publish.*studio-preview/);
+            assert.doesNotMatch(preview().textContent, /\/prepare-read/);
+          }
           const sharing = preview().querySelector('[aria-label="Workflow data sharing"]').textContent;
           assert.equal(sharing.match(/receives all run inputs/g).length, 3);
           assert.equal(sharing.match(/lead:main shares the full output of step research with editor:main/g).length, 2);
@@ -366,6 +386,7 @@ test('manual checked-application export recovers a held ZIP body without losing 
   () => manualExportRecovery('checked-application'));
 for (const [scenario, outcome] of [
   ['valid', 'reviews workflow transfers before saving exact compiler bytes without a ZIP'],
+  ['publication', 'keeps optional build publication separate from startup reads and saves v2 JSON'],
   ['service-hold', 'reviews the visible proposal with service checks unavailable'],
   ['bad-digest', 'rejects a mismatched compiler digest'],
   ['wrong-project', 'rejects a different team even with a correct digest'],
@@ -381,6 +402,8 @@ for (const [scenario, outcome] of [
   ['invalid', 'rejects failed validation even with a requirements result'],
   ['wrong-project', 'rejects requirements for a different project'],
   ['empty', 'rejects an empty compiler result'],
+  ['omitted-publication', 'rejects a tool plan keeping the read but dropping a publication'],
+  ['reassigned-publication', 'rejects a publication moved to another member of the same team'],
   ['departed', 'discards validation after switching to another guide'],
 ]) {
   test(`guided tool plan export ${outcome}`, () => manualExportRecovery('checked-application', scenario));

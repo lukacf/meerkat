@@ -4772,8 +4772,10 @@ stays unsettled. The sweep never submits input. Older pages run in the
 background. A hosted mob uses its own runtime and stops writing when the
 registration ends. A candidate launch only counts the first page.
 
-The stock logs consider up to 256 unsettled sends per page. SQLite seeks
-backwards through at most 4,096 frames of the selected mob per window.
+The stock logs consider up to 256 unsettled sends per page. SQLite scans
+backwards through at most 4,096 frames of the selected mob on the first
+page. It scans at most 1,024 frames on each subsequent page and yields
+between pages so the Console can serve timeline reads during recovery.
 Reads have a ten-second page budget and a two-second limit per input
 within it. A settlement already writing finishes under its claim. Use
 `meta/console/recover_send` to check a particular send without waiting

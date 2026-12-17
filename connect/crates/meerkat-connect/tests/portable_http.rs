@@ -5,6 +5,9 @@
 #[path = "portable_http/preparation.rs"]
 mod preparation;
 
+#[path = "portable_http/local.rs"]
+mod local;
+
 use async_trait::async_trait;
 use meerkat::{
     HostAuthService, HostMcpAuthPhase, LlmClient, LlmError, LlmEvent, LlmRequest,

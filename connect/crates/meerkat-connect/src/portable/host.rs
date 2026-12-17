@@ -201,12 +201,21 @@ impl PortableTeam {
 
     /// Assemble as in [Self::into_meta_builder] and retain the mapping for
     /// operator review. Each session checks the exact same names at registration.
-    pub fn prepare_meta(mut self, reads: Option<HostReads>) -> Result<PreparedMetaTeam, HostError> {
+    pub fn prepare_meta(self, reads: Option<HostReads>) -> Result<PreparedMetaTeam, HostError> {
+        self.prepare_on(UnifiedRuntime::builder(), reads)
+    }
+
+    // Local startup claims the generation on this same builder before
+    // opening persistent accounts. Never accept an arbitrary host builder.
+    pub(super) fn prepare_on(
+        mut self,
+        mut builder: UnifiedRuntimeBuilder,
+        reads: Option<HostReads>,
+    ) -> Result<PreparedMetaTeam, HostError> {
         let mut optional_reads = Vec::new();
         let mut unconfigured_reads = Vec::new();
         let mut hosted_suggestions = HostedSuggestions::default();
         let has_reads = self.plan.members().next().is_some();
-        let mut builder = UnifiedRuntime::builder();
         if has_reads
             || reads
                 .as_ref()

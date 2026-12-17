@@ -11,6 +11,7 @@
 pub mod destination;
 pub mod host;
 pub(crate) mod http;
+pub mod local;
 pub mod selection;
 
 use crate::embedded::{PlanError, ReadPlan, valid_member_identity};

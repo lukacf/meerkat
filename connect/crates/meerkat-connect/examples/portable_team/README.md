@@ -463,6 +463,11 @@ expose the channel to the network.
 
 ## Restart and change control
 
+The operator uses Connect's [persistent Rust host API](../../README.md#start-or-resume-a-local-team-from-rust).
+Another trusted application can use the same approved files and private
+state root after the operator shuts down. It must preserve the same model,
+account and access policies.
+
 Keep one host per state directory. The same inputs reopen the selected
 generation and its Meta history. A different team digest for that project
 and snapshot set is refused. Use a new state directory for a new design,

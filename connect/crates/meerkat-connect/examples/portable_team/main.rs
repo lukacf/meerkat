@@ -1,6 +1,5 @@
 //! Small trusted single-operator host. The operator owns stdin and the
 //! destination files. Never expose this stream to an agent or the network.
-mod additions;
 mod draft;
 mod http;
 mod operator;
@@ -14,14 +13,15 @@ use meerkat_connect::{
         PortableTeam,
         destination::DestinationReads,
         host::PreparedMetaTeam,
-        selection::{ContentDigest, TeamSelection, TeamSelector},
+        local::{DeclarationError, LocalDeployment, ReviewedFile, Start},
+        selection::{ContentDigest, TeamSelection},
     },
 };
 #[cfg(test)]
 use serde_json::Value;
 use std::{fs, num::NonZeroU64, path::PathBuf, sync::Arc};
 
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 #[derive(Parser)]
 #[command(about = "Check or host an approved Forge team on local operator stdio")]
@@ -114,21 +114,22 @@ async fn run_team(
 ) -> Result<Option<(reload::Change, TeamSelection)>> {
     let bytes = fs::read(&options.team)?;
     let approved = ContentDigest::parse(options.approved_sha256.clone())?;
-    if ContentDigest::of_bytes(&bytes) != approved {
-        return Err("team does not match the approved SHA-256".into());
-    }
+    let team_file = ReviewedFile::new(&bytes, &approved)
+        .map_err(|_| "team does not match the approved SHA-256")?;
     let project = &options.project;
-    let team = PortableTeam::parse(project, &bytes)?;
     let destination = options.destination.as_ref().map(fs::read).transpose()?;
-    let destination_digest = destination.as_deref().map(ContentDigest::of_bytes);
-    if !options.check && destination_digest.is_some() && options.destination_sha256.is_none() {
-        return Err("review the destination with --check and supply --destination-sha256 (alias --snapshots-sha256)".into());
-    }
-    if let Some(pin) = &options.destination_sha256
-        && destination_digest.as_ref() != Some(&ContentDigest::parse(pin.clone())?)
-    {
-        return Err("destination or snapshot file differs from the reviewed SHA-256".into());
-    }
+    let destination_digest = options
+        .destination_sha256
+        .clone()
+        .map(ContentDigest::parse)
+        .transpose()?;
+    let base = match (destination.as_deref(),destination_digest.as_ref()) {
+        (Some(bytes),Some(pin))=>Some(ReviewedFile::new(bytes,pin)
+            .map_err(|_| "destination or snapshot file differs from the reviewed SHA-256")?),
+        (Some(_),None) if !options.check => return Err("review the destination with --check and supply --destination-sha256 (alias --snapshots-sha256)".into()),
+        (None,Some(_))=>return Err("missing destination file".into()),
+        _=>None,
+    };
     if options.add_reads.len() != options.add_reads_sha256.len()
         && !(options.check && options.add_reads_sha256.is_empty())
     {
@@ -139,44 +140,50 @@ async fn run_team(
         .iter()
         .map(fs::read)
         .collect::<std::io::Result<Vec<_>>>()?;
-    let mut digests: Vec<_> = additions
+    let pins = options
+        .add_reads_sha256
         .iter()
-        .map(|bytes| ContentDigest::of_bytes(bytes))
-        .collect();
-    for (digest, pin) in digests.iter().zip(&options.add_reads_sha256) {
-        if digest != &ContentDigest::parse(pin.clone())? {
-            return Err("additional reads differ from the reviewed SHA-256".into());
-        }
-    }
-    let catalog = |team, additions: &[Vec<u8>]| {
-        catalog_with_additions(team, destination.as_deref(), additions)
-    };
-    let mut records = catalog(&team, &additions)?;
-    // Only offer scopes that the host would report as unconfigured. Validate
-    // the proposed bytes through exactly the same path as an --add-reads file.
-    let check_reads = |sources: &DestinationReads| {
-        http::Accounts::attach(sources, None, config).map(|(reads, _)| reads)
-    };
-    if options.draft_read.is_some() {
-        if !options.check {
-            return Err("--draft-read requires --check".into());
-        }
-        let current =
-            PortableTeam::parse(project, &bytes)?.prepare_meta(Some(check_reads(&records)?))?;
-        let draft = draft::collect(
-            project,
-            &current.unconfigured_reads,
-            &current.hosted_suggestions,
-            &mut std::io::stdin().lock(),
-        )?;
-        digests.push(ContentDigest::of_bytes(&draft));
-        additions.push(draft);
-        records = catalog(&team, &additions)?;
-    }
-    // Validate all optional names and routes before creating any durable state.
-    // The check uses a memory-only account service and starts no server.
-    let reads = check_reads(&records)?;
+        .cloned()
+        .map(ContentDigest::parse)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let reviewed = additions
+        .iter()
+        .zip(&pins)
+        .map(|(data, pin)| ReviewedFile::new(data, pin))
+        .collect::<Result<Vec<_>>>()
+        .map_err(|_| "additional reads differ from the reviewed SHA-256")?;
     if options.check {
+        let team = PortableTeam::parse(project, &bytes)?;
+        let destination_digest = destination.as_deref().map(ContentDigest::of_bytes);
+        let mut digests = additions
+            .iter()
+            .map(|bytes| ContentDigest::of_bytes(bytes))
+            .collect::<Vec<_>>();
+        let catalog = |team, additions: &[Vec<u8>]| {
+            catalog_with_additions(team, destination.as_deref(), additions)
+        };
+        let mut records = catalog(&team, &additions)?;
+        // Only offer scopes that the host would report as unconfigured. Validate
+        // the proposed bytes through exactly the same path as an --add-reads file.
+        let check_reads = |sources: &DestinationReads| {
+            http::Accounts::attach(sources, None, config).map(|(reads, _)| reads)
+        };
+        if options.draft_read.is_some() {
+            let current =
+                PortableTeam::parse(project, &bytes)?.prepare_meta(Some(check_reads(&records)?))?;
+            let draft = draft::collect(
+                project,
+                &current.unconfigured_reads,
+                &current.hosted_suggestions,
+                &mut std::io::stdin().lock(),
+            )?;
+            digests.push(ContentDigest::of_bytes(&draft));
+            additions.push(draft);
+            records = catalog(&team, &additions)?;
+        }
+        // Validate all optional names and routes before creating any durable state.
+        // The check uses a memory-only account service and starts no server.
+        let reads = check_reads(&records)?;
         let mut startup = Vec::new();
         for row in team
             .plan
@@ -224,88 +231,46 @@ async fn run_team(
         return Ok(None);
     }
 
-    team.prepare_meta(Some(reads))?;
-    // A different destination input must never inherit a live grant for an
-    // earlier meaning of the same name. Keep its state entirely separate.
     let root = options
         .state_dir
-        .as_ref()
-        .ok_or("missing destination state directory")?
-        .join(ContentDigest::of_bytes(project.as_bytes()).as_str())
-        .join(
-            destination_digest
-                .unwrap_or_else(|| ContentDigest::of_bytes(&[]))
-                .as_str(),
-        );
-    let mut dirs = fs::DirBuilder::new();
-    dirs.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
-    let file = root.join("selection.sqlite");
-    let store = if options.apply_reads_at.is_some() {
-        toolkit_store::SqliteStore::open_existing(file)?
-    } else {
-        dirs.create(&root)?;
-        toolkit_store::SqliteStore::open(file)?
+        .as_deref()
+        .ok_or("missing destination state directory")?;
+    let inputs = LocalDeployment::new(project, team_file, base, reviewed, |_, _| true)?;
+    let start = match options.apply_reads_at {
+        Some(epoch) => Start::Append { epoch, expected },
+        None => Start::Open,
     };
-    let selector = TeamSelector::new(&store, "local", project)?;
-    // The operator reviewed the complete design including model choices.
-    // This check covers static inputs only. Boot still needs provider access.
-    let ready = async |candidate: &PortableTeam| {
-        candidate
-            .plan
-            .requirements()
-            .is_ok_and(|mut rows| rows.all(|row| row.operator_reviewed || records.contains(&row)))
-    };
-    let selected = match selector.current().await? {
-        None if options.apply_reads_at.is_some() => {
-            return Err("no existing team selection to update".into());
+    let mut accounts = None;
+    let result = Box::pin(inputs.prepare(root, start, |state| {
+        let (resolver, owner) = http::Accounts::open(project, state, config)?;
+        if state.is_some() {
+            accounts = Some(owner);
         }
-        None => selector.activate(None, &approved, &bytes, ready).await?,
-        Some(current) => current,
-    };
-    if expected.is_some_and(|prior| prior != &selected) {
-        return Err("team selection changed during the rebuild".into());
+        Ok(resolver)
+    }))
+    .await;
+    let local = result.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
+        match error.downcast_ref::<DeclarationError>() {
+            Some(DeclarationError::Review { fields, epoch }) => format!(
+                "review changes to {} and supply --apply-reads-at {epoch} to declare this addition",
+                fields.join(", ")
+            )
+            .into(),
+            Some(DeclarationError::AlreadyApplied) => {
+                "definition already matches. Restart without --apply-reads-at".into()
+            }
+            None => error,
+        }
+    })?;
+    if let Some(receipt) = local.update {
+        eprintln!(
+            "Meta updated the team definition from epoch {} to {}.",
+            receipt.previous_revision, receipt.committed_revision
+        );
     }
-    let (_, team) = selector
-        .recover(selected.revision, &approved, &bytes, ready)
-        .await?;
-    let state = root.join(selected.generation.to_string());
-    if options.apply_reads_at.is_some() && !state.is_dir() {
-        return Err("no existing team state to update".into());
-    }
-    dirs.create(&state)?;
-    let state = fs::canonicalize(state)?;
-    let (reads, accounts) = http::Accounts::attach(&records, Some(&state), config)?;
-    let mut prepared = team.prepare_meta(Some(reads))?;
-    // Use Meta's own state claim and startup checks across review, update
-    // and resume. An ordinary Meta host competes for the same claim.
-    prepared.builder = prepared
-        .builder
-        .session_identity_config_root(&state)
-        .persistent_state(&state)
-        .continuity_from_state_dir(&state)
-        .await?;
-    let previous = |count| -> Result<_> {
-        let base_team = PortableTeam::parse(project, &bytes)?;
-        let sources =
-            catalog_with_additions(&base_team, destination.as_deref(), &additions[..count])?;
-        let (reads, _) = http::Accounts::attach(&sources, None, config)?;
-        Ok(base_team.prepare_meta(Some(reads))?.definition)
-    };
-    if let Some((storage, provenance)) = Box::pin(additions::configure(
-        &store,
-        selected.generation,
-        &digests,
-        &state,
-        &prepared.definition,
-        options.apply_reads_at,
-        previous,
-    ))
-    .await?
-    {
-        prepared.builder = prepared.builder.mob_storage(storage, provenance);
-    }
+    let accounts = accounts.map(|owner| owner.for_reads(&local.destination));
+    let mut prepared = local.prepared;
+    let selected = local.selection;
     prepared.builder = prepared.builder.meerkat_config(config.clone());
     let inputs = reload::Inputs {
         options,

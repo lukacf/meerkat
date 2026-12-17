@@ -33,6 +33,21 @@ pub(super) struct Accounts<'a> {
     confinement: HostConfinement,
 }
 
+pub(super) struct Owner {
+    auth: HostAuthService,
+    confinement: HostConfinement,
+}
+
+impl Owner {
+    pub fn for_reads(self, sources: &DestinationReads) -> Accounts<'_> {
+        Accounts {
+            auth: self.auth,
+            confinement: self.confinement,
+            sources,
+        }
+    }
+}
+
 impl<'a> Accounts<'a> {
     pub fn attach(
         sources: &'a DestinationReads,
@@ -45,6 +60,18 @@ impl<'a> Accounts<'a> {
                 None,
             ));
         }
+        let (resolver, owner) = Self::open(sources.project().as_str(), state, config)?;
+        let reads = sources
+            .host_reads(Some(resolver))?
+            .allow_unconfigured_optional();
+        Ok((reads, Some(owner.for_reads(sources))))
+    }
+
+    pub fn open(
+        project: &str,
+        state: Option<&Path>,
+        config: &meerkat_core::Config,
+    ) -> Result<(Arc<dyn meerkat_mcp::McpAuthResolver>, Owner)> {
         let confinement =
             HostConfinement::resolve(&config.confinement, Some(&std::env::current_dir()?))?;
         let backend = match state {
@@ -57,19 +84,9 @@ impl<'a> Accounts<'a> {
             backend.open_with_refresh_authority()?,
             meerkat_runtime::MeerkatMachine::ephemeral().provider_auth_runtime_authority(),
         )
-        .with_mcp_realm(meerkat_core::mob_realm_id(sources.project().as_str())?);
+        .with_mcp_realm(meerkat_core::mob_realm_id(project)?);
         let resolver = Arc::new(auth.mcp_oauth_authority()?);
-        let reads = sources
-            .host_reads(Some(resolver))?
-            .allow_unconfigured_optional();
-        Ok((
-            reads,
-            Some(Self {
-                auth,
-                sources,
-                confinement,
-            }),
-        ))
+        Ok((resolver, Owner { auth, confinement }))
     }
 
     pub async fn command(&self, server: &Id, action: AccountAction) -> &'static str {

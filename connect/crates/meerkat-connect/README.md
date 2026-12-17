@@ -396,7 +396,55 @@ Verify the team and every destination file against independent review.
 Keep the same base and ordered additions on restart. Parsing and preparing
 are in-memory operations. An existing team also needs its selected
 generation, pinned inputs and Meta definition checked before resuming.
-See the [operator's update procedure](examples/portable_team/README.md#restart-and-recovery).
+For a persistent host, use the same startup path as the operator below.
+
+#### Start or resume a local team from Rust
+
+With `meta-host` enabled, [LocalDeployment](src/portable/local.rs) accepts
+an approved team, an optional base destination and an ordered list of
+approved additions. It permits missing optional reads. Required reads
+must resolve before the first selection. This example uses only local
+snapshots and the host's existing access check.
+
+```rust
+use meerkat_connect::portable::local::{LocalDeployment, ReviewedFile, Start};
+
+let deployment = LocalDeployment::new(
+    "launch-brief",
+    ReviewedFile::new(team_bytes, &approved_team)?,
+    Some(ReviewedFile::new(history_bytes, &approved_history)?),
+    [ReviewedFile::new(decision_bytes, &approved_decision)?],
+    permits_snapshot,
+)?;
+let local = deployment.prepare(state_root, Start::Open, |_| {
+    Err("this host does not serve HTTP reads".into())
+}).await?;
+let runtime = local.prepared.builder.meerkat_config(config).build().await?;
+```
+
+Supply the three digests from independent review. Use a private
+`state_root` and keep the files outside Forge. For an HTTP destination,
+the resolver factory receives `None` for preflight. It receives the
+canonical generation directory only after Meta acquires the claim.
+Use the same host realm in both cases. Keep the live account service for
+operator actions. The [operator](examples/portable_team/main.rs) shows
+how to connect it. Preserve the prepared builder's storage and session
+hooks. Build it once, and wait for a clean shutdown before restarting.
+
+To add one file to a running team, retain `local.selection`, review the
+new file and Meta epoch, stop the idle team and provide the complete
+ordered inputs with `Start::Append { epoch, expected: Some(&selection) }`.
+The update receipt comes from Meta. Adding a route grants no access.
+After an interruption retain the same files, inspect the current epoch
+and follow the [recovery procedure](examples/portable_team/README.md#restart-and-recovery).
+An old file cannot be dropped or silently replaced.
+
+For a different team design, stop all hosts before switching selections.
+Use `deployment.open_selection_store(state_root)?` and
+`TeamSelector::new(&store, "local", "launch-brief")?` for the existing
+destination. A switch or rollback creates a new generation. Supply its
+reviewed files again. Meta enforces one host per generation. The
+application must serialize switches between generations.
 
 #### Keep optional names stable
 

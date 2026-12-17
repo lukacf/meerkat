@@ -1,14 +1,14 @@
 //! Ordered file pins for one team selection. The caller holds Meta’s state claim
 //! and has already checked the files and their scopes. A pin grants no access.
 
-use super::{ContentDigest, Result};
+use super::{ContentDigest, DeclarationError, Result};
 use meerkat_mob::{MobDefinition, MobStorage};
 use meerkat_mobkit::{
     mob_composition_manifest::{
         MobStorageProvenance, persistent_mob_storage, verify_before_resume,
     },
     mob_handle_runtime::auto_mark_declared_resume_overrides,
-    spec_update_ceremony::{commit_spec_update, propose_spec_update},
+    spec_update_ceremony::{SpecUpdateReceipt, commit_spec_update, propose_spec_update},
     storage_layout::EVENT_LOG_DB_FILE_NAME,
 };
 use std::collections::BTreeSet;
@@ -77,6 +77,12 @@ fn write_error(error: StoreError) -> &'static str {
 // change a running team's definition. Verify the complete predecessor before
 // accepting an append. An interruption after pinning leaves the same inputs
 // eligible for explicit retry at the original epoch.
+pub(super) struct Update {
+    pub storage: MobStorage,
+    pub provenance: MobStorageProvenance,
+    pub receipt: SpecUpdateReceipt,
+}
+
 pub(super) async fn configure(
     store: &dyn ToolkitStore,
     generation: Uuid,
@@ -85,7 +91,7 @@ pub(super) async fn configure(
     supplied: &MobDefinition,
     apply_at: Option<NonZeroU64>,
     previous: impl FnOnce(usize) -> Result<MobDefinition>,
-) -> Result<Option<(MobStorage, MobStorageProvenance)>> {
+) -> Result<Option<Update>> {
     let pins = existing(store, generation, digests).await?;
     let old_len = pins.as_ref().map_or(0, |(_, old)| old.len());
     if digests.is_empty() {
@@ -111,7 +117,7 @@ pub(super) async fn configure(
             return Err("stored team already has these gates without matching file pins".into());
         }
         if apply_at.is_some() {
-            return Err("definition already matches. Restart without --apply-reads-at".into());
+            return Err(DeclarationError::AlreadyApplied.into());
         }
         return Ok(None);
     }
@@ -130,22 +136,22 @@ pub(super) async fn configure(
         return Err("the stored definition changed during review".into());
     }
     if apply_at.map(NonZeroU64::get) != Some(epoch) {
-        return Err(format!(
-            "review changes to {} and supply --apply-reads-at {epoch} to declare this addition",
-            proposal.diverged_fields().join(", ")
-        )
+        return Err(DeclarationError::Review {
+            fields: proposal.diverged_fields().to_vec(),
+            epoch,
+        }
         .into());
     }
     pin(store, generation, digests).await?;
     let receipt = commit_spec_update(&storage, proposal).await?;
-    eprintln!(
-        "Meta updated the team definition from epoch {} to {}.",
-        receipt.previous_revision, receipt.committed_revision
-    );
-    Ok(Some((storage, provenance)))
+    Ok(Some(Update {
+        storage,
+        provenance,
+        receipt,
+    }))
 }
 
-async fn existing(
+pub(super) async fn existing(
     store: &dyn ToolkitStore,
     generation: Uuid,
     digests: &[ContentDigest],

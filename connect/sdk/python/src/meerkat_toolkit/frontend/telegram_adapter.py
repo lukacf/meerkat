@@ -7,12 +7,14 @@ This module imports no host or agent runtime. PTB is lazy and optional.
 
 from __future__ import annotations
 
+import hashlib
 import mimetypes
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import Any, Literal, cast
 
+from .attachments import AttachmentPart, AttachmentSource
 from .telegram import (
     ProviderResponse,
     TelegramMediaTooLarge,
@@ -39,11 +41,13 @@ class TelegramAdapterError(ValueError):
         message: str,
         *,
         retryable: bool = False,
+        limit_bytes: int | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.retryable = retryable
+        self.limit_bytes = limit_bytes
 
 
 def _adapter_error(
@@ -85,6 +89,7 @@ class TelegramUnsupportedEvent:
     update_id: int
     reason: Literal["service_message", "content_type", "unknown_fields", "sender_kind", "message_edit"]
     facts: JsonObject
+    unsupported_attachment: bool = False
 
 
 @dataclass(frozen=True)
@@ -496,7 +501,21 @@ def normalize_update(payload: JsonObject) -> TelegramEvent | TelegramUnsupported
             reason = "message_edit" if human else "sender_kind"
         return TelegramUnsupportedEvent(update_id, reason, envelope)
     if reason is not None:
-        return TelegramUnsupportedEvent(update_id, reason, envelope)
+        # Never salvage a downloadable body from an unsupported event. A
+        # known attachment from a human may still warrant a host explanation.
+        attachment = (
+            reason in {"content_type", "unknown_fields"}
+            and user is not None and not user.is_bot
+            and not any(raw_message.get(k) for k in (
+                "sender_chat", "business_connection_id", "sender_business_bot",
+                "direct_messages_topic", "is_automatic_forward", "is_from_offline",
+            ))
+            and any(raw_message.get(k) is not None for k in (
+                "animation", "audio", "document", "live_photo", "paid_media", "photo",
+                "sticker", "video", "video_note", "voice",
+            ))
+        )
+        return TelegramUnsupportedEvent(update_id, reason, envelope, attachment)
     media = _telegram_media(message)
     if (not text or raw_message.get("text") is None) and not media:
         raise _adapter_error("invalid_request", "Telegram message content is absent")
@@ -504,6 +523,27 @@ def normalize_update(payload: JsonObject) -> TelegramEvent | TelegramUnsupported
         update_id=update_id,
         envelope=envelope,
         media=media,
+    )
+
+
+def attachment_source(event: TelegramEvent | TelegramUnsupportedEvent) -> AttachmentSource:
+    """Retain a bounded file id for pending fetch, never an authorized URL."""
+    if isinstance(event, TelegramUnsupportedEvent):
+        if not event.unsupported_attachment:
+            raise ValueError("not a Telegram attachment event")
+        facts = event.facts
+        parts = (AttachmentPart("0", fetch_supported=False),)
+    else:
+        facts = event.envelope
+        parts = tuple(
+            AttachmentPart(str(ref.part_index), ref.claimed_mime_type, ref.claimed_size_bytes,
+                           source_fingerprint=hashlib.sha256(ref.provider_ref.encode()).hexdigest(),
+                           fetch_id=ref.provider_ref, filename=ref.filename)
+            for ref in event.media
+        )
+    return AttachmentSource(
+        "telegram", str(event.update_id), facts["sender_id"], facts["recipient_or_chat_id"],
+        facts["thread_id"], facts["text"], parts, facts["group_id"],
     )
 
 
@@ -588,8 +628,8 @@ async def fetch_media(
     except passthrough_errors:
         raise
     except TelegramMediaTooLarge:
-        failure = _adapter_error(
-            "invalid_request", "Telegram media exceeds the configured byte limit"
+        failure = TelegramAdapterError(
+            "invalid_request", "Telegram media exceeds the configured byte limit", limit_bytes=max_bytes
         )
     except Exception:
         failure = _adapter_error("provider_error", "Telegram media fetch failed", retryable=True)

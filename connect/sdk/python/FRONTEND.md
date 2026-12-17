@@ -567,3 +567,64 @@ receipts for all failed parts, can create the next occurrence.
 This extraction is implemented and locally tested. It does not establish live
 provider delivery, publication, installation, native C1 availability or completion
 of the Toolkit's full end-state requirements.
+
+## Attachment intake and notices
+
+A host can explain a refused attachment even if no agent runs. Use the
+`attachments` operations on the existing `SQLiteChannelInbox`. Do this after
+provider verification and sender admission, before committing the source
+cursor. Keep the ordinary text and legacy image paths for messages without
+file intake.
+
+For Telegram use `telegram_adapter.attachment_source(event)` after
+`normalize_update`. For Slack use `slack.attachment_source(event)` on a verified
+media event. Slack media remains unsupported as ordinary text. Edits, bot
+messages and unsupported routes do not become eligible through this API.
+Bind the host's `InboxSourceProvenance` to the verified sender, provider
+account, channel and exact `source.partition`. The host decides which sender
+can reply, how captions are handled, and whether the work requires every part.
+
+The example uses a host-supplied policy for each part. With a private upload
+service, pass its existing signed-in destination as `PartPolicy.upload_url`.
+Only set `smaller_allowed` or `text_allowed` when those alternatives are
+really available. Otherwise the notice includes the observed reason and any
+known limit, without promising another route.
+
+```python
+from meerkat_toolkit.frontend.attachments import PartPolicy
+
+policies = {
+    part.part_id: PartPolicy(
+        allowed=host.permits_file(part),
+        transport_limit=host.channel_download_limit,
+        text_allowed=host.accepts_text_summaries,
+    )
+    for part in source.parts
+}
+receipt = inbox.attachments.admit(
+    source, provenance, policies=policies,
+    reply_sender=host.authorized_reply_sender,  # None records a refused route
+    keep_caption=host.permits_caption,
+    require_all=host.requires_exact_set,
+)
+if receipt.notice is not None:
+    status = await inbox.attachments.deliver_notice(receipt.key, egress)
+```
+
+A pending fetch or authenticated upload delays publication. A committed
+revision makes a part available to authorized readers.
+Independent accepted siblings survive rejection or failure of another part.
+An exact set stays undispatched if any part is missing. Only an accepted
+inbox row enters ordinary dispatch. The host checks current file permissions
+before using a reference. No attachment ID grants access.
+
+After each transition, hand any notice to the same durable `ProactiveEgress`
+owner with enforced authorization and support for the exact thread.
+The authorization callback must recheck the audience and any upload offer
+at each attempt. A terminal denial uses `EgressAuthorizationRefusal`.
+`receipt.notice_refused` identifies an absent reply route. With a route,
+`status.delivery_state` reports the provider outcome independently of
+attachment acceptance. On restart, inspect `inbox.attachments.outstanding()`
+for pending transfers and unsubmitted notices. Recover submitted deliveries
+through egress. Retain the original provider account and host binding across
+replay. Do not resend a notice whose outcome is unknown.

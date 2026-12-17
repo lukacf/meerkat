@@ -147,6 +147,8 @@ class EgressStatus:
             return "queued"
         if self.part_states and all(state == "sent" for state in self.part_states):
             return "provider_accepted"
+        if "refused" in self.part_states:
+            return "refused"
         if "cancelled" in self.part_states:
             return "cancelled"
         return "failed"
@@ -1283,6 +1285,11 @@ class ProactiveEgress:
         if self.sender_authority is not None:
             return self.sender_authority.has_sender(sender_id)
         return sender_id in self.senders
+
+    @property
+    def authorization_enforced(self) -> bool:
+        """Whether this owner requires a current host decision for each attempt."""
+        return self._authorization_mode == "enforced"
 
     async def _dispatch_sender(
         self,

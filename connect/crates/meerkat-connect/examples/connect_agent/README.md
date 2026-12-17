@@ -39,6 +39,14 @@ This checks acquisition from reviewed recipes. The model can ask for
 both at once or acquire one at a time. No external Slack account,
 public connector search or Microsoft subscription is involved.
 
+For a second fresh session, add `--reopen-model "$SECOND_MODEL"` to
+the same command. Both models must be available in the supplied
+configuration. The check saves the library digest, closes the first
+session and removes the recipes and mirror. The next model has to
+request both tools again. The check reviews each retained archive
+digest and public settings before approving a fresh launch and
+inspecting the new workbook.
+
 ## Try the workbook exercise
 
 Use a trusted local Linux or macOS terminal, Python 3 and Node 22.2 or
@@ -95,10 +103,36 @@ your shell. Run from the same workspace.
 
 Omit the `--recipe` pairs. Ask the agent to find the missing service.
 It can submit a proposal with a public HTTPS citation and a raw operation.
-For optional external research, enable web search for your provider in
-the trusted model configuration and pass `--web-search`. This uses Core's
-native search path. Use this only for conversations you can disclose to
-the search provider. A model's account of a release is unverified.
+External search is off by default. Pick one route for a public task.
+Both can disclose model-selected queries to a third party. Keep private
+work, channel names and credentials out of these sessions.
+
+* `--web-search` uses Core's search with a compatible provider configuration.
+  Some gateways accept the option without supplying search results.
+* `--exa-search` lets the agent explicitly request [Exa MCP](https://exa.ai/mcp)
+  research on a catalog miss. The standalone host permits up to eight
+  search attempts per session, using only `web_search_exa` and no account.
+  It sends the model's search terms and research instructions. The model
+  receives selected, untrusted excerpts from up to five results per search.
+  No retrieved URL is opened by Connect.
+
+For a live check with an empty catalog and no Slack account, run
+
+```sh
+sample=connect/crates/meerkat-connect/examples/connect_agent
+python3 -B "$sample/live_discovery.py" /absolute/path/to/meerkat-connect \
+  --config "$MODEL_CONFIG" --model "$MODEL"
+```
+
+The check asks for a way to read Slack channel history without giving
+the agent a URL or operation. It requires a host-recorded proposal, a
+retrieved Slack documentation link and a matching tool name in the
+search results. It can fail when results or model decisions change.
+At proposal time the terminal distinguishes a name found in a result
+for the cited source from one seen elsewhere. Later searches leave
+that record unchanged. A match only establishes that text appeared in an
+excerpt. Check the live service schema and read scope independently.
+Neither search nor a proposal installs software or grants access.
 
 ### Add a hosted read during the conversation
 

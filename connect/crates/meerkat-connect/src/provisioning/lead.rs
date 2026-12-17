@@ -13,7 +13,9 @@ pub(super) fn https(source: &str) -> Option<Url> {
     .then_some(url)
 }
 
-pub(super) fn citation(source: &str) -> bool {
+/// Check the spelling of a public HTTPS citation. This establishes neither
+/// publisher identity nor support for an operation.
+pub fn citation(source: &str) -> bool {
     https(source).is_some_and(|url| {
         // Reject ambiguous spellings the URL parser would silently rewrite.
         url.as_str() == source

@@ -17,7 +17,12 @@ The two-fixture walkthrough requires no external service accounts.
 Use the [live workbook check](examples/connect_agent/README.md#check-a-real-model)
 to verify the agent can discover both tools and produce the expected cells
 from fresh input on the configured provider. Record which provider and
-model handled the call. Treat scripted model runs as protocol checks.
+model handled the call. Add `--reopen-model "$SECOND_MODEL"` to exercise
+new requests against retained installations after closing the first session.
+The [live discovery check](examples/connect_agent/README.md#start-with-an-empty-catalog)
+separately starts with no recipes or supplied citation. It sends public
+searches to Exa through the standalone host's opt-in `--exa-search` route.
+Treat scripted model runs as protocol checks.
 
 ## Check the protocol offline
 
@@ -159,10 +164,14 @@ worker, call `ReviewedBundle::reopen_receipt` with those bytes, the trusted
 digest, the installation root and the trusted Node path. A fresh session
 still needs its own grant. The [terminal host](examples/connect_agent/README.md#keep-installed-tools-for-another-session)
 also handles entry locking, library selection and incomplete shutdown.
-Exercise it with the built example and a local scripted model.
+Exercise it with two real model sessions on the configured provider.
+Both models can be the same. The operator harness approves only the local
+fixtures it prepared for this exercise.
 
 ```sh
-python3 -B connect/crates/meerkat-connect/examples/connect_agent/retained_acceptance.py /absolute/path/to/meerkat-connect
+python3 -B connect/crates/meerkat-connect/examples/connect_agent/live_workbook.py \
+  /absolute/path/to/meerkat-connect --config "$MODEL_CONFIG" \
+  --model "$MODEL" --reopen-model "$SECOND_MODEL"
 ```
 
 This local path supports one explicitly mapped operation per

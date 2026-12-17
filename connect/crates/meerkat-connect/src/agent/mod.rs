@@ -1,4 +1,5 @@
 //! The standalone terminal runs a single agent in a fresh session.
+mod exa;
 mod grants;
 mod host;
 mod inbox;

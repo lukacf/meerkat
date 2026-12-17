@@ -129,3 +129,30 @@ fn stdio_rejects_mutation_notifications_and_duplicate_decoded_keys() {
     }
     assert!(!String::from_utf8_lossy(&output.stderr).contains("private-frame-canary"));
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn agent_search_routes_are_mutually_exclusive() {
+    let output = Command::new(env!("CARGO_BIN_EXE_meerkat-connect"))
+        .args([
+            "agent",
+            "--config",
+            "absent.toml",
+            "--model",
+            "unused",
+            "--web-search",
+            "--exa-search",
+        ])
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        error.contains("cannot be used with")
+            && error.contains("--exa-search")
+            && error.contains("--web-search"),
+        "{error}"
+    );
+}

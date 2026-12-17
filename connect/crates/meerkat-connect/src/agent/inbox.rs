@@ -1,23 +1,45 @@
 //! Untrusted suggestions live only for the lifetime of this agent session.
 
+use super::exa::Exa;
 use async_trait::async_trait;
 use meerkat_connect::provisioning::proposal::{Proposal, ProposalError, ProposalSink};
 use meerkat_core::{RunId, SessionId};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 const CAPACITY: usize = 32;
 
+struct Entry {
+    run: RunId,
+    call: String,
+    proposal: Proposal,
+    observation: Option<String>,
+}
+
 pub(super) struct Inbox {
     session: SessionId,
-    entries: Mutex<Vec<(RunId, String, Proposal)>>,
+    search: Option<Arc<Exa>>,
+    entries: Mutex<Vec<Entry>>,
 }
 
 impl Inbox {
-    pub(super) fn new(id: SessionId) -> Self {
+    pub(super) fn new(id: SessionId, search: Option<Arc<Exa>>) -> Self {
         Self {
             session: id,
+            search,
             entries: Mutex::new(Vec::new()),
         }
+    }
+
+    pub(super) fn observation(&self, index: usize) -> super::Result<Option<String>> {
+        let entries = self
+            .entries
+            .lock()
+            .map_err(|_| "Proposal inbox unavailable")?;
+        Ok(entries
+            .get(index)
+            .ok_or("Unknown suggestion")?
+            .observation
+            .clone())
     }
 
     pub(super) fn proposals(&self) -> super::Result<Vec<Proposal>> {
@@ -25,7 +47,7 @@ impl Inbox {
             .entries
             .lock()
             .map_err(|_| "Proposal inbox unavailable")?;
-        Ok(entries.iter().map(|(_, _, p)| p.clone()).collect())
+        Ok(entries.iter().map(|e| e.proposal.clone()).collect())
     }
 }
 
@@ -46,9 +68,8 @@ impl ProposalSink for Inbox {
             .lock()
             .map_err(|_| ProposalError::OutcomeUnknown)?;
         // A replay can still confirm receipt when the inbox is full.
-        if let Some((_, _, existing)) = entries.iter().find(|(r, id, _)| r == run && id == call_id)
-        {
-            return if existing == &proposal {
+        if let Some(existing) = entries.iter().find(|e| &e.run == run && e.call == call_id) {
+            return if existing.proposal == proposal {
                 Ok(())
             } else {
                 Err(ProposalError::Refused)
@@ -57,7 +78,19 @@ impl ProposalSink for Inbox {
         if entries.len() >= CAPACITY {
             return Err(ProposalError::Refused);
         }
-        entries.push((run.clone(), call_id.to_owned(), proposal));
+        // Later searches and replays must not change the original evidence.
+        let observation = self
+            .search
+            .as_ref()
+            .map(|s| s.observation(&proposal.source, &proposal.operation))
+            .transpose()
+            .map_err(|_| ProposalError::Refused)?;
+        entries.push(Entry {
+            run: run.clone(),
+            call: call_id.to_owned(),
+            proposal,
+            observation,
+        });
         Ok(())
     }
 }
@@ -80,7 +113,7 @@ mod tests {
     #[tokio::test]
     async fn only_identical_replays_within_the_session_succeed() {
         let session = SessionId::new();
-        let inbox = Inbox::new(session.clone());
+        let inbox = Inbox::new(session.clone(), None);
         let run = RunId::new();
         let read = proposal("read");
         let list = proposal("list");
@@ -114,7 +147,7 @@ mod tests {
     #[tokio::test]
     async fn capacity_refuses_new_calls_without_evicting_existing_receipts() {
         let session = SessionId::new();
-        let inbox = Inbox::new(session.clone());
+        let inbox = Inbox::new(session.clone(), None);
         let run = RunId::new();
         for i in 0..32 {
             inbox
@@ -138,7 +171,7 @@ mod tests {
     #[tokio::test]
     async fn poisoned_inbox_refuses_reads_and_writes() {
         let session = SessionId::new();
-        let inbox = Inbox::new(session.clone());
+        let inbox = Inbox::new(session.clone(), None);
         let _ = std::panic::catch_unwind(|| {
             let _guard = inbox.entries.lock().unwrap();
             panic!("interrupt submission");

@@ -87,22 +87,7 @@ impl McpbInstallPlan {
         let config: BTreeMap<String, String> =
             serde_json::from_value(strict_mcpb_json(configuration)?)
                 .map_err(|_| invalid("configuration must contain explicit nonsecret strings"))?;
-        if config.len() > 64 {
-            return Err(invalid(
-                "configuration must explicitly supply every declared field",
-            ));
-        }
-        for (name, value) in &config {
-            if !name
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-            {
-                return Err(invalid("unsupported MCPB configuration field"));
-            }
-            if value.len() > 4096 || value.contains('$') || value.chars().any(char::is_control) {
-                return Err(invalid("unsupported MCPB configuration value"));
-            }
-        }
+        validate_public_config(&config)?;
         Ok(config)
     }
 
@@ -152,8 +137,106 @@ impl McpbInstallPlan {
         if manifest.name != package.identity.name.as_str()
             || manifest.version != package.identity.version.as_str()
             || manifest.version != local.component.version.as_str()
-            || manifest.server.runtime != McpbRuntime::Node
             || manifest.server.entry_point != entrypoint.executable
+        {
+            return Err(invalid(
+                "unsupported or inconsistent MCPB launch declaration",
+            ));
+        }
+        let (minimum_node_version, arguments) = imported.node_launch(&config)?;
+        prepared
+            .read(&entrypoint.executable, 64 * 1024 * 1024)
+            .map_err(|_| invalid("selected script is not verified"))?;
+        if arguments != entrypoint.arguments {
+            return Err(invalid("MCPB arguments differ from selected literal argv"));
+        }
+        Ok(Self {
+            schema_version: 1,
+            package: package.identity.clone(),
+            package_content_digest: selected.manifest().package_content_digest.clone(),
+            manifest_digest: selected.digest().clone(),
+            component: component.clone(),
+            artifact_digest: content_digest.clone(),
+            mcpb_manifest_digest: imported.source_digest().clone(),
+            configuration_digest,
+            prepared_evidence_digest: evidence.digest().clone(),
+            entrypoint: entrypoint.clone(),
+            mcp_name: local.portable.name.clone(),
+            minimum_node_version,
+        })
+    }
+
+    pub fn check_node_version(&self, version: &str) -> Result<(), ValidationError> {
+        let actual = node_version(
+            version
+                .strip_prefix('v')
+                .ok_or_else(|| invalid("invalid Node version"))?,
+        )?;
+        if actual < self.minimum_node_version {
+            return Err(invalid("Node version is below selected requirement"));
+        }
+        Ok(())
+    }
+}
+
+const MAX_FIELDS: usize = 64;
+
+fn validate_public_config(config: &BTreeMap<String, String>) -> Result<(), ValidationError> {
+    if config.len() > MAX_FIELDS {
+        return Err(invalid(
+            "configuration must explicitly supply every declared field",
+        ));
+    }
+    for (name, value) in config {
+        if !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+        {
+            return Err(invalid("unsupported MCPB configuration field"));
+        }
+        if value.len() > 4096 || value.contains('$') || value.chars().any(char::is_control) {
+            return Err(invalid("unsupported MCPB configuration value"));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "local-artifacts",
+    any(target_os = "linux", target_os = "macos")
+))]
+impl ImportedMcpbManifest {
+    /// Check an untrusted Node declaration before requesting any public inputs.
+    /// Returns the minimum Node version. Archive contents, publisher identity
+    /// and actual runtime suitability still require separate verification.
+    pub fn node_profile(&self) -> Result<[u32; 3], ValidationError> {
+        // Empty placeholders check every substitution against declared names.
+        // Cap allocations even when an oversized declaration will be rejected.
+        let placeholders = self
+            .manifest()
+            .user_config
+            .keys()
+            .take(MAX_FIELDS + 1)
+            .map(|key| (key.clone(), String::new()))
+            .collect();
+        self.node_launch(&placeholders).map(|(version, _)| version)
+    }
+
+    /// Validate the profile and expand literal arguments after the script.
+    /// Supply all public strings explicitly. Manifest defaults are ignored.
+    pub fn node_arguments(
+        &self,
+        config: &BTreeMap<String, String>,
+    ) -> Result<Vec<String>, ValidationError> {
+        self.node_launch(config).map(|(_, arguments)| arguments)
+    }
+
+    fn node_launch(
+        &self,
+        config: &BTreeMap<String, String>,
+    ) -> Result<([u32; 3], Vec<String>), ValidationError> {
+        let manifest = self.manifest();
+        if manifest.server.runtime != McpbRuntime::Node
             || manifest.server.mcp_config.command != "node"
             || !manifest.server.metadata.is_empty()
             || !manifest.server.mcp_config.metadata.is_empty()
@@ -186,10 +269,8 @@ impl McpbInstallPlan {
         {
             return Err(invalid("unsupported MCPB metadata"));
         }
-        safe_script(&entrypoint.executable)?;
-        prepared
-            .read(&entrypoint.executable, 64 * 1024 * 1024)
-            .map_err(|_| invalid("selected script is not verified"))?;
+        safe_script(&manifest.server.entry_point)?;
+        validate_public_config(config)?;
         if config.keys().ne(manifest.user_config.keys()) {
             return Err(invalid(
                 "configuration must explicitly supply every declared field",
@@ -213,7 +294,7 @@ impl McpbInstallPlan {
         let args = &manifest.server.mcp_config.args;
         if args.is_empty()
             || args.len() > 129
-            || args[0] != format!("${{__dirname}}/{}", entrypoint.executable)
+            || args[0] != format!("${{__dirname}}/{}", manifest.server.entry_point)
         {
             return Err(invalid(
                 "MCPB script argument differs from selected entrypoint",
@@ -221,11 +302,8 @@ impl McpbInstallPlan {
         }
         let arguments = args[1..]
             .iter()
-            .map(|arg| substitute(arg, &config))
+            .map(|arg| substitute(arg, config))
             .collect::<Result<Vec<_>, _>>()?;
-        if arguments != entrypoint.arguments {
-            return Err(invalid("MCPB arguments differ from selected literal argv"));
-        }
         let compatibility = &manifest.compatibility;
         if compatibility.len() != 2
             || !compatibility.contains_key("platforms")
@@ -258,33 +336,7 @@ impl McpbInstallPlan {
             .filter(|_| runtimes.len() == 1)
             .and_then(|value| value.strip_prefix(">="))
             .ok_or_else(|| invalid("only one explicit minimum Node version is supported"))?;
-        let minimum_node_version = node_version(range)?;
-        Ok(Self {
-            schema_version: 1,
-            package: package.identity.clone(),
-            package_content_digest: selected.manifest().package_content_digest.clone(),
-            manifest_digest: selected.digest().clone(),
-            component: component.clone(),
-            artifact_digest: content_digest.clone(),
-            mcpb_manifest_digest: imported.source_digest().clone(),
-            configuration_digest,
-            prepared_evidence_digest: evidence.digest().clone(),
-            entrypoint: entrypoint.clone(),
-            mcp_name: local.portable.name.clone(),
-            minimum_node_version,
-        })
-    }
-
-    pub fn check_node_version(&self, version: &str) -> Result<(), ValidationError> {
-        let actual = node_version(
-            version
-                .strip_prefix('v')
-                .ok_or_else(|| invalid("invalid Node version"))?,
-        )?;
-        if actual < self.minimum_node_version {
-            return Err(invalid("Node version is below selected requirement"));
-        }
-        Ok(())
+        Ok((node_version(range)?, arguments))
     }
 }
 
@@ -436,4 +488,74 @@ pub fn strict_mcpb_json(bytes: &[u8]) -> Result<Value, ValidationError> {
 
 fn invalid(message: &str) -> ValidationError {
     ValidationError::new("mcpb_install", message)
+}
+
+#[cfg(all(
+    test,
+    feature = "local-artifacts",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn declaration() -> Value {
+        json!({
+            "manifest_version":"0.3", "name":"notes", "version":"1.0.0",
+            "description":"Local notes", "author":{"name":"Example"},
+            "server":{"type":"node","entry_point":"dist/index.js",
+                "mcp_config":{"command":"node",
+                    "args":["${__dirname}/dist/index.js", "--tag=${user_config.tag}"]}},
+            "compatibility":{"platforms":["linux","darwin"], "runtimes":{"node":">=22.2.0"}},
+            "user_config":{"tag":{"title":"Tag","type":"string"}}
+        })
+    }
+
+    fn import(value: &Value) -> ImportedMcpbManifest {
+        ImportedMcpbManifest::parse(&serde_json::to_vec(value).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn preview_expands_only_explicit_public_arguments() {
+        let mut value = declaration();
+        value["user_config"]["tag"]["default"] = json!("ignored");
+        let preview = import(&value);
+        assert_eq!(preview.node_profile().unwrap(), [22, 2, 0]);
+        assert!(preview.node_arguments(&BTreeMap::new()).is_err());
+        let args =
+            |tag: &str| preview.node_arguments(&BTreeMap::from([("tag".into(), tag.into())]));
+        assert_eq!(args("two words").unwrap(), ["--tag=two words"]);
+        assert!(args("${env.TAG}").is_err());
+        assert!(args("a\nb").is_err());
+        assert!(args(&"x".repeat(4097)).is_err());
+        value["server"]["mcp_config"]["args"][1] = json!("x${user_config.tag}${user_config.tag}");
+        let config = BTreeMap::from([("tag".into(), "x".repeat(4096))]);
+        assert!(import(&value).node_arguments(&config).is_err());
+    }
+
+    #[test]
+    fn preview_rejects_unsupported_declarations_before_requesting_input() {
+        for (pointer, bad_value) in [
+            ("/server/mcp_config/args/0", json!("index.js")),
+            ("/server/mcp_config/args/1", json!("${user_config.unknown}")),
+            ("/server/mcp_config/args/1", json!("${env.TAG}")),
+            ("/server/mcp_config/command", json!("other")),
+            ("/compatibility/platforms", json!(["win32"])),
+            ("/compatibility/runtimes/node", json!("latest")),
+            ("/user_config/tag/type", json!("directory")),
+        ] {
+            let mut value = declaration();
+            *value.pointer_mut(pointer).unwrap() = bad_value;
+            assert!(import(&value).node_profile().is_err(), "{pointer}");
+        }
+        let mut value = declaration();
+        value["user_config"]["tag"]["sensitive"] = json!(true);
+        let manifest = import(&value);
+        assert!(manifest.node_profile().is_err());
+        assert!(
+            manifest
+                .node_arguments(&BTreeMap::from([("tag".into(), String::new())]))
+                .is_err()
+        );
+    }
 }

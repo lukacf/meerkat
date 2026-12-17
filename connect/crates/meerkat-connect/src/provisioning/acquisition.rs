@@ -1,6 +1,8 @@
 //! Turn host-reviewed software into a verified local installation. The host
 //! keeps the review, directory, runtime and evidence. Core owns tool access.
 
+pub mod preview;
+
 use super::{
     Connector, ContentDigest,
     download::{self, DownloadError},
@@ -108,7 +110,7 @@ impl ReviewedBundle {
         proposal: &Proposal,
     ) -> Result<Self, AcquisitionError> {
         let value = pinned_object(bytes, expected)?;
-        if !value["recipe"].is_object() || !value["proposal"].is_object() {
+        if !value["recipe"].is_object() || !proposal::object_shape(&value["proposal"]) {
             return Err(AcquisitionError::Document);
         }
         let selected: Selection =
@@ -123,7 +125,12 @@ impl ReviewedBundle {
         if let Some(proposal) = proposal
             && (!proposal::valid(proposal)
                 || recipe.source != proposal.source
-                || recipe.operation.as_str() != proposal.operation)
+                || recipe.operation.as_str() != proposal.operation
+                || proposal.bundle.as_ref().is_some_and(|lead| {
+                    recipe.archive_url != lead.archive_url
+                        || recipe.archive_digest != lead.archive_sha256
+                        || preview::schema_digest(lead).as_ref() != Some(&recipe.schema_digest)
+                }))
         {
             return Err(AcquisitionError::Proposal);
         }
@@ -271,6 +278,7 @@ mod tests {
 
     fn selection(archive_url: String, archive_digest: ContentDigest) -> Selection {
         let proposal = Proposal {
+            bundle: None,
             need: "Slack".into(),
             provider: "Fixture".into(),
             source: "https://example.org".into(),

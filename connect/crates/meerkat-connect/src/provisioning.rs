@@ -40,6 +40,15 @@ pub use toolkit_package::{ContentDigest, DeclaredEffect, Id};
 const FIND: &str = "find_connector";
 const REQUEST: &str = "request_connector";
 
+fn argument_limit(name: &str) -> usize {
+    match name {
+        // Allow room for the JSON-encoded input schema of one suggested tool.
+        #[cfg(feature = "connector-research")]
+        proposal::NAME => 32 * 1024,
+        _ => 4096,
+    }
+}
+
 /// A trusted host's public description of one provisionable operation.
 /// `manifest` pins the complete validated activation, including the package,
 /// software, policy and configuration digests. A package's self-declared
@@ -348,7 +357,7 @@ impl AgentToolDispatcher for ConnectorTools {
         if context.origin_session_id() != Some(&self.session)
             || call.id.trim().is_empty()
             || call.id.len() > 512
-            || call.args.get().len() > 4096
+            || call.args.get().len() > argument_limit(call.name)
             || !call.args.get().trim_start().starts_with('{')
         {
             return Err(denied());

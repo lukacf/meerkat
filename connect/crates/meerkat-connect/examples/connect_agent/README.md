@@ -65,24 +65,59 @@ the trusted model configuration and pass `--web-search`. This uses Core's
 native search path. Use this only for conversations you can disclose to
 the search provider. A model's account of a release is unverified.
 
-Review the proposal, upstream publisher, license, distribution, required
-permissions and maintenance status. Inspect the actual code. Prepare
-a separate [host recipe](../../src/provisioning/recipe.rs) including
-the matching citation and operation, exact archive and input schema
-digests, public settings and the effect of **all** allowed arguments.
-Keep the reviewed file and its digest under independent host control.
+### Prepare a suggested release
 
-- `/install N` pairs the numbered suggestion with your recipe. Enter
-  its path and the SHA-256 of the original file at the dedicated prompts.
-  Review the operation, then confirm installation. A mismatched proposal
-  or changed recipe cannot publish a candidate.
-- With `--mirror DIR`, supply `DIR/<archive-sha256>.mcpb`. There is no
-  network fallback. Without a mirror, Connect downloads only from the
-  reviewed HTTPS archive URL. The demo URLs are placeholders.
-- Ask the same agent to search again and request the new candidate.
-  Use `/review N` with the **candidate** number to decide access and
-  process launch. You can decline at either prompt. Agent responses
-  and proposal text are displayed as data and never parsed as commands.
+For a self-contained Node MCPB the agent can include a public archive URL,
+the published SHA-256 and the exact input schema of one operation. A
+complete proposal has a **/prepare** action. You can review and use it in
+the current session without writing a recipe file.
+
+1. Check the release URL and publisher independently. Review the code,
+   its license, dependencies, permissions and maintenance status. Verify
+   that this exact archive needs no connected account. Type `/prepare N`
+   using the suggestion number. Enter a SHA-256 you verified independently.
+   Never use the model as the source of the pin.
+2. Entering that digest authorizes one inspection. With `--mirror DIR`,
+   Connect opens `DIR/<archive-sha256>.mcpb` with no network fallback.
+   Otherwise it downloads the matching archive directly over HTTPS.
+   Connect checks the archive and inspects the Node manifest without
+   extracting or running code. The publisher and license in the bundle
+   are claims. Enter the verified publisher ID and license yourself.
+3. Supply only public settings. Check the operation's entire input schema
+   and classify the effect across **all** arguments as `read` or `write`.
+   Stop here if neither describes it accurately. Check the expanded
+   arguments, description, tool name, duration, settings and digests.
+   The host checks the schema against the running server at attachment.
+   That check cannot prove what the code will do when executed.
+4. Type the displayed `accept NAME` to make the candidate discoverable.
+   Enter alone cancels. On your last proposal, `accept NAME and continue`
+   sends a model turn asking the agent to find and request the newly
+   available tools. For example, accept Slack first, then type
+   `accept excel and continue`. This can incur charges and use existing
+   tools. You can also wait and send the next prompt yourself.
+5. Use `/review N` with the **candidate** number for each open request.
+   Stage the exact inspected archive and separately approve process launch
+   as in the workbook exercise. The operator checks the archive digest
+   again at installation. The original proposal supplies no access.
+   Use `--continue-after-approval` to resume the task after the last launch.
+
+To exercise this path without an external provider, run the following with
+the built example. It drives a real terminal with a scripted model, starts
+with an empty catalog and no recipes, and checks the resulting workbook.
+
+```sh
+python3 -B "$sample/prepare_acceptance.py" /absolute/path/to/connect_agent
+```
+
+### When the release evidence is incomplete
+
+Ask the agent to keep its suggestion as a citation if the publisher hasn't
+provided the exact archive or schema. You can use `/install N` with a
+separately reviewed [host recipe](../../src/provisioning/recipe.rs). Enter
+its path and SHA-256. The citation and operation must match the suggestion.
+For suggestions that include a bundle, the archive URL, digest and canonical
+schema must also match. Review the operation, confirm staging and ask the
+agent to discover the new candidate. Review access and launch separately.
 
 ## Limits
 

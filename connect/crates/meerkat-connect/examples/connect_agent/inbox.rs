@@ -68,6 +68,7 @@ mod tests {
 
     fn proposal(operation: &str) -> Proposal {
         Proposal {
+            bundle: None,
             need: "Issue tracking".into(),
             provider: "Example".into(),
             source: "https://example.org/releases".into(),

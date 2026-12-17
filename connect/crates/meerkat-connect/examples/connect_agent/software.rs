@@ -15,6 +15,8 @@ pub(super) struct Software {
     pub offer: Connector,
     pub archive_digest: ContentDigest,
     bundle: ReviewedBundle,
+    // Hold the inspected descriptor, never an archive path supplied by the agent.
+    inspected: Option<File>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -81,6 +83,19 @@ impl Software {
         Ok(Self::new(bundle))
     }
 
+    pub(super) fn accepted(
+        bytes: &[u8],
+        pin: &ContentDigest,
+        proposal: &Proposal,
+        archive: File,
+    ) -> super::Result<Self> {
+        let bundle =
+            ReviewedBundle::from_review(bytes, pin, proposal).map_err(SoftwareError::from)?;
+        let mut selected = Self::new(bundle);
+        selected.inspected = Some(archive);
+        Ok(selected)
+    }
+
     fn read(path: &Path, pin: &str) -> super::Result<(Vec<u8>, ContentDigest)> {
         let expected = ContentDigest::parse(pin).map_err(|_| SoftwareError::Pin)?;
         let mut bytes = Vec::new();
@@ -98,6 +113,7 @@ impl Software {
             offer: bundle.offer().clone(),
             archive_digest: bundle.archive_digest().clone(),
             bundle,
+            inspected: None,
         }
     }
 
@@ -115,6 +131,16 @@ impl Software {
             return Err(SoftwareError::Root.into());
         }
         let bundle = self.bundle.clone();
+        if let Some(file) = &self.inspected {
+            let archive = file.try_clone().map_err(|_| SoftwareError::Archive)?;
+            let (root, node) = (root.to_owned(), node.to_owned());
+            return Ok(
+                tokio::task::spawn_blocking(move || bundle.stage(archive, &root, &node))
+                    .await
+                    .map_err(|_| SoftwareError::Unconfirmed)?
+                    .map_err(SoftwareError::from)?,
+            );
+        }
         let Some(mirror) = mirror else {
             return Ok(bundle
                 .install(root, node)
@@ -145,6 +171,7 @@ mod tests {
 
     fn inputs() -> (Recipe, Proposal) {
         let proposal = Proposal {
+            bundle: None,
             need: "Reports".into(),
             provider: "Example".into(),
             source: "https://example.org/reports".into(),

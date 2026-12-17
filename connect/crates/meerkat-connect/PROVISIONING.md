@@ -9,7 +9,8 @@ leaving the conversation.
 
 The [interactive host](examples/connect_agent/README.md) starts one agent
 with an empty MCP router. Bring reviewed recipes for on-demand installation
-or supply a new recipe after the agent proposes a provider. The host uses
+or [review a release](examples/connect_agent/README.md#prepare-a-suggested-release)
+from the agent's research without writing a recipe. The host uses
 Core's model factory, native decisions, grant checks and live router.
 The two-fixture walkthrough requires no external service accounts.
 
@@ -45,6 +46,39 @@ installation, tries to attach before access is granted, then issues the
 native approval. The original agent reads the channel through its new
 tool. A separate loopback TLS test exercises the handoff from a pinned
 HTTPS download into staging. These tests need no public network access.
+
+The [empty-catalog terminal exercise](examples/connect_agent/prepare_acceptance.py)
+uses two complete bundle leads. It rejects a mismatched pin, cancels a
+software review, checks that the catalog stays empty and then accepts both
+selections. It modifies an archive after review and verifies that installation
+stops before any grant or launch. With the original bytes restored it
+removes the mirror names, stages from the held files and checks the XLSX.
+
+## From research to a reviewable release
+
+A host with `remote-mcpb` can use
+[`acquisition::preview`](src/provisioning/acquisition/preview.rs) when a
+proposal has a `bundle`. The agent supplies only untrusted evidence for
+one release and one operation. Keep a missing lead absent when constructing
+a Rust `Proposal` by setting `bundle: None`. The wire field is optional.
+
+- Verify the proposed URL and release independently. Pass the original
+  proposal and a trusted archive digest to `Release::checked`. Call
+  `fetch` only if the host authorizes this network request, or open a
+  local mirror. Never follow the citation as an installation command.
+- On a blocking worker call `inspect` with the file. Inspect the inventory,
+  manifest, public settings and platform requirements. The same Toolkit
+  launch rules apply during preview and staging. Review the actual software
+  and the proposed operation's behavior independently.
+- Call `Preview::draft` with the host's verified publisher and license,
+  public configuration, effect, tool alias and requested duration. Review
+  the complete selection and keep its bytes and digest together under host
+  control. No process, grant or catalog entry results from creating a draft.
+- Only after software acceptance, use `ReviewedBundle::from_review` with
+  that digest, those bytes and the original proposal. Publish the offer
+  under the normal session catalog. Keep the file for later `stage` or use
+  `install` for a separate verified download. Access still goes through
+  Core. A changed schema at attachment stops the host before another turn.
 
 ## Embed it
 

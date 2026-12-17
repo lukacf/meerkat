@@ -21,6 +21,8 @@ import time
 from typing import Any
 import unicodedata
 
+from .attachments import AttachmentIngress
+
 _MEDIA_RETRY_DELAYS_MS = (60_000, 300_000)
 _DISPATCH_RETRY_DELAYS_MS = (60_000, 300_000)
 _TRANSCRIPTION_RETRY_DELAYS_MS = (60_000, 300_000)
@@ -319,10 +321,31 @@ class SQLiteChannelInbox:
                 )
                 """
             )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS channel_attachments (
+                    event_key TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    provenance TEXT NOT NULL,
+                    require_all INTEGER NOT NULL,
+                    reply_sender TEXT,
+                    parts TEXT,
+                    policies TEXT,
+                    notice TEXT,
+                    output_id TEXT,
+                    handoff_started INTEGER NOT NULL DEFAULT 0,
+                    finalized INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
             connection.commit()
         if created:
             _fsync_file(self.path)
             _fsync_directory(self.path.parent)
+
+    @property
+    def attachments(self) -> AttachmentIngress:
+        return AttachmentIngress(self)
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:

@@ -800,6 +800,10 @@ pub(crate) fn test_install_peer_comms_handle(
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 impl CoreCommsRuntime for CommsRuntime {
+    fn set_peer_file_access(&self, access: Arc<dyn meerkat_core::comms::PeerFileAccess>) {
+        self.router.set_peer_file_access(access);
+    }
+
     fn set_outbound_content_taint(
         &self,
         taint: Option<meerkat_core::comms::SenderContentTaint>,
@@ -3727,6 +3731,7 @@ impl CommsRuntime {
                     park_bound.as_secs_f64()
                 ),
             }),
+            Err(crate::router::SendError::PeerFile(error)) => Err(SendError::PeerFile(error)),
             // Larger than one frame of the stream transport, judged before
             // any connection: nothing was sent, so this is not an ambiguous
             // delivery.

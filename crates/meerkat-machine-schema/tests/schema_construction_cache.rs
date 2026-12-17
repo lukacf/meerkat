@@ -40,6 +40,7 @@ fn every_catalog_machine_schema_is_constructed_at_most_once() {
     use dsl::auth_machine::AuthMachineState;
     use dsl::detached_job::DetachedJobMachineState;
     use dsl::durable_decision::DurableDecisionMachineState;
+    use dsl::file_upload_lifecycle::FileUploadLifecycleMachineState;
     use dsl::forked_participant_lifecycle::ForkedParticipantLifecycleMachineState;
     use dsl::host_store_writer_fence::HostStoreWriterFenceMachineState;
     use dsl::meerkat_machine::MeerkatMachineState;
@@ -101,6 +102,10 @@ fn every_catalog_machine_schema_is_constructed_at_most_once() {
     assert_construction_is_cached(
         WorkGraphLifecycleMachineState::schema_static,
         "WorkGraphLifecycleMachine",
+    );
+    assert_construction_is_cached(
+        FileUploadLifecycleMachineState::schema_static,
+        "FileUploadLifecycleMachine",
     );
     assert_construction_is_cached(
         WorkItemAdmissionMachineState::schema_static,

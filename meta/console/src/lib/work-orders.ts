@@ -131,6 +131,8 @@ function deliveryOf(value: unknown): WorkOrderDelivery | undefined {
 /** One order as its reader may have it. */
 export interface WorkOrderRead {
   id: string;
+  /** The host withheld a required attachment. No private file data is retained. */
+  filesUnavailable?: boolean;
   /** An item is identifiable only within the same ledger scope. */
   realmId?: string;
   namespace?: string;
@@ -254,6 +256,7 @@ export function parseWorkOrderRead(value: unknown): WorkOrderRead | null {
   const declineReason = state === "declined" ? textOf(rawOf(decisionBy(raw.decisions, "decline")?.reason)?.code) : undefined;
   return {
     id,
+    ...(raw.files_unavailable === true ? { filesUnavailable: true } : {}),
     ...(realmId ? { realmId } : {}),
     ...(namespace ? { namespace } : {}),
     version,
@@ -533,6 +536,7 @@ function standingLines(order: WorkOrderRead, side: WorkOrderViewer, formatTime: 
     default:
       lines.push(endedLine(order, side));
   }
+  if (order.filesUnavailable) lines.push("An attachment is unavailable.");
   if (order.state === "offered" && side !== "acceptor" && order.acceptor.kind === "counterpart" && order.carried !== undefined) {
     lines.push(typeof order.carried === "string" ? DELIVERY_LINES[order.carried] : "The host returned a delivery status this console does not recognize.");
   }

@@ -160,6 +160,7 @@ rust_test(
     data = [
         "//crates/meerkat-authorization:package_runfiles",
         "//crates/meerkat-core:package_runfiles",
+        "//crates/meerkat-files:package_runfiles",
         "//crates/meerkat-jobs:package_runfiles",
         "//crates/meerkat-machine-codegen:package_runfiles",
         "//crates/meerkat-mcp:package_runfiles",

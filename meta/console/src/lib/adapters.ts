@@ -86,6 +86,7 @@ export type MetaDockTarget =
   | MemoryPanelTarget
   | WorkGraphPanelTarget
   | WorkOrdersPanelTarget
+  | FilesPanelTarget
   | SchedulesPanelTarget
   | OperatorPanelTarget
   | import("@console-core").ConsoleCustomPanelTarget;
@@ -184,6 +185,10 @@ export interface WorkOrdersPanelTarget extends ConsoleDockTarget {
   kind: "workorders";
 }
 
+export interface FilesPanelTarget extends ConsoleDockTarget {
+  kind: "files";
+}
+
 /** The Schedules workbench panel: what runs automatically, and when. */
 export interface SchedulesPanelTarget extends ConsoleDockTarget {
   kind: "schedules";
@@ -261,7 +266,7 @@ export function buildInspectTarget(agent: ConsoleAgent): IdentityInspectTarget {
 
 export type ControlTargetKind =
   | "routing" | "gating" | "topology" | "health"
-  | "timeline" | "roster" | "gates" | "logs" | "access" | "memory" | "workgraph" | "workorders" | "schedules";
+  | "timeline" | "roster" | "gates" | "logs" | "access" | "memory" | "workgraph" | "workorders" | "files" | "schedules";
 
 export function buildControlTarget(kind: ControlTargetKind): MetaDockTarget {
   switch (kind) {
@@ -287,6 +292,8 @@ export function buildControlTarget(kind: ControlTargetKind): MetaDockTarget {
       return { id: "memory", kind, title: "Memory", subtitle: "Records, quarantine, dreams", iconName: "i-archive" };
     case "workgraph":
       return { id: "workgraph", kind, title: "WorkGraph", subtitle: "Goals, work items, and attention", iconName: "i-cube" };
+    case "files":
+      return { id: "files", kind, title: "Files", subtitle: "Versions, access and storage", iconName: "i-folder" };
     case "workorders":
       return { id: "workorders", kind, title: "Work orders", subtitle: "Work offered to you and by you", iconName: "i-cube" };
     case "schedules":

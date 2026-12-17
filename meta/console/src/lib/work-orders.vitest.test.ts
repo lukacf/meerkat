@@ -767,6 +767,16 @@ describe("what a row offers", () => {
     expect(OPERATOR_NOTHING_TO_END).toBe("Nothing can be ended for this work order as it reads: only an accepted work order whose holder is gone is ended here.");
   });
 
+  it("shows a withheld attachment on retained evidence without exposing metadata", () => {
+    const closed = order({
+      state: "closed", files_unavailable: true,
+      closure: { outcome: "completed", file_result: { file: { artifact_id: "private-artifact" } } },
+    });
+    expect(workOrderStandingLines(closed, "offerer", at)).toContain("An attachment is unavailable.");
+    expect(JSON.stringify(closed)).not.toContain("private-artifact");
+    expect(workOrderStandingLines(order(), "offerer", at)).not.toContain("An attachment is unavailable.");
+  });
+
   it("says how an order stands without the holder's result and the offer's terms, for a view that shows each in a place of its own", () => {
     const offered = order();
     expect(workOrderStandingLines(offered, "acceptor", at)).toEqual([

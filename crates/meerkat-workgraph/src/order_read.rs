@@ -111,6 +111,10 @@ pub struct WorkOrderRead {
     /// never that the offer was carried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub carried: Option<WorkOrderCarried>,
+    /// The party's assignment has a required file or result that cannot
+    /// currently be shown. No private file metadata is provided by this flag.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub files_unavailable: bool,
 }
 
 impl WorkOrderRead {
@@ -316,6 +320,7 @@ pub(crate) fn read_for(
         })
         .collect();
     WorkOrderRead {
+        files_unavailable: false,
         id,
         realm_id,
         namespace,
@@ -620,6 +625,7 @@ pub(crate) fn read_for_observer(
     // The standing is derived from what is shown: withheld terms count for
     // nothing, and this graph's subject item is not read.
     let mut order = order;
+    order.terms.files = None;
     if !disclosure.terms {
         order.terms = WorkOrderTerms::default();
     }
@@ -687,12 +693,14 @@ pub(crate) fn read_for_observer(
     });
     let closure = closure.map(|closure| {
         let WorkOrderClosure {
+            file_result: _,
             outcome,
             evidence: _,
             successor: _,
             result,
         } = closure;
         WorkOrderClosure {
+            file_result: None,
             outcome,
             evidence: Vec::new(),
             successor: None,
@@ -759,6 +767,7 @@ pub(crate) fn read_for_observer(
         })
         .collect();
     WorkOrderRead {
+        files_unavailable: false,
         id,
         realm_id,
         namespace,

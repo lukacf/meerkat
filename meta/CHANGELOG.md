@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- The Console and the Python and TypeScript SDKs can upload, inspect,
+  share, revoke and download individual file revisions.
+- Agents with the `shared_files` bundle can read small selections into
+  context or check out a file in a host-mapped private directory for
+  their existing shell or desktop tools. They can register an output
+  with its source revision and return it separately. Applications and
+  shell permissions remain under host control.
+
 ## [0.9.26] - 2026-12-16
 
 ### Added

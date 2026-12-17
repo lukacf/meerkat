@@ -76,6 +76,7 @@ fn canonical_machine_slug_snapshot() {
             "AuthMachine".to_string(),
             "DetachedJobMachine".to_string(),
             "DurableDecisionMachine".to_string(),
+            "FileUploadLifecycleMachine".to_string(),
             "ForkedParticipantLifecycleMachine".to_string(),
             "GrantAuthorityMachine".to_string(),
             "HostStoreWriterFenceMachine".to_string(),

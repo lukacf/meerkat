@@ -25,6 +25,24 @@
  * ```
  */
 
+// -- Shared files ---------------------------------------------------------
+
+export {
+  FilesClient, FileRequestError, FileIntegrityError, FileRestartRequiredError,
+  fileRevisionToWire, parseFileRevision, filePrincipalToWire, parseFilePrincipal,
+} from "./files.js";
+export type {
+  FileGrant, FileLimits, FileMessage, FileMessageReceipt, FilePage, FilePageOptions,
+  FilePrincipal, FileRequestCode, FileRevision, FileShare, FileUpload, FileUploadOptions,
+  FileUploadStatus, FileUsage, FileVersion,
+} from "./files.js";
+export {
+  FILE_ERROR_CODES, FILE_OPERATIONS, FILE_RIGHTS, FILE_STATUSES, MAX_CHUNK_BYTES,
+} from "./file-contract.generated.js";
+export type {
+  FileErrorCode, FileOperation, FileRight, FileStatus,
+} from "./file-contract.generated.js";
+
 // -- Builder + Runtime ----------------------------------------------------
 
 export { Meta, MetaBuilder } from "./builder.js";
@@ -1019,6 +1037,8 @@ export type {
   WorkOrderPairSide,
   WorkOrderAcceptor,
   WorkOrderOffer,
+  WorkOrderFiles,
+  WorkOrderFileResult,
   WorkOrderListOptions,
   WorkOrderGetOptions,
   WorkOrderPendingOptions,

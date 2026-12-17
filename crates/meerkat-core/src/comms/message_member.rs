@@ -22,6 +22,8 @@ pub enum PeerMessageMember {
     Brief,
     /// The message's attachments.
     Attachments,
+    /// Exact file revision pins, without grants or content.
+    Files,
     /// A member a later build names.
     Unknown(String),
 }
@@ -32,6 +34,7 @@ impl PeerMessageMember {
         match self {
             Self::Brief => "brief",
             Self::Attachments => "attachments",
+            Self::Files => "files",
             Self::Unknown(word) => word,
         }
     }
@@ -43,10 +46,15 @@ impl PeerMessageMember {
     pub fn taken(marks: &PeerMessageMarks) -> Option<Vec<Self>> {
         // Every mark is named here: a mark added to the marks does not
         // compile until this says what an acknowledgement calls it.
-        let PeerMessageMarks { brief, attachments } = marks;
+        let PeerMessageMarks {
+            brief,
+            attachments,
+            files,
+        } = marks;
         let members: Vec<Self> = [
             brief.as_ref().map(|_| Self::Brief),
             attachments.as_ref().map(|_| Self::Attachments),
+            files.as_ref().map(|_| Self::Files),
         ]
         .into_iter()
         .flatten()
@@ -84,6 +92,7 @@ impl<'de> Deserialize<'de> for PeerMessageMember {
         Ok(match word.as_str() {
             "brief" => Self::Brief,
             "attachments" => Self::Attachments,
+            "files" => Self::Files,
             _ => Self::Unknown(word),
         })
     }

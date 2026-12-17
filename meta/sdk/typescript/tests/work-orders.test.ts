@@ -2503,3 +2503,55 @@ describe("orders between two mobs", () => {
     assert.equal(sent.length, 2);
   });
 });
+
+describe("revision-pinned work orders", () => {
+  const file = { realm: "r", artifactId: "statement", revision: 2 };
+  const input = { realm: file.realm, artifact_id: file.artifactId, revision: file.revision };
+  const operationId = "37f64d6e-9252-4635-a574-dd4641ddb3e3";
+  const files: sdk.WorkOrderFiles = {
+    inputs: [file], rights: ["read", "derive"], expiresAtMs: 123456789,
+    returnTo: { kind: "shared_agent", id: "personal", qualification: { kind: "qualified", trustDomainId: "t" } },
+    purpose: "Total the statement", resultRequired: true,
+  };
+  const wireFiles = {
+    inputs: [input], rights: ["read", "derive"], expires_at_ms: 123456789,
+    return_to: { kind: "shared_agent", id: "personal", qualification: { kind: "qualified", trust_domain_id: "t" } },
+    purpose: files.purpose, result_required: true,
+  };
+  const fileResult: sdk.WorkOrderFileResult = {
+    file: { ...file, artifactId: "report" }, evidenceId: "ev-1", operationId,
+  };
+  const wireResult = {
+    file: { ...input, artifact_id: "report" }, evidence_id: "ev-1", operation_id: operationId,
+  };
+
+  it("sends explicit file terms in the keyed assignment and the pinned result alongside evidence", async () => {
+    const committed = { result: { outcome: "committed", receipt: receipt() } };
+    const { handle, sent } = handleOver({ [OFFER]: committed, [CLOSE]: committed });
+    const offer = workOrderAssign("finance", "Summarize", { terms: { note: "Q1" }, files });
+    await handle.workgraphOrdersOffer("k", offer);
+    await handle.workgraphOrdersClose("done", ORDER_ID, 2, "completed", { evidence: ["ev-1"], fileResult });
+    assert.deepEqual(sent[0].params.terms, { note: "Q1", files: wireFiles });
+    assert.equal(sent[0].params.operation_key, "k");
+    assert.deepEqual(sent[1].params.file_result, wireResult);
+    assert.deepEqual(sent[1].params.evidence, [{ kind: "item", evidence_id: "ev-1" }]);
+    await assert.rejects(handle.workgraphOrdersOffer("k", { ...offer, terms: { files: wireFiles } }), TypeError);
+    assert.equal(sent.length, 2);
+  });
+
+  it("reads only disclosed file references and preserves a withheld marker without reconstruction", () => {
+    const requested = workOrderAssign("finance", "Summarize", { files: { ...files, grantTemporary: true } });
+    assert.deepEqual(workOrderOfferToDict(requested).terms, { files: { ...wireFiles, grant_temporary: true } });
+    const read = parseWorkOrderRead(order({ terms: { files: wireFiles }, closure: { file_result: wireResult } }));
+    assert.deepEqual(read.files, files);
+    assert.deepEqual(read.fileResult, fileResult);
+    const denied = parseWorkOrderPage({ orders: [order({ files_unavailable: true })] }).orders[0];
+    assert.equal(denied.filesUnavailable, true);
+    assert.equal(denied.files, undefined);
+    assert.equal(denied.fileResult, undefined);
+    assert.equal("filesUnavailable" in parseWorkOrderRead(order()), false);
+    assert.throws(() => parseWorkOrderRead(order({ terms: { files: { ...wireFiles,
+      inputs: [{ ...input, revision: Number.MAX_SAFE_INTEGER + 1 }],
+    } } })), ContractMismatchError);
+  });
+});

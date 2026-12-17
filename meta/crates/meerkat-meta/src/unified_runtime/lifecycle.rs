@@ -2141,6 +2141,10 @@ comms = true
                 &[
                     |report| {
                         report.module_shutdown.delivery_settlement =
+                            crate::DeliverySettlement::UnsettledClose;
+                    },
+                    |report| {
+                        report.module_shutdown.delivery_settlement =
                             crate::DeliverySettlement::Outstanding { count: 1 }
                     },
                     |report| {

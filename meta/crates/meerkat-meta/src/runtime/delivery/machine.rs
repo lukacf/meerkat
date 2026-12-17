@@ -16,10 +16,14 @@ machine! {
             lifecycle_phase: Intake,
             in_flight: Set<u64>,
             withdrawn: Set<u64>,
+            // Evidence from the native connection owner, never inferred
+            // from a caller's status or an adapter's receipt.
+            all_closes_settled: bool,
         }
         init(Open) {
             in_flight = EmptySet,
             withdrawn = EmptySet,
+            all_closes_settled = true,
         }
         // Shutdown observations may be repeated after settlement.
         terminal []
@@ -27,7 +31,7 @@ machine! {
         input CallInput {
             Start { call: u64 },
             Withdraw { call: u64 },
-            Finish { call: u64, entered: bool },
+            Finish { call: u64, entered: bool, closed: bool },
             Close,
             Snapshot,
         }
@@ -40,6 +44,7 @@ machine! {
             HoldClaims,
             Outstanding { count: u64 },
             Drained,
+            MissingCloseEvidence,
         }
         disposition Invoke => local seam OwnerRealizationOnly,
         disposition WakeWithWithdrawal => local seam SurfaceResultAlignment,
@@ -49,6 +54,7 @@ machine! {
         disposition HoldClaims => local seam OwnerRealizationOnly,
         disposition Outstanding => local seam SurfaceResultAlignment,
         disposition Drained => local seam SurfaceResultAlignment,
+        disposition MissingCloseEvidence => local seam SurfaceResultAlignment,
 
         invariant bounded_adapter_calls {
             self.in_flight.len() <= 32
@@ -58,6 +64,9 @@ machine! {
         }
         invariant settlement_requires_all_returns {
             self.lifecycle_phase != Phase::Settled || self.in_flight == EmptySet
+        }
+        invariant settlement_requires_confirmed_closes {
+            self.lifecycle_phase != Phase::Settled || self.all_closes_settled
         }
         transition Reserve {
             on input Start { call }
@@ -79,27 +88,34 @@ machine! {
         }
         transition Returned {
             per_phase [Open, Closing]
-            on input Finish { call, entered }
+            on input Finish { call, entered, closed }
             guard { self.in_flight.contains(call) && !self.withdrawn.contains(call) && entered }
-            update { self.in_flight.remove(call); }
+            update {
+                self.in_flight.remove(call);
+                self.all_closes_settled = self.all_closes_settled && closed;
+            }
             to Open
             emit Record
         }
         transition NoAttempt {
             per_phase [Open, Closing]
-            on input Finish { call, entered }
+            on input Finish { call, entered, closed }
             guard { self.in_flight.contains(call) && !self.withdrawn.contains(call) && !entered }
-            update { self.in_flight.remove(call); }
+            update {
+                self.in_flight.remove(call);
+                self.all_closes_settled = self.all_closes_settled && closed;
+            }
             to Open
             emit ReleaseQuota
         }
         transition ReturnedAfterWithdrawal {
             per_phase [Open, Closing]
-            on input Finish { call, entered }
+            on input Finish { call, entered, closed }
             guard { self.withdrawn.contains(call) }
             update {
                 self.withdrawn.remove(call);
                 self.in_flight.remove(call);
+                self.all_closes_settled = self.all_closes_settled && closed;
             }
             to Open
             emit SuppressReply
@@ -116,9 +132,17 @@ machine! {
             to Closing
             emit Outstanding { count: self.in_flight.len() }
         }
+        transition ReportUnsettledClose {
+            on input Snapshot
+            guard { self.lifecycle_phase == Phase::Closing && self.in_flight == EmptySet
+                && !self.all_closes_settled }
+            to Closing
+            emit MissingCloseEvidence
+        }
         transition ReportSettled {
             on input Snapshot
-            guard { self.lifecycle_phase != Phase::Open && self.in_flight == EmptySet }
+            guard { self.lifecycle_phase != Phase::Open && self.in_flight == EmptySet
+                && self.all_closes_settled }
             to Settled
             emit Drained
         }

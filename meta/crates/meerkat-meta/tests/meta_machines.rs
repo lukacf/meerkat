@@ -235,7 +235,11 @@ fn adapter_returns_alone_release_custody() {
                             step(CallInput::Snapshot),
                             [CallEffect::Outstanding { count }]
                         );
-                        let effect = step(CallInput::Finish { call, entered });
+                        let effect = step(CallInput::Finish {
+                            call,
+                            entered,
+                            closed: true,
+                        });
                         if Some(call) == withdrawn {
                             assert_eq!(effect, [CallEffect::SuppressReply]);
                         } else if entered {
@@ -249,6 +253,7 @@ fn adapter_returns_alone_release_custody() {
                     assert!(
                         owner
                             .apply(CallInput::Finish {
+                                closed: true,
                                 call: first,
                                 entered
                             })
@@ -272,6 +277,7 @@ fn withdrawn_calls_count_towards_capacity_and_cannot_reopen_intake() {
     assert!(owner.apply(CallInput::Withdraw { call: 1 }).is_err());
     owner
         .apply(CallInput::Finish {
+            closed: true,
             call: 1,
             entered: true,
         })
@@ -281,6 +287,7 @@ fn withdrawn_calls_count_towards_capacity_and_cannot_reopen_intake() {
     owner.apply(CallInput::Close).unwrap();
     owner
         .apply(CallInput::Finish {
+            closed: true,
             call: 32,
             entered: false,
         })
@@ -290,6 +297,41 @@ fn withdrawn_calls_count_towards_capacity_and_cannot_reopen_intake() {
         owner.apply(CallInput::Snapshot).unwrap().into_effects(),
         [CallEffect::Outstanding { count: 31 }]
     );
+}
+
+#[test]
+fn no_other_return_repairs_an_unobserved_close() {
+    use calls::*;
+    for entered in [false, true] {
+        for withdraw in [false, true] {
+            let mut owner = AdapterCallsMachineAuthority::new();
+            for call in [0, 1] {
+                owner.apply(CallInput::Start { call }).unwrap();
+            }
+            if withdraw {
+                owner.apply(CallInput::Withdraw { call: 0 }).unwrap();
+            }
+            owner
+                .apply(CallInput::Finish {
+                    call: 0,
+                    entered,
+                    closed: false,
+                })
+                .unwrap();
+            owner.apply(CallInput::Close).unwrap();
+            owner
+                .apply(CallInput::Finish {
+                    call: 1,
+                    entered,
+                    closed: true,
+                })
+                .unwrap();
+            assert_eq!(
+                owner.apply(CallInput::Snapshot).unwrap().into_effects(),
+                [CallEffect::MissingCloseEvidence]
+            );
+        }
+    }
 }
 
 // Negative control. Change only the generated shutdown guard to permit

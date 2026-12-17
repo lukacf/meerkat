@@ -204,7 +204,10 @@ settlement and keeps its share of the state directory claim.
 
 Check `report.module_shutdown.delivery_settlement`. Only `Drained` permits
 `report.cleanup_completed()` to be true. `Outstanding { count }` identifies
-calls that may still send. Missing settlement evidence yields `Unknown`.
+calls that may still send. `UnsettledClose` means a call returned without
+a confirmed transport close. A later successful call cannot clear that
+failure. `Unknown` covers reports missing settlement evidence. A missing
+adapter receipt alone does not imply an unsettled transport.
 In a Rust host, `runtime.outstanding_deliveries().await` reports the live
 count. Keep the executor running to allow outstanding calls to settle.
 Dropping the runtime handle does not cancel the task. The shutdown report

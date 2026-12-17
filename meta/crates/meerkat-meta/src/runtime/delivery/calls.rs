@@ -87,9 +87,17 @@ impl Calls {
         &mut self,
         dispatch: &Dispatch,
         entered: bool,
+        closed: bool,
     ) -> Option<(Flight, CallEffect)> {
         let call = dispatch.sequence;
-        let effect = command(&mut self.owner, CallInput::Finish { call, entered })?;
+        let effect = command(
+            &mut self.owner,
+            CallInput::Finish {
+                call,
+                entered,
+                closed,
+            },
+        )?;
         let flight = self.resources.remove(&call)?;
         Some((flight, effect))
     }
@@ -121,6 +129,7 @@ impl Calls {
         match command(&mut self.owner, CallInput::Snapshot) {
             Some(CallEffect::Drained) => DeliverySettlement::Drained,
             Some(CallEffect::Outstanding { count }) => DeliverySettlement::Outstanding { count },
+            Some(CallEffect::MissingCloseEvidence) => DeliverySettlement::UnsettledClose,
             _ => DeliverySettlement::Unknown,
         }
     }

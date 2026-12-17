@@ -725,6 +725,8 @@ pub enum DeliverySettlement {
     Outstanding {
         count: u64,
     },
+    /// An invocation returned without a settled close from the MCP owner.
+    UnsettledClose,
     #[default]
     Unknown,
 }

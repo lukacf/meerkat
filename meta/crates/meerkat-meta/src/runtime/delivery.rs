@@ -46,8 +46,34 @@ struct Dispatch {
     first_attempt_ms: u64,
 }
 
+// A missing adapter receipt and a missing transport close are different
+// observations. Only the native MCP close can establish physical cleanup.
+enum AdapterReply {
+    Received(DeliveryReceipt),
+    UnsettledClose,
+}
+
+fn missing_close(error: &RuntimeBoundaryError) -> bool {
+    matches!(
+        error,
+        RuntimeBoundaryError::Mcp(
+            McpBoundaryError::CloseFailed { .. }
+                | McpBoundaryError::CloseUnsettled { .. }
+                | McpBoundaryError::OperationFailedWithCloseFailure { .. }
+        )
+    )
+}
+
 impl Dispatch {
-    async fn invoke(&self) -> Result<DeliveryReceipt, RuntimeBoundaryError> {
+    async fn invoke(&self) -> Result<AdapterReply, RuntimeBoundaryError> {
+        use futures::FutureExt;
+        std::panic::AssertUnwindSafe(self.call())
+            .catch_unwind()
+            .await
+            .unwrap_or(Ok(AdapterReply::UnsettledClose))
+    }
+
+    async fn call(&self) -> Result<AdapterReply, RuntimeBoundaryError> {
         let arguments = serde_json::to_value(self.request.as_ref()).map_err(|_| {
             RuntimeBoundaryError::Mcp(McpBoundaryError::InvalidToolPayload {
                 module_id: self.module.id.clone(),
@@ -66,16 +92,20 @@ impl Dispatch {
         )
         .await;
         match response {
-            Ok(blocks) => Ok(decode_receipt(&blocks)),
+            Ok(blocks) => Ok(AdapterReply::Received(decode_receipt(&blocks))),
             Err(error) if !entered => Err(error),
-            Err(_) => {
+            Err(error) => {
                 // A failed call or close cannot prove that the adapter did
                 // nothing. Retain the uncertain result under the same key.
                 tracing::warn!(
                     sequence = self.sequence,
                     "delivery receipt unavailable after module entry"
                 );
-                Ok(unconfirmed())
+                if missing_close(&error) {
+                    Ok(AdapterReply::UnsettledClose)
+                } else {
+                    Ok(AdapterReply::Received(unconfirmed()))
+                }
             }
         }
     }
@@ -218,11 +248,7 @@ impl MetaRuntimeHandle {
                 // module is still running. The task owns settlement.
                 let owner = Arc::clone(owner);
                 tokio::spawn(async move {
-                    use futures::FutureExt;
-                    let receipt = std::panic::AssertUnwindSafe(dispatch.invoke())
-                        .catch_unwind()
-                        .await
-                        .unwrap_or_else(|_| Ok(unconfirmed()));
+                    let receipt = dispatch.invoke().await;
                     owner.lock().await.finish_delivery(*dispatch, receipt)
                 })
                 .await
@@ -362,9 +388,20 @@ impl MetaRuntimeHandle {
     fn finish_delivery(
         &mut self,
         dispatch: Dispatch,
-        receipt: Result<DeliveryReceipt, RuntimeBoundaryError>,
+        reply: Result<AdapterReply, RuntimeBoundaryError>,
     ) -> SharedAnswer {
-        let Some((flight, effect)) = self.delivery_calls.finish(&dispatch, receipt.is_ok()) else {
+        let (receipt, closed) = match reply {
+            Ok(AdapterReply::Received(receipt)) => (Ok(receipt), true),
+            Ok(AdapterReply::UnsettledClose) => (Ok(unconfirmed()), false),
+            Err(error) => {
+                let closed = !missing_close(&error);
+                (Err(error), closed)
+            }
+        };
+        let Some((flight, effect)) = self
+            .delivery_calls
+            .finish(&dispatch, receipt.is_ok(), closed)
+        else {
             return Err(DeliverySendError::MobRetired);
         };
         drop(flight.request);
@@ -663,7 +700,7 @@ mod settlement_tests {
             DeliverySettlement::Outstanding { count: 1 }
         );
         assert_eq!(
-            runtime.finish_delivery(dispatch, Ok(unconfirmed())),
+            runtime.finish_delivery(dispatch, Ok(AdapterReply::Received(unconfirmed()))),
             Err(DeliverySendError::MobRetired)
         );
         assert!(futures::poll!(drain.as_mut()).is_ready());
@@ -672,12 +709,45 @@ mod settlement_tests {
     }
 
     #[test]
+    fn a_native_close_failure_withholds_cleanup_even_when_a_later_call_settles() {
+        for entered in [false, true] {
+            let mut runtime = owner();
+            let dispatch = reserve(&mut runtime, 0, None);
+            let error = RuntimeBoundaryError::Mcp(McpBoundaryError::CloseUnsettled {
+                module_id: "delivery".into(),
+                class: crate::McpCloseUnsettledClass::StdoutOpen,
+            });
+            assert!(missing_close(&error));
+            if entered {
+                let receipt = runtime
+                    .finish_delivery(dispatch, Ok(AdapterReply::UnsettledClose))
+                    .expect("the attempted dispatch stays in history");
+                assert_eq!(receipt.status, DeliveryStatus::Unconfirmed);
+            } else {
+                assert!(matches!(
+                    runtime.finish_delivery(dispatch, Err(error)),
+                    Err(DeliverySendError::DeliveryBoundary(_))
+                ));
+            }
+            let other = reserve(&mut runtime, 1, None);
+            runtime
+                .finish_delivery(other, Ok(AdapterReply::Received(unconfirmed())))
+                .expect("a missing receipt alone is not a failed close");
+            assert_eq!(runtime.outstanding_deliveries(), 0);
+            assert_eq!(
+                runtime.shutdown().delivery_settlement,
+                DeliverySettlement::UnsettledClose
+            );
+        }
+    }
+
+    #[test]
     fn reverse_completion_cannot_insert_behind_an_observed_delivery() {
         let mut runtime = owner();
         let first = reserve(&mut runtime, 0, None);
         let second = reserve(&mut runtime, 1, None);
         runtime
-            .finish_delivery(second, Ok(unconfirmed()))
+            .finish_delivery(second, Ok(AdapterReply::Received(unconfirmed())))
             .expect("second returns first");
         let checkpoint = runtime
             .merged_events()
@@ -686,7 +756,7 @@ mod settlement_tests {
             .event_id
             .clone();
         runtime
-            .finish_delivery(first, Ok(unconfirmed()))
+            .finish_delivery(first, Ok(AdapterReply::Received(unconfirmed())))
             .expect("first returns last");
         let replay = runtime
             .subscribe_events(SubscribeRequest {

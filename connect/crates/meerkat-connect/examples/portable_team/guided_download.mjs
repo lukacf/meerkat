@@ -75,7 +75,7 @@ try {
     assert.ok(reads.includes('producer:main needs to read studio-ideas'));
     assert.ok(!reads.includes('studio-daily'));
     const requests = await review.getByLabel('Build publication requests').innerText();
-    for (const word of ['producer:main', 'studio-daily', 'game-release', 'build.publish'])
+    for (const word of ['producer:main', 'studio-daily', 'game-release', 'build.publish', '/status RUN_ID STEP_ID', '/publish NUMBER RUN_ID STEP_ID'])
       assert.ok(requests.includes(word), requests);
   } else {
     assert.ok(reads.includes('research:main needs to read launch-channel'));

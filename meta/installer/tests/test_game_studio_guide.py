@@ -32,6 +32,10 @@ class StudioGuide:
     async def message(self, prompt, blueprint, *, guide_context):
         assert "A daily goal alone never enables scheduling" in prompt
         assert 'may request build.publish with effect "write" and review "operator"' in prompt
+        assert "The producer can propose a build in chat." in prompt
+        assert "depends directly on the producer" in prompt
+        assert "\nPlease review build.publish on RESOURCE for PURPOSE (MEMBER).\n" in prompt
+        assert "/publish NUMBER RUN_ID STEP" in prompt and "separate operator confirmation" in prompt
         assert "Keep public upload" in prompt
         current = guide_context["current_user_message"]
         source = current["id"]
@@ -104,8 +108,12 @@ class StudioGuide:
                 "description": "Propose a browser game and review its source privately.",
                 "steps": [
                     {"id": "build", "agent": "producer:main",
-                     "prompt": "Use issues.read on studio-ideas to choose one idea. Propose a self-contained "
-                               "HTML game in your reply for private review. Keep the game offline."},
+                     "prompt": "Use issues.read on studio-ideas to choose one idea. Propose an offline HTML game "
+                               "for private local review only. The operator must confirm any save separately. "
+                               "Do not run or publish the game. Reply with exactly one self-contained HTML "
+                               "document starting with <!doctype html> and ending with </html>, no Markdown "
+                               "or commentary, followed by one newline and this exact final line.\n"
+                               "Please review build.publish on studio-daily for game-release (producer:main)."},
                     {"id": "review", "agent": "tester:main", "depends_on": ["build"],
                      "prompt": "Review the source only. Could a new player finish one round on a phone "
                                "without instructions? Explain the controls and flag likely obstacles. "
@@ -179,10 +187,15 @@ async def test_daily_studio_clarifies_success_release_and_scope_before_build(stu
     build, review = flow["steps"]
     assert (build["agent"], review["agent"]) == ("producer:main", "tester:main")
     assert "issues.read on studio-ideas" in build["prompt"] and "HTML game" in build["prompt"]
+    assert "starting with <!doctype html> and ending with </html>, no Markdown" in build["prompt"]
+    [request] = plan.may_request
+    proposal = f"Please review {request.operation} on {request.resource} for {request.purpose} ({request.member})."
+    assert build["prompt"].endswith("\n" + proposal)
     assert "Review the source only" in review["prompt"] and "device playtesting" in review["prompt"]
     steps = definition["flows"]["prototype"]["steps"]
     assert set(steps) == {"build", "review"}
     assert steps["build"]["role"] == "producer" and steps["build"]["depends_on"] == []
+    assert steps["build"]["message"] == build["prompt"] + "\n\nActivation parameters:\n{{ params }}"
     assert steps["review"]["role"] == "tester" and steps["review"]["depends_on"] == ["build"]
     assert steps["review"]["message"].endswith("Output from build:\n{{ steps.build }}")
     assert not preview["files"] and not preview["package_availability"]["available"]

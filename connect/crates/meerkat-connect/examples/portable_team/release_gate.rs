@@ -1,7 +1,7 @@
-//! One local operator reviews an immutable proposal from a tracked member turn.
+//! One local operator reviews an immutable proposal from a tracked turn or a completed run.
 //! Meta owns expiry and settlement. A restored audit entry cannot release a file.
 
-use super::{ContentDigest, Result};
+use super::{ContentDigest, Result, release_run};
 use meerkat_mobkit::{
     GatingDecideRequest, GatingDecision, GatingDecisionResult, GatingEvaluateRequest, GatingOrigin,
     GatingOutcome, GatingPendingEntry, GatingRiskTier, GatingWithdrawRequest, UnifiedRuntime,
@@ -13,8 +13,26 @@ const OPERATOR: &str = "local-operator";
 // Keep this with the reviewed bytes. Only hold constructs one, and decide consumes it.
 pub(super) struct Gate {
     pending: GatingPendingEntry,
-    scope: DeliveryScope,
-    ticket: TurnTicket,
+    source: Source,
+}
+
+pub(super) enum Source {
+    Turn {
+        scope: DeliveryScope,
+        ticket: TurnTicket,
+    },
+    Run(release_run::Evidence),
+}
+
+impl Source {
+    async fn current(&self, runtime: &UnifiedRuntime) -> bool {
+        match self {
+            Self::Turn { scope, ticket } => current_scope(runtime, scope.identity(), *ticket)
+                .await
+                .is_ok_and(|live| live == *scope),
+            Self::Run(evidence) => evidence.current(runtime).await,
+        }
+    }
 }
 
 async fn current_scope(
@@ -41,28 +59,31 @@ async fn current_scope(
 pub(super) async fn hold(
     runtime: &UnifiedRuntime,
     member: &str,
-    ticket: &str,
     digest: &str,
-    proposed_by: DeliveryScope,
+    source: Source,
 ) -> Result<Gate> {
     let identity = AgentIdentity::parse(member)?;
-    let turn = TurnTicket::parse(ticket)?;
-    if member == OPERATOR || turn.to_string() != ticket {
-        return Err("invalid release proposer or turn ticket".into());
+    if member == OPERATOR {
+        return Err("invalid release proposer".into());
     }
+    let interaction = match &source {
+        Source::Turn { scope, ticket } if scope.identity() == &identity => ticket.to_string(),
+        Source::Turn { .. } => return Err("different proposer".into()),
+        Source::Run(receipt) if receipt.member() == member => receipt.interaction(),
+        Source::Run(_) => return Err("different workflow proposer".into()),
+    };
     let action = format!(
         "publish_local_file:sha256:{}",
         ContentDigest::parse(digest)?
     );
-    let scope = current_scope(runtime, &identity, turn).await?;
-    if scope != proposed_by {
-        return Err("proposal no longer belongs to the active member session".into());
+    if !source.current(runtime).await {
+        return Err("publication source changed".into());
     }
     let origin = GatingOrigin {
         mob_id: None,
         identity: member.to_owned(),
         conversation_id: None,
-        interaction_id: Some(ticket.to_owned()),
+        interaction_id: Some(interaction),
     };
     let evaluation = runtime
         .evaluate_gating_action_with_origin(
@@ -108,11 +129,7 @@ pub(super) async fn hold(
                 && entry.approval_delivery_id.is_none()
         })
         .ok_or("could not verify the pending Meta publication")?;
-    Ok(Gate {
-        pending,
-        scope,
-        ticket: turn,
-    })
+    Ok(Gate { pending, source })
 }
 
 async fn check_pending(runtime: &UnifiedRuntime, gate: &Gate) -> Result<()> {
@@ -146,8 +163,7 @@ pub(super) async fn withdraw(runtime: &UnifiedRuntime, gate: Gate) -> Result<()>
 
 pub(super) async fn decide(runtime: &UnifiedRuntime, gate: Gate, approve: bool) -> Result<()> {
     check_pending(runtime, &gate).await?;
-    let current = || current_scope(runtime, gate.scope.identity(), gate.ticket);
-    if !current().await.is_ok_and(|live| live == gate.scope) {
+    if !gate.source.current(runtime).await {
         withdraw(runtime, gate).await?;
         return Err("publication withdrawn because the member scope or proposal changed".into());
     }
@@ -174,8 +190,8 @@ pub(super) async fn decide(runtime: &UnifiedRuntime, gate: Gate, approve: bool) 
         );
     }
     // The gating owner and member lifecycle have separate locks.
-    if approve && current().await? != gate.scope {
-        return Err("member scope changed at approval, discarding publication".into());
+    if approve && !gate.source.current(runtime).await {
+        return Err("publication source changed at approval, discarding publication".into());
     }
     Ok(())
 }

@@ -1,6 +1,6 @@
 //! Deliver exactly one approved HTML artifact to a private local directory.
 //! Neither the member nor the team file chooses a path. No content is run.
-use super::{ContentDigest, Result, operator, release_gate, reload};
+use super::{ContentDigest, Result, operator, release_gate, release_run, reload};
 use meerkat_connect::portable::publication::PublicationRequest;
 use meerkat_mobkit::{
     UnifiedRuntime,
@@ -14,10 +14,18 @@ use std::{
 
 pub(super) struct Candidate {
     pub index: usize,
-    pub ticket: TurnTicket,
+    pub selection: Selection,
 }
 
-/// Only the latest tracked send in this terminal can supply a release.
+pub(super) enum Selection {
+    Turn(TurnTicket),
+    Run {
+        id: meerkat_mob::RunId,
+        step: String,
+    },
+}
+
+/// Only the latest tracked send in this terminal can supply a chat proposal.
 /// Meta retains old tickets across respawns. Bind the send to the original
 /// session before dispatch, then compare with Meta at hold and decision.
 pub(super) struct Submission {
@@ -61,6 +69,7 @@ impl Submission {
 }
 
 pub(super) struct Prompt {
+    workflow: bool,
     review: String,
     body: String,
     challenge: ContentDigest,
@@ -79,10 +88,6 @@ pub(super) async fn hold(
     candidate: Candidate,
     submitted: Option<Submission>,
 ) -> Result<(Held, Prompt)> {
-    let submitted = submitted.ok_or("missing tracked proposal")?;
-    if candidate.ticket != submitted.ticket {
-        return Err("unexpected proposal ticket".into());
-    }
     let request = review
         .publications
         .get(candidate.index)
@@ -90,26 +95,52 @@ pub(super) async fn hold(
     if !inputs.files_unchanged() {
         return Err("the reviewed files changed".into());
     }
-    // Re-read Meta's actual turn. The presentation thread passes no artifact,
-    // destination, or member identity into this boundary.
+    // Only a source selector crosses the operator boundary. Read the
+    // complete, untruncated proposal from the running team.
     let member = AgentIdentity::parse(request.member.as_str())?;
-    let turn = runtime
-        .identity_runtime()
-        .ok_or("missing identity runtime")?
-        .turn_outcome(&member, candidate.ticket);
-    let TurnOutcome::Completed {
-        output: TurnOutput::Text {
-            text,
-            truncated: false,
-        },
-    } = turn
-    else {
-        return Err("no complete text for the selected turn".into());
+    let (body, context, source) = match candidate.selection {
+        Selection::Turn(ticket) => {
+            let submitted = submitted.ok_or("missing tracked proposal")?;
+            if ticket != submitted.ticket {
+                return Err("unexpected proposal ticket".into());
+            }
+            let turn = runtime
+                .identity_runtime()
+                .ok_or("missing identity runtime")?
+                .turn_outcome(&member, ticket);
+            let TurnOutcome::Completed {
+                output:
+                    TurnOutput::Text {
+                        text,
+                        truncated: false,
+                    },
+            } = turn
+            else {
+                return Err("no complete text for the selected turn".into());
+            };
+            let body = request
+                .proposed_html(member.as_str(), &text)
+                .ok_or("no matching HTML build")?
+                .to_owned();
+            (
+                body,
+                ("turn", serde_json::Value::String(ticket.to_string())),
+                release_gate::Source::Turn {
+                    scope: submitted.scope,
+                    ticket,
+                },
+            )
+        }
+        Selection::Run { id, step } => {
+            let (body, context, receipt) =
+                Box::pin(release_run::read(runtime, review, request, id, step)).await?;
+            (
+                body,
+                ("workflow", context),
+                release_gate::Source::Run(receipt),
+            )
+        }
     };
-    let body = request
-        .proposed_html(member.as_str(), &text)
-        .ok_or("no matching HTML build")?
-        .to_owned();
     let content = ContentDigest::of_bytes(body.as_bytes());
     let target = inputs
         .options
@@ -120,16 +151,15 @@ pub(super) async fn hold(
         .join("releases")
         .join(request.resource.as_str())
         .join(format!("{content}.html"));
-    let ticket = candidate.ticket.to_string();
-    let review = render(request, &ticket, &content, &target, inputs)?;
+    let workflow = matches!(source, release_gate::Source::Run(_));
+    let review = render(request, context, &content, &target, inputs)?;
     let challenge = ContentDigest::of_bytes(review.as_bytes());
-    let gate = release_gate::hold(
+    let gate = Box::pin(release_gate::hold(
         runtime,
         member.as_str(),
-        &ticket,
         challenge.as_str(),
-        submitted.scope,
-    )
+        source,
+    ))
     .await?;
     Ok((
         Held {
@@ -138,6 +168,7 @@ pub(super) async fn hold(
             body: body.clone(),
         },
         Prompt {
+            workflow,
             body,
             review,
             challenge,
@@ -147,26 +178,35 @@ pub(super) async fn hold(
 
 fn render(
     request: &PublicationRequest,
-    ticket: &str,
+    (kind, context): (&str, serde_json::Value),
     content: &ContentDigest,
     target: &Path,
     inputs: &reload::Inputs<'_>,
 ) -> Result<String> {
-    Ok(serde_json::to_string_pretty(&serde_json::json!({
+    let review = serde_json::json!({
+        (kind):context,
+        "review_id":uuid::Uuid::new_v4().to_string(),
         "project":inputs.options.project,
         "team_sha256":ContentDigest::of_bytes(inputs.team),
         "destination_sha256":inputs.destination.map(ContentDigest::of_bytes),
         "additions_sha256":inputs.additions.iter().map(|bytes|ContentDigest::of_bytes(bytes)).collect::<Vec<_>>(),
         "operation":"build.publish",
         "request":request,
-        "turn":ticket,
         "local_file":target.to_str().ok_or("expected a UTF-8 state directory")?,
         "content_sha256":content,
-    }))?)
+    });
+    Ok(serde_json::to_string_pretty(&review)?)
 }
 
 impl Prompt {
     pub(super) fn confirm(&self, input: &mut impl BufRead) -> io::Result<bool> {
+        if self.workflow {
+            println!(
+                "Original workflow proposal. Read the member responses below before deciding."
+            );
+        } else {
+            println!("Chat proposal only. No workflow review is attached.");
+        }
         println!(
             "Review this local HTML file. Its contents are untrusted and may run code if opened."
         );

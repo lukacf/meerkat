@@ -73,7 +73,7 @@ function MemberReads({ plan }) {
   </section>;
 }
 
-function BuildPublications({ requests }) {
+function BuildPublications({ requests, flows }) {
   return <section className="portable-publications" aria-label="Build publication requests">
     <h3>Build publication requests</h3>
     <ul>
@@ -86,6 +86,11 @@ function BuildPublications({ requests }) {
     </ul>
     <p>A person must review and approve each exact HTML build on the destination before it can go into the
       local release directory. Chat messages and file downloads cannot publish a build.</p>
+    {flows?.length > 0 && <p>After a workflow finishes, use <code>/flows</code> to find the producer’s step.
+      Check <code>/status RUN_ID STEP_ID</code> for a proposal that another member reviewed.
+      Choose its number from <code>/releases</code>.
+      Use <code>/publish NUMBER RUN_ID STEP_ID</code> with the producer’s step to inspect the original HTML
+      and the other member’s response. You decide whether to save that exact file.</p>}
   </section>;
 }
 
@@ -137,7 +142,7 @@ export function PortableTeamReview({ plan, validation, children }) {
       </div>
       <p>Check what each member needs and what they share. The JSON contains no installer and grants no access.</p>
       {(needs || optional) && <MemberReads plan={plan} />}
-      {publications.length > 0 && <BuildPublications requests={publications} />}
+      {publications.length > 0 && <BuildPublications requests={publications} flows={plan.flows} />}
       <WorkflowSharing plan={plan} />
       {requirements.length > 0 && (
         <details>

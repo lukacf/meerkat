@@ -217,7 +217,8 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
         }
     }
 
-    fn flow_status(&self, flows: &Workflows, args: &str) {
+    fn flow_status(&self, review: &Review, args: &str) {
+        let flows = &review.flows;
         let mut words = args.split_whitespace();
         let id = words.next().and_then(|word| word.parse::<RunId>().ok());
         let step = words.next();
@@ -230,6 +231,16 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
             && let Some(summary) = flows.summary(&id, &run, step)
         {
             println!("{summary}");
+            if let Some(step) = step {
+                for (index, request) in review.publications.iter().enumerate() {
+                    if super::release_run::proposal(review, request, &id, step, &run).is_some() {
+                        println!(
+                            "Review the original build with /publish {} {id} {step}",
+                            index + 1
+                        );
+                    }
+                }
+            }
         } else {
             println!(
                 "Could not verify this run against the reviewed team. Check Meta's run ledger."
@@ -539,10 +550,16 @@ pub(super) fn run_local<B: BufRead>(
             "Build proposed. Use /publish {} to review before delivery.",
             index + 1
         );
-        Some(release::Candidate { index, ticket })
+        Some(release::Candidate {
+            index,
+            selection: release::Selection::Turn(ticket),
+        })
     };
     if !review.publications.is_empty() {
-        println!("Local build proposals   /releases   /publish NUMBER");
+        println!("Local build proposals   /releases   Chat only   /publish NUMBER");
+        if !review.flows.reviewed.is_empty() {
+            println!("Original workflow build   /publish NUMBER RUN_ID STEP_ID");
+        }
     }
     if !review.flows.reviewed.is_empty() {
         println!(
@@ -565,6 +582,16 @@ pub(super) fn run_local<B: BufRead>(
             Some(pair @ ("/run" | "/daily", _)) => pair,
             _ => line.split_once(' ').unwrap_or((line, "")),
         };
+        // A workflow selection must never fall back to an older chat proposal.
+        if matches!(
+            command,
+            "/status" | "/flows" | "/run" | "/daily" | "/schedules" | "/unschedule"
+        ) && candidate.take().is_some()
+        {
+            println!(
+                "Cleared the chat proposal. Use the run ID and step to review a workflow build."
+            );
+        }
         match command {
             "" => (),
             "/quit" => return Ok(None),
@@ -574,14 +601,39 @@ pub(super) fn run_local<B: BufRead>(
                 }
                 if review.publications.is_empty() {
                     println!("This team cannot propose builds.");
+                } else if !review.flows.reviewed.is_empty() {
+                    println!(
+                        "For a completed proposal with a response from another member, use /publish NUMBER RUN_ID STEP_ID."
+                    );
                 }
             }
             "/publish" => {
-                let index = args
-                    .trim()
-                    .parse::<usize>()
-                    .ok()
-                    .and_then(|i| i.checked_sub(1));
+                let mut parts = args.split_whitespace();
+                let index = parts
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .and_then(|i| i.checked_sub(1))
+                    .filter(|&i| i < review.publications.len());
+                if let Some(run) = parts.next() {
+                    candidate = None;
+                    let (Some(index), Ok(id), Some(step), None) =
+                        (index, run.parse::<RunId>(), parts.next(), parts.next())
+                    else {
+                        println!("Use /publish NUMBER RUN_ID STEP_ID with a completed build.");
+                        continue;
+                    };
+                    act(
+                        Local::Publish(release::Candidate {
+                            index,
+                            selection: release::Selection::Run {
+                                id,
+                                step: step.to_owned(),
+                            },
+                        }),
+                        input,
+                    )?;
+                    continue;
+                }
                 match candidate.take() {
                     Some(proposal) if Some(proposal.index) == index => {
                         act(Local::Publish(proposal), input)?
@@ -641,7 +693,7 @@ pub(super) fn run_local<B: BufRead>(
                     }
                 }
             },
-            "/status" => client.flow_status(&review.flows, args.trim()),
+            "/status" => client.flow_status(review, args.trim()),
             "/members" => {
                 for member in client.members()? {
                     println!("{member:?}");

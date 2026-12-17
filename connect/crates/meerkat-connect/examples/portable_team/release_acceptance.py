@@ -55,8 +55,13 @@ def publication_prompt(child):
             raw = output[output.index(b"{"):output.index(b"\nComplete HTML (quoted)")]
             digest = hashlib.sha256(raw).hexdigest()
             assert match.group(1).decode() == digest
-            return digest, json.loads(raw)
-    assert b"No matching build" in output, output
+            review = json.loads(raw)
+            if "turn" in review:
+                assert b"Chat proposal only. No workflow review is attached." in output
+            else:
+                assert "workflow" in review and b"Original workflow proposal." in output
+            return digest, review
+    assert b"No matching build" in output or b"could not verify and hold" in output, output
     return None
 
 
@@ -84,8 +89,8 @@ def session(binary, root, team, review_line, first=False):
                 send(answer)
             return prompt(child, 70)
 
-        def hold():
-            send("/publish 1")
+        def hold(selection=""):
+            send(("/publish 1 " + selection).strip())
             return publication_prompt(child)
 
         def interrupt():
@@ -112,6 +117,27 @@ def session(binary, root, team, review_line, first=False):
                 child.kill()
 
 
+def audit_entries(binary, root, team, review_line):
+    state = root / "state"
+    startup = state / "startup.json"
+    config = root / "loopback.toml"
+    # Reopen in trusted local RPC mode and ask Meta, the decision owner.
+    requests = [
+        {"id": 1, "jsonrpc": "2.0", "method": "meta/gating/pending", "params": {}},
+        {"id": 2, "jsonrpc": "2.0", "method": "meta/gating/audit", "params": {"limit": 100}},
+    ]
+    inspected = subprocess.run(
+        [binary, "--team", team, "--project", "daily-arcade", "--approved-sha256", review_line.split()[1],
+         "--destination", startup, "--destination-sha256", hashlib.sha256(startup.read_bytes()).hexdigest(),
+         "--state-dir", state, "--meerkat-config", config],
+        cwd=root, env=operator_environment(root), check=True, capture_output=True, timeout=70,
+        input="".join(json.dumps(request) + "\n" for request in requests), text=True)
+    pending, audit = [json.loads(line)["result"] for line in inspected.stdout.splitlines()]
+    assert pending["pending"] == []
+    rows = audit["entries"]
+    return rows
+
+
 def exercise(binary, root, server, team, review_line):
     state = root / "state"
     releases = state / "releases"
@@ -120,7 +146,7 @@ def exercise(binary, root, server, team, review_line):
     config.write_text(CONFIG.format(port=server.server_port))
     server.calls, server.paths = [], []
     server.reads = {0: "read_ideas"}
-    server.replies = {1: HTML, **dict.fromkeys(range(2, 8), PROPOSAL)}
+    server.replies = {1: HTML, **dict.fromkeys(range(2, 9), PROPOSAL)}
     startup = state / "startup.json"
     actions = {}
 
@@ -205,21 +231,11 @@ def exercise(binary, root, server, team, review_line):
         confirmation, _ = propose("Propose the same build again.")
         assert "No file was replaced." in command(confirmation)
         assert published() == original, "The original release was overwritten"
+        assert "Build proposed." in command("Prepare a separate chat proposal.")
+        assert "Cleared the chat proposal" in command("/flows")
+        assert hold() is None, "Workflow selection retained a stale chat proposal"
 
-    # Reopen in trusted local RPC mode and ask Meta, the decision owner.
-    requests = [
-        {"id": 1, "jsonrpc": "2.0", "method": "meta/gating/pending", "params": {}},
-        {"id": 2, "jsonrpc": "2.0", "method": "meta/gating/audit", "params": {"limit": 100}},
-    ]
-    inspected = subprocess.run(
-        [binary, "--team", team, "--project", "daily-arcade", "--approved-sha256", review_line.split()[1],
-         "--destination", startup, "--destination-sha256", hashlib.sha256(startup.read_bytes()).hexdigest(),
-         "--state-dir", state, "--meerkat-config", config],
-        cwd=root, env=operator_environment(root), check=True, capture_output=True, timeout=70,
-        input="".join(json.dumps(request) + "\n" for request in requests), text=True)
-    pending, audit = [json.loads(line)["result"] for line in inspected.stdout.splitlines()]
-    assert pending["pending"] == []
-    rows = audit["entries"]
+    rows = audit_entries(binary, root, team, review_line)
     terminals = ["rejection_decided"] * 3 + ["request_withdrawn"] + ["approval_decided"] * 2
     for (digest, ticket), decision in zip(actions.items(), terminals, strict=True):
         creation, = (r for r in rows if r["event_type"] == "pending_created"
@@ -231,7 +247,7 @@ def exercise(binary, root, server, team, review_line):
     assert published() == original
     print("Restored Meta audit has three rejections, one withdrawal, two approvals and no pending review.")
 
-    assert server.paths == ["/v1/responses"] * 8, server.paths
+    assert server.paths == ["/v1/responses"] * 9, server.paths
     for request in server.calls:
         names = {tool["name"] for tool in request["tools"]}
         assert "read_ideas" in names, names

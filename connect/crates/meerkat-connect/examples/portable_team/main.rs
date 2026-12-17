@@ -7,6 +7,7 @@ mod open;
 mod operator;
 mod release;
 mod release_gate;
+mod release_run;
 mod reload;
 mod stdio;
 

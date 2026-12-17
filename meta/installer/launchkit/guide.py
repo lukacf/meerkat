@@ -573,9 +573,20 @@ any unfinished application work in the brief.
 For a private single-file HTML release with individual review, the producer
 may request build.publish with effect "write" and review "operator". Keep
 the producer's other tools off and make other profiles read-only. The portable
-export makes every profile read-only. The local operator can save one approved
-file privately. Ask before choosing this handoff. Keep public upload, hosting,
-scheduling and testing open until each is implemented and verified.
+export makes every profile read-only. Ask before choosing this local handoff.
+The producer can propose a build in chat. For a workflow handoff, give a
+different member a source review step that depends directly on the producer
+step. In the producer step prompt require exactly one self-contained HTML
+document starting with <!doctype html> and ending with </html>, no Markdown
+or commentary, followed by one newline and this exact final line, replacing
+RESOURCE, PURPOSE and MEMBER with the declared values and full producer identity.
+Please review build.publish on RESOURCE for PURPOSE (MEMBER).
+This only requests review. After both steps complete, the local operator can
+select the producer output with /publish NUMBER RUN_ID STEP. Saving the file
+privately requires separate operator confirmation. The handoff never executes
+the HTML or publishes it online.
+Keep public upload, hosting, scheduling and testing open until each is
+implemented and verified.
 An MCP grant does not supply inbound chat, recurring jobs or a custom UI.
 Knowledge service read access does not ingest data; understand what knowledge should be
 retained/shared and state its actual ingestion/hosting requirements later.

@@ -70,7 +70,7 @@ itch.io.
 1. Inspect the team file. In Forge, check **Requested reads** and **Build
    publication requests** separately. For the example file in this
    checkout, the reviewed line is
-   `daily-arcade 06eca01756b87ed0069991e1c18807ac9c833df300a295c29684d0cf2d3e1f4f`.
+   `daily-arcade 199a5960ea4dc7e54d1ebdba5ebda5cd5a158c39e43df7786916d43d820fa881`.
    For your own export, use the line from Forge.
 2. Run `portable_team open connect/crates/meerkat-connect/tests/fixtures/portable/studio.json`
    from the workspace root, or substitute the path to your export.
@@ -81,25 +81,34 @@ itch.io.
    To repeat it daily, see [Set a daily time](#set-a-daily-time). Use
    `/status RUN_ID build` and `/status RUN_ID review` to inspect both
    results. Workflow output never creates a pending publication.
-4. Ask the producer in chat to propose the chosen single-file game for
-   local release. Use `/releases` to see who can propose what. Check the
-   exact content again. A new reply can differ from the earlier draft.
-   A complete proposal starts with `<!doctype html>`, ends with `</html>`
-   and has this exact line after the document.
+4. Use `/releases` to check the producer and destination. Enter
+   `/publish 1 RUN_ID build` with the completed run ID. This selects the
+   original proposal, even after restart. No member has to recreate it.
+   Check the other member’s response and decide whether the build is good
+   enough. A response can recommend against release.
+5. Check the project, member, resource, destination, file digest and
+   complete quoted HTML. Treat the document as untrusted code. Press Enter
+   to reject or type the displayed `publish` command with its review digest
+   within ten minutes. Each decision consumes its confirmation code.
 
-   ```text
-   Please review build.publish on studio-daily for game-release (producer:main).
-   ```
+For a workflow, the producer must propose a complete document in one
+step. At least one other member must respond in a step that directly
+depends on it. The operator checks the completed run, exact roster
+bindings and recorded outputs. It shows every such response, up to
+128 KiB in total. If the responses exceed that limit, the review is
+refused. You can select a completed proposal again for a fresh review.
 
-5. Use `/publish 1` on the proposed build. Check the project, member,
-   resource, destination, file digest and complete quoted HTML. Treat the
-   document as untrusted code. Nothing in the model reply can confirm a
-   release. Press Enter to reject or type the displayed `publish` command
-   with its review digest within ten minutes. Each decision consumes its
-   proposal. Request a new one to try again.
+Alternatively, ask for a new proposal in chat and use `/publish 1` on
+the latest tracked, complete reply from the current member session.
+This path has no independent workflow review. Using a workflow or
+calendar command clears the pending chat proposal. Both paths require one
+HTML document of at most 128 KiB, starting with `<!doctype html>` and
+ending with `</html>`, followed by a newline and this exact line.
 
-The operator accepts only a tracked, complete reply from the current
-member session. Truncated output and documents over 128 KiB are refused.
+```text
+Please review build.publish on studio-daily for game-release (producer:main).
+```
+
 Meta holds the action for review and must confirm storage of an approval
 before the operator writes a file. Ctrl-C during review withdraws the hold.
 Restarting does not resume or replay a proposal. After a crash, an old
@@ -810,8 +819,10 @@ meta/installer/.venv/bin/python -B "$sample/studio_acceptance.py" /path/to/porta
 
 This takes about two minutes. The operator reopens before the scheduled
 run. The playtester receives HTML from the producer. The test checks that
-no file appeared, stops future runs, reopens once more and asks for an
-explicit proposal. The operator checks the content digest before delivery.
+no file appeared, stops future runs and reopens once more. The operator
+selects the original proposal, rejects a stale confirmation, checks the
+content digest and verifies the approval in Meta after another restart.
+The producer receives no additional model request.
 For the launch briefing, run `daily_acceptance.py` instead. Set
 `CONNECT_GUIDED_INTERVIEW=1` for Chromium and `CONNECT_DAILY_DRAIN=1` to
 request shutdown while the first model response is outstanding. To test

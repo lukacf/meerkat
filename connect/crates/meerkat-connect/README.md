@@ -374,7 +374,10 @@ The host needs no Forge process or independent workflow scheduler.
 The interactive example can [run a reviewed workflow daily](examples/portable_team/README.md#set-a-daily-time).
 Core owns the calendar. Each occurrence uses its delivery key to start
 one Meta run with the reviewed role targets. The operator approves the
-schedule separately from any release.
+schedule separately from any release. The [studio example](examples/portable_team/README.md#review-a-game-build-locally)
+lets that operator inspect and save a private HTML proposal from the
+original completed workflow, together with feedback from a different
+member displayed during review. Only the HTML goes into the release file.
 
 With `meta-host`, the same library reads the [base destination](examples/portable_team/launch-brief.history.json)
 and [additional reads](examples/portable_team/launch-brief.decision.json)

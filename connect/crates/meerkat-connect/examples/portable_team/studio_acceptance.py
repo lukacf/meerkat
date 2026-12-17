@@ -13,7 +13,7 @@ import time
 
 from daily_acceptance import RUNS, SCHEDULES
 from guided_download import interview
-from release_acceptance import CONFIG, CONTENT, DIGEST, HTML, PROPOSAL, Provider, session
+from release_acceptance import CONFIG, CONTENT, DIGEST, PROPOSAL, Provider, audit_entries, session
 
 
 FEEDBACK = "The two parcels are tap targets. Test their spacing on a phone before release."
@@ -25,7 +25,7 @@ def exercise(binary, root, server):
     (root / "loopback.toml").write_text(CONFIG.format(port=server.server_port))
     server.calls, server.paths = [], []
     server.reads = {0: "read_ideas"}
-    server.replies = {1: HTML, 2: FEEDBACK, 3: PROPOSAL}
+    server.replies = {1: PROPOSAL, 2: FEEDBACK}
     releases = root / "state/releases"
 
     with session(binary, root, team, line, first=True) as (command, hold, _):
@@ -52,8 +52,10 @@ def exercise(binary, root, server):
                 break
             assert time.time() < due + 120, result
             time.sleep(0.5)
-        assert "Moon Post" in command(f"/status {run} build")
-        assert FEEDBACK in command(f"/status {run} review")
+        build = command(f"/status {run} build")
+        assert "Moon Post" in build and f"/publish 1 {run} build" in build, build
+        feedback = command(f"/status {run} review")
+        assert FEEDBACK in feedback and "/publish " not in feedback, feedback
         assert len(server.calls) == 3
         assert "local idea" in json.dumps(server.calls[1]["input"])
         tester = json.dumps(server.calls[2]["input"])
@@ -66,21 +68,41 @@ def exercise(binary, root, server):
         assert not SCHEDULES.search(command("/schedules"))
         assert FEEDBACK in command(f"/status {run} review")
         assert len(server.calls) == 3 and hold() is None
-        reply = command("Propose the same Moon Post HTML for a private local release.")
-        assert "Build proposed." in reply
-        challenge, review = hold()
-        assert review["content_sha256"] == DIGEST and not releases.exists()
+        assert hold(f"{run} review") is None
+        assert hold("00000000-0000-0000-0000-000000000001 build") is None
+        assert not releases.exists()
+        selected = f"{run} build"
+        stale, review = hold(selected)
+        assert "turn" not in review
+        assert review["content_sha256"] == DIGEST
+        source = review["workflow"]
+        assert source["run_id"] == run and source["flow_id"] == "prototype" and source["step"] == "build"
+        assert source["responses"] == [dict(member="tester:main", step="review", output=FEEDBACK)]
+        assert "Rejected" in command("") and not releases.exists()
+        second, repeated = hold(selected)
+        assert second != stale and repeated["workflow"] == source
+        assert "Rejected" in command("publish " + stale) and not releases.exists()
+        challenge, final = hold(selected)
+        assert final["workflow"] == source and final["content_sha256"] == DIGEST
         assert "Delivered locally" in command("publish " + challenge)
         target, = releases.rglob("*.html")
         assert target.read_bytes() == CONTENT
 
-    assert server.paths == ["/v1/responses"] * 4
+    rows = audit_entries(binary, root, team, line)
+    for digest, outcome in [(stale, "rejection_decided"), (second, "rejection_decided"),
+                            (challenge, "approval_decided")]:
+        creation, = (r for r in rows if r["event_type"] == "pending_created"
+                     and r["detail"]["action"] == "publish_local_file:sha256:" + digest)
+        assert creation["actor_id"] == "producer:main"
+        assert creation["detail"]["origin"]["interaction_id"] == f"workflow/{run}/build"
+        assert any(r["pending_id"] == creation["pending_id"] and r["event_type"] == outcome for r in rows)
+    assert server.paths == ["/v1/responses"] * 3
     for index, request in enumerate(server.calls):
         tools = {tool["name"] for tool in request["tools"]}
         assert ("read_ideas" in tools) == (index != 2), tools
         assert not any(any(key in name for key in ("schedule", "publish", "upload", "write", "shell"))
                        for name in tools), tools
-    print("An explicit new proposal and operator decision delivered the identical HTML privately.")
+    print("Approved the reviewed HTML from the original run with no new turn. Verified all three Meta decisions.")
 
 
 if __name__ == "__main__":

@@ -105,8 +105,12 @@ uses version 1.
 
 Review **Build publication requests** separately from **Requested reads**.
 The [studio walkthrough](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#review-a-game-build-locally)
-shows how an operator can approve one private HTML file. The handoff
-leaves public delivery and any required service checks open.
+shows how an operator can approve one private HTML file. For a workflow
+proposal, assign a different member to respond directly to the producer’s
+output. On the destination host, inspect the completed producer step with
+`/status RUN_ID STEP_ID`. Use the command it offers to review the exact
+HTML and all direct responses from other members. A response never
+authorizes delivery. Public delivery and service checks remain separate.
 
 Native memory may be enabled or disabled. The host must support each selected
 provider and model. Version 1 supports local Mac and Linux plans with the

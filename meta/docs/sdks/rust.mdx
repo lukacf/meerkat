@@ -930,6 +930,43 @@ traceability document, including evidence for statuses that require it; it does
 not accept an array of status names. See [Governance](/reference/governance)
 for complete examples and the validators' limits.
 
+## Console log stores
+
+The stock memory and SQLite stores use the same generated send machine.
+A send is delivered when the runtime admits the input. The turn can
+still fail later. A held input has no submission. A submitted input with
+a missing receipt may already be running.
+
+A custom `ConsoleLogStore` that accepts sends needs conditional writes.
+The gateway checks `supports_send_transitions()` before reserving a new
+send, including a classic send. To upgrade a store, follow these steps.
+
+1. Read the input by mob and frame ID inside a transaction. Pass that
+   frame and the supplied note to `SendTransition::prepare_change`.
+   The helper checks the phase, any expected revision and the evidence
+   that the command needs. Return `Ok(None)` for a refused command.
+2. Implement `commit_send_change`. Compare the stored mob, ID, status and
+   version and persist both returned rows atomically. Return the updated
+   input and the stored timeline marker as a `ConsoleSendCommit`. Reject
+   raw status edits of send inputs. A conflict must leave both rows alone.
+   The input carries failure evidence even if a separate human-readable
+   failure message cannot be appended.
+3. Keep the existing single-mob methods scoped to the default mob.
+   Implement `send_recovery_page` in descending cursor order. Return an
+   exclusive, strictly decreasing continuation even for an empty window
+   with older rows. Keep send inputs across timeline pruning. An unknown
+   status should be visible for repair as `ConsoleFrameStatus::Unrecognized`.
+4. Advertise support after testing competing claims, an interrupted write
+   and recovery after reopen. The compatibility implementation of
+   `commit_send_change` calls `transition_send_frame_of_mob` and appends
+   the marker separately. A crash between these operations can lose the
+   marker. The default recovery reader covers only the legacy first page.
+
+`SendState::apply` previews legal effects. Use the storage helper for an
+actual change. The compatibility methods on `SourceIngestionState` and
+`ReplaySubscriptionState` are deprecated. Source registration and replay
+use the results of the actual reads and writes.
+
 ## HTTP routers
 
 Build Axum routers for serving the console and interactions:

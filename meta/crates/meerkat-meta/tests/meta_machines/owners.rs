@@ -14,11 +14,18 @@ struct Bridge {
     consumers: &'static [(&'static str, usize)],
 }
 
-const BRIDGES: &[Bridge] = &[Bridge {
-    path: "runtime/gating/protocol.rs",
-    machines: &["ApprovalChainMachine", "ApprovalNoticeMachine"],
-    consumers: &[("admit", 2), ("notice_step", 1), ("change", 1)],
-}];
+const BRIDGES: &[Bridge] = &[
+    Bridge {
+        path: "runtime/gating/protocol.rs",
+        machines: &["ApprovalChainMachine", "ApprovalNoticeMachine"],
+        consumers: &[("admit", 2), ("notice_step", 1), ("change", 1)],
+    },
+    Bridge {
+        path: "console_aggregator/state.rs",
+        machines: &["ConsoleSendMachine"],
+        consumers: &[("step", 1)],
+    },
+];
 
 #[derive(Default)]
 struct Scan<'a> {

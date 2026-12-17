@@ -7928,9 +7928,10 @@ struct SubmittingSendBinder {
     inner: Arc<dyn crate::identity_first::GovernedInputBinder>,
     aggregator: MetaConsoleAggregator,
     frame_id: String,
+    mob: Option<meerkat_mob::MobId>,
     /// The frame's dispatch ownership, kept for as long as anything holds
     /// this binder.
-    _owner: Option<Arc<crate::console_aggregator::SendDispatchClaim>>,
+    owner: Option<Arc<crate::console_aggregator::SendDispatchClaim>>,
 }
 
 impl SubmittingSendBinder {
@@ -7938,13 +7939,15 @@ impl SubmittingSendBinder {
         inner: Arc<dyn crate::identity_first::GovernedInputBinder>,
         aggregator: MetaConsoleAggregator,
         frame_id: String,
+        mob: Option<meerkat_mob::MobId>,
         owner: Option<Arc<crate::console_aggregator::SendDispatchClaim>>,
     ) -> Self {
         Self {
             inner,
             aggregator,
             frame_id,
-            _owner: owner,
+            mob,
+            owner,
         }
     }
 }
@@ -7996,8 +7999,14 @@ impl crate::identity_first::GovernedInputBinder for SubmittingSendBinder {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let aggregator = self.aggregator.clone();
             let frame_id = self.frame_id.clone();
+            let mob = self.mob.clone();
+            let claim = self.owner.clone();
             runtime.spawn(async move {
-                match aggregator.mark_interaction_unresolved(&frame_id).await {
+                let _owner = claim;
+                match aggregator
+                    .mark_interaction_unresolved_of_mob(mob.as_ref(), &frame_id)
+                    .await
+                {
                     // Recorded, or the send settled first.
                     Ok(()) | Err(ConsoleSendError::State(_)) => {}
                     Err(error) => tracing::warn!(
@@ -8039,7 +8048,7 @@ impl SubmittingSendBinder {
         Box::pin(async move {
             self.inner.submitting(session_id).await?;
             self.aggregator
-                .mark_interaction_submitted(&self.frame_id, session_id)
+                .mark_interaction_submitted_of_mob(self.mob.as_ref(), &self.frame_id, session_id)
                 .await
                 .map_err(|error| {
                     crate::identity_first::GovernedBindRefusal::unavailable(format!(
@@ -8768,31 +8777,15 @@ async fn console_send_identity_first_governed(
                 // that its input was admitted (absent, or unknown: no session
                 // to read, no runtime serves it, the read failed or ran late),
                 // as the same input, keyed and identified by its frame. Its
-                // dispatch begins first (`StartDispatch`, a compare-and-set on
-                // the frame), then its hold is taken (a compare-and-set): a
-                // replay that loses either dispatches nothing, and a stop in
-                // between leaves the send `dispatching`, which the next replay
-                // dispatches.
+                // dispatch starts and its hold is consumed in one
+                // versioned write. A competing replay gets no dispatch.
                 NativeSendObservation::Absent | NativeSendObservation::Unknown { .. }
                     if governed.is_some()
                         && crate::console_aggregator::governed_send_submitted_nothing(&frame) =>
                 {
-                    aggregator.begin_held_send_redispatch(&frame, &claim)?;
-                    if frame.status != crate::console_aggregator::ConsoleFrameStatus::Dispatching {
-                        match aggregator
-                            .mark_interaction_dispatching_of_mob(mob, &frame.id)
-                            .await
-                        {
-                            Ok(()) => {}
-                            // Another dispatch of it began first.
-                            Err(ConsoleSendError::State(_)) => return Ok(accepted),
-                            Err(error) => return Err(error.into()),
-                        }
-                    }
-                    if frame.payload.get("delivery_hold").is_some()
-                        && !aggregator
-                            .take_interaction_delivery_hold_of_mob(mob, &frame.id)
-                            .await?
+                    if !aggregator
+                        .begin_held_send_redispatch(&frame, &claim)
+                        .await?
                     {
                         return Ok(accepted);
                     }
@@ -8835,6 +8828,7 @@ async fn console_send_identity_first_governed(
                 inner,
                 aggregator.clone(),
                 accepted.input_frame_id.clone(),
+                mob.cloned(),
                 claim.clone(),
             ))
                 as Arc<dyn crate::identity_first::GovernedInputBinder>)
@@ -8967,7 +8961,6 @@ async fn console_send_identity_first_governed(
     let dispatch_aggregator = aggregator.clone();
     // The marks of the detached dispatch name the send's mob too.
     let dispatch_mob = mob.cloned();
-    let failed_mob = mob.cloned();
     let dispatch_events = console_events.cloned();
     let dispatch_identity = identity.clone();
     let dispatch_content = content.clone();
@@ -8984,7 +8977,6 @@ async fn console_send_identity_first_governed(
     // The dispatch runs detached; a panic or runtime abort inside it must
     // still terminalize the accepted frame, otherwise every replay of this
     // idempotency key reports Accepted for input that never reached the model.
-    let failed_aggregator = aggregator.clone();
     let failed_frame_id = accepted.input_frame_id.clone();
     let failed_identity = identity.clone();
     let dispatch_claim = claim;
@@ -9097,13 +9089,14 @@ async fn console_send_identity_first_governed(
     });
     tokio::spawn(async move {
         if let Err(join_error) = dispatch.await {
-            let _ = failed_aggregator
-                .mark_interaction_delivery_failed_of_mob(failed_mob.as_ref(), &failed_frame_id)
-                .await;
+            // Losing the task is no evidence of native refusal. A
+            // submitted input may already have been admitted. Leave
+            // settlement to the keyed evidence read on replay/restart.
             tracing::error!(
                 identity = %failed_identity,
-                error = %join_error,
-                "console identity-first dispatch aborted before delivery settled; frame marked failed"
+                frame_id = %failed_frame_id,
+                cancelled=join_error.is_cancelled(),
+                "console dispatch ended without a receipt, awaiting evidence"
             );
         }
     });

@@ -889,7 +889,7 @@ async fn a_version_5_log_is_refused() -> TestResult {
 /// mob, on a log of schema version 3 (no mob column, so every frame is the
 /// default mob's): each finds nothing and changes nothing, and the log is
 /// not moved; named for the default mob, the reads find its send and the
-/// status change reaches it.
+/// observed admission reaches it. Raw status changes always refuse sends.
 #[tokio::test]
 async fn the_operations_that_name_a_hosted_mob_find_nothing_on_a_version_3_log() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -938,8 +938,14 @@ async fn the_operations_that_name_a_hosted_mob_find_nothing_on_a_version_3_log()
         .send_frame_by_interaction_of_mob(None, INTERACTION)
         .await?
         .map(|frame| frame.id);
+    assert!(
+        store
+            .update_frame_status_of_mob(None, &send.id, ConsoleFrameStatus::Delivered)
+            .await?
+            .is_none()
+    );
     let marked = store
-        .update_frame_status_of_mob(None, &send.id, ConsoleFrameStatus::Delivered)
+        .transition_send_frame_of_mob(None, &send.id, SendTransition::ObserveAdmission, None)
         .await?
         .map(|frame| frame.status);
     drop(store);

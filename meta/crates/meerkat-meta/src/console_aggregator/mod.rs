@@ -60,6 +60,7 @@ mod runtime_notice_tests;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-3"))]
 mod runtime_plane_writer_tests;
+mod send_machine;
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-2"))]
 mod send_mob_tests;
@@ -69,6 +70,8 @@ mod send_recovery;
 mod send_recovery_tests;
 mod send_scope;
 mod state;
+use send_machine::SendPlan;
+use state::CheckedCommand;
 mod store;
 // The thread a send records is used outside tests; the delivery into it is
 // not yet. The console's requester reply route, its first caller, removes
@@ -130,8 +133,8 @@ pub use state::{
 };
 use store::stable_frame_id;
 pub use store::{
-    ConsoleLogError, ConsoleLogResult, ConsoleLogStore, ConsoleSendDedupeDurability,
-    InMemoryConsoleLogStore, SqliteConsoleLogStore,
+    ConsoleLogError, ConsoleLogResult, ConsoleLogStore, ConsoleSendCommit,
+    ConsoleSendDedupeDurability, InMemoryConsoleLogStore, SqliteConsoleLogStore,
 };
 pub(crate) use thread::{
     ConsoleSendThread, ConsoleThreadAudience, ConsoleThreadReference, KeptReplyServing,
@@ -2279,20 +2282,25 @@ impl MetaConsoleAggregator {
         let registration_activity = BackfillActivity::begin(&inner);
         tokio::spawn(async move {
             let _registration_activity = registration_activity;
-            let mut ingestion_state = SourceIngestionState::Registered;
-            if let Ok((next, _effects)) =
-                ingestion_state.apply(SourceIngestionTransition::StartBackfill)
-            {
-                ingestion_state = next;
-            }
-            if let Ok(events) = events_for_replay.replay_all(None).await {
-                for envelope in events {
-                    if let Err(error) =
-                        project_console_event(inner.clone(), &runtime_key_for_replay, envelope)
-                            .await
-                    {
-                        warn_event_not_written(&runtime_key_for_replay, "replay", &error);
+            // The live reader is already subscribed. A failed replay
+            // cannot certify that it has caught up.
+            match events_for_replay.replay_all(None).await {
+                Ok(events) => {
+                    for envelope in events {
+                        if let Err(error) =
+                            project_console_event(inner.clone(), &runtime_key_for_replay, envelope)
+                                .await
+                        {
+                            warn_event_not_written(&runtime_key_for_replay, "replay", &error);
+                        }
                     }
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        runtime_key = %runtime_key_for_replay,
+                        %error,
+                        "console event replay unavailable, recovering session history"
+                    )
                 }
             }
             spawn_session_history_backfill(
@@ -2305,12 +2313,6 @@ impl MetaConsoleAggregator {
                 runtime_key_for_replay.clone(),
                 None,
             );
-            if let Ok((next, _effects)) =
-                ingestion_state.apply(SourceIngestionTransition::BackfillComplete)
-            {
-                ingestion_state = next;
-            }
-            let _ = ingestion_state.apply(SourceIngestionTransition::StartLive);
         });
     }
 
@@ -4794,9 +4796,7 @@ impl MetaConsoleAggregator {
             crate::operator_notice::record_on_frame_payload(&mut new_frame.payload, mark);
         }
 
-        let _ = SendState::Requested
-            .apply(SendTransition::PersistAccepted)
-            .map_err(ConsoleSendError::State)?;
+        authorize_send_reservation(self.inner.store.as_ref())?;
         let witness = FrameWitness::of_capture(new_frame.source.member_provenance.take());
         let outcome = append_frame(&self.inner, new_frame, witness, FrameWriter::SendOrMark)
             .await
@@ -4821,23 +4821,12 @@ impl MetaConsoleAggregator {
                 frame: outcome.frame.clone(),
             });
         let accepted = accepted_from_frame(&outcome.frame);
-        if scope.is_scoped() && claim.is_none() {
-            // A concurrent identical send holds the claim; it finds this
-            // frame and owns its dispatch.
+        let Some(claim) =
+            claim.or_else(|| self.inner.send_dispatch_claims.claim(&outcome.frame.id))
+        else {
             return Ok(accepted);
-        }
-
-        let (dispatching, _effects) = SendState::AcceptedPersisted
-            .apply(SendTransition::StartDispatch)
-            .map_err(ConsoleSendError::State)?;
-        update_frame_status_and_emit(
-            &self.inner,
-            outcome.frame.mob_id.as_ref(),
-            &outcome.frame.id,
-            ConsoleFrameStatus::Dispatching,
-        )
-        .await
-        .map_err(ConsoleSendError::Log)?;
+        };
+        let dispatching = start_classic_dispatch(&self.inner, &outcome.frame, &claim).await?;
         faults::after_console_reserve();
 
         spawn_console_send_dispatch(
@@ -4845,8 +4834,7 @@ impl MetaConsoleAggregator {
             (resolved, host_policy),
             (content, request.selected_skill_keys()),
             handling_mode,
-            dispatching,
-            (outcome.frame, claim),
+            (dispatching, claim),
             interaction_id,
         );
         Ok(accepted)
@@ -4873,20 +4861,9 @@ impl MetaConsoleAggregator {
             NativeSendObservation::Absent if resend.keyed_and_pinned(&frame).await => {
                 let state = self.begin_send_redispatch(&frame, &claim)?;
                 let dispatching = if state == SendState::Dispatching {
-                    state
+                    frame
                 } else {
-                    let (dispatching, _effects) = state
-                        .apply(SendTransition::StartDispatch)
-                        .map_err(ConsoleSendError::State)?;
-                    update_frame_status_and_emit(
-                        &self.inner,
-                        frame.mob_id.as_ref(),
-                        &frame.id,
-                        ConsoleFrameStatus::Dispatching,
-                    )
-                    .await
-                    .map_err(ConsoleSendError::Log)?;
-                    dispatching
+                    start_classic_dispatch(&self.inner, &frame, &claim).await?
                 };
                 let interaction_id = accepted.interaction_id.clone();
                 spawn_console_send_dispatch(
@@ -4894,8 +4871,7 @@ impl MetaConsoleAggregator {
                     (resend.resolved.clone(), resend.host_policy.clone()),
                     (resend.content.clone(), resend.skill_references),
                     resend.handling_mode,
-                    dispatching,
-                    (frame, Some(claim)),
+                    (dispatching, claim),
                     interaction_id,
                 );
                 Ok(accepted)
@@ -4933,6 +4909,9 @@ impl MetaConsoleAggregator {
                 _ => self.inner.send_dispatch_claims.claim(&frame.id),
             };
             if let Some(claim) = claim {
+                self.inner
+                    .send_dispatch_claims
+                    .remember(&frame.id, frame.frame_version);
                 return Ok(ExistingSend::Unsettled(
                     accepted_from_frame(&frame),
                     claim,
@@ -4948,55 +4927,63 @@ impl MetaConsoleAggregator {
     pub(crate) async fn settle_admitted_send(
         &self,
         frame: &ConsoleFrame,
-        _owner: &SendDispatchClaim,
+        owner: &SendDispatchClaim,
     ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
-        let state = SendState::from_send_frame_status(frame.status)
-            .ok_or(ConsoleSendError::State("not a console send frame"))?;
-        let (_delivered, _effects) = state
-            .reconcile(SendEvidence::Admitted)
-            .map_err(ConsoleSendError::State)?;
-        let updated = update_frame_status_and_emit(
-            &self.inner,
-            frame.mob_id.as_ref(),
-            &frame.id,
-            ConsoleFrameStatus::Delivered,
-        )
-        .await
-        .map_err(ConsoleSendError::Log)?;
-        Ok(accepted_from_frame(updated.as_ref().unwrap_or(frame)))
+        let updated =
+            apply_owned_send(&self.inner, frame, owner, CheckedCommand::Admitted, None).await?;
+        Ok(accepted_from_frame(&updated))
     }
 
-    /// The typed transition of an owned, unsettled send whose input the
-    /// runtime does not hold and whose delivery is keyed and pinned: it is
-    /// dispatched again, in the state it is in. The caller dispatches.
     pub(crate) fn begin_send_redispatch(
         &self,
         frame: &ConsoleFrame,
-        _owner: &SendDispatchClaim,
+        owner: &SendDispatchClaim,
     ) -> Result<SendState, ConsoleSendError> {
         let state = SendState::from_send_frame_status(frame.status)
             .ok_or(ConsoleSendError::State("not a console send frame"))?;
-        let (state, _effects) = state
-            .reconcile(SendEvidence::AbsentRedispatchable)
+        let (state, effects) = state
+            .reconcile(frame.frame_version, SendEvidence::AbsentRedispatchable)
             .map_err(ConsoleSendError::State)?;
+        if owner.frame_id() != frame.id || effects.as_slice() != [SendEffect::DispatchSend] {
+            return Err(ConsoleSendError::State(
+                "send redispatch was not authorized",
+            ));
+        }
         Ok(state)
     }
 
-    /// A held governed send's replay, as the frame's one dispatch owner,
-    /// reconciled on the send's own hold: whatever the runtime's evidence
-    /// reads short of an admission, it is dispatched again (the caller then
-    /// takes the hold, [`Self::take_interaction_delivery_hold`]).
-    pub(crate) fn begin_held_send_redispatch(
+    /// One guarded write consumes the hold and records dispatch. A
+    /// competing change after the evidence read leaves this caller with
+    /// the original acceptance and no permission to dispatch.
+    pub(crate) async fn begin_held_send_redispatch(
         &self,
         frame: &ConsoleFrame,
-        _owner: &SendDispatchClaim,
-    ) -> Result<SendState, ConsoleSendError> {
-        let state = SendState::from_send_frame_status(frame.status)
-            .ok_or(ConsoleSendError::State("not a console send frame"))?;
-        let (state, _effects) = state
-            .reconcile(SendEvidence::Held)
-            .map_err(ConsoleSendError::State)?;
-        Ok(state)
+        owner: &SendDispatchClaim,
+    ) -> Result<bool, ConsoleSendError> {
+        if owner.frame_id() != frame.id {
+            return Err(ConsoleSendError::State(
+                "send claim does not match the input",
+            ));
+        }
+        let transition = SendTransition::checked(
+            frame.frame_version,
+            CheckedCommand::Resume {
+                pre_submission: governed_send_submitted_nothing(frame),
+            },
+        );
+        let Some(updated) = self
+            .inner
+            .store
+            .commit_send_change(frame.mob_id.as_ref(), &frame.id, transition, None)
+            .await
+            .map_err(ConsoleSendError::Log)?
+        else {
+            return Ok(false);
+        };
+        emit_frame_updated(&self.inner, updated)
+            .await
+            .map_err(ConsoleSendError::Log)?;
+        Ok(true)
     }
 
     /// Test seam: every send observation reads `reader`'s admission
@@ -5162,11 +5149,12 @@ impl MetaConsoleAggregator {
     }
 
     /// Settle, from native admission evidence, the console sends a previous
-    /// process accepted but did not see settle. Bounded (the newest
-    /// [`send_recovery::SEND_SWEEP_WINDOW`] frames, at most
-    /// [`send_recovery::SEND_SWEEP_LIMIT`] sends, one overall deadline, and
-    /// [`send_recovery::BOOT_SEND_READ_BOUND`] per send's evidence), since it
-    /// runs before the gateway serves; a send whose evidence the store did
+    /// process accepted but did not see settle. One page runs before
+    /// serving. Each page walks up to [`send_recovery::SEND_SWEEP_WINDOW`]
+    /// indexed rows and examines up to [`send_recovery::SEND_SWEEP_LIMIT`]
+    /// sends under one deadline. A background task continues backwards,
+    /// releasing the log and yielding between pages. Each evidence read
+    /// gets [`send_recovery::BOOT_SEND_READ_BOUND`]. A send whose store did
     /// not answer in time stays unsettled for its sender's recovery, which
     /// waits longer. Evidence only: a send whose input was admitted is
     /// settled delivered; a submitted send whose input the runtime does not
@@ -5190,17 +5178,83 @@ impl MetaConsoleAggregator {
         mob: Option<&meerkat_mob::MobId>,
         registration: Option<uuid::Uuid>,
     ) -> SendSweepOutcome {
-        let deadline = tokio::time::Instant::now() + send_recovery::SEND_SWEEP_DEADLINE;
-        let frames = match self
-            .inner
-            .store
-            .unsettled_send_frames_of_mob(
+        let (mut result, mut before) = self.reconcile_send_page(mob, registration, None).await;
+        if let Some(first) = before
+            && mob.is_none()
+        {
+            // Startup waits for one bounded page only. Keep neither a
+            // disposed aggregator nor a retired runtime alive between pages.
+            let weak = Arc::downgrade(&self.inner);
+            let scope = self.member_scope.clone();
+            tokio::spawn(async move {
+                let mut ceiling = first;
+                loop {
+                    tokio::task::yield_now().await;
+                    let Some(inner) = weak.upgrade() else {
+                        break;
+                    };
+                    let handle = MetaConsoleAggregator {
+                        inner,
+                        member_scope: scope.clone(),
+                    };
+                    let (_, next) = handle.reconcile_send_page(None, None, Some(ceiling)).await;
+                    let Some(next) = next.filter(|n| *n < ceiling) else {
+                        break;
+                    };
+                    ceiling = next;
+                }
+            });
+            result.completed = false;
+            return result;
+        }
+        // A hosted mob's entire sweep already runs in a background
+        // task. Every page and write still requires its registration.
+        while let Some(ceiling) = before {
+            tokio::task::yield_now().await;
+            if self.sweep_permit(mob, registration).is_err() {
+                result.completed = false;
+                break;
+            }
+            let (page, next) = self
+                .reconcile_send_page(mob, registration, Some(ceiling))
+                .await;
+            result.examined += page.examined;
+            result.delivered += page.delivered;
+            result.lost += page.lost;
+            result.completed &= page.completed;
+            before = next.filter(|n| *n < ceiling);
+        }
+        result
+    }
+
+    /// Both launches share the same read budget. Never cancel a settlement
+    /// that already holds a claim and may have committed to the log.
+    async fn read_send_page(
+        &self,
+        mob: Option<&meerkat_mob::MobId>,
+        before: Option<u64>,
+        deadline: tokio::time::Instant,
+    ) -> ConsoleLogResult<(Vec<ConsoleFrame>, Option<u64>)> {
+        tokio::time::timeout_at(
+            deadline,
+            self.inner.store.send_recovery_page(
                 mob,
+                before,
                 send_recovery::SEND_SWEEP_WINDOW,
                 send_recovery::SEND_SWEEP_LIMIT,
-            )
-            .await
-        {
+            ),
+        )
+        .await?
+    }
+
+    async fn reconcile_send_page(
+        &self,
+        mob: Option<&meerkat_mob::MobId>,
+        registration: Option<uuid::Uuid>,
+        before: Option<u64>,
+    ) -> (SendSweepOutcome, Option<u64>) {
+        let deadline = tokio::time::Instant::now() + send_recovery::SEND_SWEEP_DEADLINE;
+        let (frames, mut next) = match self.read_send_page(mob, before, deadline).await {
             Ok(frames) => frames,
             Err(error) => {
                 tracing::warn!(
@@ -5208,12 +5262,12 @@ impl MetaConsoleAggregator {
                     %error,
                     "console send reconciliation could not list unsettled sends"
                 );
-                return SendSweepOutcome::default();
+                return (SendSweepOutcome::default(), None);
             }
         };
         let mut outcome = SendSweepOutcome::default();
-        // Cut at its limit, the sweep leaves the sends past it to the next.
-        let mut completed = frames.len() < send_recovery::SEND_SWEEP_LIMIT;
+        let mut completed = true;
+        let mut oldest_examined = before;
         for frame in frames {
             if tokio::time::Instant::now() >= deadline {
                 tracing::warn!(
@@ -5221,9 +5275,19 @@ impl MetaConsoleAggregator {
                     "console send reconciliation stopped at its deadline"
                 );
                 completed = false;
+                next = oldest_examined;
                 break;
             }
+            oldest_examined = frame.cursor.seq();
             outcome.examined += 1;
+            if frame.status == ConsoleFrameStatus::Unrecognized {
+                tracing::warn!(
+                    frame_id = %frame.id,
+                    "unknown stored send status needs repair"
+                );
+                completed = false;
+                continue;
+            }
             let Some(claim) = self.inner.send_dispatch_claims.claim(&frame.id) else {
                 // Another owner holds the send's dispatch (a live send, or
                 // the sweep of an earlier registration): the send is left
@@ -5232,8 +5296,9 @@ impl MetaConsoleAggregator {
                 completed = false;
                 continue;
             };
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let observed = self
-                .observe_native_send(&frame, send_recovery::BOOT_SEND_READ_BOUND)
+                .observe_native_send(&frame, remaining.min(send_recovery::BOOT_SEND_READ_BOUND))
                 .await;
             if matches!(observed, NativeSendObservation::Unknown { .. }) {
                 completed = false;
@@ -5280,38 +5345,26 @@ impl MetaConsoleAggregator {
             }
         }
         outcome.completed = completed;
-        outcome
+        (outcome, next)
     }
 
-    /// How many console sends a previous process accepted and did not see
-    /// settle, counted without settling any: the sends
-    /// [`Self::reconcile_interrupted_sends`] would examine. A candidate
-    /// launch's census of what it leaves to the authoritative launch.
-    pub(crate) async fn unsettled_send_count(&self) -> usize {
+    /// A candidate launch reads the first page only, without settling
+    /// anything. A failed census must not report an empty log.
+    pub(crate) async fn unsettled_send_count(&self) -> Option<usize> {
         self.unsettled_send_count_of_mob(None).await
     }
 
-    /// [`Self::unsettled_send_count`] of the mob `mob` alone (none for the
-    /// host's default mob).
-    async fn unsettled_send_count_of_mob(&self, mob: Option<&meerkat_mob::MobId>) -> usize {
-        match self
-            .inner
-            .store
-            .unsettled_send_frames_of_mob(
-                mob,
-                send_recovery::SEND_SWEEP_WINDOW,
-                send_recovery::SEND_SWEEP_LIMIT,
-            )
-            .await
-        {
-            Ok(frames) => frames.len(),
+    async fn unsettled_send_count_of_mob(&self, mob: Option<&meerkat_mob::MobId>) -> Option<usize> {
+        let deadline = tokio::time::Instant::now() + send_recovery::SEND_SWEEP_DEADLINE;
+        match self.read_send_page(mob, None, deadline).await {
+            Ok((frames, _)) => Some(frames.len()),
             Err(error) => {
                 tracing::warn!(
                     mob = mob.map(meerkat_mob::MobId::as_str),
                     %error,
                     "console send census could not list unsettled sends"
                 );
-                0
+                None
             }
         }
     }
@@ -5336,8 +5389,8 @@ impl MetaConsoleAggregator {
             tracing::warn!(
                 mob = mob.as_str(),
                 unsettled,
-                "candidate launch census: the console sends of this mob a previous process left \
-                 unsettled stay so; the authoritative launch settles them"
+                first_page_only = true,
+                "candidate launch census: leaves this mob's unsettled console sends to the authoritative launch"
             );
             writers.sweep_over(&runtime_key, registration, false);
             return;
@@ -5352,6 +5405,7 @@ impl MetaConsoleAggregator {
                 examined = outcome.examined,
                 delivered = outcome.delivered,
                 lost = outcome.lost,
+                completed = outcome.completed,
                 "reconciled the interrupted console sends of a mob"
             );
         }
@@ -5843,6 +5897,7 @@ impl MetaConsoleAggregator {
         if let Some(mark) = operator_notice {
             crate::operator_notice::record_on_frame_payload(&mut new_frame.payload, mark);
         }
+        authorize_send_reservation(self.inner.store.as_ref())?;
         let witness = FrameWitness::of_capture(new_frame.source.member_provenance.take());
         let outcome = append_frame(&self.inner, new_frame, witness, FrameWriter::SendOrMark)
             .await
@@ -5864,12 +5919,15 @@ impl MetaConsoleAggregator {
                 frame: outcome.frame.clone(),
             });
         let accepted = accepted_from_frame(&outcome.frame);
-        if scope.is_scoped() && claim.is_none() {
-            // A concurrent identical send holds the claim; it finds this
-            // frame and owns its dispatch.
+        let Some(claim) =
+            claim.or_else(|| self.inner.send_dispatch_claims.claim(&outcome.frame.id))
+        else {
             return Ok(ScopedReservation::Replay(accepted));
-        }
-        Ok(ScopedReservation::Fresh(accepted, claim))
+        };
+        self.inner
+            .send_dispatch_claims
+            .remember(&outcome.frame.id, outcome.frame.frame_version);
+        Ok(ScopedReservation::Fresh(accepted, Some(claim)))
     }
 
     async fn runtime_key_for_identity_first_send(
@@ -6008,16 +6066,14 @@ impl MetaConsoleAggregator {
         mob: Option<&meerkat_mob::MobId>,
         input_frame_id: &str,
     ) -> Result<(), ConsoleSendError> {
-        let mob = self.mob_as_stored(mob);
-        update_frame_status_and_emit(
-            &self.inner,
-            mob.as_ref(),
+        self.transition_send(
+            mob,
             input_frame_id,
-            ConsoleFrameStatus::DeliveryFailed,
+            SendTransition::ReportRefusal,
+            None,
+            "send has already settled or the input is unavailable",
         )
         .await
-        .map_err(ConsoleSendError::Log)?;
-        Ok(())
     }
 
     /// A governed dispatch held past its door's budget: nothing was
@@ -6102,6 +6158,8 @@ impl MetaConsoleAggregator {
     /// (its `bound_session_id`): the runtime's evidence of the send is read
     /// there from now on. From here the send is delivered or fails, and is
     /// never held.
+    #[cfg(test)]
+    #[allow(dead_code, reason = "Used only in one of the split unit test builds")]
     pub(crate) async fn mark_interaction_submitted(
         &self,
         input_frame_id: &str,
@@ -6111,8 +6169,8 @@ impl MetaConsoleAggregator {
             .await
     }
 
-    /// [`Self::mark_interaction_submitted`] for the send of the mob `mob`
-    /// (none for the host's default mob).
+    /// Record the bound session for the send's own mob. The default
+    /// mob has no stored ID.
     pub(crate) async fn mark_interaction_submitted_of_mob(
         &self,
         mob: Option<&meerkat_mob::MobId>,
@@ -6143,16 +6201,6 @@ impl MetaConsoleAggregator {
     /// once the runtime's evidence shows its input admitted, and a later
     /// process settles it from evidence as any send a stopped process left
     /// submitted.
-    pub(crate) async fn mark_interaction_unresolved(
-        &self,
-        input_frame_id: &str,
-    ) -> Result<(), ConsoleSendError> {
-        self.mark_interaction_unresolved_of_mob(None, input_frame_id)
-            .await
-    }
-
-    /// [`Self::mark_interaction_unresolved`] for the send of the mob `mob`
-    /// (none for the host's default mob).
     pub(crate) async fn mark_interaction_unresolved_of_mob(
         &self,
         mob: Option<&meerkat_mob::MobId>,
@@ -6215,10 +6263,12 @@ impl MetaConsoleAggregator {
         refused: &'static str,
     ) -> Result<(), ConsoleSendError> {
         let mob = self.mob_as_stored(mob);
+        let transition =
+            transition.for_dispatch(self.inner.send_dispatch_claims.revision(input_frame_id));
         let Some(updated) = self
             .inner
             .store
-            .transition_send_frame_of_mob(mob.as_ref(), input_frame_id, transition, note)
+            .commit_send_change(mob.as_ref(), input_frame_id, transition, note)
             .await
             .map_err(ConsoleSendError::Log)?
         else {
@@ -6243,12 +6293,20 @@ impl MetaConsoleAggregator {
     pub(crate) async fn settle_absent_submission(
         &self,
         frame: &ConsoleFrame,
-        _owner: &SendDispatchClaim,
+        owner: &SendDispatchClaim,
     ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
+        if owner.frame_id() != frame.id {
+            return Err(ConsoleSendError::State(
+                "send claim does not match the input",
+            ));
+        }
         let state = SendState::from_send_frame_status(frame.status)
             .ok_or(ConsoleSendError::State("not a console send frame"))?;
         match state
-            .reconcile(SendEvidence::Absent(self.absent_read(&frame.id)))
+            .reconcile(
+                frame.frame_version,
+                SendEvidence::Absent(self.absent_read(&frame.id)),
+            )
             .map_err(ConsoleSendError::State)?
         {
             (SendState::DeliveryFailed, _) => {}
@@ -6261,10 +6319,10 @@ impl MetaConsoleAggregator {
         let Some(updated) = self
             .inner
             .store
-            .transition_send_frame_of_mob(
+            .commit_send_change(
                 frame.mob_id.as_ref(),
                 &frame.id,
-                SendTransition::MarkDeliveryFailed,
+                SendTransition::checked(frame.frame_version, CheckedCommand::AbsentAfterRestart),
                 Some((
                     "delivery_failure",
                     json!({"reason": "outcome_unknown", "retryable": true}),
@@ -6275,7 +6333,7 @@ impl MetaConsoleAggregator {
         else {
             return Ok(accepted_from_frame(frame));
         };
-        let accepted = accepted_from_frame(&updated);
+        let accepted = accepted_from_frame(&updated.frame);
         emit_frame_updated(&self.inner, updated)
             .await
             .map_err(ConsoleSendError::Log)?;
@@ -6286,13 +6344,8 @@ impl MetaConsoleAggregator {
     /// compare-and-set, so of concurrent replays exactly one gets `true` and
     /// dispatches; one that finds the hold taken gets `false` and dispatches
     /// nothing.
-    #[cfg_attr(
-        not(test),
-        allow(
-            dead_code,
-            reason = "the console's door marks a send through the form that takes its mob; the rows of a send that names no mob call this one"
-        )
-    )]
+    #[cfg(test)]
+    #[allow(dead_code, reason = "Used only in one of the split unit test builds")]
     pub(crate) async fn take_interaction_delivery_hold(
         &self,
         input_frame_id: &str,
@@ -6304,6 +6357,8 @@ impl MetaConsoleAggregator {
     /// [`Self::take_interaction_delivery_hold`] for the send of the mob `mob`
     /// (none for the host's default mob): the hold of a frame of another mob
     /// under the id is not taken.
+    #[cfg(test)]
+    #[allow(dead_code, reason = "Used only in one of the split unit test builds")]
     pub(crate) async fn take_interaction_delivery_hold_of_mob(
         &self,
         mob: Option<&meerkat_mob::MobId>,
@@ -6319,9 +6374,15 @@ impl MetaConsoleAggregator {
         else {
             return Ok(false);
         };
-        emit_frame_updated(&self.inner, taken)
-            .await
-            .map_err(ConsoleSendError::Log)?;
+        emit_frame_updated(
+            &self.inner,
+            ConsoleSendCommit {
+                frame: taken,
+                marker: None,
+            },
+        )
+        .await
+        .map_err(ConsoleSendError::Log)?;
         Ok(true)
     }
 
@@ -6347,16 +6408,14 @@ impl MetaConsoleAggregator {
         mob: Option<&meerkat_mob::MobId>,
         input_frame_id: &str,
     ) -> Result<(), ConsoleSendError> {
-        let mob = self.mob_as_stored(mob);
-        update_frame_status_and_emit(
-            &self.inner,
-            mob.as_ref(),
+        self.transition_send(
+            mob,
             input_frame_id,
-            ConsoleFrameStatus::Delivered,
+            SendTransition::ObserveAdmission,
+            None,
+            "send has already settled or the input is unavailable",
         )
         .await
-        .map_err(ConsoleSendError::Log)?;
-        Ok(())
     }
 
     pub async fn mark_steer_interaction_delivered(
@@ -6377,17 +6436,26 @@ impl MetaConsoleAggregator {
         interaction_id: &str,
     ) -> Result<(), ConsoleSendError> {
         let mob = self.mob_as_stored(mob);
-        let Some(updated) = update_frame_status_and_emit(
-            &self.inner,
-            mob.as_ref(),
-            input_frame_id,
-            ConsoleFrameStatus::Delivered,
-        )
-        .await
-        .map_err(ConsoleSendError::Log)?
+        let Some(updated) = self
+            .inner
+            .store
+            .commit_send_change(
+                mob.as_ref(),
+                input_frame_id,
+                SendTransition::ObserveAdmission
+                    .for_dispatch(self.inner.send_dispatch_claims.revision(input_frame_id)),
+                None,
+            )
+            .await
+            .map_err(ConsoleSendError::Log)?
         else {
-            return Ok(());
+            return Err(ConsoleSendError::State(
+                "steer input no longer awaits admission",
+            ));
         };
+        let updated = emit_frame_updated(&self.inner, updated)
+            .await
+            .map_err(ConsoleSendError::Log)?;
         append_steer_delivery_terminal(&self.inner, &updated, interaction_id)
             .await
             .map_err(ConsoleSendError::Log)?;
@@ -8254,8 +8322,7 @@ fn spawn_console_send_dispatch(
     producer: (ResolvedConsoleMember, Arc<dyn ConsoleVisibilityPolicy>),
     turn: (ContentInput, Vec<meerkat_core::skills::SkillKey>),
     handling_mode: meerkat_core::types::HandlingMode,
-    dispatching: SendState,
-    owned: (ConsoleFrame, Option<SendDispatchClaim>),
+    owned: (ConsoleFrame, SendDispatchClaim),
     interaction_id: String,
 ) {
     let (resolved, host_policy) = producer;
@@ -8264,7 +8331,6 @@ fn spawn_console_send_dispatch(
     tokio::spawn(async move {
         // The claim names this task the frame's dispatch owner until it
         // settles the frame (dropped at the end of the task).
-        let _claim = claim;
         // The sender's requester and label, as the send's own frame recorded
         // them, so a redispatch after a restart carries the same ones.
         // So does its notice mark: a frame whose recorded notice this
@@ -8285,20 +8351,16 @@ fn spawn_console_send_dispatch(
         match dispatched {
             Ok(()) => {
                 faults::after_console_admission();
-                let _ = dispatching.apply(SendTransition::MarkDelivered);
-                if let Err(err) = update_frame_status_and_emit(
-                    &inner,
-                    user_frame.mob_id.as_ref(),
-                    &user_frame.id,
-                    ConsoleFrameStatus::Delivered,
-                )
-                .await
+                if let Err(err) =
+                    apply_owned_send(&inner, &user_frame, &claim, CheckedCommand::Delivered, None)
+                        .await
                 {
                     tracing::warn!(
                         frame_id = %user_frame.id,
                         error = %err,
-                        "failed to update console send delivery status"
+                        "could not confirm console admission, recovery required"
                     );
+                    return;
                 }
                 if handling_mode == HandlingMode::Steer
                     && let Err(err) =
@@ -8313,11 +8375,7 @@ fn spawn_console_send_dispatch(
                 }
             }
             Err(err) => {
-                let _ = dispatching.apply(SendTransition::MarkDeliveryFailed);
-                // The typed failure frame commits before the input frame turns
-                // `delivery_failed`: anyone who observes that status (a stream
-                // subscriber, a timeline query) can already read why.
-                let failure_frame = NewConsoleFrame {
+                let mut failure_frame = NewConsoleFrame {
                     mob_id: user_frame.mob_id.clone(),
                     id: None,
                     dedupe_key: format!("delivery-failed:{}", user_frame.id),
@@ -8341,7 +8399,31 @@ fn spawn_console_send_dispatch(
                     parent_frame_id: Some(user_frame.id.clone()),
                     caused_by_frame_id: Some(user_frame.id.clone()),
                 };
-                if let Err(append_err) = append_and_emit_written_by(
+                // Redact before persisting either copy. Commit the reason
+                // with the transition before projecting a timeline message.
+                redact_frame(host_policy.as_ref(), &mut failure_frame);
+                let evidence = if failure_frame.payload.is_object() {
+                    failure_frame.payload.clone()
+                } else {
+                    json!({"reason":"dispatch_refused"})
+                };
+                if let Err(error) = apply_owned_send(
+                    &inner,
+                    &user_frame,
+                    &claim,
+                    CheckedCommand::Failed,
+                    Some(("delivery_failure", evidence)),
+                )
+                .await
+                {
+                    tracing::warn!(
+                        frame_id = %user_frame.id,
+                        %error,
+                        "console refusal not committed, recovery required"
+                    );
+                    return;
+                }
+                if let Err(error) = append_and_emit_written_by(
                     &inner,
                     failure_frame,
                     host_policy,
@@ -8350,22 +8432,9 @@ fn spawn_console_send_dispatch(
                 .await
                 {
                     tracing::warn!(
-                        error = %append_err,
-                        "failed to append console send failure frame"
-                    );
-                }
-                if let Err(update_err) = update_frame_status_and_emit(
-                    &inner,
-                    user_frame.mob_id.as_ref(),
-                    &user_frame.id,
-                    ConsoleFrameStatus::DeliveryFailed,
-                )
-                .await
-                {
-                    tracing::warn!(
                         frame_id = %user_frame.id,
-                        error = %update_err,
-                        "failed to update console send failure status"
+                        %error,
+                        "console failure projection missing, evidence retained on the input"
                     );
                 }
             }
@@ -13528,9 +13597,69 @@ async fn append_frame(
         .await
 }
 
-/// Set the status of the frame `frame_id` of the mob `mob` (none for the
-/// host's default mob, as a stored frame names it) and emit the change. A
-/// frame of another mob under the id is not changed.
+/// Refuse unsupported stores before reserving a send or invoking Core.
+fn authorize_send_reservation(store: &dyn ConsoleLogStore) -> Result<(), ConsoleSendError> {
+    if !store.supports_send_transitions() {
+        return Err(ConsoleSendError::State(
+            "console log lacks conditional send transitions",
+        ));
+    }
+    match SendState::Requested
+        .plan(0, SendTransition::PersistAccepted)
+        .map_err(ConsoleSendError::State)?
+    {
+        (SendState::AcceptedPersisted, SendPlan::AppendAndEmit) => Ok(()),
+        _ => Err(ConsoleSendError::State(
+            "send reservation was not authorized",
+        )),
+    }
+}
+
+async fn start_classic_dispatch(
+    inner: &AggregatorInner,
+    frame: &ConsoleFrame,
+    claim: &SendDispatchClaim,
+) -> Result<ConsoleFrame, ConsoleSendError> {
+    let updated = apply_owned_send(inner, frame, claim, CheckedCommand::Start, None).await?;
+    if updated.status != ConsoleFrameStatus::Dispatching {
+        return Err(ConsoleSendError::State("send dispatch was not authorized"));
+    }
+    Ok(updated)
+}
+
+async fn apply_owned_send(
+    inner: &AggregatorInner,
+    frame: &ConsoleFrame,
+    claim: &SendDispatchClaim,
+    command: CheckedCommand,
+    note: Option<(&'static str, Value)>,
+) -> Result<ConsoleFrame, ConsoleSendError> {
+    if claim.frame_id() != frame.id {
+        return Err(ConsoleSendError::State(
+            "send claim does not match the input",
+        ));
+    }
+    let Some(updated) = inner
+        .store
+        .commit_send_change(
+            frame.mob_id.as_ref(),
+            &frame.id,
+            SendTransition::checked(frame.frame_version, command),
+            note,
+        )
+        .await
+        .map_err(ConsoleSendError::Log)?
+    else {
+        return Err(ConsoleSendError::State(
+            "send revision changed or transition refused",
+        ));
+    };
+    emit_frame_updated(inner, updated)
+        .await
+        .map_err(ConsoleSendError::Log)
+}
+
+#[cfg(test)]
 async fn update_frame_status_and_emit(
     inner: &AggregatorInner,
     mob: Option<&meerkat_mob::MobId>,
@@ -13544,15 +13673,21 @@ async fn update_frame_status_and_emit(
     else {
         return Ok(None);
     };
-    emit_frame_updated(inner, updated).await
+    emit_frame_updated(
+        inner,
+        ConsoleSendCommit {
+            frame: updated,
+            marker: None,
+        },
+    )
+    .await
+    .map(Some)
 }
 
-/// Emit `updated` as a `frame_updated` marker (once per frame version).
-async fn emit_frame_updated(
-    inner: &AggregatorInner,
-    updated: ConsoleFrame,
-) -> ConsoleLogResult<Option<ConsoleFrame>> {
-    let update_marker = NewConsoleFrame {
+/// The projection is a copy of the stored (already redacted) revision,
+/// including its original source witness. Nothing is resolved afresh.
+fn frame_update_marker(updated: &ConsoleFrame) -> NewConsoleFrame {
+    NewConsoleFrame {
         mob_id: updated.mob_id.clone(),
         id: None,
         dedupe_key: format!("frame-update:{}:{}", updated.id, updated.frame_version),
@@ -13563,7 +13698,7 @@ async fn emit_frame_updated(
         session_id: updated.session_id.clone(),
         kind: "frame_updated".to_string(),
         status: updated.status,
-        payload: json!({ "frame": updated.clone() }),
+        payload: json!({ "frame": updated }),
         source: ConsoleFrameSource {
             member_provenance: updated.source.member_provenance.clone(),
             kind: ConsoleFrameSourceKind::Synthetic,
@@ -13575,15 +13710,63 @@ async fn emit_frame_updated(
         run_id: updated.run_id.clone(),
         parent_frame_id: Some(updated.id.clone()),
         caused_by_frame_id: Some(updated.id.clone()),
-    };
-    let witness = FrameWitness::of_source_frame(updated.source.member_provenance.as_ref());
-    let outcome = append_frame(inner, update_marker, witness, FrameWriter::SendOrMark).await?;
-    if outcome.disposition == AppendDisposition::Inserted {
-        let _ = inner.event_tx.send(ConsoleTimelineEvent::ConsoleFrame {
-            frame: outcome.frame,
-        });
     }
-    Ok(Some(updated))
+}
+
+/// Emit `updated` as a `frame_updated` marker (once per frame version).
+async fn emit_frame_updated(
+    inner: &AggregatorInner,
+    change: ConsoleSendCommit,
+) -> ConsoleLogResult<ConsoleFrame> {
+    let ConsoleSendCommit {
+        frame: updated,
+        marker,
+    } = change;
+    if updated.kind == "user_input" && updated.source.kind == ConsoleFrameSourceKind::Send {
+        inner
+            .send_dispatch_claims
+            .remember(&updated.id, updated.frame_version);
+        if matches!(
+            updated.status,
+            ConsoleFrameStatus::Delivered | ConsoleFrameStatus::DeliveryFailed
+        ) {
+            inner.send_dispatch_claims.settled(&updated.id);
+        }
+    }
+    let marker = match marker {
+        Some(marker) => marker,
+        None => {
+            let witness = FrameWitness::of_source_frame(updated.source.member_provenance.as_ref());
+            let inserted = append_frame(
+                inner,
+                frame_update_marker(&updated),
+                witness,
+                FrameWriter::SendOrMark,
+            )
+            .await?;
+            // A delegating store may already have committed the marker
+            // inside its transition. This call owns the changed revision.
+            if inserted.frame.kind != "frame_updated"
+                || inserted.frame.caused_by_frame_id.as_deref() != Some(updated.id.as_str())
+                || inserted
+                    .frame
+                    .payload
+                    .pointer("/frame/frame_version")
+                    .and_then(Value::as_u64)
+                    != Some(updated.frame_version)
+            {
+                return Err(std::io::Error::other(
+                    "send update marker does not match the input revision",
+                )
+                .into());
+            }
+            inserted.frame
+        }
+    };
+    let _ = inner
+        .event_tx
+        .send(ConsoleTimelineEvent::ConsoleFrame { frame: marker });
+    Ok(updated)
 }
 
 // Older logs keyed reasoning by text. Reuse that key only for the exact
@@ -15724,6 +15907,11 @@ fn parse_handling_mode(
 fn accepted_replay_from_frame(
     frame: &ConsoleFrame,
 ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
+    if frame.status == ConsoleFrameStatus::Unrecognized {
+        return Err(ConsoleSendError::State(
+            "unrecognized send status requires repair",
+        ));
+    }
     if frame.status == ConsoleFrameStatus::DeliveryFailed {
         return Err(ConsoleSendError::RuntimeOperation(Box::new(
             crate::identity_first::IdentityRuntimeError::HostHumanInput(
@@ -17357,7 +17545,7 @@ comms = true
         runtime
     }
 
-    pub(super) async fn build_empty_runtime(mob_id: &str) -> UnifiedRuntime {
+    pub(crate) async fn build_empty_runtime(mob_id: &str) -> UnifiedRuntime {
         let definition = MobDefinition::from_toml(&format!(
             r#"
 [mob]
@@ -24916,14 +25104,10 @@ comms = true
             .await
             .expect("append frame");
 
-        update_frame_status_and_emit(
-            &aggregator.inner,
-            None,
-            &inserted.frame.id,
-            ConsoleFrameStatus::Delivered,
-        )
-        .await
-        .expect("update status");
+        aggregator
+            .mark_interaction_delivered(&inserted.frame.id)
+            .await
+            .expect("admission and marker");
 
         let page = aggregator
             .query_timeline(ConsoleTimelineQuery {

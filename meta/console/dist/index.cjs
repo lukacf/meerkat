@@ -25570,6 +25570,13 @@ function privateReplyText(frame2) {
 }
 
 // ../packages/console-core/src/adapters.ts
+var SYSTEM_IDENTITY = {
+  id: "system",
+  label: "System",
+  role: "system",
+  presentation: "system",
+  showLabel: true
+};
 var HIDDEN_EVENTS = /* @__PURE__ */ new Set([
   "subscribed",
   "run_started",
@@ -25603,8 +25610,56 @@ var ACTIVITY_HIDDEN_EVENTS = /* @__PURE__ */ new Set([
   "tool_result_received",
   "tool_execution_completed"
 ]);
+function isoFromTimestampMs(timestampMs) {
+  if (typeof timestampMs !== "number" || !Number.isFinite(timestampMs)) {
+    return void 0;
+  }
+  return new Date(timestampMs).toISOString();
+}
 function ownerContextsConflict(left, right) {
   return ["runtimeKey", "identity", "sessionId"].some((key) => Boolean(left[key] && right[key] && left[key] !== right[key]));
+}
+function hasDeliveryRecord(frame2, field) {
+  const data = frame2.data;
+  if (!data || typeof data !== "object") return false;
+  const record15 = data[field];
+  return Boolean(record15) && typeof record15 === "object";
+}
+function userDeliveryStatusEntry(frame2, entryId) {
+  if (frame2.event !== "user_input") return null;
+  let text21;
+  switch (frame2.status) {
+    case "delivery_failed":
+      text21 = "Message delivery failed.";
+      break;
+    case "unrecognized":
+      text21 = "The gateway can\u2019t read this message\u2019s delivery status. Check the runtime before sending it again.";
+      break;
+    case "submitted":
+      if (!hasDeliveryRecord(frame2, "delivery_unresolved")) return null;
+      text21 = "Message may have run. Check before sending it again.";
+      break;
+    case "accepted":
+      if (!hasDeliveryRecord(frame2, "delivery_hold")) return null;
+      text21 = "Message held: nothing was delivered yet. Check before sending it again.";
+      break;
+    default:
+      return null;
+  }
+  return {
+    kind: "message",
+    id: "".concat(entryId, ":delivery-status"),
+    identity: SYSTEM_IDENTITY,
+    variant: "meta",
+    createdAt: isoFromTimestampMs(frame2.timestampMs),
+    ...frame2.interactionId ? { interactionId: frame2.interactionId } : {},
+    text: text21,
+    runtimeEvent: runtimeEventFromFrame(frame2.event, {
+      status: frame2.status,
+      input_frame_id: frame2.id,
+      payload: frame2.data
+    })
+  };
 }
 function formatServerToolAnnotations(annotations) {
   return annotations.map((annotation, index3) => {
@@ -65598,7 +65653,7 @@ function agentIdentity(agent) {
     role: "assistant"
   };
 }
-var SYSTEM_IDENTITY = {
+var SYSTEM_IDENTITY2 = {
   id: "system",
   label: "System",
   role: "system",
@@ -65954,7 +66009,7 @@ var ACTIVITY_HIDDEN_EVENTS2 = /* @__PURE__ */ new Set([
   "tool_result_received",
   "tool_execution_completed"
 ]);
-function isoFromTimestampMs(timestampMs) {
+function isoFromTimestampMs2(timestampMs) {
   if (typeof timestampMs !== "number" || !Number.isFinite(timestampMs)) {
     return void 0;
   }
@@ -66847,7 +66902,7 @@ function buildWorkGraphEntries(agent, frames, namesByCallId) {
     const frame2 = frames[index3];
     if (!isWorkGraphToolFrame(frame2, namesByCallId)) continue;
     sawWorkGraphFrame = true;
-    const frameIso = isoFromTimestampMs(frame2.timestampMs);
+    const frameIso = isoFromTimestampMs2(frame2.timestampMs);
     const contribution = {
       frameIndex: index3,
       toolCallId: parseToolCallId(frame2),
@@ -67044,7 +67099,7 @@ function buildWorkGraphEntries(agent, frames, namesByCallId) {
       if (!anchorByCard.has(key)) {
         anchorByCard.set(key, {
           frameIndex: contribution.frameIndex,
-          createdAt: isoFromTimestampMs(frames[contribution.frameIndex]?.timestampMs),
+          createdAt: isoFromTimestampMs2(frames[contribution.frameIndex]?.timestampMs),
           interactionId: contribution.interactionId
         });
       }
@@ -67210,9 +67265,9 @@ function renderPeerEntry(frame2, entryId) {
   return {
     kind: "message",
     id: entryId,
-    identity: SYSTEM_IDENTITY,
+    identity: SYSTEM_IDENTITY2,
     variant: "meta",
-    createdAt: isoFromTimestampMs(frame2.timestampMs),
+    createdAt: isoFromTimestampMs2(frame2.timestampMs),
     text: "\u21A9 ".concat(peer.verb, ": ").concat(peer.summary)
   };
 }
@@ -67227,9 +67282,9 @@ function renderTerminalEntry(agent, frame2, entryId, streamedText = "", textMode
       return {
         kind: "message",
         id: entryId,
-        identity: SYSTEM_IDENTITY,
+        identity: SYSTEM_IDENTITY2,
         variant: "meta",
-        createdAt: isoFromTimestampMs(frame2.timestampMs),
+        createdAt: isoFromTimestampMs2(frame2.timestampMs),
         text: "\u21A9 ".concat(peer.verb, ": ").concat(peer.summary)
       };
     }
@@ -67242,7 +67297,7 @@ function renderTerminalEntry(agent, frame2, entryId, streamedText = "", textMode
       id: entryId,
       identity: agentIdentity(agent),
       variant: blocks.length > 0 ? "rich" : "plain",
-      createdAt: isoFromTimestampMs(frame2.timestampMs),
+      createdAt: isoFromTimestampMs2(frame2.timestampMs),
       ...blocks.length > 0 ? { blocks } : { text: text21 }
     };
   }
@@ -67253,9 +67308,9 @@ function renderTerminalEntry(agent, frame2, entryId, streamedText = "", textMode
     return {
       kind: "message",
       id: entryId,
-      identity: SYSTEM_IDENTITY,
+      identity: SYSTEM_IDENTITY2,
       variant: "meta",
-      createdAt: isoFromTimestampMs(frame2.timestampMs),
+      createdAt: isoFromTimestampMs2(frame2.timestampMs),
       text: text21,
       runtimeEvent
     };
@@ -67443,7 +67498,7 @@ function renderAssistantImageEntry(agent, frame2, entryId, blobBaseUrl) {
     id: entryId,
     identity: agentIdentity(agent),
     variant: "rich",
-    createdAt: isoFromTimestampMs(frame2.timestampMs),
+    createdAt: isoFromTimestampMs2(frame2.timestampMs),
     blocks: [{
       type: "image",
       src: buildBlobUrl(blobId, blobBaseUrl),
@@ -67535,7 +67590,7 @@ function conversationEntryVisibleText(entry) {
 var UUID_FORM2 = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function shouldSuppressRepeatedAssistantEntry(entry, priorEntries, protectedEntryIds) {
   if (entry.kind !== "message" || protectedEntryIds.has(entry.id)) return false;
-  if (entry.identity.id === USER_IDENTITY.id || entry.identity.id === COMMS_IDENTITY.id || entry.identity.id === SYSTEM_IDENTITY.id) {
+  if (entry.identity.id === USER_IDENTITY.id || entry.identity.id === COMMS_IDENTITY.id || entry.identity.id === SYSTEM_IDENTITY2.id) {
     return false;
   }
   const signature = normalizeComparableText(conversationEntryVisibleText(entry));
@@ -67594,7 +67649,7 @@ function renderHistoryUserEntry(frame2, entryId, blobBaseUrl, textMode = "markdo
       ...realtimeOrigin ? { realtimeOrigin } : {},
       ...frame2.interactionId ? { interactionId: frame2.interactionId } : {},
       variant: "rich",
-      createdAt: isoFromTimestampMs(frame2.timestampMs),
+      createdAt: isoFromTimestampMs2(frame2.timestampMs),
       blocks,
       ...contextMessage ? { contextMessage, copyText: content3.map((block) => block.text).join("\n\n") } : {},
       ...origin ? { origin } : {}
@@ -67611,36 +67666,9 @@ function renderHistoryUserEntry(frame2, entryId, blobBaseUrl, textMode = "markdo
     ...frame2.interactionId ? { interactionId: frame2.interactionId } : {},
     variant: textMode === "markdown" ? "rich" : "plain",
     ...textMode === "markdown" ? { blocks: messageTextBlocks(text21, textMode) } : {},
-    createdAt: isoFromTimestampMs(frame2.timestampMs),
+    createdAt: isoFromTimestampMs2(frame2.timestampMs),
     text: text21,
     ...origin ? { origin } : {}
-  };
-}
-function hasDeliveryRecord(frame2, field) {
-  const data = frame2.data;
-  if (!data || typeof data !== "object") return false;
-  const record15 = data[field];
-  return Boolean(record15) && typeof record15 === "object";
-}
-function renderUserDeliveryFailureEntry(frame2, entryId) {
-  if (frame2.event !== "user_input") return null;
-  const failed = frame2.status === "delivery_failed";
-  const held = frame2.status === "accepted" && hasDeliveryRecord(frame2, "delivery_hold");
-  const unresolved = frame2.status === "submitted" && hasDeliveryRecord(frame2, "delivery_unresolved");
-  if (!failed && !held && !unresolved) return null;
-  return {
-    kind: "message",
-    id: "".concat(entryId, ":delivery-status"),
-    identity: SYSTEM_IDENTITY,
-    variant: "meta",
-    createdAt: isoFromTimestampMs(frame2.timestampMs),
-    ...frame2.interactionId ? { interactionId: frame2.interactionId } : {},
-    text: failed ? "Message delivery failed." : unresolved ? "Message may have run. Check before sending it again." : "Message held: nothing was delivered yet. Check before sending it again.",
-    runtimeEvent: runtimeEventFromFrame(frame2.event, {
-      status: frame2.status,
-      input_frame_id: frame2.id,
-      payload: frame2.data
-    })
   };
 }
 function userEntryTextSignature(entry) {
@@ -67690,7 +67718,7 @@ function renderRunStartedPromptEntries(frame2, entryId, options = {}) {
   if (options.suppressStructuredCommsPrompt) {
     return [];
   }
-  const createdAt = isoFromTimestampMs(frame2.timestampMs);
+  const createdAt = isoFromTimestampMs2(frame2.timestampMs);
   const entries = [];
   if (!options.suppressEmbeddedRpcPrompt) {
     if (promptBlocks.length > 0 && promptBlocks.some((block) => block.type === "image")) {
@@ -68799,7 +68827,7 @@ function renderSessionHistoryTextCompleteEntry(agent, frame2, entryId, options =
       id: entryId,
       identity: COMMS_IDENTITY,
       variant: blocks2.length > 0 ? "rich" : "meta",
-      createdAt: isoFromTimestampMs(frame2.timestampMs),
+      createdAt: isoFromTimestampMs2(frame2.timestampMs),
       ...blocks2.length > 0 ? { blocks: blocks2 } : { text: text21 }
     };
   }
@@ -68820,7 +68848,7 @@ function renderSessionHistoryTextCompleteEntry(agent, frame2, entryId, options =
     ...realtimeOrigin ? { realtimeOrigin } : {},
     ...canonicalText !== void 0 ? { copyText: canonicalText } : {},
     variant: blocks.length > 0 ? "rich" : "plain",
-    createdAt: isoFromTimestampMs(frame2.timestampMs),
+    createdAt: isoFromTimestampMs2(frame2.timestampMs),
     ...blocks.length > 0 ? { blocks } : { text: text21 }
   };
 }
@@ -68860,7 +68888,7 @@ function renderSystemNoticeEntry(frame2, entryId, options = {}) {
     id: entryId,
     identity: COMMS_IDENTITY,
     variant: blocks.length > 0 ? "rich" : "meta",
-    createdAt: isoFromTimestampMs(frame2.timestampMs),
+    createdAt: isoFromTimestampMs2(frame2.timestampMs),
     ...blocks.length > 0 ? { blocks } : { text: text21 }
   };
 }
@@ -69215,7 +69243,7 @@ function createTimelineFold(agent, frames, options) {
       block: { type: "thinking", label: "", text: "" }
     };
     const interactionId = frame2.interactionId?.trim();
-    const createdAt = isoFromTimestampMs(frame2.timestampMs);
+    const createdAt = isoFromTimestampMs2(frame2.timestampMs);
     entries.push({
       kind: "message",
       id: entryId,
@@ -69280,7 +69308,7 @@ function createTimelineFold(agent, frames, options) {
         id: entryId,
         identity: agentIdentity(agent),
         variant: blocks.length > 0 ? "rich" : "plain",
-        createdAt: isoFromTimestampMs(frame2.timestampMs),
+        createdAt: isoFromTimestampMs2(frame2.timestampMs),
         ...blocks.length > 0 ? { blocks } : { text: text21 }
       });
       return;
@@ -69307,9 +69335,9 @@ function createTimelineFold(agent, frames, options) {
         entries.push({
           kind: "message",
           id: entryId,
-          identity: SYSTEM_IDENTITY,
+          identity: SYSTEM_IDENTITY2,
           variant: "meta",
-          createdAt: isoFromTimestampMs(frame2.timestampMs),
+          createdAt: isoFromTimestampMs2(frame2.timestampMs),
           runId: frame2.runId,
           interactionId: frame2.interactionId,
           text: operationFeedback.detail,
@@ -69359,7 +69387,7 @@ function createTimelineFold(agent, frames, options) {
       if (!delta) return;
       if (!pendingId) {
         pendingId = entryId;
-        pendingCreatedAt = isoFromTimestampMs(frame2.timestampMs);
+        pendingCreatedAt = isoFromTimestampMs2(frame2.timestampMs);
       }
       pendingText += delta;
       forgetCompletedStream(frame2);
@@ -69427,7 +69455,7 @@ function createTimelineFold(agent, frames, options) {
             id: entryId,
             identity: agentIdentity(agent),
             variant: "rich",
-            createdAt: isoFromTimestampMs(frame2.timestampMs),
+            createdAt: isoFromTimestampMs2(frame2.timestampMs),
             blocks: [block]
           });
         }
@@ -69473,7 +69501,7 @@ function createTimelineFold(agent, frames, options) {
           entries.push(userEntry);
         }
       }
-      const failureEntry = renderUserDeliveryFailureEntry(frame2, entryId);
+      const failureEntry = userDeliveryStatusEntry(frame2, entryId);
       if (failureEntry) entries.push(failureEntry);
       return;
     }
@@ -69616,9 +69644,9 @@ function createTimelineFold(agent, frames, options) {
       entries.push({
         kind: "message",
         id: entryId,
-        identity: SYSTEM_IDENTITY,
+        identity: SYSTEM_IDENTITY2,
         variant: "meta",
-        createdAt: isoFromTimestampMs(frame2.timestampMs),
+        createdAt: isoFromTimestampMs2(frame2.timestampMs),
         text: describeMemoryTimelineEvent2(
           frame2.event,
           frame2.data && typeof frame2.data === "object" ? frame2.data : {}
@@ -69634,7 +69662,7 @@ function createTimelineFold(agent, frames, options) {
         id: entryId,
         identity: COMMS_IDENTITY,
         variant: "rich",
-        createdAt: isoFromTimestampMs(frame2.timestampMs),
+        createdAt: isoFromTimestampMs2(frame2.timestampMs),
         blocks: [{
           type: "member-kickoff",
           phase: kickoffRecord.phase,
@@ -69649,9 +69677,9 @@ function createTimelineFold(agent, frames, options) {
     entries.push({
       kind: "message",
       id: entryId,
-      identity: SYSTEM_IDENTITY,
+      identity: SYSTEM_IDENTITY2,
       variant: "meta",
-      createdAt: isoFromTimestampMs(frame2.timestampMs),
+      createdAt: isoFromTimestampMs2(frame2.timestampMs),
       text: runtimeEventText(runtimeEvent),
       runtimeEvent
     });
@@ -122427,7 +122455,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "5a19d9c9f74a".trim() : "";
+  const named = true ? "021d99654a9f".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

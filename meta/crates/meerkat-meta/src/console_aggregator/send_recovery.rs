@@ -14,7 +14,7 @@
 //!   under the two delivery keys a console send can carry.
 //! - The typed transitions live on [`super::SendState`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,11 +22,11 @@ use serde::Serialize;
 
 use super::types::{ConsoleFrame, ConsoleInteractionAccepted};
 
-/// How many of the newest console frames a boot reconciliation examines.
+/// Maximum frames in one SQLite recovery window.
 pub(crate) const SEND_SWEEP_WINDOW: usize = 4096;
-/// How many unsettled sends one boot reconciliation settles at most.
+/// Maximum unsettled sends in one page.
 pub(crate) const SEND_SWEEP_LIMIT: usize = 256;
-/// Bound of the whole boot reconciliation.
+/// Read budget for one page, including acquiring the first rows.
 pub(crate) const SEND_SWEEP_DEADLINE: Duration = Duration::from_secs(10);
 /// Bound of one send's native admission evidence (both of its delivery
 /// keys) in the boot reconciliation. The pass runs before the gateway
@@ -47,7 +47,9 @@ pub(crate) const INTERACTIVE_SEND_READ_BOUND: Duration = Duration::from_secs(45)
 /// and those whose governed submission answered unresolved in this process.
 #[derive(Debug, Default)]
 pub(crate) struct SendDispatchClaims {
-    live: Mutex<BTreeSet<String>>,
+    // Reserved before the insert. Bind to the actual stored revision
+    // as soon as the insert or the replay read completes.
+    live: Mutex<BTreeMap<String, Option<u64>>>,
     /// Sends whose submission's native admission answered unresolved in
     /// this process: their input may still be admitted here, so an absent
     /// read of it is not final here (the absence rule). A later process
@@ -58,15 +60,48 @@ pub(crate) struct SendDispatchClaims {
 impl SendDispatchClaims {
     /// Claim a frame's dispatch. `None` when another owner holds it.
     pub(crate) fn claim(self: &Arc<Self>, frame_id: &str) -> Option<SendDispatchClaim> {
-        let inserted = self
+        use std::collections::btree_map::Entry;
+        let mut live = self
+            .live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Entry::Vacant(slot) = live.entry(frame_id.to_owned()) else {
+            return None;
+        };
+        slot.insert(None);
+        Some(SendDispatchClaim {
+            claims: Arc::clone(self),
+            frame_id: frame_id.to_owned(),
+        })
+    }
+
+    /// The compare token last observed by the current dispatch owner.
+    /// A detached result never silently advances to a newer stored frame.
+    pub(super) fn revision(&self, id: &str) -> Option<u64> {
+        self.live
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(id)
+            .copied()
+            .flatten()
+    }
+
+    pub(super) fn remember(&self, id: &str, revision: u64) {
+        if let Some(slot) = self
             .live
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(frame_id.to_string());
-        inserted.then(|| SendDispatchClaim {
-            claims: Arc::clone(self),
-            frame_id: frame_id.to_string(),
-        })
+            .get_mut(id)
+        {
+            *slot = Some(slot.unwrap_or_default().max(revision));
+        }
+    }
+
+    pub(super) fn settled(&self, frame_id: &str) {
+        self.unresolved
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(frame_id);
     }
 
     /// Record that this process saw `frame_id`'s submission answer
@@ -91,7 +126,7 @@ impl SendDispatchClaims {
         self.live
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(frame_id)
+            .contains_key(frame_id)
     }
 }
 
@@ -594,11 +629,15 @@ mod tests {
         let claim = claims.claim("frame-a").expect("first claim");
         assert_eq!(claim.frame_id(), "frame-a");
         assert!(claims.claim("frame-a").is_none());
+        claims.remember("frame-a", 3);
+        claims.remember("frame-a", 2);
+        assert_eq!(claims.revision("frame-a"), Some(3));
         let other = claims.claim("frame-b").expect("other frame");
         drop(claim);
         assert!(!claims.is_claimed("frame-a"));
         assert!(claims.is_claimed("frame-b"));
         assert!(claims.claim("frame-a").is_some());
+        assert_eq!(claims.revision("frame-a"), None);
         drop(other);
     }
 

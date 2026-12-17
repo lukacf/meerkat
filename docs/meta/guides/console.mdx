@@ -4,7 +4,7 @@ description: "Embedded Meta console with configurable branding, grouped roster, 
 icon: "desktop"
 ---
 
-*Mirrored from Meerkat Meta main at [2c6b17a0bcc6](https://github.com/lukacf/meerkat/commit/2c6b17a0bcc6982473a2af3d28cd85641d6e5ee1) on 2026-12-16; Meta version 0.9.25 at that commit.*
+*Mirrored from Meerkat Meta main at [8e5a74e967a2](https://github.com/lukacf/meerkat/commit/8e5a74e967a29ff1f9938a0ac8f268fa0ce89698) on 2026-12-17; Meta version 0.9.26 at that commit.*
 
 <Note>
 Folded Q&A history and the chat-only reasoning-notice filter are available starting in Meta 0.9.19. In Meta 0.9.18, neither feature is available.
@@ -867,12 +867,11 @@ not confirm, it says that too. If the focus was inside a card that left, it
 moves to the line; when several cards leave at once the list shows one line,
 and the focus moves there whichever card held it. Only a set you answered or
 dismissed here is kept. On the Pending tab it keeps its card, as **Answered**
-or **Dismissed**. In the asking agent's chat its card leaves the place below
-the newest turn, which holds only what still needs you, and one line stays
-after the turn it was answered after ("Answered" or "Dismissed", the set's
-title and its number of questions), so later turns come below it; the line
-opens to the questions with the answers you gave. The line is placed by the
-time the gateway decided. A message you type is first shown with your
+or **Dismissed**. In the asking agent's chat, the card becomes one line
+where you answered or dismissed it. Open the line to review the questions
+and your answers. Later messages and tool calls appear below it, even when
+the agent continues working on the same turn. The Console places the line
+using the gateway's decision time. A message you type is first shown with your
 browser's time: where the browser's clock and the gateway's differ, a message
 sent right after an answer can stand on the other side of the line. The line
 is drawn with its turn: a long chat draws its newest turns and brings older
@@ -935,9 +934,16 @@ An alert the gateway no longer lists leaves the screen with everything of
 it; where its card was, one line stays for about a minute ("This alert is no
 longer listed here."), and says so when the gateway refused your
 acknowledgement because the alert had just been acknowledged, withdrawn or
-timed out. An alert you acknowledged here keeps its card as **Acknowledged**,
-on the Pending tab and in the agent's chat, until the page is reloaded (the
-20 most recent). The console reads the open alerts every 15 seconds while
+timed out.
+
+Once the gateway confirms your acknowledgement, the card in the agent's
+chat becomes an **Acknowledged** line with the agent's name and time.
+New messages and tool calls appear below it. Click the line or press
+**Enter** on it to read the original alert. The **Pending** tab keeps the
+full acknowledged card. Both views keep the 20 most recent acknowledgements
+across agents until you reload the page.
+
+The console reads the open alerts every 15 seconds while
 the page is visible and again after each acknowledgement. A person who may
 not view the raising agent is shown no alert of it and no count. A gateway
 older than alerts (no `meta/gating/alerts`) shows no cards and no error.
@@ -1002,8 +1008,36 @@ Gaps can hide calls and instruction changes. A possible stall means an
 observed run was still open after at least five quiet minutes. Missing
 events can produce the same pattern. Duration and token counts appear
 only where measured. Check how many calls and turns contributed to
-each total before comparing intervals. The Console has no price
-measurement for these events. Changes in the numbers cannot establish cause or performance.
+each total before comparing intervals. Changes in the numbers cannot
+establish cause or performance.
+
+**Est. token cost (USD)** estimates the selected agent’s model tokens
+across all visible turns with matching rates and complete counters.
+The count under each estimate shows how many observed turns it covers.
+A missing price stays unavailable. A turn with zero reported usage and
+a matching rate contributes zero. The Console never assigns a percentage
+of the cost to coordination based on its share of calls.
+
+Both intervals use the same reference rates checked on 15 December 2026.
+The estimate needs the exact provider, model, input convention and explicit
+cache read and write counts. Reasoning tokens already count toward output.
+A range shows the short and long write prices when the lifetime is unknown.
+
+- [OpenAI Standard short-context rates](https://developers.openai.com/api/docs/pricing)
+  apply to `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6.1-terra` and `gpt-6-luna`
+  with up to 272,000 input tokens. Each [cache read or write](https://developers.openai.com/api/docs/guides/prompt-caching)
+  is subtracted from ordinary input before pricing. Writes range from 30
+  minutes to 12 hours.
+- [Anthropic standard rates](https://platform.claude.com/docs/en/about-claude/pricing)
+  apply to `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`,
+  `claude-haiku-5-5`, `claude-opus-4-8` and `claude-sonnet-4-6`.
+  [Cache reads and writes](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)
+  are separate from ordinary input. Writes range from five minutes to one
+  hour. Haiku 5.5 uses higher rates when all three input components together
+  exceed 100,000 tokens on a single request.
+
+Tool fees, discounts, regional pricing and service tier adjustments are
+excluded. Check the provider’s bill for actual charges.
 
 In a short pane, **Show summary** reveals the totals. If the chart starts
 folded, choose **Agent activity** to open it. Your choice stays in effect
@@ -1601,23 +1635,36 @@ answers the same state again and writes nothing twice (the reference states
 the limits:
 [Requests, operations and retries](/meta/api/rpc#requests-operations-and-retries)).
 
-#### Change instructions for several agents
+#### Change settings for several agents
 
-1. In **Roster**, choose **Team instructions**. Select the agents you can
-   edit. Enter the replacement instructions. This replaces every existing
-   instruction section on each selected agent with the one text you enter.
-2. Choose **Preview changes**. Review each agent's current instructions
-   and the gateway's verdict. A preview writes nothing. Agents whose
-   instructions already match need no change.
-3. Check each replacement you want to submit, then choose **Apply reviewed**.
-   Each submission names the record you saw. The gateway judges each one
-   separately. Some may succeed while others need approval or a new preview.
-   Closing stops unsent changes. It cannot cancel a request already sent.
+1. In **Roster**, open **Team settings**. Select the agents you can edit.
+   Leave fields blank to keep each agent’s existing settings. New
+   instructions replace all its sections with one. To remove an agent
+   from its display group, choose **Clear the display group**. A replacement
+   context must be a JSON object. It replaces the whole saved context.
+   An existing session keeps the context it was built with.
+2. Choose **Preview changes**. Compare each member’s existing values with
+   the proposed changes and check the gateway verdict. The preview
+   writes nothing. A matching value is left out of that member’s request.
+   If a change of profile or runtime mode would replace the member’s setup,
+   **Deferred** applies to its entire update. Nothing for that member is
+   queued or submitted. Remove those fields and preview again to send just
+   the other changes.
+3. Check each update you want to submit and choose **Apply reviewed**.
+   Each request names the record you saw. The gateway judges each one
+   separately. Some may succeed while others need approval or a fresh
+   preview. Closing stops unsent changes. It cannot cancel a request
+   already sent. If the answer is lost, check its request ID before
+   deciding what to do next.
 4. Choose **Verify again** to read the results without resubmitting.
-   Compare the saved revision, session and open work. A change of session
-   or work calls for a fresh look. Work is **Unknown** where the Console
-   has no complete working set for that team. These are separate reads.
-   Other work can change between them.
+   **Saved settings verified** means the exact record revision, digest and
+   requested values matched on a fresh read. Compare the session and open
+   work. A change of session or work calls for a fresh look. Work is
+   **Unknown** where the Console has no complete working set for that team.
+   These are separate reads. Other work can change between them.
+5. Where the gateway confirms the session, choose **Check model and tools**
+   for that member. Inspect the effective model, overrides, pending switch
+   and callable tools separately from its saved settings.
 
 **Saved** confirms the record. **Effective** confirms that this session uses
 the corresponding instruction revision. **Pending** can mean the record
@@ -1642,9 +1689,13 @@ overrides and a pending switch can explain differences. The provider is
 **Live tools** lists the tools currently visible to the model. A recorded
 build describes an earlier observation of this session. A family marked
 **Usable** has at least one tool the agent can call. This does not establish
-that every tool in the family is callable. The session reads are available
-for the launch team. For another team, a changed session or incomplete
-information, unavailable values remain **Unknown**. Check again after edits.
+that every tool in the family is callable.
+
+You can check members of the launch team and any loaded hosted team you
+may view. The check uses the selected team and the session shown in
+**Agent Details**. It leaves sleeping teams asleep. When the session
+changes or the gateway cannot supply a value, that value stays **Unknown**.
+Check again after edits.
 
 #### Tools of one agent
 
@@ -2131,12 +2182,62 @@ a reader meets has no frame.
 
 ### WorkGraph panel
 
-Open **WorkGraph** in the sidebar to see the shared ledger. This entry
-appears when the runtime offers WorkGraph. **Graph**, **Cards** and **Outline**
-share filters. With more than 32 items, the panel opens in Cards if
-most work is independent. Otherwise it opens in Graph for panes at
-least 720 pixels wide with three or more items, or Outline for smaller
-sets and narrower panes. Resizing keeps your view and page.
+Open **WorkGraph** in the sidebar to see the shared ledger. On gateways
+that provide operational snapshots, **Queue** opens on **Current**. It
+shows unfinished work, with ready items first. Check the scope and any
+partial-results notice before treating a row as the next item to take.
+**Graph**, **Cards** and **Outline** remain available. On older gateways
+the initial view depends on the item count, links and pane width.
+
+#### Read the queue
+
+- **Queued** means a live flow task for the current attempt is pending.
+  A queued message alone says nothing about that task.
+- **Add wait note** records the missing input under **Wait reason** and
+  the condition for continuing under **Resume when**. For example,
+  record “Waiting for the corrected package” and “Start reconciliation
+  when the reviewer attaches the package and its recipe.” Anyone who
+  can read the item can see the note. Keep private material out of it.
+  The text itself never schedules a wake or changes eligibility.
+  On open work, **Defer until** also sets a time in your local time zone.
+  The other readiness checks still apply when that time arrives.
+  Clearing the note keeps the deadline and any existing blockers.
+
+- **Executing** requires a recent observation of the specific live flow
+  task for the current attempt. The observation names the run and when
+  the gateway saw it. A claim, an accepted order or a delivery receipt
+  alone leaves execution unknown. A running flow does not tell you
+  which individual is working. Missing access can also leave activity unknown.
+- **Held claims** shows who holds the work. **No expiry** isolates claims
+  with no deadline. When the host verifies that a visible session and
+  member are the same holder, the holder filter groups them for display.
+  This leaves the original claim and permissions intact.
+- **Waiting** includes visible prerequisites and time limits. Inspect
+  the item for the reason and when it can resume. **Stale** includes
+  expired leases and items due for review under the host's progress
+  policy. A long-running check can still be due for a progress review.
+  **Read recent activity** requests the visible event history.
+- **Ready** covers work available to claim or reclaim. **Backlog** covers
+  open, unclaimed work. **Release** selects unfinished work labelled
+  `release` or `release:<name>`. **History** shows terminal items.
+
+#### Review several items together
+
+Where the signed-in operator can manage work, open **Group actions**.
+Choose items from one namespace, enter a reason and choose the action.
+
+- **Consolidate** adds related links to the retained item and leaves
+  the sources open in their existing states.
+- **Supersede** links the replacement to the sources and cancels them.
+- **Cancel items** cancels the selected sources without a replacement.
+
+Choose **Review group** to check each source revision and any retained
+item. **Apply reviewed group** submits one atomic request. A conflict
+leaves the group unchanged. If the answer is lost, retry the same review
+to retrieve its receipt. Do not start a new group to repeat that write.
+Original item IDs, evidence, references and history remain available.
+The gateway refuses unsafe closures, including a live dependency or
+another operator's claim.
 
 #### Reading the totals
 
@@ -2890,6 +2991,7 @@ Identity-first status and inspect payloads use lowercase wire enums for addressa
 | `/console/rpc` | POST | JSON-RPC 2.0 endpoint |
 | `/console/rpc/multipart` | POST | Multipart JSON-RPC for images/blobs |
 | `/console/mcp` | POST | From 0.9.24, and only on a gateway whose launch asked for it: the Console's operations as MCP tools for the caller the Console takes the request for. See [The Console over MCP](/meta/guides/console-mcp) |
+| `/console/mcp/token` | POST | [Manage personal credentials](/meta/api/rpc#personal-token-management) from the local Console when enabled |
 | `/blobs/{blob_id}` | GET | Blob/image retrieval |
 
 Primary RPC methods on `/console/rpc`:
@@ -3099,6 +3201,15 @@ protection before exposing mutation routes such as `/console/rpc`,
 [several gateways](#several-gateways-in-one-console) relies on such a proxy
 in front of each listed gateway; the origins that proxy must admit are in
 [A console page of another gateway](/meta/guides/authentication#a-console-page-of-another-gateway).
+
+### Connect an MCP client
+
+Open your identity menu and choose **MCP access** to copy the gateway
+endpoint and create a token for each client. Review the lifetime and
+permissions before creation. Named tokens stay active after sign-out.
+Return here to inspect, rotate or revoke them. See
+[The Console over MCP](/meta/guides/console-mcp) for setup, approval workflows
+and the tool inventory.
 
 ### Who the console acts as
 

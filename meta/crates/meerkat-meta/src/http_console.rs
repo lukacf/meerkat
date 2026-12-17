@@ -2020,26 +2020,19 @@ mod member_keyed_gating_audit_tests {
             "deadline_at_ms": 600_000,
         }))
         .expect("a pending entry");
-        let notice: crate::runtime::DeliveryRecord = serde_json::from_value(json!({
-            "receipt_contract": "adapter_receipt_v1",
-            "delivery_id": "delivery-of-the-approval-notice",
-            "route_id": "route-1",
-            "recipient": "approvals@example.com",
-            "sink": "webhook",
-            "target_module": "delivery",
-            "payload": {
+        let notice = crate::runtime::DeliveryRecord {
+            payload: json!({
                 "kind": crate::runtime::APPROVAL_NOTIFICATION_KIND,
                 "pending_id": "gate-pending-2",
-            },
-            "status": "sent",
-            "attempts": [],
-            "first_attempt_ms": 20,
-            "final_attempt_ms": 20,
-            "idempotency_key": null,
-            "sink_adapter": null,
-            "mob_id": "second",
-        }))
-        .expect("a delivery record");
+            }),
+            first_attempt_ms: 20,
+            final_attempt_ms: 20,
+            ..crate::runtime::DeliveryRecord::sent_for_test(
+                "delivery-of-the-approval-notice",
+                Some("second"),
+                "approvals@example.com",
+            )
+        };
         assert_eq!(
             views.each_ref().map(|view| {
                 approval_notification_shown(

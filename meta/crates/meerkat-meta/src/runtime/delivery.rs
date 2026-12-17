@@ -150,6 +150,34 @@ async fn wait_for_settlement(answers: Vec<watch::Receiver<Option<SharedAnswer>>>
     }
 }
 
+// Build history fixtures with the same evidence the gateway publishes.
+// Changes to the required receipt fields then fail at compile time.
+#[cfg(test)]
+impl DeliveryRecord {
+    pub(crate) fn sent_for_test(delivery_id: &str, mob_id: Option<&str>, recipient: &str) -> Self {
+        Self {
+            receipt_contract: DeliveryReceiptContract::AdapterReceiptV1,
+            delivery_id: delivery_id.to_owned(),
+            mob_id: mob_id.map(meerkat_mob::MobId::from),
+            route_id: "route-1".to_owned(),
+            recipient: recipient.to_owned(),
+            sink: "webhook".to_owned(),
+            target_module: "delivery".to_owned(),
+            payload: serde_json::json!({ "text": "hello" }),
+            status: DeliveryStatus::Sent,
+            attempts: vec![DeliveryAttempt {
+                attempt: 1,
+                status: DeliveryStatus::Sent,
+                backoff_ms: 0,
+            }],
+            first_attempt_ms: 1,
+            final_attempt_ms: 1,
+            idempotency_key: None,
+            sink_adapter: None,
+        }
+    }
+}
+
 impl MetaRuntimeHandle {
     fn delivery_elapsed_ms(&self) -> u64 {
         u64::try_from(self.delivery_started_at.elapsed().as_millis()).unwrap_or(u64::MAX)

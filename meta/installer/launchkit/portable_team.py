@@ -16,8 +16,12 @@ def export_team(value: Blueprint | dict) -> bytes:
     spec = Blueprint.model_validate(value.model_dump() if isinstance(value, Blueprint) else value)
     if spec.target not in {"mac", "linux"} or spec.acquisition is not None:
         raise ValueError("Portable teams require a local target without a setup helper.")
-    if spec.flows:
-        raise ValueError("Portable teams do not support flows.")
+    # The portable review shows exactly which outputs go to each step.
+    # Only the compiler inserts references to other steps and parameters.
+    for flow in spec.flows:
+        for step in flow.steps:
+            if "{{" in step.prompt or "}}" in step.prompt:
+                raise ValueError("Portable workflows require plain prompts without double-brace templates.")
     if spec.connections or spec.knowledge.mode != "none":
         raise ValueError("Declare logical service reads instead of MCP or knowledge connections.")
     for item in spec.agent_classes:

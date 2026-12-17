@@ -45,8 +45,9 @@ for (const output of built.outputFiles) {
 }
 const { GuidedSetup } = await import(pathToFileURL(modulePath).href);
 
-async function manualExportRecovery(kind, toolPlan = null) {
-  const checkedApplication = kind === 'checked-application';
+async function manualExportRecovery(kind, scenario = null) {
+  const portable = kind === 'portable';
+  const checkedApplication = kind === 'checked-application' || portable;
   const plan = name => ({ schema_version: 2, target: 'mac', provider: 'openai', model: 'gpt-6.1-sol',
     project: { name, slug: name.toLowerCase().replaceAll(' ', '-'), description: 'Prepare a useful workshop handover.' },
     agent_classes: [{ id: 'lead', name: 'Workshop owner', description: 'Keep the supplied workshop context.',
@@ -60,7 +61,7 @@ async function manualExportRecovery(kind, toolPlan = null) {
     messages: [{ id: 'real-user', role: 'user', text: 'Prepare workshop handovers for our coordinators.' }],
     readiness: { ready: true, decision_blockers: [] }, capabilities: { available: true } });
   const a = guide('manual-export-a', 'Workshop A'), b = guide('manual-export-b', 'Workshop B');
-  const serviceHold = toolPlan === 'service-hold';
+  const serviceHold = scenario === 'service-hold';
   if (serviceHold) {
     a.status = a.stage = 'review';
     a.proposal = structuredClone(a.blueprint);
@@ -71,8 +72,19 @@ async function manualExportRecovery(kind, toolPlan = null) {
       ] };
   }
   const selectedPlan = a.proposal || a.blueprint;
+  if (portable) {
+    a.package_availability = { guide_id: a.id, guide_version: a.version, blueprint_hash: 'f'.repeat(64),
+      source: a.proposal ? 'proposal' : 'blueprint', available: false, reason: 'Native package unavailable.' };
+    selectedPlan.agent_classes[0].tools.read_only = true;
+    selectedPlan.agent_classes.push({ ...structuredClone(selectedPlan.agent_classes[0]), id: 'editor', name: 'Editor' });
+    selectedPlan.flows = [{ id: 'briefing', name: 'Launch briefing', steps: [
+      { id: 'research', agent: 'lead:main', prompt: 'Review the launch notes 🚀.' },
+      { id: 'check', agent: 'editor:main', prompt: 'Check dates.', depends_on: ['research'] },
+      { id: 'edit', agent: 'editor:main', prompt: 'Draft a brief.', depends_on: ['research', 'check'] },
+    ] }];
+  }
   const need = { role: 'service_connector', operation: 'issues.read', effect: 'read', resource: 'studio-ideas', purpose: 'game-design' };
-  if (toolPlan) selectedPlan.requirements = { 'lead:main': { needs: [need] } };
+  if (scenario) selectedPlan.requirements = { 'lead:main': { needs: [need] } };
   const build = owner => ({ guide_id: owner.id, guide_version: owner.version, current: true, status: 'completed',
     build_id: `accepted-${owner.id}`, source_digest: (owner.id === a.id ? 'a' : 'b').repeat(64),
     package_sha256: (owner.id === a.id ? 'c' : 'd').repeat(64), ready_to_package: true,
@@ -85,12 +97,20 @@ async function manualExportRecovery(kind, toolPlan = null) {
     ? `/api/guide/${a.id}/implementation/package?build_id=${build(a).build_id}` : '/api/blueprint/package';
   const validationUrl = '/api/blueprint/validate';
   const validation = { valid: true, package_availability: { available: true }, files: [], checks: [] };
-  if (toolPlan) {
-    validation.valid = toolPlan !== 'invalid';
+  if (scenario) {
+    validation.valid = scenario !== 'invalid';
     validation.package_availability = { available: false, reason: 'This host cannot package the requested operations.' };
     validation.resolved = { requirements: { schema_version: 1,
-      project: toolPlan === 'wrong-project' ? b.blueprint.project.slug : selectedPlan.project.slug,
-      needs: toolPlan === 'empty' ? [] : [{ member: 'lead:main', ...need }], may_request: [] } };
+      project: scenario === 'wrong-project' ? b.blueprint.project.slug : selectedPlan.project.slug,
+      needs: scenario === 'empty' ? [] : [{ member: 'lead:main', ...need }], may_request: [] } };
+  }
+  if (portable && scenario !== 'unsupported') {
+    validation.portable_team = JSON.stringify({ schema_version: 1, entrypoint: 'lead:main',
+      definition_toml: '[mob]\nid = "workshop-a"\n[flows.briefing]\ndescription = "Launch briefing 🚀"\n',
+      roster: [{ identity: 'lead:main' }, { identity: 'editor:main' }], edges: [],
+      requirements: validation.resolved.requirements }, null, 2) + '\n';
+    validation.portable_team_sha256 = scenario === 'bad-digest' ? '0'.repeat(64)
+      : createHash('sha256').update(validation.portable_team).digest('hex');
   }
   const finalContent = checkedApplication ? 'exact checked Workshop A package' : 'exact Workshop A native package';
   const noteA = '  Ask about the next workshop step.\nKeep my exact context \u00e5\u{1f9ed}.  ';
@@ -129,14 +149,14 @@ async function manualExportRecovery(kind, toolPlan = null) {
     async fetch(url, options = {}) {
       const method = options.method || 'GET'; calls.push({ url, method });
       if (method !== 'GET') {
-        if (checkedApplication) assert.ok(toolPlan && url === validationUrl, 'Only a tool plan can validate from a checked application');
+        if (checkedApplication) assert.ok(scenario && url === validationUrl, 'A declaration export may request only plan validation');
         assert.equal(method, 'POST');
         assert.ok([validationUrl, packageUrl].includes(url), 'Only deliberate pure validation/export POSTs are allowed');
         assert.deepEqual(JSON.parse(options.body), selectedPlan, 'Export reads use the exact selected plan');
         assert.equal(options.headers?.['Content-Type'], 'application/json');
         if (url === validationUrl) {
           validationReads++;
-          if (toolPlan) return hold('validation', options);
+          if (scenario) return hold('validation', options);
           if (kind === 'native-validation' && validationReads <= 2) return hold('validation', options);
           assert.ok(validationReads <= 3, 'Validation is not automatically retried');
           return { ok: true, status: 200, json: async () => structuredClone(validation) };
@@ -207,7 +227,7 @@ async function manualExportRecovery(kind, toolPlan = null) {
     await act(async () => { root.render(React.createElement(GuidedSetup, { active: true, bp: null, Icon: () => null,
       onBlueprint() {}, onSave() {}, config: { architect: { available: true, status: 'ready' } } })); await settle(); });
     await act(settle);
-    if (toolPlan) {
+    if (scenario) {
       const container = serviceHold
         ? [...document.querySelectorAll('[aria-label="Application build"] .implementation-warning')]
           .find(node => node.textContent.includes(a.service_preparation.detail))
@@ -219,23 +239,61 @@ async function manualExportRecovery(kind, toolPlan = null) {
         container.open = true;
         assert.equal(download().disabled, false, 'Workshop A also has a checked application package');
       }
-      const save = [...container.querySelectorAll('button')].find(node => node.textContent.trim() === 'Save tool plan');
+      const action = label => [...container.querySelectorAll('button')].find(node => node.textContent.trim() === label);
+      const save = action('Save tool plan');
       assert.ok(save && !save.disabled, 'The selected plan has an available tool plan export');
-      await click(save); await observeRead(0);
+      assert.ok(!action('Save team JSON'));
+      await click(portable ? action('Review team JSON') : save); await observeRead(0);
       assert.equal(downloads.length, 0, 'Wait for the compiler result');
-      if (toolPlan === 'departed') {
+      if (scenario === 'departed' || scenario === 'reopened') {
         await click(named('Your setups')); await click(named('Workshop B')); await act(settle);
         assert.equal(values.get(GUIDE_KEY), b.id);
+        if (scenario === 'reopened') {
+          await click(named('Your setups')); await click(named('Workshop A')); await act(settle);
+          assert.equal(values.get(GUIDE_KEY), a.id);
+        }
       }
       await finish(held[0]);
-      if (toolPlan === 'valid' || serviceHold) {
+      if (portable) {
+        const preview = () => document.querySelector('[aria-label="Portable team definition"]');
+        assert.equal(downloads.length, 0, 'Review must never download a file automatically');
+        if (scenario === 'valid' || serviceHold) {
+          for (let tries = 0; tries < 30 && !preview(); tries++) await act(settle);
+          assert.equal(preview().querySelector('pre').textContent, validation.portable_team);
+          assert.equal(preview().querySelector('code').textContent, validation.portable_team_sha256);
+          const sharing = preview().querySelector('[aria-label="Workflow data sharing"]').textContent;
+          assert.equal(sharing.match(/receives all activation parameters/g).length, 3);
+          assert.equal(sharing.match(/lead:main shares the full output of step research with editor:main/g).length, 2);
+          assert.match(sharing, /editor:main also receives its own full output from step check/);
+          assert.match(sharing, /Saving this file starts no workflow/);
+          assert.match(preview().textContent, /grants no access/);
+          const before = calls.length;
+          await click(action('Save team JSON'));
+          assert.equal(calls.length, before, 'Saving uses only the file the operator reviewed');
+          assert.equal(downloads.length, 1);
+          assert.equal(downloads[0].filename, 'workshop-a.team.json');
+          assert.deepEqual(Buffer.from(await downloads[0].blob.arrayBuffer()), Buffer.from(validation.portable_team));
+          await click(named('Your setups')); await click(named('Workshop B')); await act(settle);
+          assert.ok(!preview());
+          await click(named('Your setups')); await click(named('Workshop A')); await act(settle);
+          assert.ok(!preview(), 'Returning to the same setup requires another review');
+        } else {
+          if (scenario !== 'departed' && scenario !== 'reopened') {
+            for (let tries = 0; tries < 30 && !document.querySelector('.setup-error'); tries++) await act(settle);
+            assert.match(document.querySelector('.setup-error')?.textContent || '', /could not verify portable team JSON/i);
+          }
+          assert.ok(!preview());
+          assert.ok(!action('Save team JSON'));
+          assert.equal(downloads.length, 0, 'Unsupported and stale reviews never fall back to another export');
+        }
+      } else if (scenario === 'valid' || serviceHold) {
         for (let tries = 0; tries < 30 && !downloads.length; tries++) await act(settle);
         assert.equal(downloads.length, 1);
         assert.equal(downloads[0].filename, 'workshop-a.requirements.json');
         assert.equal(downloads[0].blob.type, 'application/json');
         assert.deepEqual(JSON.parse(await downloads[0].blob.text()), validation.resolved.requirements);
       } else {
-        if (toolPlan !== 'departed') {
+        if (scenario !== 'departed') {
           for (let tries = 0; tries < 30 && !document.querySelector('.setup-error'); tries++) await act(settle);
           assert.match(document.querySelector('.setup-error')?.textContent || '', /could not verify the tool plan/i);
         }
@@ -243,7 +301,7 @@ async function manualExportRecovery(kind, toolPlan = null) {
       }
       assert.deepEqual(calls.filter(call => call.method !== 'GET'), [{ url: validationUrl, method: 'POST' }]);
       assert.ok(!calls.some(call => /\/package(?:\?|$)/.test(call.url)), 'No application or native ZIP request');
-      assert.equal(composer().value, toolPlan === 'departed' ? noteB : noteA);
+      assert.equal(composer().value, scenario === 'departed' ? noteB : noteA);
       return;
     }
     assert.ok(manual(), 'The current ready setup has the actual selected export section');
@@ -306,6 +364,17 @@ async function manualExportRecovery(kind, toolPlan = null) {
 
 test('manual checked-application export recovers a held ZIP body without losing the guide draft or downloading a departed owner',
   () => manualExportRecovery('checked-application'));
+for (const [scenario, outcome] of [
+  ['valid', 'reviews workflow transfers before saving exact compiler bytes without a ZIP'],
+  ['service-hold', 'reviews the visible proposal with service checks unavailable'],
+  ['bad-digest', 'rejects a mismatched compiler digest'],
+  ['wrong-project', 'rejects a different team even with a correct digest'],
+  ['unsupported', 'does not substitute a tool plan or package for unsupported JSON'],
+  ['departed', 'drops a late validation after switching guides'],
+  ['reopened', 'drops an earlier validation even after reopening the same setup'],
+]) {
+  test('guided portable export ' + outcome, () => manualExportRecovery('portable', scenario));
+}
 for (const [scenario, outcome] of [
   ['valid', 'saves only the resolved requirements even when packaging is unavailable'],
   ['service-hold', 'saves the visible proposal when required service checks are unavailable'],

@@ -465,13 +465,13 @@ def _render_mob_toml(spec, *, scoped_connect, registry, portable=False):
                 lines.append("# MCP and local tools are attached per class by the host SessionBuilder.")
             lines.append("")
     for flow in spec.flows:
-        lines += [f"[flows.{flow.id}]", f"description = {_json(flow.name + ': ' + flow.description)}", ""]
+        lines += [f"[flows.{flow.id}]", f"description = {text(flow.name + ': ' + flow.description)}", ""]
         for step in flow.steps:
             message = step.prompt + "\n\nActivation parameters:\n{{ params }}"
             for dependency in step.depends_on:
                 message += f"\n\nOutput from {dependency}:\n{{{{ steps.{dependency} }}}}"
             lines += [f"[flows.{flow.id}.steps.{step.id}]", f"role = {_json(profiles[step.agent])}",
-                      f"message = {_json(message)}", f"depends_on = {_json(step.depends_on)}",
+                      f"message = {text(message)}", f"depends_on = {_json(step.depends_on)}",
                       'dispatch_mode = "one_to_one"', f"timeout_ms = {step.timeout_ms}", ""]
     return "\n".join(lines)
 

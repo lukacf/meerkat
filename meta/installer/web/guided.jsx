@@ -22,7 +22,8 @@ import {
   manualFeedback,
 } from "./guided-state.mjs";
 import { SetupPlan, ScopeDecisions, SetupRequirementGroups } from "./evolving-plan.jsx";
-import { compiledToolPlan, saveToolPlan } from "./capability-requirements.mjs";
+import { compiledToolPlan, savePortableTeam, saveToolPlan, verifiedPortableTeam } from "./capability-requirements.mjs";
+import { PortableTeamReview } from "./capability-requirements.jsx";
 import { guidePlan } from "./evolving-plan-state.mjs";
 import { NativeGuideChat, useGuideTimeline } from "./native-guide-chat.jsx";
 import { isSignInRequired } from "./sign-in-recovery.mjs";
@@ -664,6 +665,7 @@ export function GuidedSetup({
     } catch { /* Guide and installed-app readback remain independent of setup-team status. */ }
   }
   const [validation, setValidation] = useState(null),
+    [teamReview, setTeamReview] = useState(null),
     [downloaded, setDownloaded] = useState(false),
     [nativeDownloadedKey, setNativeDownloadedKey] = useState(null),
     [packageBusy, setPackageBusy] = useState(false);
@@ -1838,7 +1840,8 @@ export function GuidedSetup({
   async function inspectPackage(download = false, scope = "selected", displayed = state) {
     const current = latestState.current, flags = latestLifecycle.current?.flags;
     const toolsOnly = scope === "requirements";
-    const teamPlan = toolsOnly || scope === "native";
+    const portable = scope === "portable";
+    const teamPlan = toolsOnly || portable || scope === "native";
     const selectedPlan = guide => teamPlan ? nativeTeamPackagePlan(guide)
       : guide?.status === "ready" && guide.blueprint;
     const plan = selectedPlan(current);
@@ -1852,7 +1855,7 @@ export function GuidedSetup({
     const selectedImplementation = latestImplementation.current;
     const checkedApplication = !teamPlan && download && implementationCanDownload(selectedImplementation, current);
     const packageReason = packagePreparationReason(current, plan);
-    if (packageReason && !checkedApplication && !toolsOnly) { setError(packageReason); return; }
+    if (packageReason && !checkedApplication && !toolsOnly && !portable) { setError(packageReason); return; }
     const buildKey = (receipt) => canonicalJson({ build_id: receipt?.build_id, source_digest: receipt?.source_digest,
       package_sha256: receipt?.package_sha256 });
     const selectedBuildKey = checkedApplication ? buildKey(selectedImplementation) : null;
@@ -1861,12 +1864,14 @@ export function GuidedSetup({
       const nextPlan = selectedPlan(latest);
       return loadGate.current.current(navigationToken) && !loadGate.current.pending() &&
         latest?.id === current.id && latest.version === current.version && !!nextPlan &&
+        (!portable || (flags?.active && !!latest.proposal === !!current.proposal)) &&
         latest.operation?.status !== "running" && !processing.current && !flags?.designBusy && !flags?.pendingChanges &&
         inputs === canonicalJson({ plan: nextPlan, brief: latest.brief }) &&
         (!checkedApplication || implementationCanDownload(latestImplementation.current, latest) &&
           buildKey(latestImplementation.current) === selectedBuildKey);
     };
     packagePreparing.current = true;
+    setTeamReview(null);
     setPackageBusy(true);
     setError("");
     try {
@@ -1904,6 +1909,13 @@ export function GuidedSetup({
         stillCurrent,
       });
       if (!await stillCurrent()) return;
+      if (portable) {
+        const file = await verifiedPortableTeam(plan, result);
+        if (!await stillCurrent()) return;
+        if (!file) throw new Error("Forge could not verify portable team JSON for this plan. Use fixed read-only members and plain workflow prompts without double braces.");
+        setTeamReview({ file, ownsSelection });
+        return;
+      }
       if (toolsOnly) {
         const requirements = compiledToolPlan(plan, result);
         if (!requirements) throw new Error("Forge could not verify the tool plan for this team. Review the member requirements with your guide.");
@@ -2183,15 +2195,31 @@ export function GuidedSetup({
   const completed = [...new Set(state.completed_stages || [])];
   const blocked = busy || applyUnconfirmed || sendUnconfirmed || packageBusy || loadingSetup || !!manualNote;
   const toolsPlan = nativeTeamPackagePlan(state);
-  const toolPlanExport = toolsPlan && Object.keys(toolsPlan.requirements || {}).length > 0 && !manualNote && (
+  const hasRequirements = Object.keys(toolsPlan?.requirements || {}).length > 0;
+  const readOnlyTeam = toolsPlan?.agent_classes?.length > 0 &&
+    toolsPlan.agent_classes.every(agent => agent.tools?.read_only === true);
+  const toolPlanExport = toolsPlan && (hasRequirements || readOnlyTeam) && !manualNote && (
     <div className="setup-review-card">
-      <strong>Tools for {toolsPlan.project.name}</strong>
-      <p>Save the {state.proposal ? "proposed" : "current"} requirements so Connect can find tools for each member.
-        The plan separates startup needs from later requests. Saving it grants no access and leaves service checks unchanged.</p>
-      <button type="button" className="setup-action" disabled={blocked}
-        onClick={() => inspectPackage(false, "requirements", state)}>
-        Save tool plan <Icon name="download" size={16} />
-      </button>
+      <strong>{hasRequirements ? "Tools for" : "Read-only team for"} {toolsPlan.project.name}</strong>
+      {hasRequirements && <p>Save the {state.proposal ? "proposed" : "current"} requirements so Connect can find tools for each member.
+        The plan separates startup needs from later requests. Saving it grants no access and leaves service checks unchanged.</p>}
+      {readOnlyTeam && <p>Review the {state.proposal ? "proposed" : "current"} team and its workflows for a compatible host. This file leaves out custom application code.</p>}
+      <div className="portable-export-actions">
+        {hasRequirements && <button type="button" className="setup-action" disabled={blocked}
+          onClick={() => inspectPackage(false, "requirements", state)}>
+          Save tool plan <Icon name="download" size={16} />
+        </button>}
+        {readOnlyTeam && <button type="button" className="setup-action" disabled={blocked}
+          onClick={() => inspectPackage(false, "portable", state)}>Review team JSON</button>}
+      </div>
+      {readOnlyTeam && teamReview?.ownsSelection() && (
+        <PortableTeamReview plan={toolsPlan} validation={teamReview.file}>
+          <button type="button" className="setup-action primary" disabled={blocked} onClick={() => {
+            if (!blocked && !packagePreparing.current && teamReview.ownsSelection())
+              savePortableTeam(toolsPlan, teamReview.file);
+          }}>Save team JSON <Icon name="download" size={16} /></button>
+        </PortableTeamReview>
+      )}
     </div>
   );
   const hasSavedToolsGuide = typeof state.id === "string" && state.id.trim().length > 0;

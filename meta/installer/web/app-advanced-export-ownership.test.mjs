@@ -257,7 +257,9 @@ function capabilityFixture() {
   state.values.set(DRAFT_KEY, JSON.stringify(draft));
   return state;
 }
-const reviewedTeam = '{\n  "schema_version": 1, "definition_toml": "Résumé 🚀", "entrypoint": "planner:main"\n}\n';
+const reviewedTeam = JSON.stringify({ schema_version: 1, definition_toml: "Résumé 🚀",
+  entrypoint: 'planner:main', roster: [{ identity: 'planner:main' }], edges: [],
+  requirements: { schema_version: 1, project: 'owned-export-draft', needs: [], may_request: [] } }, null, 2) + '\n';
 const reviewedDigest = createHash('sha256').update(reviewedTeam).digest('hex');
 const pendingPreview = portable_team => jsonResponse({ files: [], valid: true, portable_team,
   portable_team_sha256: reviewedDigest,
@@ -300,6 +302,38 @@ test('Advanced saves the exact reviewed definition without offering installation
   });
 });
 
+test('Advanced reviews activation inputs and every cross-member output before saving workflows', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const state = capabilityFixture(), draft = JSON.parse(state.values.get(DRAFT_KEY));
+  draft.agent_classes.push({ ...structuredClone(draft.agent_classes[0]), id: 'editor', name: 'Editor' });
+  draft.flows = [{ id: 'briefing', name: 'Launch briefing', steps: [
+    { id: 'research', agent: 'planner:main', prompt: 'Read the latest launch notes.', depends_on: [] },
+    { id: 'edit', agent: 'editor:main', prompt: 'Check the date and summarize.', depends_on: ['research'] },
+  ] }];
+  state.values.set(DRAFT_KEY, JSON.stringify(draft));
+  const file = JSON.parse(reviewedTeam);
+  file.definition_toml = '[mob]\nid = "owned-export-draft"\n[flows.briefing]\ndescription = "Launch briefing"\n';
+  file.roster.push({ identity: 'editor:main' });
+  file.requirements.needs.push({ member: 'planner:main', ...draft.requirements['planner:main'].needs[0] });
+  const source = JSON.stringify(file, null, 2) + '\n';
+  state.validationReply(() => jsonResponse({ valid: true, files: [], portable_team: source,
+    portable_team_sha256: createHash('sha256').update(source).digest('hex'),
+    package_availability: { available: false, reason: 'Resolve service reads on the destination.' } }));
+  await mountedApp(t, state, async ({ document }) => {
+    await enterAdvanced(document);
+    await click(document, 'Review package');
+    const sharing = document.querySelector('[aria-label="Workflow data sharing"]');
+    assert.match(sharing.textContent, /planner:main receives all activation parameters/);
+    assert.match(sharing.textContent, /editor:main receives all activation parameters/);
+    assert.match(sharing.textContent, /planner:main shares the full output of step research with editor:main/);
+    assert.match(sharing.textContent, /Check the date and summarize/);
+    assert.equal(state.downloads.length, 0);
+    await click(document, 'Save team JSON');
+    assert.equal(await state.blobs.get(state.downloads[0].href).text(), source);
+    assert.ok(!state.calls.some(call => call.url === '/api/blueprint/package'));
+  });
+});
+
 test('Fixed teams without service requests retain both reviewed JSON and their ordinary ZIP', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const state = fixture(), draft = plan();
@@ -324,7 +358,7 @@ test('Fixed teams without service requests retain both reviewed JSON and their o
     await act(async () => { document.querySelector('button[aria-label="Linux machine"]').click(); await settle(); });
     assert.equal(showsExport(document), false);
     assert.equal(document.body.textContent.includes(reviewedDigest), false);
-    for (const digest of [undefined, 'incomplete', [reviewedDigest]]) {
+    for (const digest of [undefined, 'incomplete', [reviewedDigest], '0'.repeat(64)]) {
       state.validationReply(() => ready(digest));
       await click(document, 'Review package');
       assert.equal(showsExport(document), false);

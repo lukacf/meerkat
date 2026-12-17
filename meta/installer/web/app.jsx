@@ -12,8 +12,8 @@ import "../../packages/console-components/src/styles/index.css";
 import "./fonts/fonts.css";
 import "./styles.css";
 import { GuidedSetup } from "./guided.jsx";
-import { CapabilityRequirements } from "./capability-requirements.jsx";
-import { changeReadRequirement, connectionSummary, compiledToolPlan, saveToolPlan } from "./capability-requirements.mjs";
+import { CapabilityRequirements, PortableTeamReview } from "./capability-requirements.jsx";
+import { changeReadRequirement, connectionSummary, compiledToolPlan, savePortableTeam, saveToolPlan, verifiedPortableTeam } from "./capability-requirements.mjs";
 import { NativeBundleSelection } from "./native-bundle-selection.jsx";
 import {
   DEFAULT_MODELS,
@@ -550,12 +550,14 @@ export function App() {
         method: "POST",
         body: bp,
       });
+      const file = await verifiedPortableTeam(bp, result);
       if (!ownsSelection()) return null;
       if (activeReview.current !== review || JSON.stringify(latest.current) !== snapshot)
         throw new Error(
           "The blueprint changed during validation. Review the current package again.",
         );
       review.result = result;
+      review.file = file;
       setValidation(result);
       return result;
     } catch (e) {
@@ -574,9 +576,7 @@ export function App() {
       if (requirements) saveToolPlan(requirements);
       return;
     }
-    if (kind !== "team" || !validation.portable_team) return;
-    // Keep the exact reviewed UTF-8 bytes, including the final newline.
-    downloadBlob(new Blob([validation.portable_team], { type: "application/json" }), `${bp.project.slug}.team.json`);
+    if (kind === "team" && review.file) savePortableTeam(bp, review.file);
   }
   async function download() {
     const owner = advancedOwner.current, selected = bp, snapshot = JSON.stringify(selected);
@@ -962,6 +962,7 @@ export function App() {
           validate={validate}
           download={download}
           saveReviewedFile={saveReviewedFile}
+          portable={activeReview.current?.blueprint === bp && activeReview.current.result === validation && activeReview.current.file}
         />
       )}
     </div>
@@ -3133,17 +3134,13 @@ function Deployment({
   validate,
   download,
   saveReviewedFile,
+  portable,
 }) {
   const [selected, setSelected] = useState("");
   const unavailable = validation?.package_availability?.available === false;
   const requirements = Object.values(bp.requirements || {});
   const declared = requirements.length > 0;
-  const needs = requirements.some(row => row.needs?.length);
-  const optional = requirements.some(row => row.may_request?.length);
   const toolPlan = declared && compiledToolPlan(bp, validation);
-  const portable = validation?.valid === true &&
-    typeof validation.portable_team_sha256 === "string" && /^[a-f0-9]{64}$/.test(validation.portable_team_sha256) &&
-    typeof validation.portable_team === "string" && validation.portable_team.trim().length > 0;
   const files = validation?.files || [],
     chosen = files.find((f) => f.path === selected) || files[0];
   return (
@@ -3367,7 +3364,7 @@ function Deployment({
           </Button>
         </div>
       </div>
-      {(unavailable || portable || toolPlan) && (
+      {(unavailable || !!validation?.portable_team || toolPlan) && (
         <section className="package-preview">
           {unavailable && <p className="notice amber" role="status">{validation.package_availability.reason}</p>}
           {toolPlan && (
@@ -3384,48 +3381,17 @@ function Deployment({
               </details>
             </section>
           )}
-          {declared && !portable && validation.valid === true && (
+          {validation.portable_team && !portable && <p role="alert">Forge could not verify the team JSON. Review the package again before saving it.</p>}
+          {declared && !validation.portable_team && validation.valid === true && (
             <p>To save team JSON, use a local Mac or Linux target with fixed members and API key models.
               Enable Native read-only policy in each class’s Tools tab. Keep only native memory and service reads,
-              with no workflows, setup helper, knowledge service or MCP connections.</p>
+              without a setup helper, knowledge service or MCP connections. Workflows can use plain prompts.
+              Remove custom templates with double braces.</p>
           )}
           {portable && (
-            <section aria-label="Portable team definition" style={{ marginTop: "1rem" }}>
-              <div className="subheading">
-                <h2>Read-only team definition</h2>
-                <Button icon="download" disabled={validating} onClick={() => saveReviewedFile("team")}>Save team JSON</Button>
-              </div>
-              <p>Take this team to a compatible host. The JSON contains no installer and grants no access.</p>
-              <p>A person must review the complete file before deployment. Record the approved digest separately
-                and verify the received file against it.</p>
-              <p>SHA-256 <code style={{ overflowWrap: "anywhere" }}>{validation.portable_team_sha256}</code></p>
-              {declared && (
-                <details>
-                  <summary>Prepare the destination host</summary>
-                  <p>Give the operator the reviewed team file. Keep account settings and data on the destination.</p>
-                  {needs && (
-                    <p>Configure every startup read before launch. Check exactly what each member can read.
-                      These tools are available from the first turn without a separate operator grant.</p>
-                  )}
-                  {optional && (
-                    <>
-                      <p>The Connect operator can start the team with optional reads still missing.
-                        In a read-only Meta team, a member asks for an optional read in a reply.
-                        Match the member, operation, resource and purpose before granting access.
-                        Saying “approved” in chat leaves the tool closed.</p>
-                      <p>At the local operator prompt, use <code>/reads</code> to check the current tools.
-                        For a missing read, use <code>/prepare-read NEW_FILE</code> and review the target.
-                        Applying the file briefly restarts the idle team. Keep the file and digest for restarts.
-                        Check <code>/reads</code> again before granting access separately.</p>
-                    </>
-                  )}
-                </details>
-              )}
-              <details>
-                <summary>Inspect {bp.project.slug}.team.json</summary>
-                <pre style={{ maxHeight: "24rem", overflow: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{validation.portable_team}</pre>
-              </details>
-            </section>
+            <PortableTeamReview plan={bp} validation={portable}>
+              <Button icon="download" disabled={validating} onClick={() => saveReviewedFile("team")}>Save team JSON</Button>
+            </PortableTeamReview>
           )}
         </section>
       )}

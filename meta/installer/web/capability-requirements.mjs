@@ -18,11 +18,36 @@ export function compiledToolPlan(plan, validation) {
 }
 
 export function saveToolPlan(requirements) {
+  saveJson(JSON.stringify(requirements, null, 2) + "\n", `${requirements.project}.requirements.json`);
+}
+
+// A reviewed portable file is the compiler's exact UTF-8, including its
+// final newline. Do not rebuild it from the browser's blueprint or preview.
+export async function verifiedPortableTeam(plan, validation) {
+  const source = validation?.portable_team, digest = validation?.portable_team_sha256;
+  if (validation?.valid !== true || typeof source !== "string" || typeof digest !== "string" ||
+      !/^[a-f0-9]{64}$/.test(digest)) return null;
+  let team;
+  try { team = JSON.parse(source); } catch { return null; }
+  if (team?.schema_version !== 1 || team.requirements?.project !== plan.project.slug ||
+      team.entrypoint !== plan.topology.entrypoint || typeof team.definition_toml !== "string" ||
+      !team.definition_toml.trim() || !Array.isArray(team.roster) || !team.roster.length ||
+      !globalThis.crypto?.subtle) return null;
+  const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(source));
+  if (Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("") !== digest) return null;
+  return { portable_team: source, portable_team_sha256: digest };
+}
+
+export function savePortableTeam(plan, validation) {
+  saveJson(validation.portable_team, `${plan.project.slug}.team.json`);
+}
+
+function saveJson(source, name) {
   const link = document.createElement("a");
-  const blob = new Blob([JSON.stringify(requirements, null, 2) + "\n"], { type: "application/json" });
+  const blob = new Blob([source], { type: "application/json" });
   const url = URL.createObjectURL(blob);
   link.href = url;
-  link.download = `${requirements.project}.requirements.json`;
+  link.download = name;
   try { link.click(); }
   finally { setTimeout(() => URL.revokeObjectURL(url), 10000); }
 }

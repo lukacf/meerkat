@@ -260,8 +260,11 @@ The current runtime writes these event types:
 The audit retains the newest 512 rows. It can roll over without changing
 open approvals, host withdrawal aliases or deadlines. The gateway retains
 up to 512 recent closed chains independently. Steward promotions keep
-their own proof until the steward consumes it. The owner refuses another
-promotion when 512 of those proofs are outstanding.
+their decision evidence until the steward confirms that no stage still needs it.
+If an operator tombstones the source first, the terminal decision or timeout
+releases that reservation without a restart. A failed lookup or a pending
+mapping under an earlier ID keeps the evidence available for recovery.
+The owner refuses another promotion when 512 proofs are outstanding.
 
 ### Reading audit changes
 

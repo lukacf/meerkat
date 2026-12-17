@@ -5,6 +5,14 @@ The agent can already reason about that request. Its runtime has no Slack
 or Excel tools. Connect gives the agent a way to obtain both without
 leaving the conversation.
 
+## Run with a configured model
+
+The [interactive host](examples/connect_agent/README.md) starts one agent
+with an empty MCP router. Bring reviewed recipes for on-demand installation
+or supply a new recipe after the agent proposes a provider. The host uses
+Core's model factory, native decisions, grant checks and live router.
+The two-fixture walkthrough requires no external service accounts.
+
 ## Exercise the path locally
 
 From the workspace root on Linux or macOS, use Python 3 and Node 22.2 or

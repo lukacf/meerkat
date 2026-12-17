@@ -1,4 +1,4 @@
-//! Turn a reviewed suggestion into a verified local installation. The host
+//! Turn host-reviewed software into a verified local installation. The host
 //! keeps the review, directory, runtime and evidence. Core owns tool access.
 
 use super::{
@@ -11,7 +11,7 @@ use super::{
 };
 use meerkat_core::{ToolCatalogView, approval::decision::StoredDecision};
 use serde::{Deserialize, Serialize};
-use std::{fs::File, path::Path};
+use std::{fs::File, path::Path, sync::Arc};
 pub use toolkit_package::local_artifacts::PreparedArtifactEvidence;
 
 /// Retain the original proposal with the host's independent software selection.
@@ -26,9 +26,9 @@ pub struct Selection {
 
 #[derive(Debug, thiserror::Error)]
 pub enum AcquisitionError {
-    #[error("expected a reviewed selection of at most 1 MiB matching its SHA-256")]
+    #[error("expected a reviewed document of at most 1 MiB matching its SHA-256")]
     Pin,
-    #[error("invalid Connect selection")]
+    #[error("invalid Connect recipe or selection")]
     Document,
     #[error("the selection does not match the original proposal, citation and operation")]
     Proposal,
@@ -42,11 +42,33 @@ pub enum AcquisitionError {
     Unconfirmed,
 }
 
-/// Validated host input for one acquisition. No network or process activity
-/// occurs during construction.
+/// Validated, immutable host input. Clones share the reviewed bytes.
+/// Construction and cloning perform no network or process activity.
+#[derive(Clone)]
 pub struct ReviewedBundle {
-    recipe: Recipe,
-    documents: Documents,
+    recipe: Arc<Recipe>,
+    documents: Arc<Documents>,
+}
+
+/// Serde also accepts positional arrays for structs. Require objects and
+/// reject duplicate keys before deserialization could erase a declaration.
+fn pinned_object(
+    bytes: &[u8],
+    expected: &ContentDigest,
+) -> Result<serde_json::Value, AcquisitionError> {
+    if bytes.len() > ReviewedBundle::MAX_REVIEW_BYTES || ContentDigest::of_bytes(bytes) != *expected
+    {
+        return Err(AcquisitionError::Pin);
+    }
+    let value = toolkit_package::strict_mcpb_json(bytes).map_err(|_| AcquisitionError::Document)?;
+    if !value.is_object() {
+        return Err(AcquisitionError::Document);
+    }
+    Ok(value)
+}
+
+fn pinned_recipe(bytes: &[u8], expected: &ContentDigest) -> Result<Recipe, AcquisitionError> {
+    serde_json::from_value(pinned_object(bytes, expected)?).map_err(|_| AcquisitionError::Document)
 }
 
 enum Source<'a> {
@@ -55,6 +77,28 @@ enum Source<'a> {
 }
 
 impl ReviewedBundle {
+    /// Maximum raw size for a recipe or a recorded selection. When reading
+    /// untrusted files, read at most one byte more to detect oversized inputs.
+    pub const MAX_REVIEW_BYTES: usize = 1024 * 1024;
+
+    /// Accept an independently selected host recipe without an inbox entry.
+    /// The host must pin the exact JSON bytes through its own review process.
+    /// This establishes neither a link to an agent suggestion nor tool access.
+    pub fn from_recipe(bytes: &[u8], expected: &ContentDigest) -> Result<Self, AcquisitionError> {
+        Self::validated(pinned_recipe(bytes, expected)?, None)
+    }
+
+    /// The host independently reviewed a recipe and a live inbox entry.
+    /// Supply the original proposal alongside the pin for the recipe alone.
+    /// For a previously recorded pair, use [Self::from_review] instead.
+    pub fn from_recipe_for_proposal(
+        bytes: &[u8],
+        expected: &ContentDigest,
+        proposal: &Proposal,
+    ) -> Result<Self, AcquisitionError> {
+        Self::validated(pinned_recipe(bytes, expected)?, Some(proposal))
+    }
+
     /// The expected pin comes from the trusted host's software review. Computing
     /// it from an incoming request does not establish that review. Supply the
     /// proposal from the original session, run and call in the host's inbox.
@@ -63,26 +107,42 @@ impl ReviewedBundle {
         expected: &ContentDigest,
         proposal: &Proposal,
     ) -> Result<Self, AcquisitionError> {
-        if bytes.len() > 1024 * 1024 || ContentDigest::of_bytes(bytes) != *expected {
-            return Err(AcquisitionError::Pin);
-        }
-        let value =
-            toolkit_package::strict_mcpb_json(bytes).map_err(|_| AcquisitionError::Document)?;
-        if !value.is_object() || !value["recipe"].is_object() || !value["proposal"].is_object() {
+        let value = pinned_object(bytes, expected)?;
+        if !value["recipe"].is_object() || !value["proposal"].is_object() {
             return Err(AcquisitionError::Document);
         }
         let selected: Selection =
             serde_json::from_value(value).map_err(|_| AcquisitionError::Document)?;
-        let recipe = selected.recipe;
-        if &selected.proposal != proposal
-            || !proposal::valid(proposal)
-            || recipe.source != proposal.source
-            || recipe.operation.as_str() != proposal.operation
+        if &selected.proposal != proposal {
+            return Err(AcquisitionError::Proposal);
+        }
+        Self::validated(selected.recipe, Some(proposal))
+    }
+
+    fn validated(recipe: Recipe, proposal: Option<&Proposal>) -> Result<Self, AcquisitionError> {
+        if let Some(proposal) = proposal
+            && (!proposal::valid(proposal)
+                || recipe.source != proposal.source
+                || recipe.operation.as_str() != proposal.operation)
         {
             return Err(AcquisitionError::Proposal);
         }
         let documents = recipe.documents()?;
-        Ok(Self { recipe, documents })
+        Ok(Self {
+            recipe: Arc::new(recipe),
+            documents: Arc::new(documents),
+        })
+    }
+
+    /// SHA-256 of the raw archive selected by the host, including for a mirror.
+    pub fn archive_digest(&self) -> &ContentDigest {
+        &self.recipe.archive_digest
+    }
+
+    /// Preview the operation for discovery and review. Installation,
+    /// readiness and tool access each require separate host checks.
+    pub fn offer(&self) -> &Connector {
+        &self.documents.offer
     }
 
     /// Download only the independently reviewed archive, then verify and unpack
@@ -139,12 +199,12 @@ impl ReviewedBundle {
             activation,
             configuration,
             offer,
-        } = self.documents;
-        let package = (package.as_slice(), &ContentDigest::of_bytes(&package));
-        let activation = (activation.as_slice(), &ContentDigest::of_bytes(&activation));
+        } = self.documents.as_ref();
+        let package = (package.as_slice(), &ContentDigest::of_bytes(package));
+        let activation = (activation.as_slice(), &ContentDigest::of_bytes(activation));
         let configuration = (
             configuration.as_slice(),
-            &ContentDigest::of_bytes(&configuration),
+            &ContentDigest::of_bytes(configuration),
         );
         let component = &self.recipe.name;
         let staged = match source {
@@ -167,7 +227,10 @@ impl ReviewedBundle {
                 evidence,
             })?,
         };
-        Ok(Installation { offer, staged })
+        Ok(Installation {
+            offer: offer.clone(),
+            staged,
+        })
     }
 }
 
@@ -204,7 +267,117 @@ mod tests {
     use super::*;
     use crate::provisioning::{DeclaredEffect, Id};
     use crate::public_https::tests::{Server, response};
-    use std::{fs, os::unix::fs::PermissionsExt, process::Command, sync::Arc};
+    use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+    fn selection(archive_url: String, archive_digest: ContentDigest) -> Selection {
+        let proposal = Proposal {
+            need: "Slack".into(),
+            provider: "Fixture".into(),
+            source: "https://example.org".into(),
+            operation: "channel_history".into(),
+            rationale: "Retrieve channel messages".into(),
+        };
+        let recipe = Recipe {
+            publisher: Id::new("fixture").unwrap(),
+            name: Id::new("slack").unwrap(),
+            version: "1.0.0".into(),
+            description: "Local messages".into(),
+            license: "fixture".into(),
+            source: proposal.source.clone(),
+            archive_url,
+            archive_digest,
+            entrypoint: "server.mjs".into(),
+            arguments: vec![],
+            configuration: Default::default(),
+            operation: Id::new(&proposal.operation).unwrap(),
+            schema_digest: ContentDigest::of_bytes(b"schema checked only on attach"),
+            effect: DeclaredEffect::Read,
+            tool: "slack_channel_history".into(),
+            duration_ms: 60000,
+        };
+        Selection { proposal, recipe }
+    }
+
+    #[test]
+    fn pinned_recipe_accepts_only_an_exact_bounded_object_and_valid_policy() {
+        let mut recipe = selection(
+            "https://example.org/a.mcpb".into(),
+            ContentDigest::of_bytes(b"a"),
+        )
+        .recipe;
+        let mut bytes = serde_json::to_vec(&recipe).unwrap();
+        let stale = ContentDigest::of_bytes(&bytes);
+        bytes.resize(1024 * 1024, b' ');
+        let reviewed =
+            ReviewedBundle::from_recipe(&bytes, &ContentDigest::of_bytes(&bytes)).unwrap();
+        assert_eq!(reviewed.archive_digest(), &recipe.archive_digest);
+        assert!(matches!(
+            ReviewedBundle::from_recipe(&bytes, &stale),
+            Err(AcquisitionError::Pin)
+        ));
+        bytes.push(b' ');
+        assert!(matches!(
+            ReviewedBundle::from_recipe(&bytes, &ContentDigest::of_bytes(&bytes)),
+            Err(AcquisitionError::Pin)
+        ));
+
+        let text = serde_json::to_string(&recipe).unwrap();
+        for invalid in [
+            text.replacen('{', r#"{"tool":"alternate","#, 1),
+            text.replacen('{', r#"{"approved":true,"#, 1),
+            "[]".to_owned(),
+        ] {
+            let bytes = invalid.as_bytes();
+            assert!(matches!(
+                ReviewedBundle::from_recipe(bytes, &ContentDigest::of_bytes(bytes)),
+                Err(AcquisitionError::Document)
+            ));
+        }
+        recipe.effect = DeclaredEffect::Unknown;
+        let bytes = serde_json::to_vec(&recipe).unwrap();
+        assert!(matches!(
+            ReviewedBundle::from_recipe(&bytes, &ContentDigest::of_bytes(&bytes)),
+            Err(AcquisitionError::Recipe(_))
+        ));
+    }
+
+    #[test]
+    fn linking_a_recipe_to_a_proposal_preserves_the_review_boundary() {
+        let review = selection(
+            "https://example.org/a.mcpb".into(),
+            ContentDigest::of_bytes(b"a"),
+        );
+        let bytes = serde_json::to_vec(&review.recipe).unwrap();
+        let pin = ContentDigest::of_bytes(&bytes);
+        let standalone = ReviewedBundle::from_recipe(&bytes, &pin).unwrap();
+        let live =
+            ReviewedBundle::from_recipe_for_proposal(&bytes, &pin, &review.proposal).unwrap();
+        assert_eq!(standalone.offer().id(), live.offer().id());
+        let mut other = review.proposal.clone();
+        other.provider.clear();
+        assert!(matches!(
+            ReviewedBundle::from_recipe_for_proposal(&bytes, &pin, &other),
+            Err(AcquisitionError::Proposal)
+        ));
+        assert!(matches!(
+            ReviewedBundle::from_review(&bytes, &pin, &review.proposal),
+            Err(AcquisitionError::Document)
+        ));
+
+        let pair = serde_json::to_vec(&review).unwrap();
+        let expected = ContentDigest::of_bytes(&pair);
+        assert!(matches!(
+            ReviewedBundle::from_recipe(&pair, &expected),
+            Err(AcquisitionError::Document)
+        ));
+        let recorded = ReviewedBundle::from_review(&pair, &expected, &review.proposal).unwrap();
+        assert_eq!(standalone.offer().id(), recorded.offer().id());
+        other.provider = "Different provider".into();
+        assert!(matches!(
+            ReviewedBundle::from_review(&pair, &expected, &other),
+            Err(AcquisitionError::Proposal)
+        ));
+    }
 
     #[tokio::test]
     async fn downloaded_archive_passes_directly_to_local_verification() {
@@ -237,38 +410,10 @@ mod tests {
         )
         .await;
         let target = server.target("document-reader.invalid", "/slack.mcpb");
-        let proposal = Proposal {
-            need: "Slack".into(),
-            provider: "Fixture".into(),
-            source: "https://example.org".into(),
-            operation: "channel_history".into(),
-            rationale: "Retrieve channel messages".into(),
-        };
-        let recipe = Recipe {
-            publisher: Id::new("fixture").unwrap(),
-            name: Id::new("slack").unwrap(),
-            version: "1.0.0".into(),
-            description: "Local messages".into(),
-            license: "fixture".into(),
-            source: proposal.source.clone(),
-            archive_url: target.requested.clone(),
-            archive_digest: ContentDigest::of_bytes(&archive),
-            entrypoint: "server.mjs".into(),
-            arguments: vec![],
-            configuration: Default::default(),
-            operation: Id::new(&proposal.operation).unwrap(),
-            schema_digest: ContentDigest::of_bytes(b"schema checked only on attach"),
-            effect: DeclaredEffect::Read,
-            tool: "slack_channel_history".into(),
-            duration_ms: 60000,
-        };
-        let bytes = serde_json::to_vec(&Selection {
-            proposal: proposal.clone(),
-            recipe,
-        })
-        .unwrap();
+        let review = selection(target.requested.clone(), ContentDigest::of_bytes(&archive));
+        let bytes = serde_json::to_vec(&review).unwrap();
         let reviewed =
-            ReviewedBundle::from_review(&bytes, &ContentDigest::of_bytes(&bytes), &proposal)
+            ReviewedBundle::from_review(&bytes, &ContentDigest::of_bytes(&bytes), &review.proposal)
                 .unwrap();
         let slot = root.join("slot");
         fs::create_dir(&slot).unwrap();

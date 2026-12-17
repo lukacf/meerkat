@@ -1,0 +1,61 @@
+//! Only after the session's grants and router have closed can this
+//! disposable host remove its sealed artifact directories.
+use cap_std::fs::Dir;
+use std::{fs::Permissions, io, os::unix::fs::PermissionsExt};
+
+fn release(dir: Dir) -> io::Result<()> {
+    for entry in dir.entries()? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            release(dir.open_dir(entry.file_name())?)?;
+        }
+    }
+    // Use the open directory handle, never a package-provided path.
+    // A directory capability may be O_PATH on Linux. Open the directory
+    // for reading before changing its mode.
+    let handle = dir.open(".")?.into_std();
+    if handle.metadata()?.permissions().mode() & 0o777 == 0o500 {
+        handle.set_permissions(Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+pub(super) fn remove(state: tempfile::TempDir) -> io::Result<()> {
+    let root = Dir::open_ambient_dir(state.path(), cap_std::ambient_authority())?;
+    for entry in root.entries()? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.as_encoded_bytes().starts_with(b"connector-") && entry.file_type()?.is_dir() {
+            release(root.open_dir(name)?)?;
+        }
+    }
+    drop(root);
+    state.close()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    #[test]
+    fn removes_nested_sealed_slots_without_following_links() -> io::Result<()> {
+        let state = tempfile::tempdir()?;
+        let path = state.path().to_owned();
+        let slot = path.join("connector-first");
+        let nested = slot.join("subdir");
+        let external = tempfile::tempdir()?;
+        std::fs::create_dir_all(&nested)?;
+        std::fs::write(nested.join("fixture"), b"data")?;
+        symlink(external.path(), nested.join("other"))?;
+        for dir in [&slot, &nested, external.path()] {
+            std::fs::set_permissions(dir, Permissions::from_mode(0o500))?;
+        }
+        remove(state)?;
+        assert!(!path.exists());
+        assert_eq!(
+            external.path().metadata()?.permissions().mode() & 0o777,
+            0o500
+        );
+        Ok(())
+    }
+}

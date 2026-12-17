@@ -32,6 +32,7 @@ default = ["cli"]
 cli = ["setup", "dep:clap"]
 console = ["setup", "meta-host", "dep:axum"]
 mcp-host = ["dep:meerkat-mcp", "dep:meerkat-auth-core", "dep:serde"]
+agent-example = ["remote-mcpb", "dep:meerkat", "dep:meerkat-models"]
 remote-mcpb = ["local-live", "connector-research", "dep:reqwest", "dep:tempfile", "dep:sha2"]
 local-live = ["local-mcpb", "dep:meerkat-runtime", "dep:tokio"]
 connector-research = ["mcp-host", "dep:meerkat-llm-core", "dep:url"]
@@ -285,4 +286,11 @@ required-features = ["setup"]
 name = "portable_team"
 path = "examples/portable_team/main.rs"
 required-features = ["meta-host"]
+test = true
+
+# A single local agent with no Forge or Meta dependency.
+[[example]]
+name = "connect_agent"
+path = "examples/connect_agent/main.rs"
+required-features = ["agent-example"]
 test = true

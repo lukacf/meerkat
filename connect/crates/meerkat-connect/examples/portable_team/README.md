@@ -86,6 +86,11 @@ private directory. Follow the [guided setup](#prepare-a-missing-read-with-guided
 prompts below, starting with `1` and `text` for the sample excerpt.
 Confirming the tool name only saves the file.
 
+If setup stops before the final review, the operator prompt discards
+subsequent lines so pasted setup answers stay out of chat. Enter
+`/resume-chat` on its own line to resume, or `/quit` to exit. For scripts,
+prefer `--check --draft-read` in a separate process.
+
 For a file you already reviewed, enter `/add-read SHA256 FILE` instead.
 Use the digest of the exact bytes you reviewed independently. Paths in
 these commands are literal. Spaces are allowed. Leave off shell quotes
@@ -180,8 +185,8 @@ run_launch_brief --check --draft-read "$decision"
 The command checks the team, base destination and any earlier additions
 you supply. Include those files in the same order as at startup. The
 command does not consult live state. It offers only the declared optional
-reads that are still missing from those inputs. The operator selects a
-row directly. Agent messages never serve as setup instructions.
+reads that are still missing from those inputs. Select a row by number or
+paste a [hosted recipe reference](#find-a-hosted-recipe) at the first prompt.
 
 For the example, enter these lines at the prompts. The last line confirms
 the tool name after you have reviewed the scope.
@@ -228,6 +233,20 @@ to find a read-only service for a decision recorded in a GitHub issue.
 It can call `list_integration_recipes`, then `read_integration_recipe`
 for the exact candidate and describe its proposal in a reply. Neither
 lookup contacts the provider or changes the team's access.
+
+When the member has a missing read, the recipe includes `review_options`
+for that member. Ask the researcher to quote the matching `read-`
+reference and explain why the service fits. Run `/prepare-read NEW_FILE`
+and paste just the reference at the first prompt. The same reference
+works with `--check --draft-read NEW_FILE` and the same inputs.
+
+The operator displays the exact member, operation, resource, purpose,
+recipe and public endpoint. Verify each one. A reference is a lookup
+key anyone can compute. It proves neither who asked nor whether the
+service supports that read. It selects no account or arguments. The
+destination supplies those separately. The key stops matching when the
+read is configured or its scope or recipe changes. If it no longer
+matches, use `/reads` to check the team again.
 
 Choose members in the base file's `hosted_discovery` list. Each must have
 a `may_request` entry. Leave the list out to disable discovery.
@@ -493,9 +512,11 @@ profile and target directory.
   -- --ignored --exact
 ```
 
-The scripted researcher lists candidates and reads a recipe by its
-returned digest. The test recreates the hosted example through the guided
-prompts offline, then prepares a local HTTP fixture with the same public
+The scripted researcher lists candidates, reads a recipe by digest and
+quotes its reference in a reply. The operator uses that reference after
+restart and in offline review. The test checks both drafts against manual
+selection and verifies that rejected input stays out of chat. It then
+prepares a local HTTP fixture with the same public
 selectors. It checks cancellation, overwrite refusal, login,
 a separate grant, same-session rebuild, two reads across process restarts,
 refusal to retarget the issue, isolation after changing the account,

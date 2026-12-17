@@ -40,6 +40,20 @@ to get the endpoint from the reviewed bundle. Match the package identity,
 strategy and `library_digest`. The package digest alone omits the MCP
 configuration. The host must still verify the live service and operation.
 
+For operator-assisted setup, use `hosted_read::HostedSuggestions::new`
+with the project, the missing optional reads from the current plan and
+the set of members allowed to discover recipes. Install only the dispatcher
+returned by `for_member` for the trusted member identity. This works with
+`mcp-host` alone. A portable Meta team prepares the same choices for you
+in `PreparedMetaTeam::hosted_suggestions`.
+
+An exact recipe read can return `review_options` for that member's missing
+reads. The member can quote a reference in a reply. Use `lookup` on the
+current host's choices to display the scope and recipe for review.
+References are public, deterministic suggestions. They contain no proof
+of authorship or approval and create no pending work. See the
+[operator walkthrough](examples/portable_team/README.md#find-a-hosted-recipe).
+
 ### Install a scoped read in a session
 
 Use a `PreparedRead` when the host can already supply one operation on one

@@ -6,9 +6,9 @@ use super::{
     http::{HttpPolicy, HttpRead, MemberHttp},
 };
 use crate::{
-    RecipeTools,
     embedded::{Id, McpRead, PlanError, ReadResolver, UnconfiguredRead},
     fixed_http_read::{FixedHttpRead, PublicReadArguments},
+    hosted_read::HostedSuggestions,
     meta::{ReadPlanHook, ReadPlanHookError},
 };
 use async_trait::async_trait;
@@ -162,6 +162,8 @@ pub struct PreparedMetaTeam {
     pub entrypoint: AgentIdentity,
     pub optional_reads: Vec<ReviewedRead>,
     pub unconfigured_reads: Vec<UnconfiguredRead>,
+    /// Read-only choices for the operator, scoped to unconfigured reads.
+    pub hosted_suggestions: HostedSuggestions,
 }
 
 impl PortableTeam {
@@ -192,6 +194,7 @@ impl PortableTeam {
     pub fn prepare_meta(mut self, reads: Option<HostReads>) -> Result<PreparedMetaTeam, HostError> {
         let mut optional_reads = Vec::new();
         let mut unconfigured_reads = Vec::new();
+        let mut hosted_suggestions = HostedSuggestions::default();
         let has_reads = self.plan.members().next().is_some();
         let mut builder = UnifiedRuntime::builder();
         if has_reads
@@ -225,7 +228,7 @@ impl PortableTeam {
                 let (_, instructions) = members
                     .get_mut(row.member.as_str())
                     .ok_or(HostError::UnresolvedGate)?;
-                if guided.insert(row.member) {
+                if guided.insert(row.member.clone()) {
                     instructions.push(
                         "These optional reads require operator review. Use a read only when its tool is available. \
                          If you need a missing read, ask the operator in your reply. Include the operation, \
@@ -237,22 +240,6 @@ impl PortableTeam {
                     "Optional read of {} on {} for {}.",
                     row.access.operation, row.access.resource, row.purpose
                 ));
-            }
-            let mut discovery = BTreeMap::new();
-            if !reads.discovery.is_empty() {
-                let tools = Arc::new(RecipeTools::hosted_reads()?);
-                for member in reads.discovery {
-                    if !guided.contains(&member) {
-                        return Err(HostError::InvalidDiscoveryMember);
-                    }
-                    let (_, instructions) = members
-                        .get_mut(member.as_str())
-                        .ok_or(HostError::InvalidDiscoveryMember)?;
-                    instructions.push(
-                        "If a read is missing, you can look up public hosted candidates with list_integration_recipes and read_integration_recipe. Suggest a relevant candidate to the operator in your reply. A recipe does not prove availability or grant access.".into()
-                    );
-                    discovery.insert(member.to_string(), tools.clone());
-                }
             }
             let mut http = BTreeMap::new();
             for route in reads.http {
@@ -294,6 +281,34 @@ impl PortableTeam {
                 PlanError::Unresolved => HostError::UnresolvedGate,
                 other => ReadPlanHookError::from(other).into(),
             })?;
+            let mut discovery = BTreeMap::new();
+            if !reads.discovery.is_empty() {
+                hosted_suggestions = HostedSuggestions::new(
+                    self.definition.id.as_str(),
+                    &unconfigured_reads,
+                    &reads.discovery,
+                )?;
+                for member in reads.discovery {
+                    if !guided.contains(&member) {
+                        return Err(HostError::InvalidDiscoveryMember);
+                    }
+                    let (_, instructions) = members
+                        .get_mut(member.as_str())
+                        .ok_or(HostError::InvalidDiscoveryMember)?;
+                    instructions.push(
+                        "If a read is missing, you can look up public hosted candidates with list_integration_recipes and read_integration_recipe. Suggest a relevant candidate to the operator in your reply. A recipe does not prove availability or grant access.".into()
+                    );
+                    let tools = hosted_suggestions
+                        .for_member(&member)
+                        .ok_or(HostError::InvalidDiscoveryMember)?;
+                    if hosted_suggestions.has_options(&member) {
+                        instructions.push(
+                            "The recipe's review_options pair your missing reads with that recipe. They are suggestions only. If the service fits, copy the matching read- reference into your reply with the exact scope and reason. The operator must verify support and configure the read.".into(),
+                        );
+                    }
+                    discovery.insert(member.to_string(), tools);
+                }
+            }
             optional_reads.extend(self.plan.reviewed_tools().map(|(row, name)| ReviewedRead {
                 identity: row.member.clone(),
                 operation: row.access.operation.clone(),
@@ -363,6 +378,7 @@ impl PortableTeam {
             entrypoint: self.entrypoint,
             optional_reads,
             unconfigured_reads,
+            hosted_suggestions,
         })
     }
 }

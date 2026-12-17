@@ -70,7 +70,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
                   item=dict(item, status="completed", arguments=args))
         else:
             reply = self.server.replies.get(index, f"Test reply {index}")
-            event("response.output_text.delta", delta=reply)
+            event("response.output_text.delta", delta=reply(request) if callable(reply) else reply)
         event("response.completed", response=dict(status="completed", output=[],
               usage=dict(input_tokens=10, output_tokens=5)))
 
@@ -490,7 +490,7 @@ def prepare_running_read(binary, root, config, env, server, *, team=TEAM):
     excerpt = "Publish the trail map on Friday morning."
     first = chat(
         "What source do you need?",
-        "/prepare-read cancelled.json", "", "Check after cancellation.",
+        "/prepare-read cancelled.json", "", "discarded answer", "/resume-chat", "Check after cancellation.",
         "/prepare-read stale.json", *fields, "Stale excerpt.", "launch_decision", "apply 2",
         "/reads", "Check after the wrong epoch.",
         f"/prepare-read {addition.name}", *fields, excerpt, "launch_decision", "apply 1",
@@ -510,6 +510,7 @@ def prepare_running_read(binary, root, config, env, server, *, team=TEAM):
     assert excerpt not in first.stdout + first.stderr
     initial, cancelled, stale, pending, granted, result = server.calls[start:]
     assert "Check after cancellation." in json.dumps(cancelled["input"])
+    assert "discarded answer" not in json.dumps(cancelled)
     assert "Check after the wrong epoch." in json.dumps(stale["input"])
     assert ASK in json.dumps(pending["input"])
     assert f"Test reply {start + 2}" in json.dumps(pending["input"])

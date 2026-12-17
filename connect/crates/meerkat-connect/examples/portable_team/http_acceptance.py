@@ -58,6 +58,18 @@ visit(callback)
         assert item["library_digest"] == read["hosted"]["library_digest"]
         return {key: item[key] for key in ("identity", "digest", "library_digest")}
 
+    def suggest_recipe(request):
+        inspected = next(item for item in request["input"] if item.get("call_id") == "call_1"
+                         and item.get("type") == "function_call_output")
+        block, = inspected["output"]
+        choice, = json.loads(block["text"])["review_options"]
+        reference = choice.pop("reference")
+        assert choice == dict(member=MEMBER, operation=read["operation"], resource=read["resource"],
+                              purpose=read["purpose"], strategy=read["hosted"]["strategy"])
+        assert reference.startswith(f"read-{MEMBER}/") and len(reference.split("/")[-1]) == 64
+        return f"{ASK} Please review {reference}"
+
+    model.replies[2] = suggest_recipe
     model.arguments = {0: {"limit": 20}, 1: select_recipe, 5: arguments, 7: dict(reversed(list(arguments.items())))}
     doc["http_reads"][0].update(url=endpoint, account=account, raw_operation="echo",
                                 public_arguments=arguments)
@@ -163,12 +175,49 @@ visit(callback)
     draft(hosted, doc["http_reads"][0])  # A different draft cannot overwrite the first.
     assert not (root / "state").exists() and not model.calls
     initial = checked(base, configured=False)
-    assert ASK in chat(initial, "What do you need?", "/quit")
+    reply = chat(initial, "What do you need?", "/quit")
+    assert ASK in reply
+    member_reply = json.loads(reply.split(f'Agent "{MEMBER}"  ', 1)[1].splitlines()[0])
+    reference = member_reply.split("Please review ", 1)[1]
+    assert reference.startswith(f"read-{MEMBER}/") and len(reference.split("/")[-1]) == 64, reply
     request, listed, inspected = model.calls
     assert selected["endpoint"] in json.dumps(inspected["input"])
     assert read["hosted"]["library_digest"] in json.dumps(listed["input"])
     assert "documents.read on project-documents for decision-context" in json.dumps(request["input"])
     assert "launch_decision" not in json.dumps(request) and "example-org" not in json.dumps(request)
+
+    # Paste the agent's exact reference in a fresh host. The operator
+    # supplies every route detail. Saving the draft leaves the team unchanged.
+    suggested = root / "suggested.json"
+    fields = [read["tool"], read["server"], read["raw_operation"],
+              json.dumps(arguments), read["account"], read["tool"]]
+    result = interactive(initial, f"/prepare-read {suggested}", reference, *fields,
+                         "", "/reads", "/quit")
+    assert selected["endpoint"] in result.stderr
+    assert read["account"] not in result.stdout + result.stderr
+    assert json.loads(suggested.read_bytes()) == json.loads(hosted.read_bytes())
+    assert "Needs setup" in result.stdout and "Meta updated" not in result.stderr
+    saved = root / "offline.json"
+    subprocess.run([*command(base), "--check", "--draft-read", saved], env=env, cwd=root,
+                   input="\n".join([reference, *fields, ""]), text=True, timeout=15,
+                   capture_output=True, check=True)
+    assert saved.read_bytes() == suggested.read_bytes()
+    invalid = root / "invalid.json"
+    # On an early error the rest of a pasted draft must never become
+    # messages or commands for the running team.
+    refused = interactive(initial, f"/prepare-read {invalid}", reference + "0",
+                          *fields, "/grant 1", "/resume-chat", "/reads", "/quit")
+    assert "unknown reference" in refused.stdout and "Needs setup" in refused.stdout
+    assert not invalid.exists() and len(model.calls) == 3
+    assert read["account"] not in refused.stdout + refused.stderr
+    for sources, token in ((command(base), reference + "0"),
+                           (command(HERE / "launch-brief.history.json"), reference),
+                           ([*command(base), "--add-reads", hosted], reference)):
+        refused = subprocess.run([*sources, "--check", "--draft-read", invalid],
+                                 env=env, cwd=root, input=token + "\n", text=True,
+                                 timeout=15, capture_output=True)
+        assert refused.returncode and not invalid.exists() and not refused.stdout
+        assert "unknown reference" in refused.stderr or "no unconfigured" in refused.stderr
 
     addition = root / "documents.json"
     draft(addition, doc["http_reads"][0], cancel=True)
@@ -268,7 +317,7 @@ if __name__ == "__main__":
         raise SystemExit("Requires Linux and enabled assertions")
     with tempfile.TemporaryDirectory() as tmp, http.server.ThreadingHTTPServer(
             ("127.0.0.1", 0), Provider) as model:
-        model.calls, model.paths, model.replies = [], [], {2: ASK}
+        model.calls, model.paths, model.replies = [], [], {}
         model.reads = {0: "list_integration_recipes", 1: "read_integration_recipe",
                        5: "launch_decision", 7: "launch_decision"}
         worker = threading.Thread(target=model.serve_forever)

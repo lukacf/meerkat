@@ -302,6 +302,21 @@ HTTP reads   /account NUMBER   /login NUMBER   /logout NUMBER   /respawn NUMBER"
 pub(super) struct Review {
     pub available: Vec<Read>,
     pub missing: Vec<UnconfiguredRead>,
+    pub suggestions: meerkat_connect::hosted_read::HostedSuggestions,
+}
+
+// A bad early answer can leave pasted routing details or account IDs
+// queued on stdin. Discard them before returning to the chat parser.
+fn resume_after_draft(input: &mut impl BufRead) -> io::Result<bool> {
+    loop {
+        print!("Draft stopped. Input is discarded until /resume-chat or /quit > ");
+        io::stdout().flush()?;
+        match read_line(input)?.as_deref() {
+            Some("/resume-chat\n" | "/resume-chat\r\n") => return Ok(true),
+            Some("/quit\n" | "/quit\r\n") | None => return Ok(false),
+            _ => (),
+        }
+    }
 }
 
 pub(super) fn run<B: BufRead>(
@@ -338,7 +353,12 @@ pub(super) fn run<B: BufRead>(
             "/add-read" | "/prepare-read" => match update(command, args.trim(), input) {
                 Ok(Some(change)) => return Ok(Some(change)),
                 Ok(None) => (),
-                Err(error) => println!("Addition declined. {:?}", error.to_string()),
+                Err(error) => {
+                    println!("Addition declined. {:?}", error.to_string());
+                    if command == "/prepare-read" && !resume_after_draft(input)? {
+                        return Ok(None);
+                    }
+                }
             },
             "/reads" => {
                 for row in missing {
@@ -498,6 +518,18 @@ mod turn_tests {
 
     const MEMBER: &str = "research:main";
     const TICKET: &str = "3257b0e6-2f2e-4ff0-b728-4951fc89c3f1";
+
+    #[test]
+    fn failed_drafts_discard_queued_answers_and_commands_until_explicit_resume() {
+        let mut input =
+            b"account\n/ask guest pasted\n/grant 1\n/resume-chat now\n/resume-chat\r\nnext\n"
+                .as_slice();
+        assert!(resume_after_draft(&mut input).unwrap());
+        assert_eq!(input, b"next\n");
+        for stop in ["/quit\n", "/resume-chat", "account\n", ""] {
+            assert!(!resume_after_draft(&mut stop.as_bytes()).unwrap());
+        }
+    }
 
     #[test]
     fn pending_waits_for_the_original_delivery_and_partial_commands_do_nothing() {

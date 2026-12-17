@@ -117,7 +117,7 @@ pub(super) fn request(
     }
     let path = PathBuf::from(path);
     let bytes = if guided {
-        draft::collect(project, &review.missing, input)?
+        draft::collect(project, &review.missing, &review.suggestions, input)?
     } else {
         fs::read(&path)?
     };
@@ -187,6 +187,7 @@ mod tests {
     fn review() -> operator::Review {
         operator::Review {
             available: vec![],
+            suggestions: Default::default(),
             missing: vec![UnconfiguredRead {
                 identity: Id::new("research:main").unwrap(),
                 operation: Id::new("documents.read").unwrap(),

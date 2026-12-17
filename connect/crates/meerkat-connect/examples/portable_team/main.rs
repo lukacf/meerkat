@@ -166,6 +166,7 @@ async fn run_team(
         let draft = draft::collect(
             project,
             &current.unconfigured_reads,
+            &current.hosted_suggestions,
             &mut std::io::stdin().lock(),
         )?;
         digests.push(ContentDigest::of_bytes(&draft));
@@ -329,12 +330,14 @@ async fn serve(
         entrypoint,
         optional_reads,
         unconfigured_reads,
+        hosted_suggestions,
     } = team;
     let runtime = Box::pin(builder.build()).await?;
     let review = interactive.then(|| {
         Arc::new(operator::Review {
             available: optional_reads,
             missing: unconfigured_reads,
+            suggestions: hosted_suggestions,
         })
     });
     let result = loop {

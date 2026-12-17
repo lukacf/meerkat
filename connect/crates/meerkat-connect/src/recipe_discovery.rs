@@ -26,7 +26,9 @@ pub const RECIPE_TOOLS: &[&str] = &[LIST_RECIPES, READ_RECIPE];
 /// directly does not itself enforce a caller policy. The default inventory is
 /// loaded on the first dispatched read. No session or runtime is created.
 pub struct RecipeTools {
-    inventory: OnceLock<Result<RecipeInventory, ()>>,
+    inventory: Arc<OnceLock<Result<RecipeInventory, ()>>>,
+    #[cfg(any(feature = "setup", feature = "mcp-host"))]
+    pub(crate) choices: Option<crate::hosted_read::MemberChoices>,
     definitions: Arc<[Arc<ToolDef>]>,
 }
 
@@ -36,18 +38,34 @@ impl RecipeTools {
     /// Construction validates this inventory before any tool is exposed.
     #[cfg(any(feature = "setup", feature = "mcp-host"))]
     pub fn hosted_reads() -> Result<Self, crate::hosted_read::HostedReadError> {
-        Ok(Self {
+        Ok(Self::hosted_inventory(crate::hosted_read::inventory()?.0))
+    }
+
+    #[cfg(any(feature = "setup", feature = "mcp-host"))]
+    pub(crate) fn hosted_inventory(inventory: RecipeInventory) -> Self {
+        Self {
             // Pre-populate the immutable cell so dispatch cannot initialize
             // the default discovery catalog for this instance.
-            inventory: OnceLock::from(Ok(crate::hosted_read::inventory()?)),
+            inventory: Arc::new(OnceLock::from(Ok(inventory))),
             ..Self::new()
-        })
+        }
+    }
+
+    #[cfg(any(feature = "setup", feature = "mcp-host"))]
+    pub(crate) fn with_choices(&self, choices: crate::hosted_read::MemberChoices) -> Self {
+        Self {
+            inventory: self.inventory.clone(),
+            definitions: self.definitions.clone(),
+            choices: Some(choices),
+        }
     }
 
     /// Construct the bundled reader without loading resources or pairing a host.
     pub fn new() -> Self {
         Self {
-            inventory: OnceLock::new(),
+            inventory: Arc::default(),
+            #[cfg(any(feature = "setup", feature = "mcp-host"))]
+            choices: None,
             definitions: recipe_tool_definitions()
                 .into_iter()
                 .map(|definition| {
@@ -128,11 +146,19 @@ impl AgentToolDispatcher for RecipeTools {
                     .list(call.parse_args().map_err(|_| invalid(call.name))?)
                     .map_err(|_| invalid(call.name))?,
             ),
-            READ_RECIPE => serde_json::to_string(
-                &inventory
+            READ_RECIPE => {
+                let recipe = inventory
                     .read(call.parse_args().map_err(|_| invalid(call.name))?)
-                    .map_err(|_| invalid(call.name))?,
-            ),
+                    .map_err(|_| invalid(call.name))?;
+                #[cfg(any(feature = "setup", feature = "mcp-host"))]
+                if let Some(choices) = &self.choices {
+                    choices.render(&recipe)
+                } else {
+                    serde_json::to_string(&recipe)
+                }
+                #[cfg(not(any(feature = "setup", feature = "mcp-host")))]
+                serde_json::to_string(&recipe)
+            }
             _ => unreachable!(),
         }
         .map_err(|_| invalid(call.name))?;
@@ -158,6 +184,90 @@ mod tests {
             .await?;
         assert!(!outcome.result.is_error);
         Ok(serde_json::from_str(&outcome.result.text_content()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn only_exact_member_recipe_reads_offer_current_scope_references() {
+        use crate::{
+            embedded::{Id, UnconfiguredRead},
+            hosted_read::HostedSuggestions,
+        };
+        use std::collections::BTreeSet;
+
+        let scope = |member, purpose| UnconfiguredRead {
+            identity: Id::new(member).unwrap(),
+            operation: Id::new("documents.read").unwrap(),
+            resource: Id::new("minutes").unwrap(),
+            purpose: Id::new(purpose).unwrap(),
+        };
+        let writer = scope("writer:main", "draft");
+        let editor = scope("editor:main", "verify");
+        let other = scope("other:main", "translate");
+        let enabled = BTreeSet::from([writer.identity.clone(), editor.identity.clone()]);
+        let missing = [writer.clone(), other.clone(), editor.clone()];
+        let host = HostedSuggestions::new("desk", &missing, &enabled).unwrap();
+        assert!(host.for_member(&other.identity).is_none());
+        let tools = host.for_member(&writer.identity).unwrap();
+        let page = call(&tools, LIST_RECIPES, json!({"limit":20}))
+            .await
+            .unwrap();
+        assert!(!page.to_string().contains("writer:main"));
+        let mut references = BTreeSet::new();
+        for entry in page["entries"].as_array().unwrap() {
+            let query = json!({
+                "identity": entry["identity"],
+                "digest": entry["digest"],
+                "library_digest": entry["library_digest"],
+            });
+            let plain = call(
+                &RecipeTools::hosted_reads().unwrap(),
+                READ_RECIPE,
+                query.clone(),
+            )
+            .await
+            .unwrap();
+            assert!(plain.get("review_options").is_none());
+            for row in [&writer, &editor] {
+                let member = host.for_member(&row.identity).unwrap();
+                let mut inspected = call(&member, READ_RECIPE, query.clone()).await.unwrap();
+                let options = inspected
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("review_options")
+                    .unwrap();
+                assert_eq!(inspected, plain);
+                assert_eq!(options.as_array().unwrap().len(), 1);
+                let option = &options[0];
+                assert_eq!(option["member"], json!(row.identity));
+                assert_eq!(option["purpose"], json!(row.purpose));
+                let reference = option["reference"].as_str().unwrap();
+                let selected = host.lookup(reference).unwrap();
+                assert_eq!(selected.scope, row);
+                assert_eq!(json!(selected.pin.identity), entry["identity"]);
+                assert_eq!(json!(selected.pin.library_digest), entry["library_digest"]);
+                assert_eq!(json!(selected.pin.strategy), option["strategy"]);
+                assert!(references.insert(reference.to_owned()));
+                let peer = if row == &writer { &editor } else { &writer };
+                let altered = reference.replace(row.identity.as_str(), peer.identity.as_str());
+                assert!(host.lookup(&altered).is_none());
+            }
+        }
+        assert_eq!(references.len(), candidates().unwrap().len() * 2);
+        let reordered =
+            HostedSuggestions::new("desk", &[editor.clone(), writer.clone()], &enabled).unwrap();
+        let different_project = HostedSuggestions::new("other", &missing, &enabled).unwrap();
+        let changed =
+            HostedSuggestions::new("desk", &[scope("writer:main", "rewrite")], &enabled).unwrap();
+        let configured = HostedSuggestions::new("desk", &[], &enabled).unwrap();
+        for reference in references {
+            assert!(reordered.lookup(&reference).is_some());
+            assert!(different_project.lookup(&reference).is_none());
+            assert!(changed.lookup(&reference).is_none());
+            assert!(configured.lookup(&reference).is_none());
+            assert!(host.lookup(&format!("{reference}0")).is_none());
+        }
+        assert!(!configured.has_options(&writer.identity));
+        assert!(configured.for_member(&writer.identity).is_some());
     }
 
     #[tokio::test]

@@ -3,6 +3,10 @@
 //! The host still verifies the operation, its arguments and resource scope,
 //! owns account binding and grants, and determines live readiness.
 
+mod suggestions;
+pub(crate) use suggestions::MemberChoices;
+pub use suggestions::{HostedSuggestion, HostedSuggestions};
+
 use serde::{Deserialize, Serialize};
 use std::{fmt, sync::OnceLock};
 use toolkit_package::{
@@ -128,10 +132,11 @@ pub fn candidates() -> Result<Vec<HostedReadPin>, HostedReadError> {
 
 /// Exact recipe reads expose the entire retained bundle. Omit mixed bundles
 /// instead of editing their contents, which would invalidate the pin.
-pub(crate) fn inventory() -> Result<RecipeInventory, HostedReadError> {
+pub(crate) fn inventory() -> Result<(RecipeInventory, Vec<HostedReadPin>), HostedReadError> {
     let source = library()?;
     let pins = candidates()?;
     let mut selected = None;
+    let mut offered = Vec::new();
     for group in pins.chunk_by(|a, b| a.identity == b.identity) {
         let pin = &group[0];
         let bundle = source
@@ -142,6 +147,7 @@ pub(crate) fn inventory() -> Result<RecipeInventory, HostedReadError> {
         if group.len() != bundle.recipes().recipes.len() {
             continue;
         }
+        offered.extend_from_slice(group);
         let entry = source
             .catalog()
             .get(&pin.identity)
@@ -154,8 +160,10 @@ pub(crate) fn inventory() -> Result<RecipeInventory, HostedReadError> {
             return Err(HostedReadError::InvalidLibrary);
         }
     }
-    RecipeInventory::from_library(&selected.ok_or(HostedReadError::InvalidLibrary)?)
-        .map_err(|_| HostedReadError::InvalidLibrary)
+    let inventory =
+        RecipeInventory::from_library(&selected.ok_or(HostedReadError::InvalidLibrary)?)
+            .map_err(|_| HostedReadError::InvalidLibrary)?;
+    Ok((inventory, offered))
 }
 
 #[cfg(test)]

@@ -5,6 +5,7 @@
 use super::{Result, stdio::read_line};
 use meerkat_connect::{
     embedded::UnconfiguredRead, fixed_http_read::PublicReadArguments, hosted_read,
+    hosted_read::HostedSuggestions,
 };
 use serde_json::json;
 use std::{
@@ -40,9 +41,16 @@ fn select<'a, T>(rows: &'a [T], number: &str) -> Result<&'a T> {
         .ok_or_else(|| "choose a listed number".into())
 }
 
+enum Source {
+    Text,
+    Url,
+    Hosted(hosted_read::HostedReadPin),
+}
+
 pub(super) fn collect(
     project: &str,
     missing: &[UnconfiguredRead],
+    suggestions: &HostedSuggestions,
     input: &mut impl BufRead,
 ) -> Result<Vec<u8>> {
     if missing.is_empty() {
@@ -61,35 +69,60 @@ pub(super) fn collect(
             row.purpose
         );
     }
-    let scope = select(missing, &ask(input, "Missing read number")?)?;
-    let pins = hosted_read::candidates()?;
-    for (i, pin) in pins.iter().enumerate() {
-        eprintln!(
-            "{}. {}/{} {} ({})  {}  SHA-256 {}",
-            i + 1,
-            pin.identity.publisher,
-            pin.identity.name,
-            pin.identity.version,
-            pin.strategy,
-            pin.resolve()?,
-            pin.library_digest.as_str()
-        );
-    }
-    let kind = ask(
+    let answer = ask(
         input,
-        "Hosted candidate number, url for a direct route, or text for a local excerpt",
+        "Missing read number or read- reference from a member",
     )?;
+    let (scope, source) = if answer.starts_with("read-") {
+        let choice = suggestions
+            .lookup(&answer)
+            .filter(|choice| missing.contains(choice.scope))
+            .ok_or("unknown reference for this team's missing reads")?;
+        let scope = choice.scope;
+        eprintln!(
+            "Suggestion only. {} may request {} on {} for {}.",
+            scope.identity, scope.operation, scope.resource, scope.purpose,
+        );
+        eprintln!("Recipe candidate   {}", json!(choice.pin));
+        eprintln!("Endpoint   {}", choice.pin.resolve()?);
+        (scope, Source::Hosted(choice.pin.clone()))
+    } else {
+        let scope = select(missing, &answer)?;
+        let pins = hosted_read::candidates()?;
+        for (i, pin) in pins.iter().enumerate() {
+            eprintln!(
+                "{}. {}/{} {} ({})  {}  SHA-256 {}",
+                i + 1,
+                pin.identity.publisher,
+                pin.identity.name,
+                pin.identity.version,
+                pin.strategy,
+                pin.resolve()?,
+                pin.library_digest.as_str()
+            );
+        }
+        let kind = ask(
+            input,
+            "Hosted candidate number, url for a direct route, or text for a local excerpt",
+        )?;
+        let source = match kind.as_str() {
+            "text" => Source::Text,
+            "url" => Source::Url,
+            number => Source::Hosted(select(&pins, number)?.clone()),
+        };
+        (scope, source)
+    };
     let mut row = json!({
         "member":scope.identity,"operation":scope.operation,
         "resource":scope.resource,"purpose":scope.purpose,
     });
-    match kind.as_str() {
-        "text" => (),
-        "url" => row["url"] = json!(ask(input, "Canonical MCP URL without secrets")?),
-        number => row["hosted"] = json!(select(&pins, number)?),
+    match &source {
+        Source::Text => (),
+        Source::Url => row["url"] = json!(ask(input, "Canonical MCP URL without secrets")?),
+        Source::Hosted(pin) => row["hosted"] = json!(pin),
     }
     row["tool"] = json!(ask(input, "Published tool name")?);
-    let document = if kind == "text" {
+    let document = if matches!(source, Source::Text) {
         row["operator_reviewed"] = json!(true);
         row["description"] = json!(ask(input, "Tool description for the member")?);
         row["data"] =
@@ -186,7 +219,7 @@ mod tests {
             scope("editor:main", "verify-dates"),
         ];
         let mut input = "2\r\ntext\r\nread_minutes\r\nRead the minutes\r\nFriday\r\n".as_bytes();
-        let bytes = collect("launch-desk", &rows, &mut input).unwrap();
+        let bytes = collect("launch-desk", &rows, &Default::default(), &mut input).unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
             parsed,
@@ -216,7 +249,15 @@ mod tests {
     #[test]
     fn no_scope_or_bad_answers_never_create_a_draft() {
         let rows = [scope("research:main", "find-decision")];
-        assert!(collect("launch-desk", &[], &mut "1\n".as_bytes()).is_err());
+        assert!(
+            collect(
+                "launch-desk",
+                &[],
+                &Default::default(),
+                &mut "1\n".as_bytes()
+            )
+            .is_err()
+        );
         for answers in [
             "0\n",
             "2\n",
@@ -226,7 +267,15 @@ mod tests {
             "1\n1\ntool\nserver\nread\n{\"id\":1,\"id\":2}\naccount\n",
             "1\n1\ntool\nserver\nread\n{\"id\":null}\naccount\n",
         ] {
-            assert!(collect("launch-desk", &rows, &mut answers.as_bytes()).is_err());
+            assert!(
+                collect(
+                    "launch-desk",
+                    &rows,
+                    &Default::default(),
+                    &mut answers.as_bytes()
+                )
+                .is_err()
+            );
         }
     }
 }

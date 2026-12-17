@@ -141,7 +141,7 @@ impl Operation {
             ),
             Self::Audit => (
                 "meta_approval_audit",
-                "Read approval history. Continue with next_cursor as after_audit_id.",
+                "Read the latest visible approval events, oldest first. To follow newer events, pass next_cursor as after_audit_id. If gap is true, rebuild from the retained entries on this page.",
                 Page::NativeCursor,
             ),
         };
@@ -214,7 +214,10 @@ impl Tool {
             Page::NativeCursor => (
                 json!({
                     "limit":{"type":"integer","minimum":1,"maximum":100,"default":25},
-                    "after_audit_id":string()
+                    "after_audit_id":{
+                        "type":"string",
+                        "description":"Return events after this audit ID. Omit for the latest page. An empty page without a gap means you are caught up."
+                    }
                 }),
                 &[],
             ),

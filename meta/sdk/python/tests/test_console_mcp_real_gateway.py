@@ -126,6 +126,7 @@ async def started(
     door: bool,
     personal: bool = False,
     memory: bool = False,
+    gating: bool = False,
     manage_agents: bool = False,
     roster: Roster | None = None,
     extra_people: tuple[str, ...] = (),
@@ -156,6 +157,10 @@ async def started(
         builder = builder.console_mcp()
     if memory:
         builder = builder.agent_memory(selection="contextual", max_entries=4)
+    if gating:
+        config = tmp_path / "gating.json"
+        config.write_text(json.dumps({"actions": {}}))
+        builder = builder.gating(str(config))
     if manage_agents:
         builder = builder.identity_creation(
             {
@@ -404,6 +409,67 @@ async def test_named_tokens_follow_gateway_storage_and_permissions(tmp_path):
     async with started(tmp_path, door=True, personal=True) as runtime:
         status, _ = await _request(runtime.console_mcp_url, secret, "tools/list", {})
         assert status == 401
+
+
+async def test_approval_audit_follows_newer_decisions_through_the_named_tool(tmp_path):
+    async with started(tmp_path, door=True, personal=True, gating=True) as runtime:
+        login = _sign_in_token()
+        scope = (await _console(runtime, login, "meta/console/whoami", {}))[
+            "caller_scope"
+        ]
+        grant = await _manage(
+            runtime,
+            login,
+            scope,
+            action="create",
+            name="Reviewer",
+            permissions=["approvals_read", "approvals_decide"],
+            expiration={"kind": "never"},
+        )
+        token = grant.pop("token")
+        host = runtime.mob_handle()
+        ids = []
+        for action in ("Deploy", "Publish"):
+            request = await host.gating_evaluate(
+                action, "worker", risk_tier="r3", requested_approver=_PERSON
+            )
+            assert request.pending_id
+            ids.append(request.pending_id)
+
+        async def page(**params):
+            return await _tool(
+                runtime, token, "meta_approval_audit", {"limit": 1, **params}
+            )
+
+        latest = await page()
+        (entry,) = latest["entries"]
+        assert entry["pending_id"] == ids[-1]
+        cursor = entry["audit_id"]
+        assert latest["next_cursor"] == cursor
+        idle = await page(after_audit_id=cursor)
+        assert (
+            not idle["gap"] and idle["entries"] == [] and idle["next_cursor"] == cursor
+        )
+
+        for pending_id, choice in zip(ids, ("approve", "reject"), strict=True):
+            await _tool(
+                runtime,
+                token,
+                "meta_decide_approval",
+                {"pending_id": pending_id, "decision": choice},
+            )
+        for pending_id, event in zip(
+            ids, ("approval_decided", "rejection_decided"), strict=True
+        ):
+            result = await page(after_audit_id=cursor)
+            (entry,) = result["entries"]
+            assert not result["gap"] and result["next_cursor"] != cursor
+            assert (entry["pending_id"], entry["event_type"]) == (pending_id, event)
+            cursor = result["next_cursor"]
+
+        recovery = await page(after_audit_id="no-longer-retained")
+        assert recovery["gap"] and len(recovery["entries"]) == 1
+        assert recovery["next_cursor"] == recovery["entries"][0]["audit_id"]
 
 
 async def test_discovery_matches_the_documented_grants_on_every_page(tmp_path):

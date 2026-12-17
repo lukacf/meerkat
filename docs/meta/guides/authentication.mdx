@@ -4,7 +4,7 @@ description: "JWT validation, OIDC discovery, provider configuration, and email 
 icon: "lock"
 ---
 
-*Mirrored from Meerkat Meta main at [2c6b17a0bcc6](https://github.com/lukacf/meerkat/commit/2c6b17a0bcc6982473a2af3d28cd85641d6e5ee1) on 2026-12-16; Meta version 0.9.25 at that commit.*
+*Mirrored from Meerkat Meta main at [8e5a74e967a2](https://github.com/lukacf/meerkat/commit/8e5a74e967a29ff1f9938a0ac8f268fa0ce89698) on 2026-12-17; Meta version 0.9.26 at that commit.*
 
 Meta authenticates protected console, REST, JSON-RPC, Flow Editor, and SSE
 requests with JWTs. Signature and claim validation establishes a principal;
@@ -273,10 +273,19 @@ a query token.
 
 From 0.9.24, the Console's MCP door (`POST /console/mcp`, on a gateway whose
 launch asked for it) takes a personal MCP token generated from the identity
-menu or the Console's existing credentials. Use the bearer header. Tokens
-in a URL alone are refused. On an authenticated Console a request without a
-caller receives `401` with `WWW-Authenticate: Bearer`. See
+menu or the Console's existing credentials. Use the bearer header. The
+gateway refuses credential query parameters even alongside a valid bearer.
+On an authenticated Console a request without a caller receives `401` with `WWW-Authenticate: Bearer`. See
 [The Console over MCP](/meta/guides/console-mcp#credentials).
+
+Named personal grants are independent of login lifetime and survive
+sign-out. They authorize only `POST /console/mcp`. The same principal's
+current gateway policy, resource permissions and private audiences apply
+on every operation. Store the gateway's session file privately. It contains
+digests and the identity and permission metadata used to restore grants.
+When retiring an identity, revoke its Console sessions even if the upstream
+identity provider has already disabled sign-in. A named grant can have no
+expiration. An older login-bound token still ends with its issuing login.
 
 ### Service identity
 
@@ -462,7 +471,8 @@ controller, a console caller revokes only their own sessions: naming
 another principal is refused (`-32030`, `access_denied`) and fences no one.
 On the console route `principal` may be left out, an access admin's
 request included: the request then revokes the caller's own sessions. A
-revocation also stops the console schedules its principal defined before
+revocation invalidates the principal's named MCP tokens, including those
+without an expiration. It also stops the console schedules the principal defined before
 it: their sends are refused from then on (see
 [Console schedules](/meta/api/rpc#console-schedules-console)). The
 principal is matched exactly as the token names it, case included, as the

@@ -21499,6 +21499,107 @@ mod tests {
         let _ = handle.shutdown().await;
     }
 
+    /// Role capabilities can disagree with the model seated for this
+    /// incarnation. A failed session read must not guess in either direction.
+    #[tokio::test]
+    async fn image_admission_uses_the_seated_model_in_both_directions() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let definition = meerkat_mob::MobDefinition::from_toml(
+            r#"
+[mob]
+id = "image-binding"
+[models.text-member]
+provider = "openai"
+vision = false
+[profiles.seeing]
+tools.comms = true
+model = "gpt-5.5"
+[profiles.text]
+tools.comms = true
+model = "text-member"
+provider = "openai"
+"#,
+        )
+        .expect("mob definition");
+        let spec = MobBootstrapSpec::ephemeral(
+            definition,
+            meerkat_mob::MobStorage::in_memory(),
+            dir.path().to_path_buf(),
+            4,
+            None,
+        )
+        .expect("spec")
+        .with_options(MobBootstrapOptions {
+            allow_ephemeral_sessions: true,
+            notify_orchestrator_on_resume: true,
+            default_llm_client: Some(Arc::new(meerkat_client::TestClient::default())),
+        });
+        let runtime = MobRuntime::bootstrap(spec).await.expect("runtime");
+        let handle = runtime.handle();
+        // Another isolated service has no knowledge of these sessions.
+        let other_dir = tempfile::tempdir().expect("other runtime");
+        let other = bootstrap_opt_in_runtime("without-the-session", other_dir.path()).await;
+        let without_session = other.session_service().expect("other service");
+        let config = meerkat::Config::default();
+        for (role, model, accepts) in [("seeing", "text-member", false), ("text", "gpt-5.5", true)]
+        {
+            let id = meerkat_mob::AgentIdentity::from(role);
+            let mut spec = meerkat_mob::SpawnMemberSpec::new(role, id.clone());
+            spec.model_override = Some(model.into());
+            handle.ensure_member(spec).await.expect("seat member");
+            let session = handle
+                .resolve_bridge_session_id(&id)
+                .await
+                .expect("session");
+            let view = runtime
+                .session_service()
+                .expect("service")
+                .read(&session)
+                .await
+                .expect("active model");
+            assert_eq!(view.state.model, model);
+            assert!(without_session.read(&session).await.is_err());
+            let display = model_capabilities_for_member_with_config(
+                &handle,
+                Some(without_session),
+                Some(&config),
+                &id,
+            )
+            .await;
+            assert_ne!(display.image_input, accepts);
+            let live = check_member_image_binding(
+                &handle,
+                runtime.session_service(),
+                Some(&config),
+                &id,
+                Some(&session),
+            )
+            .await;
+            if accepts {
+                live.expect("active model accepts images");
+            } else {
+                assert!(
+                    matches!(live, Err(MobRuntimeError::InvalidInput(_))),
+                    "{live:?}"
+                );
+            }
+            let unreadable = check_member_image_binding(
+                &handle,
+                Some(without_session),
+                Some(&config),
+                &id,
+                Some(&session),
+            )
+            .await;
+            assert!(matches!(
+                unreadable,
+                Err(MobRuntimeError::ImageCapabilityUnavailable)
+            ));
+        }
+        let _ = handle.shutdown().await;
+        let _ = other.handle().shutdown().await;
+    }
+
     /// The image checks' source: a catalog model keeps its catalog answer;
     /// a self-hosted or mob-declared model answers by its `vision` flag, and
     /// only through the host config's registry; a model no source registers,

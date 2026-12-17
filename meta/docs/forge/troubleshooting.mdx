@@ -94,7 +94,12 @@ the download again and extract it into a new folder.
 
 ### The package and its runtimes do not match
 
-A package [records what it pairs](/forge/reference#version-and-runtimes):
+These examples describe **builds from source** with a pairing record. The
+published 0.3.1 and 0.3.0 ZIPs do not have that record. See the
+[quickstart](/forge/quickstart) for their actual runtime versions.
+
+A build from source [records what it pairs](/forge/reference#version-and-runtimes):
+
 its Forge release, the Meta release of the setup team, the Meta release that
 agent teams install, and the application runtime. When a start finds another
 pairing than the recorded one, it stops with one line that names both sides.

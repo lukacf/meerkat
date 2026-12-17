@@ -185,9 +185,8 @@ fn description(name: &str) -> String {
              model, tools and skills. Call identity_directory first: it lists the profiles \
              you may use and the agents you may name as peers. Optional: `display_name`; `presentation_group` for Console display; \
              `instructions`, its standing brief; `context`, descriptive data about it; \
-             `labels`; `peers`, the agents it can message; `first_message`.\n\n\
-             `peers`: nothing is wired to you unless you list your own name. The agents of \
-             one call may name each other.\n\n\
+             `labels`; `peers`, its explicit peers; `first_message`.\n\n\
+             `peers`: List your own name to request a direct connection. The agents of one call may name each other. An empty list does not guarantee isolation: applicable profile and orchestrator rules can add peers.\n\n\
              `first_message` runs once, as the new agent's first turn: a kickoff with no \
              requester. It is not a message from you: the agent has nothing to reply to, \
              and reaches you only if you are one of its peers. That turn has the same tools \
@@ -466,9 +465,7 @@ fn input_schema(name: &str) -> Value {
                             "peers": {
                                 "type": "array",
                                 "items": { "type": "string" },
-                                "description": "The agents it can message, by name: agents \
-                                    of the mob, or other agents of this call. Nothing is \
-                                    wired to you unless you list your own name.",
+                                "description": "Explicit peers by name, in this mob or in this call. Applicable profile and orchestrator rules can add peers.",
                             },
                         },
                     },

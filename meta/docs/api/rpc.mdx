@@ -4786,7 +4786,8 @@ with its own `403` `mcp_app_unavailable`.
 
 The console audit log: one row per console change, a refusal included,
 naming who made it and how it ended. The changes are those on
-`POST /console/rpc` and `/console/rpc/multipart`, every MCP app tool call
+`POST /console/rpc` and `/console/rpc/multipart`, including changes made
+through the Console's `/console/mcp` endpoint, every MCP app tool call
 (`POST /console/mcp-apps/call-tool`: the console cannot tell whether a tool
 changes anything) and the Flow Editor's changes on `POST /flow-editor/rpc`
 (a draft store write, a deploy with `execute`, a validation with
@@ -4823,6 +4824,12 @@ A page is cut to `limit` after the rows left out: it holds up to `limit`
 rows shown to the reader, `next_after_seq` names the last row shown to the
 reader (this read's own cursor when the page holds none), and `has_more`
 says that another row shown to the reader follows.
+
+While a page write is in progress, concurrent changes can share the next
+page write. The log assigns each change its own sequence number and keeps
+its own actor, target, outcome and receipt. An idle log writes immediately.
+A failed or interrupted write makes the next writer check the stored
+sequence again. The approval ledger remains the source of decisions.
 
 The log keeps two record sets, each with a bound of its own, so however
 many tool calls an app makes, no change row gives way to them: `changes`

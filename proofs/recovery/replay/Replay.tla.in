@@ -1,0 +1,58 @@
+---- MODULE Replay ----
+EXTENDS exclusivity
+\* The helper variables select independent paths through the same model.
+VARIABLES replayRoute, replayProfile
+ReplayVars == <<exclusivity_vars, replayRoute, replayProfile>>
+ReplayIdentity == CHOOSE identity \in SessionLlmIdentityValues : TRUE
+ReplayReplacements ==
+    IF replayProfile = "original-domain" THEN StringValues ELSE StringValues \cup {""}
+ReplayLast == CASE replayRoute = "Attached" -> 12 [] replayRoute = "Running" -> 13 [] OTHER -> 14
+ReplayInit ==
+    /\ replayRoute \in {"Attached", "Running", "Idle"}
+    /\ replayProfile \in {"original-domain", "original-horizon", "extended"}
+    /\ ExclusivityInit
+
+\* Keep the checked disjuncts and intersect their binders with the trace
+\* arguments. Explore the entire replacement binder at delivery.
+ReplayPath ==
+$paths
+
+\* Finite witnesses stutter at their expected endpoint only. A failure
+\* earlier in the path deadlocks. At the original-domain endpoint the
+\* checked resolution still runs over both nonempty strings.
+ReplayNext ==
+    \/ ReplayPath /\ UNCHANGED <<replayRoute, replayProfile>>
+    \/ /\ IF replayProfile = "original-domain"
+          THEN model_step_count = ReplayLast - 2
+          ELSE model_step_count = ReplayLast
+       /\ UNCHANGED ReplayVars
+ReplaySpec == ReplayInit /\ [][ReplayNext]_ReplayVars
+
+\* Require every generated size bound even on outgoing boundary states.
+ReplaySizes == $sizes
+ReplayBound ==
+    IF replayProfile = "original-horizon" THEN DeepStateConstraint
+    ELSE model_step_count <= ReplayLast /\ ReplaySizes
+
+\* The last action can only tick the model clock. Compare all other
+\* generated state variables and the checked companion's ambiguity flag.
+ReplayIdempotent ==
+    [][model_step_count = ReplayLast - 1 =>
+          UNCHANGED <<$payload, ambiguous_transition>>]_ReplayVars
+
+ReplayEvidence ==
+    /\ (replayProfile = "original-domain" => model_step_count <= ReplayLast - 2)
+    /\ IF model_step_count = ReplayLast - 2
+       THEN /\ phase = replayRoute
+            /\ live_context_pending_append_by_channel["alpha"] = "sessionid_1"
+            /\ live_context_delivered_append_ids = {}
+       ELSE TRUE
+    /\ IF model_step_count >= ReplayLast - 1
+       THEN /\ phase = replayRoute
+            /\ live_context_cursor_by_channel["alpha"] = 1
+            /\ live_context_delivered_append_ids = {"sessionid_1"}
+            /\ DOMAIN live_context_pending_append_by_channel = {}
+            /\ DOMAIN live_context_queued_cursor_by_append = {}
+       ELSE TRUE
+    /\ PrintT(<<"REPLAY", replayProfile, replayRoute, model_step_count>>)
+====

@@ -1139,6 +1139,13 @@ impl AgentMemoryRuntimeInjector {
         }
     }
 
+    /// Stop retaining an unlisted member's session as a live binding.
+    pub(crate) fn unlist_session(&self, identity: &AgentIdentity, session_key: &str) {
+        if let Some(taint) = self.taint.as_ref() {
+            taint.unlist_session(identity.as_str(), session_key);
+        }
+    }
+
     /// Explicit taint clear for `reset()` — the deliberate clean-slate
     /// lifecycle path (§10.1 fresh-context boundary).
     pub fn clear_taint_for_identity(&self, identity: &AgentIdentity) {

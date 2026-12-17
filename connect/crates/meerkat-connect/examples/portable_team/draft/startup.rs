@@ -17,6 +17,7 @@ use std::{collections::BTreeSet, io::BufRead, path::Path};
 
 enum Binding {
     Local(Value),
+    Report(Value),
     Live(Value),
     Found(Value),
     Proposed { route: Value, origin: String },
@@ -66,6 +67,22 @@ fn manual(
             json!({"member":member,"operation":operation,"resource":resource,"purpose":purpose}),
         )?;
         return Ok(Binding::Found(route));
+    }
+    if tool == "/report" {
+        eprintln!(
+            "Use one private JSON report from a trusted producer. Every update will be readable by this member. Never include secrets."
+        );
+        let tool = ask(input, "Published tool name")?;
+        let path = ask(
+            input,
+            "Canonical absolute path to a private report (0600) in your own private directory (0700)",
+        )?;
+        let max_age_seconds =
+            ask(input, "Maximum report age in seconds (1 to 604800)")?.parse::<u64>()?;
+        return Ok(Binding::Report(json!({
+            "member":member, "operation":operation, "resource":resource, "purpose":purpose,
+            "tool":tool, "path":path, "max_age_seconds":max_age_seconds,
+        })));
     }
     if tool == "/http" {
         eprintln!(
@@ -175,6 +192,8 @@ impl<'a> StartupDraft<'a> {
             "Prepare startup reads for {project}. A blank line cancels. Never enter credentials."
         );
         eprintln!("Each member can read its assigned data at startup without a separate grant.");
+        #[cfg(unix)]
+        eprintln!("For a changing local JSON report from a trusted source, enter /report.");
         eprintln!("Use a local tool name for a static excerpt or /http to authorize a live read.");
         // Each HTTP server belongs to exactly one member. Do not allocate
         // a shared candidate to whichever member sorts first.
@@ -234,6 +253,7 @@ impl<'a> StartupDraft<'a> {
 
     pub(super) fn document(&self) -> Result<Vec<u8>> {
         let mut snapshots = Vec::new();
+        let mut reports = Vec::new();
         let mut routes = Vec::new();
         // Reserve all operator and catalog names first, including later
         // assignments. The same resource may be needed by multiple members.
@@ -241,7 +261,10 @@ impl<'a> StartupDraft<'a> {
         for row in &self.assignments {
             let binding = match &row.binding {
                 Binding::Found(_) => continue,
-                Binding::Local(v) | Binding::Live(v) | Binding::Proposed { route: v, .. } => v,
+                Binding::Local(v)
+                | Binding::Report(v)
+                | Binding::Live(v)
+                | Binding::Proposed { route: v, .. } => v,
             };
             names.reserve(binding);
         }
@@ -256,9 +279,13 @@ impl<'a> StartupDraft<'a> {
                     routes.push(route.clone())
                 }
                 Binding::Local(data) => snapshots.push(data),
+                Binding::Report(data) => reports.push(data),
             }
         }
         let mut file = json!({"project": self.project});
+        if !reports.is_empty() {
+            file["startup_reports"] = json!(reports);
+        }
         if !snapshots.is_empty() {
             file["snapshots"] = json!(snapshots);
         }

@@ -412,6 +412,17 @@ Keep it fast and free of side effects. To withdraw a local record, use
 `destination.snapshots().revoke(&scope)`. Core still checks the member's
 session and any required grants.
 
+For refreshing reports, use `DestinationReads::parse_with_reports` or
+`LocalDeployment::with_reports` and supply a `ReportSource`. The default
+constructors refuse report bindings. The host reader checks the location,
+scope and age of each report and must return only data fit for the member.
+The [Unix example](examples/portable_team/README.md#give-a-member-a-fresh-local-report)
+uses a private file. Other embedded hosts can use `SnapshotCatalog::insert_live`
+to read fresh values directly from their own scoped data source. The
+revision identifies the approved source and scope. A change of source
+requires a new review. Caller policy is checked before and after loading.
+Withdrawal suppresses an outstanding result.
+
 For an [HTTP destination](examples/portable_team/launch-brief.destination.json),
 pass `Some(resolver)` to `host_reads`. Use the same Core MCP resolver the
 operator uses for this project's realm. The local excerpt check only

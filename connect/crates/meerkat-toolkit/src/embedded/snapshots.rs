@@ -11,7 +11,9 @@ use meerkat_core::{SessionId, ToolCallView, ToolDef, ToolDispatchContext, ToolEr
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, btree_map::Entry},
+    future::Future,
     num::NonZeroU64,
+    pin::Pin,
     sync::{Arc, Mutex},
 };
 
@@ -38,21 +40,28 @@ impl SnapshotScope {
     }
 }
 
+type LoadFuture = Pin<Box<dyn Future<Output = Option<Value>> + Send>>;
+
+enum Source {
+    Fixed(Value),
+    Live(Box<dyn Fn() -> LoadFuture + Send + Sync>),
+}
+
 struct Record {
     definition: ToolDef,
     revision: NonZeroU64,
-    data: Mutex<Option<Arc<Value>>>,
+    source: Mutex<Option<Arc<Source>>>,
     permits: Box<dyn Fn(&ToolDispatchContext) -> bool + Send + Sync>,
 }
 
 impl Record {
     fn live(&self) -> bool {
-        self.data.lock().is_ok_and(|data| data.is_some())
+        self.source.lock().is_ok_and(|source| source.is_some())
     }
 }
 
-/// A read resolver for a destination holding immutable snapshots. The same
-/// record can serve multiple sessions. Core owns each session's grants.
+/// A read resolver for fixed snapshots and host-selected live sources.
+/// The same record can serve multiple sessions. Core owns each session's grants.
 #[derive(Default)]
 pub struct SnapshotCatalog {
     records: BTreeMap<SnapshotScope, Arc<Record>>,
@@ -72,6 +81,53 @@ impl SnapshotCatalog {
         data: Value,
         permits: impl Fn(&ToolDispatchContext) -> bool + Send + Sync + 'static,
     ) -> Result<(), RegistrationError> {
+        self.register(
+            scope,
+            name,
+            description,
+            revision,
+            Source::Fixed(data),
+            permits,
+        )
+    }
+
+    /// Fetch a fresh, scoped snapshot on each permitted read. The revision
+    /// identifies the source, account and scope, even as the contents change.
+    /// To replace that binding, revoke it and use a new catalog and revision.
+    /// The host must keep the loader bound to that source and return only
+    /// model-safe JSON. Returning `None` denies this read. Nothing is cached.
+    /// The local caller check runs both before and after loading.
+    pub fn insert_live<Fut>(
+        &mut self,
+        scope: SnapshotScope,
+        name: &str,
+        description: &str,
+        revision: NonZeroU64,
+        load: impl Fn() -> Fut + Send + Sync + 'static,
+        permits: impl Fn(&ToolDispatchContext) -> bool + Send + Sync + 'static,
+    ) -> Result<(), RegistrationError>
+    where
+        Fut: Future<Output = Option<Value>> + Send + 'static,
+    {
+        self.register(
+            scope,
+            name,
+            description,
+            revision,
+            Source::Live(Box::new(move || Box::pin(load()))),
+            permits,
+        )
+    }
+
+    fn register(
+        &mut self,
+        scope: SnapshotScope,
+        name: &str,
+        description: &str,
+        revision: NonZeroU64,
+        source: Source,
+        permits: impl Fn(&ToolDispatchContext) -> bool + Send + Sync + 'static,
+    ) -> Result<(), RegistrationError> {
         if !valid_tool_name(name) {
             return Err(RegistrationError::InvalidCatalog);
         }
@@ -85,7 +141,7 @@ impl SnapshotCatalog {
                 json!({"type":"object","properties":{},"additionalProperties":false}),
             ),
             revision,
-            data: Mutex::new(Some(Arc::new(data))),
+            source: Mutex::new(Some(Arc::new(source))),
             permits: Box::new(permits),
         }));
         Ok(())
@@ -105,14 +161,13 @@ impl SnapshotCatalog {
     }
 
     /// Permanently withdraw the record across all builds using this catalog.
-    /// Data already acquired by an entered read or in a transcript remains there.
+    /// A live read still loading discards its result. Already acquired
+    /// snapshots and transcript entries remain available to their recipients.
     pub fn revoke(&self, scope: &SnapshotScope) -> bool {
-        self.records.get(scope).is_some_and(|record| {
-            record
-                .data
-                .lock()
-                .is_ok_and(|mut data| data.take().is_some())
-        })
+        self.records
+            .get(scope)
+            .and_then(|record| record.source.lock().ok()?.take())
+            .is_some()
     }
 
     fn resolve(
@@ -198,14 +253,158 @@ impl PreparedRead for SessionRead {
                 "expected an empty object",
             ));
         }
-        // Pin the immutable value under the same lock that withdraws it.
-        let data = self
+        // Pin this exact source, releasing the lock before calling host code.
+        let source = self
             .record
-            .data
+            .source
             .lock()
             .map_err(|_| denied())?
             .clone()
             .ok_or_else(denied)?;
-        Ok((*data).clone())
+        match source.as_ref() {
+            Source::Fixed(data) => Ok(data.clone()),
+            Source::Live(load) => {
+                let data = load().await.ok_or_else(denied)?;
+                // The record cannot be rebound. Withdrawal or a changed
+                // caller policy during the fetch must suppress the result.
+                if !self.permits(context) {
+                    return Err(denied());
+                }
+                Ok(data)
+            }
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    fn scope() -> SnapshotScope {
+        SnapshotScope {
+            project: Id::new("brief").unwrap(),
+            member: Id::new("reader:main").unwrap(),
+            access: ServiceAccess {
+                operation: Id::new("tickets.read").unwrap(),
+                resource: Id::new("launch").unwrap(),
+            },
+            purpose: Id::new("summary").unwrap(),
+            operator_reviewed: false,
+        }
+    }
+
+    fn bind(catalog: &SnapshotCatalog) -> (Arc<dyn PreparedRead>, ToolDispatchContext) {
+        let row = scope();
+        let session = SessionId::new();
+        let read = catalog
+            .required(ReadIntent {
+                project: &row.project,
+                member: &row.member,
+                session: &session,
+                access: &row.access,
+                purpose: &row.purpose,
+            })
+            .unwrap();
+        (
+            read,
+            ToolDispatchContext::default().with_runtime_identity(session, None),
+        )
+    }
+
+    #[tokio::test]
+    async fn live_reads_load_only_after_validation_and_never_reuse_a_result() {
+        let mut catalog = SnapshotCatalog::default();
+        let loads = AtomicUsize::new(0);
+        catalog
+            .insert_live(
+                scope(),
+                "tickets",
+                "Read tickets",
+                NonZeroU64::MIN,
+                move || {
+                    let n = loads.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready((n != 1).then_some(json!(n)))
+                },
+                |_| true,
+            )
+            .unwrap();
+        let (read, context) = bind(&catalog);
+        let args = serde_json::value::to_raw_value(&json!({})).unwrap();
+        let call = ToolCallView {
+            id: "read",
+            name: "tickets",
+            args: &args,
+        };
+        let bad = serde_json::value::to_raw_value(&json!({"resource":"other"})).unwrap();
+        assert!(
+            read.read(1, ToolCallView { args: &bad, ..call }, &context)
+                .await
+                .is_err()
+        );
+        assert!(read.read(2, call, &context).await.is_err());
+        assert!(
+            read.read(1, call, &ToolDispatchContext::default())
+                .await
+                .is_err()
+        );
+        assert_eq!(read.read(1, call, &context).await.unwrap(), json!(0));
+        assert!(matches!(
+            read.read(1, call, &context).await,
+            Err(ToolError::AccessDenied { .. })
+        ));
+        assert_eq!(read.read(1, call, &context).await.unwrap(), json!(2));
+        assert_eq!(read.current_revision(), Some(1));
+    }
+
+    #[tokio::test]
+    async fn a_pending_read_discards_results_after_policy_or_record_withdrawal() {
+        let mut catalog = SnapshotCatalog::default();
+        let allowed = Arc::new(AtomicBool::new(true));
+        let policy = allowed.clone();
+        let ready = Arc::new(Notify::new());
+        let release = ready.clone();
+        catalog
+            .insert_live(
+                scope(),
+                "tickets",
+                "Read tickets",
+                NonZeroU64::MIN,
+                move || {
+                    let release = release.clone();
+                    async move {
+                        release.notified().await;
+                        Some(json!("held"))
+                    }
+                },
+                move |_| policy.load(Ordering::SeqCst),
+            )
+            .unwrap();
+        let (read, context) = bind(&catalog);
+        let args = serde_json::value::to_raw_value(&json!({})).unwrap();
+        let call = ToolCallView {
+            id: "read",
+            name: "tickets",
+            args: &args,
+        };
+        for revoke in [false, true] {
+            allowed.store(true, Ordering::SeqCst);
+            let mut pending = read.read(1, call, &context);
+            assert!(
+                pending
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                    .is_pending()
+            );
+            if revoke {
+                assert!(catalog.revoke(&scope()));
+            } else {
+                allowed.store(false, Ordering::SeqCst);
+            }
+            ready.notify_one();
+            assert!(matches!(pending.await, Err(ToolError::AccessDenied { .. })));
+        }
+        assert_eq!(read.current_revision(), None);
     }
 }

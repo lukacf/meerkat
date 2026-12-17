@@ -195,11 +195,16 @@ fn review_startup(path: &Path, file: &Value) -> Result<()> {
         Some(_) => Err("expected an array of startup reads"),
     };
     let snapshots = rows("snapshots")?;
+    let reports = rows("startup_reports")?;
     let routes = rows("startup_http_reads")?;
     if file.as_object().is_none_or(|doc| {
-        doc.keys()
-            .any(|key| !matches!(key.as_str(), "project" | "snapshots" | "startup_http_reads"))
-    }) || (snapshots.is_empty() && routes.is_empty())
+        doc.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "project" | "snapshots" | "startup_http_reads" | "startup_reports"
+            )
+        })
+    }) || (snapshots.is_empty() && routes.is_empty() && reports.is_empty())
         || snapshots
             .iter()
             .any(|row| row["operator_reviewed"] != false)
@@ -216,6 +221,21 @@ fn review_startup(path: &Path, file: &Value) -> Result<()> {
     if !snapshots.is_empty() {
         eprintln!(
             "The file includes private excerpt text available at startup without a separate grant."
+        );
+    }
+    for row in reports {
+        eprintln!(
+            "  Live report   {} requires {} on {} for {} using tool {}. Source {:?}, maximum age {} seconds.",
+            row["member"],
+            row["operation"],
+            row["resource"],
+            row["purpose"],
+            row["tool"],
+            row["path"].as_str().ok_or("missing report path")?,
+            row["max_age_seconds"],
+        );
+        eprintln!(
+            "The model can receive every fresh report at this path without further approval. Contents are checked on each read."
         );
     }
     for row in routes {

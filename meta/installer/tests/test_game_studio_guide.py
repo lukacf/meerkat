@@ -41,6 +41,8 @@ class StudioGuide:
         assert "No team member runs code." in prompt
         assert "/compare NUMBER RUN_A RUN_B STEP" in prompt
         assert "private_replay.source_html" in prompt and "Ask before including this option" in prompt
+        assert "/report during startup setup" in prompt
+        assert "analytics.read on" in prompt and "arcade-usage for game-improvement" in prompt
         assert "Keep public upload" in prompt
         current = guide_context["current_user_message"]
         source = current["id"]

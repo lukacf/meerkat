@@ -10,7 +10,7 @@ mod additions;
 
 use super::{
     PortableTeam,
-    destination::DestinationReads,
+    destination::{DestinationReads, ReportSource},
     host::PreparedMetaTeam,
     selection::{ContentDigest, SelectionError, TeamSelection, TeamSelector},
 };
@@ -100,6 +100,7 @@ pub struct LocalDeployment<'a> {
     base: Option<ReviewedFile<'a>>,
     additions: Vec<ReviewedFile<'a>>,
     records: DestinationReads,
+    reports: Option<Arc<dyn ReportSource>>,
 }
 
 fn project_directory(root: &Path, project: &str) -> PathBuf {
@@ -233,13 +234,27 @@ impl<'a> LocalDeployment<'a> {
         additions: impl IntoIterator<Item = ReviewedFile<'a>>,
         permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
     ) -> Result<Self> {
+        Self::with_reports(project, team, base, additions, permits, None)
+    }
+
+    /// Explicitly opt in to reading fresh reports from the reviewed base.
+    /// Keep the reader and path semantics fixed across restarts.
+    pub fn with_reports(
+        project: &'a str,
+        team: ReviewedFile<'a>,
+        base: Option<ReviewedFile<'a>>,
+        additions: impl IntoIterator<Item = ReviewedFile<'a>>,
+        permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
+        reports: Option<Arc<dyn ReportSource>>,
+    ) -> Result<Self> {
         let parsed = PortableTeam::parse(project, team.bytes)?;
         let additions: Vec<_> = additions.into_iter().collect();
-        let records = DestinationReads::parse(
+        let records = DestinationReads::parse_with_reports(
             &parsed,
             base.map(|f| f.bytes),
             additions.iter().map(|f| f.bytes),
             permits,
+            reports.clone(),
         )?;
         Ok(Self {
             project,
@@ -247,6 +262,7 @@ impl<'a> LocalDeployment<'a> {
             base,
             additions,
             records,
+            reports,
         })
     }
 
@@ -405,11 +421,12 @@ impl<'a> LocalDeployment<'a> {
         drop(checked);
         let previous = |count: usize| -> Result<_> {
             let base_team = PortableTeam::parse(self.project, self.team.bytes)?;
-            let sources = DestinationReads::parse(
+            let sources = DestinationReads::parse_with_reports(
                 &base_team,
                 self.base.map(|f| f.bytes),
                 self.additions[..count].iter().map(|f| f.bytes),
                 |_, _| false,
+                self.reports.clone(),
             )?;
             let reads = sources.host_reads(preview)?.allow_unconfigured_optional();
             Ok(base_team.prepare_meta(Some(reads))?.definition)

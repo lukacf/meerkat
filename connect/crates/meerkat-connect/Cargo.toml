@@ -133,7 +133,7 @@ toolkit-mobkit = { path = "../toolkit-mobkit", features = ["native-host"], optio
 toolkit-mobkit = { path = "../toolkit-mobkit", features = ["test-support"] }
 # Exercise the MCP adapter and restart fixtures with setup disabled.
 meerkat-store = { workspace = true, features = ["sqlite"] }
-nix = "=0.31.3"
+nix = { version = "=0.31.3", features = ["user", "fs"] }
 
 [dev-dependencies]
 meerkat-runtime = { workspace = true, features = ["sqlite-store"] }

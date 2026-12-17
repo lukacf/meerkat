@@ -37,7 +37,8 @@ works on another machine.
    workspace, use the command below.
 3. Paste the review line at the prompt. A file or project mismatch stops
    setup. For each required read, enter a tool name and a fixed excerpt
-   or choose `/http` for a live service. Inspect the exact scopes before
+   or choose `/http` for a live service. On Unix you can also choose
+   [`/report` for a changing JSON file](#give-a-member-a-fresh-local-report). Inspect the exact scopes before
    typing the project name to authorize them. Type the server name to
    sign in through the system browser when prompted. Never paste account
    credentials into the terminal.
@@ -71,6 +72,53 @@ Optional reads remain unavailable until configured and granted. On Unix,
 If you previously supplied external files, include each
 `--add-reads FILE --add-reads-sha256 PIN` pair in order on subsequent opens.
 See [restart and recovery](#restart-and-recovery) after an interruption.
+
+## Give a member a fresh local report
+
+A recurring workflow might need yesterday's usage figures or the latest
+shift totals. On Unix the destination operator can bind a required read to
+one JSON file maintained by a trusted producer. For a full example see
+[Live arcade](../../../../../meta/installer/examples/capability-requirements/live-studio/README.md).
+Its game producer gets aggregate visits and the exact source of the most
+visited title. Its playtester gets the proposed revision.
+
+1. Choose the member, operation, resource and purpose in Forge. Review who
+   else can see that member's replies. Do not put host paths in the team.
+2. During startup setup, type `/report` at the tool name prompt. Give the
+   tool a name, enter the canonical absolute report path and choose the
+   maximum age in seconds from 1 to 604800. The operator approves future
+   contents at this path, including during unattended runs. Check the
+   source and publisher before confirming. A report cannot be added as an
+   optional read or inherited from another team's read catalog.
+3. Keep the report in your own private directory with mode 0700. Use a
+   local filesystem under your control, with no symbolic links in the path.
+   Publish complete files by atomic rename from the same directory. Use
+   a single regular file you own with mode 0600 and no other links.
+4. On each permitted call the host reads the current document. Setup and
+   `--check` validate the binding without opening the file. They cannot
+   establish whether a report exists or its figures are trustworthy.
+   The team can start before the first report arrives.
+
+The document must be a UTF-8 JSON object up to 64 KiB with exactly these
+fields and unique keys throughout. Substitute the exact scope and the
+real observation time in Unix seconds. Use an object for `data` and
+include only information this member and its model may receive.
+
+```json
+{
+  "operation": "analytics.read",
+  "resource": "arcade-usage",
+  "purpose": "game-improvement",
+  "as_of_unix": 1797465600,
+  "data": {"visits": 121, "replays": 32}
+}
+```
+
+The tool takes no arguments. A missing, invalid, future or stale report
+denies the call. There is no cached fallback. Earlier results can remain
+in session history. Ask members to flag missing evidence and
+avoid drawing conclusions from memory. The path and age limit are part of the
+reviewed destination digest. Restart uses that same selection.
 
 ## Find a missing startup read
 
@@ -1249,6 +1297,24 @@ turn and verifies the completed run after two reopens. It also checks
 changed files, a competing host and removal of the last schedule.
 Run `python3 -B "$sample/background_acceptance.py" /path/to/portable_team`
 to check two direct handoffs and a stale stop across host replacement.
+
+### Test refreshing reports
+
+Use the Forge Python environment and the built example on Unix.
+
+```sh
+meta/installer/.venv/bin/python -B "$sample/report_acceptance.py" /path/to/portable_team
+meta/installer/.venv/bin/python -B "$sample/live_studio_acceptance.py" /path/to/portable_team
+```
+
+The first exercise replaces an idea poll, rejects an expired one and
+recovers after restart. The second exports the Live arcade Blueprint,
+delivers two private games and changes their visit ranking while the
+team is running. Scripted loopback models exercise the tool calls and
+workflow transfers. The input counts are invented. On Linux, set
+`CONNECT_LIVE_STUDIO_SERVICE=1` for the second exercise to schedule an
+improvement at a real UTC minute. It switches the ranking after startup,
+checks the new proposal on restart and verifies no unattended delivery.
 
 ### Test private replay comparisons
 

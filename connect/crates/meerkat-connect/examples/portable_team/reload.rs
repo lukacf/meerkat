@@ -64,7 +64,12 @@ impl Inputs<'_> {
             .chain(self.additions.iter().map(Vec::as_slice))
         {
             let doc: Value = serde_json::from_slice(bytes)?;
-            for field in ["snapshots", "startup_http_reads", "http_reads"] {
+            for field in [
+                "snapshots",
+                "startup_reports",
+                "startup_http_reads",
+                "http_reads",
+            ] {
                 if let Some(rows) = doc[field].as_array() {
                     for row in rows {
                         names.reserve(row);

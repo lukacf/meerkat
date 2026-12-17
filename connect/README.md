@@ -28,6 +28,11 @@ and apply its own caller checks without running a Connect binary.
 A Rust host can also [bind an optional read to a reviewed HTTP MCP server](crates/meerkat-connect/README.md#let-a-team-request-a-reviewed-http-read).
 Core handles sign-in, grants, server startup and revocation.
 
+The [Live arcade example](../meta/installer/examples/capability-requirements/live-studio/README.md)
+shows a game studio with separate workflows for new games and revisions.
+Connect reads a changing report of aggregate visits. The producer gets the
+selected version's source and the playtester reviews the revision.
+
 Start with the [portable team example](crates/meerkat-connect/examples/portable_team/README.md).
 Use `--check` to inspect the team without calling a model. With reviewed
 inputs, use `--interactive` to talk to members and manage their optional

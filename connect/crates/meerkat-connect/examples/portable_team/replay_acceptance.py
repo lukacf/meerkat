@@ -80,8 +80,8 @@ def studio(binary, root, team, *, first=False):
                 child.kill()
 
 
-def completed(command, reply):
-    match = re.search(r"Workflow prototype started\. Check /status ([a-f0-9-]+)", reply)
+def completed(command, reply, flow="prototype"):
+    match = re.search(rf"Workflow {re.escape(flow)} started\. Check /status ([a-f0-9-]+)", reply)
     assert match, reply
     run = match.group(1)
     deadline = time.monotonic() + 60

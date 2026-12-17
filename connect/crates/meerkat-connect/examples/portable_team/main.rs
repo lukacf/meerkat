@@ -14,6 +14,7 @@ mod release;
 mod release_gate;
 mod release_run;
 mod reload;
+mod report;
 mod runner;
 mod service;
 mod stdio;
@@ -45,7 +46,7 @@ struct Options {
     /// SHA-256 from the operator's independent review of the entire team.
     #[arg(long)]
     approved_sha256: String,
-    /// Reviewed destination file with local excerpts and scoped HTTP reads.
+    /// Reviewed destination file with local excerpts, live reports and scoped HTTP reads.
     #[arg(long, visible_alias = "snapshots")]
     destination: Option<PathBuf>,
     /// Required with --destination at startup. Use the digest reviewed with --check.
@@ -137,11 +138,12 @@ fn catalog_with_additions(
 ) -> Result<DestinationReads> {
     // A single trusted operator supplies the local records. Core checks
     // the member session and grants. Other hosts can narrow local access.
-    Ok(DestinationReads::parse(
+    Ok(DestinationReads::parse_with_reports(
         team,
         source,
         additions.iter().map(Vec::as_slice),
         |_, _| true,
+        report::source(),
     )?)
 }
 
@@ -327,13 +329,17 @@ async fn run_team(
                 .snapshots()
                 .tool_name(&row)
                 .ok_or("startup record unavailable")?;
-            startup.push(serde_json::json!({
+            let mut entry = serde_json::json!({
                 "identity": row.member,
                 "operation": row.access.operation,
                 "resource": row.access.resource,
                 "purpose": row.purpose,
                 "tool": name,
-            }));
+            });
+            if let Some(age) = records.report_max_age(name.as_str()) {
+                entry["report_max_age_seconds"] = serde_json::json!(age);
+            }
+            startup.push(entry);
         }
         let publications = team
             .publication_requests()
@@ -386,7 +392,14 @@ async fn run_team(
         .state_dir
         .as_deref()
         .ok_or("missing destination state directory")?;
-    let inputs = LocalDeployment::new(project, team_file, base, reviewed, |_, _| true)?;
+    let inputs = LocalDeployment::with_reports(
+        project,
+        team_file,
+        base,
+        reviewed,
+        |_, _| true,
+        report::source(),
+    )?;
     let account_action = options
         .startup
         .selected()

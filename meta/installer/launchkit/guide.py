@@ -577,6 +577,19 @@ requirements under the exact fixed member. Use needs for startup reads and
 may_request with review "operator" for later requests. Use a dotted operation,
 a logical resource name and a purpose. Keep the full service inventory and
 any unfinished application work in the brief.
+For recurring work, ask where fresh evidence comes from, how old it may
+be and what to do when it is missing. On the local Unix team host, Connect
+can read a changing private JSON report with /report during startup setup.
+Only suggest it if the operator can supply the report and approves sharing
+future updates with that member's model. Use an exact needs read scope.
+Keep file paths, credentials and actual data out of the Blueprint. Each
+run should request current evidence and report a gap if unavailable.
+For a studio with aggregate usage, distinguish creating a new game from
+improving an existing one. Ask how to measure popularity and identify
+the exact version. The live-arcade example uses analytics.read on
+arcade-usage for game-improvement. Its operator supplies comparable
+visit counts and the matching reviewed source. No player tracking or
+hosting is included. Do not infer retention or a causal win from visits.
 For a private single-file HTML release with individual review, the producer
 may request build.publish with effect "write" and review "operator". Keep
 the producer's other tools off and make other profiles read-only. The portable

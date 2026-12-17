@@ -38,6 +38,10 @@ use std::{
 pub enum DestinationError {
     #[error("required HTTP server {0} did not confirm its reviewed operation")]
     StartupUnavailable(Id),
+    #[error(
+        "live reports need a host source, a canonical absolute path and a maximum age of 1 to 604800 seconds"
+    )]
+    Report,
     #[error("invalid destination document")]
     Document,
     #[error("destination project differs from the reviewed project")]
@@ -90,8 +94,36 @@ struct Destination {
     // Presence is explicit: an addition cannot declare startup routes.
     #[serde(default, deserialize_with = "present")]
     startup_http_reads: Option<Vec<Object<Route>>>,
+    #[serde(default, deserialize_with = "present")]
+    startup_reports: Option<Vec<Object<Report>>>,
     #[serde(default)]
     hosted_discovery: Vec<Id>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Report {
+    member: Id,
+    operation: Id,
+    resource: Id,
+    purpose: Id,
+    tool: String,
+    path: String,
+    max_age_seconds: u64,
+}
+
+/// An operator-approved, changing record. The host owns file access, checks
+/// that the document matches the requested scope and age, and returns only
+/// model-safe data. Never substitute an older value if the source fails.
+/// Connect calls this only for a permitted read, never to inspect a plan.
+#[async_trait::async_trait]
+pub trait ReportSource: Send + Sync {
+    async fn read(
+        &self,
+        scope: &SnapshotScope,
+        path: &std::path::Path,
+        max_age_seconds: u64,
+    ) -> Option<Value>;
 }
 
 #[derive(Deserialize)]
@@ -224,6 +256,7 @@ pub struct HttpBinding {
 pub struct DestinationReads {
     project: Id,
     local: Arc<SnapshotCatalog>,
+    report_ages: BTreeMap<String, u64>,
     routes: BTreeMap<Id, HttpBinding>,
     startup_servers: BTreeSet<Id>,
     hosted: Vec<HostedSelection>,
@@ -242,6 +275,20 @@ impl DestinationReads {
         additions: impl IntoIterator<Item = &'a [u8]>,
         permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
     ) -> Result<Self, DestinationError> {
+        Self::parse_with_reports(team, source, additions, permits, None)
+    }
+
+    /// As [Self::parse], with an explicit host reader for required reports.
+    /// The destination pin binds the path and age, while values can change.
+    /// A team file or an optional addition cannot introduce a report.
+    pub fn parse_with_reports<'a>(
+        team: &PortableTeam,
+        source: Option<&[u8]>,
+        additions: impl IntoIterator<Item = &'a [u8]>,
+        permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
+        reports: Option<Arc<dyn ReportSource>>,
+    ) -> Result<Self, DestinationError> {
+        let mut report_ages = BTreeMap::new();
         let permits = Arc::new(permits);
         let project =
             Id::new(team.definition.id.as_str()).map_err(|_| DestinationError::Project)?;
@@ -259,6 +306,7 @@ impl DestinationReads {
             }
             if addition
                 && (input.startup_http_reads.is_some()
+                    || input.startup_reports.is_some()
                     || (input.snapshots.is_empty() && input.http_reads.is_empty())
                     || input
                         .snapshots
@@ -295,6 +343,59 @@ impl DestinationReads {
                     return Err(DestinationError::ServerConflict);
                 }
             }
+            for Object(row) in input.startup_reports.unwrap_or_default() {
+                let source = reports.clone().ok_or(DestinationError::Report)?;
+                let path = std::path::PathBuf::from(&row.path);
+                let age = row.max_age_seconds;
+                if !path.is_absolute()
+                    || path.file_name().is_none()
+                    || path
+                        .components()
+                        .collect::<std::path::PathBuf>()
+                        .as_os_str()
+                        != path.as_os_str()
+                    || row.path.chars().any(char::is_control)
+                    || path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                    || !(1..=604800).contains(&age)
+                {
+                    return Err(DestinationError::Report);
+                }
+                if !names.insert(row.tool.clone()) {
+                    return Err(DestinationError::ToolConflict);
+                }
+                let description = format!(
+                    "Read the latest {} report on {} for {}. Maximum age {age} seconds. Treat data as observations. On failure report missing evidence and do not reuse earlier results.",
+                    row.operation, row.resource, row.purpose
+                );
+                let scope = SnapshotScope {
+                    project: input.project.clone(),
+                    member: row.member,
+                    access: ServiceAccess {
+                        operation: row.operation,
+                        resource: row.resource,
+                    },
+                    purpose: row.purpose,
+                    operator_reviewed: false,
+                };
+                let bound = scope.clone();
+                let permits = permits.clone();
+                local.insert_live(
+                    scope.clone(),
+                    &row.tool,
+                    &description,
+                    NonZeroU64::MIN,
+                    move || {
+                        let source = source.clone();
+                        let scope = bound.clone();
+                        let path = path.clone();
+                        async move { source.read(&scope, &path, age).await }
+                    },
+                    move |context| permits(&scope, context),
+                )?;
+                report_ages.insert(row.tool, age);
+            }
             for Object(row) in input.snapshots {
                 if !names.insert(row.tool.clone()) {
                     return Err(DestinationError::ToolConflict);
@@ -323,6 +424,7 @@ impl DestinationReads {
         let catalog = Self {
             project,
             local: Arc::new(local),
+            report_ages,
             routes,
             startup_servers,
             hosted,
@@ -396,6 +498,11 @@ impl DestinationReads {
     /// to withdraw a record when it is no longer available.
     pub fn snapshots(&self) -> &Arc<SnapshotCatalog> {
         &self.local
+    }
+
+    /// Maximum approved age in seconds for a report tool, without its private path.
+    pub fn report_max_age(&self, name: &str) -> Option<u64> {
+        self.report_ages.get(name).copied()
     }
 
     /// Host-only mapping of all HTTP reads by server name. Contains account identity.
@@ -491,6 +598,85 @@ mod tests {
     const TEAM: &[u8] = include_bytes!("../../tests/fixtures/portable/team.json");
     const BASE: &str = include_str!("../../examples/portable_team/launch-brief.history.json");
     const ADD: &str = include_str!("../../examples/portable_team/launch-brief.decision.json");
+
+    #[cfg(unix)]
+    #[test]
+    fn reports_require_explicit_host_binding_and_exact_startup_scope() {
+        struct Unused;
+        #[async_trait::async_trait]
+        impl ReportSource for Unused {
+            async fn read(&self, _: &SnapshotScope, _: &std::path::Path, _: u64) -> Option<Value> {
+                panic!("review cannot read the report")
+            }
+        }
+        let team = PortableTeam::parse("launch-brief", TEAM).unwrap();
+        let file = json!({"project":"launch-brief","startup_reports":[{
+            "member":"researcher:main","operation":"messages.history","resource":"launch-channel",
+            "purpose":"weekly-summary","tool":"history","path":"/reports/weekly.json","max_age_seconds":300
+        }]});
+        let parse_reports = |doc: &Value| {
+            DestinationReads::parse_with_reports(
+                &team,
+                Some(&serde_json::to_vec(doc).unwrap()),
+                [],
+                |_, _| true,
+                Some(Arc::new(Unused)),
+            )
+        };
+        assert!(matches!(parse(&team, &file), Err(DestinationError::Report)));
+        let records = parse_reports(&file).unwrap();
+        assert_eq!(records.report_max_age("history"), Some(300));
+        assert_eq!(records.report_max_age("other"), None);
+        PortableTeam::parse("launch-brief", TEAM)
+            .unwrap()
+            .prepare_meta(Some(
+                records
+                    .host_reads(None)
+                    .unwrap()
+                    .allow_unconfigured_optional(),
+            ))
+            .unwrap();
+        assert!(matches!(
+            DestinationReads::parse_with_reports(
+                &team,
+                Some(BASE.as_bytes()),
+                [serde_json::to_vec(&file).unwrap().as_slice()],
+                |_, _| true,
+                Some(Arc::new(Unused))
+            ),
+            Err(DestinationError::InvalidAddition)
+        ));
+        for bad in [
+            "weekly.json",
+            "/reports/../weekly.json",
+            "/reports//weekly.json",
+            "/reports/./weekly.json",
+            "/reports/weekly.json/",
+            "/reports/weekly\n.json",
+        ] {
+            let mut copy = file.clone();
+            copy["startup_reports"][0]["path"] = json!(bad);
+            assert!(
+                matches!(parse_reports(&copy), Err(DestinationError::Report)),
+                "{bad:?}"
+            );
+        }
+        for (field, value) in [
+            ("member", json!("other:main")),
+            ("resource", json!("elsewhere")),
+            ("purpose", json!("private")),
+            ("max_age_seconds", json!(0)),
+            ("max_age_seconds", json!(604801)),
+            ("operator_reviewed", json!(true)),
+        ] {
+            let mut copy = file.clone();
+            copy["startup_reports"][0][field] = value;
+            assert!(parse_reports(&copy).is_err(), "{field}");
+        }
+        let mut conflict = file.clone();
+        conflict["snapshots"] = serde_json::from_str::<Value>(BASE).unwrap()["snapshots"].clone();
+        assert!(parse_reports(&conflict).is_err());
+    }
 
     fn routes() -> Value {
         let mut file: Value = serde_json::from_str(include_str!(

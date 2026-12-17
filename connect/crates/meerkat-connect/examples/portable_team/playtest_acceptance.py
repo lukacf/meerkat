@@ -79,6 +79,8 @@ def exercise(binary, root, provider):
         context = json.dumps(request["input"])
         assert hashlib.sha256(BROKEN.encode()).hexdigest() in context
         assert "expectation_missing" in context and "Delivered!" in context
+        assert "revise the previous game" in context
+        assert json.dumps(BROKEN)[1:-1] in context, "Producer did not receive the original game"
         return FIXED + "\n" + REVIEW
 
     provider.replies = {1: BROKEN + "\n" + REVIEW, 2: RESPONSE,
@@ -147,6 +149,7 @@ def exercise(binary, root, provider):
             line = "daily-arcade " + hashlib.sha256(team.read_bytes()).hexdigest()
             assert "Team ready." in command(line + "\nread_ideas\nlocal idea\ndaily-arcade")
             first = completed(command("/run prototype"))
+            assert "using the game's actual labels" in json.dumps(provider.calls[2]["input"])
             file = publish(first, BROKEN)
             assert "No matching private delivery" in command(f"/playtest 1 {first} review")
             stale = select_plan(first)

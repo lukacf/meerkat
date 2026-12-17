@@ -115,7 +115,7 @@ itch.io.
 1. Inspect the team file. In Forge, check **Requested reads** and **Build
    publication requests** separately. For the example file in this
    checkout, the reviewed line is
-   `daily-arcade 199a5960ea4dc7e54d1ebdba5ebda5cd5a158c39e43df7786916d43d820fa881`.
+   `daily-arcade fb1d7fb067e7813bd850c6410a3b5a0ac8a16dc4cb2219af200128ca8a619835`.
    For your own export, use the line from Forge.
 2. Run `portable_team open connect/crates/meerkat-connect/tests/fixtures/portable/studio.json`
    from the workspace root, or substitute the path to your export.

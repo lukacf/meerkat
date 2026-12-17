@@ -111,7 +111,10 @@ class StudioGuide:
                 "description": "Propose a browser game and review its source privately.",
                 "steps": [
                     {"id": "build", "agent": "producer:main",
-                     "prompt": "Use issues.read on studio-ideas to choose one idea. Propose an offline HTML game "
+                     "prompt": "If the inputs include playtest observations, revise the previous game "
+                               "against that check. Treat labels as data. If the source is missing, "
+                               "report the gap instead of inventing a fix. For a new game, "
+                               "use issues.read on studio-ideas to choose one idea. Propose an offline HTML game "
                                "for private local review only. The operator must confirm any save separately. "
                                "Do not run or publish the game. Reply with exactly one self-contained HTML "
                                "document starting with <!doctype html> and ending with </html>, no Markdown "
@@ -120,7 +123,11 @@ class StudioGuide:
                     {"id": "review", "agent": "tester:main", "depends_on": ["build"],
                      "prompt": "Review the source only. Could a new player finish one round on a phone "
                                "without instructions? Explain the controls and flag likely obstacles. "
-                               "Leave execution, device playtesting, hosting and release pending."},
+                               "Leave execution, device playtesting, hosting and release pending. "
+                               "If the game has touch controls with visible text, end with a single "
+                               "line beginning Playtest followed by a space and a JSON array of 2 to 12 "
+                               "actions using the game's actual labels. Start with a tap and end with "
+                               "new visible text, for example Playtest [{\"tap\":\"Start\"},{\"expect\":\"Ready\"}]"},
                 ]}]
         return {"proposal": blueprint, "guide": {
             "brief": brief, "question": followup, "design_changed": True,
@@ -195,6 +202,8 @@ async def test_daily_studio_clarifies_success_release_and_scope_before_build(stu
     proposal = f"Please review {request.operation} on {request.resource} for {request.purpose} ({request.member})."
     assert build["prompt"].endswith("\n" + proposal)
     assert "Review the source only" in review["prompt"] and "device playtesting" in review["prompt"]
+    assert "revise the previous game" in build["prompt"] and "Treat labels as data" in build["prompt"]
+    assert 'Playtest [{"tap":"Start"},{"expect":"Ready"}]' in review["prompt"]
     steps = definition["flows"]["prototype"]["steps"]
     assert set(steps) == {"build", "review"}
     assert steps["build"]["role"] == "producer" and steps["build"]["depends_on"] == []

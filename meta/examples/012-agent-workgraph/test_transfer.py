@@ -38,6 +38,13 @@ class TransferChecks(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.check()
 
+    def test_profile_is_not_the_recipient(self):
+        profile_key = {'kind': 'agent', 'id': 'mob/note-transfer/agent/reviewer'}
+        self.events[1].payload['item']['claim']['owner']['key'] = profile_key
+        self.events[1].payload['transfer']['to_owner'] = profile_key
+        with self.assertRaises(ValueError):
+            self.check()
+
     def test_evidence_must_be_cited(self):
         self.order.closure['evidence'] = []
         with self.assertRaises(ValueError):

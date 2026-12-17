@@ -1392,6 +1392,21 @@ class CiWorkflowTests(unittest.TestCase):
         # expand them against the checkout.
         self.assertIn('read -r -a patterns <<< "${TESTS}"\n', job_block("rust-integration"))
 
+    def test_the_machine_shard_installs_the_pinned_checker_and_runs_it(self):
+        job = load(CI_WORKFLOW)["jobs"]["rust-integration"]
+        holders = [row["shard"] for row in job["strategy"]["matrix"]["include"]
+                   if any(fnmatch.fnmatchcase("meta_machines", pattern) for pattern in row["tests"].split())]
+        self.assertEqual(len(holders), 1, holders)
+        steps = steps_of(job)
+        installers = [step for step in steps if step.get("uses") == "./.github/actions/setup-tlc-ci"]
+        self.assertEqual(len(installers), 1)
+        installer = installers[0]
+        self.assertEqual(installer.get("if"), f"matrix.shard == {holders[0]}")
+        self.assertFalse(installer.get("with"), "use the repository action's pinned defaults")
+        build = next(step for step in steps if step.get("name") == "Integration tests")
+        self.assertLess(steps.index(installer), steps.index(build))
+        self.assertEqual(build["env"].get("META_MACHINE_TLC"), "1")
+
     def test_the_sdk_held_question_rows_run_in_the_shard_that_builds_their_seed(self):
         """The held-question rows of the two SDKs need a question set that
         is pending before a gateway starts; no SDK call opens one, so the

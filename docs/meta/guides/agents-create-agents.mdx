@@ -4,7 +4,7 @@ description: "Let an agent create, change, archive and remove long-term agents u
 icon: "user-plus"
 ---
 
-*Mirrored from Meerkat Meta main at [8e5a74e967a2](https://github.com/lukacf/meerkat/commit/8e5a74e967a29ff1f9938a0ac8f268fa0ce89698) on 2026-12-17; Meta version 0.9.26 at that commit.*
+*Mirrored from Meerkat Meta main at [a54a68bfc9d9](https://github.com/lukacf/meerkat/commit/a54a68bfc9d926d7b9c38f4c253898fbdd9d28f1) on 2026-12-17; Meta version 0.9.26 at that commit.*
 
 Available from Meerkat Meta 0.9.15.
 
@@ -91,10 +91,13 @@ to the creator: an agent created at run time is an ordinary agent of its
 profile.
 </Warning>
 
-`peers` decides which agents a create or an update may wire an agent to. Its
-default is `deny`: an agent can list a peer only when a peer rule allows that
-peer, and an agent that wants to be reachable by the agent it creates lists
-its own name as a peer like any other.
+The `peers` policy controls explicit peer requests. It defaults to `deny`:
+an agent can list a peer only when a rule allows it. To request a direct
+connection to the agent it creates, the caller lists its own name.
+
+An empty `peers` list does not isolate the new agent. The mob definition
+can also connect eligible members by profile or to the orchestrator.
+See [recorded and live connections](/meta/concepts/roster#lightweight-roster-entries).
 
 ## The grant
 

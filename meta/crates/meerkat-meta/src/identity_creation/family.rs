@@ -83,8 +83,8 @@ pub struct AgentSpec {
     /// Its first message: its first turn, run once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_message: Option<ContentInput>,
-    /// The agents it can message, by name: agents of the mob, or other
-    /// agents of the same create. Nothing else is wired to it.
+    /// Explicit peers by name, in this mob or in the same create. Applicable
+    /// profile and orchestrator wiring rules can add other connections.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<String>,
     /// Who reaches it: `addressable`, which an absent member means, or

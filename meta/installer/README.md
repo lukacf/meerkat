@@ -668,10 +668,18 @@ and cannot clear pending service checks.
 After installation, look for **Schedule a recurring workflow** next to the
 Console link. It appears for a current, verified team with a workflow and
 a member configured for scheduling. Choose the workflow, recipient, time
-and time zone. Review the overlap and missed-run policy. Copy the request
-and send it to that member in the protected Console. Check the scheduler's
-readback for the ID and next run, then check the first result separately.
-Changing the plan or copying a request does not create a schedule.
+and time zone. Review the overlap and missed-run policy, confirm the timing
+and choose **Review in Console**. If you need to sign in, do so, then reopen
+the link from Forge. Check the member, team and workflow before choosing
+**Edit in chat**. This opens an unsent draft in a separate chat tab. Change
+it as needed and choose **Send** when ready. For older Consoles, copy the
+request into that member's chat manually.
+
+The local link carries the team, member, workflow and timing in a URL
+fragment. Anyone can construct a link. The Console checks the live roster
+and messaging access, then shows a review. Only the agent can act on the
+sent request using its granted tools. Check the native scheduler's readback
+for the ID and next run, then check the first result separately.
 
 An optional timing disclosure shows the host's recorded build phases.
 Native runs include tool execution and delivery, so phase durations overlap.

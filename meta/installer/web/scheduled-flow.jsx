@@ -14,6 +14,12 @@ export function ScheduledFlow({ state, receipt, metadata, use, build, blocked, s
       !artifactIsCurrent(receipt, state) || !artifactIsCurrent(metadata, state) ||
       receipt.source_verified === false || metadata.scope !== "verified-installed-source") return null;
 
+  // Require the exact installed URL, including a non-privileged port. Never
+  // attach a draft to a normalized alias, existing fragment or query string.
+  const port = /^http:\/\/127\.0\.0\.1:([1-9]\d{3,4})\/console$/.exec(use.consoleUrl)?.[1];
+  if (!port || Number(port) < 1024 || Number(port) > 65535 ||
+      receipt.console_url !== use.consoleUrl || metadata.console_url !== use.consoleUrl) return null;
+
   const kind = deploymentInstalledSourceKind(receipt, state.id);
   if (!kind || !deploymentCanPrepare(build, state, kind)) return null;
   if (kind === "application" && (state.readiness?.context_ready !== true ||
@@ -40,13 +46,14 @@ export function ScheduledFlow({ state, receipt, metadata, use, build, blocked, s
   if (!members.length || !flows.length || !names.has(use.entrypoint.identity)) return null;
   return <FlowRequest key={JSON.stringify([state.id, state.version, receipt.deployment_id,
     metadata.source_digest, receipt.package_sha256, use.consoleUrl])} mob={mob} members={members}
-    names={names} flows={flows} capture={() => captureGuideSelection(selectionScope, state, selectionToken)} />;
+    consoleUrl={use.consoleUrl} names={names} flows={flows}
+    capture={() => captureGuideSelection(selectionScope, state, selectionToken)} />;
 }
 
 const cadences = ["Every day", "Monday to Friday", "Every Monday", "Every Tuesday",
   "Every Wednesday", "Every Thursday", "Every Friday", "Every Saturday", "Every Sunday"];
 
-function FlowRequest({ mob, members, names, flows, capture }) {
+function FlowRequest({ mob, members, names, flows, consoleUrl, capture }) {
   const [flowId, setFlow] = useState(flows[0].id);
   const [memberId, setMember] = useState(members[0].id);
   const [cadence, setCadence] = useState(cadences[0]);
@@ -61,7 +68,7 @@ function FlowRequest({ mob, members, names, flows, capture }) {
     /^([01]\d|2[0-3]):[0-5]\d$/.test(time);
   return <details className="deployment-use-job-help deployment-use-schedule">
     <summary>Schedule a recurring workflow</summary>
-    <p className="deployment-use-help">Prepare a request for a member with scheduling tools. Copying creates no schedule. Send it in Console for the scheduler to check.</p>
+    <p className="deployment-use-help">Choose a workflow, a member with scheduling tools and a time. You’ll review the request before sending it in Console.</p>
     <div className="deployment-use-schedule-options">
       <label>Workflow<select value={flow.id} onChange={event => setFlow(event.target.value)}>
         {flows.map(item => <option key={item.id} value={item.id}>{item.name} ({item.id})</option>)}
@@ -82,13 +89,21 @@ function FlowRequest({ mob, members, names, flows, capture }) {
       </select></label>
     </div>
     {valid && <ReviewRequest key={JSON.stringify([flow.id, member.id, cadence, time, zone])}
-      mob={mob} flow={flow.id} member={member} timing={`${cadence} at ${time} (${zone})`} capture={capture} />}
+      mob={mob} flow={flow.id} member={member} cadence={cadence} time={time} zone={zone}
+      consoleUrl={consoleUrl} capture={capture} />}
   </details>;
 }
 
-function ReviewRequest({ mob, flow, member, timing, capture }) {
+function ReviewRequest({ mob, flow, member, cadence, time, zone, consoleUrl, capture }) {
   const [confirmed, setConfirmed] = useState(false);
   const [status, setStatus] = useState("");
+  const timing = `${cadence} at ${time} (${zone})`;
+  const draftUrl = consoleUrl + "#meerkat-schedule=" + encodeURIComponent(JSON.stringify({
+    version: 1, mob, member: member.id, flow, cadence, time, zone,
+  }));
+  function guardReview(event) {
+    if (!capture()) event.preventDefault();
+  }
   const request = `As ${member.id}, schedule the installed flow ${flow} in mob ${mob}. ${timing}, starting with the next occurrence. ` +
     "Skip overlaps, catch up only within five minutes and mark a missing target as misfired. " +
     "Check the flow and ask me for any missing inputs before scheduling. Keep existing approval requirements. " +
@@ -110,6 +125,9 @@ function ReviewRequest({ mob, flow, member, timing, capture }) {
       <span>I confirm this timing for <strong>{flow}</strong>. {timing}. Skip overlapping runs and catch up only within five minutes. Mark a missing workflow as missed. Each run may incur model costs.</span>
     </label>
     {confirmed && <>
+      <a className="setup-action primary" href={draftUrl} target="_blank" rel="noopener noreferrer"
+        onClick={guardReview} onAuxClick={guardReview} onContextMenu={guardReview}>Review in Console</a>
+      <p className="deployment-use-help">Review the request for <strong>{member.name}</strong> in a new tab. If asked to sign in, do so and reopen this link. Choose <strong>Edit in chat</strong> to open an unsent draft, then choose Send in Console when ready. Check the saved schedule and the first result separately.</p>
       <label className="deployment-use-field">Request for {member.name} ({member.id})
         <textarea readOnly rows={6} value={request} onFocus={event => event.target.select()} />
       </label>
@@ -118,7 +136,7 @@ function ReviewRequest({ mob, flow, member, timing, capture }) {
           {status === "copying" ? "Copying…" : "Copy schedule request"}</button>
         {status && status !== "copying" && <span role="status">{status === "copied" ? "Request copied." : "Select the request and copy it manually."}</span>}
       </div>
-      <p className="deployment-use-help">Open Console above, sign in if asked and select <strong>{member.name}</strong> (<code>{member.id}</code>). Paste, review and send. Check the saved schedule and the first result separately.</p>
+      <p className="deployment-use-help">If your Console doesn’t open the draft, copy the request and select <strong>{member.name}</strong> (<code>{member.id}</code>) in Console. Paste, review and send.</p>
     </>}
   </>;
 }

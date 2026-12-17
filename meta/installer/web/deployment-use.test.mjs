@@ -1910,8 +1910,21 @@ test("installed team prepares a confirmed workflow request without sending, pers
     await changeScheduleField(details.querySelector("input[type=time]"), "08:35");
     const confirm = () => details.querySelector("input[type=checkbox]");
     const copy = () => namedButton(document, "Copy schedule request");
+    const review = () => details.querySelector("a[href]");
     assert.ok(copy() === undefined);
+    assert.ok(review() === null);
     await act(async () => confirm().click());
+    assert.equal(review().textContent, "Review in Console");
+    assert.ok(review().classList.contains("primary"));
+    assert.equal(review().target, "_blank");
+    assert.equal(review().rel, "noopener noreferrer");
+    assert.match(details.textContent, /unsent draft.*choose Send in Console/);
+    const draft = { version: 1, mob: "daily-studio", member: "producer:maya", flow: "playtest",
+      cadence: "Every day", time: "08:35", zone: "UTC" };
+    assert.equal(review().getAttribute("href"), installed.console_url + "#meerkat-schedule=" +
+      encodeURIComponent(JSON.stringify(draft)));
+    assert.doesNotMatch(decodeURIComponent(review().href), /Private|approval|Check the daily game|Maya|task|token/);
+    assert.deepEqual(copied, []);
     await act(async () => copy().click());
     const request = details.querySelector("textarea").value;
     assert.deepEqual(copied, [request]);
@@ -1923,13 +1936,17 @@ test("installed team prepares a confirmed workflow request without sending, pers
     await changeScheduleField(repeat, "Monday to Friday");
     assert.equal(confirm().checked, false);
     assert.ok(copy() === undefined);
+    assert.ok(review() === null);
     await act(async () => confirm().click());
+    assert.equal(review().href, installed.console_url + "#meerkat-schedule=" +
+      encodeURIComponent(JSON.stringify({ ...draft, cadence: "Monday to Friday" })));
     window.navigator.clipboard = undefined;
     await act(async () => copy().click());
     assert.match(details.textContent, /copy it manually/);
     assert.match(details.querySelector("textarea").value, /Monday to Friday/);
     await changeScheduleField(flow, "briefing");
     assert.equal(confirm().checked, false);
+    assert.ok(review() === null);
     for (const flags of [
       { blocked: true }, { commandUnconfirmed: true }, { receipt: { ...studioReceipt, current: false } },
       { receipt: { ...studioReceipt, source_verified: false } }, { receipt: { ...studioReceipt, source_digest: archive } },
@@ -1990,9 +2007,75 @@ test("the studio can keep Stockholm time while its operator travels and changing
     await changeScheduleField(zone, "Europe/Stockholm");
     await act(async () => details.querySelector("input[type=checkbox]").click());
     assert.match(details.querySelector("textarea").value, /Every day at 09:00 \(Europe\/Stockholm\)/);
+    assert.match(details.querySelector("a[href]").hash, /Europe%2FStockholm/);
     await changeScheduleField(zone, "UTC");
     assert.equal(details.querySelector("input[type=checkbox]").checked, false);
     assert.ok(details.querySelector("textarea") === null);
+    assert.ok(details.querySelector("a[href]") === null);
   }, studioMetadata, null, { nativeTeam: true, expectDisclosure: false,
     props: { state: studio, receipt: studioReceipt, build: null } });
+});
+
+test("Console schedule review checks the current Guide again on activation and leaves Forge unchanged", async () => {
+  let selected = true;
+  const selectionScope = { token: () => "studio", capture: () => () => selected };
+  await mountedInstalledReport(null, async ({ document, window, calls, admissions }) => {
+    const initialCalls = structuredClone(calls);
+    const storage = () => JSON.stringify([window.sessionStorage, window.localStorage]);
+    const initialStorage = storage();
+    const details = document.querySelector(".deployment-use-schedule");
+    details.open = true;
+    await changeScheduleField(details.querySelector("input[type=time]"), "10:25");
+    await act(async () => details.querySelector("input[type=checkbox]").click());
+    const review = details.querySelector("a[href]");
+    const click = () => new window.MouseEvent("click", { bubbles: true, cancelable: true });
+    let allowed;
+    document.addEventListener("click", event => {
+      allowed = !event.defaultPrevented;
+      event.preventDefault(); // Observe the browser handoff without navigating in this test.
+    }, { once: true });
+    await act(async () => review.dispatchEvent(click()));
+    assert.equal(allowed, true);
+
+    // Lose selection after the outer capture guard and before the link's own handler.
+    review.addEventListener("click", () => { selected = false; }, { once: true });
+    const stale = click();
+    await act(async () => review.dispatchEvent(stale));
+    assert.equal(stale.defaultPrevented, true);
+    const middle = new window.MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 });
+    await act(async () => review.dispatchEvent(middle));
+    assert.equal(middle.defaultPrevented, true);
+    assert.equal(storage(), initialStorage);
+    assert.deepEqual(calls, initialCalls);
+    assert.deepEqual(admissions, []);
+  }, studioMetadata, null, { nativeTeam: true, expectDisclosure: false,
+    props: { state: studio, receipt: studioReceipt, build: null, selectionScope } });
+});
+
+test("only the exact verified loopback Console URL can receive a schedule draft", async () => {
+  let observed = installed.console_url;
+  await mountedInstalledReport(null, async ({ document, rerender }) => {
+    async function select(consoleUrl, verified = consoleUrl) {
+      observed = verified;
+      await rerender(null, { receipt: { ...studioReceipt, console_url: consoleUrl } });
+      return document.querySelector(".deployment-use-schedule");
+    }
+    for (const port of [1024, 65535]) {
+      const url = "http://127.0.0.1:" + port + "/console";
+      const details = await select(url);
+      details.open = true;
+      await changeScheduleField(details.querySelector("input[type=time]"), "18:00");
+      await act(async () => details.querySelector("input[type=checkbox]").click());
+      assert.ok(details.querySelector("a[href]").href.startsWith(url + "#meerkat-schedule="));
+    }
+    for (const url of ["http://127.0.0.1/console", "http://127.0.0.1:1023/console",
+      "http://127.0.0.1:65536/console", "https://127.0.0.1:8812/console", "http://example.invalid:8812/console",
+      "http://user:pass@127.0.0.1:8812/console", installed.console_url + "/", installed.console_url + "?",
+      installed.console_url + "#", installed.console_url + "?token=fixture", installed.console_url + "#draft"]) {
+      assert.ok(await select(url) === null, url);
+    }
+    assert.ok(await select("http://127.1:8812/console", installed.console_url) === null);
+    assert.ok(await select(installed.console_url, "http://127.0.0.1:8999/console") === null);
+  }, studioMetadata, () => ({ ok: true, json: async () => ({ ...studioMetadata, console_url: observed }) }),
+  { nativeTeam: true, expectDisclosure: false, props: { state: studio, receipt: studioReceipt, build: null } });
 });

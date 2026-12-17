@@ -55,7 +55,7 @@ pub(super) fn open_policy(path: &Path) -> Result<File, FileError> {
         .ok_or(FileError::Denied)?;
     dir.read(name).map_err(|err| {
         if err == FileError::NotFound {
-            FileError::Denied
+            FileError::Unsupported
         } else {
             err
         }
@@ -123,6 +123,11 @@ impl Directory {
         Ok(dir)
     }
 
+    pub(super) fn sync(&self) -> Result<(), FileError> {
+        // The pinned read-only handle cannot flush directories.
+        Ok(())
+    }
+
     pub(super) fn same(&self, other: &Self) -> Result<bool, FileError> {
         Ok(self.id == other.id)
     }
@@ -149,15 +154,15 @@ impl Directory {
         Ok(open(&self.path.join(leaf(name)?), false)?.0)
     }
 
-    pub(super) fn stage<'a>(
-        &'a self,
-        input: &'a str,
-        name: &'a str,
-    ) -> Result<Stage<'a>, FileError> {
+    pub(super) fn stage(
+        self: &std::sync::Arc<Self>,
+        input: &str,
+        name: &str,
+    ) -> Result<Stage, FileError> {
         Ok(Stage {
-            root: self,
-            input: leaf(input)?,
-            name: leaf(name)?,
+            root: std::sync::Arc::clone(self),
+            input: leaf(input)?.to_owned(),
+            name: leaf(name)?.to_owned(),
             // Permit the no-clobber move, but no readers or writers of
             // the unfinished file, including through a second file name.
             file: tempfile::Builder::new()
@@ -174,14 +179,14 @@ impl Directory {
     }
 }
 
-pub(super) struct Stage<'a> {
-    root: &'a Directory,
-    input: &'a str,
-    name: &'a str,
+pub(super) struct Stage {
+    root: std::sync::Arc<Directory>,
+    input: String,
+    name: String,
     file: NamedTempFile,
 }
 
-impl Stage<'_> {
+impl Stage {
     pub(super) fn writer(&mut self) -> &mut File {
         self.file.as_file_mut()
     }
@@ -197,11 +202,11 @@ impl Stage<'_> {
         // Reserve both directories exclusively. An interrupted publication
         // can leave empty directories, never a partially written input.
         let checkout = self.root.create(target)?;
-        let input = checkout.create(self.input)?;
+        let input = checkout.create(&self.input)?;
         let id = inspect(self.file.as_file(), false)?;
         let file = self
             .file
-            .persist_noclobber(input.path.join(self.name))
+            .persist_noclobber(input.path.join(&self.name))
             .map_err(|_| FileError::Unavailable)?;
         let mut permissions = file
             .metadata()
@@ -211,7 +216,7 @@ impl Stage<'_> {
         file.set_permissions(permissions)
             .map_err(|_| FileError::Unavailable)?;
         drop(file);
-        if inspect(&input.read(self.name)?, false)? != id {
+        if inspect(&input.read(&self.name)?, false)? != id {
             return Err(FileError::Conflict);
         }
         Ok(())

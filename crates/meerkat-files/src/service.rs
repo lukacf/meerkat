@@ -142,7 +142,15 @@ impl FileService {
         let visibility = self.visible_rights(actor, &record)?;
         let manage = actor == &record.owner;
         let mut result = Self::view(record, visibility, manage);
-        if manage {
+        // A private return to the input owner must be traceable to the
+        // order it answers. Ordinary readers cannot inspect work links.
+        let returned_to_source = match result.sources.as_slice() {
+            [source] if !manage && result.rights.contains(&FileRight::Deliver) => {
+                &self.store.stat(source, now_ms()?)?.owner == actor
+            }
+            _ => false,
+        };
+        if manage || returned_to_source {
             result.work_order_id = self.store.result_order_id(&result.file, now_ms()?)?;
         }
         Ok(result)

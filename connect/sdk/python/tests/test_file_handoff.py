@@ -32,6 +32,8 @@ class Routing(FileClient):
         self.allowed = True
         self.sources = [INPUT]
         self.order_id = "order"
+        self.owner = replace(MEMBER, id="specialist")
+        self.rights = ["read", "deliver"]
 
     def authorize(self, target, request):
         if not self.allowed or request.policy_id != "policy":
@@ -50,6 +52,8 @@ class Routing(FileClient):
                 **self.host.files.version,
                 "file": body["file"],
                 "work_order_id": self.order_id,
+                "rights": self.rights,
+                "owner": self.owner.to_dict(),
                 "sources": [pin.to_dict() for pin in self.sources],
             }
         assert route in ("send", "share")
@@ -269,3 +273,29 @@ async def test_authority_rechecked_between_grant_and_send(routed, monkeypatch):
     with pytest.raises(PermissionError):
         await routed.handoff().recover(routed.host.target)
     assert routed.calls == ["member", "share"]
+
+
+async def test_direct_result_reply_needs_the_original_member_single_source_and_release(routed):
+    target = routed.host.target
+    await routed.handoff().dispatch(target, **POLICY)
+    routed.order_id = None
+    routed.owner = MEMBER
+    reply = await routed.handoff().reply(target, file=OUTPUT)
+    assert reply.file == OUTPUT and reply.thread_id == "thread"
+    routed.host.reopen()
+    assert await routed.handoff().reply(target, file=OUTPUT) == reply
+    for changed in (
+        {"owner": replace(MEMBER, id="another")},
+        {"owner": replace(MEMBER, trust_domain_id="another")},
+        {"sources": []},
+        {"sources": [replace(INPUT, revision=2)]},
+        {"sources": [INPUT, replace(INPUT, artifact_id="other")]},
+        {"order_id": "hidden-work"},
+        {"rights": ["read"]},
+        {"rights": ["deliver"]},
+    ):
+        with pytest.MonkeyPatch.context() as patch:
+            for field, value in changed.items():
+                patch.setattr(routed, field, value)
+            with pytest.raises(PermissionError):
+                await routed.handoff().reply(target, file=OUTPUT)

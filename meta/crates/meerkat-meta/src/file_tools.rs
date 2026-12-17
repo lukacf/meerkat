@@ -3,8 +3,9 @@
 //! the one explicit bounded range read a model can request.
 //!
 //! A member, even one with an accepted order, never supplies a principal.
-//! Every dispatch resolves this session again. Work-scoped calls execute
-//! inside the order owner's current-holder check.
+//! Every dispatch resolves this session again. Work-scoped calls need a
+//! current-holder check at each access. Workspace transfers revisit the
+//! graph between chunks and keep local I/O outside its custody.
 
 mod read;
 
@@ -246,8 +247,9 @@ impl Action {
                 project(reply, list.then_some(caller))
             }
             Self::Read(read) => read.execute(service, caller, work),
-            Self::Checkout(input) => input.execute(service, caller, work, host),
-            Self::Register(input) => input.execute(service, caller, work, host),
+            Self::Checkout(input) if work.is_none() => input.execute(service, caller, host),
+            Self::Register(input) if work.is_none() => input.execute(service, caller, host),
+            Self::Checkout(_) | Self::Register(_) => Err(FileError::Denied),
             Self::Return(input) => {
                 if work.is_some() {
                     return Err(FileError::InvalidRequest);
@@ -305,6 +307,13 @@ pub(crate) struct Backend {
 }
 
 impl Backend {
+    async fn workspace_service(host: &Arc<FileHost>) -> Result<Arc<FileService>, FileHostError> {
+        let host = Arc::clone(host);
+        tokio::task::spawn_blocking(move || host.service())
+            .await
+            .map_err(|_| FileHostError::Unavailable)?
+    }
+
     fn member_graph(&self, actor: WorkActor) -> Result<WorkGraphService, FileHostError> {
         let scoped = meerkat_mob::mob_scoped_workgraph_service(
             self.graph.as_ref().ok_or(FileHostError::Unavailable)?,
@@ -378,6 +387,23 @@ impl Backend {
         let action = request.resolve(recipient)?;
         if let Some(id) = order {
             let graph = self.member_graph(actor)?;
+            // Keep cancellation with the async transfer. Only short visits
+            // to the graph may access the store under a current work lease.
+            match action {
+                Action::Checkout(input) => {
+                    let service = Self::workspace_service(&host).await?;
+                    return input
+                        .execute_for_work(service, caller, host, graph, id, custody)
+                        .await;
+                }
+                Action::Register(input) => {
+                    let service = Self::workspace_service(&host).await?;
+                    return input
+                        .execute_for_work(service, caller, host, graph, id, custody)
+                        .await;
+                }
+                _ => {}
+            }
             let workspace = Arc::clone(&host);
             return host
                 .with_file_work(&graph, &id, move |service, work| {
@@ -524,10 +550,15 @@ impl FileTools {
 }
 
 fn failure(call: ToolCallView<'_>, error: FileError) -> ToolDispatchOutcome {
-    let message = if call.name == "file_read" && error == FileError::InvalidRequest {
-        "Check the range and encoding. UTF-8 requires complete characters. Use base64 for arbitrary bytes.".to_owned()
-    } else {
-        error.to_string()
+    let message = match (call.name, &error) {
+        ("file_read", FileError::InvalidRequest) =>
+            "Check the range and encoding. UTF-8 requires complete characters. Use base64 for arbitrary bytes.".to_owned(),
+        // The workspace adapter returns this only after resolving access
+        // to the requested file. Keep hidden files and refusals opaque.
+        #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+        ("file_checkout" | "file_register_result", FileError::Unsupported) =>
+            "This agent needs a private workspace. Ask the host operator to map one for the caller from file_list in file-workspaces.json. For small reads, use file_read with utf8 or base64 and up to 8192 bytes. Keep large files by reference.".to_owned(),
+        _ => error.to_string(),
     };
     let result = json!({"code":error.code(),"message":message});
     ToolResult::new(call.id.into(), result.to_string(), true).into()

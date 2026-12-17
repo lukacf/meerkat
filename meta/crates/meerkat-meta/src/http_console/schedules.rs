@@ -212,6 +212,12 @@ async fn answer(
     call: &ScheduleCall<'_>,
     schedules: &AttachedConsoleSchedules,
 ) -> Result<Value, JsonRpcError> {
+    // Do not queue a caption stripped of its required attachments.
+    if matches!(method, "meta/schedule/create" | "meta/schedule/update")
+        && super::misplaced_files(call.params)
+    {
+        return Err(invalid(super::FILES_REQUIRE_AUTHENTICATED_SEND));
+    }
     // A schedule defines a later send, and a later send carries no urgent
     // notice: a schedule that names one is refused, never defined and sent
     // later as ordinary work.

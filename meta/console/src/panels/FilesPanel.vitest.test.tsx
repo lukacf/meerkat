@@ -89,18 +89,51 @@ describe("Files", () => {
       slice: (start: number, end: number) => ({ arrayBuffer: async () => new Uint8Array([97, 98, 99]).slice(start, end).buffer }) };
     fireEvent.change(screen.getByLabelText("Choose file"), { target: { files: [input] } });
     fireEvent.change(screen.getByLabelText("Expires at (optional, local time)"), { target: { value: "2098-02-02T10:00" } });
+    const committed = { ...item, filename: input.name, file: { ...item.file, revision: 4 } };
+    routes.finalize = () => {
+      routes.stat = () => json(committed);
+      routes.list = () => json({ files: [committed] });
+      return json(committed);
+    };
     fireEvent.submit(screen.getByLabelText("Choose file").closest("form")!);
     await screen.findByText("Upload complete.");
+    routes.usage = () => json({ code: "unavailable" }, 503);
+    fireEvent.click(screen.getByText("All files"));
+    await screen.findByText("Storage usage · UNREADABLE");
+    expect(screen.getByText("new.bin")).toBeTruthy();
+    expect(screen.getByText("v4")).toBeTruthy();
+    expect(screen.queryByText("0 B")).toBeNull();
+    expect(calls.filter(c => c.route === "finalize")).toHaveLength(1);
     expect(calls.find(c => c.route === "begin")?.body).toMatchObject({
       expected_head: item.file, filename: "new.bin", expires_at_ms: new Date("2098-02-02T10:00").getTime(),
     });
   });
 
+  it("preserves an authorized list when storage cannot be measured", async () => {
+    routes.usage = () => json({ logical_bytes: -1 });
+    render(<FilesPanel {...args} />);
+    await screen.findByText("Storage usage · UNREADABLE");
+    expect(screen.getByText("report.bin")).toBeTruthy();
+    expect(screen.queryByText("0 B")).toBeNull();
+  });
+
+  it.each([[403, "denied"], [409, "caller_changed"], [410, "expired"]] as const)(
+    "clears the list if usage reports %s %s", async (status, code) => {
+      render(<FilesPanel {...args} />);
+      await screen.findByText("report.bin");
+      routes.usage = () => json({ code }, status);
+      fireEvent.click(screen.getByText("Refresh"));
+      await screen.findByRole("alert");
+      expect(screen.queryByText("report.bin")).toBeNull();
+      expect(screen.queryByText(/UNREADABLE/)).toBeNull();
+    },
+  );
+
   it("reads only one page, reports unknown storage separately, then pins the selected revision", async () => {
     routes.list = ({ after }) => json({ files: [item], next_cursor: after ? null : item.file });
     render(<FilesPanel {...args} />);
     expect(await screen.findByText("1 KiB")).toBeTruthy();
-    expect(screen.getByText("Unavailable")).toBeTruthy();
+    expect(screen.getByText("Unmeasured")).toBeTruthy();
     fireEvent.click(screen.getByText("Next page"));
     fireEvent.click(await screen.findByRole("button", { name: /report.bin/ }));
     await screen.findByText(JSON.stringify(item.file));

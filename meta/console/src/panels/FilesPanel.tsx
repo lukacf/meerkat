@@ -19,7 +19,7 @@ type Transfer = Progress & { label: string };
 type Picker = (options: { suggestedName: string }) => Promise<FileSystemFileHandle>;
 
 function size(bytes: number | null) {
-  if (bytes == null) return "Unavailable";
+  if (bytes == null) return "Unmeasured";
   let value = bytes;
   for (const unit of ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]) {
     if (value < 1024 || unit === "PiB") return `${value.toLocaleString(undefined, { maximumFractionDigits: 1 })} ${unit}`;
@@ -28,6 +28,7 @@ function size(bytes: number | null) {
 }
 
 function Storage({ usage }: { usage: FileUsage }) {
+  if (usage === "unreadable") return <p role="status">Storage usage · UNREADABLE</p>;
   return (
     <dl className="files-storage" aria-label="Storage usage">
       <div><dt>Logical</dt><dd>{size(usage.logical_bytes)}</dd></div>

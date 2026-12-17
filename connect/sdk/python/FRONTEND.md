@@ -706,6 +706,10 @@ reply = await handoff.reply(target, file=result_file, order_id=order_id, caption
 status = await file_egress.send(reply)
 ```
 
+For a direct result without a work order, omit `order_id`. The intended
+agent must own the result and its only source must be the exact single
+input revision. The sender needs current read and delivery rights.
+
 The sender installation, recipient, conversation and thread come from
 the admitted event. One reply key survives restart. FileEgress checks
 authority at delivery and preserves unknown outcomes for reconciliation.

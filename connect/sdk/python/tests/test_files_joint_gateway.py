@@ -55,6 +55,7 @@ from meta.sdk.python.tests.test_console_mcp_real_gateway import (
 )
 from meta.sdk.python.tests.test_work_orders_real_gateway import (
     _config_toml,
+    _is_the_refusal,
     _mob_toml,
     _SteppingModel,
     _the_member_calls,
@@ -495,9 +496,9 @@ async def checkout(root, handle, model, pin, order, binary):
     }
 
 
-@pytest.mark.parametrize("mode", ["binary", "unknown", "statement", "revoke"])
+@pytest.mark.parametrize("mode", ["binary", "unknown", "audience", "statement", "revoke"])
 async def test_shared_files_across_gateway_restarts(tmp_path, transport_factory, mode):
-    binary = mode in {"binary", "unknown"}
+    binary = mode in {"binary", "unknown", "audience"}
     expires = int(time.time() * 1000) + 600_000
     out = tmp_path / "deliveries"
     ProactiveEgress.migrate_format(
@@ -505,12 +506,13 @@ async def test_shared_files_across_gateway_restarts(tmp_path, transport_factory,
     )
     slack = Slack()
     slack.loss = mode == "unknown"
+    audience = {"U1"}
 
     def reopen(*, crash=False):
         return gateway(tmp_path, model, transport_factory, crash=crash)
 
     async def authorize(candidate):
-        if candidate != reply:
+        if candidate != reply or audience != {candidate.recipient}:
             return EgressAuthorizationRefusal("audience_denied")
         return None if held else FileAccess(files)
 
@@ -550,6 +552,10 @@ async def test_shared_files_across_gateway_restarts(tmp_path, transport_factory,
                 file=pin.to_dict(),
                 work_order_id=order,
             )
+            unrelated = await _the_member_calls(
+                handle, model, "unrelated", "no-order", "workgraph_order_get", {"order_id": order}
+            )
+            _is_the_refusal(unrelated, "order_not_found", order_id=order)
             assert version["file"] == pin.to_dict()
             assert version["rights"] == (["read"] if binary else ["read", "derive"])
             assert not version["can_create_version"] and not version["can_manage_grants"]
@@ -627,7 +633,8 @@ async def test_shared_files_across_gateway_restarts(tmp_path, transport_factory,
                         expires_at_ms=expires - 60_000,
                     )
                     assert (await files.stat(pin)).derived == (output,)
-                    assert (await files.stat(output)).sources == (pin,)
+                    returned = await files.stat(output)
+                    assert returned.sources == (pin,) and returned.work_order_id == order
                 await inaccessible(stranger, output)
                 transfer = handoff(tmp_path, files, target, pin, order=order, output=output)
                 reply = await transfer.reply(
@@ -659,6 +666,12 @@ async def test_shared_files_across_gateway_restarts(tmp_path, transport_factory,
                     {"file": pin.to_dict(), "work_order_id": order},
                 )
                 assert json.loads(denied)["code"] in ("denied", "not_found")
+                prior = await invoke(
+                    handle, model, "finance", "past", "workgraph_order_get", order_id=order
+                )
+                assert prior["order"]["files_unavailable"]
+                assert pin.artifact_id not in json.dumps(prior)
+                assert output.artifact_id not in json.dumps(prior)
                 for member in ("finance", "unrelated"):
                     page = await invoke(handle, model, member, f"list-{member}", "file_list")
                     assert page["files"] == []
@@ -667,6 +680,9 @@ async def test_shared_files_across_gateway_restarts(tmp_path, transport_factory,
                     await files.revoke(pin, grant.grant_id)
                     await inaccessible(files, output)
                     assert (await files.stat(pin)).derived == ()
+                elif mode == "audience":
+                    # The same destination has become a group while the send waited.
+                    audience.add("U2")
                 held = False
                 await egress().outbox.recover_pending(previous_dispatches_quiesced=True)
                 receipt = await egress().send(reply)
@@ -674,7 +690,7 @@ async def test_shared_files_across_gateway_restarts(tmp_path, transport_factory,
                 assert await egress().send(reply) == receipt
                 with pytest.raises(ValueError, match="logical-key reuse"):
                     await egress().send(replace(reply, recipient="U2"))
-                if mode == "revoke":
+                if mode in {"revoke", "audience"}:
                     assert receipt.delivery_state == "refused"
                     assert not slack.admissions and not slack.publications
                 else:

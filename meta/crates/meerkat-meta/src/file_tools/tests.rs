@@ -279,9 +279,13 @@ fn upload(service: &FileService, owner: &PrincipalRef, bytes: &[u8]) -> Value {
     let upload: Value = serde_json::to_value(upload).expect("receipt");
     let id = upload["upload_id"].as_str().expect("upload id");
     let attempt = upload["attempt"].as_u64().expect("attempt");
-    service
-        .append(owner, id, attempt, 0, bytes)
-        .expect("append");
+    let mut offset = 0;
+    for chunk in bytes.chunks(meerkat_files::MAX_CHUNK_BYTES) {
+        service
+            .append(owner, id, attempt, offset, chunk)
+            .expect("append");
+        offset += chunk.len() as u64;
+    }
     let committed = service
         .command(
             owner,
@@ -469,9 +473,33 @@ fn incremental_utf8_defers_a_split_character_without_dropping_or_replacing_bytes
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn map_workspace(dir: &std::path::Path, caller: &Value) -> tempfile::TempDir {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let workspace = tempfile::tempdir().expect("private root");
+    fs::set_permissions(workspace.path(), fs::Permissions::from_mode(0o700)).expect("mode");
+    let binding = dir.join("file-workspaces.json");
+    let root = workspace.path().canonicalize().expect("canonical root");
+    let config = json!([{"principal":caller,"host_root":root}]);
+    fs::write(&binding, config.to_string()).expect("map workspace");
+    fs::set_permissions(&binding, fs::Permissions::from_mode(0o600)).expect("private binding");
+    workspace
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn remove_workspace(workspace: tempfile::TempDir, input: &std::path::Path) {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    fs::set_permissions(
+        input.parent().expect("input directory"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .expect("permit cleanup");
+    workspace.close().expect("remove workspace");
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn workspace_registration_and_source_return_require_separate_authorization() {
-    use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+    use std::{fs, path::Path};
 
     let dir = tempfile::tempdir().expect("dir");
     let runtime = persistent_runtime(dir.path()).await;
@@ -500,17 +528,19 @@ async fn workspace_registration_and_source_return_require_separate_authorization
         .descriptor
         .peer_id;
     let share = json!({"file":file,"peer_id":peer,"rights":["read","derive","reshare","deliver"],"expires_at_ms":chrono::Utc::now().timestamp_millis()+600_000,"operation_id":uuid::Uuid::new_v4()});
-    let grant = dispatch(&tools, Some(&owner), "file_share", &share, false).await;
     let checkout = json!({"file":file,"operation_id":uuid::Uuid::new_v4()});
-    dispatch(&tools, Some(&analyst), "file_checkout", &checkout, true).await;
+    let hidden = dispatch(&tools, Some(&analyst), "file_checkout", &checkout, true).await;
+    assert_ne!(hidden["code"], "unsupported");
+    assert!(!hidden.to_string().contains("workspace"));
+    let grant = dispatch(&tools, Some(&owner), "file_share", &share, false).await;
+    let unmapped = dispatch(&tools, Some(&analyst), "file_checkout", &checkout, true).await;
+    assert_eq!(unmapped["code"], "unsupported");
+    let message = unmapped["message"].as_str().expect("workspace guidance");
+    assert!(message.contains("file-workspaces.json"));
+    assert!(message.contains("file_read"));
+    assert!(!message.contains("source.bin"));
     let worker = dispatch(&tools, Some(&analyst), "file_list", &json!({}), false).await;
-    let workspace = tempfile::tempdir().expect("private root");
-    fs::set_permissions(workspace.path(), fs::Permissions::from_mode(0o700)).expect("mode");
-    let binding = dir.path().join("file-workspaces.json");
-    let root = workspace.path().canonicalize().expect("canonical root");
-    let config = json!([{"principal":worker["caller"],"host_root":root}]);
-    fs::write(&binding, config.to_string()).expect("map workspace");
-    fs::set_permissions(&binding, fs::Permissions::from_mode(0o600)).expect("private binding");
+    let workspace = map_workspace(dir.path(), &worker["caller"]);
     let copied = dispatch(&tools, Some(&analyst), "file_checkout", &checkout, false).await;
     let input = Path::new(copied["path"].as_str().expect("input"));
     assert_eq!(fs::read(input).expect("copy"), b"hello\xffworld");
@@ -572,17 +602,22 @@ async fn workspace_registration_and_source_return_require_separate_authorization
         true,
     )
     .await;
-    fs::set_permissions(
-        input.parent().expect("input directory"),
-        fs::Permissions::from_mode(0o700),
-    )
-    .expect("permit cleanup");
-    workspace.close().expect("remove workspace");
+    remove_workspace(workspace, input);
     handle.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_work_read_needs_the_accepted_order_and_never_becomes_a_direct_grant() {
+    exercise_order(false).await;
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_delegated_workspace_transfer_round_trips_multiple_chunks_under_the_order() {
+    exercise_order(true).await;
+}
+
+async fn exercise_order(derive: bool) {
     use meerkat::{
         OfferWorkOrderRequest, ProposedWorkItem, WorkAdmissionKey, WorkOrderDesignation,
         WorkOrderFiles, WorkOrderInput, WorkOrderInputRequest, WorkOrderTerms, WorkOwnerKey,
@@ -598,14 +633,18 @@ async fn a_work_read_needs_the_accepted_order_and_never_becomes_a_direct_grant()
     let backend = host.file_tools.get().expect("installed");
     let (principal, initiator) = host.for_session(&handle, &sender).await.expect("caller");
     let (_, assignee) = host.for_session(&handle, &worker).await.expect("assignee");
-    let file = upload(&host.service().expect("files"), &principal, b"input");
+    let mut bytes = b"input".to_vec();
+    if derive {
+        bytes.resize(meerkat_files::MAX_CHUNK_BYTES + 17, b'x');
+    }
+    let file = upload(&host.service().expect("files"), &principal, &bytes);
     let party = WorkOwnerKey::mob_agent(handle.mob_id().as_str(), "reader").expect("key");
     let mut terms = WorkOrderFiles::new(
         vec![serde_json::from_value(file.clone()).expect("revision")],
         4_000_000_000_000,
         principal,
-        "Read five bytes",
-        false,
+        "Inspect the input",
+        derive,
     )
     .expect("terms");
     terms.grant_temporary = true;
@@ -625,8 +664,11 @@ async fn a_work_read_needs_the_accepted_order_and_never_becomes_a_direct_grant()
         .await
         .expect("offer");
     let id = offer.receipt().expect("committed").order_id.clone();
-    let read = json!({"file":file,"encoding":"utf8","work_order_id":id});
+    let read = json!({"file":file,"encoding":"utf8","length":5,"work_order_id":id});
     dispatch(&tools, Some(&worker), "file_read", &read, true).await;
+    let checkout = json!({"file":file,"work_order_id":id,"operation_id":uuid::Uuid::new_v4()});
+    let pending = dispatch(&tools, Some(&worker), "file_checkout", &checkout, true).await;
+    assert!(!pending.to_string().contains("workspace"));
     let graph = backend.member_graph(assignee).expect("worker graph");
     let before = graph.get_order(&id).await.expect("order");
     graph
@@ -648,6 +690,76 @@ async fn a_work_read_needs_the_accepted_order_and_never_becomes_a_direct_grant()
     )
     .await;
     assert_eq!(stat["work_order_id"], json!(id));
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    {
+        let unmapped = dispatch(&tools, Some(&worker), "file_checkout", &checkout, true).await;
+        assert_eq!(unmapped["code"], "unsupported");
+        assert!(unmapped.to_string().contains("file_read"));
+        let register = json!({
+            "file":file,"work_order_id":id,
+            "operation_id":uuid::Uuid::new_v4(),"checkout_id":checkout["operation_id"],
+            "filename":"result.txt","media_type":"text/plain"
+        });
+        if !derive {
+            let no_derive = dispatch(
+                &tools,
+                Some(&worker),
+                "file_register_result",
+                &register,
+                true,
+            )
+            .await;
+            assert_eq!(no_derive["code"], "denied");
+            assert!(!no_derive.to_string().contains("workspace"));
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if derive {
+            use std::{fs, path::Path};
+            let list = dispatch(&tools, Some(&worker), "file_list", &json!({}), false).await;
+            let workspace = map_workspace(dir.path(), &list["caller"]);
+            let copied = dispatch(&tools, Some(&worker), "file_checkout", &checkout, false).await;
+            let input = Path::new(copied["path"].as_str().expect("input"));
+            assert_eq!(fs::read(input).expect("copy"), bytes);
+            assert_eq!(copied["checkout_id"], register["checkout_id"]);
+            let output =
+                Path::new(copied["output_dir"].as_str().expect("output")).join("result.txt");
+            bytes.reverse();
+            fs::write(output, &bytes).expect("ordinary tool result");
+            let receipt = dispatch(
+                &tools,
+                Some(&worker),
+                "file_register_result",
+                &register,
+                false,
+            )
+            .await;
+            assert_eq!(receipt["order_id"], json!(id));
+            assert_eq!(receipt["operation_id"], register["operation_id"]);
+            assert_eq!(
+                dispatch(
+                    &tools,
+                    Some(&worker),
+                    "file_register_result",
+                    &register,
+                    false
+                )
+                .await,
+                receipt
+            );
+            let report = dispatch(
+                &tools,
+                Some(&sender),
+                "file_stat",
+                &json!({"file":receipt["file"]}),
+                false,
+            )
+            .await;
+            assert_eq!(report["sources"], json!([file]));
+            assert_eq!(report["size_bytes"], bytes.len());
+            assert_eq!(report["sha256"], format!("{:x}", Sha256::digest(&bytes)));
+            remove_workspace(workspace, input);
+        }
+    }
     dispatch(
         &tools,
         Some(&worker),

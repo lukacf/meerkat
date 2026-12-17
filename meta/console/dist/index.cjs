@@ -101555,6 +101555,18 @@ function filesClient(scope) {
   function post2(path2, body, schema, signal) {
     return request(path2, body, signal, async (response) => schema.parse(await response.json()));
   }
+  async function observeUsage(signal) {
+    try {
+      return await post2("usage", {}, usage, signal);
+    } catch (error48) {
+      signal.throwIfAborted();
+      if (error48 instanceof FileFailure && error48.httpStatus === 503 && (error48.kind == null || error48.kind === "unavailable")) return "unreadable";
+      if (error48 instanceof SyntaxError || error48 instanceof external_exports.ZodError) return "unreadable";
+      const transport = error48?.transportFailure;
+      if (transport === "timeout" || transport === "connection_failed" || transport === "invalid_response") return "unreadable";
+      throw error48;
+    }
+  }
   async function send(input, expected_head, progress, signal, expires_at_ms) {
     const { max_chunk_bytes, max_file_bytes } = await post2("limits", {}, limits, signal);
     if (input.size > max_file_bytes) throw new FileFailure("too_large");
@@ -101641,7 +101653,7 @@ function filesClient(scope) {
     list: (after, signal) => post2("list", { after, limit: 40 }, page, signal),
     stat: (file2, signal) => post2("stat", { file: file2 }, version2, signal),
     versions: (file2, after, signal) => post2("versions", { file: file2, after, limit: 20 }, page, signal),
-    usage: (signal) => post2("usage", {}, usage, signal),
+    usage: observeUsage,
     grants: (file2, signal) => post2("grants", { file: file2 }, external_exports.object({ grants: external_exports.array(grant) }), signal),
     share: (file2, terms, signal) => post2("share", { file: file2, ...terms, operation_id: crypto.randomUUID() }, grant, signal),
     revoke: (file2, grant_id, signal) => post2("revoke", { file: file2, grant_id }, external_exports.object({ revoked: external_exports.literal(true) }), signal),
@@ -101985,7 +101997,7 @@ function useFiles(api, view) {
 // src/panels/FilesPanel.tsx
 var import_jsx_runtime144 = require("react/jsx-runtime");
 function size(bytes) {
-  if (bytes == null) return "Unavailable";
+  if (bytes == null) return "Unmeasured";
   let value = bytes;
   for (const unit of ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]) {
     if (value < 1024 || unit === "PiB") return "".concat(value.toLocaleString(void 0, { maximumFractionDigits: 1 }), " ").concat(unit);
@@ -101993,6 +102005,7 @@ function size(bytes) {
   }
 }
 function Storage({ usage: usage2 }) {
+  if (usage2 === "unreadable") return /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("p", { role: "status", children: "Storage usage \xB7 UNREADABLE" });
   return /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("dl", { className: "files-storage", "aria-label": "Storage usage", children: [
     /* @__PURE__ */ (0, import_jsx_runtime144.jsxs)("div", { children: [
       /* @__PURE__ */ (0, import_jsx_runtime144.jsx)("dt", { children: "Logical" }),
@@ -123669,7 +123682,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "41c8e8855e24".trim() : "";
+  const named = true ? "018257f4dddf".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page2) {

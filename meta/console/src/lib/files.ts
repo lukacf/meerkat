@@ -64,7 +64,7 @@ const handoff = z.object({
 export type FileRevision = z.infer<typeof revision>;
 export type FileVersion = z.infer<typeof version>;
 export type FilePage = z.infer<typeof page>;
-export type FileUsage = z.infer<typeof usage>;
+export type FileUsage = z.infer<typeof usage> | "unreadable";
 export type FileGrant = z.infer<typeof grant>;
 export type Share = Pick<FileGrant, "grantee" | "rights" | "expires_at_ms">;
 export type FileScope = {
@@ -165,6 +165,22 @@ export function filesClient(scope: FileScope) {
     return request(path, body, signal, async response => schema.parse(await response.json()) as z.output<S>);
   }
 
+  // Accounting is advisory. Soften only failures of this measurement.
+  // A refusal, a changed caller, or an aborted read invalidates the view.
+  async function observeUsage(signal: AbortSignal): Promise<FileUsage> {
+    try {
+      return await post("usage", {}, usage, signal);
+    } catch (error) {
+      signal.throwIfAborted();
+      if (error instanceof FileFailure && error.httpStatus === 503 &&
+        (error.kind == null || error.kind === "unavailable")) return "unreadable";
+      if (error instanceof SyntaxError || error instanceof z.ZodError) return "unreadable";
+      const transport = (error as { transportFailure?: unknown })?.transportFailure;
+      if (transport === "timeout" || transport === "connection_failed" || transport === "invalid_response") return "unreadable";
+      throw error;
+    }
+  }
+
   async function send(
     input: File, expected_head: FileRevision | undefined, progress: Progress,
     signal: AbortSignal, expires_at_ms?: number,
@@ -257,7 +273,7 @@ export function filesClient(scope: FileScope) {
     stat: (file: FileRevision, signal: AbortSignal) => post("stat", { file }, version, signal),
     versions: (file: FileRevision, after: FileRevision | undefined, signal: AbortSignal) =>
       post("versions", { file, after, limit: 20 }, page, signal),
-    usage: (signal: AbortSignal) => post("usage", {}, usage, signal),
+    usage: observeUsage,
     grants: (file: FileRevision, signal: AbortSignal) =>
       post("grants", { file }, z.object({ grants: z.array(grant) }), signal),
     share: (file: FileRevision, terms: Share, signal: AbortSignal) =>

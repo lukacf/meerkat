@@ -123,7 +123,7 @@ impl Fixture {
             file: file.clone(),
             operation_id: id.to_owned(),
         }
-        .execute_at(&self.service, &self.actor, None, &self.policy)
+        .execute_at(&self.service, &self.actor, &self.policy)
     }
 
     fn register(
@@ -140,7 +140,7 @@ impl Fixture {
             filename: filename.into(),
             media_type: "application/octet-stream".into(),
         }
-        .execute_at(&self.service, &self.actor, None, &self.policy)
+        .execute_at(&self.service, &self.actor, &self.policy)
     }
 }
 
@@ -209,9 +209,9 @@ fn mapped_paths_keep_checked_bytes_out_of_tool_feedback_and_bind_retries() {
     f.bind(json!([]));
     assert_eq!(
         f.register(&file, &id, "edited.blend", &uuid()),
-        Err(FileError::Denied)
+        Err(FileError::Unsupported)
     );
-    assert_eq!(f.checkout(&file, &id), Err(FileError::Denied));
+    assert_eq!(f.checkout(&file, &id), Err(FileError::Unsupported));
 }
 
 #[test]
@@ -225,7 +225,7 @@ fn session_names_cannot_select_a_volume_and_overlap_is_refused() {
     )
     .unwrap();
     f.bind(json!([{"principal":replacement,"host_root":f.volume}]));
-    assert_eq!(f.checkout(&file, &uuid()), Err(FileError::Denied));
+    assert_eq!(f.checkout(&file, &uuid()), Err(FileError::Unsupported));
     f.bind(json!([{"principal":f.actor,"host_root":f.volume},{"principal":replacement,"host_root":f.volume}]));
     assert_eq!(f.checkout(&file, &uuid()), Err(FileError::Denied));
     f.bind(json!([{"principal":f.actor,"host_root":f.policy.parent()}]));
@@ -311,7 +311,7 @@ fn windows_rejects_ambiguous_names_and_checks_open_objects() {
 fn an_interrupted_or_conflicting_publication_leaves_no_partial_input() {
     use std::io::Write;
     let f = Fixture::new();
-    let root = unix::Directory::root(&f.volume).unwrap();
+    let root = std::sync::Arc::new(unix::Directory::root(&f.volume).unwrap());
     {
         let mut stage = root.stage("source", "input").unwrap();
         stage.writer().write_all(b"partial").unwrap();

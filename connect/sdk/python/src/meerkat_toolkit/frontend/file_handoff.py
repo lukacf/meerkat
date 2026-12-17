@@ -324,13 +324,26 @@ class FileHandoff:
         if await client.member(first.member) != first.expected_member:
             raise PermissionError("handoff member changed")
         version = await client.stat(file)
-        if file not in source.files and (
-            order_id is None
-            or version.work_order_id != order_id
-            or not version.sources
-            or not set(version.sources).issubset(source.files)
-        ):
-            raise PermissionError("reply is unrelated to the dispatched files")
+        if version.file != file or not {"read", "deliver"}.issubset(version.rights):
+            raise PermissionError("file reply needs current read and delivery rights")
+        if file not in source.files:
+            if order_id is None:
+                # A direct result has exactly one source and must have been
+                # registered by the same qualified recipient of this event.
+                related = (
+                    version.work_order_id is None
+                    and version.owner == first.expected_member
+                    and len(source.files) == 1
+                    and version.sources == source.files
+                )
+            else:
+                related = (
+                    version.work_order_id == order_id
+                    and bool(version.sources)
+                    and set(version.sources).issubset(source.files)
+                )
+            if not related:
+                raise PermissionError("reply is unrelated to the dispatched files")
         return FileReply(
             issuer_id=target.account_id,
             logical_key="file-answer:" + plan.send_id,

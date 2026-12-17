@@ -90,9 +90,12 @@ async fn as_member(runtime: &MobRuntime, name: &str) -> WorkGraphService {
 }
 
 fn upload(files: &FileService, actor: &PrincipalRef) -> FileRevision {
-    let bytes = b"opaque\0raw\xfe\xff";
+    upload_bytes(files, actor, b"opaque\0raw\xfe\xff")
+}
+
+fn upload_bytes(files: &FileService, actor: &PrincipalRef, bytes: &[u8]) -> FileRevision {
     let size_bytes = bytes.len() as u64;
-    let FileReply::Upload(upload) = files
+    let FileReply::Upload(mut upload) = files
         .command(
             actor,
             FileCommand::Begin {
@@ -108,9 +111,17 @@ fn upload(files: &FileService, actor: &PrincipalRef) -> FileRevision {
     else {
         panic!("upload expected")
     };
-    files
-        .append(actor, &upload.upload_id, upload.attempt, 0, bytes)
-        .expect("append");
+    for chunk in bytes.chunks(files.limits().max_chunk_bytes as usize) {
+        upload = files
+            .append(
+                actor,
+                &upload.upload_id,
+                upload.attempt,
+                upload.offset,
+                chunk,
+            )
+            .expect("append bounded chunk");
+    }
     let FileReply::Version(version) = files
         .command(
             actor,
@@ -489,20 +500,35 @@ async fn a_closed_assignment_requires_a_committed_report_and_ends_holder_access(
             .await
             .expect("accept");
         let host = runtime.file_host().expect("host");
-        let FileReply::WorkResult { file: report, .. } = host
+        let result = FileResultRequest {
+            file: inputs[0].clone(),
+            operation_id: operation.to_string(),
+            filename: "checked.bin".into(),
+            media_type: "application/octet-stream".into(),
+            size_bytes: OUTPUT.len() as u64,
+            sha256: format!("{:x}", Sha256::digest(OUTPUT)),
+        };
+        let pending = host
             .with_file_work(&finance, &id, move |service, work| {
-                let result = FileResultRequest {
-                    file: work.inputs[0].clone(),
-                    operation_id: operation.to_string(),
-                    filename: "checked.bin".into(),
-                    media_type: "application/octet-stream".into(),
-                    size_bytes: OUTPUT.len() as u64,
-                    sha256: format!("{:x}", Sha256::digest(OUTPUT)),
-                };
-                service.register_result(work.holder, Some(work), result, OUTPUT)
+                service.begin_result(work.holder, Some(work), result)
             })
             .await
-            .expect("register result")
+            .expect("start registration");
+        let staged = host
+            .with_file_work(&finance, &id, move |service, work| {
+                service.append_result(work.holder, Some(work), pending, OUTPUT)
+            })
+            .await
+            .expect("stage bounded output");
+        let verified = files
+            .verify_pending_result(staged)
+            .expect("verify outside WorkGraph");
+        let FileReply::WorkResult { file: report, .. } = host
+            .with_file_work(&finance, &id, move |service, work| {
+                service.publish_result(work.holder, Some(work), verified)
+            })
+            .await
+            .expect("publish registered result")
         else {
             panic!("registered result expected")
         };
@@ -583,5 +609,122 @@ async fn a_closed_assignment_requires_a_committed_report_and_ends_holder_access(
         .read_range(&initiator, &report, 0, view.size_bytes)
         .expect("report bytes");
     assert_eq!(bytes, OUTPUT);
+    runtime.handle().shutdown().await.expect("shutdown");
+}
+
+/// A stalled workspace writer may not keep the graph or either seat
+/// locked. Only the holder can cancel an already accepted assignment.
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn cancelling_accepted_work_while_checkout_is_stalled_stops_the_next_chunk() {
+    use meerkat::WorkOrderCloseOutcome;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().expect("dir");
+    let destination = tempfile::tempdir().expect("workspace");
+    let runtime = launch(dir.path()).await;
+    let initiator = seat(&runtime, "personal").await;
+    let holder = seat(&runtime, "finance").await;
+    let host = runtime.file_host().expect("host");
+    let workspace = destination.path().canonicalize().expect("private root");
+    let policy = serde_json::json!([{"principal":holder,"host_root":workspace}]);
+    std::fs::write(
+        host.workspace_policy(),
+        serde_json::to_vec(&policy).expect("policy"),
+    )
+    .expect("write host policy");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            host.workspace_policy(),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .expect("private policy");
+        std::fs::set_permissions(&workspace, std::fs::Permissions::from_mode(0o700))
+            .expect("private workspace");
+    }
+    let files = runtime.file_service().expect("files");
+    let bytes = vec![0xa5; files.limits().max_chunk_bytes as usize + 11];
+    let revision = upload_bytes(&files, &initiator, &bytes);
+    let personal = as_member(&runtime, "personal").await;
+    let finance = as_member(&runtime, "finance").await;
+    let key = |s: &str| WorkAdmissionKey::new(s).expect("key");
+    let offered = personal
+        .offer_order(
+            assignment(std::slice::from_ref(&revision), initiator, true, false),
+            key("slow-offer"),
+        )
+        .await
+        .expect("offer");
+    let id = offered.receipt().expect("order").order_id.clone();
+    let before = finance.get_order(&id).await.expect("offer read");
+    finance
+        .order_input(
+            WorkOrderInputRequest::new(id.clone(), before.version, WorkOrderInput::accept()),
+            key("slow-accept"),
+        )
+        .await
+        .expect("accept");
+
+    let (reached, first_chunk) = tokio::sync::oneshot::channel();
+    let (resume, stalled) = std::sync::mpsc::channel();
+    let checkout = crate::file_workspace::Checkout {
+        file: revision,
+        operation_id: uuid::Uuid::new_v4().to_string(),
+    };
+    let copy = tokio::spawn(checkout.execute_for_work_test(
+        files,
+        holder,
+        host.clone(),
+        finance.clone(),
+        id.clone(),
+        move || {
+            if reached.send(()).is_ok() {
+                let _ = stalled.recv_timeout(Duration::from_secs(60));
+            }
+        },
+    ));
+    // A timeout is a failure. The channel hand-off, not a sleep, puts the
+    // cancellation between the first and second authorized ranges.
+    let cancellation = tokio::time::timeout(Duration::from_secs(20), async {
+        first_chunk.await.expect("first chunk staged");
+        let held = finance.get_order(&id).await.expect("read during transfer");
+        finance
+            .order_input(
+                WorkOrderInputRequest::new(
+                    id.clone(),
+                    held.version,
+                    WorkOrderInput::close(WorkOrderCloseOutcome::Cancelled, vec![]),
+                ),
+                key("call-off"),
+            )
+            .await
+            .expect("cancel during transfer")
+    })
+    .await;
+    let _ = resume.send(());
+    let outcome = copy.await.expect("checkout task");
+    assert!(
+        cancellation
+            .expect("stalled writer held the graph lock")
+            .receipt()
+            .is_some()
+    );
+    assert!(matches!(outcome, Err(FileHostError::Denied)), "{outcome:?}");
+    assert!(
+        std::fs::read_dir(&workspace)
+            .expect("workspace")
+            .next()
+            .is_none(),
+        "the interrupted workspace must contain neither output nor partial bytes"
+    );
+    assert!(
+        host.with_file_work(&finance, &id, |service, work| {
+            service.read_range_for_work(work, &work.inputs[0], 0, 1)
+        })
+        .await
+        .is_err()
+    );
     runtime.handle().shutdown().await.expect("shutdown");
 }

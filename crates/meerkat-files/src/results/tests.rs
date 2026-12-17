@@ -804,3 +804,82 @@ fn revoking_scoped_access_stops_both_staging_and_publication_of_verified_bytes()
             .is_empty()
     );
 }
+
+#[test]
+fn only_explicit_return_exposes_the_work_link_to_the_source_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = open(&dir);
+    let original = principal("sender");
+    let personal = principal("personal");
+    let specialist = principal("specialist");
+    let input = source(&service, &original);
+    let expires = now_ms().unwrap() + 300_000;
+    let share = |actor: &PrincipalRef,
+                 file: &FileRevision,
+                 grantee: &PrincipalRef,
+                 rights: Vec<FileRight>| {
+        service
+            .command(
+                actor,
+                FileCommand::Share {
+                    file: file.clone(),
+                    grantee: grantee.clone(),
+                    rights,
+                    expires_at_ms: expires,
+                    operation_id: Uuid::new_v4().to_string(),
+                },
+            )
+            .unwrap()
+    };
+    let FileReply::Grant(parent) = share(
+        &original,
+        &input,
+        &personal,
+        vec![
+            FileRight::Read,
+            FileRight::Derive,
+            FileRight::Reshare,
+            FileRight::Deliver,
+        ],
+    ) else {
+        unreachable!()
+    };
+    let order = work(&personal, &specialist, &input);
+    let FileReply::WorkResult { file, .. } = service
+        .register_result(&specialist, Some(&order), request(&input), OUTPUT)
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        service.stat(&original, &file).unwrap_err(),
+        FileError::NotFound
+    );
+    share(&personal, &file, &original, vec![FileRight::Read]);
+    assert!(
+        service
+            .stat(&original, &file)
+            .unwrap()
+            .work_order_id
+            .is_none()
+    );
+    service
+        .return_to_source(&personal, &file, expires - 1, &Uuid::new_v4().to_string())
+        .unwrap();
+    let projection = service.stat(&original, &file).unwrap();
+    assert_eq!(projection.work_order_id.as_deref(), Some(order.order_id));
+    assert!(!projection.can_manage_grants);
+    service
+        .command(
+            &original,
+            FileCommand::Revoke {
+                file: input,
+                grant_id: parent.grant_id,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        service.stat(&original, &file).unwrap_err(),
+        FileError::NotFound
+    );
+}

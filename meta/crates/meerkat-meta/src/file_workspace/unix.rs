@@ -33,7 +33,7 @@ pub(super) fn open_policy(path: &Path) -> Result<File, FileError> {
     let file = regular(File::from(fs::open(path, READ, Mode::empty()).map_err(
         |err| {
             if err == Errno::NOENT {
-                FileError::Denied
+                FileError::Unsupported
             } else {
                 FileError::Unavailable
             }
@@ -93,6 +93,10 @@ impl Directory {
         Self::private(File::from(dir))
     }
 
+    pub(super) fn sync(&self) -> Result<(), FileError> {
+        self.0.sync_all().map_err(|_| FileError::Unavailable)
+    }
+
     pub(super) fn same(&self, other: &Self) -> Result<bool, FileError> {
         let left = self.0.metadata().map_err(|_| FileError::Unavailable)?;
         let right = other.0.metadata().map_err(|_| FileError::Unavailable)?;
@@ -119,11 +123,11 @@ impl Directory {
         ))
     }
 
-    pub(super) fn stage<'a>(
-        &'a self,
-        input: &'a str,
-        name: &'a str,
-    ) -> Result<Stage<'a>, FileError> {
+    pub(super) fn stage(
+        self: &std::sync::Arc<Self>,
+        input: &str,
+        name: &str,
+    ) -> Result<Stage, FileError> {
         let folder = format!(".staging-{}", uuid::Uuid::new_v4());
         fs::mkdirat(&self.0, folder.as_str(), Mode::RWXU).map_err(|_| FileError::Unavailable)?;
         let outer = self.child(&folder)?.ok_or(FileError::Unavailable)?;
@@ -150,11 +154,11 @@ impl Directory {
             let _ = fs::unlinkat(&self.0, folder.as_str(), AtFlags::REMOVEDIR);
         })?;
         Ok(Stage {
-            root: self,
+            root: std::sync::Arc::clone(self),
             outer,
-            input,
+            input: input.to_owned(),
             folder,
-            name,
+            name: name.to_owned(),
             dir,
             file,
             published: false,
@@ -162,18 +166,18 @@ impl Directory {
     }
 }
 
-pub(super) struct Stage<'a> {
-    root: &'a Directory,
+pub(super) struct Stage {
+    root: std::sync::Arc<Directory>,
     folder: String,
     outer: Directory,
-    input: &'a str,
-    name: &'a str,
+    input: String,
+    name: String,
     dir: Directory,
     file: File,
     published: bool,
 }
 
-impl Stage<'_> {
+impl Stage {
     pub(super) fn writer(&mut self) -> &mut File {
         &mut self.file
     }
@@ -203,16 +207,16 @@ impl Stage<'_> {
             }
         })?;
         self.published = true;
-        self.root.0.sync_all().map_err(|_| FileError::Unavailable)
+        Ok(())
     }
 }
 
-impl Drop for Stage<'_> {
+impl Drop for Stage {
     fn drop(&mut self) {
         if !self.published {
             let _ = fs::fchmod(&self.dir.0, Mode::RWXU);
-            let _ = fs::unlinkat(&self.dir.0, self.name, AtFlags::empty());
-            let _ = fs::unlinkat(&self.outer.0, self.input, AtFlags::REMOVEDIR);
+            let _ = fs::unlinkat(&self.dir.0, self.name.as_str(), AtFlags::empty());
+            let _ = fs::unlinkat(&self.outer.0, self.input.as_str(), AtFlags::REMOVEDIR);
             let _ = fs::unlinkat(&self.root.0, self.folder.as_str(), AtFlags::REMOVEDIR);
         }
     }

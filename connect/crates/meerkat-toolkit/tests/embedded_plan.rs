@@ -101,6 +101,12 @@ fn preflight_rejects_a_later_write_before_exposing_any_reads() {
         doc[bucket][0]["member"] = json!("writer:1");
         doc[bucket][0]["effect"] = json!("write");
         let plan = parse(&doc).unwrap();
+        let write = plan
+            .connector_needs()
+            .find(|row| row.member.as_str() == "writer:1")
+            .unwrap();
+        assert_eq!(write.effect, &toolkit_package::DeclaredEffect::Write);
+        assert_eq!(write.optional, bucket == "may_request");
         assert!(matches!(
             plan.requirements(),
             Err(PlanError::UnsupportedOperation)

@@ -23,7 +23,7 @@ def tree(*options: str) -> dict[str, set[str]]:
 
 
 def check() -> None:
-    for feature in ("embedded", "mcp-host", "meta-host", "default", "console"):
+    for feature in ("embedded", "mcp-host", "local-mcpb", "local-live", "connector-research", "meta-host", "default", "console"):
         options = [] if feature == "default" else ["--no-default-features"]
         if feature not in ("embedded", "default"):
             options.extend(["--features", feature])
@@ -42,8 +42,12 @@ def check() -> None:
         if feature == "meta-host":
             required.update({"meerkat-meta", "meerkat-mcp"})
         else:
-            forbidden.update({"meerkat-meta", "meerkat-runtime", "toolkit-store"})
-            if feature == "mcp-host":
+            forbidden.update({"meerkat-meta", "toolkit-store"})
+            if feature == "local-live":
+                required.add("meerkat-runtime")
+            else:
+                forbidden.add("meerkat-runtime")
+            if feature != "embedded":
                 required.add("meerkat-mcp")
             else:
                 forbidden.add("meerkat-mcp")
@@ -53,7 +57,7 @@ def check() -> None:
             raise SystemExit(
                 f"{feature} missing packages {sorted(missing)}, unexpected packages {sorted(unexpected)}"
             )
-    print("Verified embedded, MCP, Meta, default CLI and console dependency graphs.")
+    print("Verified embedded, MCP, provisioning, research, Meta, default CLI and console dependency graphs.")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 """Exercise the saved Forge interview with a scripted model and no live services."""
 
 from copy import deepcopy
+import json
+from pathlib import Path
 
 import pytest
 
@@ -143,6 +145,11 @@ async def test_daily_studio_clarifies_success_release_and_scope_before_build(stu
     assert all(not row["tools"]["schedule"] and not row["tools"]["mcp"]
                for row in saved["proposal"]["agent_classes"])
     plan = compile_requirements(saved["proposal"])
+    # Compare the same document that the standalone Rust consumer reads.
+    connect = Path(__file__).resolve().parents[3] / "connect/crates/meerkat-connect"
+    if connect.is_dir():
+        assert plan.model_dump(mode="json") == json.loads(
+            (connect / "tests/provisioning/studio.json").read_text(encoding="utf-8"))
     assert [(row.member, row.operation, row.effect) for row in plan.needs] == [
         ("producer:main", "issues.read", "read")]
     assert [(row.member, row.operation, row.effect, row.review) for row in plan.may_request] == [

@@ -39,3 +39,10 @@ would need to resolve each resource locally, verify the operation and effect
 against its adapter, apply current policy and obtain any necessary approvals.
 Keep adapter versions, account details, credentials and decisions on that
 host. Publishing an agent frontend requires separate host configuration.
+
+For a destination that links Connect, the [software planning interface](../../../../connect/crates/meerkat-connect/PROVISIONING.md#when-a-colony-needs-tools)
+can look for candidates before a session exists. The
+[studio example](../../../../connect/crates/meerkat-connect/tests/provisioning/studio.json)
+separates a producer's startup read from an optional request to publish.
+The Guide checks the exported declaration against this same fixture in
+the shared source checkout.

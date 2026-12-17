@@ -12,7 +12,7 @@ meerkat-connect = { path = "connect/crates/meerkat-connect", default-features = 
 The host keeps its own session and dispatcher. The base library uses Core
 and the Toolkit read adapters. It leaves out Meerkat Runtime, Toolkit's
 setup catalog and store, the terminal, Meta and Forge. To check the
-normal and build dependencies of all five supported configurations, run
+normal and build dependencies of the supported configurations, run
 `python3 connect/scripts/check-embedded-dependencies.py`. Inspect the
 base dependency graph with
 `./scripts/repo-cargo tree --locked -p meerkat-connect --no-default-features -e normal,build`.
@@ -22,6 +22,12 @@ The default `cli` feature enables the standalone terminal and `setup`. The
 `setup` feature includes the native conversation, Forge support and the Unix
 host adapter. The `console` feature adds the application gateway and also
 enables `setup`.
+
+### Provision a tool for the current agent
+
+See [provisioning](PROVISIONING.md) to let a standalone agent discover
+software outside its runtime, submit a proposal for review, request access
+and use a newly attached local server. No team definition is required.
 
 ### Find a missing integration
 

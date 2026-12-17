@@ -618,11 +618,26 @@ async fn run_session(scenario: Scenario) {
     tickets.shutdown().await;
 }
 
+#[path = "connected_read/live_add.rs"]
+mod live_add;
+
 #[path = "connected_read/onboarding.rs"]
 mod onboarding;
 
+#[cfg(all(feature = "local-live", any(target_os = "linux", target_os = "macos")))]
+#[path = "connected_read/provision_host.rs"]
+mod provision_host;
+
+#[cfg(feature = "connector-research")]
+#[path = "connected_read/research_offer.rs"]
+mod research_offer;
+
 #[path = "connected_read/restart.rs"]
 mod restart;
+
+#[cfg(all(feature = "local-live", any(target_os = "linux", target_os = "macos")))]
+#[path = "connected_read/workbook.rs"]
+mod workbook;
 
 #[tokio::test]
 async fn an_optional_snapshot_opens_only_by_name_through_cores_request_tool() {

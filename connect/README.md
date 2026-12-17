@@ -4,7 +4,16 @@ Give your agents the tools they need. Meerkat Connect combines 100
 adopted OSS integrations with agent-led discovery and installation beyond the
 catalog. Describe a task, review the proposed access and let Connect guide setup.
 
-## Try the embedded host on this branch
+## Give a running agent a missing tool
+
+On this development branch an agent can ask for a connector even when its
+session started with no MCP servers. The host can offer public research,
+review proposed software and add an approved operation to that same agent.
+[Try the Slack-to-Excel exercise](crates/meerkat-connect/PROVISIONING.md)
+with two local servers and a real workbook. The host links the optional
+library directly. It needs neither a Forge project nor a Connect executable.
+
+## Try a team on this branch
 
 The [Rust library](crates/meerkat-connect/README.md) lets a host offer
 specific read tools and use Core for grants. A Forge team can travel as

@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "project": "daily-arcade",
+  "needs": [
+    {
+      "role": "service_connector",
+      "operation": "issues.read",
+      "effect": "read",
+      "resource": "studio-ideas",
+      "purpose": "game-design",
+      "member": "producer:main"
+    }
+  ],
+  "may_request": [
+    {
+      "role": "service_connector",
+      "operation": "build.publish",
+      "effect": "write",
+      "resource": "studio-daily",
+      "purpose": "game-release",
+      "review": "operator",
+      "member": "producer:main"
+    }
+  ]
+}

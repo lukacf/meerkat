@@ -11,8 +11,8 @@ pub use snapshots::{SnapshotCatalog, SnapshotScope};
 mod requirements;
 use requirements::Object;
 pub use requirements::{
-    PlanError, ReadIntent, ReadPlan, ReadRequirement, ReadResolver, UnconfiguredRead,
-    valid_member_identity,
+    ConnectorNeed, PlanError, ReadIntent, ReadPlan, ReadRequirement, ReadResolver,
+    UnconfiguredRead, valid_member_identity,
 };
 
 use async_trait::async_trait;

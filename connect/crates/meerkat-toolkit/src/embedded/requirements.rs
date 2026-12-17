@@ -103,6 +103,20 @@ fn review<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     }
 }
 
+/// A requested operation before installation or grant decisions. The effect
+/// comes from the author. A host must verify it independently for each offer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConnectorNeed<'a> {
+    pub project: &'a Id,
+    pub member: &'a Id,
+    pub access: &'a ServiceAccess,
+    pub purpose: &'a Id,
+    pub effect: &'a DeclaredEffect,
+    /// An optional request needs review. A prerequisite must be resolved
+    /// before startup. Neither form grants access.
+    pub optional: bool,
+}
+
 /// A declared read for host preflight. Inspection leaves live bindings unchecked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReadRequirement<'a> {
@@ -290,6 +304,21 @@ impl ReadPlan {
     /// Exact identities with declarations, for matching against a trusted roster.
     pub fn members(&self) -> impl Iterator<Item = &str> {
         self.members.keys().map(Id::as_str)
+    }
+
+    /// Inspect all declared operations for software discovery, including
+    /// writes. This does not widen the read-only adapter or permit execution.
+    pub fn connector_needs(&self) -> impl Iterator<Item = ConnectorNeed<'_>> {
+        self.members.iter().flat_map(move |(member, rows)| {
+            rows.scopes.iter().map(move |(access, row)| ConnectorNeed {
+                project: &self.project,
+                member,
+                access,
+                purpose: &row.purpose,
+                effect: &row.effect,
+                optional: matches!(row.admission, Admission::Optional { .. }),
+            })
+        })
     }
 
     /// Inspect the whole plan before creating sessions, ordered by member,

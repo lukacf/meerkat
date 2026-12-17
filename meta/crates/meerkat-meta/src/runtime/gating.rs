@@ -2386,87 +2386,106 @@ mod gating_identity_tests {
             delivered,
             "the read delivers no notice"
         );
+    }
 
-        // What the audit shows of who approved, against the approver the
-        // row of the request's creation names. The owner refuses a decision
-        // made as another approver, so the rows are changed by hand here.
-        let approval_on_record =
-            |owner: &MetaRuntimeHandle| match owner.gating_request_standing(&approved) {
+    /// Only importing an earlier release uses the audit to reconstruct
+    /// who approved and which approver the request named. Exercise each
+    /// incomplete or contradictory record through the real v2 import.
+    #[test]
+    fn legacy_import_classifies_the_approver_from_the_available_audit() {
+        let mut source = owner();
+        let approved = source
+            .evaluate_gating_action(r3())
+            .pending_id
+            .expect("pends");
+        source
+            .decide_gating_action(GatingDecideRequest {
+                pending_id: approved.clone(),
+                approver_id: "operator".to_owned(),
+                decision: GatingDecision::Approve,
+                reason: None,
+            })
+            .expect("approve");
+        let mut legacy = source.gating_state_snapshot();
+        legacy.as_v2_for_test();
+        let approval_on_record = |snapshot: &GatingStateSnapshot| {
+            let mut restored = owner();
+            restored
+                .restore_gating_state(snapshot.clone())
+                .expect("import legacy state");
+            match restored.gating_request_standing(&approved) {
                 GatingRequestStanding::Ended { approval, .. } => approval,
                 other => panic!("the approved request ended: {other:?}"),
-            };
-        let created = owner
-            .gating_audit
+            }
+        };
+        let created = legacy
+            .audit
             .iter()
             .position(|entry| {
                 entry.event_type == "pending_created"
                     && entry.pending_id.as_deref() == Some(approved.as_str())
             })
             .expect("the audit holds the row of the request's creation");
-        owner.gating_audit[created].detail["requested_approver"] = serde_json::json!("operator");
+        legacy.audit[created].detail["requested_approver"] = serde_json::json!("operator");
         assert_eq!(
-            approval_on_record(&owner),
+            approval_on_record(&legacy),
             Some(GatingRecordedApproval::AsRequested),
             "approved as the approver the request named"
         );
-        owner.gating_audit[created].detail["requested_approver"] =
-            serde_json::json!("second-approver");
+        legacy.audit[created].detail["requested_approver"] = serde_json::json!("second-approver");
         assert_eq!(
-            approval_on_record(&owner),
+            approval_on_record(&legacy),
             Some(GatingRecordedApproval::NotAsRequested)
         );
         // A row of an approval that does not say who made it is nobody's
         // approval, whether the request named an approver or none.
-        let decided = owner
-            .gating_audit
+        let decided = legacy
+            .audit
             .iter()
             .position(|entry| {
                 entry.event_type == "approval_decided"
                     && entry.pending_id.as_deref() == Some(approved.as_str())
             })
             .expect("the audit holds the row of the approval");
-        let approver = owner.gating_audit[decided]
+        let approver = legacy.audit[decided]
             .detail
             .as_object_mut()
             .expect("the row of an approval carries its detail")
             .remove("approver_id");
         assert_eq!(approver, Some(serde_json::json!("operator")));
         assert_eq!(
-            approval_on_record(&owner),
+            approval_on_record(&legacy),
             Some(GatingRecordedApproval::ApproverNotOnRecord),
             "of a request that named an approver"
         );
-        owner.gating_audit[created].detail["requested_approver"] = Value::Null;
+        legacy.audit[created].detail["requested_approver"] = Value::Null;
         assert_eq!(
-            approval_on_record(&owner),
+            approval_on_record(&legacy),
             Some(GatingRecordedApproval::ApproverNotOnRecord),
             "of a request that named none"
         );
         // An empty or blank approver id names nobody either. The host
         // door of an earlier release took one; no door takes one now.
         for blank in ["", "  "] {
-            owner.gating_audit[decided].detail["approver_id"] = serde_json::json!(blank);
+            legacy.audit[decided].detail["approver_id"] = serde_json::json!(blank);
             assert_eq!(
-                approval_on_record(&owner),
+                approval_on_record(&legacy),
                 Some(GatingRecordedApproval::ApproverNotOnRecord),
                 "an approver id of {blank:?}"
             );
         }
-        owner.gating_audit.remove(created);
+        legacy.audit.remove(created);
         assert_eq!(
-            approval_on_record(&owner),
+            approval_on_record(&legacy),
             Some(GatingRecordedApproval::RequestNotOnRecord)
         );
     }
 
-    /// A request ends once, and its first end is its end. The owner
-    /// refuses a decision or a withdrawal of a request that has ended, so
-    /// its audit holds one end of each request; an audit that holds a
-    /// second (written by hand here) is read by the first. An approval the
-    /// audit holds after a timeout of the same request is no approval of
-    /// it: the standing is the timeout.
+    /// A hand-written timeout cannot decide a request. A current owner
+    /// has the decision in its ledger. A legacy import with two different
+    /// ends for one request cannot safely establish either verdict.
     #[test]
-    fn the_standing_of_a_request_is_its_first_end() {
+    fn the_ledger_keeps_the_decision_and_a_legacy_import_refuses_competing_ends() {
         let mut owner = owner();
         let pending_id = owner
             .evaluate_gating_action(r3())
@@ -2497,24 +2516,33 @@ mod gating_identity_tests {
             "reason": "approval_timeout",
             "origin": null,
         });
-        let action_id = timed_out.action_id.clone();
-        owner.gating_audit.insert(approved, timed_out);
-
         let standing = owner.gating_request_standing(&pending_id);
-        assert_eq!(
+        assert!(matches!(
             standing,
             GatingRequestStanding::Ended {
-                notice: GatingResolutionNotice {
-                    pending_id,
-                    action_id,
-                    approved: false,
-                    next_pending_id: None,
-                    cause: "timeout_fallback".to_string(),
-                },
-                approval: None,
-            },
-            "the timeout, which the audit holds first, is the request's end"
-        );
+                approval: Some(GatingRecordedApproval::AsRequested),
+                ..
+            }
+        ));
+        owner.gating_audit.insert(approved, timed_out);
+        assert_eq!(owner.gating_request_standing(&pending_id), standing);
+
+        let mut snapshot = owner.gating_state_snapshot();
+        let mut legacy = snapshot.clone();
+        legacy.as_v2_for_test();
+        assert!(matches!(
+            self::owner().restore_gating_state(legacy),
+            Err(GatingStateRestoreError::InvalidSnapshot(
+                "duplicate legacy verdict"
+            ))
+        ));
+        // Ordinary audit eviction cannot remove the stored approval either.
+        snapshot.audit.clear();
+        let mut restored = self::owner();
+        restored
+            .restore_gating_state(snapshot)
+            .expect("restore ledger");
+        assert_eq!(restored.gating_request_standing(&pending_id), standing);
     }
 
     /// A decision names who makes it. The host door refuses a decision

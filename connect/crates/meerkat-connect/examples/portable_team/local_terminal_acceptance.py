@@ -33,6 +33,18 @@ def exercise(operator, root):
     origin = f"http://127.0.0.1:{port}"
     config = root / "local.toml"
     config.write_text(CONFIG.format(port=1))
+    # A different team supplied these two destination routes. No private
+    # endpoint or account is present in the team or sent to the browser.
+    catalog = root / "previous setup.json"
+    source = json.loads(Path(__file__).with_name("paired.snapshots.json").read_bytes())
+    routes = []
+    for row in source["snapshots"]:
+        route = {key: row[key] for key in ("operation", "resource", "purpose", "tool")}
+        route.update(member="previous:main", server=row["resource"], raw_operation="read",
+                     url="https://private.invalid/" + row["resource"], account="private-subject")
+        routes.append(route)
+    catalog.write_text(json.dumps({"project": "prior-team", "startup_http_reads": routes}))
+    pin = hashlib.sha256(catalog.read_bytes()).hexdigest()
     master, slave = pty.openpty()
 
     def read_until(expected):
@@ -46,7 +58,7 @@ def exercise(operator, root):
         return data
 
     args = [sys.executable, "-B", "-m", "launchkit.local_team", "--operator", operator,
-            "--meerkat-config", config, "--port", str(port)]
+            "--meerkat-config", config, "--port", str(port), "--read-catalog", catalog, pin]
     try:
         with subprocess.Popen(args, cwd=FORGE, env=env, stdin=slave, stdout=slave, stderr=slave,
                               start_new_session=True) as child, \
@@ -65,6 +77,7 @@ def exercise(operator, root):
                         assert time.monotonic() < deadline and child.poll() is None
                         time.sleep(0.1)
                 assert reply.status_code == 202, reply.text
+                assert pin not in reply.text and catalog.name not in reply.text
                 marker = b"Type open launch-desk to approve this exact team and continue > "
                 assert digest.encode() in read_until(marker)
                 assert client.post(path, json=body).status_code == 409
@@ -80,8 +93,23 @@ def exercise(operator, root):
                     time.sleep(0.1)
                 assert reply.status_code == 202, reply.text
                 assert digest.encode() in read_until(marker)
-                os.write(master, b"open launch-desk\nrelease_calendar\nFriday\nlaunch_history\nThursday\nlaunch-desk\n")
+                os.write(master, b"open launch-desk\n")
+                approval = b"save privately and start setup > "
+                proposed = read_until(approval)
+                assert b"Unique tool name" not in proposed
+                assert b"/change 1" in proposed and b"/change 2" in proposed
+                review = proposed.split(b"Review all startup reads")[-1]
+                assert pin.encode() in review and review.count(b"from project prior-team") == 2
+                assert b"private.invalid" not in proposed and b"private-subject" not in proposed
+                assert not (root / ".local/state/meerkat/portable-teams").exists()
+                os.write(master, b"/change 1\nrelease_calendar\nFriday\n")
+                revised = read_until(approval).split(b"Review all startup reads")[-1]
+                assert b"/change 1" not in revised and b"/change 2" in revised
+                os.write(master, b"/change 2\nlaunch_history\nThursday\n")
+                assert b"/change" not in read_until(approval).split(b"Review all startup reads")[-1]
+                os.write(master, b"launch-desk\n")
                 assert b"Team ready" in read_until(b"operator > ")
+                print("Both live routes matched without manual fields. Both edits required a new review.")
                 os.killpg(child.pid, signal.SIGINT)
                 assert child.wait(timeout=45) in (0, -signal.SIGINT)
                 deadline = time.monotonic() + 10

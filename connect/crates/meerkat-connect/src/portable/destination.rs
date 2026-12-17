@@ -6,6 +6,9 @@
 //! same bindings while any session, decision or grant can refer to them.
 //! Parsing does not open a store, start a provider or grant any access.
 
+mod catalog;
+pub use catalog::{StartupCatalog, StartupMatch};
+
 use super::{Object, PortableTeam, host::HostReads};
 use crate::{
     embedded::{
@@ -104,7 +107,7 @@ struct Excerpt {
     data: serde_json::Map<String, Value>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Route {
     member: Id,
@@ -112,9 +115,17 @@ struct Route {
     resource: Id,
     purpose: Id,
     server: Id,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     url: Option<String>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
     hosted: Option<Object<HostedReadPin>>,
     #[serde(default)]
     public_arguments: PublicReadArguments,
@@ -128,6 +139,18 @@ fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> std::result::Result<Option<T>, D::Error> {
     T::deserialize(d).map(Some)
+}
+
+impl Destination {
+    fn decode(bytes: &[u8]) -> Result<Self, DestinationError> {
+        // Free-form snapshot data would otherwise silently keep the
+        // last value for a repeated key, even inside a nested object.
+        serde_json::from_slice::<crate::unique_json::UniqueJson>(bytes)
+            .map_err(|_| DestinationError::Document)?;
+        let Object(input): Object<Destination> =
+            serde_json::from_slice(bytes).map_err(|_| DestinationError::Document)?;
+        Ok(input)
+    }
 }
 
 impl Route {
@@ -230,12 +253,7 @@ impl DestinationReads {
         let mut names = BTreeSet::new();
         let base = source.into_iter().map(|bytes| (bytes, false));
         for (bytes, addition) in base.chain(additions.into_iter().map(|file| (file, true))) {
-            // Free-form snapshot data would otherwise silently keep the
-            // last value for a repeated key, even inside a nested object.
-            serde_json::from_slice::<crate::unique_json::UniqueJson>(bytes)
-                .map_err(|_| DestinationError::Document)?;
-            let Object(input): Object<Destination> =
-                serde_json::from_slice(bytes).map_err(|_| DestinationError::Document)?;
+            let input = Destination::decode(bytes)?;
             if input.project != project {
                 return Err(DestinationError::Project);
             }

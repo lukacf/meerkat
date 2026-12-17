@@ -65,6 +65,8 @@ pub enum PortableTeamError {
 
 // Serde also accepts positional arrays for structs. Require JSON objects and
 // decode directly from their original bytes so duplicate fields stay visible.
+#[derive(Clone, serde::Serialize)]
+#[serde(transparent)]
 struct Object<T>(T);
 
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {

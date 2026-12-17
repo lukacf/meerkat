@@ -166,7 +166,8 @@ async def _stop_operator(process: asyncio.subprocess.Process):
     await process.wait()
 
 
-async def operate(terminal: Terminal, root: Path, operator: Path, config: Path | None):
+async def operate(terminal: Terminal, root: Path, operator: Path, config: Path | None,
+                  read_catalog: tuple[Path, str] | None = None):
     """Only the local process owner supplies the executable, settings and terminal."""
     while True:
         team = await terminal.take()
@@ -175,6 +176,8 @@ async def operate(terminal: Terminal, root: Path, operator: Path, config: Path |
             args = [operator, "open", path, "--review-local", team.project, team.digest]
             if config is not None:
                 args.extend(["--meerkat-config", config])
+            if read_catalog is not None:
+                args.extend(["--read-catalog", *read_catalog])
             print(f"Forge setup {team.identity} · revision {team.version}\nTeam file {str(path)!r}", flush=True)
             process = await asyncio.create_subprocess_exec(*args)
             try:
@@ -193,7 +196,7 @@ async def operate(terminal: Terminal, root: Path, operator: Path, config: Path |
             terminal.finish(team)
 
 
-async def serve(operator: Path, config: Path | None, port: int):
+async def serve(operator: Path, config: Path | None, port: int, read_catalog: tuple[Path, str] | None = None):
     import uvicorn
     from .server import STUDIO_ROOT, app
 
@@ -202,7 +205,7 @@ async def serve(operator: Path, config: Path | None, port: int):
     http = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, proxy_headers=False,
                                          access_log=False, log_level="warning", timeout_graceful_shutdown=20))
     print(f"Open http://127.0.0.1:{port} and review a saved team. Leave this terminal open.", flush=True)
-    worker = asyncio.create_task(operate(terminal, STUDIO_ROOT, operator, config))
+    worker = asyncio.create_task(operate(terminal, STUDIO_ROOT, operator, config, read_catalog))
     # A failed receiver must never leave the browser offering a dead terminal.
     def receiver_stopped(_):
         http.should_exit = True
@@ -223,6 +226,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--operator", type=Path, required=True, help="Trusted portable_team executable.")
     parser.add_argument("--meerkat-config", type=Path, help="Local model settings for the team operator.")
+    parser.add_argument("--read-catalog", nargs=2, action="append", metavar=("FILE", "SHA256"),
+                        help="Local read catalog and its SHA-256. The operator verifies it for new deployments.")
     parser.add_argument("--port", type=int, default=8787)
     args = parser.parse_args()
     if not sys.stdin.isatty() or not sys.stdout.isatty() or not sys.stderr.isatty():
@@ -235,8 +240,22 @@ def main():
         parser.error("Choose an executable portable_team file.")
     if config is not None and not config.is_file():
         parser.error("Choose a local model configuration file.")
+    read_catalog = None
+    if args.read_catalog:
+        if len(args.read_catalog) != 1:
+            parser.error("Supply only one --read-catalog FILE SHA256 pair.")
+        filename, digest = args.read_catalog[0]
+        if not re.fullmatch("[0-9a-f]{64}", digest):
+            parser.error("Use 64 lowercase hexadecimal digits for the read catalog SHA-256.")
+        try:
+            catalog = Path(filename).resolve(strict=True)
+        except (OSError, RuntimeError):
+            parser.error("Choose an existing local read catalog file.")
+        if not catalog.is_file():
+            parser.error("Choose a regular file for the read catalog.")
+        read_catalog = (catalog, digest)
     try:
-        asyncio.run(serve(operator, config, args.port))
+        asyncio.run(serve(operator, config, args.port, read_catalog))
     except KeyboardInterrupt:
         pass
 

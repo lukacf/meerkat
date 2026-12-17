@@ -327,6 +327,11 @@ The [local operator example](examples/portable_team/README.md) runs a Forge
 export with no custom Rust code. Use `--interactive` for chat and operator
 review, or drive Meta’s native JSON-RPC over trusted local stdio.
 
+For repeat deployments, `portable::destination::StartupCatalog` can
+[suggest exact live reads](examples/portable_team/README.md#reuse-live-reads-during-setup)
+for a new team from a private, independently reviewed destination.
+Revalidate the new destination and obtain authorization for the new members.
+
 Use `default-features = false, features = ["meta-host"]` on the dependency
 above to add Meta's session hook without building Connect's setup adapter,
 terminal or gateway. A standard Rust host can read a reviewed `team.json`

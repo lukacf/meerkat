@@ -1,7 +1,7 @@
 //! A trusted operator can bring the review line from Forge. No launch
 //! parameters, credentials or approvals are read from the team itself.
 use super::{ContentDigest, Options, PortableTeam, Result, ReviewedFile, draft, http};
-use meerkat_connect::portable::local::sole_destination_pin;
+use meerkat_connect::portable::{destination::StartupCatalog, local::sole_destination_pin};
 use std::{
     fs,
     io::{self, BufRead, Read, Write},
@@ -25,6 +25,9 @@ pub(super) struct Open {
     /// Trusted model settings for this host.
     #[arg(long)]
     meerkat_config: Option<PathBuf>,
+    /// Offer matching live reads from a previously reviewed startup file on first use.
+    #[arg(long, num_args = 2, value_names = ["FILE", "SHA256"], action = clap::ArgAction::Set)]
+    read_catalog: Vec<String>,
     /// Independently reviewed startup.json digest for recovery or a shared state root.
     #[arg(long)]
     destination_sha256: Option<String>,
@@ -38,12 +41,37 @@ pub(super) struct Open {
     add_reads_sha256: Vec<String>,
 }
 
+fn load_catalog(pair: &[String]) -> Result<Option<StartupCatalog>> {
+    let [file, digest] = pair else {
+        if pair.is_empty() {
+            return Ok(None);
+        }
+        return Err("expected one read catalog and SHA-256".into());
+    };
+    let pin = ContentDigest::parse(digest).map_err(|_| "invalid read catalog SHA-256")?;
+    let mut bytes = Vec::new();
+    let path = std::path::Path::new(file);
+    if !path.is_file() {
+        return Err("expected a regular read catalog file".into());
+    }
+    fs::File::open(path)?
+        .take(MAX_REVIEW_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_REVIEW_BYTES {
+        return Err("read catalog exceeds 1 MiB".into());
+    }
+    let catalog = StartupCatalog::parse(&bytes, &pin)
+        .map_err(|_| "Check the read catalog and its independently reviewed SHA-256.")?;
+    eprintln!("Using Connect read catalog SHA-256 {pin} for suggestions only.");
+    Ok(Some(catalog))
+}
+
 impl Open {
     fn review(
         &self,
         input: &mut impl BufRead,
         output: &mut impl Write,
-    ) -> Result<(String, ContentDigest, PortableTeam)> {
+    ) -> Result<(String, ContentDigest, PortableTeam, Vec<u8>)> {
         let line;
         let (project, digest) = match self.review_local.as_slice() {
             [] => {
@@ -90,11 +118,12 @@ impl Open {
                 return Err("Team review cancelled.".into());
             }
         }
-        Ok((project.to_owned(), approved, team))
+        Ok((project.to_owned(), approved, team, bytes))
     }
 
     pub(super) async fn prepare(self) -> Result<(Options, meerkat_core::Config)> {
-        let (project, approved, team) = self.review(&mut io::stdin().lock(), &mut io::stderr())?;
+        let (project, approved, team, reviewed_bytes) =
+            self.review(&mut io::stdin().lock(), &mut io::stderr())?;
         let root = match self.state_dir {
             Some(root) => root,
             None => {
@@ -154,17 +183,17 @@ impl Open {
                         .into(),
                 );
             }
+            let catalog = load_catalog(&self.read_catalog)?;
             let mut input = io::stdin().lock();
-            let base = draft::startup(&team, &mut input)?;
-            let records = super::catalog_with_additions(&team, Some(&base), &[])?;
-            let (reads, _) = http::Accounts::attach(&records, None, &config)?;
-            team.prepare_meta(Some(reads))?;
-            let mut dirs = fs::DirBuilder::new();
-            dirs.recursive(true);
-            #[cfg(unix)]
-            std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
-            dirs.create(&root)?;
-            draft::save_and_use(&path, &base, &mut input)?;
+            let mut draft = draft::StartupDraft::collect(&team, &mut input, catalog.as_ref())?;
+            let base = draft.authorize(&path, &mut input, |base| {
+                let records = super::catalog_with_additions(&team, Some(base), &[])?;
+                let (reads, _) = http::Accounts::attach(&records, None, &config)?;
+                // Meta consumes the team. Rebuild from the original reviewed
+                // bytes for every revision, never from a reopened file.
+                PortableTeam::parse(&project, &reviewed_bytes)?.prepare_meta(Some(reads))?;
+                Ok(())
+            })?;
             ContentDigest::of_bytes(&base)
         };
         eprintln!("Startup reads {path:?}  SHA-256 {pin}");
@@ -215,7 +244,7 @@ mod tests {
         }
         let mut input = b"open launch-brief\n/quit\n".as_slice();
         let mut output = Vec::new();
-        let (project, approved, _) = open.review(&mut input, &mut output).unwrap();
+        let (project, approved, _, _) = open.review(&mut input, &mut output).unwrap();
         assert_eq!(project, PROJECT);
         assert_eq!(approved, digest);
         assert_eq!(input, b"/quit\n");

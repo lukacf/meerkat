@@ -68,6 +68,40 @@ pair in order on subsequent opens. After reviewing an interrupted
 addition, you can also supply `--apply-reads-at EPOCH` to `open` using
 the exact Meta epoch. See below for inspection and sign-out commands.
 
+## Reuse live reads during setup
+
+When the operator has already configured a service, Connect can prepare
+the same call for another team. Keep the previous private `startup.json`
+and the SHA-256 recorded when you reviewed that setup. Verify that its
+service, account subject, exact arguments and read-only operation still
+cover the intended resource. Never put the file in a Forge export.
+
+```sh
+portable_team open ./launch-desk.team.json \
+  --read-catalog "$previous/startup.json" "$approved_sha256"
+```
+
+You can also pass the same pair to the local Forge launcher. The browser
+has no access to the catalog. On first setup the operator verifies the
+whole file (up to 1 MiB). Connect considers only `startup_http_reads`.
+A single exact match on operation, resource and purpose supplies the
+published tool, server, hosted pin or direct URL, account subject, raw
+operation and fixed public arguments. Check the originating project,
+member, server and digest in the terminal. A matching name alone does
+not prove two projects mean the same thing by “release-calendar”.
+
+- For a missing or ambiguous route, or when multiple members need the
+  same scope, supply separate inputs as usual. Every server and published
+  tool must be distinct. Enter local excerpts again.
+- To replace one suggested route, type its displayed `/change N` at
+  confirmation. Supply a local excerpt or use `/http`. Review the revised
+  assignments together. A blank response cancels without saving.
+- Type the new project slug to authorize the complete startup file.
+  Complete sign-in when prompted. The catalog transfers no login, grant,
+  optional read, or excerpt. The operator saves a new private file and
+  uses that selection on restart. Omit `--read-catalog` to reopen without
+  the original file. Later catalog edits do not update running teams.
+
 ## Review a game build locally
 
 The [Daily arcade team](../../tests/fixtures/portable/studio.json) has

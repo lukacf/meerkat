@@ -39,6 +39,12 @@ cd meta/installer
 
 You can add `--meerkat-config /absolute/path/to/config.toml` to select the
 team's local model settings or `--port 8788` to choose another port.
+To [reuse live reads](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#reuse-live-reads-during-setup)
+from a previous team, add `--read-catalog /absolute/path/to/startup.json SHA256`
+with the previously reviewed digest. Connect proposes exact matches in the
+terminal. Use the displayed `/change N` to replace a suggestion before
+authorizing the new assignments. Leave the flag out for a normal restart.
+
 The launcher uses the same saved Guide store as local Forge. Run one
 instance against that store. The standard launcher and packaged releases
 keep their existing controls.

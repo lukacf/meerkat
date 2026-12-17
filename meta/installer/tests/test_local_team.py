@@ -5,6 +5,7 @@ import hashlib
 import json
 from pathlib import Path
 import sqlite3
+import sys
 from types import SimpleNamespace
 
 import httpx
@@ -203,7 +204,8 @@ async def test_only_strict_unambiguous_json_selection_is_accepted(client, termin
     request = selection(accepted)
     path = endpoint(accepted)
     for change in ({"version": True}, {"version": str(request["version"])}, {"sha256": "invalid"},
-                   {"blueprint": accepted["blueprint"]}, {"project": "other"}):
+                   {"blueprint": accepted["blueprint"]}, {"project": "other"},
+                   {"read_catalog": ["catalog.json", "a" * 64]}):
         response = await client.post(path, json={**request, **change})
         assert response.status_code == 422 and terminal.pending is None
     raw = json.dumps(request)
@@ -259,3 +261,78 @@ async def test_retained_review_is_private_and_cannot_replace_a_changed_file(tmp_
     path.parent.chmod(0o755)
     with pytest.raises(ValueError, match="private"):
         local_team.retained_file(tmp_path, team)
+
+
+@pytest.fixture
+def command_line(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    tty = SimpleNamespace(isatty=lambda: True)
+    monkeypatch.setattr(local_team, "sys", SimpleNamespace(stdin=tty, stdout=tty, stderr=tty))
+    monkeypatch.setattr(sys, "argv", ["launchkit.local_team", "--operator", sys.executable])
+    return sys.argv
+
+
+@pytest.mark.parametrize("with_catalog", [False, True])
+def test_only_the_cli_supplies_the_operator_read_catalog(command_line, tmp_path, proposal, monkeypatch, with_catalog):
+    import uvicorn
+
+    config = tmp_path / "settings.toml"
+    config.touch()
+    command_line.extend(["--meerkat-config", config.name])
+    catalog = tmp_path / "private catalog.json"
+    # Only the operator interprets this file and verifies its pin on a new deployment.
+    pin = "ab" * 32
+    if with_catalog:
+        catalog.write_text("operator input")
+        command_line.extend(["--read-catalog", catalog.name, pin])
+    monkeypatch.setattr(server, "STUDIO_ROOT", tmp_path)
+    launched = []
+    done = asyncio.Event()
+
+    async def start(*args):
+        launched.append(args)
+
+        async def wait():
+            done.set()
+            return 0
+
+        return SimpleNamespace(wait=wait)
+
+    async def select(_server):
+        async with browser() as client:
+            client.headers["Origin"] = ORIGIN
+            result = await client.post(f"/api/guide/{proposal['id']}/apply", json={"version": proposal["version"]})
+            assert result.status_code == 200
+            accepted = result.json()
+            preview = await client.post("/api/blueprint/validate", json=accepted["blueprint"])
+            assert preview.json()["local_team_terminal"] is True
+            response = await client.post(endpoint(accepted), json=selection(accepted))
+            assert response.status_code == 202
+            for reply in (result, preview, response):
+                assert catalog.name not in reply.text and pin not in reply.text
+            await asyncio.wait_for(done.wait(), 2)
+
+    monkeypatch.setattr(uvicorn.Server, "serve", select)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", start)
+    local_team.main()
+    digest = selection(proposal)["sha256"]
+    retained = tmp_path / "local-teams" / f"{digest}.team.json"
+    expected = [Path(sys.executable).resolve(), "open", retained, "--review-local", "launch-desk", digest,
+                "--meerkat-config", config]
+    if with_catalog:
+        expected.extend(["--read-catalog", catalog, pin])
+    assert launched == [tuple(expected)]
+
+
+@pytest.mark.parametrize("pair", [
+    ["missing", "a" * 64], [".", "a" * 64], ["catalog.json"], ["catalog.json", "a" * 63],
+    ["catalog.json", "A" * 64], ["catalog.json", "g" * 64],
+    ["catalog.json", "a" * 64, "--read-catalog", "catalog.json", "b" * 64],
+])
+def test_cli_rejects_invalid_read_catalog_before_serving(command_line, monkeypatch, pair):
+    Path("catalog.json").touch()
+    command_line.extend(["--read-catalog", *pair])
+    monkeypatch.setattr(local_team, "serve", lambda *args: pytest.fail("Unexpected server start"))
+    with pytest.raises(SystemExit) as stopped:
+        local_team.main()
+    assert stopped.value.code == 2

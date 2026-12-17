@@ -43,11 +43,13 @@ def run(root, model, binary, endpoint, account, echo):
                 public_arguments=ARGUMENTS)
     destination = root / "destination.json"
     excerpt = history["data"]["messages"][0]
+    fresh = "The seed library opens on Thursday with basil and mint."
     answers = ["/http", "url", endpoint, calendar["tool"], SERVER, "echo", json.dumps(ARGUMENTS),
                account, history["tool"], excerpt, source["project"]]
     team_digest = hashlib.sha256(team.read_bytes()).hexdigest()
-    args = [binary, "--team", team, "--approved-sha256", team_digest, "--project", "launch-desk",
-            "--meerkat-config", config]
+    base_args = [binary, "--team", team, "--approved-sha256", team_digest,
+                 "--project", "launch-desk", "--meerkat-config", config]
+    args = base_args
 
     def check_private(text):
         for marker in (account, endpoint, "/authorize", "canary-"):
@@ -58,7 +60,8 @@ def run(root, model, binary, endpoint, account, echo):
         child = subprocess.run([*args, *flags], cwd=root, env=env, capture_output=True, text=True,
                                input="/quit\n" if refused else stdin, timeout=60)
         check_private(child.stdout + child.stderr)
-        assert excerpt not in child.stdout + child.stderr
+        for text in (excerpt, fresh):
+            assert text not in child.stdout + child.stderr
         assert len(model.calls) == before, "startup and account checks must not prompt a member"
         assert "Team ready." not in child.stdout
         if refused:
@@ -72,7 +75,7 @@ def run(root, model, binary, endpoint, account, echo):
     assert file["startup_http_reads"] == [live] and "http_reads" not in file
     assert file["snapshots"][0]["data"] == {"text": excerpt}
     digest = hashlib.sha256(destination.read_bytes()).hexdigest()
-    args.extend(["--destination", destination])
+    args = [*base_args, "--destination", destination]
     report = json.loads(command("--check"))
     assert report == json.loads(draft)
     assert report["team_sha256"] == team_digest and report["destination_sha256"] == digest
@@ -84,7 +87,11 @@ def run(root, model, binary, endpoint, account, echo):
              purpose="collect-updates", tool="launch_history"),
     ]
     state = root / ".local/state/meerkat/portable-teams" / team_digest if guided else root / "state"
-    args.extend(["--destination-sha256", digest, "--state-dir", state])
+
+    def deployment(path, pin):
+        return [*base_args, "--destination", path, "--destination-sha256", pin, "--state-dir", state]
+
+    args = deployment(destination, digest)
     typo = subprocess.run([*args, "--startup-login", "wrong-server"], cwd=root, env=env,
                           capture_output=True, text=True, input="", timeout=10)
     assert typo.returncode != 0 and "expected a required HTTP server" in typo.stderr
@@ -95,14 +102,21 @@ def run(root, model, binary, endpoint, account, echo):
         review = (root / "review.txt").read_text()
         saved = state / "startup.json"
 
-        def reject(lines, expected, flags=()):
+        def open_team(lines, flags):
             count = len(model.calls)
             child = subprocess.run([*launch, *flags], cwd=root, env=env, input="\n".join(lines) + "\n",
-                                   capture_output=True, text=True, timeout=20)
+                                   capture_output=True, text=True, timeout=60)
             check_private(child.stdout + child.stderr)
-            assert excerpt not in child.stdout + child.stderr
+            for text in (excerpt, fresh):
+                assert text not in child.stdout + child.stderr
+            assert len(model.calls) == count
+            return child
+
+        def reject(lines, expected, flags=()):
+            child = open_team(lines, flags)
             assert child.returncode and expected in child.stderr, child.stderr
-            assert "Team ready." not in child.stdout and len(model.calls) == count
+            assert "Team ready." not in child.stdout
+            return child.stderr
 
         original = team.read_bytes()
         team.write_bytes(original + b" ")
@@ -125,7 +139,52 @@ def run(root, model, binary, endpoint, account, echo):
         reject([review], "Cannot recover a unique selection", where)
         reject([review], "No matching deployment", [*where, "--destination-sha256", "0" * 64])
         reject([review, "cancel"], "Sign-in cancelled", [*where, "--destination-sha256", digest])
-        setup = iter(["\n".join([review, *answers, SERVER]), review])
+
+        # Pin the previous private destination. Even a whitespace change must
+        # stop setup before the host asks for any new data.
+        catalog = ["--read-catalog", destination, digest]
+        catalog_bytes = destination.read_bytes()
+        destination.write_bytes(catalog_bytes + b" ")
+        try:
+            error = reject([review], "catalog", catalog)
+            assert "Prepare startup reads" not in error and not saved.exists()
+        finally:
+            destination.write_bytes(catalog_bytes)
+
+        # Only the calendar route carries over. The operator must supply the
+        # local history again, authorize the bindings and sign in separately.
+        local = [review, history["tool"], fresh]
+        error = reject([*local, "another-project"], "confirmation did not match", catalog)
+        assert "Type the exact project slug" in error and not saved.exists()
+        assert "to sign in using your browser" not in error
+        assert "/change 1" in error and f"catalog SHA-256 {digest}" in error
+        replacement = [*local, "/change 1", calendar["tool"], "local replacement"]
+        error = reject([*replacement, "wrong"], "confirmation did not match", catalog)
+        assert error.count("Type the exact project slug") == 2 and not saved.exists()
+        assert "local replacement" not in error
+        alternate = root / "alternate"
+        child = open_team([*replacement, source["project"], "/quit"], [*catalog, "--state-dir", alternate])
+        assert child.returncode == 0 and "Team ready." in child.stdout, child.stderr
+        edited = json.loads((alternate / "startup.json").read_bytes())
+        assert "startup_http_reads" not in edited and "to sign in using your browser" not in child.stderr
+        assert [row["data"]["text"] for row in edited["snapshots"]] == ["local replacement", fresh]
+        child = open_team([*local, source["project"], SERVER, "/quit"], catalog)
+        assert child.returncode == 0 and "Team ready." in child.stdout, child.stderr
+        assert f"read catalog SHA-256 {digest}" in child.stderr
+        assert child.stderr.count("Unique tool name") == 1
+        assert child.stderr.count("One line of local text") == 1
+        assert f"Type {SERVER} to sign in" in child.stderr
+        for prompt in ("Hosted candidate number", "Canonical MCP URL", "Published tool name",
+                       "Distinct MCP server name", "Reviewed read-only operation",
+                       "Exact public arguments", "Verified account subject ID"):
+            assert prompt not in child.stderr
+        startup = saved.read_bytes()
+        file["snapshots"][0]["data"] = {"text": fresh}
+        assert json.loads(startup) == file and destination.read_bytes() == catalog_bytes
+        args = deployment(saved, hashlib.sha256(startup).hexdigest())
+        assert "Account authorized." in command("--startup-status", SERVER)
+        # The workflow and the subsequent restart use only the saved selection.
+        setup = iter([review, review])
     else:
         launch = [*args, "--interactive"]
         command("--interactive", refused=True)
@@ -150,18 +209,20 @@ def run(root, model, binary, endpoint, account, echo):
                and echo in json.dumps(item) for item in model.calls[3]["input"])
 
     if guided:
-        assert saved.read_bytes() == destination.read_bytes()
+        assert fresh in json.dumps(model.calls[1]["input"])
+        assert all(excerpt not in json.dumps(call) for call in model.calls)
+        assert saved.read_bytes() == startup
         assert saved.stat().st_mode & 0o077 == 0
         [selection] = state.rglob("selection.sqlite")
         other = selection.parent.parent / ("f" * 64)
         other.mkdir()
         reject([review], "Cannot recover a unique selection")
         other.rmdir()
-        saved.write_bytes(destination.read_bytes() + b" ")
+        saved.write_bytes(startup + b" ")
         reject([review], "No matching deployment")
         saved.unlink()
         reject([review], "Missing startup.json")
-        saved.write_bytes(destination.read_bytes())
+        saved.write_bytes(startup)
     assert "Signed out locally." in command("--startup-logout", SERVER)
     assert "Account sign-in required." in command("--startup-status", SERVER)
     command("--interactive", refused=True)

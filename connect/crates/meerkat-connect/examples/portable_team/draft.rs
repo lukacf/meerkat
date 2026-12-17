@@ -93,57 +93,11 @@ fn http_route(input: &mut impl BufRead, source: Source, mut row: Value) -> Resul
     Ok(row)
 }
 
+mod startup;
+pub(super) use startup::StartupDraft;
+
 pub(super) fn startup(team: &super::PortableTeam, input: &mut impl BufRead) -> Result<Vec<u8>> {
-    let project = team.definition.id.as_str();
-    let mut required = team
-        .plan
-        .requirements()?
-        .filter(|row| !row.operator_reviewed)
-        .peekable();
-    if required.peek().is_none() {
-        return Err("this team has no required startup reads".into());
-    }
-    eprintln!(
-        "Prepare startup reads for {project}. A blank line cancels. Never enter credentials."
-    );
-    eprintln!("Each member can read its assigned data at startup without a separate grant.");
-    eprintln!("Use a local tool name for a static excerpt or /http to authorize a live read.");
-    let mut snapshots = Vec::new();
-    let mut routes = Vec::new();
-    for scope in required {
-        let member = scope.member;
-        let operation = &scope.access.operation;
-        let resource = &scope.access.resource;
-        let purpose = scope.purpose;
-        eprintln!("{member} requires {operation} on {resource} for {purpose} at startup.");
-        let tool = ask(
-            input,
-            "Unique tool name (1 to 64 ASCII letters, digits, _ or -) or /http",
-        )?;
-        if tool == "/http" {
-            eprintln!(
-                "When used, this binding authorizes a live read at startup without a separate grant."
-            );
-            let source = choose_source(input, false)?;
-            let row = json!({"member": member, "operation": operation, "resource": resource, "purpose": purpose});
-            routes.push(http_route(input, source, row)?);
-            continue;
-        }
-        let text = ask(input, "One line of local text this member may read")?;
-        snapshots.push(json!({
-            "member": member, "operation": operation, "resource": resource, "purpose": purpose,
-            "operator_reviewed": false, "tool": tool, "data": {"text": text},
-            "description": format!("Read the saved local excerpt for {operation} on {resource} for {purpose}. It does not refresh automatically."),
-        }));
-    }
-    let mut file = json!({"project": project});
-    if !snapshots.is_empty() {
-        file["snapshots"] = Value::Array(snapshots);
-    }
-    if !routes.is_empty() {
-        file["startup_http_reads"] = Value::Array(routes);
-    }
-    document_bytes(&file)
+    StartupDraft::collect(team, input, None)?.document()
 }
 
 pub(super) fn collect(
@@ -215,15 +169,20 @@ fn document_bytes(document: &serde_json::Value) -> Result<Vec<u8>> {
 
 // The caller has already checked these exact bytes against the team's catalog.
 pub(super) fn save_startup(path: &Path, bytes: &[u8], input: &mut impl BufRead) -> Result<()> {
-    startup_review(path, bytes, input, false)
+    let file: Value = serde_json::from_slice(bytes)?;
+    review_startup(path, &file)?;
+    confirm_and_save(
+        path,
+        bytes,
+        input,
+        "Type the exact project slug to save without starting the team",
+        file["project"].as_str().ok_or("missing project in draft")?,
+    )?;
+    eprintln!("Saved the startup reads. Keep this file private. No team started.");
+    Ok(())
 }
 
-pub(super) fn save_and_use(path: &Path, bytes: &[u8], input: &mut impl BufRead) -> Result<()> {
-    startup_review(path, bytes, input, true)
-}
-
-fn startup_review(path: &Path, bytes: &[u8], input: &mut impl BufRead, launch: bool) -> Result<()> {
-    let file: serde_json::Value = serde_json::from_slice(bytes)?;
+fn review_startup(path: &Path, file: &Value) -> Result<()> {
     let project = file["project"].as_str().ok_or("missing project in draft")?;
     let rows = |key: &str| match file.get(key) {
         None => Ok(&[][..]),
@@ -259,15 +218,6 @@ fn startup_review(path: &Path, bytes: &[u8], input: &mut impl BufRead, launch: b
             "When used, this binding authorizes a live read at startup without a separate grant."
         );
         review_row(row)?;
-    }
-    let prompt = if launch {
-        "Type the exact project slug to authorize these startup reads, save privately and start setup"
-    } else {
-        "Type the exact project slug to save without starting the team"
-    };
-    confirm_and_save(path, bytes, input, prompt, project)?;
-    if !launch {
-        eprintln!("Saved the startup reads. Keep this file private. No team started.");
     }
     Ok(())
 }
@@ -319,7 +269,7 @@ fn review_row(row: &Value) -> Result<()> {
         let pin: hosted_read::HostedReadPin = serde_json::from_value(hosted.clone())?;
         eprintln!("  endpoint   {}", pin.resolve()?);
     } else if row.get("url").is_some() {
-        eprintln!("  Uses the direct URL you entered.");
+        eprintln!("  Uses the direct URL from the operator or the reviewed catalog.");
     }
     Ok(())
 }
@@ -334,6 +284,10 @@ fn confirm_and_save(
     if ask(input, prompt)? != expected {
         return Err("confirmation did not match, draft cancelled".into());
     }
+    save_private(path, bytes)
+}
+
+fn save_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("expected a file path")?)?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;

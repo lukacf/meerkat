@@ -9,9 +9,8 @@
 //! back after every gating change and at shutdown, so pending approvals and
 //! the bounded gating audit survive a restart. A store that keeps no realm
 //! documents across restarts leaves gating in memory, as before. A stored
-//! state this build cannot read or restore is left as it is, and the process
-//! keeps gating in memory only: nothing it decides overwrites the stored
-//! state.
+//! state this build cannot read or restore is left intact. The owner
+//! refuses mutations until the host can recover the authoritative ledger.
 //!
 //! A launch that does not speak for its composition (a candidate) reads the
 //! stored state and writes none of it: the store is the store of the launch
@@ -180,6 +179,10 @@ impl EndsToldOnceStored {
         }
     }
 
+    pub(crate) fn writer(&self) -> Option<Arc<GatingStatePersistence>> {
+        self.writer.get().cloned()
+    }
+
     fn waiting(&self) -> std::sync::MutexGuard<'_, WaitingEnds> {
         self.waiting
             .lock()
@@ -339,12 +342,21 @@ impl EndsToldOnceStored {
     }
 }
 
+/// The CAS preimage and corresponding revision advance together only
+/// on a successful commit. The encoder can be discarded at any time.
+#[derive(Default)]
+struct WriterState {
+    document: Option<Arc<str>>,
+    revision: Option<u64>,
+    encoder: crate::runtime::GatingSnapshotEncoder,
+}
+
 /// Writes the gating owner's state to the realm's metadata store.
 pub(crate) struct GatingStatePersistence {
     store: Arc<dyn PersistentMetadataStore>,
     /// The document last written or restored, so an unchanged state is not
     /// written again. Writes are serialized on it.
-    written: tokio::sync::Mutex<Option<String>>,
+    written: tokio::sync::Mutex<WriterState>,
     /// Ends the writer task ([`Self::spawn`]) between two writes.
     stop: tokio::sync::Notify,
     /// Set by the last write ([`Self::persist_last`]), under `written`: no
@@ -376,8 +388,7 @@ impl GatingStatePersistence {
             Err(error) => {
                 tracing::error!(
                     %error,
-                    "the stored gating state could not be read; gating stays in memory in this \
-                     process, and the stored state is left as it is"
+                    "the stored approval ledger could not be read, changes are disabled"
                 );
                 None
             }
@@ -385,15 +396,18 @@ impl GatingStatePersistence {
     }
 
     /// Restore `owner`, a gating owner no action was evaluated on yet, from
-    /// `store`: the persistence of the restored owner, or `None` when the
-    /// process keeps gating in memory only (the store keeps no realm
-    /// documents across restarts, or its gating state cannot be read or
-    /// restored, which is logged and left as it is).
+    /// `store`. A process-only store needs no writer. Failure to read or
+    /// restore durable data leaves the owner frozen and the store untouched.
     pub(crate) async fn restore(
         store: &Arc<dyn PersistentMetadataStore>,
         owner: &mut MetaRuntimeHandle,
     ) -> Option<Arc<Self>> {
-        let document = Self::stored(store).await?;
+        let Some(document) = Self::stored(store).await else {
+            if store.realm_document_retention() == Some(RecordRetention::Durable) {
+                owner.mark_gating_store_unavailable();
+            }
+            return None;
+        };
         if let Some(stored) = document.as_deref() {
             let restored = serde_json::from_str::<GatingStateSnapshot>(stored)
                 .map_err(|error| error.to_string())
@@ -403,11 +417,8 @@ impl GatingStatePersistence {
                         .map_err(|error| error.to_string())
                 });
             if let Err(error) = restored {
-                tracing::error!(
-                    %error,
-                    "the stored gating state could not be restored; gating stays in memory in \
-                     this process, and the stored state is left as it is"
-                );
+                owner.mark_gating_store_unavailable();
+                tracing::error!(%error, "cannot restore the approval ledger, changes are disabled");
                 return None;
             }
         }
@@ -416,7 +427,10 @@ impl GatingStatePersistence {
         owner.set_gating_retention(RecordRetention::Durable);
         Some(Arc::new(Self {
             store: Arc::clone(store),
-            written: tokio::sync::Mutex::new(document),
+            written: tokio::sync::Mutex::new(WriterState {
+                document: document.map(Arc::from),
+                ..Default::default()
+            }),
             stop: tokio::sync::Notify::new(),
             last_write_made: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -479,22 +493,44 @@ impl GatingStatePersistence {
     /// After the last write of a runtime that shuts down
     /// ([`Self::persist_last`]) nothing is written: a state that changed
     /// since is not stored, and the answer says so.
-    pub(crate) async fn persist(&self, owner: &tokio::sync::Mutex<MetaRuntimeHandle>) -> bool {
-        self.write(owner, false).await
+    pub(crate) async fn persist(
+        self: &Arc<Self>,
+        owner: &Arc<tokio::sync::Mutex<MetaRuntimeHandle>>,
+    ) -> bool {
+        self.commit(owner, false).await
     }
 
     /// The last write of a runtime that shuts down: the owner's state is
     /// written once more, and this writer writes nothing after it, whether
     /// or not that write succeeded. What the owner does after it is not
     /// stored: the stored state is what the next start reads.
-    pub(crate) async fn persist_last(&self, owner: &tokio::sync::Mutex<MetaRuntimeHandle>) -> bool {
-        self.write(owner, true).await
+    pub(crate) async fn persist_last(
+        self: &Arc<Self>,
+        owner: &Arc<tokio::sync::Mutex<MetaRuntimeHandle>>,
+    ) -> bool {
+        self.commit(owner, true).await
     }
 
     /// Whether this writer has made its last write ([`Self::persist_last`]).
     pub(crate) fn has_made_its_last_write(&self) -> bool {
         self.last_write_made
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    // A caller can disappear between the store committing and this writer
+    // observing its new version. Keep the write and its local acknowledgement
+    // together even when the caller drops its future. The writer mutex
+    // serializes commits and lets concurrent waiters reuse one snapshot.
+    async fn commit(
+        self: &Arc<Self>,
+        owner: &Arc<tokio::sync::Mutex<MetaRuntimeHandle>>,
+        last: bool,
+    ) -> bool {
+        let writer = Arc::clone(self);
+        let owner = Arc::clone(owner);
+        tokio::spawn(async move { writer.write(&owner, last).await })
+            .await
+            .unwrap_or(false)
     }
 
     async fn write(&self, owner: &tokio::sync::Mutex<MetaRuntimeHandle>, last: bool) -> bool {
@@ -507,15 +543,39 @@ impl GatingStatePersistence {
         } else {
             self.has_made_its_last_write()
         };
-        let snapshot = owner.lock().await.gating_state_snapshot();
-        let document = match serde_json::to_string(&snapshot) {
-            Ok(document) => document,
-            Err(error) => {
+        let (snapshot, revision) = {
+            let mut gate = owner.lock().await;
+            let Some(revision) = gate.gating_commit_revision() else {
+                return false;
+            };
+            if written.revision == Some(revision) {
+                return true;
+            }
+            (gate.gating_state_snapshot(), revision)
+        };
+        // Serialization and durable I/O run outside the module owner.
+        let mut encoder = std::mem::take(&mut written.encoder);
+        let document: Arc<str> = match tokio::task::spawn_blocking(move || {
+            let encoded = encoder.encode(&snapshot).map(Arc::from);
+            (encoder, encoded)
+        })
+        .await
+        {
+            Ok((encoder, Ok(document))) => {
+                written.encoder = encoder;
+                document
+            }
+            Ok((_, Err(error))) => {
                 tracing::warn!(%error, "the gating state could not be encoded");
                 return false;
             }
+            Err(error) => {
+                tracing::warn!(%error,"approval encoder stopped");
+                return false;
+            }
         };
-        if written.as_deref() == Some(document.as_str()) {
+        if written.document.as_deref() == Some(document.as_ref()) {
+            written.revision = Some(revision);
             return true;
         }
         if after_the_last {
@@ -528,12 +588,23 @@ impl GatingStatePersistence {
         }
         match self
             .store
-            .set_realm_document(GATING_STATE_DOCUMENT, Some(&document))
+            .clone()
+            .compare_exchange_realm_document(
+                GATING_STATE_DOCUMENT,
+                written.document.clone(),
+                Arc::clone(&document),
+            )
             .await
         {
-            Ok(()) => {
-                *written = Some(document);
+            Ok(true) => {
+                written.document = Some(document);
+                written.revision = Some(revision);
                 true
+            }
+            Ok(false) => {
+                owner.lock().await.mark_gating_store_unavailable();
+                tracing::error!("approval writer superseded, changes are disabled");
+                false
             }
             Err(error) => {
                 tracing::warn!(
@@ -591,7 +662,7 @@ impl GatingStatePersistence {
     /// Test seam: no write of the state goes on while the returned guard
     /// lives; a write that is asked for meanwhile waits for it.
     #[cfg(test)]
-    pub(crate) async fn hold_writes_for_test(&self) -> tokio::sync::MutexGuard<'_, Option<String>> {
+    pub(crate) async fn hold_writes_for_test(&self) -> impl Drop + '_ {
         self.written.lock().await
     }
 

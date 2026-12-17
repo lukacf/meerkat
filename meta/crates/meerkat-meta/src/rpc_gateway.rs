@@ -26664,7 +26664,7 @@ impl GatewayMemoryGatingBridge {
                 return Err("runtime not yet bound".to_string());
             };
             let result = runtime
-                .evaluate_gating_action(crate::runtime::GatingEvaluateRequest {
+                .evaluate_promotion_gate(crate::runtime::GatingEvaluateRequest {
                     action: description.to_string(),
                     actor_id: format!("{STEWARD_GATE_ACTOR_PREFIX}{realm}"),
                     risk_tier: crate::runtime::GatingRiskTier::R3,
@@ -26793,10 +26793,22 @@ async fn serve_steward_promotion_gates_then(
             None
         }
     };
+    if let Some(waiting) = waiting.as_deref() {
+        runtime
+            .module_runtime_handle()
+            .lock()
+            .await
+            .reconcile_promotion_consumers(
+                waiting
+                    .iter()
+                    .map(|promotion| promotion.pending_id.as_str()),
+            );
+    }
     runtime
-        .register_gating_resolution_observer(Arc::new(crate::PromotionGateResolver::new(
+        .register_gating_resolution_observer(Arc::new(crate::PromotionGateResolver::with_owner(
             Arc::clone(steward),
             tokio::runtime::Handle::current(),
+            Arc::downgrade(&runtime.module_runtime_handle()),
         )))
         .await;
     once_the_steward_listens.await;
@@ -27001,7 +27013,7 @@ async fn gate_ends_no_steward_heard(
 /// state is restored) is told to nobody, and its promotion would wait on a
 /// gate nobody can decide, until the store's own expiry. So once the
 /// steward listens, each promotion that waits on a gate the owner no longer
-/// holds is settled by the end the owner's audit kept
+/// holds is settled by the verdict the owner kept
 /// ([`gate_ends_no_steward_heard`]), through
 /// [`crate::memory::StewardEngine::resolve_gating_notice`], exactly as the
 /// notice of that end would have settled it:
@@ -27009,26 +27021,15 @@ async fn gate_ends_no_steward_heard(
 /// - a timeout or a withdrawal expires it, and a rejection denies it;
 /// - an escalation re-keys it to its successor, whose standing is read in
 ///   turn;
-/// - a gate the owner neither holds nor kept an end of can never be decided
-///   (the owner dropped it at its bound on pending requests, or its end has
-///   left the bounded audit), and its promotion is expired
+/// - a gate an earlier owner lost before upgrade has no live request
+///   and no proof. Its promotion expires
 ///   ([`crate::memory::steward::GATE_NOT_KNOWN_CAUSE`]);
-/// - an approval is applied. No door of a gateway decides a gate before its
-///   steward listens, so an approval the audit kept with a promotion that
-///   still waits is one of a process that ended between the decision and
-///   its settlement: the staged batch is committed now, or the promotion is
-///   expired where the live function expires an approved one (the steward's
-///   write limit excludes the target scope now, or the batch no longer
-///   commits). It is applied only where the audit shows who made it, and
-///   that it was made as the approver the gate named, or of a gate that
-///   named none ([`crate::runtime::GatingRecordedApproval`]): an approval
-///   the audit shows as another approver's, one whose row names no
-///   approver or an empty one (an earlier release's Rust door took a
-///   decision under an empty approver id), and one of a gate whose creation
-///   row the audit no longer holds commit nothing and are logged, and the
-///   promotion waits for the store's own expiry. A gate ends once: an
-///   approval the audit holds after another end of the same gate is not its
-///   end, and the promotion is settled by the first.
+/// - an approval may have been stored before the steward saw it. Apply
+///   that approval only with a named, eligible decider and under the
+///   steward's current write limits. V3 pins the chain and verdict until
+///   settlement. Older releases kept only audit evidence. Incomplete
+///   approval evidence there leaves a promotion for the store to expire.
+///   Contradictory verdicts stop recovery.
 ///
 /// An approval is applied at most once. The launch's store writes an
 /// approval as one unit ([`crate::StewardStore::commit_gated_promotion`]):
@@ -27046,8 +27047,8 @@ async fn gate_ends_no_steward_heard(
 /// is applied again or discarded.
 ///
 /// Nothing is settled by an owner that did not read its stored state. A
-/// process whose stored gating state could not be read or restored keeps
-/// gating in memory and leaves that state as it is
+/// process whose stored gating state could not be read or restored
+/// refuses gating changes and leaves that state as it is
 /// ([`crate::gating_persistence`]): its owner holds no request and no audit
 /// row, every gate would read as not known, and the gates the stored state
 /// holds may still be alive. So a start settles only where the owner's
@@ -27116,7 +27117,9 @@ async fn settle_promotions_whose_gate_ended(
                 "agent memory steward: replaying the end of a gate that ended before the \
                  steward listened"
             );
-            steward.resolve_gating_notice(notice).await;
+            steward
+                .resolve_and_confirm(notice, &Arc::downgrade(&runtime.module_runtime_handle()))
+                .await;
             replayed = true;
         }
     }
@@ -38160,6 +38163,7 @@ mod steward_promotion_gate_tests {
             .find(|entry| entry.pending_id == pending_id)
             .expect("the stored gating state holds the gate");
         request.deadline_at_ms = request.created_at_ms;
+        stored.sync_deadlines_for_test();
         state.store_gating_state(Some(&stored)).await;
 
         let launch = Launch::start(state, json!({}), Steward::Listening).await;
@@ -38214,6 +38218,7 @@ mod steward_promotion_gate_tests {
             .find(|entry| entry.pending_id == pending_id)
             .expect("the stored gating state holds the gate");
         request.deadline_at_ms = request.created_at_ms;
+        stored.sync_deadlines_for_test();
         state.store_gating_state(Some(&stored)).await;
 
         let launch = Launch::start(state, json!({}), Steward::ListeningAndSettlingFirst).await;
@@ -38286,6 +38291,7 @@ mod steward_promotion_gate_tests {
         for request in &mut stored.pending {
             request.deadline_at_ms = request.created_at_ms;
         }
+        stored.sync_deadlines_for_test();
         state.store_gating_state(Some(&stored)).await;
 
         let launch = Launch::start(state, json!({}), Steward::Listening).await;
@@ -38318,9 +38324,8 @@ mod steward_promotion_gate_tests {
     }
 
     /// A gateway that cannot read its stored gating state (a document that
-    /// is no gating state, or one a later release wrote) keeps gating in
-    /// memory for that process, with an owner that holds nothing, and
-    /// leaves the stored state as it is. Its start settles nothing: the
+    /// is no gating state, or one a later release wrote) refuses new gates
+    /// and leaves the stored state as it is. Its start settles nothing: the
     /// gates the stored state holds may still be alive, and an owner that
     /// read nothing cannot tell a gate that ended from one it does not
     /// know. Once the stored state is read again, the gate waits as before
@@ -38413,6 +38418,7 @@ mod steward_promotion_gate_tests {
         for request in &mut stored.pending {
             request.deadline_at_ms = request.created_at_ms;
         }
+        stored.sync_deadlines_for_test();
         state.store_gating_state(Some(&stored)).await;
 
         let candidate = Launch::start(state, json!({}), Steward::ListeningInACandidate).await;
@@ -38467,6 +38473,7 @@ mod steward_promotion_gate_tests {
             for request in &mut stored.pending {
                 request.deadline_at_ms = deadline_at_ms;
             }
+            stored.sync_deadlines_for_test();
             state.store_gating_state(Some(&stored)).await;
             let gating_before = state.gating_document().await;
             let rows_before = state.memory_rows();
@@ -38670,6 +38677,7 @@ mod steward_promotion_gate_tests {
         for request in &mut stored.pending {
             request.deadline_at_ms = request.created_at_ms;
         }
+        stored.sync_deadlines_for_test();
         state.store_gating_state(Some(&stored)).await;
         let candidate = Launch::start(state, json!({}), Steward::ListeningInACandidate).await;
         assert_eq!(
@@ -38933,6 +38941,7 @@ mod steward_promotion_gate_tests {
                     );
                 }
             }
+            stored.as_v2_for_test();
             state.store_gating_state(Some(&stored)).await;
 
             let launch = Launch::start(state, json!({}), Steward::Listening).await;
@@ -38982,6 +38991,7 @@ mod steward_promotion_gate_tests {
         let mut stored = state.gating_state().await;
         let approved = stored_row(&stored, "approval_decided", &pending_id);
         stored.audit[approved].detail["approver_id"] = json!("");
+        stored.as_v2_for_test();
         state.store_gating_state(Some(&stored)).await;
 
         let launch = Launch::start(state, json!({}), Steward::Listening).await;
@@ -38991,13 +39001,8 @@ mod steward_promotion_gate_tests {
         let _ = launch.shut_down().await;
     }
 
-    /// A request ends once, and its first end is its end. The gating owner
-    /// refuses a decision of a request that has ended, so its audit shows
-    /// no approval after another end: the stored audit is changed by hand
-    /// here, to hold a timeout of the request before its approval. The
-    /// start applies no such approval: the promotion is expired, as the
-    /// timeout expires it, nothing is committed, and a later start commits
-    /// nothing either.
+    /// A legacy document with two verdicts cannot arise from one
+    /// authority. Keep its bytes for repair and settle neither verdict.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_approval_the_audit_holds_after_the_end_of_its_gate_is_not_applied() {
         let (state, note, pending_id) = ended_after_an_approval(OTHER).await;
@@ -39019,29 +39024,15 @@ mod steward_promotion_gate_tests {
             "origin": null,
         });
         stored.audit.insert(approved, timed_out);
+        stored.as_v2_for_test();
         state.store_gating_state(Some(&stored)).await;
 
+        let original = state.gating_document().await;
         let launch = Launch::start(state, json!({}), Steward::Listening).await;
-        assert_eq!(
-            launch.promotion(&pending_id),
-            "expired",
-            "the first end of the gate settles the promotion"
-        );
-        assert_eq!(launch.settled_at_start, 1);
-        assert!(
-            launch.shared_titles().await.is_empty(),
-            "an approval after the end of its gate is not applied"
-        );
-        assert!(matches!(
-            launch.record(&note).await.status,
-            RecordStatus::Quarantined { .. }
-        ));
-
-        let launch = launch.restart().await;
         assert_eq!(launch.settled_at_start, 0);
-        assert_eq!(launch.promotion(&pending_id), "expired");
-        assert!(launch.shared_titles().await.is_empty());
-        let _ = launch.shut_down().await;
+        launch.nothing_applied(&pending_id, &note).await;
+        let state = launch.shut_down().await;
+        assert_eq!(state.gating_document().await, original);
     }
 
     /// A commit and the settlement that follows it are two writes. A
@@ -39194,6 +39185,7 @@ mod steward_promotion_gate_tests {
                     for request in &mut stored.pending {
                         request.deadline_at_ms = request.created_at_ms;
                     }
+                    stored.sync_deadlines_for_test();
                     state.store_gating_state(Some(&stored)).await;
                     Launch::start(state, json!({}), Steward::Listening).await
                 }
@@ -39307,22 +39299,30 @@ mod steward_promotion_gate_tests {
             .await
             .expect("the launch keeps its gating state across restarts");
         let held = writer.hold_writes_for_test().await;
-        let decided = launch.decide(&pending_id, OTHER, "approve").await;
-        assert!(decided["error"].is_null(), "{decided}");
-        tokio::time::sleep(A_MOMENT).await;
-        launch.nothing_applied(&pending_id, &note).await;
-        assert!(
-            launch
-                .state
-                .gating_state()
-                .await
-                .pending
-                .iter()
-                .any(|request| request.pending_id == pending_id),
-            "the stored gating state does not hold the approval yet"
-        );
+        {
+            let decision = launch.decide(&pending_id, OTHER, "approve");
+            tokio::pin!(decision);
+            assert!(
+                tokio::time::timeout(A_MOMENT, &mut decision).await.is_err(),
+                "the decision cannot be acknowledged before the write"
+            );
+            tokio::time::sleep(A_MOMENT).await;
+            launch.nothing_applied(&pending_id, &note).await;
+            assert!(
+                launch
+                    .state
+                    .gating_state()
+                    .await
+                    .pending
+                    .iter()
+                    .any(|request| request.pending_id == pending_id),
+                "the stored gating state does not hold the approval yet"
+            );
 
-        drop(held);
+            drop(held);
+            let decided = decision.await;
+            assert!(decided["error"].is_null(), "{decided}");
+        }
         launch.settled(&pending_id, "committed").await;
         let stored = launch.state.gating_state().await;
         stored_row(&stored, "approval_decided", &pending_id);
@@ -39354,8 +39354,14 @@ mod steward_promotion_gate_tests {
                     .expect("the launch keeps its gating state across restarts"),
             ));
         let held = writer.hold_writes_for_test().await;
-        let decided = launch.decide(&pending_id, OTHER, "approve").await;
-        assert!(decided["error"].is_null(), "{decided}");
+        {
+            let decision = launch.decide(&pending_id, OTHER, "approve");
+            tokio::pin!(decision);
+            assert!(
+                tokio::time::timeout(A_MOMENT, &mut decision).await.is_err(),
+                "the decision cannot be acknowledged before the write"
+            );
+        }
         tokio::time::sleep(A_MOMENT).await;
         std::mem::forget(held);
         let Launch { runtime, state, .. } = launch;
@@ -39397,7 +39403,10 @@ mod steward_promotion_gate_tests {
             .expect("the launch keeps its gating state across restarts");
         writer.fail_writes_for_test(true);
         let decided = launch.decide(&pending_id, OTHER, "approve").await;
-        assert!(decided["error"].is_null(), "{decided}");
+        assert_eq!(
+            decided["error"]["data"]["kind"],
+            "gating_commit_unconfirmed"
+        );
         tokio::time::sleep(A_MOMENT).await;
         launch.nothing_applied(&pending_id, &note).await;
         assert!(
@@ -39446,7 +39455,10 @@ mod steward_promotion_gate_tests {
             .expect("the launch keeps its gating state across restarts");
         writer.fail_writes_for_test(true);
         let rejected = launch.decide(&pending_id, OTHER, "reject").await;
-        assert!(rejected["error"].is_null(), "{rejected}");
+        assert_eq!(
+            rejected["error"]["data"]["kind"],
+            "gating_commit_unconfirmed"
+        );
         assert_eq!(
             serve_steward_promotion_gates(&launch.runtime, &launch.steward).await,
             0,
@@ -39540,14 +39552,22 @@ mod steward_promotion_gate_tests {
         let first = ask(&launch, "a first action").await;
         launch.gate_is_stored(&first).await;
         let held = writer.hold_writes_for_test().await;
-        let rejected = launch.decide(&first, OTHER, "reject").await;
-        assert!(rejected["error"].is_null(), "{rejected}");
-        tokio::time::sleep(A_MOMENT).await;
-        assert!(
-            told.ends().is_empty(),
-            "the rejection is not stored yet, and nobody is told of it"
-        );
-        drop(held);
+        {
+            let decision = launch.decide(&first, OTHER, "reject");
+            tokio::pin!(decision);
+            assert!(
+                tokio::time::timeout(A_MOMENT, &mut decision).await.is_err(),
+                "the decision cannot be acknowledged before the write"
+            );
+            tokio::time::sleep(A_MOMENT).await;
+            assert!(
+                told.ends().is_empty(),
+                "the rejection is not stored yet, and nobody is told of it"
+            );
+            drop(held);
+            let rejected = decision.await;
+            assert!(rejected["error"].is_null(), "{rejected}");
+        }
         crate::test_wait::poll_until(
             "the observer is told of the rejection once it is stored",
             crate::test_wait::STRUCTURAL_BACKSTOP,
@@ -39563,7 +39583,10 @@ mod steward_promotion_gate_tests {
         launch.gate_is_stored(&second).await;
         writer.fail_writes_for_test(true);
         let rejected = launch.decide(&second, OTHER, "reject").await;
-        assert!(rejected["error"].is_null(), "{rejected}");
+        assert_eq!(
+            rejected["error"]["data"]["kind"],
+            "gating_commit_unconfirmed"
+        );
         tokio::time::sleep(A_MOMENT).await;
         assert_eq!(
             told.ends(),
@@ -39590,14 +39613,17 @@ mod steward_promotion_gate_tests {
             .runtime
             .register_gating_resolution_observer(told.clone())
             .await;
-        let third = ask(&launch, "a third action").await;
-        let rejected = launch.decide(&third, OTHER, "reject").await;
-        assert!(rejected["error"].is_null(), "{rejected}");
-        assert_eq!(
-            told.ends(),
-            vec![third],
-            "a runtime that keeps its gating state in memory only tells inside the call"
-        );
+        let denied = launch
+            .stdio(
+                "meta/gating/evaluate",
+                json!({
+                    "action":"third","actor_id":"requester","risk_tier":"r3",
+                }),
+            )
+            .await;
+        assert!(denied["result"]["pending_id"].is_null(), "{denied}");
+        assert!(told.ends().is_empty());
+        assert!(launch.pending().await.is_empty());
         let _ = launch.shut_down().await;
     }
 
@@ -39656,25 +39682,37 @@ mod steward_promotion_gate_tests {
         // The escalation: its write fails once and is to be tried again.
         writer.fail_writes_for_test(true);
         let escalated = launch.decide(&pending_id, OTHER, "escalate").await;
-        let successor = escalated["result"]["next_pending_id"]
-            .as_str()
-            .unwrap_or_else(|| panic!("the escalation names its successor: {escalated}"))
-            .to_string();
+        assert_eq!(
+            escalated["error"]["data"]["kind"],
+            "gating_commit_unconfirmed"
+        );
+        let pending = launch.pending().await;
+        assert_eq!(pending.len(), 1);
+        let successor = id_of(&pending[0]);
+        assert_ne!(successor, pending_id);
         tokio::time::sleep(A_MOMENT).await;
         writer.fail_writes_for_test(false);
         // The approval of the successor: no write goes on, so its write
         // waits, and so does the next try of the escalation's.
         let held = writer.hold_writes_for_test().await;
-        let approved = launch.decide(&successor, APPROVER, "approve").await;
-        assert!(approved["error"].is_null(), "{approved}");
-        tokio::time::sleep(A_MOMENT * 3).await;
-        assert!(
-            told.ends().is_empty(),
-            "nobody is told of an end that is not stored"
-        );
-        launch.nothing_applied(&pending_id, &note).await;
+        {
+            let decision = launch.decide(&successor, APPROVER, "approve");
+            tokio::pin!(decision);
+            assert!(
+                tokio::time::timeout(A_MOMENT, &mut decision).await.is_err(),
+                "the decision cannot be acknowledged before the write"
+            );
+            tokio::time::sleep(A_MOMENT * 3).await;
+            assert!(
+                told.ends().is_empty(),
+                "nobody is told of an end that is not stored"
+            );
+            launch.nothing_applied(&pending_id, &note).await;
 
-        drop(held);
+            drop(held);
+            let approved = decision.await;
+            assert!(approved["error"].is_null(), "{approved}");
+        }
         crate::test_wait::poll_until(
             "the observer is told of both ends",
             crate::test_wait::STRUCTURAL_BACKSTOP,
@@ -39924,7 +39962,10 @@ mod steward_promotion_gate_tests {
             .expect("the launch keeps its gating state across restarts");
         writer.fail_writes_for_test(true);
         let rejected = launch.decide(&pending_id, OTHER, "reject").await;
-        assert!(rejected["error"].is_null(), "{rejected}");
+        assert_eq!(
+            rejected["error"]["data"]["kind"],
+            "gating_commit_unconfirmed"
+        );
 
         let runtime = Arc::clone(&launch.runtime);
         let state = launch.shut_down().await;
@@ -40044,7 +40085,10 @@ mod steward_promotion_gate_tests {
             .expect("the launch keeps its gating state across restarts");
         writer.fail_writes_for_test(true);
         let rejected = launch.decide(&pending_id, OTHER, "reject").await;
-        assert!(rejected["error"].is_null(), "{rejected}");
+        assert_eq!(
+            rejected["error"]["data"]["kind"],
+            "gating_commit_unconfirmed"
+        );
         assert_eq!(
             launch.runtime.store_gating_state().await,
             GatingStateStored::NotStored,

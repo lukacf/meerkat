@@ -1263,6 +1263,10 @@ pub struct StewardEngine {
     store: Arc<dyn StewardStore>,
     transcripts: Arc<dyn TranscriptSource>,
     gating: Option<Arc<dyn MemoryGatingBridge>>,
+    // A gate can end as soon as admission returns, before its pending-id
+    // mapping has reached the store. Only the promotion resolver waits
+    // for in-progress mappings. Enqueues can run concurrently.
+    linking_promotions: tokio::sync::RwLock<()>,
     conflicts: Option<Arc<dyn MemoryConflictBridge>>,
     events: Option<Arc<dyn MemoryEventSink>>,
     mob_context: Option<Arc<dyn MobPurposeSource>>,
@@ -1306,6 +1310,7 @@ impl StewardEngine {
             store,
             transcripts,
             gating: None,
+            linking_promotions: tokio::sync::RwLock::new(()),
             conflicts: None,
             events: None,
             mob_context: None,
@@ -4410,6 +4415,7 @@ impl StewardEngine {
             scope.kind_str(),
             scope.key(),
         );
+        let _linking = self.linking_promotions.read().await;
         let pending_id = match gating
             .enqueue_promotion_gate(&self.realm, &description, scope.key(), source_id)
             .await
@@ -5195,8 +5201,55 @@ pub struct PromotionGateResolver {
     ends: tokio::sync::mpsc::UnboundedSender<GatingResolutionNotice>,
 }
 
+type GateOwner = std::sync::Weak<tokio::sync::Mutex<crate::runtime::MetaRuntimeHandle>>;
+
+impl StewardEngine {
+    /// A task completing is insufficient evidence of settlement. It can
+    /// return early after a failed lookup or while a stage is still waiting.
+    pub(crate) async fn resolve_and_confirm(
+        &self,
+        notice: GatingResolutionNotice,
+        owner: &GateOwner,
+    ) {
+        let id = notice.pending_id.clone();
+        let tracking = if let Some(owner) = owner.upgrade() {
+            owner.lock().await.promotion_depends_on(&id)
+        } else {
+            false
+        };
+        if tracking {
+            // Join the end of any pending-id handoff. Release before I/O.
+            drop(self.linking_promotions.write().await);
+        }
+        let staged = tracking
+            && notice.next_pending_id.is_none()
+            && matches!(
+                self.store.pending_promotion_by_id(&self.realm, &id).await,
+                Ok(Some(_))
+            );
+        self.resolve_gating_notice(notice).await;
+        if staged
+            && matches!(
+                self.store.pending_promotion_by_id(&self.realm, &id).await,
+                Ok(None)
+            )
+            && let Some(owner) = owner.upgrade()
+        {
+            owner.lock().await.consume_promotion_end(&id);
+        }
+    }
+}
+
 impl PromotionGateResolver {
     pub fn new(engine: Arc<StewardEngine>, handle: tokio::runtime::Handle) -> Self {
+        Self::with_owner(engine, handle, GateOwner::new())
+    }
+
+    pub(crate) fn with_owner(
+        engine: Arc<StewardEngine>,
+        handle: tokio::runtime::Handle,
+        owner: GateOwner,
+    ) -> Self {
         let (ends, mut told) = tokio::sync::mpsc::unbounded_channel::<GatingResolutionNotice>();
         handle.spawn(async move {
             while let Some(notice) = told.recv().await {
@@ -5205,8 +5258,10 @@ impl PromotionGateResolver {
                 // Each settlement runs in a task of its own, so that one
                 // that fails does not end the ones after it, and is awaited
                 // here, so that the next end is settled after this one.
+                let owner = owner.clone();
                 let settled =
-                    tokio::spawn(async move { engine.resolve_gating_notice(notice).await }).await;
+                    tokio::spawn(async move { engine.resolve_and_confirm(notice, &owner).await })
+                        .await;
                 if let Err(error) = settled {
                     tracing::error!(
                         %pending_id,

@@ -6229,10 +6229,10 @@ export class MobHandle {
    * followed along its escalations to the live successor, which is
    * withdrawn; the result's `pendingId` names the id actually withdrawn. A
    * request already decided, timed out or withdrawn (or whose escalation
-   * chain ended so) answers an unknown id. The chain is read from the gating
-   * audit, which keeps only the last 512 records: if the escalation record
-   * has aged out, withdrawing the original id answers an unknown id although
-   * the successor is still pending, so withdraw the successor by its own id.
+   * chain ended so) answers an unknown id. The owner retains every ID while
+   * a chain stays open. For a legacy snapshot with missing escalation
+   * records, use the current pending ID. Refresh pending requests before
+   * retrying a withdrawal with an unconfirmed commit.
    */
   async gatingWithdraw(
     pendingId: string,

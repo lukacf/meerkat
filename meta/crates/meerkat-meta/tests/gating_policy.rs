@@ -16,7 +16,6 @@
     clippy::useless_vec
 )]
 use std::path::PathBuf;
-use std::process::Command;
 use std::time::Duration;
 
 use meerkat_meta::{
@@ -59,30 +58,12 @@ fn runtime_without_escalation_routes() -> meerkat_meta::MetaRuntimeHandle {
 }
 
 fn fixture_binary_path() -> PathBuf {
-    if let Ok(path) = std::env::var("CARGO_BIN_EXE_mcp_fixture") {
-        return PathBuf::from(path);
-    }
-
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root");
-    let binary_path = workspace_root
-        .join("target")
-        .join("debug")
-        .join("mcp_fixture");
-    if binary_path.exists() {
-        return binary_path;
-    }
-
-    let status = Command::new("cargo")
-        .args(["build", "-p", "meerkat-meta", "--bin", "mcp_fixture"])
-        .current_dir(workspace_root)
-        .status()
-        .expect("build mcp_fixture");
-    assert!(status.success(), "building mcp_fixture must succeed");
-    binary_path
+    // An archived nextest run can relocate the binary. Otherwise Cargo
+    // already built the fixture as part of this integration target.
+    std::env::var_os("CARGO_BIN_EXE_mcp_fixture").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_mcp_fixture")),
+        PathBuf::from,
+    )
 }
 
 fn fixture_module(id: &str, fixture_binary: &std::path::Path) -> ModuleConfig {
@@ -107,62 +88,160 @@ fn mcp_env(extra: &[(&str, &str)]) -> Vec<(String, String)> {
     env
 }
 
-fn runtime_for_gating_with_routing_delivery() -> meerkat_meta::MetaRuntimeHandle {
-    let fixture_binary = fixture_binary_path();
-    start_meta_runtime(
-        MetaConfig {
-            modules: vec![
-                fixture_module("router", &fixture_binary),
-                fixture_module("delivery", &fixture_binary),
-            ],
-            discovery: DiscoverySpec {
-                namespace: "phase12-routing".to_string(),
-                modules: vec!["router".to_string(), "delivery".to_string()],
-            },
-            pre_spawn: vec![
-                PreSpawnData {
-                    module_id: "router".to_string(),
-                    env: mcp_env(&[]),
-                },
-                PreSpawnData {
-                    module_id: "delivery".to_string(),
-                    env: mcp_env(&[]),
-                },
-            ],
+fn notification_config(extra: &[(&str, &str)]) -> MetaConfig {
+    let fixture = fixture_binary_path();
+    MetaConfig {
+        modules: vec![
+            fixture_module("router", &fixture),
+            fixture_module("delivery", &fixture),
+        ],
+        discovery: DiscoverySpec {
+            namespace: "phase12-routing".to_string(),
+            modules: vec!["router".into(), "delivery".into()],
         },
+        pre_spawn: vec![
+            PreSpawnData {
+                module_id: "router".into(),
+                env: mcp_env(&[]),
+            },
+            PreSpawnData {
+                module_id: "delivery".into(),
+                env: mcp_env(extra),
+            },
+        ],
+    }
+}
+
+fn runtime_for_gating_with_routing_delivery() -> meerkat_meta::MetaRuntimeHandle {
+    start_meta_runtime(notification_config(&[]), vec![], Duration::from_secs(2))
+        .expect("runtime starts")
+}
+
+fn runtime_for_gating_with_forced_failed_delivery() -> meerkat_meta::MetaRuntimeHandle {
+    start_meta_runtime(
+        notification_config(&[("META_PHASE_C_DELIVERY_FORCE_FAIL", "1")]),
         vec![],
         Duration::from_secs(2),
     )
     .expect("runtime starts")
 }
 
-fn runtime_for_gating_with_forced_failed_delivery() -> meerkat_meta::MetaRuntimeHandle {
-    let fixture_binary = fixture_binary_path();
-    start_meta_runtime(
-        MetaConfig {
-            modules: vec![
-                fixture_module("router", &fixture_binary),
-                fixture_module("delivery", &fixture_binary),
-            ],
-            discovery: DiscoverySpec {
-                namespace: "phase12-routing-fail".to_string(),
-                modules: vec!["router".to_string(), "delivery".to_string()],
-            },
-            pre_spawn: vec![
-                PreSpawnData {
-                    module_id: "router".to_string(),
-                    env: mcp_env(&[]),
-                },
-                PreSpawnData {
-                    module_id: "delivery".to_string(),
-                    env: mcp_env(&[("META_PHASE_C_DELIVERY_FORCE_FAIL", "1")]),
-                },
-            ],
-        },
-        vec![],
-        Duration::from_secs(2),
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_gate_precedes_the_external_notice_and_a_late_answer_cannot_reopen_it() {
+    use meerkat_meta::{
+        GatingDecideRequest, GatingDecision, GatingOutcome, GatingStateSnapshot,
+        PersistentMetadataStore, SqliteMetadataStore, UnifiedRuntime,
+    };
+    use std::sync::Arc;
+    let directory = tempfile::tempdir().unwrap();
+    let db = directory.path().join("metadata.sqlite");
+    let log = directory.path().join("module.log");
+    let config = notification_config(&[
+        ("META_PHASE_C_LOG_PATH", log.to_str().unwrap()),
+        ("META_PHASE_C_DELAY_ON", "call_tool:delivery.send"),
+        ("META_PHASE_C_DELAY_MS", "1600"),
+    ]);
+    let definition=meerkat_mob::MobDefinition::from_toml(
+        "[mob]\nid = \"approval-test\"\n[profiles.default]\nmodel = \"gpt-5.5\"\nexternal_addressable = true\n",
+    ).unwrap();
+    let host = Arc::new(
+        Box::pin(
+            UnifiedRuntime::builder()
+                .definition(definition)
+                .module_config(config)
+                .persistent_metadata(Arc::new(SqliteMetadataStore::open(&db).unwrap()))
+                .keep_gating_state(true)
+                .default_llm_client(Arc::new(meerkat_client::TestClient::default()))
+                .timeout(Duration::from_secs(2))
+                .build(),
+        )
+        .await
+        .unwrap(),
+    );
+    let reader = SqliteMetadataStore::open(&db).unwrap();
+    let evaluating = {
+        let host = Arc::clone(&host);
+        tokio::spawn(async move {
+            host.evaluate_gating_action(
+                serde_json::from_value(json!({
+                    "action":"publish","actor_id":"writer","risk_tier":"r3",
+                    "requested_approver":"reviewer",
+                    "approval_recipient":"local","approval_channel":"test",
+                }))
+                .unwrap(),
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("delivery:delay:call_tool:delivery.send")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the adapter received the notice");
+    // Read the real pre-reply commit from a second SQLite connection.
+    let document = reader
+        .realm_document("gating/state")
+        .await
+        .unwrap()
+        .unwrap();
+    let stored: GatingStateSnapshot = serde_json::from_str(&document).unwrap();
+    assert_eq!(stored.pending.len(), 1);
+    let id = stored.pending[0].pending_id.clone();
+    assert!(stored.pending[0].approval_delivery_id.is_none());
+    let mut recovered = runtime_without_escalation_routes();
+    recovered.restore_gating_state(stored).unwrap();
+    assert_eq!(recovered.list_gating_pending()[0].pending_id, id);
+    assert!(
+        recovered
+            .gating_audit_entries(10)
+            .iter()
+            .any(|row| row.event_type == "approval_notification"
+                && row.detail["disposition"] == "unknown")
+    );
+    // The host remains usable during the adapter call.
+    tokio::time::timeout(
+        Duration::from_millis(1000),
+        host.decide_gating_action(GatingDecideRequest {
+            pending_id: id.clone(),
+            approver_id: "reviewer".into(),
+            decision: GatingDecision::Reject,
+            reason: None,
+        }),
     )
-    .expect("runtime starts")
+    .await
+    .expect("the adapter does not hold the owner")
+    .unwrap();
+    assert!(!evaluating.is_finished());
+    evaluating.await.unwrap();
+    let committed: GatingStateSnapshot = serde_json::from_str(
+        &reader
+            .realm_document("gating/state")
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(committed.pending.is_empty());
+    let notification = committed
+        .audit
+        .iter()
+        .find(|row| row.event_type == "approval_notification")
+        .unwrap();
+    assert_eq!(notification.outcome, GatingOutcome::SafeDraft);
+    assert_eq!(notification.detail["disposition"], "acknowledged");
+    assert_eq!(
+        std::fs::read_to_string(log)
+            .unwrap()
+            .matches("delivery:call:delivery.send:")
+            .count(),
+        1
+    );
+    let _ = host.shutdown().await;
 }
 
 #[test]
@@ -1599,11 +1678,12 @@ fn gating_snapshot_accepts_legacy_and_epoch_ids_and_rejects_malformed_ones() {
         .expect("request"),
     );
     let current = source.gating_state_snapshot();
-    assert_eq!(current.version, 2);
+    assert_eq!(current.version, 3);
     let epoch = current.owner_epoch.clone().expect("owner epoch");
 
     let mut v1_json = serde_json::to_value(&current).expect("snapshot json");
     v1_json["version"] = json!(1);
+    v1_json.as_object_mut().unwrap().remove("protocol");
     v1_json
         .as_object_mut()
         .expect("object")
@@ -1619,7 +1699,15 @@ fn gating_snapshot_accepts_legacy_and_epoch_ids_and_rejects_malformed_ones() {
         .restore_gating_state(v1.clone())
         .expect("released version 1 snapshot restores");
 
-    let mut mixed = current.clone();
+    // The v2 snapshot has no chain ledger. Importing it with multiple
+    // generations of IDs must bind both open requests into v3.
+    let mut legacy = serde_json::to_value(&current).expect("v2 fields");
+    legacy["version"] = json!(2);
+    legacy
+        .as_object_mut()
+        .expect("a document")
+        .remove("protocol");
+    let mut mixed: GatingStateSnapshot = serde_json::from_value(legacy).expect("v2");
     mixed.pending.push(v1.pending[0].clone());
     mixed.audit[0].audit_id = format!("gate-audit-v2-{}-000007", "0".repeat(32));
     runtime_for_gating()
@@ -1659,10 +1747,10 @@ fn gating_snapshot_accepts_legacy_and_epoch_ids_and_rejects_malformed_ones() {
         );
     }
     let mut future = current;
-    future.version = 3;
+    future.version = 4;
     assert_eq!(
         runtime_for_gating().restore_gating_state(future),
-        Err(GatingStateRestoreError::UnsupportedVersion(3))
+        Err(GatingStateRestoreError::UnsupportedVersion(4))
     );
 }
 
@@ -1727,6 +1815,8 @@ fn gating_restore_retains_legacy_records_and_applies_owner_expiry() {
         .expect("request"),
     );
     let mut json = serde_json::to_value(source.gating_state_snapshot()).expect("snapshot");
+    json["version"] = json!(2);
+    json.as_object_mut().expect("a document").remove("protocol");
     let pending = json["pending"][0].as_object_mut().expect("pending record");
     pending.remove("origin");
     pending.remove("rationale");

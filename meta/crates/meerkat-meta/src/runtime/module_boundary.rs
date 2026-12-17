@@ -169,6 +169,14 @@ pub(super) fn call_module_mcp_tool_json(
     timeout_duration: Duration,
 ) -> Result<Value, RuntimeBoundaryError> {
     let response = call_module_mcp_tool_text(module, pre_spawn, tool_name, args, timeout_duration)?;
+    decode_module_json(module, tool_name, response)
+}
+
+pub(super) fn decode_module_json(
+    module: &ModuleConfig,
+    tool_name: &str,
+    response: String,
+) -> Result<Value, RuntimeBoundaryError> {
     serde_json::from_str::<Value>(&response).map_err(|_| {
         RuntimeBoundaryError::Mcp(McpBoundaryError::InvalidJsonResponse {
             module_id: module.id.clone(),

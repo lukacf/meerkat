@@ -160,7 +160,7 @@ serde = { version = "1", features = ["derive"] }
 # YAML: pure Rust, no `unsafe`. A caret requirement: Cargo unifies it with
 # Meerkat Core's exact pin, and Cargo.lock holds the version.
 serde-saphyr = { version = "2.0.0", default-features = false, features = ["deserialize"] }
-serde_json = "1.0.157"
+serde_json = { version = "1.0.157", features = ["raw_value"] }
 jsonschema = { workspace = true }
 uuid = { version = "1", features = ["v5"] }
 schemars = "1.2.1"
@@ -190,6 +190,11 @@ futures = "0.3"
 fs2 = "0.4"
 object_store = { version = "0.13", features = ["fs"] }
 meerkat-core = { workspace = true }
+# Meta owns the R3 chain and publication obligation. The generated set
+# operations refer directly to indexmap.
+meerkat-machine-dsl.workspace = true
+meerkat-machine-schema.workspace = true
+indexmap.workspace = true
 meerkat-client = { workspace = true, default-features = true }
 # The raw client wrappers carry the wrapped client's controller surface and
 # prepared (governed) dispatch, whose types meerkat-client does not re-export.
@@ -351,6 +356,9 @@ name = "access_control_console"
 path = "../../examples/005-access-control-pack/server.rs"
 
 [dev-dependencies]
+# Rendering models is a test dependency only.
+meerkat-machine-codegen.workspace = true
+syn = { version = "2", features = ["full", "visit"] }
 serde_json = "1.0.157"
 # Process CPU-time deltas (never wall clock) for the idle-CPU regression
 # gate (tests/idle_cpu_gate.rs); safe wrapper because unsafe_code is forbidden.

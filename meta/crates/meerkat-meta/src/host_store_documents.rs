@@ -1212,6 +1212,27 @@ impl PersistentMetadataStore for SpiMetadataStore {
             .map_err(io_error)
     }
 
+    async fn compare_exchange_realm_document(
+        self: std::sync::Arc<Self>,
+        key: &str,
+        expected: Option<std::sync::Arc<str>>,
+        replacement: std::sync::Arc<str>,
+    ) -> Result<bool, MetadataStoreError> {
+        self.documents
+            .update(&realm_document_key(key), |current| {
+                Ok(if current == expected.as_deref().map(str::as_bytes) {
+                    (
+                        DocumentChange::Replace(replacement.as_bytes().to_vec()),
+                        true,
+                    )
+                } else {
+                    (DocumentChange::Keep, false)
+                })
+            })
+            .await
+            .map_err(io_error)
+    }
+
     async fn realm_document_keys(&self, prefix: &str) -> Result<Vec<String>, MetadataStoreError> {
         Ok(self
             .documents

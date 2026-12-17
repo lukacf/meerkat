@@ -1347,6 +1347,20 @@ pub trait PersistentMetadataStore: Send + Sync {
         )))
     }
 
+    /// Atomically create an absent document or replace the exact version
+    /// read under this writer. Durable approval storage requires this
+    /// capability. Implementations without a write fence fail closed.
+    async fn compare_exchange_realm_document(
+        self: std::sync::Arc<Self>,
+        key: &str,
+        _expected: Option<std::sync::Arc<str>>,
+        _replacement: std::sync::Arc<str>,
+    ) -> Result<bool, MetadataStoreError> {
+        Err(MetadataStoreError::Io(format!(
+            "no atomic realm document writer for {key}"
+        )))
+    }
+
     /// The keys of the realm documents that start with `prefix`, in no
     /// promised order. A key may name a document removed since, which
     /// [`Self::realm_document`] answers `None` for.
@@ -1757,6 +1771,20 @@ impl PersistentMetadataStore for InMemoryMetadataStore {
             }
         }
         Ok(())
+    }
+
+    async fn compare_exchange_realm_document(
+        self: std::sync::Arc<Self>,
+        key: &str,
+        expected: Option<std::sync::Arc<str>>,
+        replacement: std::sync::Arc<str>,
+    ) -> Result<bool, MetadataStoreError> {
+        let mut documents = self.realm_documents.write().await;
+        if documents.get(key).map(String::as_str) != expected.as_deref() {
+            return Ok(false);
+        }
+        documents.insert(key.to_owned(), replacement.to_string());
+        Ok(true)
     }
 
     async fn realm_document_keys(&self, prefix: &str) -> Result<Vec<String>, MetadataStoreError> {
@@ -2481,6 +2509,32 @@ impl PersistentMetadataStore for SqliteMetadataStore {
         self.upsert_identity_record_row(REALM_DOCUMENT_MOB_ID, &row_key, document)
     }
 
+    async fn compare_exchange_realm_document(
+        self: std::sync::Arc<Self>,
+        key: &str,
+        expected: Option<std::sync::Arc<str>>,
+        replacement: std::sync::Arc<str>,
+    ) -> Result<bool, MetadataStoreError> {
+        let row_key = realm_document_row_key(key);
+        // The fence and the SQLite busy timeout can both block. Keep
+        // them on the blocking pool, outside the module owner.
+        tokio::task::spawn_blocking(move || {
+        let _fence = self.operation_fence()?;
+        let conn = self.lock_conn()?;
+        let changed = match expected {
+            Some(expected) => conn.execute(
+                "UPDATE meta_metadata SET value = ?3 WHERE mob_id = ?1 AND key = ?2 AND value = ?4",
+                rusqlite::params![REALM_DOCUMENT_MOB_ID,row_key,replacement.as_ref(),expected.as_ref()],
+            ),
+            None => conn.execute(
+                "INSERT INTO meta_metadata (mob_id,key,value) VALUES (?1,?2,?3) ON CONFLICT(mob_id,key) DO NOTHING",
+                rusqlite::params![REALM_DOCUMENT_MOB_ID,row_key,replacement.as_ref()],
+            ),
+        }.map_err(|error|MetadataStoreError::Io(format!("replace realm document: {error}")))?;
+        Ok(changed == 1)
+        }).await.map_err(|err|MetadataStoreError::Io(format!("approval writer stopped: {err}")))?
+    }
+
     async fn realm_document_keys(&self, prefix: &str) -> Result<Vec<String>, MetadataStoreError> {
         let row_prefix = realm_document_row_key(prefix);
         let _fence = self.operation_fence()?;
@@ -2975,6 +3029,53 @@ mod tests {
                 store.release_mob_records("mob-gone").await.unwrap(),
                 MobRecordsRelease::Released { records: 0 },
                 "a second release finds nothing"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stale_approval_writer_cannot_replace_a_competing_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("authority.sqlite");
+        let first: Arc<dyn PersistentMetadataStore> =
+            Arc::new(SqliteMetadataStore::open(&path).unwrap());
+        let second: Arc<dyn PersistentMetadataStore> =
+            Arc::new(SqliteMetadataStore::open(&path).unwrap());
+        let local: Arc<dyn PersistentMetadataStore> = Arc::new(InMemoryMetadataStore::new());
+        for (a, b) in [(first, second), (local.clone(), local)] {
+            let k = "test.approvals";
+            let original: Arc<str> = "first".into();
+            assert!(
+                a.clone()
+                    .compare_exchange_realm_document(k, None, original.clone())
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                !b.clone()
+                    .compare_exchange_realm_document(k, None, "duplicate".into())
+                    .await
+                    .unwrap()
+            );
+            let (left, right) = tokio::join!(
+                a.clone()
+                    .compare_exchange_realm_document(k, Some(original.clone()), "left".into()),
+                b.clone().compare_exchange_realm_document(
+                    k,
+                    Some(original.clone()),
+                    "right".into()
+                ),
+            );
+            let left = left.unwrap();
+            assert_ne!(left, right.unwrap());
+            assert!(
+                !a.compare_exchange_realm_document(k, Some(original), "stale".into())
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                b.realm_document(k).await.unwrap().as_deref(),
+                Some(if left { "left" } else { "right" })
             );
         }
     }

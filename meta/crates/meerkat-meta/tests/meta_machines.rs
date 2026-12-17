@@ -1,0 +1,346 @@
+//! Exercise the same declarations used by the feature owners. Rendering
+//! belongs here so published runtimes carry no model checker. The release
+//! integration shard also checks the bounded models and action coverage.
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
+#[path = "../src/runtime/gating/machine.rs"]
+mod approval;
+#[path = "../src/runtime/gating/notice.rs"]
+mod notice;
+#[path = "meta_machines/owners.rs"]
+mod owners;
+
+use meerkat_machine_codegen::{
+    machine_exclusivity_transition_names, render_machine_ci_cfg,
+    render_machine_verification_artifacts,
+};
+use meerkat_machine_schema::MachineSchema;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use std::path::Path;
+use std::{env, fs};
+
+// Pin nonvacuous model inputs in the schema. The stock CI domain has just one
+// time and one identifier. No hold could satisfy deadline_ms > now there.
+fn approval_domains(schema: &mut meerkat_machine_schema::MachineSchema) {
+    use meerkat_machine_schema::identity::{FieldId, InputVariantId};
+    use meerkat_machine_schema::{InputFieldDomain, InputFieldDomainKind, TlcValue};
+
+    let mut add = |variant: &str, name: &str, domain: InputFieldDomainKind| {
+        schema.input_field_domains.push(InputFieldDomain {
+            input: InputVariantId::parse(variant).unwrap(),
+            field: FieldId::parse(name).unwrap(),
+            domain,
+        });
+    };
+    for (variant, field) in [
+        ("Admit", "pending"),
+        ("Escalate", "pending"),
+        ("Escalate", "successor"),
+        ("Withdraw", "pending"),
+        ("Decide", "pending"),
+    ] {
+        add(
+            variant,
+            field,
+            InputFieldDomainKind::CiSamples(
+                ["", "alpha", "beta", "gamma"]
+                    .into_iter()
+                    .map(|s| TlcValue::String(s.into()))
+                    .collect(),
+            ),
+        );
+    }
+    for variant in ["Admit", "Escalate", "Withdraw", "Decide", "Expire"] {
+        add(
+            variant,
+            "now",
+            InputFieldDomainKind::CiValues([0, 1, 2].into_iter().collect()),
+        );
+    }
+    add(
+        "Admit",
+        "deadline_ms",
+        InputFieldDomainKind::CiValues([1, 2].into_iter().collect()),
+    );
+    use meerkat_machine_schema::{MachineTlcModel, MachineTlcProfile, MachineTlcStateLimits};
+    // A held request and two successors occupy three entries. Deep has an
+    // independent two-element set bound. It is not a superset of this CI run.
+    schema.tlc_model = Some(MachineTlcModel {
+        ci: MachineTlcProfile {
+            named_values: Default::default(),
+        },
+        deep: MachineTlcProfile {
+            named_values: Default::default(),
+        },
+        ci_limits: MachineTlcStateLimits {
+            step_limit: 6,
+            seq_limit: 1,
+            set_limit: 3,
+            map_limit: 1,
+        },
+        require_ci_transition_coverage: true,
+    });
+}
+
+/// Credit generated states of a checked action, never mere evaluations
+/// of an inner guard. TLC can report a disjunct by its model line.
+fn covered(output: &str, model: &str) -> BTreeSet<String> {
+    let lines = model.lines().collect::<Vec<_>>();
+    let mut actions = BTreeSet::new();
+    for line in output.lines().map(str::trim) {
+        let Some((span, counts)) = line
+            .strip_prefix('<')
+            .and_then(|line| line.split_once(">: "))
+        else {
+            continue;
+        };
+        if counts
+            .split(':')
+            .nth(1)
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            == 0
+        {
+            continue;
+        }
+        let Some((name, _)) = span.split_once(" line ") else {
+            continue;
+        };
+        actions.insert(name.to_owned());
+        // As in xtask's parse_tlc_coverage_with_model, the tuple at
+        // the end identifies the disjunct. The first line number is
+        // the definition of Next and says nothing about this action.
+        if name == "ExclusivityNext"
+            && let Some((_, coords)) = span.rsplit_once(" (")
+            && let Some(index) = coords
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .and_then(|n| n.checked_sub(1))
+            && let Some(line) = lines.get(index)
+        {
+            for action in line
+                .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .filter(|s| s.starts_with("Checked_"))
+            {
+                actions.insert(action.to_owned());
+            }
+        }
+    }
+    actions
+}
+
+fn run_tlc(dir: &Path, model: &str, cfg: &str) -> String {
+    let run = std::process::Command::new("tlc")
+        .current_dir(dir)
+        .args([
+            "-cleanup",
+            "-deadlock",
+            "-workers",
+            "1",
+            "-coverage",
+            "1",
+            "-config",
+            cfg,
+            model,
+        ])
+        .output()
+        .expect("install TLC with the repository's pinned setup-tlc-ci action");
+    let log = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(
+        run.status.success() && log.contains("No error has been found"),
+        "{model} failed\n{log}"
+    );
+    log
+}
+
+fn verify(schema: &MachineSchema) -> String {
+    schema.validate().expect("valid production schema");
+    let artifacts = render_machine_verification_artifacts(schema).expect("render models");
+    let ci = render_machine_ci_cfg(schema, false).expect("CI domains");
+    let temp = tempfile::tempdir().expect("scratch");
+    let root =
+        env::var_os("META_MACHINE_EXPORT").map_or_else(|| temp.path().to_path_buf(), Into::into);
+    let dir = root.join(schema.machine.as_str());
+    fs::create_dir_all(&dir).expect("model directory");
+    let mut hash = Sha256::new();
+    for (name, body) in [
+        ("model.tla", &artifacts.model),
+        ("ci.cfg", &ci),
+        ("exclusivity.tla", &artifacts.exclusivity_model),
+        ("exclusivity-ci.cfg", &artifacts.exclusivity_ci_cfg),
+    ] {
+        hash.update(name.as_bytes());
+        hash.update([0]);
+        hash.update(body.as_bytes());
+        fs::write(dir.join(name), body).expect("model artifact");
+    }
+    if env::var("META_MACHINE_TLC").as_deref() == Ok("1") {
+        run_tlc(&dir, "model.tla", "ci.cfg");
+        let log = run_tlc(&dir, "exclusivity.tla", "exclusivity-ci.cfg");
+        let hit = covered(&log, &artifacts.exclusivity_model);
+        let names = machine_exclusivity_transition_names(schema).expect("checked actions");
+        assert!(!names.is_empty());
+        for (transition, checked) in names {
+            assert!(
+                hit.contains(&checked),
+                "{} never exercised {transition} ({checked})\n{log}",
+                schema.machine
+            );
+        }
+    }
+    format!("{} {:x}\n", schema.machine, hash.finalize())
+}
+
+#[test]
+fn current_machine_artifacts() {
+    let mut chain = approval::ApprovalChainMachineState::schema();
+    approval_domains(&mut chain);
+    let fingerprints = [chain, notice::ApprovalNoticeMachineState::schema()]
+        .iter()
+        .map(verify)
+        .collect::<String>();
+    if let Some(root) = env::var_os("META_MACHINE_EXPORT") {
+        fs::write(Path::new(&root).join("meta-machines.sha256"), &fingerprints)
+            .expect("export fingerprints");
+    }
+    assert_eq!(
+        fingerprints,
+        include_str!("meta-machines.sha256"),
+        "review changed models before replacing the fingerprints"
+    );
+}
+
+#[test]
+fn recovery_checks_deadline_lineage_and_malformed_state() {
+    use approval::*;
+    let mut chain = ApprovalChainMachineAuthority::new();
+    let hold = ApprovalInput::Admit {
+        pending: "first".into(),
+        deadline_ms: 10,
+        now: 1,
+        room: true,
+        notify: false,
+    };
+    chain.apply(hold).expect("held");
+    for (from, to) in [("first", "second"), ("second", "third")] {
+        chain
+            .apply(ApprovalInput::Escalate {
+                pending: from.into(),
+                successor: to.into(),
+                now: 2,
+            })
+            .expect("superseded");
+    }
+    let state = chain.state().clone();
+    let mut corrupt = state.clone();
+    corrupt.lineage.clear();
+    assert!(ApprovalChainMachineAuthority::recover_from_state(corrupt).is_err());
+    let recover = || ApprovalChainMachineAuthority::recover_from_state(state.clone()).unwrap();
+    for (id, now, same) in [
+        ("first", 3, false),
+        ("second", 3, false),
+        ("third", 10, false),
+        ("third", 3, true),
+    ] {
+        let mut restored = recover();
+        assert!(
+            restored
+                .apply(ApprovalInput::Decide {
+                    pending: id.into(),
+                    approve: true,
+                    actor_is_decider: same,
+                    now
+                })
+                .is_err()
+        );
+        assert_eq!(restored.state(), &state);
+    }
+    for via in ["first", "second", "third"] {
+        let mut restored = recover();
+        assert!(
+            matches!(restored.apply(ApprovalInput::Withdraw {pending:via.into(),now:9}).unwrap().into_effects().as_slice(),
+            [ApprovalEffect::Withdrawn{pending}] if pending=="third")
+        );
+        assert!(restored.apply(ApprovalInput::Expire { now: 10 }).is_err());
+    }
+    let mut restored = recover();
+    assert!(restored.apply(ApprovalInput::Expire { now: 9 }).is_err());
+    restored
+        .apply(ApprovalInput::Expire { now: 10 })
+        .expect("deadline inclusive");
+}
+
+#[test]
+fn no_publication_or_acknowledgement_without_the_committed_key() {
+    use notice::*;
+    let mut owner = ApprovalNoticeMachineAuthority::new();
+    let commit = || NoticeInput::Commit {
+        pending: "a".into(),
+        current: true,
+    };
+    assert!(owner.apply(commit()).is_err());
+    owner
+        .apply(NoticeInput::Reserve {
+            pending: "a".into(),
+        })
+        .unwrap();
+    assert!(
+        owner
+            .apply(NoticeInput::Commit {
+                pending: "b".into(),
+                current: true
+            })
+            .is_err()
+    );
+    let mut restart =
+        ApprovalNoticeMachineAuthority::recover_from_state(owner.state().clone()).unwrap();
+    restart
+        .apply(NoticeInput::Lost {
+            pending: "a".into(),
+        })
+        .unwrap();
+    assert!(restart.apply(commit()).is_err());
+    assert_eq!(
+        owner.apply(commit()).unwrap().into_effects(),
+        [NoticeEffect::Publish]
+    );
+    assert!(owner.apply(commit()).is_err());
+    assert!(
+        owner
+            .apply(NoticeInput::Accept {
+                pending: "b".into()
+            })
+            .is_err()
+    );
+    owner
+        .apply(NoticeInput::Accept {
+            pending: "a".into(),
+        })
+        .unwrap();
+    assert!(owner.apply(commit()).is_err());
+}
+
+#[test]
+fn zero_hit_and_inner_coverage_cannot_pass_the_guard() {
+    let hits = covered(
+        "<A line 1, col 1 to line 1, col 3 of module model>: 99:0\n<B line 2, col 1 to line 2, col 3 of module model>: 1:1\n| <C line 3, col 1 to line 3, col 3 of module model>: 1:1",
+        "A\nB\nC",
+    );
+    assert_eq!(hits, BTreeSet::from(["B".to_owned()]));
+}
+
+#[test]
+fn a_quantified_action_is_credited_to_its_own_disjunct() {
+    let hits = covered(
+        "<ExclusivityNext line 1, col 1 to line 1, col 15 of module exclusivity (2 8 2 105)>: 0:5",
+        "ExclusivityNext ==\nChecked_Fires(now)\nChecked_Other(now)",
+    );
+    assert!(hits.contains("Checked_Fires"));
+    assert!(!hits.contains("Checked_Other"));
+}

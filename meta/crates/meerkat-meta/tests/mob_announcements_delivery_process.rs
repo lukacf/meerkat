@@ -4651,6 +4651,14 @@ fn leave_work_for_the_next_start(state: &Path) -> String {
         )
         .expect("the launch left its gating state");
     let mut gating: Value = serde_json::from_str(&stored).expect("the gating state is JSON");
+    // Model the previous release, where this deadline lived only on
+    // the pending row. V3 binds the deadline into the chain, too. The
+    // read-only candidate must not migrate or expire this legacy document.
+    gating["version"] = json!(2);
+    gating
+        .as_object_mut()
+        .expect("a document")
+        .remove("protocol");
     let pending = gating["pending"]
         .as_array_mut()
         .expect("the gating state lists its pending approvals");

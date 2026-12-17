@@ -309,6 +309,14 @@ impl MetaRuntimeHandle {
         &mut self,
         request: RoutingResolveRequest,
     ) -> Result<RoutingResolution, RoutingResolveError> {
+        self.resolve_routing_with_read(request, None)
+    }
+
+    pub(super) fn resolve_routing_with_read(
+        &mut self,
+        request: RoutingResolveRequest,
+        read: Option<Result<Value, RuntimeBoundaryError>>,
+    ) -> Result<RoutingResolution, RoutingResolveError> {
         if !self.is_module_loaded("router") {
             return Err(RoutingResolveError::RouterModuleNotLoaded);
         }
@@ -369,14 +377,17 @@ impl MetaRuntimeHandle {
             )));
         }
 
-        let mcp_response = call_module_mcp_tool_json(
-            router_module,
-            pre_spawn,
-            ROUTER_RESOLVE_MCP_TOOL,
-            &request_value,
-            CORE_MODULE_MCP_TIMEOUT,
-        )
-        .map_err(RoutingResolveError::RouterBoundary)?;
+        let mcp_response = read
+            .unwrap_or_else(|| {
+                call_module_mcp_tool_json(
+                    router_module,
+                    pre_spawn,
+                    ROUTER_RESOLVE_MCP_TOOL,
+                    &request_value,
+                    CORE_MODULE_MCP_TIMEOUT,
+                )
+            })
+            .map_err(RoutingResolveError::RouterBoundary)?;
         let overrides = Self::parse_router_mcp_overrides(&mcp_response);
 
         if let Some(override_channel) = overrides.channel {

@@ -91,7 +91,7 @@ pub(crate) use console_ingress::{
 };
 pub use event_transport::normalize_event_line;
 pub(crate) use gating::{
-    APPROVAL_NOTIFICATION_KIND, GATING_REQUEST_MOB_KEY, GatingRequestMob,
+    APPROVAL_NOTIFICATION_KIND, GATING_REQUEST_MOB_KEY, GatingRequestMob, GatingSnapshotEncoder,
     MEMORY_CONFLICT_LOOKUP_FAILED_EVENT, gating_row_is_an_evaluations,
     is_legacy_sequential_pending_id,
 };
@@ -1230,6 +1230,7 @@ pub struct GatingWithdrawResult {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GatingWithdrawError {
+    StateNotStored,
     /// Not pending: unknown, already decided, timed out or withdrawn (an
     /// escalated request is followed to its live successor first).
     UnknownPendingId(String),
@@ -1240,6 +1241,7 @@ pub enum GatingWithdrawError {
 impl std::fmt::Display for GatingWithdrawError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::StateNotStored => f.write_str("approval state not committed"),
             Self::UnknownPendingId(id) => write!(f, "unknown pending id: {id}"),
             Self::IdsUnavailable(reason) => write!(f, "{reason}"),
         }
@@ -1282,6 +1284,7 @@ pub struct GatingAuditEntry {
 ///
 /// Version 1 snapshots hold sequential legacy IDs (`gate-<kind>-<sequence>`).
 /// Version 2 snapshots also hold epoch IDs (`gate-<kind>-v2-<epoch>-<sequence>`).
+/// Version 3 snapshots separate live protocol state from audit retention.
 /// A restoring owner keeps every restored ID as it is and mints new IDs under
 /// its own fresh epoch, so they do not alias restored IDs (barring a random
 /// epoch collision) and never alias legacy IDs.
@@ -1298,6 +1301,10 @@ pub struct GatingStateSnapshot {
     /// In the owner's insertion order, including unattributed legacy records.
     pub pending: Vec<GatingPendingEntry>,
     pub audit: Vec<GatingAuditEntry>,
+    /// Since v3 the pending payloads, lineage, audience bindings, proof
+    /// and notice obligations are one atomic document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    protocol: Option<gating::Ledger>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1327,7 +1334,7 @@ impl std::error::Error for GatingStateRestoreError {}
 /// pending entry (the memory steward's quarantine-promotions, §10.2) can
 /// react without polling. Observers must not block — defer real work onto
 /// the runtime.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GatingResolutionNotice {
     pub pending_id: String,
     pub action_id: String,
@@ -1339,11 +1346,8 @@ pub struct GatingResolutionNotice {
     pub cause: String,
 }
 
-/// How the gating owner stands on one pending id
-/// ([`MetaRuntimeHandle::gating_request_standing`]). A notice of a request's
-/// end reaches only the observers registered when it ends, so a component
-/// that staged work behind a request and starts to listen later reads this
-/// to learn of an end it did not hear.
+/// Current state or retained evidence for a request. Deadline checks on
+/// this view are observations only. They do not execute transitions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum GatingRequestStanding {
     /// The request is pending.
@@ -1354,16 +1358,13 @@ pub(crate) enum GatingRequestStanding {
     },
     /// The request ended.
     Ended {
-        /// The notice its end delivered, rebuilt from the audit row the end
-        /// left.
+        /// Typed resolution. Legacy evidence is classified at import.
         notice: GatingResolutionNotice,
         /// For an approval, what the audit shows of who made it; `None` for
         /// any other end.
         approval: Option<GatingRecordedApproval>,
     },
-    /// The owner holds no request under the id and keeps no audit row of
-    /// its end: a request it was never told of, one dropped at the bound on
-    /// pending requests, or one whose end has left the bounded audit.
+    /// No request or retained resolution under this ID.
     NotKnown,
 }
 
@@ -1375,7 +1376,7 @@ pub(crate) enum GatingRequestStanding {
 /// release's owner took a host decision under an empty approver id, which
 /// reads as [`Self::ApproverNotOnRecord`]. A component that applies an
 /// approval it did not hear, from the audit alone, checks this first.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum GatingRecordedApproval {
     /// The row of the approval names who made it, and the request named
     /// that approver or none.
@@ -1481,6 +1482,8 @@ impl std::error::Error for GatingIdUnavailable {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GatingDecideError {
+    EscalationLimit,
+    StateNotStored,
     UnknownPendingId(String),
     SelfApprovalForbidden,
     ApproverMismatch {
@@ -1502,6 +1505,8 @@ impl std::fmt::Display for GatingDecideError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnknownPendingId(id) => write!(f, "unknown pending id: {id}"),
+            Self::EscalationLimit => f.write_str("approval escalation limit reached"),
+            Self::StateNotStored => f.write_str("approval state not committed"),
             Self::SelfApprovalForbidden => write!(f, "self-approval is forbidden"),
             Self::ApproverMismatch { expected, provided } => {
                 write!(f, "approver mismatch: expected {expected}, got {provided}")
@@ -1611,8 +1616,11 @@ pub struct MetaRuntimeHandle {
     gating_frozen: bool,
     /// Next sequence under `gating_epoch`; starts at 0 for every owner.
     gating_sequence: u64,
-    gating_pending: BTreeMap<String, GatingPendingEntry>,
-    gating_pending_order: Vec<String>,
+    gates: gating::Book,
+    gating_revision: u64,
+    gating_mob_generation: u64,
+    gating_lookups: Arc<tokio::sync::Semaphore>,
+    gating_store_unavailable: bool,
     gating_audit: Vec<GatingAuditEntry>,
     gating_resolution_observers: GatingResolutionObservers,
     /// Where this owner hands the ends of its operations over instead of

@@ -6,6 +6,20 @@ use super::module_boundary::{
 };
 use super::*;
 
+mod lookups;
+mod machine;
+mod notice;
+mod protocol;
+
+pub(crate) use protocol::Encoder as GatingSnapshotEncoder;
+use protocol::{Admission, Change, Command};
+pub(super) use protocol::{Book, Ledger};
+
+pub(crate) struct ApprovalIntent {
+    pub(crate) entry: GatingPendingEntry,
+    pub(crate) request: DeliverySendRequest,
+}
+
 /// The event type of the audit entry gating leaves when it cannot read
 /// whether a memory conflict applies. Its `detail.error` is the failed
 /// read's error text.
@@ -17,15 +31,13 @@ pub(crate) const MEMORY_CONFLICT_LOOKUP_FAILED_EVENT: &str = "memory_conflict_lo
 pub(crate) const APPROVAL_NOTIFICATION_KIND: &str = "gating_approval_request";
 
 /// The key, in an audit row's `detail`, of the mob a request with no origin
-/// was made for, where that is a mob beside the host's launch mob: the id of
-/// that mob. Every row an evaluation for such a mob writes carries it, and
-/// every later row of the action takes it from a retained earlier one. A
-/// request made for the launch mob has no row with the key.
+/// was made for. A row carries this field only when the request names a
+/// mob beside the launch mob. Later rows use the action's binding.
 pub(crate) const GATING_REQUEST_MOB_KEY: &str = "request_mob_id";
 
-/// The mob a gating request with no origin was made for, as the retained
-/// audit rows of its action tell it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The mob a gating request with no origin was made for. New requests
+/// record it directly. Only legacy imports and audit display infer it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum GatingRequestMob {
     /// A row an evaluation writes is retained and no row names a mob: the
     /// launch mob's request, as every request was before a host served a
@@ -162,46 +174,16 @@ pub(crate) fn is_legacy_sequential_pending_id(pending_id: &str) -> bool {
     )
 }
 
-/// How an approval notification ended, for the `approval_notification`
-/// audit event:
-/// - `acknowledged`: the adapter accepted the dispatch
-/// - `not_delivered`: the adapter refused the dispatch
-/// - `not_sent`: refused before the delivery module was called;
-/// - `unknown`: the module call failed, so it may or may not have gone out.
-fn approval_notification_disposition(
-    sent: &Result<DeliveryRecord, DeliverySendError>,
-) -> &'static str {
-    match sent {
-        Ok(DeliveryRecord {
-            status: DeliveryStatus::Sent,
-            ..
-        }) => "acknowledged",
-        Ok(DeliveryRecord {
-            status: DeliveryStatus::Failed,
-            ..
-        }) => "not_delivered",
-        Ok(DeliveryRecord {
-            status: DeliveryStatus::Unconfirmed,
-            ..
-        })
-        | Err(DeliverySendError::MobRetired) => "unknown",
-        // Boundary errors are returned only before tools/call. Once
-        // entered, missing evidence is an Unconfirmed receipt.
-        Err(
-            DeliverySendError::DeliveryBoundary(_)
-            | DeliverySendError::DispatchBusy
-            | DeliverySendError::DeliveryModuleNotLoaded
-            | DeliverySendError::InvalidRouteTarget(_)
-            | DeliverySendError::InvalidRouteId
-            | DeliverySendError::UnknownRouteId(_)
-            | DeliverySendError::ForgedResolution
-            | DeliverySendError::ResolutionOfAnotherMob { .. }
-            | DeliverySendError::InvalidRecipient
-            | DeliverySendError::InvalidSink
-            | DeliverySendError::InvalidIdempotencyKey
-            | DeliverySendError::IdempotencyPayloadMismatch
-            | DeliverySendError::RateLimited { .. },
-        ) => "not_sent",
+fn valid_snapshot_id(snapshot: &GatingStateSnapshot, value: &str, prefix: &str) -> bool {
+    let legacy = snapshot.version == 1;
+    match parse_gating_id(value, prefix) {
+        Some(GatingIdForm::Legacy(sequence)) => !legacy || sequence < snapshot.next_sequence,
+        Some(GatingIdForm::Epoch { epoch, sequence }) => {
+            !legacy
+                && (snapshot.owner_epoch.as_deref() != Some(epoch)
+                    || sequence < snapshot.next_sequence)
+        }
+        None => false,
     }
 }
 
@@ -209,7 +191,7 @@ fn validate_gating_snapshot(snapshot: &GatingStateSnapshot) -> Result<(), Gating
     use GatingStateRestoreError::InvalidSnapshot;
     let legacy = match snapshot.version {
         1 => true,
-        2 => false,
+        2 | 3 => false,
         version => return Err(GatingStateRestoreError::UnsupportedVersion(version)),
     };
     match snapshot.owner_epoch.as_deref() {
@@ -237,15 +219,7 @@ fn validate_gating_snapshot(snapshot: &GatingStateSnapshot) -> Result<(), Gating
     // A version 1 snapshot holds only its own sequential IDs, all below its
     // frontier. A version 2 snapshot may also hold restored legacy IDs and
     // IDs of earlier owners; only the exporting owner's IDs have a frontier.
-    let valid_id = |value: &str, prefix: &str| match parse_gating_id(value, prefix) {
-        Some(GatingIdForm::Legacy(sequence)) => !legacy || sequence < snapshot.next_sequence,
-        Some(GatingIdForm::Epoch { epoch, sequence }) => {
-            !legacy
-                && (snapshot.owner_epoch.as_deref() != Some(epoch)
-                    || sequence < snapshot.next_sequence)
-        }
-        None => false,
-    };
+    let valid_id = |value: &str, prefix: &str| valid_snapshot_id(snapshot, value, prefix);
     let mut pending_ids = BTreeSet::new();
     for entry in &snapshot.pending {
         if !valid_id(&entry.pending_id, "gate-pending-")
@@ -330,14 +304,11 @@ impl MetaRuntimeHandle {
         self.refresh_gating_timeouts();
         self.flush_gating_notices();
         GatingStateSnapshot {
-            version: 2,
+            version: 3,
+            protocol: Some(self.gates.snapshot()),
             owner_epoch: self.gating_epoch.clone(),
             next_sequence: self.gating_sequence,
-            pending: self
-                .gating_pending_order
-                .iter()
-                .filter_map(|id| self.gating_pending.get(id).cloned())
-                .collect(),
+            pending: self.gates.ordered().cloned().collect(),
             audit: self.gating_audit.clone(),
         }
     }
@@ -371,25 +342,39 @@ impl MetaRuntimeHandle {
         &mut self,
         snapshot: GatingStateSnapshot,
     ) -> Result<(), GatingStateRestoreError> {
-        if self.gating_sequence != 0
-            || !self.gating_pending.is_empty()
-            || !self.gating_pending_order.is_empty()
-            || !self.gating_audit.is_empty()
-        {
+        if self.gating_sequence != 0 || !self.gates.pristine() || !self.gating_audit.is_empty() {
             return Err(GatingStateRestoreError::RuntimeNotPristine);
         }
         validate_gating_snapshot(&snapshot)?;
-        self.gating_pending_order = snapshot
-            .pending
-            .iter()
-            .map(|entry| entry.pending_id.clone())
-            .collect();
-        self.gating_pending = snapshot
-            .pending
-            .into_iter()
-            .map(|entry| (entry.pending_id.clone(), entry))
-            .collect();
+        self.gates = Book::restore(&snapshot, self.gating_frozen)?;
         self.gating_audit = snapshot.audit;
+        for protocol::Interrupted {
+            action,
+            id,
+            context,
+            outcome,
+        } in self.gates.take_interrupted()
+        {
+            let result = self.append_gating_audit(GatingAuditEntry {
+                audit_id: String::new(),
+                timestamp_ms: 0,
+                event_type: "approval_notification".into(),
+                action_id: action,
+                pending_id: Some(id),
+                actor_id: context.actor_id,
+                risk_tier: GatingRiskTier::R3,
+                outcome,
+                detail: serde_json::json!({
+                    "disposition":"unknown",
+                    "approval_notification_error":"interrupted",
+                    "approval_route_id":context.route_id,
+                    "origin":context.origin,
+                }),
+            });
+            if result.is_err() {
+                tracing::warn!("recovered notice audit unavailable");
+            }
+        }
         self.refresh_gating_timeouts();
         // A launch restores before any observer of resolutions exists. The
         // notices of the timeouts just applied are held for the first
@@ -413,9 +398,9 @@ impl MetaRuntimeHandle {
             .map(|_| ())
             .ok_or(GatingIdUnavailable::SequenceExhausted)
     }
-    /// Mint the next gate identity of `kind` (`action`, `pending` or `audit`)
-    /// under this owner's epoch. Exhaustion fails; it never wraps or repeats.
-    fn mint_gating_id(&mut self, kind: &str) -> Result<String, GatingIdUnavailable> {
+    /// Build the next ID under the owner lock. A guarded command
+    /// advances the sequence only if it accepts that ID.
+    fn next_gating_id(&self, kind: &str) -> Result<(String, u64), GatingIdUnavailable> {
         let epoch = self
             .gating_epoch
             .as_deref()
@@ -424,10 +409,18 @@ impl MetaRuntimeHandle {
         let next = sequence
             .checked_add(1)
             .ok_or(GatingIdUnavailable::SequenceExhausted)?;
-        let id = format!("gate-{kind}-{GATING_ID_FORMAT}-{epoch}-{sequence:06}");
+        Ok((
+            format!("gate-{kind}-{GATING_ID_FORMAT}-{epoch}-{sequence:06}"),
+            next,
+        ))
+    }
+
+    fn mint_gating_id(&mut self, kind: &str) -> Result<String, GatingIdUnavailable> {
+        let (id, next) = self.next_gating_id(kind)?;
         self.gating_sequence = next;
         Ok(id)
     }
+
     fn append_gating_audit(&mut self, entry: GatingAuditEntry) -> Result<(), GatingIdUnavailable> {
         let audit_id = self.mint_gating_id("audit")?;
         self.record_gating_audit(audit_id, entry);
@@ -436,25 +429,10 @@ impl MetaRuntimeHandle {
     fn record_gating_audit(&mut self, audit_id: String, mut entry: GatingAuditEntry) {
         entry.audit_id = audit_id;
         entry.timestamp_ms = gating_time_ms();
-        // A row of a request made for a mob names that mob as a retained
-        // earlier row of its action does: every row of such an action
-        // tells its mob while one row of it is retained.
-        if entry.detail.get(GATING_REQUEST_MOB_KEY).is_none()
-            && let Some(mob_id) = self
-                .gating_audit
-                .iter()
-                .rev()
-                .filter(|earlier| earlier.action_id == entry.action_id)
-                .find_map(|earlier| {
-                    earlier
-                        .detail
-                        .get(GATING_REQUEST_MOB_KEY)
-                        .and_then(Value::as_str)
-                })
-                .map(str::to_string)
-        {
-            name_gating_request_mob(&mut entry.detail, &mob_id);
+        if let Some((_, GatingRequestMob::Named(mob))) = self.gates.binding(&entry.action_id) {
+            name_gating_request_mob(&mut entry.detail, mob.as_str());
         }
+        self.gating_revision = self.gating_revision.saturating_add(1);
         // A wake only; readers pull what changed through the audit cursor.
         let _ = self.gating_changes.send(());
         self.gating_audit.push(entry);
@@ -474,13 +452,8 @@ impl MetaRuntimeHandle {
         if self.gating_frozen {
             return;
         }
-        let expired = self
-            .gating_pending
-            .iter()
-            .filter(|(_, entry)| now_ms >= entry.deadline_at_ms)
-            .map(|(pending_id, _)| pending_id.clone())
-            .collect::<Vec<_>>();
-        for pending_id in expired {
+        while let Some(expired_entry) = self.gates.due(now_ms).cloned() {
+            let pending_id = expired_entry.pending_id.clone();
             // Without an audit identity the expiry cannot be recorded, so the
             // entry stays pending; deciding it is refused the same way.
             let audit_id = match self.mint_gating_id("audit") {
@@ -490,46 +463,38 @@ impl MetaRuntimeHandle {
                     return;
                 }
             };
-            if let Some(expired_entry) = self.gating_pending.remove(&pending_id) {
-                self.gating_pending_order
-                    .retain(|candidate| candidate != &pending_id);
-                self.record_gating_audit(
-                    audit_id,
-                    GatingAuditEntry {
-                        audit_id: String::new(),
-                        timestamp_ms: 0,
-                        event_type: "timeout_fallback".to_string(),
-                        action_id: expired_entry.action_id.clone(),
-                        pending_id: Some(pending_id.clone()),
-                        actor_id: expired_entry.actor_id,
-                        risk_tier: expired_entry.risk_tier,
-                        outcome: GatingOutcome::SafeDraft,
-                        detail: serde_json::json!({
-                            "fallback": "safe_draft",
-                            "reason": "approval_timeout",
-                            "origin": expired_entry.origin,
-                        }),
-                    },
-                );
-                self.gating_notice_queue.push(GatingResolutionNotice {
-                    pending_id,
-                    action_id: expired_entry.action_id,
-                    approved: false,
-                    next_pending_id: None,
-                    cause: "timeout_fallback".to_string(),
-                });
+            if !matches!(
+                self.gates.change(&pending_id, Command::Expire, now_ms),
+                Some(Change::Expired)
+            ) {
+                tracing::error!("approval owner rejected its indexed deadline");
+                return;
             }
-        }
-    }
-    fn upsert_gating_pending_entry(&mut self, entry: GatingPendingEntry) {
-        let pending_id = entry.pending_id.clone();
-        self.gating_pending.insert(pending_id.clone(), entry);
-        self.gating_pending_order
-            .retain(|candidate| candidate != &pending_id);
-        self.gating_pending_order.push(pending_id);
-        while self.gating_pending_order.len() > GATING_PENDING_MAX_RETAINED {
-            let oldest = self.gating_pending_order.remove(0);
-            self.gating_pending.remove(&oldest);
+            self.record_gating_audit(
+                audit_id,
+                GatingAuditEntry {
+                    audit_id: String::new(),
+                    timestamp_ms: 0,
+                    event_type: "timeout_fallback".to_string(),
+                    action_id: expired_entry.action_id.clone(),
+                    pending_id: Some(pending_id.clone()),
+                    actor_id: expired_entry.actor_id,
+                    risk_tier: expired_entry.risk_tier,
+                    outcome: GatingOutcome::SafeDraft,
+                    detail: serde_json::json!({
+                        "fallback": "safe_draft",
+                        "reason": "approval_timeout",
+                        "origin": expired_entry.origin,
+                    }),
+                },
+            );
+            self.gating_notice_queue.push(GatingResolutionNotice {
+                pending_id,
+                action_id: expired_entry.action_id,
+                approved: false,
+                next_pending_id: None,
+                cause: "timeout_fallback".to_string(),
+            });
         }
     }
 
@@ -624,24 +589,59 @@ impl MetaRuntimeHandle {
         origin: Option<GatingOrigin>,
         request_mob: Option<&meerkat_mob::MobId>,
     ) -> GatingEvaluateResult {
+        let (result, intent) =
+            self.prepare_gating_action(request, origin, request_mob, false, None);
+        if let Some(intent) = intent
+            && self.commit_approval_notice(&intent, true)
+        {
+            let sent = self.send_delivery(intent.request);
+            self.finish_approval_notice(&intent.entry, sent);
+        }
+        result
+    }
+
+    fn prepare_gating_action(
+        &mut self,
+        request: GatingEvaluateRequest,
+        origin: Option<GatingOrigin>,
+        request_mob: Option<&meerkat_mob::MobId>,
+        promotion: bool,
+        lookups: Option<lookups::Lookups>,
+    ) -> (GatingEvaluateResult, Option<ApprovalIntent>) {
         let action = request.action.trim().to_string();
         let actor_id = request.actor_id.trim().to_string();
         let risk_tier = request.risk_tier.clone();
         if self.gating_frozen {
-            // A frozen owner records no evaluation, so it gives none, and
-            // says why: the launch does not speak for its composition.
-            return GatingEvaluateResult {
-                action_id: String::new(),
-                action,
-                actor_id,
-                risk_tier,
-                outcome: GatingOutcome::SafeDraft,
-                pending_id: None,
-                fallback_reason: Some(GATING_FROZEN_FALLBACK_REASON.to_string()),
-            };
+            return (
+                GatingEvaluateResult {
+                    action_id: String::new(),
+                    action,
+                    actor_id,
+                    risk_tier,
+                    outcome: GatingOutcome::SafeDraft,
+                    pending_id: None,
+                    fallback_reason: Some(
+                        if self.gating_store_unavailable {
+                            "gating_store_unavailable"
+                        } else {
+                            GATING_FROZEN_FALLBACK_REASON
+                        }
+                        .to_owned(),
+                    ),
+                },
+                None,
+            );
         }
+        let mut intent = None;
         let result = self
-            .evaluate_gating_action_minting(request, origin)
+            .evaluate_gating_action_minting(
+                request,
+                origin,
+                request_mob,
+                promotion,
+                &mut intent,
+                lookups,
+            )
             .unwrap_or_else(|unavailable| GatingEvaluateResult {
                 action_id: String::new(),
                 action,
@@ -657,14 +657,145 @@ impl MetaRuntimeHandle {
         if let Some(mob_id) = request_mob
             && !result.action_id.is_empty()
         {
-            for entry in &mut self.gating_audit {
-                if entry.action_id == result.action_id {
-                    name_gating_request_mob(&mut entry.detail, mob_id.as_str());
-                }
+            for entry in self
+                .gating_audit
+                .iter_mut()
+                .rev()
+                .take_while(|row| row.action_id == result.action_id)
+            {
+                name_gating_request_mob(&mut entry.detail, mob_id.as_str());
             }
         }
         self.flush_gating_notices();
-        result
+        (result, intent)
+    }
+
+    /// The caller has persisted this exact obligation, or has explicitly
+    /// chosen process-only operation. Recheck the live hop after I/O.
+    pub(crate) fn commit_approval_notice(
+        &mut self,
+        intent: &ApprovalIntent,
+        committed: bool,
+    ) -> bool {
+        if self.gating_frozen {
+            return false;
+        }
+        self.refresh_gating_timeouts();
+        let entry = &intent.entry;
+        let publish = self
+            .gates
+            .committed_notice(&entry.action_id, &entry.pending_id, committed);
+        self.gating_revision = self.gating_revision.saturating_add(1);
+        if !publish {
+            self.record_approval_notice(entry, "not_sent", None);
+        }
+        self.flush_gating_notices();
+        publish
+    }
+
+    pub(crate) fn finish_approval_notice(
+        &mut self,
+        entry: &GatingPendingEntry,
+        sent: Result<DeliveryRecord, DeliverySendError>,
+    ) {
+        if self.gating_frozen {
+            return;
+        }
+        self.refresh_gating_timeouts();
+        if let Some(disposition) =
+            self.gates
+                .finish_notice(&entry.action_id, &entry.pending_id, &sent)
+        {
+            self.gating_revision = self.gating_revision.saturating_add(1);
+            self.record_approval_notice(entry, disposition, sent.as_ref().ok());
+        }
+        self.flush_gating_notices();
+    }
+
+    fn record_approval_notice(
+        &mut self,
+        entry: &GatingPendingEntry,
+        disposition: &str,
+        record: Option<&DeliveryRecord>,
+    ) {
+        let delivery = record.map(|r| &r.delivery_id);
+        let error = match record {
+            Some(r) if r.status == DeliveryStatus::Sent => None,
+            Some(r) => Some(format!("delivery_status:{}:{}", r.status, r.delivery_id)),
+            None => Some(format!("delivery:{disposition}")),
+        };
+        if let Err(error) = self.append_gating_audit(GatingAuditEntry {
+            audit_id: String::new(),
+            timestamp_ms: 0,
+            event_type: "approval_notification".to_owned(),
+            action_id: entry.action_id.clone(),
+            pending_id: Some(entry.pending_id.clone()),
+            actor_id: entry.actor_id.clone(),
+            risk_tier: entry.risk_tier.clone(),
+            outcome: self
+                .gates
+                .outcome(&entry.action_id)
+                .unwrap_or(GatingOutcome::SafeDraft),
+            detail: serde_json::json!({
+                "disposition":disposition,
+                "approval_route_id":entry.approval_route_id,
+                "approval_delivery_id":delivery,
+                "approval_notification_error":error,
+                "origin":entry.origin,
+            }),
+        }) {
+            tracing::warn!(%error,"approval notice audit unavailable");
+        }
+    }
+
+    pub(crate) fn mark_gating_store_unavailable(&mut self) {
+        self.freeze_gating();
+        self.gating_store_unavailable = true;
+    }
+
+    pub(crate) fn gating_commit_revision(&mut self) -> Option<u64> {
+        self.refresh_gating_timeouts();
+        self.flush_gating_notices();
+        (!self.gating_store_unavailable).then_some(self.gating_revision)
+    }
+
+    pub(crate) fn gating_writer(
+        &self,
+    ) -> Option<Arc<crate::gating_persistence::GatingStatePersistence>> {
+        self.gating_ends_told_once_stored.as_ref()?.writer()
+    }
+
+    pub(crate) fn gating_binding(&self, action: &str) -> Option<(Option<u64>, &GatingRequestMob)> {
+        self.gates.binding(action)
+    }
+
+    pub(crate) fn gating_pending_binding(
+        &self,
+        pending: &str,
+    ) -> Option<(&str, (Option<u64>, &GatingRequestMob))> {
+        let action = self.gates.get(pending)?.action_id.as_str();
+        Some((action, self.gates.binding(action)?))
+    }
+
+    pub(crate) fn reconcile_promotion_consumers<'a>(
+        &mut self,
+        waiting: impl Iterator<Item = &'a str>,
+    ) {
+        if !self.gating_frozen && self.gates.reconcile_consumers(waiting) {
+            self.gating_revision = self.gating_revision.saturating_add(1);
+            let _ = self.gating_changes.send(());
+        }
+    }
+
+    pub(crate) fn promotion_depends_on(&self, id: &str) -> bool {
+        self.gates.promotion_depends_on(id)
+    }
+
+    pub(crate) fn consume_promotion_end(&mut self, id: &str) {
+        if !self.gating_frozen && self.gates.consumed(id) {
+            self.gating_revision = self.gating_revision.saturating_add(1);
+            let _ = self.gating_changes.send(());
+        }
     }
 
     /// Evaluation body. It checks up front that every identity it can mint is
@@ -674,6 +805,10 @@ impl MetaRuntimeHandle {
         &mut self,
         request: GatingEvaluateRequest,
         origin: Option<GatingOrigin>,
+        request_mob: Option<&meerkat_mob::MobId>,
+        promotion: bool,
+        intent: &mut Option<ApprovalIntent>,
+        mut lookups: Option<lookups::Lookups>,
     ) -> Result<GatingEvaluateResult, GatingIdUnavailable> {
         // Optional correlation metadata must not erase an identity access boundary.
         let origin = origin.map(|mut origin| {
@@ -775,9 +910,15 @@ impl MetaRuntimeHandle {
                     fallback_reason: Some("memory_conflict_context_missing".to_string()),
                 });
             }
-            let conflict = match self
-                .gating_memory_conflict_for_reference(entity.as_deref(), topic.as_deref())
-            {
+            let memory_read = match lookups.as_mut() {
+                Some(cached) if self.is_module_loaded("memory") => {
+                    cached.memory.take().unwrap_or_else(|| {
+                        Err(mcp_required_error("memory", MEMORY_CONFLICT_READ_MCP_TOOL))
+                    })
+                }
+                _ => self.gating_memory_conflict_for_reference(entity.as_deref(), topic.as_deref()),
+            };
+            let conflict = match memory_read {
                 Ok(conflict) => conflict,
                 Err(error) => {
                     self.append_gating_audit(GatingAuditEntry {
@@ -927,21 +1068,14 @@ impl MetaRuntimeHandle {
                     (approval_recipient.as_ref(), approval_channel.as_ref())
                 {
                     if self.is_module_loaded("router") && self.is_module_loaded("delivery") {
-                        match self.resolve_routing(RoutingResolveRequest {
-                            // An approval's notice is a delivery of the mob
-                            // its action came from: it is resolved over that
-                            // mob's routes (the default mob's when the
-                            // origin names no mob, or there is no origin).
-                            mob_id: origin.as_ref().and_then(|origin| origin.mob_id.clone()),
-                            recipient: recipient.clone(),
-                            channel: Some(channel.clone()),
-                            retry_max: None,
-                            backoff_ms: None,
-                            rate_limit_per_minute: None,
-                        }) {
+                        let query =
+                            lookups::route_query(recipient, channel, origin.as_ref(), request_mob);
+                        let read = lookups.and_then(|read| read.routing);
+                        match self.resolve_routing_with_read(query, read) {
                             Ok(resolved) => resolution = Some(resolved),
                             Err(err) => {
-                                approval_notification_error = Some(format!("routing:{err:?}"));
+                                tracing::warn!(class=?std::mem::discriminant(&err),"approval route lookup failed");
+                                approval_notification_error = Some("routing_unavailable".into());
                             }
                         }
                     } else {
@@ -980,7 +1114,34 @@ impl MetaRuntimeHandle {
                     rationale: request.rationale,
                     origin,
                 };
-                self.upsert_gating_pending_entry(pending_entry.clone());
+                let binding = request_mob
+                    .cloned()
+                    .map_or(GatingRequestMob::Launch, GatingRequestMob::Named);
+                let publish = match self.gates.admit(&pending_entry, binding, promotion) {
+                    Some(Admission::Hold { publish }) => publish,
+                    other => {
+                        let reason = match other {
+                            Some(Admission::Full) => "pending_capacity",
+                            _ => "invalid_approval_state",
+                        };
+                        self.append_gating_audit(GatingAuditEntry {
+                            audit_id:String::new(),timestamp_ms:0,
+                            event_type:"evaluated".to_owned(),action_id:action_id.clone(),
+                            actor_id:actor_id.clone(),risk_tier:risk_tier.clone(),pending_id:None,
+                            outcome:GatingOutcome::SafeDraft,
+                            detail:serde_json::json!({"reason":reason, "origin":pending_entry.origin}),
+                        })?;
+                        return Ok(GatingEvaluateResult {
+                            action_id,
+                            action,
+                            actor_id,
+                            risk_tier,
+                            outcome: GatingOutcome::SafeDraft,
+                            pending_id: None,
+                            fallback_reason: Some(reason.to_owned()),
+                        });
+                    }
+                };
                 self.append_gating_audit(GatingAuditEntry {
                     audit_id: String::new(),
                     timestamp_ms: 0,
@@ -1002,10 +1163,8 @@ impl MetaRuntimeHandle {
                         "origin": pending_entry.origin,
                     }),
                 })?;
-                // Publish after the commit. The outcome is recorded as its own
-                // audit event and never changes the committed gate: no
-                // retry, no restore, no renewed deadline. A pre-entry routing
-                // or module failure is reported on the same event stream.
+                // Routing failure is pre-entry. A committed intent, if any,
+                // is handed to the host only after the request is recorded.
                 if resolution.is_none()
                     && let Some(error) = approval_notification_error
                 {
@@ -1027,63 +1186,25 @@ impl MetaRuntimeHandle {
                         }),
                     })?;
                 }
-                if let Some(resolution) = resolution {
-                    let route_id = resolution.route_id.clone();
-                    let sent = self.send_delivery(DeliverySendRequest {
-                        // The notice is sent and recorded for the mob its
-                        // resolution was made for: the mob of the action's
-                        // origin.
-                        mob_id: resolution.mob_id.clone(),
-                        resolution,
-                        payload: serde_json::json!({
-                            "kind": APPROVAL_NOTIFICATION_KIND,
-                            "pending_id": pending_id,
-                            "action_id": action_id,
-                            "action": action,
-                            "actor_id": actor_id,
-                            "risk_tier": risk_tier,
-                            "requested_approver": requested_approver,
-                            "deadline_at_ms": deadline_at_ms,
-                        }),
-                        idempotency_key: Some(format!("gating-approval-{pending_id}")),
+                if publish && let Some(resolution) = resolution {
+                    *intent = Some(ApprovalIntent {
+                        entry: pending_entry,
+                        request: DeliverySendRequest {
+                            mob_id: resolution.mob_id.clone(),
+                            resolution,
+                            payload: serde_json::json!({
+                                "kind": APPROVAL_NOTIFICATION_KIND,
+                                "pending_id": pending_id,
+                                "action_id": action_id,
+                                "action": action,
+                                "actor_id": actor_id,
+                                "risk_tier": risk_tier,
+                                "requested_approver": requested_approver,
+                                "deadline_at_ms": deadline_at_ms,
+                            }),
+                            idempotency_key: Some(format!("gating-approval-{pending_id}")),
+                        },
                     });
-                    let disposition = approval_notification_disposition(&sent);
-                    let (delivery_id, error) = match &sent {
-                        Ok(record) if record.status == DeliveryStatus::Sent => {
-                            (Some(record.delivery_id.clone()), None)
-                        }
-                        Ok(record) => (
-                            Some(record.delivery_id.clone()),
-                            Some(format!(
-                                "delivery_status:{}:{}",
-                                record.status, record.delivery_id
-                            )),
-                        ),
-                        Err(err) => (None, Some(format!("delivery:{err:?}"))),
-                    };
-                    if disposition == "acknowledged"
-                        && let Some(entry) = self.gating_pending.get_mut(&pending_id)
-                        && entry.action_id == action_id
-                    {
-                        entry.approval_delivery_id.clone_from(&delivery_id);
-                    }
-                    self.append_gating_audit(GatingAuditEntry {
-                        audit_id: String::new(),
-                        timestamp_ms: 0,
-                        event_type: "approval_notification".to_string(),
-                        action_id: action_id.clone(),
-                        pending_id: Some(pending_id.clone()),
-                        actor_id: actor_id.clone(),
-                        risk_tier: risk_tier.clone(),
-                        outcome: GatingOutcome::PendingApproval,
-                        detail: serde_json::json!({
-                            "disposition": disposition,
-                            "approval_route_id": route_id,
-                            "approval_delivery_id": delivery_id,
-                            "approval_notification_error": error,
-                            "origin": pending_entry.origin,
-                        }),
-                    })?;
                 }
                 GatingEvaluateResult {
                     action_id,
@@ -1101,97 +1222,12 @@ impl MetaRuntimeHandle {
     pub fn list_gating_pending(&mut self) -> Vec<GatingPendingEntry> {
         self.refresh_gating_timeouts();
         self.flush_gating_notices();
-        self.gating_pending_order
-            .iter()
-            .filter_map(|pending_id| self.gating_pending.get(pending_id).cloned())
-            .collect()
+        self.gates.ordered().cloned().collect()
     }
 
-    /// How this owner stands on the request `pending_id`: pending, ended
-    /// (with the notice its end delivered, rebuilt from the audit row of
-    /// that end), or not known. A request ends once: its end is the first
-    /// row of an end the audit holds for it, and a later row that tells
-    /// another end of it changes nothing. For an approval the standing
-    /// also says what the audit shows of who made it, against the approver
-    /// the row of the request's creation names. A plain read: it applies no
-    /// deadline and delivers no notice, so a request past its deadline that
-    /// no call has ended yet reads as held, with its deadline passed, and
-    /// its end is told to the observers registered when a later call
-    /// applies it.
     pub(crate) fn gating_request_standing(&self, pending_id: &str) -> GatingRequestStanding {
-        if let Some(held) = self.gating_pending.get(pending_id) {
-            return GatingRequestStanding::Held {
-                deadline_passed: gating_time_ms() >= held.deadline_at_ms,
-            };
-        }
-        // The rows of the request, in the order they were recorded.
-        let rows_of_the_request = || {
-            self.gating_audit
-                .iter()
-                .filter(|entry| entry.pending_id.as_deref() == Some(pending_id))
-        };
-        // The first row of an end is the request's end, by the order of the
-        // rows and not by their times: the row of a decision is stamped by
-        // a later read of the clock than the one its deadline was judged
-        // by, so a true approval can carry a time just past the deadline.
-        let end = rows_of_the_request().find_map(|entry| {
-            // The cause each end names in the notice it delivers.
-            let (approved, cause) = match entry.event_type.as_str() {
-                "approval_decided" => (true, "approval_decided"),
-                "rejection_decided" => (false, "rejection_decided"),
-                "escalation_decided" => (false, "escalation_decided"),
-                "timeout_fallback" => (false, "timeout_fallback"),
-                "request_withdrawn" => (false, "withdrawn"),
-                _ => return None,
-            };
-            Some((entry, approved, cause))
-        });
-        let Some((end, approved, cause)) = end else {
-            return GatingRequestStanding::NotKnown;
-        };
-        let approval = approved.then(|| {
-            let Some(created) =
-                rows_of_the_request().find(|entry| entry.event_type == "pending_created")
-            else {
-                return GatingRecordedApproval::RequestNotOnRecord;
-            };
-            let named = created
-                .detail
-                .get("requested_approver")
-                .and_then(Value::as_str);
-            // The owner records the approver of each decision. A row that
-            // names none, or an empty or blank one (an earlier release's
-            // host door took a decision under an empty approver id), is
-            // not read as anybody's approval.
-            match end
-                .detail
-                .get("approver_id")
-                .and_then(Value::as_str)
-                .filter(|approved_as| !approved_as.trim().is_empty())
-            {
-                None => GatingRecordedApproval::ApproverNotOnRecord,
-                Some(approved_as) if named.is_none_or(|named| named == approved_as) => {
-                    GatingRecordedApproval::AsRequested
-                }
-                Some(_) => GatingRecordedApproval::NotAsRequested,
-            }
-        });
-        GatingRequestStanding::Ended {
-            notice: GatingResolutionNotice {
-                pending_id: pending_id.to_string(),
-                action_id: end.action_id.clone(),
-                approved,
-                next_pending_id: end
-                    .detail
-                    .get("next_pending_id")
-                    .and_then(Value::as_str)
-                    .map(ToString::to_string),
-                cause: cause.to_string(),
-            },
-            approval,
-        }
+        self.gates.standing(pending_id)
     }
-
     /// Configure where escalated gates go. Without a route for an entry,
     /// escalation is refused and the entry stays pending.
     pub fn set_gating_escalation_routes(&mut self, routes: GatingEscalationRoutes) {
@@ -1297,7 +1333,7 @@ impl MetaRuntimeHandle {
         GatingNoticeBatch,
     ) {
         self.refresh_gating_timeouts();
-        let pending = self.gating_pending.get(request.pending_id.trim()).cloned();
+        let pending = self.gates.get(request.pending_id.trim()).cloned();
         let withheld = pending.as_ref().is_some_and(|entry| !shown(entry));
         let pending = pending.filter(|_| !withheld);
         let result = authorize(pending.as_ref()).map(|decider| {
@@ -1375,6 +1411,9 @@ impl MetaRuntimeHandle {
         // Every check runs against a copy of the entry before anything is
         // taken, so a refusal leaves the entry, its order, the ids and the
         // audit exactly as they were.
+        if self.gating_store_unavailable {
+            return Err(GatingDecideError::StateNotStored);
+        }
         self.gating_ids_available(GATING_IDS_PER_DECISION)
             .map_err(GatingDecideError::IdsUnavailable)?;
         if decider.is_some_and(|decider| decider.principal.trim().is_empty()) {
@@ -1393,7 +1432,7 @@ impl MetaRuntimeHandle {
         // lookup answers as for an id that names no request, after the same
         // checks.
         let pending_entry = self
-            .gating_pending
+            .gates
             .get(&pending_id)
             .filter(|_| !withheld)
             .cloned()
@@ -1447,37 +1486,30 @@ impl MetaRuntimeHandle {
             None
         };
 
-        // Commit: the entry leaves the pending set together with its
-        // decision audit and any escalation successor.
-        self.gating_pending.remove(&pending_id);
-        self.gating_pending_order
-            .retain(|candidate| candidate != &pending_id);
-
+        let mut next_sequence = self.gating_sequence;
+        let command = if let Some(approver) = escalation_successor {
+            let (successor, next) = self
+                .next_gating_id("pending")
+                .map_err(GatingDecideError::IdsUnavailable)?;
+            next_sequence = next;
+            Command::Escalate {
+                successor,
+                approver,
+            }
+        } else {
+            Command::Decide {
+                approve: matches!(decision, GatingDecision::Approve),
+                by: &approver_id,
+                actor_is_decider,
+            }
+        };
         let mut next_pending_id = None;
-        let (outcome, event_type) = match decision {
-            GatingDecision::Approve => (GatingOutcome::Allowed, "approval_decided"),
-            GatingDecision::Reject => (GatingOutcome::SafeDraft, "rejection_decided"),
-            GatingDecision::Escalate => {
-                let successor_pending_id = self
-                    .mint_gating_id("pending")
-                    .map_err(GatingDecideError::IdsUnavailable)?;
-                let successor_entry = GatingPendingEntry {
-                    pending_id: successor_pending_id.clone(),
-                    action_id: pending_entry.action_id.clone(),
-                    action: pending_entry.action.clone(),
-                    actor_id: pending_entry.actor_id.clone(),
-                    risk_tier: pending_entry.risk_tier.clone(),
-                    requested_approver: escalation_successor,
-                    approval_recipient: pending_entry.approval_recipient.clone(),
-                    approval_channel: pending_entry.approval_channel.clone(),
-                    approval_route_id: None,
-                    approval_delivery_id: None,
-                    created_at_ms: now_ms,
-                    deadline_at_ms: pending_entry.deadline_at_ms,
-                    rationale: pending_entry.rationale.clone(),
-                    origin: pending_entry.origin.clone(),
-                };
-                self.upsert_gating_pending_entry(successor_entry.clone());
+        let (outcome, event_type) = match self.gates.change(&pending_id, command, now_ms) {
+            Some(Change::Approved) => (GatingOutcome::Allowed, "approval_decided"),
+            Some(Change::Rejected) => (GatingOutcome::SafeDraft, "rejection_decided"),
+            Some(Change::Superseded(successor_entry)) => {
+                self.gating_sequence = next_sequence;
+                let successor_pending_id = successor_entry.pending_id.clone();
                 next_pending_id = Some(successor_pending_id.clone());
                 self.append_gating_audit(GatingAuditEntry {
                     audit_id: String::new(),
@@ -1503,6 +1535,10 @@ impl MetaRuntimeHandle {
                 .map_err(GatingDecideError::IdsUnavailable)?;
                 (GatingOutcome::PendingApproval, "escalation_decided")
             }
+            _ if matches!(decision, GatingDecision::Escalate) => {
+                return Err(GatingDecideError::EscalationLimit);
+            }
+            _ => return Err(GatingDecideError::UnknownPendingId(pending_id)),
         };
         let decided_at_ms = now_ms;
         let mut detail = serde_json::json!({
@@ -1580,32 +1616,10 @@ impl MetaRuntimeHandle {
         result
     }
 
-    /// The live end of an escalation chain from `pending_id`: the id itself
-    /// while it is pending, else the successor its `escalation_decided` audit
-    /// recorded, hop by hop. `None` when the chain ends in a verdict, a
-    /// timeout, a withdrawal, or an id the retained audit does not know.
     fn live_successor(&self, pending_id: &str) -> Option<String> {
-        let mut current = pending_id.to_string();
-        // Each hop mints a new id, so a chain is at most as long as the audit.
-        for _ in 0..=self.gating_audit.len() {
-            if self.gating_pending.contains_key(&current) {
-                return Some(current);
-            }
-            let next = self.gating_audit.iter().rev().find_map(|entry| {
-                (entry.event_type == "escalation_decided"
-                    && entry.pending_id.as_deref() == Some(current.as_str()))
-                .then(|| {
-                    entry
-                        .detail
-                        .get("next_pending_id")
-                        .and_then(serde_json::Value::as_str)
-                        .map(ToString::to_string)
-                })
-                .flatten()
-            })?;
-            current = next;
-        }
-        None
+        self.gates
+            .current(pending_id)
+            .map(|entry| entry.pending_id.clone())
     }
 
     fn withdraw_gating_action_as_host(
@@ -1616,6 +1630,9 @@ impl MetaRuntimeHandle {
         self.refresh_gating_timeouts_at(now_ms);
         // Every check runs before anything is taken: a refusal leaves the
         // entry, its order, the ids and the audit exactly as they were.
+        if self.gating_store_unavailable {
+            return Err(GatingWithdrawError::StateNotStored);
+        }
         self.gating_ids_available(1)
             .map_err(GatingWithdrawError::IdsUnavailable)?;
         let requested_id = request.pending_id.trim().to_string();
@@ -1623,7 +1640,7 @@ impl MetaRuntimeHandle {
             .live_successor(&requested_id)
             .ok_or_else(|| GatingWithdrawError::UnknownPendingId(requested_id.clone()))?;
         let entry = self
-            .gating_pending
+            .gates
             .get(&pending_id)
             .cloned()
             .ok_or_else(|| GatingWithdrawError::UnknownPendingId(requested_id.clone()))?;
@@ -1637,9 +1654,16 @@ impl MetaRuntimeHandle {
         let audit_id = self
             .mint_gating_id("audit")
             .map_err(GatingWithdrawError::IdsUnavailable)?;
-        self.gating_pending.remove(&pending_id);
-        self.gating_pending_order
-            .retain(|candidate| candidate != &pending_id);
+        if !matches!(
+            self.gates.change(
+                &pending_id,
+                Command::Withdraw { via: &requested_id },
+                now_ms
+            ),
+            Some(Change::Withdrawn)
+        ) {
+            return Err(GatingWithdrawError::UnknownPendingId(requested_id));
+        }
         self.record_gating_audit(
             audit_id,
             GatingAuditEntry {
@@ -1695,26 +1719,25 @@ impl MetaRuntimeHandle {
     /// pending, as one whose expiry cannot be recorded does; it cannot be
     /// decided either.
     pub(super) fn withdraw_gating_requests_of_mob(&mut self, mob_id: &meerkat_mob::MobId) {
+        self.gating_mob_generation = self.gating_mob_generation.wrapping_add(1);
         self.refresh_gating_timeouts();
-        let of_the_mob = self
-            .gating_pending_order
-            .iter()
-            .filter_map(|pending_id| {
-                let entry = self.gating_pending.get(pending_id)?;
-                let reason = match entry.origin.as_ref() {
-                    Some(origin) => (origin.mob_id.as_ref() == Some(mob_id))
-                        .then_some("the mob of the request's origin is gone"),
-                    None => {
-                        match GatingRequestMob::of_action(&self.gating_audit, &entry.action_id) {
-                            GatingRequestMob::Named(named) => (&named == mob_id)
+        let of_the_mob =
+            self.gates
+                .ordered()
+                .filter_map(|entry| {
+                    let pending_id = &entry.pending_id;
+                    let reason = match entry.origin.as_ref() {
+                        Some(origin) => (origin.mob_id.as_ref() == Some(mob_id))
+                            .then_some("the mob of the request's origin is gone"),
+                        None => match self.gates.binding(&entry.action_id)?.1 {
+                            GatingRequestMob::Named(named) => (named == mob_id)
                                 .then_some("the mob the request was made for is gone"),
                             GatingRequestMob::NotKnown | GatingRequestMob::Launch => None,
-                        }
-                    }
-                }?;
-                Some((pending_id.clone(), reason))
-            })
-            .collect::<Vec<_>>();
+                        },
+                    }?;
+                    Some((pending_id.clone(), reason))
+                })
+                .collect::<Vec<_>>();
         for (pending_id, reason) in of_the_mob {
             // A request that expired since the listing is gone already: only
             // a withdrawal that cannot be recorded is worth a word.
@@ -1752,6 +1775,12 @@ impl MetaRuntimeHandle {
             entries: self.gating_audit[start.unwrap_or(0)..].to_vec(),
             gap: start.is_none(),
         }
+    }
+
+    /// Read attribution from the same revision that produced the page.
+    /// The caller must already have refreshed deadlines for that page.
+    pub(crate) fn retained_gating_audit(&self) -> &[GatingAuditEntry] {
+        &self.gating_audit
     }
 
     /// Subscribe to audit change wakes. A wake carries no data and may be
@@ -2134,7 +2163,7 @@ mod gating_identity_tests {
             .pending_id
             .expect("pends");
         let entry = owner
-            .gating_pending
+            .gates
             .get(&pending_id)
             .cloned()
             .expect("the owner holds the request");
@@ -2147,7 +2176,7 @@ mod gating_identity_tests {
             owner.refresh_gating_timeouts_at(now_ms);
             owner.flush_gating_notices();
             assert!(
-                owner.gating_pending.contains_key(&pending_id),
+                owner.gates.get(&pending_id).is_some(),
                 "the request is pending {} ms after it was made",
                 now_ms - entry.created_at_ms
             );
@@ -2160,7 +2189,7 @@ mod gating_identity_tests {
 
         owner.refresh_gating_timeouts_at(entry.deadline_at_ms);
         owner.flush_gating_notices();
-        assert!(!owner.gating_pending.contains_key(&pending_id));
+        assert!(!owner.gates.get(&pending_id).is_some());
         assert_eq!(
             notices.delivered(),
             vec![GatingResolutionNotice {
@@ -2275,11 +2304,8 @@ mod gating_identity_tests {
         );
         // A request past its deadline that no call has ended yet reads as
         // held, with its deadline passed: the read applies no deadline.
-        let entry = owner
-            .gating_pending
-            .get_mut(&timed_out)
-            .expect("the owner holds the request");
-        entry.deadline_at_ms = entry.created_at_ms;
+        let deadline = owner.gates.get(&timed_out).expect("held").created_at_ms;
+        owner.gates.set_deadline_for_test(&timed_out, deadline);
         assert_eq!(
             owner.gating_request_standing(&timed_out),
             GatingRequestStanding::Held {
@@ -2498,7 +2524,7 @@ mod gating_identity_tests {
                 "an approver id of {approver_id:?}"
             );
             assert!(
-                owner.gating_pending.contains_key(&pending_id),
+                owner.gates.get(&pending_id).is_some(),
                 "the request stays pending"
             );
             assert_eq!(
@@ -2516,7 +2542,7 @@ mod gating_identity_tests {
             })
             .expect("a decision under an approver id is taken");
         assert_eq!(decided.approver_id, "operator");
-        assert!(!owner.gating_pending.contains_key(&pending_id));
+        assert!(!owner.gates.get(&pending_id).is_some());
     }
 
     #[test]
@@ -2541,6 +2567,35 @@ mod gating_identity_tests {
 mod notification_disposition_tests {
     use super::*;
 
+    fn disposition(result: &Result<DeliveryRecord, DeliverySendError>) -> &'static str {
+        let mut book = Book::default();
+        let entry = GatingPendingEntry {
+            action_id: "action".into(),
+            pending_id: "pending".into(),
+            actor_id: "caller".into(),
+            action: "release".into(),
+            risk_tier: GatingRiskTier::R3,
+            requested_approver: None,
+            approval_recipient: Some("recipient".into()),
+            approval_channel: None,
+            approval_route_id: Some("route".into()),
+            approval_delivery_id: None,
+            created_at_ms: 1,
+            deadline_at_ms: u64::MAX,
+            rationale: None,
+            origin: None,
+        };
+        assert!(matches!(
+            book.admit(&entry, GatingRequestMob::Launch, false),
+            Some(Admission::Hold { publish: true })
+        ));
+        assert!(book.committed_notice("action", "pending", true));
+        let disposition = book.finish_notice("action", "pending", result).unwrap();
+        assert!(book.finish_notice("action", "pending", result).is_none());
+        assert!(book.get("pending").is_some());
+        disposition
+    }
+
     fn record(status: DeliveryStatus) -> DeliveryRecord {
         DeliveryRecord {
             delivery_id: "delivery-000001".to_string(),
@@ -2562,15 +2617,15 @@ mod notification_disposition_tests {
     #[test]
     fn dispositions_separate_acknowledged_rejected_pre_entry_and_unknown() {
         assert_eq!(
-            approval_notification_disposition(&Ok(record(DeliveryStatus::Sent))),
+            disposition(&Ok(record(DeliveryStatus::Sent))),
             "acknowledged"
         );
         assert_eq!(
-            approval_notification_disposition(&Ok(record(DeliveryStatus::Failed))),
+            disposition(&Ok(record(DeliveryStatus::Failed))),
             "not_delivered"
         );
         assert_eq!(
-            approval_notification_disposition(&Ok(record(DeliveryStatus::Unconfirmed))),
+            disposition(&Ok(record(DeliveryStatus::Unconfirmed))),
             "unknown"
         );
         for pre_entry in [
@@ -2583,13 +2638,10 @@ mod notification_disposition_tests {
                 },
             )),
         ] {
-            assert_eq!(
-                approval_notification_disposition(&Err(pre_entry)),
-                "not_sent"
-            );
+            assert_eq!(disposition(&Err(pre_entry)), "not_sent");
         }
         assert_eq!(
-            approval_notification_disposition(&Err(DeliverySendError::DeliveryBoundary(
+            disposition(&Err(DeliverySendError::DeliveryBoundary(
                 RuntimeBoundaryError::Mcp(McpBoundaryError::Timeout {
                     module_id: "delivery".to_string(),
                     operation: "send".to_string(),
@@ -2675,6 +2727,307 @@ mod withdraw_tests {
                     notice.cause.clone(),
                 ));
         }
+    }
+
+    #[test]
+    fn full_capacity_preserves_every_live_id_and_only_expiry_frees_a_slot() {
+        let mut host = owner();
+        let first = pend(&mut host);
+        for _ in 1..GATING_PENDING_MAX_RETAINED {
+            pend(&mut host);
+        }
+        let expected = host.list_gating_pending();
+        let refused = host.evaluate_gating_action(r3());
+        assert_eq!(refused.outcome, GatingOutcome::SafeDraft);
+        assert!(refused.pending_id.is_none());
+        assert_eq!(refused.fallback_reason.as_deref(), Some("pending_capacity"));
+        assert_eq!(host.list_gating_pending(), expected);
+        let mut restarted = owner();
+        restarted
+            .restore_gating_state(host.gating_state_snapshot())
+            .unwrap();
+        assert_eq!(restarted.list_gating_pending(), expected);
+        restarted
+            .gates
+            .set_deadline_for_test(&first, expected[0].created_at_ms);
+        let replacement = pend(&mut restarted);
+        let pending = restarted.list_gating_pending();
+        assert_eq!(pending.len(), GATING_PENDING_MAX_RETAINED);
+        assert_eq!(pending.last().unwrap().pending_id, replacement);
+        assert!(matches!(restarted.gating_request_standing(&first),
+            GatingRequestStanding::Ended{notice,..} if notice.cause=="timeout_fallback"));
+    }
+
+    #[test]
+    fn refused_escalation_mints_no_ids_and_the_chain_remains_actionable() {
+        let mut host = owner();
+        let first = pend(&mut host);
+        host.set_gating_escalation_routes(GatingEscalationRoutes {
+            default: Some("person:owner".to_owned()),
+            ..Default::default()
+        });
+        let mut current = first.clone();
+        let deadline = host.list_gating_pending()[0].deadline_at_ms;
+        for _ in 1..64 {
+            current = host
+                .decide_gating_action(decide(&current, GatingDecision::Escalate))
+                .unwrap()
+                .next_pending_id
+                .unwrap();
+        }
+        let before = host.gating_state_snapshot();
+        assert!(matches!(
+            host.decide_gating_action(decide(&current, GatingDecision::Escalate)),
+            Err(GatingDecideError::EscalationLimit)
+        ));
+        assert_eq!(host.gating_state_snapshot(), before);
+        let mut restarted = owner();
+        restarted.restore_gating_state(before).unwrap();
+        assert_eq!(restarted.list_gating_pending()[0].deadline_at_ms, deadline);
+        assert_eq!(
+            restarted
+                .withdraw_gating_action(withdraw(&first, None))
+                .unwrap()
+                .pending_id,
+            current
+        );
+    }
+
+    #[test]
+    fn durable_writer_and_public_snapshot_have_the_same_bytes_across_churn() {
+        let mut host = owner();
+        host.set_gating_escalation_routes(GatingEscalationRoutes {
+            default: Some("person:owner".to_owned()),
+            ..Default::default()
+        });
+        let mut encoder = GatingSnapshotEncoder::default();
+        let mut check = |owner: &mut MetaRuntimeHandle| {
+            let state = owner.gating_state_snapshot();
+            let public = serde_json::to_string(&state).unwrap();
+            for _ in 0..2 {
+                assert_eq!(encoder.encode(&state).unwrap(), public);
+            }
+        };
+        check(&mut host);
+        let first = pend(&mut host);
+        let second = pend(&mut host);
+        check(&mut host);
+        let next = host
+            .decide_gating_action(decide(&first, GatingDecision::Escalate))
+            .unwrap()
+            .next_pending_id
+            .unwrap();
+        check(&mut host);
+        host.decide_gating_action(decide(&next, GatingDecision::Approve))
+            .unwrap();
+        check(&mut host);
+        for i in 0..GATING_PENDING_MAX_RETAINED + 1 {
+            let mut request = r3();
+            request.action = format!("review {i} — 🔎 \"\\");
+            let id = host.evaluate_gating_action(request).pending_id.unwrap();
+            host.withdraw_gating_action(withdraw(&id, None)).unwrap();
+        }
+        check(&mut host);
+        let snapshot = host.gating_state_snapshot();
+        let mut restarted = owner();
+        restarted.restore_gating_state(snapshot).unwrap();
+        restarted
+            .withdraw_gating_action(withdraw(&second, None))
+            .unwrap();
+        check(&mut restarted);
+        // Content is compared even when the row ID survives.
+        let mut updated = restarted.gating_state_snapshot();
+        updated.audit[0].detail = serde_json::json!({"upgrade":"format version"});
+        assert_eq!(
+            encoder.encode(&updated).unwrap(),
+            serde_json::to_string(&updated).unwrap()
+        );
+    }
+
+    #[test]
+    fn originless_named_request_keeps_its_time_and_aliases_after_audit_rollover() {
+        let mut host = owner();
+        let mob = meerkat_mob::MobId::from("other");
+        let held = host.evaluate_gating_action_of_mob(r3(), Some(&mob));
+        let first = held.pending_id.unwrap();
+        let created = host.list_gating_pending()[0].created_at_ms;
+        host.set_gating_escalation_routes(GatingEscalationRoutes {
+            default: Some("person:owner".into()),
+            ..Default::default()
+        });
+        let mut current = first.clone();
+        for _ in 0..2 {
+            current = host
+                .decide_gating_action(decide(&current, GatingDecision::Escalate))
+                .unwrap()
+                .next_pending_id
+                .unwrap();
+        }
+        for _ in 0..2048 {
+            host.evaluate_gating_action(GatingEvaluateRequest {
+                risk_tier: GatingRiskTier::R0,
+                ..r3()
+            });
+        }
+        let snapshot = host.gating_state_snapshot();
+        assert!(!snapshot.audit.iter().any(|r| r.action_id == held.action_id));
+        let mut restored = owner();
+        restored.restore_gating_state(snapshot).unwrap();
+        assert!(matches!(restored.gating_binding(&held.action_id),
+            Some((Some(at),GatingRequestMob::Named(other))) if at==created && other==&mob));
+        assert!(
+            restored
+                .decide_gating_action(decide(&first, GatingDecision::Approve))
+                .is_err()
+        );
+        assert_eq!(
+            restored
+                .withdraw_gating_action(withdraw(&first, None))
+                .unwrap()
+                .pending_id,
+            current
+        );
+        assert!(restored.list_gating_pending().is_empty());
+    }
+
+    #[test]
+    fn interrupted_notice_is_closed_once_with_the_original_audience_even_after_a_decision() {
+        for dispatch in [false, true] {
+            let mut host = owner();
+            let action = host.mint_gating_id("action").unwrap();
+            let id = host.mint_gating_id("pending").unwrap();
+            let origin = member_keyed_origin(Some("second"));
+            let entry = GatingPendingEntry {
+                action_id: action.clone(),
+                pending_id: id.clone(),
+                action: "release".into(),
+                actor_id: "worker".into(),
+                risk_tier: GatingRiskTier::R3,
+                requested_approver: None,
+                approval_recipient: Some("operator".into()),
+                approval_channel: Some("email".into()),
+                approval_route_id: Some("route".into()),
+                approval_delivery_id: None,
+                created_at_ms: 1,
+                deadline_at_ms: u64::MAX,
+                rationale: None,
+                origin: Some(origin.clone()),
+            };
+            assert!(matches!(
+                host.gates.admit(&entry, GatingRequestMob::Launch, false),
+                Some(Admission::Hold { publish: true })
+            ));
+            if dispatch {
+                assert!(host.gates.committed_notice(&action, &id, true));
+                host.withdraw_gating_action(withdraw(&id, None)).unwrap();
+            }
+            let original = host.gating_state_snapshot();
+            let mut candidate = owner();
+            candidate.freeze_gating();
+            candidate.restore_gating_state(original.clone()).unwrap();
+            assert_eq!(
+                candidate.gating_state_snapshot().protocol,
+                original.protocol
+            );
+            let mut restored = owner();
+            restored.restore_gating_state(original).unwrap();
+            assert!(!restored.gates.committed_notice(&action, &id, true));
+            let mut twice = owner();
+            twice
+                .restore_gating_state(restored.gating_state_snapshot())
+                .unwrap();
+            assert_eq!(twice.list_gating_pending().len(), usize::from(!dispatch));
+            let audit = twice.gating_audit_entries(20);
+            let rows: Vec<_> = audit
+                .iter()
+                .filter(|e| e.event_type == "approval_notification")
+                .collect();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].detail["disposition"], "unknown");
+            assert_eq!(rows[0].detail["origin"], serde_json::json!(origin));
+        }
+    }
+
+    #[test]
+    fn a_waiting_promotion_keeps_its_proof_through_churn_and_a_consumed_one_releases_it() {
+        let mut host = owner();
+        let prior = pend(&mut host);
+        let mut legacy = host.gating_state_snapshot();
+        legacy.version = 2;
+        legacy.protocol = None;
+        let mut upgraded = owner();
+        upgraded.restore_gating_state(legacy).unwrap();
+        upgraded.reconcile_promotion_consumers(std::iter::once(prior.as_str()));
+        assert!(upgraded.promotion_depends_on(&prior));
+        upgraded
+            .decide_gating_action(decide(&prior, GatingDecision::Approve))
+            .unwrap();
+        for _ in 0..=GATING_PENDING_MAX_RETAINED {
+            let id = pend(&mut upgraded);
+            upgraded
+                .withdraw_gating_action(withdraw(&id, None))
+                .unwrap();
+        }
+        let mut restarted = owner();
+        restarted
+            .restore_gating_state(upgraded.gating_state_snapshot())
+            .unwrap();
+        assert!(matches!(
+            restarted.gating_request_standing(&prior),
+            GatingRequestStanding::Ended {
+                approval: Some(GatingRecordedApproval::AsRequested),
+                ..
+            }
+        ));
+        // Consumption reached the memory store alone before the crash.
+        // A concurrent new evaluation must keep its own reservation.
+        let (fresh, _) = restarted.prepare_gating_action(r3(), None, None, true, None);
+        let fresh = fresh.pending_id.unwrap();
+        restarted.reconcile_promotion_consumers(std::iter::empty());
+        assert!(!restarted.promotion_depends_on(&prior));
+        assert!(restarted.promotion_depends_on(&fresh));
+        let another = pend(&mut restarted);
+        restarted
+            .withdraw_gating_action(withdraw(&another, None))
+            .unwrap();
+        let mut twice = owner();
+        twice
+            .restore_gating_state(restarted.gating_state_snapshot())
+            .unwrap();
+        assert!(twice.promotion_depends_on(&fresh));
+    }
+
+    #[test]
+    fn a_v3_verdict_cannot_be_rewritten_by_an_audit_edit_or_forged_pending_payload() {
+        let mut host = owner();
+        let id = pend(&mut host);
+        let mut inconsistent = host.gating_state_snapshot();
+        inconsistent.pending[0].deadline_at_ms += 1;
+        let mut reader = owner();
+        assert!(reader.restore_gating_state(inconsistent).is_err());
+        let mut inconsistent = host.gating_state_snapshot();
+        inconsistent.pending[0].requested_approver = Some("different".into());
+        assert!(reader.restore_gating_state(inconsistent).is_err());
+        let mut inconsistent = host.gating_state_snapshot();
+        inconsistent.pending[0].action.push_str(" changed");
+        assert!(reader.restore_gating_state(inconsistent).is_err());
+        host.decide_gating_action(decide(&id, GatingDecision::Approve))
+            .unwrap();
+        let mut stored = host.gating_state_snapshot();
+        stored.audit.clear();
+        reader.restore_gating_state(stored).unwrap();
+        assert!(matches!(
+            reader.gating_request_standing(&id),
+            GatingRequestStanding::Ended {
+                approval: Some(GatingRecordedApproval::AsRequested),
+                ..
+            }
+        ));
+        assert!(
+            reader
+                .decide_gating_action(decide(&id, GatingDecision::Reject))
+                .is_err()
+        );
     }
 
     #[test]
@@ -2921,6 +3274,7 @@ mod withdraw_tests {
         .into_iter()
         .collect();
         let lost = action_of(&of_no_known_mob);
+        stored.as_v2_for_test();
         stored.audit.retain(|entry| entry.action_id != lost);
         for entry in &mut stored.audit {
             if let Some(mob) = named.get(&entry.action_id) {
@@ -3415,9 +3769,8 @@ mod withdraw_tests {
 
     /// A release before origins named a mob reads the origin of another
     /// mob's member as the default mob's member of that name, and writes it
-    /// back without the mob. The stored state keeps its version, so such a
-    /// release restores it instead of refusing it: the upgrade notes say
-    /// what to do before going back to one.
+    /// back without the mob. Version 3 requires a reader that
+    /// understands the approval ledger, including the mob binding.
     #[test]
     fn member_keyed_gating_an_earlier_build_reads_an_origin_of_another_mob_as_the_default_mobs() {
         let mut first = owner();
@@ -3425,8 +3778,8 @@ mod withdraw_tests {
         let stored = serde_json::to_value(first.gating_state_snapshot()).expect("snapshot");
         assert_eq!(
             stored["version"],
-            serde_json::json!(2),
-            "the state keeps the version an earlier build restores"
+            serde_json::json!(3),
+            "an earlier build must refuse a protocol it cannot preserve"
         );
         let origin = &stored["pending"][0]["origin"];
         assert_eq!(
@@ -3453,6 +3806,7 @@ mod withdraw_tests {
         for entry in &mut state.pending {
             entry.deadline_at_ms = entry.created_at_ms;
         }
+        state.sync_deadlines_for_test();
         (state, pending_id)
     }
 

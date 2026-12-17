@@ -10,15 +10,26 @@ use serde_json::Value;
 
 use crate::blob_store::is_valid_blob_id_value;
 use crate::mob_handle_runtime::{
-    assert_member_accepts_images_with_config, is_recoverable_lifecycle_cleanup_error,
-    member_entry_to_json, model_routing_status_for_member, model_routing_status_for_session,
+    assert_member_accepts_images_with_config, member_entry_to_json,
+    model_routing_status_for_member, model_routing_status_for_session,
     resolved_tools_answer_for_member, send_message_on_mob_with_interaction,
-    topology_restore_failed_peer_ids, topology_restore_warning_json,
 };
 use crate::unified_runtime::{MobEntryRef, UnifiedRuntime};
 
 use super::mob_addressing::MobRefusalDoor;
 use super::{JSONRPC_VERSION, JsonRpcError, JsonRpcResponse};
+
+fn image_refusal(error: crate::mob_handle_runtime::MobRuntimeError) -> JsonRpcError {
+    let unavailable = matches!(
+        error,
+        crate::mob_handle_runtime::MobRuntimeError::ImageCapabilityUnavailable
+    );
+    JsonRpcError {
+        code: if unavailable { -32000 } else { -32602 },
+        message: error.to_string(),
+        data: unavailable.then(crate::mob_handle_runtime::image_capability_unavailable_data),
+    }
+}
 
 pub(super) fn identity_from_runtime_alias(
     alias: &str,
@@ -164,10 +175,6 @@ fn parse_optional_runtime_binding(
             runtime_binding_from_wire(wire).map(Some)
         }
     }
-}
-
-pub(super) fn lifecycle_archive_cleanup_completed(error: &str) -> bool {
-    is_recoverable_lifecycle_cleanup_error(error)
 }
 
 /// Parse HelperOptions from an optional JSON "options" object.
@@ -567,11 +574,7 @@ async fn handle_send_message(
                     jsonrpc: JSONRPC_VERSION.to_string(),
                     id: response_id,
                     result: None,
-                    error: Some(JsonRpcError {
-                        code: -32602,
-                        message: err.to_string(),
-                        data: None,
-                    }),
+                    error: Some(image_refusal(err)),
                 };
             }
             let content_value = content_input_to_console_value(&content);
@@ -1374,14 +1377,6 @@ pub(super) async fn handle_retire_member(
                     result: Some(serde_json::json!({"accepted": true})),
                     error: None,
                 },
-                Err(err) if lifecycle_archive_cleanup_completed(&err.to_string()) => {
-                    JsonRpcResponse {
-                        jsonrpc: JSONRPC_VERSION.to_string(),
-                        id: response_id,
-                        result: Some(serde_json::json!({"accepted": true})),
-                        error: None,
-                    }
-                }
                 Err(err) => JsonRpcResponse {
                     jsonrpc: JSONRPC_VERSION.to_string(),
                     id: response_id,
@@ -2233,99 +2228,36 @@ pub(super) async fn handle_respawn_member(
                     error: Some(refusal),
                 };
             }
-            // Best-effort repair material: a faulted lookup degrades to None
-            // (the respawn itself surfaces real faults).
-            let entry_before_respawn = handle.get_member(&identity).await.ok().flatten();
-            let mut topology_restore_warning = None;
-            let idle_retire_overrides = mob.mob_runtime().implicit_delegate_retirement_overrides();
-            match crate::mob_handle_runtime::respawn_carrying_idle_retire_opt_in(
-                idle_retire_overrides.as_ref(),
+            let overrides = mob.mob_runtime().implicit_delegate_retirement_overrides();
+            match crate::mob_handle_runtime::respawn_runtime_member(
+                overrides.as_ref(),
                 &handle,
                 &identity,
-                handle.respawn(identity.clone(), None),
-                Result::is_ok,
             )
             .await
             {
-                Ok(_receipt) => JsonRpcResponse {
-                    jsonrpc: JSONRPC_VERSION.to_string(),
-                    id: response_id,
-                    result: Some(serde_json::json!({"accepted": true})),
-                    error: None,
-                },
-                Err(err) => {
-                    if let Some(failed_peer_ids) = topology_restore_failed_peer_ids(&err) {
-                        tracing::warn!(
-                            member_id = %identity,
-                            failed_peer_count = failed_peer_ids.len(),
-                            failed_peer_ids = ?failed_peer_ids,
-                            "rpc member respawn restored member with isolated peer edges; accepting degraded respawn"
-                        );
-                        topology_restore_warning =
-                            Some(topology_restore_warning_json(&failed_peer_ids));
-                    } else if lifecycle_archive_cleanup_completed(&err.to_string()) {
-                        // A faulted lookup must not read as "absent" (that
-                        // would mint a spurious replacement member).
-                        let member_after_cleanup = match handle.get_member(&identity).await {
-                            Ok(member) => member,
-                            Err(lookup_err) => {
-                                return JsonRpcResponse {
-                                    jsonrpc: JSONRPC_VERSION.to_string(),
-                                    id: response_id,
-                                    result: None,
-                                    error: Some(JsonRpcError {
-                                        code: -32000,
-                                        message: format!("respawn_member failed: {lookup_err}"),
-                                        data: None,
-                                    }),
-                                };
-                            }
-                        };
-                        if member_after_cleanup.is_none()
-                            && let Some(entry) = entry_before_respawn
-                        {
-                            let spec = crate::mob_handle_runtime::archive_cleanup_respawn_spec(
-                                identity.clone(),
-                                &entry.role,
-                                &entry.labels,
-                                entry.definition_wiring,
-                            );
-                            if let Err(ensure_err) = handle.ensure_member(spec).await {
-                                return JsonRpcResponse {
-                                    jsonrpc: JSONRPC_VERSION.to_string(),
-                                    id: response_id,
-                                    result: None,
-                                    error: Some(JsonRpcError {
-                                        code: -32000,
-                                        message: format!("respawn_member failed: {ensure_err}"),
-                                        data: None,
-                                    }),
-                                };
-                            }
-                        }
-                    } else {
-                        return JsonRpcResponse {
-                            jsonrpc: JSONRPC_VERSION.to_string(),
-                            id: response_id,
-                            result: None,
-                            error: Some(JsonRpcError {
-                                code: -32000,
-                                message: format!("respawn_member failed: {err}"),
-                                data: None,
-                            }),
-                        };
+                Ok(replacement) => {
+                    let mut result = serde_json::json!({"accepted": true});
+                    if let Some(warning) = replacement.topology_warning() {
+                        result["topology_restore_warning"] = warning;
                     }
-
                     JsonRpcResponse {
                         jsonrpc: JSONRPC_VERSION.to_string(),
                         id: response_id,
-                        result: Some(serde_json::json!({
-                            "accepted": true,
-                            "topology_restore_warning": topology_restore_warning,
-                        })),
+                        result: Some(result),
                         error: None,
                     }
                 }
+                Err(err) => JsonRpcResponse {
+                    jsonrpc: JSONRPC_VERSION.to_string(),
+                    id: response_id,
+                    result: None,
+                    error: Some(JsonRpcError {
+                        code: -32000,
+                        message: format!("respawn_member failed: {err}"),
+                        data: err.structured_data(),
+                    }),
+                },
             }
         }
         _ => JsonRpcResponse {
@@ -2865,11 +2797,7 @@ pub(super) async fn handle_cross_mob_send(
                     jsonrpc: JSONRPC_VERSION.to_string(),
                     id: response_id,
                     result: None,
-                    error: Some(JsonRpcError {
-                        code: -32602,
-                        message: refusal.to_string(),
-                        data: None,
-                    }),
+                    error: Some(image_refusal(refusal)),
                 };
             }
             let owned_from = from.to_string();
@@ -7540,30 +7468,6 @@ comms = true
 
         assert!(err.contains("invalid content"), "unexpected error: {err}");
         Ok(())
-    }
-
-    #[test]
-    fn lifecycle_archive_cleanup_completed_accepts_post_disposal_cancel_race() {
-        let error = "internal error: disposal completed but ArchiveSession failed: \
-            session error: agent error: Internal error: runtime cancel-before-retire failed \
-            for 019e3c52-0f1b-73d3-a5c7-4b21c2bbf131: Runtime not ready: running";
-
-        assert!(lifecycle_archive_cleanup_completed(error));
-    }
-
-    #[test]
-    fn lifecycle_archive_cleanup_completed_accepts_ambiguous_cleanup() {
-        let error = "previous member cleanup ambiguous for member rt:review:singleton:0";
-
-        assert!(lifecycle_archive_cleanup_completed(error));
-    }
-
-    #[test]
-    fn lifecycle_archive_cleanup_completed_rejects_archive_not_found() {
-        let error = "internal error: disposal completed but ArchiveSession failed: \
-            session error: NotFound for registered runtime session";
-
-        assert!(!lifecycle_archive_cleanup_completed(error));
     }
 }
 

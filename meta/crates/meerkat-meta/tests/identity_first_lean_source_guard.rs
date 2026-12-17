@@ -3,7 +3,7 @@
 //! Core owns each member's identity, generation, fence and session, and Meta
 //! writes no Core identity intent row. So the bridge keeps no actuation
 //! custody verdict of its own, the health monitor repairs nothing when a
-//! member's event stream is lost, the session-owned retire reads no error
+//! member's event stream is lost, neither retirement path reads error
 //! text, and the delivery repair spawns nothing fresh in place of an absent
 //! session. The names those mechanisms used must not come back into the
 //! crate source.
@@ -51,6 +51,12 @@ const DELETED: &[&str] = &[
     // The error-text tolerance on the session-owned retire path.
     "is_recoverable_session_owned_retire_cleanup_error",
     "is_session_owned_archive_absent_cleanup_error",
+    // Plain members use the same Core boundary. Only a Core receipt
+    // authorizes a replacement, never a diagnostic and a stale roster.
+    "is_previous_member_cleanup_ambiguous_error",
+    "is_recoverable_lifecycle_cleanup_error",
+    "is_stopped_session_archive_retire_rejection",
+    "archive_cleanup_respawn_spec",
     // The delivery repair's fresh spawn in place of an absent session.
     "RepairResumeFailure",
     "DurableSnapshotMissing",

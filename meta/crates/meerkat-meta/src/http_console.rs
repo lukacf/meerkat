@@ -53,11 +53,9 @@ use meerkat_mob::runtime::reconcile::MemberFilter;
 use meerkat_mob::{MobBackendKind, MobHandle, MobRuntimeMode, ProfileName, SpawnMemberSpec};
 
 use crate::mob_handle_runtime::{
-    is_recoverable_lifecycle_cleanup_error, member_entry_to_json, member_model_registry,
-    model_capabilities_for_member_entry, model_capabilities_for_role_with_registry,
-    model_routing_status_for_member, model_routing_status_for_session,
-    resolved_tools_answer_for_member, topology_restore_failed_peer_ids,
-    topology_restore_warning_json,
+    member_entry_to_json, member_model_registry, model_capabilities_for_member_entry,
+    model_capabilities_for_role_with_registry, model_routing_status_for_member,
+    model_routing_status_for_session, resolved_tools_answer_for_member,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -9179,6 +9177,7 @@ fn identity_runtime_error_to_console_send_error(
             ConsoleSendError::ActorProbe(Box::new(error))
         }
         error @ (crate::identity_first::IdentityRuntimeError::AdmissionBacklogFull { .. }
+        | crate::identity_first::IdentityRuntimeError::ImageCapabilityUnavailable
         | crate::identity_first::IdentityRuntimeError::HostHumanInput(_)
         | crate::identity_first::IdentityRuntimeError::ReloadRefused { .. }
         | crate::identity_first::IdentityRuntimeError::ReloadTimedOut { .. }
@@ -10179,6 +10178,10 @@ fn console_send_error_response(err: ConsoleSendError) -> axum::response::Respons
                 (StatusCode::SERVICE_UNAVAILABLE, "actor_probe_unhealthy")
             }
             ConsoleSendError::RuntimeOperation(error) => match error.as_ref() {
+                crate::identity_first::IdentityRuntimeError::ImageCapabilityUnavailable => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "image_capability_unavailable",
+                ),
                 crate::identity_first::IdentityRuntimeError::HostHumanInput(_) => {
                     (StatusCode::CONFLICT, "host_human_input_refused")
                 }
@@ -10303,6 +10306,9 @@ fn console_send_public_message(err: &ConsoleSendError) -> String {
         ConsoleSendError::RuntimeOperation(error) => {
             tracing::warn!(target: "meta::console", error = %err, "console send runtime operation failed");
             match error.as_ref() {
+                crate::identity_first::IdentityRuntimeError::ImageCapabilityUnavailable => {
+                    return error.to_string();
+                }
                 crate::identity_first::IdentityRuntimeError::HostHumanInput(_) => {
                     "host human input refused; inspect the typed reason before retrying"
                 }
@@ -19307,10 +19313,6 @@ fn console_identity_inspect_json_from_record(
     value
 }
 
-fn lifecycle_archive_cleanup_completed(error: &str) -> bool {
-    is_recoverable_lifecycle_cleanup_error(error)
-}
-
 /// `carry_idle_retire` is the runtime's opt-in map for a RESPAWN, which keeps
 /// the member (and its idle-retire opt-in); `None` for a RESET, which starts a
 /// fresh member whose old opt-in is released with its retired session.
@@ -19319,56 +19321,10 @@ async fn respawn_console_member(
     carry_idle_retire: Option<&crate::mob_handle_runtime::ImplicitDelegateRetirementOverrides>,
     runtime_member_id: &AgentIdentity,
 ) -> Result<Option<Value>, String> {
-    // Best-effort repair material: a faulted lookup degrades to None (the
-    // respawn itself surfaces real faults).
-    let entry_before_respawn = handle.get_member(runtime_member_id).await.ok().flatten();
-    match crate::mob_handle_runtime::respawn_carrying_idle_retire_opt_in(
-        carry_idle_retire,
-        handle,
-        runtime_member_id,
-        handle.respawn(runtime_member_id.clone(), None),
-        Result::is_ok,
-    )
-    .await
-    {
-        Ok(_receipt) => Ok(None),
-        Err(err) => {
-            if let Some(failed_peer_ids) = topology_restore_failed_peer_ids(&err) {
-                tracing::warn!(
-                    member_id = %runtime_member_id,
-                    failed_peer_count = failed_peer_ids.len(),
-                    failed_peer_ids = ?failed_peer_ids,
-                    "console member respawn restored member with isolated peer edges; continuing degraded respawn"
-                );
-                return Ok(Some(topology_restore_warning_json(&failed_peer_ids)));
-            }
-
-            if lifecycle_archive_cleanup_completed(&err.to_string()) {
-                // A faulted lookup must not read as "absent" (that would mint
-                // a spurious replacement member); surface it instead.
-                if handle
-                    .get_member(runtime_member_id)
-                    .await
-                    .map_err(|lookup_err| lookup_err.to_string())?
-                    .is_none()
-                    && let Some(entry) = entry_before_respawn
-                {
-                    handle
-                        .ensure_member(crate::mob_handle_runtime::archive_cleanup_respawn_spec(
-                            runtime_member_id.clone(),
-                            &entry.role,
-                            &entry.labels,
-                            entry.definition_wiring,
-                        ))
-                        .await
-                        .map_err(|ensure_err| ensure_err.to_string())?;
-                }
-                return Ok(None);
-            }
-
-            Err(err.to_string())
-        }
-    }
+    crate::mob_handle_runtime::respawn_runtime_member(carry_idle_retire, handle, runtime_member_id)
+        .await
+        .map(|replacement| replacement.topology_warning())
+        .map_err(|err| err.to_string())
 }
 
 /// Live-member fallback shared by `meta/respawn` and `meta/reset` when no
@@ -19429,11 +19385,10 @@ async fn retire_console_member(
     handle: &MobHandle,
     runtime_member_id: &AgentIdentity,
 ) -> Result<(), String> {
-    match handle.retire(runtime_member_id.clone()).await {
-        Ok(()) => Ok(()),
-        Err(err) if lifecycle_archive_cleanup_completed(&err.to_string()) => Ok(()),
-        Err(err) => Err(err.to_string()),
-    }
+    handle
+        .retire(runtime_member_id.clone())
+        .await
+        .map_err(|err| err.to_string())
 }
 
 #[cfg(test)]

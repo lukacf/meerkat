@@ -2259,7 +2259,13 @@ pub(super) async fn raw_door_content_refusal_in(
     }
     // A name no member holds is the send's to answer.
     let member = crate::member_comms_id::roster_member_id_for_supplied_id(&remote_member_id);
-    authority.handle.get_member(&member).await.ok()??;
+    match authority.handle.get_member(&member).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return None,
+        Err(_) => {
+            return Some(crate::mob_handle_runtime::MobRuntimeError::ImageCapabilityUnavailable);
+        }
+    }
     crate::mob_handle_runtime::assert_member_accepts_images_with_config(
         &authority.handle,
         authority.session_service.as_ref(),

@@ -106,9 +106,7 @@ use crate::blob_store::BinaryBlobStore;
 use crate::console_contracts::SYSTEM_EVENT_IDENTITY;
 #[cfg(test)]
 use crate::mob_handle_runtime::send_message_on_mob_with_mode;
-use crate::mob_handle_runtime::{
-    MobRuntime, assert_member_accepts_images_with_config, is_recoverable_lifecycle_cleanup_error,
-};
+use crate::mob_handle_runtime::{MobRuntime, assert_member_accepts_images_with_config};
 use crate::runtime::ConsoleMember;
 use crate::unified_runtime::{ConsoleEventStore, UnifiedRuntime};
 
@@ -729,6 +727,27 @@ struct ClassicResend<'a> {
 }
 
 impl ClassicResend<'_> {
+    /// Check only a real dispatch. Replaying a recorded receipt must not
+    /// depend on a model that may have changed since that send.
+    async fn check_image_input(&self) -> Result<(), ConsoleSendError> {
+        assert_member_accepts_images_with_config(
+            &self.resolved.handle,
+            self.resolved.entry.runtime.session_service(),
+            self.resolved.entry.runtime.member_model_config().as_deref(),
+            &self.resolved.runtime_identity,
+            self.content,
+        )
+        .await
+        .map_err(|err| match err {
+            crate::mob_handle_runtime::MobRuntimeError::ImageCapabilityUnavailable => {
+                ConsoleSendError::RuntimeOperation(Box::new(
+                    crate::identity_first::IdentityRuntimeError::ImageCapabilityUnavailable,
+                ))
+            }
+            other => ConsoleSendError::InvalidContent(other.to_string()),
+        })
+    }
+
     /// Whether dispatching `frame` again goes through a keyed delivery pinned
     /// to the session the send recorded: the member is a durable identity's
     /// local session (the identity runtime route of
@@ -3777,13 +3796,6 @@ impl MetaConsoleAggregator {
                 .await
                 .map_err(|err| -> ConsoleLogError {
                     format!("retire failed for {identity}: {err}").into()
-                })
-                .or_else(|err| {
-                    if lifecycle_archive_cleanup_completed(&err.to_string()) {
-                        Ok(())
-                    } else {
-                        Err(err)
-                    }
                 })?;
             live_retired_any = true;
         }
@@ -4614,16 +4626,6 @@ impl MetaConsoleAggregator {
                 ));
             }
         }
-        assert_member_accepts_images_with_config(
-            &resolved.handle,
-            resolved.entry.runtime.session_service(),
-            resolved.entry.runtime.member_model_config().as_deref(),
-            &resolved.runtime_identity,
-            &content,
-        )
-        .await
-        .map_err(|err| ConsoleSendError::InvalidContent(err.to_string()))?;
-
         let dedupe_key = scope.dedupe_key(
             &resolved.entry.runtime_key,
             &request.identity,
@@ -4690,6 +4692,7 @@ impl MetaConsoleAggregator {
             };
         }
 
+        resend.check_image_input().await?;
         // The dispatch claim is taken before the frame exists, so a
         // concurrent identical send finds the frame owned.
         let frame_id = stable_frame_id(&dedupe_key);
@@ -4859,6 +4862,7 @@ impl MetaConsoleAggregator {
                 self.settle_admitted_send(&frame, &claim).await
             }
             NativeSendObservation::Absent if resend.keyed_and_pinned(&frame).await => {
+                resend.check_image_input().await?;
                 let state = self.begin_send_redispatch(&frame, &claim)?;
                 let dispatching = if state == SendState::Dispatching {
                     frame
@@ -7322,17 +7326,12 @@ async fn retire_captured_console_members(
     stale_members: Vec<(MobHandle, meerkat_mob::ids::AgentIdentity)>,
 ) -> Result<(), String> {
     for (handle, member_id) in stale_members {
-        match handle.retire(member_id).await {
-            Ok(()) => {}
-            Err(err) if lifecycle_archive_cleanup_completed(&err.to_string()) => {}
-            Err(err) => return Err(err.to_string()),
-        }
+        handle
+            .retire(member_id)
+            .await
+            .map_err(|err| err.to_string())?;
     }
     Ok(())
-}
-
-fn lifecycle_archive_cleanup_completed(error: &str) -> bool {
-    is_recoverable_lifecycle_cleanup_error(error)
 }
 
 fn explicit_identity_query_needs_session_history_backfill(frames: &[ConsoleFrame]) -> bool {

@@ -10,7 +10,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::console_aggregator::is_implicit_delegate_member;
-use crate::mob_handle_runtime::{topology_restore_failed_peer_ids, topology_restore_warning_json};
 use crate::runtime::{
     BigQuerySessionStoreAdapter, BigQuerySessionStoreError, ConsoleRestJsonRequest,
     ConsoleRestJsonResponse, DeliveryHistoryRequest, DeliverySendError, DeliverySendRequest,
@@ -9133,14 +9132,10 @@ async fn retire_rpc_runtime_member_id_with_handle(
     handle: &meerkat_mob::MobHandle,
     runtime_member_id: &str,
 ) -> Result<(), String> {
-    match handle
+    handle
         .retire(crate::member_comms_id::mob_member_id(runtime_member_id))
         .await
-    {
-        Ok(()) => Ok(()),
-        Err(err) if mob_methods::lifecycle_archive_cleanup_completed(&err.to_string()) => Ok(()),
-        Err(err) => Err(err.to_string()),
-    }
+        .map_err(|err| err.to_string())
 }
 
 fn rpc_member_id_matches_durable_identity(member_id: &str, durable_identity: &str) -> bool {
@@ -9264,54 +9259,14 @@ async fn respawn_rpc_runtime_member_id_with_handle(
     runtime_member_id: &str,
 ) -> Result<Value, String> {
     let member_id = crate::member_comms_id::mob_member_id(runtime_member_id);
-    // Best-effort repair material: a faulted lookup degrades to None (the
-    // respawn itself surfaces real faults).
-    let entry_before_respawn = handle.get_member(&member_id).await.ok().flatten();
-    let mut topology_restore_warning = None;
-    match crate::mob_handle_runtime::respawn_carrying_idle_retire_opt_in(
+    let replacement = crate::mob_handle_runtime::respawn_runtime_member(
         idle_retire_overrides,
         handle,
         &member_id,
-        handle.respawn(member_id.clone(), None),
-        Result::is_ok,
     )
     .await
-    {
-        Ok(_receipt) => {}
-        Err(err) => {
-            if let Some(failed_peer_ids) = topology_restore_failed_peer_ids(&err) {
-                tracing::warn!(
-                    member_id = %member_id,
-                    failed_peer_count = failed_peer_ids.len(),
-                    failed_peer_ids = ?failed_peer_ids,
-                    "rpc member respawn restored member with isolated peer edges; continuing degraded respawn"
-                );
-                topology_restore_warning = Some(topology_restore_warning_json(&failed_peer_ids));
-            } else if mob_methods::lifecycle_archive_cleanup_completed(&err.to_string()) {
-                // A faulted lookup must not read as "absent" (that would mint
-                // a spurious replacement member); surface it instead.
-                if handle
-                    .get_member(&member_id)
-                    .await
-                    .map_err(|lookup_err| lookup_err.to_string())?
-                    .is_none()
-                    && let Some(entry) = entry_before_respawn
-                {
-                    handle
-                        .ensure_member(crate::mob_handle_runtime::archive_cleanup_respawn_spec(
-                            member_id.clone(),
-                            &entry.role,
-                            &entry.labels,
-                            entry.definition_wiring,
-                        ))
-                        .await
-                        .map_err(|ensure_err| ensure_err.to_string())?;
-                }
-            } else {
-                return Err(err.to_string());
-            }
-        }
-    }
+    .map_err(|err| err.to_string())?;
+    let topology_restore_warning = replacement.topology_warning();
     let session_id = handle
         .resolve_bridge_session_id_observation(&member_id)
         .await
@@ -9779,6 +9734,7 @@ mod scoped_delivery_json_tests {
 pub(crate) fn identity_error_code(err: &crate::identity_first::IdentityRuntimeError) -> i64 {
     use crate::identity_first::IdentityRuntimeError;
     match err {
+        IdentityRuntimeError::ImageCapabilityUnavailable => -32000,
         IdentityRuntimeError::UnknownIdentity(_) => -32001,
         IdentityRuntimeError::NotAddressable(_) => -32002,
         // The send's expected registered row is no longer the identity's

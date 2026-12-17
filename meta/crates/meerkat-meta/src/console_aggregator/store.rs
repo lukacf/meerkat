@@ -3513,7 +3513,8 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
             caller.still_waits()?;
             refuse_a_later_version(&conn)?;
             let floor: Option<u64> = with_member_sql(&conn, SEND_PAGE_FLOOR, |sql| {
-                conn.query_row(sql, params![mob, ceiling, offset], |row| row.get(0))
+                conn.prepare_cached(sql)?
+                    .query_row(params![mob, ceiling, offset], |row| row.get(0))
                     .optional()
             })
             .map_err(into_boxed)?;
@@ -3910,7 +3911,9 @@ fn query_sql_frames<P: rusqlite::Params + Clone>(
     params: P,
 ) -> ConsoleLogResult<Vec<ConsoleFrame>> {
     with_member_sql(conn, sql, |sql| {
-        let mut statement = conn.prepare(sql)?;
+        // The cache key is the rendered SQL, so a mob-keyed page cannot
+        // reuse the old schema's statement. Keep the per-read schema check.
+        let mut statement = conn.prepare_cached(sql)?;
         statement.query_map(params.clone(), row_to_frame)?.collect()
     })
     .map_err(into_boxed)
@@ -8006,6 +8009,40 @@ mod tests {
                 Some(if moved { 4 } else { 3 })
             );
             moved
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_send_windows_stay_with_their_mob_when_another_writer_moves_the_log() {
+        for check in 0.. {
+            let log = MemberKeyedMovingLog::open().await;
+            let send = send_frame("launch-send", ConsoleFrameStatus::Submitted);
+            let stored = log.store.append_if_absent(send).await.expect("send").frame;
+            // Prime both statements on v3. A single-frame window makes
+            // the floor as sensitive to the other mob as the result set.
+            let read = || log.store.send_recovery_page(None, None, 1, 2);
+            let expected = read().await.expect("prime the cache");
+            assert_eq!(expected.1, stored.cursor.seq());
+            assert_eq!(expected.0, [stored]);
+
+            let second = meerkat_mob::MobId::from("second");
+            let mut other = send_frame("other-send", ConsoleFrameStatus::Submitted);
+            other.mob_id = Some(second.clone());
+            log.moves_after_check(check, other);
+            let page = read().await.expect("read during move");
+            let moved = log.moved();
+            assert_eq!(page, expected, "move after check {check}");
+            if !moved {
+                assert!(check >= 2, "both the floor and row query check the log");
+                break;
+            }
+            let (hosted, _) = log
+                .store
+                .send_recovery_page(Some(&second), None, 1, 2)
+                .await
+                .expect("hosted page");
+            assert_eq!(hosted.len(), 1);
+            assert_eq!(hosted[0].dedupe_key, "other-send");
         }
     }
 

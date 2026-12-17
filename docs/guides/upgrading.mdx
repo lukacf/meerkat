@@ -55,6 +55,96 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 - `rkat storage doctor` reports no new problems.
 - An SDK `connect()` succeeds.
 
+## Upgrading to 0.9.26
+
+**WorkGraph operators:** Keep a complete backup of the store before moving
+back to an older writer. Older writers can discard wait notes when they
+rewrite an item, structured answer fields when they update a proposal, or reasons
+when they replace a ruling. SQLite stores receipts for group changes in a
+separate `workgraph-dispositions` domain. Older tools may report that domain
+as unknown. Switching versions does not undo committed links or cancellations.
+
+For a [work order](/reference/workgraph-reference#work-order-tools) within
+the same mob, use `member_id` for the exact `agent_identity` from the native
+`list_members` tool, or `identity` for the durable `name` from Meta’s
+`identity_list`. The same text can refer to different members. Keep using
+the full `local` key on agents running 0.9.25.
+
+**Meta Console operators:** Existing MCP tokens retain their tools and
+expiration. Review [MCP access](/meta/guides/console-mcp) before issuing a
+named personal token. It survives sign-out and, on a durable gateway,
+restarts. Grant **Decide approvals** only to a client you intend to let
+act as you, subject to your current access rules.
+
+### Rust hosts that reload a runtime
+
+- Add an empty `op_left_at_owner_reload` set to `MeerkatMachineState` and
+  `generated::meerkat::State` literals. If your host serializes kernel state,
+  add that field to old snapshots **before decoding them**. Meerkat itself
+  tracks this set in memory. This change does not alter its store or wire
+  format.
+- Update exhaustive matches for `RecordOperationLeftAtOwnerReload` and
+  the five new transition IDs listed in the
+  [0.9.26 changelog](https://github.com/lukacf/meerkat/blob/v0.9.26/CHANGELOG.md#L42-L63).
+  Registry wrappers should forward
+  `OpsLifecycleRegistry::operation_left_at_owner_reload`; the default returns
+  `false`.
+- After the host store reconciles an outstanding write under a newer fence,
+  an explicit owner reload can retain a live operation only if its ID, owning
+  session, kind, source and epoch match. A mismatch leaves the registration
+  in place. Inspect `RuntimeDriverError::ReloadOperationNotKept` for the
+  reason. `MobHandle::reload_member_registration` reports
+  `MobError::MemberReloadOperationNotKept` with `retryable: false`.
+
+## Upgrading to 0.9.25
+
+**Before saving a presentation group**, stop all writers and back up the
+store and configuration together. The [Console Group field](/meta/guides/console#which-section-an-agent-is-listed-in)
+now changes `presentation_group`, not the `group` label used by some access
+rules. Leaving the field unset preserves the earlier record format. A 0.9.24
+reader refuses identity records containing the field. Restore both parts of
+the backup to downgrade.
+
+### Rust hosts that wrap a runtime store
+
+Add `poison_tokens` and `scope_generations` to `HostStoreWriterFenceMachineState`
+and the generated writer-fence `State` literals. Both maps start empty in a
+fresh realm. Update exhaustive matches for `RecoverScope`, `ScopeRecovered`,
+`ScopeRecoveryRefused` and the [new transitions](https://github.com/lukacf/meerkat/blob/v0.9.25/CHANGELOG.md#L42-L61).
+
+A failed or uncertain write can leave a session unavailable. After the writer
+stops and reacquires its fence with a higher token, a store that rejects the
+old write can recover that session on the next access. This does not recover
+a quarantined scope, a lost realm or a writer that never stopped. Ask the
+store for its current state rather than relying on an earlier refusal.
+
+Store wrappers must forward `open_runtime_generation` and
+`runtime_generation_view` and wrap the returned handle. Earlier handles can
+fail with `SpiError::StaleGeneration` on reads as well as writes. If you
+match session errors, handle `SessionError::Store` for persistent store
+refusals previously reported as `SessionError::Agent`. See the
+[host store upgrade notes](https://github.com/lukacf/meerkat/blob/v0.9.25/CHANGELOG.md#upgrade-notes).
+
+## Upgrading to 0.9.24
+
+**Before upgrading**, stop writers and back up the store and configuration
+together. An identity with a model override or pending reset cannot be read
+by 0.9.23. A recorded model reset can also prevent journal replay for the
+mob. Removing the model policy does not remove those records. Restore the
+matching store and configuration to roll back.
+
+**WorkGraph audiences:** If the Console serves confidential items, configure
+`WorkGraphService::with_audience_membership` for authenticated principals.
+A grant set on the service by hand no longer gives Console callers that
+access. Even an administrator needs audience membership. Review the
+[Meta recovery and pruning rules](https://github.com/lukacf/meerkat/blob/meta-v0.9.24/meta/CHANGELOG.md#upgrade-notes).
+
+For a timed-out [wait](/reference/workgraph-reference#waits), a session or mob
+member holding the item no longer gets even a reduced notification if the
+store uses named audiences and the recipient lacks access to the item. The wake stays `owed` until it can be delivered
+or becomes `undeliverable` seven days after the deadline. This does not
+change who receives the waiter’s notification.
+
 ## Upgrading to 0.9.23
 
 This section is for systems running 0.9.22. The full list of changes is in

@@ -13,7 +13,7 @@ import "./fonts/fonts.css";
 import "./styles.css";
 import { GuidedSetup } from "./guided.jsx";
 import { CapabilityRequirements } from "./capability-requirements.jsx";
-import { changeReadRequirement, connectionSummary } from "./capability-requirements.mjs";
+import { changeReadRequirement, connectionSummary, compiledToolPlan, saveToolPlan } from "./capability-requirements.mjs";
 import { NativeBundleSelection } from "./native-bundle-selection.jsx";
 import {
   DEFAULT_MODELS,
@@ -570,10 +570,8 @@ export function App() {
     if (!review || review.owner !== advancedOwner.current || review.blueprint !== latest.current ||
         review.result !== validation || !validation?.valid || validating) return;
     if (kind === "requirements") {
-      const requirements = validation.resolved?.requirements;
-      if (!requirements || requirements.project !== bp.project.slug) return;
-      downloadBlob(new Blob([JSON.stringify(requirements, null, 2) + "\n"], { type: "application/json" }),
-        `${bp.project.slug}.requirements.json`);
+      const requirements = compiledToolPlan(bp, validation);
+      if (requirements) saveToolPlan(requirements);
       return;
     }
     if (kind !== "team" || !validation.portable_team) return;
@@ -3142,8 +3140,7 @@ function Deployment({
   const declared = requirements.length > 0;
   const needs = requirements.some(row => row.needs?.length);
   const optional = requirements.some(row => row.may_request?.length);
-  const toolPlan = declared && validation?.valid === true && validation.resolved?.requirements?.project === bp.project.slug
-    ? validation.resolved.requirements : null;
+  const toolPlan = declared && compiledToolPlan(bp, validation);
   const portable = validation?.valid === true &&
     typeof validation.portable_team_sha256 === "string" && /^[a-f0-9]{64}$/.test(validation.portable_team_sha256) &&
     typeof validation.portable_team === "string" && validation.portable_team.trim().length > 0;

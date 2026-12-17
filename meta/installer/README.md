@@ -657,9 +657,11 @@ that selection's exact SDK source. Recurring-work guidance stays available, whil
 native scheduling capabilities come from the tools actually granted by that
 runtime. Documentation does not establish installed execution.
 
-For a plan with declared service operations, open Advanced and review the
-package. **Save tool plan** gives the destination a requirements file even
-when it cannot import the whole team. A producer might need to read an
+When members have declared tool requirements, choose **Save tool plan** in
+the guided setup under **Manual exports and terminal setup** or alongside
+unavailable service checks. You can also review the file under **Advanced**
+in the package preview. Forge exports the compiler's requirements even
+when the destination cannot import the whole team. A producer might need to read an
 ideas repository at startup and request a release upload later. The
 [Connect host](../../connect/crates/meerkat-connect/PROVISIONING.md#when-a-colony-needs-tools)
 can match both operations to potential tools. The file grants no access

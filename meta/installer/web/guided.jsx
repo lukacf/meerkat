@@ -22,6 +22,7 @@ import {
   manualFeedback,
 } from "./guided-state.mjs";
 import { SetupPlan, ScopeDecisions, SetupRequirementGroups } from "./evolving-plan.jsx";
+import { compiledToolPlan, saveToolPlan } from "./capability-requirements.mjs";
 import { guidePlan } from "./evolving-plan-state.mjs";
 import { NativeGuideChat, useGuideTimeline } from "./native-guide-chat.jsx";
 import { isSignInRequired } from "./sign-in-recovery.mjs";
@@ -523,7 +524,7 @@ export function NativeTeamPackage({ state, packageBusy, blocked, onPackage, onIn
   </details> : content;
 }
 
-export function ManualSetupExports({ plan, showPackage, checkedApplication, packageBusy, blocked,
+export function ManualSetupExports({ plan, toolPlanExport, showPackage, checkedApplication, packageBusy, blocked,
   downloaded, saving, onPackage, onBrief, onSave, onAdjust, Icon, briefBlocked = blocked }) {
   return <details className="setup-manual-export">
     <summary>Manual exports and terminal setup (optional)</summary>
@@ -552,6 +553,7 @@ export function ManualSetupExports({ plan, showPackage, checkedApplication, pack
     </div>}
     <p>The implementation brief records your current understanding, native setup and remaining integrations for reference.</p>
     <button className="setup-action" onClick={onBrief} disabled={briefBlocked}>Download implementation brief <Icon name="download" size={16} /></button>
+    {toolPlanExport}
   </details>;
 }
 
@@ -1835,8 +1837,12 @@ export function GuidedSetup({
   }
   async function inspectPackage(download = false, scope = "selected", displayed = state) {
     const current = latestState.current, flags = latestLifecycle.current?.flags;
-    const plan = scope === "native" ? nativeTeamPackagePlan(current) : current?.blueprint;
-    if (!plan || scope !== "native" && current.status !== "ready" ||
+    const toolsOnly = scope === "requirements";
+    const teamPlan = toolsOnly || scope === "native";
+    const selectedPlan = guide => teamPlan ? nativeTeamPackagePlan(guide)
+      : guide?.status === "ready" && guide.blueprint;
+    const plan = selectedPlan(current);
+    if (!plan ||
         current.id !== displayed?.id || current.version !== displayed?.version ||
         current.operation?.status === "running" || processing.current || packagePreparing.current || loadGate.current.pending() ||
         flags?.designBusy || flags?.pendingChanges || flags?.packageBusy)
@@ -1844,15 +1850,15 @@ export function GuidedSetup({
     const navigationToken = loadGate.current.token();
     const inputs = canonicalJson({ plan, brief: current.brief });
     const selectedImplementation = latestImplementation.current;
-    const checkedApplication = scope !== "native" && download && implementationCanDownload(selectedImplementation, current);
+    const checkedApplication = !teamPlan && download && implementationCanDownload(selectedImplementation, current);
     const packageReason = packagePreparationReason(current, plan);
-    if (packageReason && !checkedApplication) { setError(packageReason); return; }
+    if (packageReason && !checkedApplication && !toolsOnly) { setError(packageReason); return; }
     const buildKey = (receipt) => canonicalJson({ build_id: receipt?.build_id, source_digest: receipt?.source_digest,
       package_sha256: receipt?.package_sha256 });
     const selectedBuildKey = checkedApplication ? buildKey(selectedImplementation) : null;
     const ownsSelection = () => {
       const latest = latestState.current, flags = latestLifecycle.current?.flags;
-      const nextPlan = scope === "native" ? nativeTeamPackagePlan(latest) : latest?.status === "ready" && latest.blueprint;
+      const nextPlan = selectedPlan(latest);
       return loadGate.current.current(navigationToken) && !loadGate.current.pending() &&
         latest?.id === current.id && latest.version === current.version && !!nextPlan &&
         latest.operation?.status !== "running" && !processing.current && !flags?.designBusy && !flags?.pendingChanges &&
@@ -1866,7 +1872,7 @@ export function GuidedSetup({
     try {
       const snapshot = await fingerprint({ plan, brief: current.brief });
       if (!ownsSelection()) return;
-      const displayedPlan = scope === "native" ? nativeTeamPackagePlan(displayed) : displayed?.blueprint;
+      const displayedPlan = selectedPlan(displayed);
       const displayedSnapshot = await fingerprint({ plan: displayedPlan, brief: displayed.brief });
       if (!ownsSelection()) return;
       if (snapshot !== displayedSnapshot)
@@ -1874,7 +1880,7 @@ export function GuidedSetup({
       const stillCurrent = async () => {
         if (!ownsSelection()) return false;
         const latest = latestState.current;
-        const nextPlan = scope === "native" ? nativeTeamPackagePlan(latest) : latest?.status === "ready" && latest.blueprint;
+        const nextPlan = selectedPlan(latest);
         const nextSnapshot = await fingerprint({ plan: nextPlan, brief: latest.brief });
         return ownsSelection() && snapshot === nextSnapshot;
       };
@@ -1898,6 +1904,12 @@ export function GuidedSetup({
         stillCurrent,
       });
       if (!await stillCurrent()) return;
+      if (toolsOnly) {
+        const requirements = compiledToolPlan(plan, result);
+        if (!requirements) throw new Error("Forge could not verify the tool plan for this team. Review the member requirements with your guide.");
+        saveToolPlan(requirements);
+        return;
+      }
       setValidation(result);
       if (result?.valid !== true) throw new Error("This plan could not be compiled. Review its validation before downloading.");
       if (result.package_availability?.available === false) throw new Error(result.package_availability.reason);
@@ -2170,6 +2182,18 @@ export function GuidedSetup({
     runtime?.available ?? state.capabilities?.available ?? config?.architect?.available;
   const completed = [...new Set(state.completed_stages || [])];
   const blocked = busy || applyUnconfirmed || sendUnconfirmed || packageBusy || loadingSetup || !!manualNote;
+  const toolsPlan = nativeTeamPackagePlan(state);
+  const toolPlanExport = toolsPlan && Object.keys(toolsPlan.requirements || {}).length > 0 && !manualNote && (
+    <div className="setup-review-card">
+      <strong>Tools for {toolsPlan.project.name}</strong>
+      <p>Save the {state.proposal ? "proposed" : "current"} requirements so Connect can find tools for each member.
+        The plan separates startup needs from later requests. Saving it grants no access and leaves service checks unchanged.</p>
+      <button type="button" className="setup-action" disabled={blocked}
+        onClick={() => inspectPackage(false, "requirements", state)}>
+        Save tool plan <Icon name="download" size={16} />
+      </button>
+    </div>
+  );
   const hasSavedToolsGuide = typeof state.id === "string" && state.id.trim().length > 0;
   const savedToolsOpen = hasSavedToolsGuide && savedToolsGuide === state.id;
   const consoleUrl = runtime?.browser_console_url ?? null;
@@ -2775,7 +2799,7 @@ export function GuidedSetup({
               <p className="setup-custom-application-intro"><strong>Custom application</strong>
                 <span>{agentTeamAvailable ? "Use the builder when your requested outcomes need custom screens or application code. The agent team package does not implement remaining application work."
                   : "Build application turns your proposal into an application and installs your agents with it."}</span></p>
-              <ImplementationPanel state={state} plan={plan} designBusy={busy || applyUnconfirmed || sendUnconfirmed || state.operation?.status === "running"}
+              <ImplementationPanel toolPlanExport={toolPlanExport} state={state} plan={plan} designBusy={busy || applyUnconfirmed || sendUnconfirmed || state.operation?.status === "running"}
                 selectionScope={lifecycleSelection.current} pendingManual={!!manualNote} Icon={Icon} admittedReceipt={implementationAdmission}
                 navigation={implementationNavigation} onNavigate={navigateProgressAction} onRevise={revisePackagePlan}
                 onReceipt={acceptImplementationReceipt} onDownloaded={acceptApplicationDownloaded} />
@@ -2797,7 +2821,7 @@ export function GuidedSetup({
               </details>
             </details>}
             {(ready || state.status === "handoff") && !busy && plan && <ManualSetupExports
-              plan={plan} showPackage={ready && checkedApplication} checkedApplication={checkedApplication}
+              toolPlanExport={toolPlanExport} plan={plan} showPackage={ready && checkedApplication} checkedApplication={checkedApplication}
               packageBusy={packageBusy} blocked={blocked} briefBlocked={blocked || loadingSetup} downloaded={downloaded} saving={saving}
               onPackage={inspectPackage} onBrief={downloadHandoff} onSave={onSave} onAdjust={openDetails} Icon={Icon} />}
             {completed.length > 0 && !busy && (

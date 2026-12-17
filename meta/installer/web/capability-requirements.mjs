@@ -5,6 +5,28 @@ export const requirementGroups = [
   ["may_request", "Optional requests for operator review"],
 ];
 
+// Use only the compiler's standalone projection. The caller guards its
+// selection across validation. This file contains neither a deployable
+// package nor evidence of installed or authorized tools.
+export function compiledToolPlan(plan, validation) {
+  const result = validation?.resolved?.requirements;
+  if (validation?.valid !== true || result?.schema_version !== 1 ||
+      result.project !== plan?.project?.slug || !/^[a-z][a-z0-9-]{1,39}$/.test(result.project) ||
+      !Array.isArray(result.needs) || !Array.isArray(result.may_request) ||
+      !(result.needs.length || result.may_request.length)) return null;
+  return result;
+}
+
+export function saveToolPlan(requirements) {
+  const link = document.createElement("a");
+  const blob = new Blob([JSON.stringify(requirements, null, 2) + "\n"], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  link.href = url;
+  link.download = `${requirements.project}.requirements.json`;
+  try { link.click(); }
+  finally { setTimeout(() => URL.revokeObjectURL(url), 10000); }
+}
+
 // Count declarations per member. Neither a declaration nor a configured
 // MCP server tells us which tools a running member can currently call.
 export function connectionSummary(plan) {

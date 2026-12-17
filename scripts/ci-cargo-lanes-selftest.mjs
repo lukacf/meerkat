@@ -5331,12 +5331,24 @@ if (section()) {
       assert.ok(plan.products.floor_checks.includes(product), `${label}: the product's floor check runs`);
       assert.deepEqual(plan.reader_rows, [], `${label}: no Core reader row`);
       if (event === "push") {
-        // The push documents the product's packages the change reaches, in
-        // rows of its own, and no Core row.
+        // A product can have dependents in another product. In particular,
+        // Connect's optional meerkat-mobkit dependency names meerkat-meta.
+        // Check against the workspace edges independently of the plan so
+        // dropping a dependent from both closure and docs still fails.
+        const dependents = new Set([pkg]);
+        for (const upstream of dependents) {
+          for (const member of WORKSPACE_BY_NAME.values()) {
+            if (member.dependencies.some((dep) => dep.source === null && dep.name === upstream)) {
+              dependents.add(member.name);
+            }
+          }
+        }
+        assert.deepEqual([...plan.closure].sort(), [...dependents].sort(), `${label}: the exact reverse dependencies`);
+        const reached = productNames.filter((owner) => members(plan, owner).some((name) => dependents.has(name)));
         assert.deepEqual(
           [...new Set(plan.rustdoc_rows.map((row) => row.product))],
-          [product],
-          `${label}: the product's rustdoc rows only`,
+          reached,
+          `${label}: rustdoc covers each reached product and no other`,
         );
         assert.deepEqual(
           unitLanesOf(plan.main_unit_shards, label).flatMap((shard) => shard.packages).sort(),

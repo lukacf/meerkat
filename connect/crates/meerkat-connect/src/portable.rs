@@ -110,6 +110,15 @@ struct Edge {
     b: AgentIdentity,
 }
 
+// Forge uses the bare class profile only for an unnamed singleton.
+// A named member may use the key "main", with profile class__main.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassMembers {
+    Singleton,
+    Named,
+    Numbered,
+}
+
 impl PortableTeam {
     /// Parse all members and their requirements against an independently
     /// selected project slug before consulting any installation or adapter.
@@ -136,20 +145,38 @@ impl PortableTeam {
             .collect::<Result<Vec<_>, _>>()?;
         let mut identities = BTreeSet::new();
         let mut profiles = BTreeSet::new();
-        let mut singleton_by_class = BTreeMap::new();
+        let mut classes = BTreeMap::new();
         for row in &roster {
-            let (class, _) = row
+            let (class, key) = row
                 .identity
                 .as_str()
                 .split_once(':')
                 .ok_or(PortableTeamError::Roster)?;
-            let singleton = row.profile.as_str() == class;
-            if let Some(previous) = singleton_by_class.insert(class, singleton)
-                && (previous || singleton)
+            let kind = if row.profile.as_str() == class {
+                ClassMembers::Singleton
+            } else if key.starts_with(|c: char| c.is_ascii_digit()) {
+                ClassMembers::Numbered
+            } else {
+                ClassMembers::Named
+            };
+            let (previous, count) = classes.entry(class).or_insert((kind, 0_usize));
+            *count += 1;
+            if *previous != kind
+                || (*count > 1 && kind == ClassMembers::Singleton)
+                || !identities.insert(row.identity.as_str())
+                || !profiles.insert(&row.profile)
             {
                 return Err(PortableTeamError::Roster);
             }
-            if !identities.insert(row.identity.as_str()) || !profiles.insert(&row.profile) {
+        }
+        // AgentClass.identities() generates exactly 1..=instances for a
+        // numbered class. Roster order need not match numeric order.
+        // Forge's editor size limits are separate from the wire format.
+        for (class, (kind, count)) in classes {
+            if kind == ClassMembers::Numbered
+                && (count < 2
+                    || (1..=count).any(|i| !identities.contains(format!("{class}:{i}").as_str())))
+            {
                 return Err(PortableTeamError::Roster);
             }
         }
@@ -399,8 +426,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn checks_topology_and_profiles_even_for_members_without_requirements() {
+    fn two_researchers() -> Value {
         let mut doc: Value = serde_json::from_str(TEAM).unwrap();
         let mut second = doc["roster"][0].clone();
         second["identity"] = json!("researcher:other");
@@ -414,8 +440,11 @@ mod tests {
         );
         doc["definition_toml"] = json!(format!("{toml}\n[profiles.researcher__other]{second}"));
         doc["edges"] = json!([{"a":"researcher:other", "b":"researcher:main"}]);
-        // No unnamed singleton can share a class with another member.
-        assert!(matches!(parse(&doc), Err(PortableTeamError::Roster)));
+        doc
+    }
+
+    fn named_researchers() -> Value {
+        let mut doc = two_researchers();
         doc["roster"][0]["profile"] = json!("researcher__main");
         doc["definition_toml"] = json!(
             doc["definition_toml"]
@@ -427,6 +456,57 @@ mod tests {
                     "[profiles.researcher__main.tools]"
                 )
         );
+        doc
+    }
+
+    #[test]
+    fn main_can_be_a_named_member_but_cannot_mix_with_numbered_instances() {
+        assert!(matches!(
+            parse(&two_researchers()),
+            Err(PortableTeamError::Roster)
+        ));
+        let named = named_researchers().to_string();
+        assert!(PortableTeam::parse(PROJECT, named.as_bytes()).is_ok());
+        let mixed = named
+            .replace("researcher:other", "researcher:1")
+            .replace("researcher__other", "researcher__1");
+        assert!(matches!(
+            PortableTeam::parse(PROJECT, mixed.as_bytes()),
+            Err(PortableTeamError::Roster)
+        ));
+    }
+
+    #[test]
+    fn numbered_classes_need_a_complete_sequence_in_any_roster_order() {
+        let make = |key: &str| {
+            let doc = named_researchers()
+                .to_string()
+                .replace("researcher:other", "researcher:1")
+                .replace("researcher__other", "researcher__1")
+                .replace("researcher:main", &format!("researcher:{key}"))
+                .replace("researcher__main", &format!("researcher__{key}"));
+            PortableTeam::parse(PROJECT, doc.as_bytes())
+        };
+        let team = make("2").unwrap();
+        assert_eq!(team.entrypoint.as_str(), "researcher:2");
+        assert!(matches!(make("3"), Err(PortableTeamError::Roster)));
+
+        let singleton = TEAM
+            .replace("researcher:main", "researcher:1")
+            .replace("[profiles.researcher", "[profiles.researcher__1")
+            .replace(
+                r#""profile": "researcher""#,
+                r#""profile": "researcher__1""#,
+            );
+        assert!(matches!(
+            PortableTeam::parse(PROJECT, singleton.as_bytes()),
+            Err(PortableTeamError::Roster)
+        ));
+    }
+
+    #[test]
+    fn checks_topology_and_profiles_even_for_members_without_requirements() {
+        let doc = named_researchers();
         let team = parse(&doc).unwrap();
         assert_eq!(team.edges[0].a(), &team.entrypoint);
         assert_eq!(team.edges[0].b(), &team.roster[1].identity);

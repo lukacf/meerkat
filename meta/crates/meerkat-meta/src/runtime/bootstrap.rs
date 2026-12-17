@@ -22,7 +22,8 @@ pub fn start_meta_runtime_with_options(
     // RPC's latency window (the BigQuery adapter's timeout contract measures
     // that window).
     let _ = crate::runtime::session_store::shared_bigquery_http_client();
-    let delivery_runtime_epoch_ms = current_time_ms();
+    let delivery_started_at = std::time::Instant::now();
+    let delivery_epoch_ms = current_time_ms();
     let mut lifecycle_events = Vec::new();
     let mut seq = 0_u64;
     lifecycle_events.push(LifecycleEvent {
@@ -197,14 +198,13 @@ pub fn start_meta_runtime_with_options(
         routing_resolution_order: Vec::new(),
         runtime_routes: BTreeMap::new(),
         delivery_sequence: 0,
-        delivery_runtime_epoch_ms,
-        delivery_now_floor_ms: 0,
-        delivery_clock_ms: 0,
+        delivery_started_at,
+        delivery_epoch_ms,
+        delivery_event_clock_ms: 0,
         delivery_history: BTreeMap::new(),
         delivery_idempotency: BTreeMap::new(),
         delivery_replay_order: BTreeMap::new(),
-        delivery_flights: BTreeMap::new(),
-        delivery_draining: false,
+        delivery_calls: delivery::Calls::default(),
         delivery_rate_window_counts: BTreeMap::new(),
         gating_epoch: new_gating_epoch(),
         gating_frozen: false,

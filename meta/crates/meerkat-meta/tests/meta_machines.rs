@@ -5,6 +5,8 @@
 
 #[path = "../src/runtime/gating/machine.rs"]
 mod approval;
+#[path = "../src/runtime/delivery/machine.rs"]
+mod calls;
 #[path = "../src/runtime/gating/notice.rs"]
 mod notice;
 #[path = "meta_machines/owners.rs"]
@@ -19,6 +21,40 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::{env, fs};
+
+// Exercise two distinct, concurrently outstanding adapters. Include room
+// for both withdrawals, closure, a deadline and both returns in one trace.
+fn call_schema() -> MachineSchema {
+    use meerkat_machine_schema::identity::{FieldId, InputVariantId};
+    use meerkat_machine_schema::{
+        InputFieldDomain, InputFieldDomainKind, MachineTlcModel, MachineTlcProfile,
+        MachineTlcStateLimits,
+    };
+    let mut schema = calls::AdapterCallsMachineState::schema();
+    for variant in ["Start", "Withdraw", "Finish"] {
+        schema.input_field_domains.push(InputFieldDomain {
+            input: InputVariantId::parse(variant).unwrap(),
+            field: FieldId::parse("call").unwrap(),
+            domain: InputFieldDomainKind::CiValues([0, 1].into_iter().collect()),
+        });
+    }
+    schema.tlc_model = Some(MachineTlcModel {
+        ci: MachineTlcProfile {
+            named_values: Default::default(),
+        },
+        deep: MachineTlcProfile {
+            named_values: Default::default(),
+        },
+        ci_limits: MachineTlcStateLimits {
+            step_limit: 9,
+            seq_limit: 1,
+            set_limit: 2,
+            map_limit: 1,
+        },
+        require_ci_transition_coverage: true,
+    });
+    schema
+}
 
 // Pin nonvacuous model inputs in the schema. The stock CI domain has just one
 // time and one identifier. No hold could satisfy deadline_ms > now there.
@@ -131,7 +167,7 @@ fn covered(output: &str, model: &str) -> BTreeSet<String> {
     actions
 }
 
-fn run_tlc(dir: &Path, model: &str, cfg: &str) -> String {
+fn invoke_tlc(dir: &Path, model: &str, cfg: &str) -> (bool, String) {
     let run = std::process::Command::new("tlc")
         .current_dir(dir)
         .args([
@@ -152,8 +188,13 @@ fn run_tlc(dir: &Path, model: &str, cfg: &str) -> String {
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
+    (run.status.success(), log)
+}
+
+fn run_tlc(dir: &Path, model: &str, cfg: &str) -> String {
+    let (success, log) = invoke_tlc(dir, model, cfg);
     assert!(
-        run.status.success() && log.contains("No error has been found"),
+        success && log.contains("No error has been found"),
         "{model} failed\n{log}"
     );
     log
@@ -201,10 +242,14 @@ fn verify(schema: &MachineSchema) -> String {
 fn current_machine_artifacts() {
     let mut chain = approval::ApprovalChainMachineState::schema();
     approval_domains(&mut chain);
-    let fingerprints = [chain, notice::ApprovalNoticeMachineState::schema()]
-        .iter()
-        .map(verify)
-        .collect::<String>();
+    let fingerprints = [
+        call_schema(),
+        chain,
+        notice::ApprovalNoticeMachineState::schema(),
+    ]
+    .iter()
+    .map(verify)
+    .collect::<String>();
     if let Some(root) = env::var_os("META_MACHINE_EXPORT") {
         fs::write(Path::new(&root).join("meta-machines.sha256"), &fingerprints)
             .expect("export fingerprints");
@@ -343,4 +388,172 @@ fn a_quantified_action_is_credited_to_its_own_disjunct() {
     );
     assert!(hits.contains("Checked_Fires"));
     assert!(!hits.contains("Checked_Other"));
+}
+
+#[test]
+fn adapter_returns_alone_release_custody() {
+    use calls::*;
+    // Count external returns independently from waiting callers. Exercise
+    // both orders of completion and withdrawal on each side of close.
+    for first in [0, 1] {
+        for withdrawn in [None, Some(0), Some(1)] {
+            for early in [true, false] {
+                for entered in [true, false] {
+                    let mut owner = AdapterCallsMachineAuthority::new();
+                    let mut step = |input| owner.apply(input).unwrap().into_effects();
+                    for call in [0, 1] {
+                        assert_eq!(step(CallInput::Start { call }), [CallEffect::Invoke]);
+                    }
+                    if !early {
+                        assert_eq!(step(CallInput::Close), [CallEffect::HoldClaims]);
+                    }
+                    if let Some(call) = withdrawn {
+                        assert_eq!(
+                            step(CallInput::Withdraw { call }),
+                            [CallEffect::WakeWithWithdrawal]
+                        );
+                    }
+                    if early {
+                        assert_eq!(step(CallInput::Close), [CallEffect::HoldClaims]);
+                    }
+                    for (call, count) in [(first, 2), (1 - first, 1)] {
+                        assert_eq!(
+                            step(CallInput::Snapshot),
+                            [CallEffect::Outstanding { count }]
+                        );
+                        let effect = step(CallInput::Finish {
+                            call,
+                            entered,
+                            closed: true,
+                        });
+                        if Some(call) == withdrawn {
+                            assert_eq!(effect, [CallEffect::SuppressReply]);
+                        } else if entered {
+                            assert_eq!(effect, [CallEffect::Record]);
+                        } else {
+                            assert_eq!(effect, [CallEffect::ReleaseQuota]);
+                        }
+                    }
+                    assert_eq!(step(CallInput::Snapshot), [CallEffect::Drained]);
+                    assert!(owner.apply(CallInput::Start { call: 2 }).is_err());
+                    assert!(
+                        owner
+                            .apply(CallInput::Finish {
+                                closed: true,
+                                call: first,
+                                entered
+                            })
+                            .is_err()
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn withdrawn_calls_count_towards_capacity_and_cannot_reopen_intake() {
+    use calls::*;
+    let mut owner = AdapterCallsMachineAuthority::new();
+    for call in 0..32 {
+        owner.apply(CallInput::Start { call }).unwrap();
+    }
+    owner.apply(CallInput::Withdraw { call: 1 }).unwrap();
+    assert!(owner.apply(CallInput::Start { call: 32 }).is_err());
+    assert!(owner.apply(CallInput::Withdraw { call: 1 }).is_err());
+    owner
+        .apply(CallInput::Finish {
+            closed: true,
+            call: 1,
+            entered: true,
+        })
+        .unwrap();
+    owner.apply(CallInput::Start { call: 32 }).unwrap();
+    assert!(owner.apply(CallInput::Start { call: 32 }).is_err());
+    owner.apply(CallInput::Close).unwrap();
+    owner
+        .apply(CallInput::Finish {
+            closed: true,
+            call: 32,
+            entered: false,
+        })
+        .unwrap();
+    assert!(owner.apply(CallInput::Start { call: 33 }).is_err());
+    assert_eq!(
+        owner.apply(CallInput::Snapshot).unwrap().into_effects(),
+        [CallEffect::Outstanding { count: 31 }]
+    );
+}
+
+#[test]
+fn no_other_return_repairs_an_unobserved_close() {
+    use calls::*;
+    for entered in [false, true] {
+        for withdraw in [false, true] {
+            let mut owner = AdapterCallsMachineAuthority::new();
+            for call in [0, 1] {
+                owner.apply(CallInput::Start { call }).unwrap();
+            }
+            if withdraw {
+                owner.apply(CallInput::Withdraw { call: 0 }).unwrap();
+            }
+            owner
+                .apply(CallInput::Finish {
+                    call: 0,
+                    entered,
+                    closed: false,
+                })
+                .unwrap();
+            owner.apply(CallInput::Close).unwrap();
+            owner
+                .apply(CallInput::Finish {
+                    call: 1,
+                    entered,
+                    closed: true,
+                })
+                .unwrap();
+            assert_eq!(
+                owner.apply(CallInput::Snapshot).unwrap().into_effects(),
+                [CallEffect::MissingCloseEvidence]
+            );
+        }
+    }
+}
+
+// Negative control. Change only the generated shutdown guard to permit
+// completion when all outstanding calls have merely lost their waiters.
+// The real invariant must fail with a trace, not just a TLC process error.
+#[test]
+fn treating_withdrawal_as_settlement_has_a_counterexample() {
+    if env::var("META_MACHINE_TLC").as_deref() != Ok("1") {
+        return;
+    }
+    let schema = call_schema();
+    let model = render_machine_verification_artifacts(&schema)
+        .unwrap()
+        .model;
+    let ci = render_machine_ci_cfg(&schema, false).unwrap();
+    let (head, rest) = model.split_once("ReportSettled ==").unwrap();
+    let broken = format!(
+        "{head}ReportSettled =={}",
+        rest.replacen("(in_flight = {})", "(in_flight = withdrawn)", 1)
+    );
+    assert_ne!(model, broken);
+    let temp = tempfile::tempdir().unwrap();
+    fs::write(temp.path().join("model.tla"), broken).unwrap();
+    fs::write(temp.path().join("ci.cfg"), ci).unwrap();
+    let (success, log) = invoke_tlc(temp.path(), "model.tla", "ci.cfg");
+    if let Some(root) = env::var_os("META_MACHINE_EXPORT") {
+        fs::create_dir_all(&root).unwrap();
+        fs::write(Path::new(&root).join("withdrawal-counterexample.txt"), &log).unwrap();
+    }
+    assert!(
+        !success
+            && log.contains("Invariant settlement_requires_all_returns is violated")
+            && log
+                .lines()
+                .any(|line| line.contains("withdrawn = {") && !line.ends_with("{}"))
+            && log.contains("ReportSettled"),
+        "{log}"
+    );
 }

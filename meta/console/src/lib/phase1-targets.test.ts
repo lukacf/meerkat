@@ -167,7 +167,9 @@ test("CHOKE-009 / E2E-010 target: routing panel owns generic route and delivery 
 
   assert.equal(view.routes.length, 1);
   assert.equal(view.deliveries.length, 1);
-  assert.equal(view.deliveries[0]?.attempts.length, 1);
+  // A legacy row is still visible, without invented receipt evidence.
+  assert.equal(view.deliveries[0]?.status, "unconfirmed");
+  assert.equal(view.deliveries[0]?.attempts.length, 0);
 });
 
 test("CHOKE-011 / E2E-011 target: watch and degraded state converge into one shared sidebar item model", () => {

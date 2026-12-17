@@ -6,6 +6,7 @@
  *   2. Missing optional fields get appropriate defaults
  *   3. The output is readonly / immutable where declared
  */
+import { readFileSync } from "node:fs";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import type { GatingDecisionResult, ReconcileEdgesReport } from "../dist/index.js";
@@ -537,13 +538,61 @@ describe("parseRoutingResolution", () => {
 // ---------------------------------------------------------------------------
 
 describe("parseDeliveryResult", () => {
-  it("parses valid wire-format object", () => {
-    const result = parseDeliveryResult({
-      status: "sent",
-      delivery_id: "del-1",
-    });
-    assert.equal(result.status, "sent");
-    assert.equal(result.deliveryId, "del-1");
+  it("requires the receipt contract on each record, including mixed history", () => {
+    for (const status of ["sent", "failed", "unconfirmed"]) {
+      const wire = {
+        delivery_id: "del-1", status, receipt_contract: "adapter_receipt_v1",
+        attempts: [{ attempt: 1, status, backoff_ms: 0 }],
+      };
+      const result = parseDeliveryResult(wire);
+      assert.equal(result.status, status);
+      assert.equal(result.receiptContract, "adapter_receipt_v1");
+      assert.equal(result.deliveryId, "del-1");
+      assert.deepEqual(result.attempts, [{ attempt: 1, status, backoffMs: 0 }]);
+      const history = parseDeliveryHistoryResult({
+        deliveries: [wire, { ...wire, receipt_contract: null }],
+      });
+      assert.deepEqual(history.deliveries[0], result);
+      assert.equal(history.deliveries[1]?.status, "unconfirmed");
+      assert.equal(history.deliveries[1]?.receiptContract, null);
+    }
+  });
+
+  it("discards synthetic success from 0.9.26 even without retries", () => {
+    const path = new URL("../../fixtures/delivery-0.9.26.json", import.meta.url);
+    const data = JSON.parse(readFileSync(path, "utf8"));
+    const history = parseDeliveryHistoryResult(data);
+    assert.equal(history.deliveries.length, 3);
+    for (const [i, parsed] of history.deliveries.entries()) {
+      const wire = data.deliveries[i];
+      assert.equal(wire.status, "sent");
+      assert.deepEqual(parsed, parseDeliveryResult(wire));
+      assert.equal(parsed.deliveryId, wire.delivery_id);
+      assert.equal(parsed.status, "unconfirmed");
+      assert.deepEqual(parsed.attempts, []);
+      assert.equal(parsed.receiptContract, null);
+    }
+  });
+
+  it("discards unsupported or inconsistent attempts and adapter names", () => {
+    const attempt = { attempt: 1, status: "sent", backoff_ms: 0 };
+    const valid = {
+      receipt_contract: "adapter_receipt_v1", status: "sent",
+      attempts: [attempt], sink_adapter: "legacy",
+    };
+    for (const change of [
+      { receipt_contract: "adapter_receipt_v2" }, { status: "future" },
+      { status: "failed" }, { attempts: [attempt, attempt] },
+      { attempts: [] }, { attempts: [null] },
+      { attempts: [{ ...attempt, attempt: true }] },
+      { attempts: [{ ...attempt, backoff_ms: 1 }] },
+    ]) {
+      const result = parseDeliveryResult({ ...valid, ...change });
+      assert.equal(result.status, "unconfirmed");
+      assert.equal(result.receiptContract, null);
+      assert.equal(result.sinkAdapter, null);
+      assert.deepEqual(result.attempts, []);
+    }
   });
 
   it("defaults missing fields", () => {
@@ -566,7 +615,7 @@ describe("parseDeliveryHistoryResult", () => {
     });
     assert.equal(result.deliveries.length, 2);
     assert.equal(result.deliveries[0]?.deliveryId, "d1");
-    assert.equal(result.deliveries[0]?.status, "failed");
+    assert.equal(result.deliveries[0]?.status, "unconfirmed");
   });
 
   it("defaults missing deliveries to empty array", () => {

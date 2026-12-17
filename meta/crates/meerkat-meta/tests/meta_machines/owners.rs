@@ -14,11 +14,18 @@ struct Bridge {
     consumers: &'static [(&'static str, usize)],
 }
 
-const BRIDGES: &[Bridge] = &[Bridge {
-    path: "runtime/gating/protocol.rs",
-    machines: &["ApprovalChainMachine", "ApprovalNoticeMachine"],
-    consumers: &[("admit", 2), ("notice_step", 1), ("change", 1)],
-}];
+const BRIDGES: &[Bridge] = &[
+    Bridge {
+        path: "runtime/delivery/calls.rs",
+        machines: &["AdapterCallsMachine"],
+        consumers: &[("command", 1)],
+    },
+    Bridge {
+        path: "runtime/gating/protocol.rs",
+        machines: &["ApprovalChainMachine", "ApprovalNoticeMachine"],
+        consumers: &[("admit", 2), ("notice_step", 1), ("change", 1)],
+    },
+];
 
 #[derive(Default)]
 struct Scan<'a> {
@@ -145,6 +152,15 @@ impl<'ast> Visit<'ast> for Scan<'_> {
                 self.path, self.function
             ));
         }
+        if let Expr::Field(field) = assign.left.as_ref()
+            && let Member::Named(name) = &field.member
+            && name == "delivery_calls"
+        {
+            self.errors.push(format!(
+                "{}::{} directly replaces the adapter call owner",
+                self.path, self.function
+            ));
+        }
         visit::visit_expr_assign(self, assign);
     }
 }
@@ -165,6 +181,7 @@ fn inspect_tree(root: &Path, dir: &Path, paths: &mut Vec<String>) {
             if BRIDGES.iter().any(|bridge| bridge.path == relative) {
                 paths.push(relative.clone());
             } else if !source.contains(".gates")
+                && !source.contains(".delivery_calls")
                 && !BRIDGES
                     .iter()
                     .flat_map(|b| b.machines)
@@ -240,5 +257,31 @@ fn an_extra_writer_and_a_discarded_effect_fail_the_check() {
     assert!(!check(&good.replace("let x=m.apply(d)", "let _=m.apply(d)")).is_empty());
     assert!(
         !check(&good.replace("m.apply(b).ok()?.into_effects()", "m.apply(b).ok()?")).is_empty()
+    );
+}
+
+#[test]
+fn an_extra_adapter_writer_and_a_discarded_effect_fail_the_check() {
+    let mut other = Scan {
+        path: "http_console.rs",
+        ..Default::default()
+    };
+    other.inspect(
+        "fn write(){self.delivery_calls=Calls::default(); let _=AdapterCallsMachineAuthority::new();}",
+    );
+    assert_eq!(other.errors.len(), 2);
+    let good = "fn command() {let x=m.apply(a).ok()?.into_effects();}";
+    let check = |src: &str| {
+        let mut scan = Scan {
+            path: "runtime/delivery/calls.rs",
+            ..Default::default()
+        };
+        scan.inspect(src);
+        scan.errors
+    };
+    assert!(check(good).is_empty());
+    assert!(!check(&good.replace("let x=m.apply(a)", "let _=m.apply(a)")).is_empty());
+    assert!(
+        !check(&good.replace("m.apply(a).ok()?.into_effects()", "m.apply(a).ok()?")).is_empty()
     );
 }

@@ -1196,8 +1196,10 @@ class CiWorkflowTests(unittest.TestCase):
         # The record's adapter is the module's answer, and the example's
         # start fails on a delivery its modules do not serve.
         delivery = (ROOT / "crates/meerkat-meta/src/runtime/delivery.rs").read_text()
-        self.assertIn("Ok(blocks) => Ok(decode_receipt(&blocks))", delivery)
+        self.assertIn("Ok(blocks) => Ok(AdapterReply::Received(decode_receipt(&blocks)))", delivery)
         self.assertIn("sink_adapter: receipt.adapter,", delivery)
+        self.assertIn("receipt_contract: DeliveryReceiptContract::AdapterReceiptV1,", delivery)
+        self.assertIn('assert.equal(record.receipt_contract, "adapter_receipt_v1")', check)
         self.assertIn('assert.equal(record.status, "sent",', check)
         self.assertIn('assert.deepEqual(record.attempts, [{ attempt: 1, status: "sent", backoff_ms: 0 }])', check)
         example = (pack / "incident_command_center.rs").read_text()

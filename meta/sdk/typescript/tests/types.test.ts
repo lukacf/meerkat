@@ -539,16 +539,18 @@ describe("parseRoutingResolution", () => {
 describe("parseDeliveryResult", () => {
   it("parses valid wire-format object", () => {
     const result = parseDeliveryResult({
-      delivered: true,
+      status: "sent",
       delivery_id: "del-1",
     });
-    assert.equal(result.delivered, true);
+    assert.equal(result.status, "sent");
     assert.equal(result.deliveryId, "del-1");
   });
 
   it("defaults missing fields", () => {
     const result = parseDeliveryResult({});
-    assert.equal(result.delivered, false);
+    assert.equal(result.status, "unconfirmed");
+    assert.equal(parseDeliveryResult({ delivered: true }).status, "unconfirmed");
+    assert.equal(parseDeliveryResult({ status: "future" }).status, "unconfirmed");
     assert.equal(result.deliveryId, "");
   });
 });
@@ -560,10 +562,11 @@ describe("parseDeliveryResult", () => {
 describe("parseDeliveryHistoryResult", () => {
   it("parses valid wire-format object", () => {
     const result = parseDeliveryHistoryResult({
-      deliveries: [{ id: "d1" }, { id: "d2" }],
+      deliveries: [{ delivery_id: "d1", status: "failed" }, { delivery_id: "d2" }],
     });
     assert.equal(result.deliveries.length, 2);
-    assert.deepEqual(result.deliveries[0], { id: "d1" });
+    assert.equal(result.deliveries[0]?.deliveryId, "d1");
+    assert.equal(result.deliveries[0]?.status, "failed");
   });
 
   it("defaults missing deliveries to empty array", () => {

@@ -708,8 +708,10 @@ class TestRoutingResolution:
 
 class TestDeliveryResult:
     def test_from_dict(self):
-        r = DeliveryResult.from_dict({"delivered": True, "delivery_id": "d-1"})
-        assert r.delivered is True
+        r = DeliveryResult.from_dict({"status": "sent", "delivery_id": "d-1"})
+        assert r.status == "sent"
+        for raw in ({"delivered": True}, {"status": "future"}, {}):
+            assert DeliveryResult.from_dict(raw).status == "unconfirmed"
         assert r.delivery_id == "d-1"
 
 
@@ -814,7 +816,8 @@ class TestDeliveryHistoryResult:
         r = DeliveryHistoryResult.from_dict(
             {"deliveries": [{"delivery_id": "d1", "status": "sent"}]}
         )
-        assert r.deliveries == [{"delivery_id": "d1", "status": "sent"}]
+        assert r.deliveries[0].delivery_id == "d1"
+        assert r.deliveries[0].status == "sent"
 
 
 class TestGatingEvaluateResult:

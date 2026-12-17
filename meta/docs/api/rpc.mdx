@@ -6972,6 +6972,12 @@ Send a message through a resolved route.
 | `idempotency_key` | `string` | no | Keyed replay protection when supplied; must be non-empty after trimming |
 </Accordion>
 
+Returns a [delivery record](/concepts/delivery#delivery-records-and-adapters).
+`status` is `sent` for adapter acceptance, `failed` for an explicit refusal
+or `unconfirmed` when the outcome is uncertain. Check the original key
+before retrying. The gateway records one attempt for each dispatch and
+returns the same record on a keyed replay.
+
 ### `meta/delivery/history`
 
 Return `{deliveries: DeliveryRecord[]}` as a bounded history snapshot, not a

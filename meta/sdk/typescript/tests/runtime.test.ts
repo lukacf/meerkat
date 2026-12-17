@@ -2313,7 +2313,7 @@ describe("MobHandle.sendDelivery()", () => {
   it("sends meta/delivery/send with options", async () => {
     const { handle, calls, setResponse } = createMockRuntime();
     setResponse(() => ({
-      delivered: true,
+      status: "sent",
       delivery_id: "dlv-1",
     }));
 
@@ -2323,7 +2323,7 @@ describe("MobHandle.sendDelivery()", () => {
     });
     assert.equal(calls[0].method, "meta/delivery/send");
     assert.deepEqual(calls[0].params, { recipient: "alice", payload: "hi" });
-    assert.equal(result.delivered, true);
+    assert.equal(result.status, "sent");
     assert.equal(result.deliveryId, "dlv-1");
   });
 });

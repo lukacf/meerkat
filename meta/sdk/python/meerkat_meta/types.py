@@ -411,16 +411,65 @@ class RoutingResolution:
         )
 
 
+DeliveryStatus = Literal["sent", "failed", "unconfirmed"]
+
+
+def _delivery_status(value: object) -> DeliveryStatus:
+    if value == "sent":
+        return "sent"
+    if value == "failed":
+        return "failed"
+    return "unconfirmed"
+
+
+@dataclass(frozen=True)
+class DeliveryAttempt:
+    attempt: int
+    status: DeliveryStatus
+    backoff_ms: int
+
+
 @dataclass(frozen=True)
 class DeliveryResult:
-    delivered: bool
+    """One dispatch. ``sent`` confirms acceptance by the adapter only."""
+
     delivery_id: str
+    status: DeliveryStatus
+    route_id: str
+    recipient: str
+    sink: str
+    target_module: str
+    payload: Any
+    attempts: tuple[DeliveryAttempt, ...]
+    first_attempt_ms: int
+    final_attempt_ms: int
+    idempotency_key: str | None
+    sink_adapter: str | None
+    mob_id: str | None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> DeliveryResult:
         return cls(
-            delivered=data.get("delivered", False),
             delivery_id=data.get("delivery_id", ""),
+            status=_delivery_status(data.get("status")),
+            route_id=data.get("route_id", ""),
+            recipient=data.get("recipient", ""),
+            sink=data.get("sink", ""),
+            target_module=data.get("target_module", ""),
+            payload=data.get("payload"),
+            attempts=tuple(
+                DeliveryAttempt(
+                    attempt=row["attempt"],
+                    status=_delivery_status(row.get("status")),
+                    backoff_ms=row["backoff_ms"],
+                )
+                for row in data.get("attempts", [])
+            ),
+            first_attempt_ms=data.get("first_attempt_ms", 0),
+            final_attempt_ms=data.get("final_attempt_ms", 0),
+            idempotency_key=data.get("idempotency_key"),
+            sink_adapter=data.get("sink_adapter"),
+            mob_id=data.get("mob_id"),
         )
 
 
@@ -1130,11 +1179,11 @@ class RuntimeRouteResult:
 @dataclass(frozen=True)
 class DeliveryHistoryResult:
     """Result of a delivery history query."""
-    deliveries: list[dict[str, Any]]
+    deliveries: list[DeliveryResult]
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> DeliveryHistoryResult:
-        return cls(deliveries=list(data.get("deliveries", [])))
+        return cls(deliveries=[DeliveryResult.from_dict(row) for row in data.get("deliveries", [])])
 
 
 @dataclass(frozen=True)
@@ -1208,6 +1257,16 @@ class GatingWithdrawResult:
             withdrawn_at_ms=data.get("withdrawn_at_ms"),
             reason=data.get("reason"),
         )
+
+
+@dataclass(frozen=True)
+class GatingAuditPage:
+    """When gap is true, the supplied cursor was outside retained history."""
+
+    entries: list[GatingAuditEntry]
+    next_cursor: str | None
+    gap: bool
+    retention: str
 
 
 @dataclass(frozen=True)

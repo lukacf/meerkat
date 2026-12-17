@@ -551,32 +551,69 @@ export function parseRoutingResolution(raw: unknown): RoutingResolution {
 
 // -- DeliveryResult -------------------------------------------------------
 
+export type DeliveryStatus = "sent" | "failed" | "unconfirmed";
+
+function deliveryStatus(value: unknown): DeliveryStatus {
+  return value === "sent" || value === "failed" ? value : "unconfirmed";
+}
+
+export interface DeliveryAttempt {
+  readonly attempt: number;
+  readonly status: DeliveryStatus;
+  readonly backoffMs: number;
+}
+
+/** One dispatch. "sent" confirms acceptance by the adapter only. */
 export interface DeliveryResult {
-  readonly delivered: boolean;
   readonly deliveryId: string;
+  readonly status: DeliveryStatus;
+  readonly routeId: string;
+  readonly recipient: string;
+  readonly sink: string;
+  readonly targetModule: string;
+  readonly payload: unknown;
+  readonly attempts: readonly DeliveryAttempt[];
+  readonly firstAttemptMs: number;
+  readonly finalAttemptMs: number;
+  readonly idempotencyKey: string | null;
+  readonly sinkAdapter: string | null;
+  readonly mobId: string | null;
 }
 
 export function parseDeliveryResult(raw: unknown): DeliveryResult {
   const d = asRecord(raw);
   return {
-    delivered: Boolean(d.delivered),
     deliveryId: String(d.delivery_id ?? ""),
+    status: deliveryStatus(d.status),
+    routeId: String(d.route_id ?? ""),
+    recipient: String(d.recipient ?? ""),
+    sink: String(d.sink ?? ""),
+    targetModule: String(d.target_module ?? ""),
+    payload: d.payload,
+    attempts: asRecordArray(d.attempts).map((row) => ({
+      attempt: Number(row.attempt),
+      status: deliveryStatus(row.status),
+      backoffMs: Number(row.backoff_ms),
+    })),
+    firstAttemptMs: Number(d.first_attempt_ms ?? 0),
+    finalAttemptMs: Number(d.final_attempt_ms ?? 0),
+    idempotencyKey: typeof d.idempotency_key === "string" ? d.idempotency_key : null,
+    sinkAdapter: typeof d.sink_adapter === "string" ? d.sink_adapter : null,
+    mobId: typeof d.mob_id === "string" ? d.mob_id : null,
   };
 }
 
 // -- DeliveryHistoryResult ------------------------------------------------
 
 export interface DeliveryHistoryResult {
-  readonly deliveries: readonly Record<string, unknown>[];
+  readonly deliveries: readonly DeliveryResult[];
 }
 
 export function parseDeliveryHistoryResult(
   raw: unknown,
 ): DeliveryHistoryResult {
   const d = asRecord(raw);
-  return {
-    deliveries: asRecordArray(d.deliveries),
-  };
+  return { deliveries: asRecordArray(d.deliveries).map(parseDeliveryResult) };
 }
 
 // -- MemoryQueryResult ----------------------------------------------------
@@ -1648,6 +1685,13 @@ export function parseGatingWithdrawResult(
 }
 
 // -- GatingAuditEntry -----------------------------------------------------
+
+export interface GatingAuditPage {
+  readonly entries: GatingAuditEntry[];
+  readonly nextCursor: string | null;
+  readonly gap: boolean;
+  readonly retention: string;
+}
 
 export interface GatingAuditEntry {
   readonly auditId: string;

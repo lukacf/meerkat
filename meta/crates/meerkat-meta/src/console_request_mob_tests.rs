@@ -6584,7 +6584,7 @@ fn delivery_rows_record(delivery_id: &str, mob_id: Option<&str>) -> Value {
         "sink": "webhook",
         "target_module": "delivery",
         "payload": { "text": "hello" },
-        "status": "delivered",
+        "status": "sent",
         "attempts": [],
         "first_attempt_ms": 1,
         "final_attempt_ms": 1,

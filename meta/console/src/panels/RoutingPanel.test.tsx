@@ -162,7 +162,7 @@ describe("RoutingPanel", () => {
     expect(text.includes("dlv_01JBX7S1UH3K9M5")).toBe(false);
     expect(text.includes("Release Manager")).toBe(true);
     expect(text.includes("Delivered")).toBe(true);
-    // Attempts are synthetic: a delivered message never counts them.
+    // A delivered message never shows a retry count.
     expect(/attempt|retried/.test(text)).toBe(false);
     expect(titles(delivery).some((title) => title.includes("Delivery dlv_01JBX7S1UH3K9M5"))).toBe(true);
     // The flow marks the same delivery on the route's strip.
@@ -181,7 +181,7 @@ describe("RoutingPanel", () => {
     const view = renderRouting();
     const strip = view.getByTestId("routing-dots:release.approvals");
     expect(strip.querySelectorAll("[data-testid^='routing-delivery:']").length).toBe(1);
-    expect(view.getByTestId("routing-route:release.approvals").textContent?.includes("1 delivered")).toBe(true);
+    expect(view.getByTestId("routing-route:release.approvals").textContent?.includes("1 accepted")).toBe(true);
     // An exact match needs no caveat.
     expect(view.getByTestId("routing-flow").textContent?.includes("matched by recipient")).toBe(false);
   });
@@ -194,7 +194,7 @@ describe("RoutingPanel with real delivery records", () => {
     // Five alerts were sent, three of them failed.
     expect(alerts.textContent?.includes("3 of 5 failed")).toBe(true);
     expect(alerts.getAttribute("data-state")).toBe("failing");
-    expect(view.getByTestId("routing-route:billing-escalations").textContent?.includes("5 delivered")).toBe(true);
+    expect(view.getByTestId("routing-route:billing-escalations").textContent?.includes("5 accepted")).toBe(true);
     expect(view.getByTestId("routing-route:incident-webhook").textContent?.includes("No deliveries yet")).toBe(false);
     expect(view.queryAllByText("No recent deliveries").length).toBe(0);
     expect(view.getByTestId("routing-dots:all-alerts").querySelectorAll("[data-shape='diamond']").length).toBe(3);
@@ -326,7 +326,7 @@ describe("RoutingPanel in a large colony", () => {
     const fold = view.getByTestId("routing-fold:dispatch.review");
     expect(fold.textContent).toContain("520 recipients");
     expect(fold.textContent).toContain("31 of 63 waiting");
-    expect(fold.textContent).not.toContain("63 delivered");
+    expect(fold.textContent).not.toContain("63 accepted");
   });
 
   it("bounds the route rows, filters across pages and keeps the channel control in focus when it folds", () => {

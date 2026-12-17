@@ -109595,11 +109595,12 @@ function recipientKind(recipient, sink, isAgent) {
   return "other";
 }
 var OUTCOME_BY_STATUS = {
-  sent: "delivered",
-  delivered: "delivered",
-  succeeded: "delivered",
-  success: "delivered",
-  ok: "delivered",
+  unconfirmed: "unconfirmed",
+  sent: "accepted",
+  delivered: "accepted",
+  succeeded: "accepted",
+  success: "accepted",
+  ok: "accepted",
   failed: "failed",
   failure: "failed",
   delivery_failed: "failed",
@@ -109614,7 +109615,8 @@ var OUTCOME_BY_STATUS = {
   sending: "pending"
 };
 var WORD_BY_STATUS = {
-  sent: "Delivered",
+  sent: "Accepted",
+  unconfirmed: "Unconfirmed",
   delivered: "Delivered",
   succeeded: "Delivered",
   success: "Delivered",
@@ -109646,13 +109648,15 @@ function deliveryWord(status) {
   return WORD_BY_STATUS[normalizeStatus(status)] ?? (sentenceCase3(status) || "Unknown");
 }
 function outcomeTone(outcome, status) {
-  if (outcome === "delivered") return "ok";
+  if (outcome === "accepted") return "ok";
   if (outcome === "failed") return "crit";
+  if (outcome === "unconfirmed") return "warn";
   if (outcome === "pending") return normalizeStatus(status) === "delivering" || normalizeStatus(status) === "sending" ? "live" : "info";
   return "neutral";
 }
 function retriedWords(attempts) {
-  const retries = Math.max(0, attempts - 1);
+  if (!attempts) return null;
+  const retries = attempts - 1;
   if (retries === 0) return "not retried";
   return "retried ".concat(retries, " ").concat(retries === 1 ? "time" : "times");
 }
@@ -109684,7 +109688,7 @@ function deliverySummaries(historyResponse) {
 function deliveryView(delivery, summaries) {
   const at = deliveryTime(delivery);
   const outcome = deliveryOutcome(delivery.status);
-  const attempts = Math.max(delivery.attempts?.length ?? 0, 1);
+  const attempts = delivery.attempts?.length ?? 0;
   return {
     delivery,
     id: delivery.delivery_id,
@@ -109702,21 +109706,24 @@ function targetKey(target2) {
   return JSON.stringify([target2.recipient, target2.sink, target2.target_module]);
 }
 function deliveryStatus(deliveries) {
-  let delivered = 0;
+  let accepted = 0;
   let failed = 0;
   let pending = 0;
+  let unconfirmed = 0;
   for (const { outcome } of deliveries) {
-    if (outcome === "delivered") delivered++;
+    if (outcome === "accepted") accepted++;
     if (outcome === "failed") failed++;
     if (outcome === "pending") pending++;
+    if (outcome === "unconfirmed") unconfirmed++;
   }
   const total = deliveries.length;
-  const counts = { total, delivered, failed, last: deliveries[0] ?? null };
+  const counts = { total, accepted, failed, last: deliveries[0] ?? null };
   if (!total) return { ...counts, tone: "neutral", statusWords: "No deliveries yet" };
   if (failed) return { ...counts, tone: "crit", statusWords: "".concat(failed, " of ").concat(total, " failed") };
+  if (unconfirmed) return { ...counts, tone: "warn", statusWords: "".concat(unconfirmed, " of ").concat(total, " unconfirmed") };
   if (pending) return { ...counts, tone: "info", statusWords: pending === total ? "".concat(pending, " waiting") : "".concat(pending, " of ").concat(total, " waiting") };
-  if (delivered !== total) return { ...counts, tone: "neutral", statusWords: "".concat(delivered, " of ").concat(total, " delivered") };
-  return { ...counts, tone: "ok", statusWords: "".concat(delivered, " delivered") };
+  if (accepted !== total) return { ...counts, tone: "neutral", statusWords: "".concat(accepted, " of ").concat(total, " accepted") };
+  return { ...counts, tone: "ok", statusWords: "".concat(accepted, " accepted") };
 }
 function buildRoutingModel(data, options = {}) {
   const isAgent = options.isAgent ?? (() => false);
@@ -109797,8 +109804,9 @@ function buildRoutingModel(data, options = {}) {
     totals: {
       routes: routes.length,
       deliveries: deliveries.length,
-      delivered: deliveries.filter((view) => view.outcome === "delivered").length,
-      failed: deliveries.filter((view) => view.outcome === "failed").length
+      accepted: deliveries.filter((view) => view.outcome === "accepted").length,
+      failed: deliveries.filter((view) => view.outcome === "failed").length,
+      unconfirmed: deliveries.filter((view) => view.outcome === "unconfirmed").length
     },
     window: window2,
     approximate: routeViews.some((view) => view.match === "recipient")
@@ -109809,7 +109817,7 @@ function runtimeOffsetWords(ms) {
   return duration3 ? "".concat(duration3, " after start") : "";
 }
 function failureSentence(view, recipientName) {
-  return "Couldn't deliver to ".concat(recipientName, ", ").concat(view.retried ?? "not retried", ".");
+  return "Couldn't deliver to ".concat(recipientName).concat(view.retried ? ", ".concat(view.retried) : "", ".");
 }
 
 // src/panels/RoutingPanel.tsx
@@ -109913,7 +109921,7 @@ function stripItems(deliveries, recipientName) {
       id: delivery.id,
       // Slot 15 is the newest delivery, slot 14 the one before it, and so on.
       t: STRIP_DELIVERIES - 1 - index3,
-      shape: delivery.outcome === "failed" ? "diamond" : delivery.outcome === "delivered" ? "dot" : "hollow",
+      shape: delivery.outcome === "failed" ? "diamond" : delivery.outcome === "accepted" ? "dot" : "hollow",
       tone: delivery.tone === "live" ? void 0 : delivery.tone,
       live: delivery.tone === "live",
       label: label2
@@ -109933,12 +109941,15 @@ function DeliveryStrip({
     return /* @__PURE__ */ (0, import_jsx_runtime153.jsx)("span", { className: "routing-flow__dots routing-flow__dots--empty", "data-testid": testId, children: "No deliveries yet" });
   }
   const shown = Math.min(deliveries.length, STRIP_DELIVERIES);
-  const delivered = deliveries.slice(0, shown).filter((delivery) => delivery.outcome === "delivered").length;
-  const failed = deliveries.slice(0, shown).filter((delivery) => delivery.outcome === "failed").length;
+  const recent = deliveries.slice(0, shown);
+  const unconfirmed = recent.filter((delivery) => delivery.outcome === "unconfirmed").length;
+  const accepted = recent.filter((delivery) => delivery.outcome === "accepted").length;
+  const failed = recent.filter((delivery) => delivery.outcome === "failed").length;
   const label2 = joinMeta(
     "The ".concat(plural(shown, "newest delivery", "newest deliveries"), " to ").concat(recipientName, ", oldest first"),
-    delivered ? "".concat(delivered, " delivered") : null,
+    accepted ? "".concat(accepted, " accepted") : null,
     failed ? "".concat(failed, " failed") : null,
+    unconfirmed ? "".concat(unconfirmed, " unconfirmed") : null,
     matched ? "matched by recipient" : null
   );
   return /* @__PURE__ */ (0, import_jsx_runtime153.jsx)(
@@ -110174,7 +110185,7 @@ function RouteDrawer({
     setDeliveryPage(page);
   };
   const policy = [
-    { key: "retries", label: "Retries", value: retriesWords(route.retry_max) },
+    { key: "retries", label: "Retry limit", value: retriesWords(route.retry_max) },
     { key: "backoff", label: "Backoff", value: formatBackoff(route.backoff_ms) },
     { key: "rate", label: "Rate limit", value: route.rate_limit_per_minute ? "".concat(route.rate_limit_per_minute, " per minute") : "" }
   ].filter((item) => item.value);
@@ -110449,6 +110460,7 @@ function RoutingPanel({
       },
       { key: "deliveries", text: plural(model.totals.deliveries, "recent delivery", "recent deliveries") }
     ];
+    if (model.totals.unconfirmed > 0) summary.push({ key: "unconfirmed", text: "".concat(model.totals.unconfirmed, " unconfirmed"), tone: "warn", testId: "routing-summary-unconfirmed" });
     if (model.totals.failed > 0) summary.push({ key: "failed", text: "".concat(model.totals.failed, " failed"), tone: "crit", testId: "routing-summary-failed" });
   }
   let body;
@@ -122415,7 +122427,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "4f1d8c30becc".trim() : "";
+  const named = true ? "5a19d9c9f74a".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

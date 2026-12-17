@@ -2019,7 +2019,7 @@ mod member_keyed_gating_audit_tests {
                 "kind": crate::runtime::APPROVAL_NOTIFICATION_KIND,
                 "pending_id": "gate-pending-2",
             },
-            "status": "delivered",
+            "status": "sent",
             "attempts": [],
             "first_attempt_ms": 20,
             "final_attempt_ms": 20,

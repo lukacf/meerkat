@@ -3426,16 +3426,17 @@ Most apps should use `send`, `subscribe_agent`/`subscribe_mob`, and `status`/`re
 | `schedule_tools()` | `ScheduleToolsResult` | Meerkat's durable schedule tool definitions ([`meta/schedule/tools`](/api/rpc#meta%2Fschedule%2Ftools)) |
 | `subscribe_events(scope, ...)` | `SubscribeResult` | Low-level event subscription |
 | `resolve_routing(recipient)` | `RoutingResolution` | Resolve delivery routing |
-| `send_delivery(...)` | `DeliveryResult` | Send via delivery module |
+| `send_delivery(...)` | `DeliveryResult` | Check `status` for `sent` (adapter acceptance), `failed` or `unconfirmed`. See [Delivery](/concepts/delivery) for retry and replay rules |
 | `list_routes()` | `list[RuntimeRouteResult]` | List all registered routes |
 | `add_route(...)` | `RuntimeRouteResult` | Register a new route |
 | `delete_route(route_key)` | `RuntimeRouteResult` | Remove a route by key |
-| `delivery_history(...)` | `DeliveryHistoryResult` | Query past delivery records |
+| `delivery_history(...)` | `DeliveryHistoryResult` | Read `deliveries` as a list of the same typed `DeliveryResult` records |
 | `gating_evaluate(...)` | `GatingEvaluateResult` | Evaluate a gating rule |
 | `gating_pending()` | `list[GatingPendingEntry]` | List pending gating decisions |
 | `gating_decide(...)` | `GatingDecisionResult` | Submit a gating decision |
 | `gating_withdraw(pending_id, reason=None)` | `GatingWithdrawResult` | Withdraw a pending request this host minted, with no decision |
-| `gating_audit(limit)` | `list[GatingAuditEntry]` | Retrieve gating audit log |
+| `gating_audit(limit)` | `list[GatingAuditEntry]` | Retrieve the newest audit entries |
+| `gating_audit_page(limit=100, *, after_audit_id=None)` | `GatingAuditPage` | Pass `next_cursor` as `after_audit_id` for subsequent entries. Check `retention` and resynchronize when `gap` is true |
 | `gating_questions()` | `list[GatingQuestionSet]` | From 0.9.15. List the open question sets agents asked with `ask_user` |
 | `gating_answer(pending_id, *, approver_id, presented_digest, answers)` | `GatingQuestionSetResult` | From 0.9.15. Answer an open question set |
 | `gating_dismiss(pending_id, *, approver_id, presented_digest)` | `GatingQuestionSetResult` | From 0.9.15. Dismiss an open question set: the agent is told no answer is coming |

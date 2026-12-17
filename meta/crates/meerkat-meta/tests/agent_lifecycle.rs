@@ -22,17 +22,16 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use meerkat::{AgentFactory, Config, build_ephemeral_service};
 use meerkat_client::{LlmClient, LlmDoneOutcome, LlmError, LlmEvent, LlmRequest, TestClient};
 use meerkat_core::StopReason;
 use meerkat_meta::runtime::{DeliverySendRequest, RoutingResolveRequest};
 use meerkat_meta::{
     AuthPolicy, BigQueryNaming, ConsolePolicy, DiscoverySpec, LifecycleStage, MetaConfig,
-    MobBootstrapOptions, MobBootstrapSpec, ModuleConfig, ModuleHealthState, PreSpawnData,
-    RestartPolicy, RuntimeDecisionInputs, RuntimeOpsPolicy, RuntimeOptions,
-    TrustedOidcRuntimeConfig, UnifiedRuntime, build_runtime_decision_state,
+    ModuleConfig, ModuleHealthState, PreSpawnData, RestartPolicy, RuntimeDecisionInputs,
+    RuntimeOpsPolicy, RuntimeOptions, TrustedOidcRuntimeConfig, UnifiedRuntime,
+    build_runtime_decision_state,
 };
-use meerkat_mob::{MobDefinition, MobState, MobStorage, SpawnMemberSpec};
+use meerkat_mob::{MobDefinition, MobState, SpawnMemberSpec};
 use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -116,20 +115,14 @@ fn forced_crash_then_ready_script(
         .replace("__MODULE_ID__", module_id)
 }
 
-fn build_phase5_mob_spec(
-    temp_dir: &tempfile::TempDir,
-    default_llm_client: Arc<dyn LlmClient>,
-) -> MobBootstrapSpec {
-    let session_path = temp_dir.path().join("sessions");
-    std::fs::create_dir_all(&session_path).expect("session path");
-
-    let factory = AgentFactory::new(&session_path).comms(true);
-    let session_service = Arc::new(build_ephemeral_service(factory, Config::default(), 16));
-
-    let definition = MobDefinition::from_toml(
+// Use the same session service as a real host. The old hand-built
+// service had no interaction injector. Keep supervisor names independent
+// when the delivery and crash tests run side by side.
+fn lifecycle_definition(mob_id: &str) -> MobDefinition {
+    MobDefinition::from_toml(&format!(
         r#"
 [mob]
-id = "phase5-lifecycle-mob"
+id = "{mob_id}"
 
 [profiles.lead]
 model = "gpt-5.5"
@@ -144,17 +137,9 @@ external_addressable = true
 
 [profiles.worker.tools]
 comms = true
-"#,
-    )
-    .expect("parse phase5 mob definition");
-
-    MobBootstrapSpec::new(definition, MobStorage::in_memory(), session_service).with_options(
-        MobBootstrapOptions {
-            allow_ephemeral_sessions: true,
-            notify_orchestrator_on_resume: true,
-            default_llm_client: Some(default_llm_client),
-        },
-    )
+"#
+    ))
+    .expect("parse lifecycle mob definition")
 }
 
 fn decision_state() -> meerkat_meta::RuntimeDecisionState {
@@ -266,10 +251,9 @@ async fn e2e_003_failure_path_module_crash_during_active_sse_stream_recovers_and
 
     let runtime = Box::pin(
         UnifiedRuntime::builder()
-            .mob_spec(build_phase5_mob_spec(
-                &temp_dir,
-                Arc::new(DelayedTestClient::new(Duration::from_millis(350))),
-            ))
+            .definition(lifecycle_definition("phase5-crash"))
+            .persistent_state(temp_dir.path().join("runtime"))
+            .default_llm_client(Arc::new(DelayedTestClient::new(Duration::from_millis(350))))
             .module_config(MetaConfig {
                 modules: vec![shell_module(
                     "forced-crash",
@@ -394,10 +378,14 @@ fn e2e_004_happy_path_full_lifecycle_startup_reconcile_route_delivery_shutdown()
         .build()
         .expect("build tokio runtime");
     let runtime = tokio_runtime.block_on(async {
-        UnifiedRuntime::bootstrap(
-            build_phase5_mob_spec(&temp_dir, Arc::new(TestClient::default())),
-            module_config,
-            Duration::from_secs(2),
+        Box::pin(
+            UnifiedRuntime::builder()
+                .definition(lifecycle_definition("phase5-delivery"))
+                .persistent_state(temp_dir.path().join("runtime"))
+                .default_llm_client(Arc::new(TestClient::default()))
+                .module_config(module_config)
+                .timeout(Duration::from_secs(2))
+                .build(),
         )
         .await
         .expect("bootstrap unified runtime")
@@ -495,7 +483,7 @@ fn e2e_004_happy_path_full_lifecycle_startup_reconcile_route_delivery_shutdown()
         }))
         .expect("delivery send");
     assert_eq!(delivery.route_id, resolution.route_id);
-    assert_eq!(delivery.status, "sent");
+    assert_eq!(delivery.status, meerkat_meta::runtime::DeliveryStatus::Sent);
     assert_eq!(delivery.target_module, "delivery");
     assert_eq!(
         delivery

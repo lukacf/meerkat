@@ -482,7 +482,7 @@ fn kept_delivery(delivery_id: &str, mob_id: Option<&str>) -> crate::runtime::Del
         "sink": "sms",
         "target_module": "delivery",
         "payload": { "text": "hello" },
-        "status": "delivered",
+        "status": "sent",
         "attempts": [],
         "first_attempt_ms": 1,
         "final_attempt_ms": 1,

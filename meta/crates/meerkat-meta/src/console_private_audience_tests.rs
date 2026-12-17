@@ -4931,7 +4931,7 @@ async fn the_consoles_delivery_history_lists_the_default_mobs_deliveries_alone()
                 "sink": "webhook",
                 "target_module": "delivery",
                 "payload": { "text": "hello" },
-                "status": "delivered",
+                "status": "sent",
                 "attempts": [],
                 "first_attempt_ms": 1,
                 "final_attempt_ms": 1,

@@ -619,6 +619,17 @@ impl UnifiedRuntime {
             self.persistent_metadata.settle_detached_writes(),
         )
         .await;
+        // Stop admitting new dispatches and settle the ones in flight
+        // before closing the modules and persisting the last gate state.
+        if tokio::time::timeout_at(
+            drain_deadline,
+            crate::runtime::MetaRuntimeHandle::drain_deliveries(&self.module_runtime),
+        )
+        .await
+        .is_err()
+        {
+            tracing::warn!("shutdown deadline reached with delivery calls still in flight");
+        }
         // A runtime that keeps the gating owner's state in its metadata
         // store writes the last state before the modules stop, within what
         // is left of the drain window.

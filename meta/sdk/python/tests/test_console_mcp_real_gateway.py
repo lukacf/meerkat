@@ -436,6 +436,18 @@ async def test_approval_audit_follows_newer_decisions_through_the_named_tool(tmp
             assert request.pending_id
             ids.append(request.pending_id)
 
+        first = await _tool(runtime, token, "meta_list_pending_approvals", {"limit": 1})
+        assert [r["pending_id"] for r in first["pending"]] == ids[:1]
+        assert first["total"] == len(ids) and first["next_cursor"]
+        last = await _tool(
+            runtime,
+            token,
+            "meta_list_pending_approvals",
+            {"limit": 1, "cursor": first["next_cursor"]},
+        )
+        assert [r["pending_id"] for r in last["pending"]] == ids[1:]
+        assert last["total"] == len(ids) and last["next_cursor"] is None
+
         async def page(**params):
             return await _tool(
                 runtime, token, "meta_approval_audit", {"limit": 1, **params}

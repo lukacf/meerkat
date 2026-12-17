@@ -5668,7 +5668,16 @@ not a rejection.
 
 ### `meta/gating/pending`
 
-List all pending gated actions awaiting approval.
+List pending gated actions awaiting approval in the order the current
+requests entered the queue. With no paging parameters the full list is
+returned, as on the host's stdio API.
+
+On the HTTP Console, pass `limit` (1 to 100, default 25 for a paged
+request) or `cursor` to page through the visible list. The response
+includes `total` and `next_cursor`. Use that cursor and the same mob
+selection for the next page. A null cursor ends the list. Named MCP tokens
+always receive pages. The cursor is a position in the current visible
+queue. Restart from the first page after requests enter or leave it.
 
 In Meta 0.9.22, on a candidate launch this list
 and `meta/gating/audit` show the stored gating state as it is. A candidate

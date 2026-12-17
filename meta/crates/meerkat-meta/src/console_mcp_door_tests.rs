@@ -2621,7 +2621,7 @@ fn approval_catalog_projects_the_same_rules_as_console_dispatch() {
         assert!(!input.contains_key("mob_id"));
         assert_eq!(
             input.contains_key("cursor"),
-            matches!(spec.page, Page::Rows(_))
+            matches!(spec.page, Page::Rows(_) | Page::ProjectedRows(_))
         );
         assert_eq!(
             input.contains_key("after_audit_id"),

@@ -82,6 +82,9 @@ pub(crate) struct Tool {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Page {
+    /// The feature pages its own visible rows before serializing them.
+    ProjectedRows(&'static str),
+    /// A complete Console response sliced by the MCP endpoint.
     Rows(&'static str),
     NativeCursor,
     Single,
@@ -121,8 +124,8 @@ impl Operation {
             Self::Evaluate | Self::Withdraw => return None,
             Self::Pending => (
                 "meta_list_pending_approvals",
-                "List held actions awaiting approval. Review the full request before deciding.",
-                Page::Rows("pending"),
+                "List visible held actions in admission order. Use next_cursor while the list is stable. Refresh after decisions and review the full request before deciding.",
+                Page::ProjectedRows("pending"),
             ),
             Self::Questions => (
                 "meta_list_questions",
@@ -210,7 +213,7 @@ impl Tool {
         let string = || json!({"type":"string"});
         let shape = |properties: Value, required: &[&str]| json!({"type":"object","properties":properties,"required":required,"additionalProperties":false});
         match self.page {
-            Page::Rows(_) => (json!({}), &[]),
+            Page::Rows(_) | Page::ProjectedRows(_) => (json!({}), &[]),
             Page::NativeCursor => (
                 json!({
                     "limit":{"type":"integer","minimum":1,"maximum":100,"default":25},
@@ -250,9 +253,11 @@ impl Tool {
         let list = || json!({"type":"array","items":{"type":"object"}});
         let cursor = || json!({"type":["string","null"]});
         match self.page {
-            Page::Rows(field) => json!({"type":"object","required":[field],"properties":{
-                (field):list(),"next_cursor":cursor(),"total":{"type":"integer"}
-            }}),
+            Page::Rows(field) | Page::ProjectedRows(field) => {
+                json!({"type":"object","required":[field],"properties":{
+                    (field):list(),"next_cursor":cursor(),"total":{"type":"integer"}
+                }})
+            }
             Page::NativeCursor => json!({"type":"object","required":["entries"],"properties":{
                 "entries":list(),"next_cursor":cursor(),"gap":{"type":"boolean"},"retention":{"type":"string","enum":["process","durable"]}
             }}),

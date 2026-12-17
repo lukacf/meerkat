@@ -12,6 +12,7 @@ mod memory_purge;
 mod mobs_selector;
 mod question_sets;
 mod row_key;
+mod row_window;
 pub(crate) mod schedules;
 mod scoped_memory;
 mod shared_panels;
@@ -23455,7 +23456,10 @@ async fn handle_console_runtime_rpc_with_visibility(
                     ),
                 })
                 .collect::<Vec<_>>();
-            response_value(response_id, Some(json!({ "pending": pending })), None)
+            match row_window::project(&request.params, "pending", &pending) {
+                Ok(page) => response_value(response_id, Some(page), None),
+                Err(message) => invalid_params(response_id, message),
+            }
         })
         .await,
         // A list of the host: the door takes the selector on it, and this arm

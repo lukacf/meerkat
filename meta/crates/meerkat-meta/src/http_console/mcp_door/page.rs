@@ -5,11 +5,11 @@ use rmcp::ErrorData;
 use rmcp::model::{JsonObject, ListToolsResult};
 use serde_json::{Value, json};
 
+use super::super::row_window::{self, DEFAULT_ROWS, MAX_ROWS};
 use super::DoorTool;
 
 const TOOL_PAGE: usize = 20;
-const DEFAULT_ROWS: usize = 25;
-const MAX_ROWS: usize = 100;
+
 const ROSTER: &str = "meta/console/list_identities";
 const TOPOLOGY: &str = "meta/topology/query";
 
@@ -103,7 +103,8 @@ pub(super) fn tools(
 pub(super) fn list_field(method: &str) -> Option<&'static str> {
     if let Some(tool) = crate::approval_operations::tool(method) {
         return match tool.page {
-            crate::approval_operations::Page::Rows(field) => Some(field),
+            crate::approval_operations::Page::Rows(field)
+            | crate::approval_operations::Page::ProjectedRows(field) => Some(field),
             crate::approval_operations::Page::NativeCursor
             | crate::approval_operations::Page::Single => None,
         };
@@ -233,16 +234,8 @@ impl Page {
         if list_field(method).is_none() && !bounded(method) {
             return Ok(None);
         }
-        let limit = match arguments.remove("limit") {
-            None => DEFAULT_ROWS,
-            Some(value) => value
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok())
-                .filter(|n| (1..=MAX_ROWS).contains(n))
-                .ok_or_else(|| {
-                    ErrorData::invalid_params("limit must be an integer from 1 to 100", None)
-                })?,
-        };
+        let limit = row_window::limit(arguments.remove("limit").as_ref())
+            .map_err(|message| ErrorData::invalid_params(message, None))?;
         let Some(field) = list_field(method) else {
             arguments.insert("limit".into(), json!(limit));
             return Ok(None);
@@ -266,12 +259,23 @@ impl Page {
                         Some(cursor)
                     }
                 })
-                .and_then(|s| s.strip_prefix("offset:"))
-                .and_then(|offset| offset.parse().ok())
-                .ok_or_else(|| {
-                    ErrorData::invalid_params("Invalid cursor. Use the previous next_cursor.", None)
-                })?,
+                .and_then(row_window::offset)
+                .ok_or_else(|| ErrorData::invalid_params(row_window::INVALID_CURSOR, None))?,
         };
+        // Preserve the MCP default limit on the Console read. An explicitly
+        // paged result already has its total and cursor. Never slice twice.
+        if crate::approval_operations::tool(method).is_some_and(|tool| {
+            matches!(
+                tool.page,
+                crate::approval_operations::Page::ProjectedRows(_)
+            )
+        }) {
+            arguments.insert("limit".into(), json!(limit));
+            if offset > 0 {
+                arguments.insert("cursor".into(), json!(row_window::cursor(offset)));
+            }
+            return Ok(None);
+        }
         let query = arguments
             .remove("query")
             .map(|v| {
@@ -408,8 +412,8 @@ impl Page {
         }
         result["total"] = json!(total);
         result["next_cursor"] = json!((end < total).then(|| match revision {
-            Some(r) => format!("revision:{r}:offset:{end}"),
-            None => format!("offset:{end}"),
+            Some(r) => format!("revision:{r}:{}", row_window::cursor(end)),
+            None => row_window::cursor(end),
         }));
         Ok(())
     }

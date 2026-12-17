@@ -99,10 +99,14 @@ def run_briefing(binary, root, config, env, server, *, guided=False):
     args.extend(["--destination-sha256", report["destination_sha256"],
                  "--state-dir", root / "briefing-state", "--interactive"])
 
+    exercise_workflow(args, root, env, server)
+
+
+def exercise_workflow(args, root, env, server, *, setup=None, calendar_result="Community garden",
+                      edit="Calendar confirms Friday at 10 a.m. Flag the conflicting dates."):
     start = len(server.calls)
     server.reads.update({start: "launch_history", start + 2: "release_calendar"})
     research = "Channel reports Thursday. The seed exchange is unconfirmed."
-    edit = "Calendar confirms Friday at 10 a.m. Flag the conflicting dates."
     server.replies.update({start + 1: research, start + 3: edit})
 
     @contextlib.contextmanager
@@ -115,6 +119,9 @@ def run_briefing(binary, root, config, env, server, *, guided=False):
                 return prompt(child)
 
             try:
+                if setup is not None:
+                    child.stdin.write((next(setup) + "\n").encode())
+                    child.stdin.flush()
                 ready = prompt(child, 80)
                 assert "Team ready." in ready, ready
                 yield command
@@ -158,7 +165,7 @@ def run_briefing(binary, root, config, env, server, *, guided=False):
     assert "seed-library" in inputs[0] and "seed-library" in inputs[2]
     assert "basil" in inputs[1] and research in inputs[2]
     assert "basil" not in inputs[2] and "basil" not in inputs[3]
-    assert "Community garden" in inputs[3]
+    assert calendar_result in inputs[3]
     print("Forge briefing completed with two scoped reads. Restored the editor output without replay.")
 
 

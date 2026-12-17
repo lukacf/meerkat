@@ -12,6 +12,51 @@ model configuration and supplies any local excerpts and reviewed HTTP
 routes separately. A model may receive read results during a turn and
 they can remain in history.
 
+## Open a team from Forge
+
+1. In Forge, review the members, tool requirements, workflow transfers
+   and complete team JSON. Save the file and keep the **Project and
+   SHA-256** line from the review separately.
+2. On the destination with a configured model, run
+   `portable_team open path/to/launch-desk.team.json`. To run from the
+   workspace, use the command below.
+3. Paste the review line at the prompt. A file or project mismatch stops
+   setup. For each required read, enter a tool name and a fixed excerpt
+   or choose `/http` for a live service. Inspect the exact scopes before
+   typing the project name to authorize them. Type the server name to
+   sign in through the system browser when prompted. Never paste account
+   credentials into the terminal.
+4. Ask the entrypoint a question or use `/flows`. For the two-member
+   example below, try `/run briefing {"topic":"seed-library"}`. Use
+   `/quit` to stop the host. Rerun the same command with the same review
+   line to resume.
+
+```sh
+./scripts/repo-cargo run --locked -p meerkat-connect --no-default-features \
+  --features meta-host --example portable_team -- open path/to/launch-desk.team.json
+```
+
+The launch command uses the local host. Forge may already be shut down.
+For a custom model configuration add `--meerkat-config PATH`. The default
+state directory is `$HOME/.local/state/meerkat/portable-teams/TEAM_SHA256`.
+Use a fresh private `--state-dir DIR` to run a separate copy. A changed
+team export has a different default directory. Keep the original file,
+review line, state and any `startup.json` together under your control.
+The operator checks an existing startup file against the prior deployment
+before using it. Restore missing or changed files. If setup stopped after
+saving the file but before selection, or multiple destinations exist under
+this project, the operator cannot infer the approved file. Check the entire
+file privately. Add `--destination-sha256 DIGEST` to `open` with the
+independently approved file digest to choose that destination explicitly.
+It can have existing accounts and grants. Stop the previous host before
+changing selections.
+
+Optional reads remain unavailable until configured and granted. If you add
+reads after launch, include each `--add-reads FILE --add-reads-sha256 PIN`
+pair in order on subsequent opens. After reviewing an interrupted
+addition, you can also supply `--apply-reads-at EPOCH` to `open` using
+the exact Meta epoch. See below for inspection and sign-out commands.
+
 ## Check a team without starting it
 
 From the repository root, run the following with the checked-in Launch
@@ -75,7 +120,7 @@ source_file=$sample/paired.snapshots.json
 run_launch_desk --check --destination "$source_file"
 ```
 
-To try your own local copies, let the operator prepare a new file in a
+To use your own sources, let the operator prepare a new file in a
 private directory. Skip this step to use the sample file.
 
 ```sh
@@ -84,16 +129,32 @@ run_launch_desk --check --draft-startup "$source_file"
 ```
 
 For each required read, check the member and resource. Give it a unique
-tool name and one line of text that member may read. For example, name
-the editor's calendar tool `release_calendar` and the researcher's channel
-tool `launch_history`. A blank line cancels. Review every assignment and
-type the project slug to save. The file contains the excerpts in clear text.
-They are static copies. Keep credentials out and assume the model can
-see the entire excerpt. Saving starts no model or team. To check a saved
-file again, run `run_launch_desk --check --destination "$source_file"`.
+tool name and one line of text or type `/http` for a live read. For example,
+use `release_calendar` for the editor and `launch_history` for the
+researcher. For a service, choose a hosted candidate or enter `url` and
+a canonical MCP endpoint. Check the [HTTP fields](#use-a-document-from-an-http-service)
+before continuing. A blank line cancels. Review every assignment and type
+the project slug to save. Excerpts are static copies in clear text.
+Keep credentials out. Saving this offline draft starts no model or team.
+Inspect the private file and repeat `run_launch_desk --check --destination "$source_file"`.
 
 Check both startup reads and the steps in `workflows.briefing`. Set `destination_pin` to the reviewed
-`destination_sha256`. With the model provider configured, start the host.
+`destination_sha256`. For a required live service, first sign in using
+the server name from the check report. Omit this step for local excerpts.
+Use the same state directory and reviewed inputs for sign-in and launch.
+
+```sh
+launch_desk_account() {
+  run_launch_desk --destination "$source_file" --destination-sha256 "$destination_pin" \
+    --state-dir "$HOME/.local/state/launch-desk" "$@"
+}
+launch_desk_account --startup-status release-documents
+launch_desk_account --startup-login release-documents
+```
+
+When the host is stopped, `launch_desk_account --startup-logout release-documents`
+signs out locally. Existing grants and provider permissions are unchanged.
+After sign-in, start the host with the model provider configured.
 
 ```sh
 run_launch_desk --destination "$source_file" --destination-sha256 "$destination_pin" \
@@ -359,13 +420,37 @@ unreachable. Copy the file outside the repository and review these fields.
 
 | Field | What to check |
 | --- | --- |
-| `member`, `operation`, `resource`, `purpose` | Match one `may_request` row exactly. Startup reads still require local excerpts. |
+| `member`, `operation`, `resource`, `purpose` | Match one `may_request` row in `http_reads` or one `needs` row in `startup_http_reads` exactly. |
 | `server`, `tool` | Give each server and published tool its own name. |
 | `url` | For a direct route, supply the canonical HTTPS endpoint without user information, query or fragment. HTTP is accepted only on loopback IP addresses. |
 | `hosted` | For a bundled route, choose the exact identity, strategy and library digest from `hosted-reads`. Supply exactly one of `hosted` and `url`. |
 | `account` | Use the provider's stable subject ID. Keep passwords and tokens out of this file. |
 | `raw_operation` | Review the actual server operation. It must be read-only and restrict the result to the declared resource for the reviewed arguments. |
 | `public_arguments` | Pin all arguments, or omit for `{}`. The member and its model can see them before a grant. Never include secrets, private data or account details. |
+
+A destination can mix excerpts and HTTP services. For example, keep only
+the researcher snapshot in the launch desk file and place this entry
+inside a top-level `startup_http_reads` array. Replace the sample service,
+account and operation after independent review.
+
+```json
+{
+  "member": "editor:main", "operation": "documents.read",
+  "resource": "release-calendar", "purpose": "check-dates",
+  "server": "release-documents", "tool": "release_calendar",
+  "url": "https://calendar.example.invalid/mcp",
+  "account": "verified-subject", "raw_operation": "read_document",
+  "public_arguments": {"document": "release-calendar"}
+}
+```
+
+A startup route authorizes this exact read throughout the deployment,
+without a later grant. It belongs in the base file only. The host checks
+the account and asks the server to list its tools before starting Meta.
+This makes no tool call. Members connect again when they first run.
+The ready message confirms roster readiness. Account access and service
+availability can change after the check. Treat an unavailable read as
+missing input. Use `http_reads` for access that needs a separate grant.
 
 Use up to 16 distinct keys of up to 64 ASCII characters. Start each
 with a letter and use letters, digits, underscores or hyphens. Values
@@ -619,8 +704,8 @@ profile and target directory.
 ./scripts/repo-cargo build --locked -p meerkat-connect --no-default-features \
   --features meta-host --example portable_team
 ./scripts/repo-cargo test --locked -p meerkat-connect --no-default-features \
-  --features meta-host --example portable_team http::tests::http_operator_processes \
-  -- --ignored --exact
+  --features meta-host --example portable_team http_operator_processes \
+  -- --ignored
 ```
 
 The scripted researcher lists candidates, reads a recipe by digest and
@@ -632,3 +717,21 @@ selectors. It checks cancellation, overwrite refusal, login,
 a separate grant, same-session rebuild, two reads across process restarts,
 refusal to retarget the issue, isolation after changing the account,
 revocation and local sign-out. No third-party provider is contacted.
+
+The startup test mixes a live MCP calendar with a local history excerpt,
+checks refusal before sign-in and after sign-out, runs both members and
+recovers the result after restart. For the full guided test, build the
+web assets first and make the installer Python and Chromium available
+as above. Run with the example executable beside the test harness.
+
+```sh
+PATH="$PWD/meta/installer/.venv/bin:$PATH" CONNECT_GUIDED_INTERVIEW=1 \
+  ./scripts/repo-cargo test --locked -p meerkat-connect --no-default-features \
+  --features meta-host --example portable_team startup_http_operator_processes \
+  -- --ignored --nocapture
+```
+
+This path transfers the browser selection and download to `open`. It also
+checks a changed team, mismatched project, cancelled setup and sign-in,
+and missing or changed destination files. The architect, model and
+external service are test fixtures.

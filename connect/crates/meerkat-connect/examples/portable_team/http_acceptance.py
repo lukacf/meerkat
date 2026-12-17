@@ -12,7 +12,7 @@ from urllib.parse import urlsplit
 from acceptance import ASK, CONFIG, HERE, HINT, MEMBER, PIN, TEAM, Provider, ask_for_configured_read
 
 
-def run(root, model, binary, endpoint, account, echo):
+def install_browser(root, endpoint):
     # The example launches the browser normally. Only this child sees
     # the test browser, which accepts the local fixture and its callback.
     peer = urlsplit(endpoint)
@@ -40,6 +40,10 @@ if callback.scheme != "http" or callback.hostname != "127.0.0.1" or not callback
 visit(callback)
 """)
     browser.chmod(0o700)
+
+
+def run(root, model, binary, endpoint, account, echo):
+    install_browser(root, endpoint)
     env = dict(HOME=str(root), PATH=str(root), XDG_CONFIG_HOME=str(root / "config"),
                OPENAI_API_KEY="fixture-only")
     config = root / "loopback.toml"

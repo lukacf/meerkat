@@ -403,7 +403,14 @@ session and any required grants.
 For an [HTTP destination](examples/portable_team/launch-brief.destination.json),
 pass `Some(resolver)` to `host_reads`. Use the same Core MCP resolver the
 operator uses for this project's realm. The local excerpt check only
-applies to snapshots. HTTP operations use the native MCP policy and grants.
+applies to snapshots. Both HTTP paths use native MCP policy. Optional
+reads require a Core grant. The destination's explicit `startup_http_reads`
+authorize required reads for the deployment without a separate grant.
+Check every `startup_servers()` account with Core's `HostAuthService`
+and call `verify_startup_http(resolver, &egress).await` on the destination
+before starting Meta. Supply the runtime's resolver and egress policy.
+The probe checks that each service lists the operation. It cannot ensure
+a future member connection or invocation succeeds.
 Keep `http_reads()` private to the host because its routes include account
 identity. Use `hosted_recipes()` and `prepared.optional_reads` for review.
 
@@ -516,7 +523,10 @@ instructions in the same conversation.
 
 #### Let a team request a reviewed HTTP read
 
-A Rust host can bind a `may_request` row to a dedicated HTTP MCP server.
+A Rust host can bind a `may_request` row to a dedicated HTTP MCP server
+using `with_http_read`. For a `needs` row, use `with_startup_http_read`
+only after independently authorizing that binding and checking readiness.
+Neither API can consume the other kind of declaration.
 The [operator example](examples/portable_team/README.md#use-a-document-from-an-http-service)
 can load a reviewed HTTP destination and handle sign-in. The
 [HTTP integration test](tests/portable_http.rs) shows the

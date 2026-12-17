@@ -90,6 +90,53 @@ impl<'a> Accounts<'a> {
     }
 
     pub async fn command(&self, server: &Id, action: AccountAction) -> &'static str {
+        self.try_command(server, action)
+            .await
+            .unwrap_or_else(|message| message)
+    }
+
+    pub async fn verify_startup(&self, guided: bool) -> Result<()> {
+        for server in self.sources.startup_servers() {
+            let target = self.sources.http_reads()[server].read.identity();
+            let phase = self
+                .auth
+                .mcp_status(target)
+                .await
+                .map_err(|_| "Account status unavailable.")?
+                .phase;
+            if phase == HostMcpAuthPhase::Authorized {
+                continue;
+            }
+            if guided
+                && matches!(
+                    phase,
+                    HostMcpAuthPhase::AuthorizationRequired | HostMcpAuthPhase::ReauthRequired
+                )
+            {
+                let answer = super::draft::ask(
+                    &mut std::io::stdin().lock(),
+                    &format!("Type {server} to sign in using your browser"),
+                )?;
+                if answer != server.as_str() {
+                    return Err("Sign-in cancelled.".into());
+                }
+                self.try_command(server, AccountAction::Login).await?;
+            } else {
+                return Err(format!("Required account unavailable. Check --startup-status {server} or use --startup-login {server} before launch.").into());
+            }
+        }
+        let resolver = Arc::new(self.auth.mcp_oauth_authority()?);
+        self.sources
+            .verify_startup_http(resolver, &meerkat_mcp::HttpEgressProfile::trusted_host())
+            .await?;
+        Ok(())
+    }
+
+    pub async fn try_command(
+        &self,
+        server: &Id,
+        action: AccountAction,
+    ) -> std::result::Result<&'static str, &'static str> {
         let guard = self.confinement.launch_guard();
         self.account(server, action, move |url| {
             meerkat::open_system_browser_guarded(&url, guard.as_deref())
@@ -102,42 +149,48 @@ impl<'a> Accounts<'a> {
         server: &Id,
         action: AccountAction,
         open: impl FnOnce(String) -> std::io::Result<()> + Send + 'static,
-    ) -> &'static str {
+    ) -> std::result::Result<&'static str, &'static str> {
         let Some(binding) = self.sources.http_reads().get(server) else {
-            return "Unknown HTTP route.";
+            return Err("Unknown HTTP route.");
         };
         let target = binding.read.identity();
         if action == AccountAction::Logout {
             return if self.auth.mcp_logout(target).await.is_ok() {
-                "Signed out locally. Member grants and provider permissions are unchanged."
+                Ok("Signed out locally. Member grants and provider permissions are unchanged.")
             } else {
-                "Sign-out unconfirmed. Check /account before retrying."
+                Err("Sign-out unconfirmed. Check account status before retrying.")
             };
         }
         let Ok(status) = self.auth.mcp_status(target).await else {
-            return "Account status unavailable.";
+            return Err("Account status unavailable.");
         };
-        const SIGNED_IN: &str = "Account authorized. Check member grants separately with /reads.";
+        let signed_in = if self.sources.startup_servers().contains(server) {
+            "Account authorized. Startup still checks the required operation."
+        } else {
+            "Account authorized. Check member grants separately with /reads."
+        };
         match status.phase {
-            HostMcpAuthPhase::Authorized => return SIGNED_IN,
+            HostMcpAuthPhase::Authorized => return Ok(signed_in),
             HostMcpAuthPhase::AuthorizationRequired if action == AccountAction::Status => {
-                return "Account sign-in required.";
+                return Ok("Account sign-in required.");
             }
             HostMcpAuthPhase::ReauthRequired if action == AccountAction::Status => {
-                return "Account needs a new sign-in.";
+                return Ok("Account needs a new sign-in.");
             }
             _ => (),
         }
         let pending = match self.auth.mcp_begin_loopback_login(target, None).await {
             Ok(McpOAuthLoopbackBegin::Started(pending)) => pending,
-            Ok(McpOAuthLoopbackBegin::Joined(_)) => return "Sign-in already in progress.",
+            Ok(McpOAuthLoopbackBegin::Joined(_)) => return Err("Sign-in already in progress."),
             Err(_) => {
-                return "Could not start sign-in. Verify the destination and account settings.";
+                return Err(
+                    "Could not start sign-in. Verify the destination and account settings.",
+                );
             }
         };
         if pending.launch_browser(open).await == McpOAuthBrowserLaunch::Failed {
             let _ = pending.close().await;
-            return "Could not confirm browser launch. Check /account before retrying.";
+            return Err("Could not confirm browser launch. Check account status before retrying.");
         }
         if pending.complete(Duration::from_secs(180)).await.is_ok()
             && self
@@ -146,9 +199,9 @@ impl<'a> Accounts<'a> {
                 .await
                 .is_ok_and(|s| s.phase == HostMcpAuthPhase::Authorized)
         {
-            SIGNED_IN
+            Ok(signed_in)
         } else {
-            "Sign-in unconfirmed. Check /account before retrying."
+            Err("Sign-in unconfirmed. Check account status before retrying.")
         }
     }
 }
@@ -309,7 +362,8 @@ mod tests {
             .account(&server, AccountAction::Login, move |url| {
                 handle.block_on(follow_authorize_url(&url))
             })
-            .await;
+            .await
+            .unwrap();
         assert!(status.starts_with("Account authorized."), "{status}");
         let paths = peer.request_paths();
         drop(first);
@@ -327,6 +381,18 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore = "Run after building the portable_team example. Requires Python 3 and Linux."]
     async fn http_operator_processes() {
+        operator_processes("http_acceptance.py", 2).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "Run after building the portable_team example. Requires Python 3 and Linux."]
+    async fn startup_http_operator_processes() {
+        operator_processes("startup_acceptance.py", 1).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn operator_processes(script: &str, logins: usize) {
         let peer = McpOAuthFixture::spawn().await.unwrap();
         let binary = std::env::current_exe()
             .unwrap()
@@ -337,7 +403,7 @@ mod tests {
         );
         let output = std::process::Command::new("python3")
             .arg("-B")
-            .arg("examples/portable_team/http_acceptance.py")
+            .arg(std::path::Path::new("examples/portable_team").join(script))
             .arg(binary)
             .arg(peer.mcp_url())
             .arg(SUBJECT)
@@ -353,12 +419,18 @@ mod tests {
             assert!(!log.contains(marker));
         }
         assert!(output.status.success(), "{log}");
+        if script == "startup_acceptance.py"
+            && std::env::var("CONNECT_GUIDED_INTERVIEW").as_deref() == Ok("1")
+        {
+            assert!(log.contains("Guide saved the accepted plan."));
+            eprintln!("Verified the downloaded Forge interview through the live read and restart.");
+        }
         assert_eq!(
             peer.request_paths()
                 .iter()
                 .filter(|p| p.as_str() == "/authorize")
                 .count(),
-            2
+            logins
         );
     }
 }

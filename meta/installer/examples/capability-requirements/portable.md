@@ -2,7 +2,11 @@
 
 To try a team without writing a host, follow the
 [local Meta example](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md).
-It accepts the exact Forge download and a separate local snapshot file.
+On the destination, run `portable_team open FILE` with the reviewed JSON
+download and paste **Project and SHA-256** from the Forge review. The
+[local example host](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#open-a-team-from-forge)
+can use a fixed excerpt or a reviewed HTTP MCP service for each required
+read. Sign in only on the destination. The host can run after Forge exits.
 
 From `meta/installer`, use Forge’s Python environment to compile the [example
 Blueprint](blueprint.json) into a single UTF-8 file.

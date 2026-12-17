@@ -265,6 +265,7 @@ const pendingPreview = portable_team => jsonResponse({ files: [], valid: true, p
   portable_team_sha256: reviewedDigest,
   package_availability: { available: false, reason: 'This host cannot resolve the declared operations.' } });
 const showsExport = document => !!document.querySelector('[aria-label="Portable team definition"]');
+const handoff = document => document.querySelector('.portable-team-handoff input');
 
 test('Advanced saves the exact reviewed definition without offering installation or fetching a package', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
@@ -283,12 +284,22 @@ test('Advanced saves the exact reviewed definition without offering installation
     assert.match(preview.textContent, /Prepare the destination host/);
     assert.match(preview.textContent, /Configure every startup read before launch/);
     assert.match(preview.textContent, /--check --draft-startup NEW_FILE/);
+    assert.match(preview.textContent, /type \/http to choose a live service/);
+    assert.match(preview.textContent, /--startup-login SERVER/);
+    assert.match(preview.textContent, /Fixed excerpts never refresh/);
     const reads = preview.querySelector('[aria-label="Requested reads"]');
     assert.match(reads.textContent, /Required at startup.*planner:main needs to read launch-channel.*messages\.history/);
     assert.doesNotMatch(reads.textContent, /may ask to read/);
     assert.doesNotMatch(preview.textContent, /\/prepare-read/);
     assert.doesNotMatch(preview.textContent, /asks for an optional read/);
     assert.equal(preview.querySelector('.portable-team-pin').textContent, reviewedDigest);
+    assert.match(preview.textContent, /portable_team open FILE/);
+    const field = handoff(preview);
+    assert.equal(field.readOnly, true);
+    assert.equal(field.value, `owned-export-draft ${reviewedDigest}`);
+    field.click();
+    assert.equal(field.value.slice(field.selectionStart, field.selectionEnd), field.value);
+    assert.deepEqual(state.downloads, []);
     assert.doesNotMatch(preview.textContent, /Validated|install\.sh/);
     assert.equal(preview.querySelector('pre').textContent, reviewedTeam);
     assert.equal(button(document, 'Download deployment').disabled, true);
@@ -354,6 +365,7 @@ test('Fixed teams without service requests retain both reviewed JSON and their o
     const preview = document.querySelector('[aria-label="Portable team definition"]');
     assert.match(preview.textContent, /A person must review/);
     assert.equal(preview.querySelector('.portable-team-pin').textContent, reviewedDigest);
+    assert.equal(handoff(preview).value, `owned-export-draft ${reviewedDigest}`);
     assert.match(document.querySelector('.file-browser').textContent, /Install the team/);
     await click(document, 'Save team JSON');
     const bytes = Buffer.from(await state.blobs.get(state.downloads[0].href).arrayBuffer());
@@ -368,6 +380,7 @@ test('Fixed teams without service requests retain both reviewed JSON and their o
       state.validationReply(() => ready(digest));
       await click(document, 'Review package');
       assert.equal(showsExport(document), false);
+      assert.equal(Boolean(handoff(document)), false);
       assert.equal(button(document, 'Download deployment').disabled, false);
     }
   });
@@ -382,20 +395,25 @@ test('Advanced rejects stale team previews after edits, retry or replacement by 
     assert.ok(showsExport(document));
     await newIdenticalOwner(document);
     assert.equal(showsExport(document), false);
+    assert.equal(Boolean(handoff(document)), false);
     await click(document, 'Review package');
     assert.ok(showsExport(document));
     const waiting = deferred();
     state.validationReply(() => waiting.promise);
     await click(document, 'Review package');
     assert.equal(showsExport(document), false);
+    assert.equal(Boolean(handoff(document)), false);
     await newIdenticalOwner(document);
     await finish(waiting, pendingPreview(reviewedTeam));
     assert.equal(showsExport(document), false);
+    assert.equal(Boolean(handoff(document)), false);
     state.validationReply(() => pendingPreview(reviewedTeam));
     await click(document, 'Review package');
     assert.ok(showsExport(document));
+    assert.equal(handoff(document).value, `owned-export-draft ${reviewedDigest}`);
     await act(async () => { document.querySelector('button[aria-label="Linux machine"]').click(); await settle(); });
     assert.equal(showsExport(document), false);
+    assert.equal(Boolean(handoff(document)), false);
     assert.equal(button(document, 'Download deployment').disabled, true);
     for (const invalid of [undefined, '  ', { stale: true }]) {
       state.validationReply(() => pendingPreview(invalid));

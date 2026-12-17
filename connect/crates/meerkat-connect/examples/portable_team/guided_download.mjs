@@ -1,7 +1,7 @@
 // Run from guided_download.py. Use the same Playwright install as forge_download.mjs.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 
@@ -55,6 +55,10 @@ try {
   const reads = await review.getByLabel('Requested reads').innerText();
   assert.ok(reads.includes('research:main needs to read launch-channel'));
   assert.ok(reads.includes('editor:main needs to read release-calendar'));
+  await review.getByText('Prepare the destination host', { exact: true }).click();
+  const instructions = await review.innerText();
+  assert.ok(instructions.includes('--check --draft-startup NEW_FILE'));
+  assert.ok(instructions.includes('/http') && instructions.includes('--startup-login SERVER'));
   const sharing = await review.getByLabel('Workflow data sharing').innerText();
   assert.ok(sharing.includes('research:main shares the full output of step research with editor:main.'));
   assert.ok(sharing.includes('editor:main receives all run inputs.'));
@@ -68,6 +72,12 @@ try {
   const bytes = await readFile(file);
   assert.equal(await review.locator('pre').textContent(), bytes.toString('utf8'));
   assert.ok((await review.innerText()).includes(createHash('sha256').update(bytes).digest('hex')));
+  const handoff = review.getByRole('textbox', { name: 'Project and SHA-256', exact: true });
+  await handoff.click();
+  const line = await handoff.evaluate(field => field.value.slice(field.selectionStart, field.selectionEnd));
+  assert.equal(line, 'launch-desk ' + createHash('sha256').update(bytes).digest('hex'));
+  // Simulate the operator transferring the reviewed line separately from the download.
+  await writeFile(join(output, 'review.txt'), line, { flag: 'wx' });
   assert.deepEqual(downloads, ['launch-desk.team.json']);
   assert.deepEqual(actions.map(path => path.split('/').at(-1)), ['start', 'respond', 'respond', 'apply', 'import', 'validate']);
   assert.deepEqual(errors, []);

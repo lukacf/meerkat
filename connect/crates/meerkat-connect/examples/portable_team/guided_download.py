@@ -113,20 +113,25 @@ async def exercise(root, node):
     print("Guide saved the accepted plan. The browser download matches the reviewed Connect fixture.")
 
 
+def interview(root):
+    node = shutil.which("node")
+    if not node:
+        raise SystemExit("Node is required")
+    env = dict(HOME=str(root), META_FORGE_HOME=str(root / "forge"), PATH=os.defpath)
+    if os.getenv("CHROME_EXECUTABLE"):
+        env["CHROME_EXECUTABLE"] = os.environ["CHROME_EXECUTABLE"]
+    with patch.dict(os.environ, env, clear=True):
+        asyncio.run(exercise(root, node))
+    return root / "launch-desk.team.json"
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run without -O so the acceptance checks execute.")
     if len(sys.argv) > 2:
         raise SystemExit("Usage: guided_download.py [PATH_TO_PORTABLE_TEAM]")
-    node = shutil.which("node")
-    if not node:
-        raise SystemExit("Node is required")
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
-        env = dict(HOME=str(root), META_FORGE_HOME=str(root / "forge"), PATH=os.defpath)
-        if os.getenv("CHROME_EXECUTABLE"):
-            env["CHROME_EXECUTABLE"] = os.environ["CHROME_EXECUTABLE"]
-        with patch.dict(os.environ, env, clear=True):
-            asyncio.run(exercise(root, node))
+        interview(root)
         if len(sys.argv) == 2:
             launch_download(Path(sys.argv[1]).resolve(), root, operator_environment(root), guided=True)

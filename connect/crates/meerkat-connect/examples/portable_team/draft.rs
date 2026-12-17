@@ -7,7 +7,7 @@ use meerkat_connect::{
     embedded::UnconfiguredRead, fixed_http_read::PublicReadArguments, hosted_read,
     hosted_read::HostedSuggestions,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{
     io::{self, BufRead, Write},
     path::Path,
@@ -15,7 +15,7 @@ use std::{
 
 // Read whole lines only. A disconnect half way through a confirmation must
 // never publish a file. Keep prompts separate from the JSON report on stdout.
-fn ask(input: &mut impl BufRead, label: &str) -> Result<String> {
+pub(super) fn ask(input: &mut impl BufRead, label: &str) -> Result<String> {
     eprint!("{label} > ");
     io::stderr().flush()?;
     let line = read_line(input)?.ok_or("draft cancelled")?;
@@ -47,6 +47,52 @@ enum Source {
     Hosted(hosted_read::HostedReadPin),
 }
 
+fn choose_source(input: &mut impl BufRead, allow_text: bool) -> Result<Source> {
+    let pins = hosted_read::candidates()?;
+    for (i, pin) in pins.iter().enumerate() {
+        eprintln!(
+            "{}. {}/{} {} ({})  {}  SHA-256 {}",
+            i + 1,
+            pin.identity.publisher,
+            pin.identity.name,
+            pin.identity.version,
+            pin.strategy,
+            pin.resolve()?,
+            pin.library_digest.as_str()
+        );
+    }
+    let label = if allow_text {
+        "Hosted candidate number, url for a direct route, or text for a local excerpt"
+    } else {
+        "Hosted candidate number or url for a direct route"
+    };
+    Ok(match ask(input, label)?.as_str() {
+        "text" if allow_text => Source::Text,
+        "url" => Source::Url,
+        number => Source::Hosted(select(&pins, number)?.clone()),
+    })
+}
+
+fn http_route(input: &mut impl BufRead, source: Source, mut row: Value) -> Result<Value> {
+    match source {
+        Source::Url => row["url"] = json!(ask(input, "Canonical MCP URL without secrets")?),
+        Source::Hosted(pin) => row["hosted"] = json!(pin),
+        Source::Text => return Err("expected an HTTP route".into()),
+    }
+    row["tool"] = json!(ask(input, "Published tool name")?);
+    eprintln!("Verify the service and the operation's read-only scope independently.");
+    row["server"] = json!(ask(input, "Distinct MCP server name")?);
+    row["raw_operation"] = json!(ask(input, "Reviewed read-only operation on the server")?);
+    let args: PublicReadArguments = serde_json::from_str(&ask(
+        input,
+        "Exact public arguments visible before approval (JSON object, {} for none)",
+    )?)
+    .map_err(|_| "invalid public read arguments")?;
+    row["public_arguments"] = json!(args);
+    row["account"] = json!(ask(input, "Verified account subject ID only")?);
+    Ok(row)
+}
+
 pub(super) fn startup(team: &super::PortableTeam, input: &mut impl BufRead) -> Result<Vec<u8>> {
     let project = team.definition.id.as_str();
     let mut required = team
@@ -57,10 +103,13 @@ pub(super) fn startup(team: &super::PortableTeam, input: &mut impl BufRead) -> R
     if required.peek().is_none() {
         return Err("this team has no required startup reads".into());
     }
-    eprintln!("Prepare local startup excerpts for {project}. A blank line cancels.");
-    eprintln!("Each member can read its assigned excerpt at startup without a separate grant.");
-    eprintln!("These are static copies. No live service is connected. Never enter credentials.");
+    eprintln!(
+        "Prepare startup reads for {project}. A blank line cancels. Never enter credentials."
+    );
+    eprintln!("Each member can read its assigned data at startup without a separate grant.");
+    eprintln!("Use a local tool name for a static excerpt or /http to authorize a live read.");
     let mut snapshots = Vec::new();
+    let mut routes = Vec::new();
     for scope in required {
         let member = scope.member;
         let operation = &scope.access.operation;
@@ -69,8 +118,17 @@ pub(super) fn startup(team: &super::PortableTeam, input: &mut impl BufRead) -> R
         eprintln!("{member} requires {operation} on {resource} for {purpose} at startup.");
         let tool = ask(
             input,
-            "Unique tool name (1 to 64 ASCII letters, digits, _ or -)",
+            "Unique tool name (1 to 64 ASCII letters, digits, _ or -) or /http",
         )?;
+        if tool == "/http" {
+            eprintln!(
+                "When used, this binding authorizes a live read at startup without a separate grant."
+            );
+            let source = choose_source(input, false)?;
+            let row = json!({"member": member, "operation": operation, "resource": resource, "purpose": purpose});
+            routes.push(http_route(input, source, row)?);
+            continue;
+        }
         let text = ask(input, "One line of local text this member may read")?;
         snapshots.push(json!({
             "member": member, "operation": operation, "resource": resource, "purpose": purpose,
@@ -78,7 +136,14 @@ pub(super) fn startup(team: &super::PortableTeam, input: &mut impl BufRead) -> R
             "description": format!("Read the saved local excerpt for {operation} on {resource} for {purpose}. It does not refresh automatically."),
         }));
     }
-    document_bytes(&json!({"project": project, "snapshots": snapshots}))
+    let mut file = json!({"project": project});
+    if !snapshots.is_empty() {
+        file["snapshots"] = Value::Array(snapshots);
+    }
+    if !routes.is_empty() {
+        file["startup_http_reads"] = Value::Array(routes);
+    }
+    document_bytes(&file)
 }
 
 pub(super) fn collect(
@@ -122,57 +187,21 @@ pub(super) fn collect(
         (scope, Source::Hosted(choice.pin.clone()))
     } else {
         let scope = select(missing, &answer)?;
-        let pins = hosted_read::candidates()?;
-        for (i, pin) in pins.iter().enumerate() {
-            eprintln!(
-                "{}. {}/{} {} ({})  {}  SHA-256 {}",
-                i + 1,
-                pin.identity.publisher,
-                pin.identity.name,
-                pin.identity.version,
-                pin.strategy,
-                pin.resolve()?,
-                pin.library_digest.as_str()
-            );
-        }
-        let kind = ask(
-            input,
-            "Hosted candidate number, url for a direct route, or text for a local excerpt",
-        )?;
-        let source = match kind.as_str() {
-            "text" => Source::Text,
-            "url" => Source::Url,
-            number => Source::Hosted(select(&pins, number)?.clone()),
-        };
-        (scope, source)
+        (scope, choose_source(input, true)?)
     };
     let mut row = json!({
         "member":scope.identity,"operation":scope.operation,
         "resource":scope.resource,"purpose":scope.purpose,
     });
-    match &source {
-        Source::Text => (),
-        Source::Url => row["url"] = json!(ask(input, "Canonical MCP URL without secrets")?),
-        Source::Hosted(pin) => row["hosted"] = json!(pin),
-    }
-    row["tool"] = json!(ask(input, "Published tool name")?);
     let document = if matches!(source, Source::Text) {
+        row["tool"] = json!(ask(input, "Published tool name")?);
         row["operator_reviewed"] = json!(true);
         row["description"] = json!(ask(input, "Tool description for the member")?);
         row["data"] =
             json!({"text":ask(input, "One line of text the member may read after approval")?});
         json!({"project":project,"snapshots":[row]})
     } else {
-        eprintln!("Verify the service and the operation's read-only scope independently.");
-        row["server"] = json!(ask(input, "Distinct MCP server name")?);
-        row["raw_operation"] = json!(ask(input, "Reviewed read-only operation on the server")?);
-        let args: PublicReadArguments = serde_json::from_str(&ask(
-            input,
-            "Exact public arguments visible before approval (JSON object, {} for none)",
-        )?)
-        .map_err(|_| "invalid public read arguments")?;
-        row["public_arguments"] = json!(args);
-        row["account"] = json!(ask(input, "Verified account subject ID only")?);
+        let row = http_route(input, source, row)?;
         json!({"project":project,"http_reads":[row]})
     };
     document_bytes(&document)
@@ -186,35 +215,60 @@ fn document_bytes(document: &serde_json::Value) -> Result<Vec<u8>> {
 
 // The caller has already checked these exact bytes against the team's catalog.
 pub(super) fn save_startup(path: &Path, bytes: &[u8], input: &mut impl BufRead) -> Result<()> {
+    startup_review(path, bytes, input, false)
+}
+
+pub(super) fn save_and_use(path: &Path, bytes: &[u8], input: &mut impl BufRead) -> Result<()> {
+    startup_review(path, bytes, input, true)
+}
+
+fn startup_review(path: &Path, bytes: &[u8], input: &mut impl BufRead, launch: bool) -> Result<()> {
     let file: serde_json::Value = serde_json::from_slice(bytes)?;
     let project = file["project"].as_str().ok_or("missing project in draft")?;
-    let rows = file["snapshots"]
-        .as_array()
-        .ok_or("missing startup excerpts")?;
-    if file.as_object().is_none_or(|doc| doc.len() != 2)
-        || rows.is_empty()
-        || rows.iter().any(|row| row["operator_reviewed"] != false)
+    let rows = |key: &str| match file.get(key) {
+        None => Ok(&[][..]),
+        Some(Value::Array(rows)) => Ok(rows.as_slice()),
+        Some(_) => Err("expected an array of startup reads"),
+    };
+    let snapshots = rows("snapshots")?;
+    let routes = rows("startup_http_reads")?;
+    if file.as_object().is_none_or(|doc| {
+        doc.keys()
+            .any(|key| !matches!(key.as_str(), "project" | "snapshots" | "startup_http_reads"))
+    }) || (snapshots.is_empty() && routes.is_empty())
+        || snapshots
+            .iter()
+            .any(|row| row["operator_reviewed"] != false)
     {
-        return Err("expected only required startup excerpts".into());
+        return Err("expected only required startup reads".into());
     }
     eprintln!("Review all startup reads for {project} before saving to {path:?}.");
-    for row in rows {
+    for row in snapshots {
         eprintln!(
-            "  {} requires {} on {} for {} using tool {}",
+            "  Local excerpt   {} requires {} on {} for {} using tool {}",
             row["member"], row["operation"], row["resource"], row["purpose"], row["tool"]
         );
     }
-    eprintln!(
-        "The file includes private excerpt text. Each listed read is available at startup without a separate grant."
-    );
-    confirm_and_save(
-        path,
-        bytes,
-        input,
-        "Type the exact project slug to save without starting the team",
-        project,
-    )?;
-    eprintln!("Saved the startup excerpts. Keep this file private. No team started.");
+    if !snapshots.is_empty() {
+        eprintln!(
+            "The file includes private excerpt text available at startup without a separate grant."
+        );
+    }
+    for row in routes {
+        eprintln!(
+            "When used, this binding authorizes a live read at startup without a separate grant."
+        );
+        review_row(row)?;
+    }
+    let prompt = if launch {
+        "Type the exact project slug to authorize these startup reads, save privately and start setup"
+    } else {
+        "Type the exact project slug to save without starting the team"
+    };
+    confirm_and_save(path, bytes, input, prompt, project)?;
+    if !launch {
+        eprintln!("Saved the startup reads. Keep this file private. No team started.");
+    }
     Ok(())
 }
 
@@ -231,6 +285,20 @@ pub(super) fn save(path: &Path, bytes: &[u8], input: &mut impl BufRead) -> Resul
         "Review this addition for {} before saving to {path:?}.",
         file["project"]
     );
+    review_row(row)?;
+    let tool = row["tool"].as_str().ok_or("missing tool in draft")?;
+    confirm_and_save(
+        path,
+        bytes,
+        input,
+        "Type the published tool name to save without activating",
+        tool,
+    )?;
+    eprintln!("Saved one draft. Review the file before using --add-reads. No grant issued.");
+    Ok(())
+}
+
+fn review_row(row: &Value) -> Result<()> {
     for field in [
         "member",
         "operation",
@@ -253,15 +321,6 @@ pub(super) fn save(path: &Path, bytes: &[u8], input: &mut impl BufRead) -> Resul
     } else if row.get("url").is_some() {
         eprintln!("  Uses the direct URL you entered.");
     }
-    let tool = row["tool"].as_str().ok_or("missing tool in draft")?;
-    confirm_and_save(
-        path,
-        bytes,
-        input,
-        "Type the published tool name to save without activating",
-        tool,
-    )?;
-    eprintln!("Saved one draft. Review the file before using --add-reads. No grant issued.");
     Ok(())
 }
 
@@ -298,6 +357,7 @@ mod tests {
         let bytes = startup(&team, &mut input).unwrap();
         assert_eq!(input, b"next\n");
         let file: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(file.get("startup_http_reads").is_none());
         let rows = file["snapshots"].as_array().unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(file["project"], "launch-brief");
@@ -316,6 +376,94 @@ mod tests {
                 records.snapshots().contains(&scope),
                 !scope.operator_reviewed
             );
+        }
+    }
+
+    #[test]
+    fn startup_can_mix_a_direct_http_read_with_a_local_excerpt() {
+        let team = PortableTeam::parse(
+            "launch-desk",
+            include_bytes!("../../tests/fixtures/portable/paired.json"),
+        )
+        .unwrap();
+        let mut input = concat!(
+            "/http\nurl\nhttps://calendar.example.invalid/mcp\n",
+            "release_calendar\ncalendar\nget_date\n{\"event\":42}\nverified-subject\n",
+            "launch_history\nThursday\nlaunch-desk\n"
+        )
+        .as_bytes();
+        let bytes = startup(&team, &mut input).unwrap();
+        let file: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            file["startup_http_reads"],
+            json!([{
+                "member":"editor:main","operation":"documents.read","resource":"release-calendar",
+                "purpose":"check-dates","url":"https://calendar.example.invalid/mcp",
+                "tool":"release_calendar","server":"calendar","raw_operation":"get_date",
+                "public_arguments":{"event":42},"account":"verified-subject"
+            }])
+        );
+        assert!(file.get("http_reads").is_none());
+        assert_eq!(file["snapshots"][0]["member"], "research:main");
+        assert_eq!(file["snapshots"][0]["data"], json!({"text":"Thursday"}));
+        let records = catalog(&team, Some(&bytes)).unwrap();
+        assert_eq!(records.http_reads().len(), 1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mixed.json");
+        assert!(save_startup(&path, &bytes, &mut "release_calendar\n".as_bytes()).is_err());
+        assert!(!path.exists());
+        save_startup(&path, &bytes, &mut input).unwrap();
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn startup_and_optional_interviews_use_the_same_hosted_route_fields() {
+        let team = PortableTeam::parse("launch-brief", MIXED).unwrap();
+        let answers = "1\nlaunch_history\nhistory\nread_history\n{}\nverified-subject\n";
+        let bytes = startup(&team, &mut format!("/http\n{answers}").as_bytes()).unwrap();
+        let file: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(file.get("snapshots").is_none() && file.get("http_reads").is_none());
+        let row = &file["startup_http_reads"][0];
+        assert_eq!(row["hosted"], json!(hosted_read::candidates().unwrap()[0]));
+        assert!(row.get("url").is_none());
+        assert_eq!(
+            catalog(&team, Some(&bytes)).unwrap().hosted_recipes().len(),
+            1
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosted.json");
+        save_startup(&path, &bytes, &mut "launch-brief\n".as_bytes()).unwrap();
+        assert_eq!(fs::read(path).unwrap(), bytes);
+
+        let missing = UnconfiguredRead {
+            identity: Id::new("researcher:main").unwrap(),
+            operation: Id::new("messages.history").unwrap(),
+            resource: Id::new("launch-channel").unwrap(),
+            purpose: Id::new("weekly-summary").unwrap(),
+        };
+        let optional = collect(
+            "launch-brief",
+            &[missing],
+            &Default::default(),
+            &mut format!("1\n{answers}").as_bytes(),
+        )
+        .unwrap();
+        let file: Value = serde_json::from_slice(&optional).unwrap();
+        assert_eq!(&file["http_reads"][0], row);
+        assert!(file.get("startup_http_reads").is_none());
+    }
+
+    #[test]
+    fn startup_http_requires_a_route_and_complete_valid_public_arguments() {
+        let team = PortableTeam::parse("launch-brief", MIXED).unwrap();
+        for answers in [
+            "/http\n\n",
+            "/http\ntext\n",
+            "/http\nurl\n\n",
+            "/http\n1\ntool\nserver\nread\n{\"id\":1,\"id\":2}\nsubject\n",
+            "/http\n1\ntool\nserver\nread\n{}\nsubject",
+        ] {
+            assert!(startup(&team, &mut answers.as_bytes()).is_err());
         }
     }
 

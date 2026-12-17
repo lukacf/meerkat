@@ -108,6 +108,8 @@ function WorkflowSharing({ plan }) {
 }
 
 export function PortableTeamReview({ plan, validation, children }) {
+  const project = React.useMemo(() => JSON.parse(validation.portable_team).requirements.project,
+    [validation.portable_team]);
   const requirements = Object.values(plan.requirements || {});
   const needs = requirements.some(row => row.needs?.length);
   const optional = requirements.some(row => row.may_request?.length);
@@ -126,9 +128,11 @@ export function PortableTeamReview({ plan, validation, children }) {
           {needs && (
             <p>Configure every startup read before launch. Check exactly what each member can read.
               These tools are available from the first turn without a separate operator grant.
-              To try local copies in the Connect example host, use <code>--check --draft-startup NEW_FILE</code>.
-              It asks for one excerpt per required read. The copies do not
-              refresh from a live service. The model can see each excerpt its member reads.</p>
+              In the Connect example host, run <code>--check --draft-startup NEW_FILE</code>.
+              For each read, enter a tool name and a fixed excerpt, or type <code>/http</code> to
+              choose a live service. Review the destination file and sign in on that host with
+              <code> --startup-login SERVER</code> for each live service. The model can see the
+              data its member reads. Fixed excerpts never refresh.</p>
           )}
           {optional && (
             <>
@@ -151,6 +155,13 @@ export function PortableTeamReview({ plan, validation, children }) {
       <p>A person must review the complete file before deployment. Keep this SHA-256 separately to verify the file on the host.</p>
       <code className="portable-team-pin">{validation.portable_team_sha256}</code>
       {children}
+      <p>On a trusted destination with the Connect example installed, run <code>portable_team open FILE</code> using
+        the saved JSON file. After reviewing the file, copy the line below into the operator prompt.</p>
+      <label className="portable-team-handoff">
+        Project and SHA-256
+        <input type="text" readOnly spellCheck={false} value={`${project} ${validation.portable_team_sha256}`}
+          onFocus={event => event.currentTarget.select()} onClick={event => event.currentTarget.select()} />
+      </label>
     </section>
   );
 }

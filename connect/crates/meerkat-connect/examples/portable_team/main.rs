@@ -2,6 +2,7 @@
 //! destination files. Never expose this stream to an agent or the network.
 mod draft;
 mod http;
+mod open;
 mod operator;
 mod reload;
 mod stdio;
@@ -33,7 +34,7 @@ struct Options {
     /// SHA-256 from the operator's independent review of the entire team.
     #[arg(long)]
     approved_sha256: String,
-    /// Reviewed destination file with local excerpts and optional HTTP reads.
+    /// Reviewed destination file with local excerpts and scoped HTTP reads.
     #[arg(long, visible_alias = "snapshots")]
     destination: Option<PathBuf>,
     /// Required with --destination at startup. Use the digest reviewed with --check.
@@ -51,13 +52,15 @@ struct Options {
     /// Trusted destination model settings, loaded by the Meta gateway parser.
     #[arg(long)]
     meerkat_config: Option<PathBuf>,
+    #[command(flatten)]
+    startup: StartupAccount,
     /// Print the startup reads and optional grant targets as JSON without starting Meta.
     #[arg(long, conflicts_with = "state_dir")]
     check: bool,
     /// Guide a trusted operator through creating one missing optional read in a new file.
     #[arg(long, requires = "check", conflicts_with_all = ["state_dir", "interactive"], value_name = "NEW_FILE")]
     draft_read: Option<PathBuf>,
-    /// Prepare the required local excerpts in a new file without starting the team.
+    /// Prepare required excerpts or live HTTP reads in a new file without starting the team.
     #[arg(long, requires = "check", conflicts_with_all = ["state_dir", "interactive", "destination", "add_reads", "draft_read"], value_name = "NEW_FILE")]
     draft_startup: Option<PathBuf>,
     /// Offer local operator commands instead of raw Meta JSON-RPC.
@@ -66,6 +69,39 @@ struct Options {
     /// Private directory reserved for this host, outside the Forge export.
     #[arg(long, required_unless_present = "check")]
     state_dir: Option<PathBuf>,
+}
+
+#[derive(clap::Args, Default)]
+#[group(id = "startup_account", multiple = false, conflicts_with_all = ["interactive","check","apply_reads_at"], requires = "destination_sha256")]
+struct StartupAccount {
+    /// Show the Core account status for a required HTTP read and exit.
+    #[arg(long, value_name = "SERVER")]
+    startup_status: Option<String>,
+    /// Sign in to a required HTTP server in the system browser and exit.
+    #[arg(long, value_name = "SERVER")]
+    startup_login: Option<String>,
+    /// Sign out locally from a required HTTP server and exit.
+    #[arg(long, value_name = "SERVER")]
+    startup_logout: Option<String>,
+}
+
+impl StartupAccount {
+    fn selected(&self) -> Option<(&str, http::AccountAction)> {
+        use http::AccountAction;
+        self.startup_status
+            .as_deref()
+            .map(|id| (id, AccountAction::Status))
+            .or_else(|| {
+                self.startup_login
+                    .as_deref()
+                    .map(|id| (id, AccountAction::Login))
+            })
+            .or_else(|| {
+                self.startup_logout
+                    .as_deref()
+                    .map(|id| (id, AccountAction::Logout))
+            })
+    }
 }
 
 #[cfg(test)]
@@ -88,17 +124,29 @@ fn catalog_with_additions(
     )?)
 }
 
-async fn run(mut options: Options) -> Result<()> {
-    // Keep the same trusted model and confinement configuration across team builds.
-    let config = options
+fn load_config(options: &Options) -> Result<meerkat_core::Config> {
+    Ok(options
         .meerkat_config
         .as_deref()
         .map(meerkat_mobkit::gateway_composition::load_gateway_host_config)
         .transpose()?
-        .unwrap_or_default();
+        .unwrap_or_default())
+}
+
+async fn run(options: Options) -> Result<()> {
+    let config = load_config(&options)?;
+    Box::pin(run_with_config(options, config, false)).await
+}
+
+// Keep the same trusted model and confinement configuration across team builds.
+async fn run_with_config(
+    mut options: Options,
+    config: meerkat_core::Config,
+    guided: bool,
+) -> Result<()> {
     let mut expected = None;
     while let Some((change, selection)) =
-        Box::pin(run_team(&options, &config, expected.as_ref())).await?
+        Box::pin(run_team(&options, &config, expected.as_ref(), guided)).await?
     {
         expected = Some(selection);
         options.add_reads.push(change.path);
@@ -114,6 +162,7 @@ async fn run_team(
     options: &Options,
     config: &meerkat_core::Config,
     expected: Option<&TeamSelection>,
+    guided: bool,
 ) -> Result<Option<(reload::Change, TeamSelection)>> {
     let bytes = fs::read(&options.team)?;
     let approved = ContentDigest::parse(options.approved_sha256.clone())?;
@@ -199,6 +248,19 @@ async fn run_team(
             .requirements()?
             .filter(|row| !row.operator_reviewed)
         {
+            if let Some(binding) = records.startup_http_read(&row) {
+                let request = binding.read.request();
+                startup.push(serde_json::json!({
+                    "identity": row.member,
+                    "operation": row.access.operation,
+                    "resource": row.access.resource,
+                    "purpose": row.purpose,
+                    "tool": request.tool,
+                    "server": request.server,
+                    "public_arguments": binding.read.public_arguments(),
+                }));
+                continue;
+            }
             let name = records
                 .snapshots()
                 .tool_name(&row)
@@ -252,6 +314,18 @@ async fn run_team(
         .as_deref()
         .ok_or("missing destination state directory")?;
     let inputs = LocalDeployment::new(project, team_file, base, reviewed, |_, _| true)?;
+    let account_action = options
+        .startup
+        .selected()
+        .map(|(name, action)| {
+            inputs
+                .startup_servers()
+                .iter()
+                .find(|id| id.as_str() == name)
+                .map(|server| (server.clone(), action))
+                .ok_or("expected a required HTTP server from --check")
+        })
+        .transpose()?;
     let start = match options.apply_reads_at {
         Some(epoch) => Start::Append { epoch, expected },
         None => Start::Open,
@@ -285,6 +359,20 @@ async fn run_team(
         );
     }
     let accounts = accounts.map(|owner| owner.for_reads(&local.destination));
+    if let Some((server, action)) = account_action {
+        let owner = accounts
+            .as_ref()
+            .ok_or("required account owner unavailable")?;
+        let message = Box::pin(owner.try_command(&server, action)).await?;
+        println!("{message}");
+        return Ok(None);
+    }
+    if !local.destination.startup_servers().is_empty() {
+        let owner = accounts
+            .as_ref()
+            .ok_or("required account owner unavailable")?;
+        Box::pin(owner.verify_startup(guided)).await?;
+    }
     let mut prepared = local.prepared;
     let selected = local.selection;
     prepared.builder = prepared.builder.meerkat_config(config.clone());
@@ -377,6 +465,9 @@ async fn main() -> Result<()> {
     let matches = Options::command()
         .subcommand_negates_reqs(true)
         .args_conflicts_with_subcommands(true)
+        .subcommand(<open::Open as clap::Args>::augment_args(
+            clap::Command::new("open").about("Open a reviewed Forge team with guided local setup"),
+        ))
         .subcommand(clap::Command::new("hosted-reads").about(
             "List bundled read-only MCP endpoint candidates for review, without a team or network",
         ))
@@ -384,6 +475,10 @@ async fn main() -> Result<()> {
     if matches.subcommand_name() == Some("hosted-reads") {
         println!("{}", serde_json::to_string_pretty(&http::candidates()?)?);
         return Ok(());
+    }
+    if let Some(args) = matches.subcommand_matches("open") {
+        let (options, config) = Box::pin(open::Open::from_arg_matches(args)?.prepare()).await?;
+        return Box::pin(run_with_config(options, config, true)).await;
     }
     Box::pin(run(Options::from_arg_matches(&matches)?)).await
 }
@@ -426,7 +521,48 @@ mod tests {
     }
 
     #[test]
-    fn startup_excerpt_authoring_is_an_offline_new_destination_only() {
+    fn required_account_action_is_exclusive_and_needs_an_approved_destination() {
+        let parse = |extra: &[&str]| {
+            Options::try_parse_from(
+                [
+                    "portable_team",
+                    "--project",
+                    "desk",
+                    "--team",
+                    "team.json",
+                    "--approved-sha256",
+                    "digest",
+                    "--destination",
+                    "file",
+                    "--state-dir",
+                    "state",
+                    "--startup-login",
+                    "calendar",
+                ]
+                .into_iter()
+                .chain(extra.iter().copied()),
+            )
+        };
+        let pin = ["--destination-sha256", "sha"];
+        assert!(parse(&pin).is_ok());
+        assert!(parse(&[]).is_err());
+        assert!(parse(&[pin[0], pin[1], "--interactive"]).is_err());
+        assert!(parse(&[pin[0], pin[1], "--startup-logout", "calendar"]).is_err());
+        assert!(
+            parse(&[
+                pin[0],
+                pin[1],
+                "--apply-reads-at",
+                "1",
+                "--add-reads",
+                "add"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn startup_read_authoring_is_an_offline_new_destination_only() {
         let parse = |draft: &str, extra: &[&str]| {
             Options::try_parse_from(
                 [
@@ -699,6 +835,7 @@ mod tests {
                 check: false,
                 draft_read: None,
                 draft_startup: None,
+                startup: StartupAccount::default(),
                 interactive: false,
             };
             assert!(run(options).await.unwrap_err().to_string().contains(reason));
@@ -726,6 +863,7 @@ mod tests {
             check: false,
             draft_read: None,
             draft_startup: None,
+            startup: StartupAccount::default(),
             interactive: false,
         };
         assert!(

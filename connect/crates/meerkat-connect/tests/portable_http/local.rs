@@ -2,7 +2,7 @@
 //! command-line parsing, operator service, browser or provider is involved.
 use super::{HostAuthService, PROJECT, TokenStoreBackend};
 use meerkat_connect::portable::{
-    local::{DeclarationError, LocalDeployment, ReviewedFile, Start},
+    local::{DeclarationError, LocalDeployment, ReviewedFile, Start, sole_destination_pin},
     selection::{ContentDigest, SelectionError, TeamSelection, TeamSelector},
 };
 use meerkat_mobkit::UnifiedRuntime;
@@ -31,6 +31,42 @@ fn auth() -> meerkat_connect::portable::local::Result<Arc<dyn meerkat_mcp::McpAu
     )
     .with_mcp_realm(meerkat_core::mob_realm_id(HTTP_PROJECT)?);
     Ok(Arc::new(owner.mcp_oauth_authority()?))
+}
+
+#[tokio::test]
+async fn guided_reopen_requires_one_previously_selected_destination_for_this_team() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("host");
+    let project = "persistent-guided";
+    let design = fixture(TEAM, project);
+    let team = ContentDigest::of_bytes(&design);
+    let history = fixture(BASE, project);
+    let base = ContentDigest::of_bytes(&history);
+    let select = async |bytes: &[u8]| {
+        let pin = ContentDigest::of_bytes(bytes);
+        let inputs = LocalDeployment::new(
+            project,
+            ReviewedFile::new(&design, &team).unwrap(),
+            Some(ReviewedFile::new(bytes, &pin).unwrap()),
+            [],
+            |_, _| true,
+        )
+        .unwrap();
+        Box::pin(inputs.prepare(&root, Start::Open, |_| panic!("unexpected account setup")))
+            .await
+            .unwrap();
+    };
+    assert!(sole_destination_pin(&root, project, &team).await.is_err());
+    assert!(!root.exists());
+    select(&history).await;
+    assert_eq!(
+        sole_destination_pin(&root, project, &team).await.unwrap(),
+        base
+    );
+    assert!(sole_destination_pin(&root, project, &base).await.is_err());
+    assert!(sole_destination_pin(&root, "another", &team).await.is_err());
+    select(&[history.as_slice(), b" "].concat()).await;
+    assert!(sole_destination_pin(&root, project, &team).await.is_err());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -94,6 +94,41 @@ pub struct LocalDeployment<'a> {
     records: DestinationReads,
 }
 
+fn project_directory(root: &Path, project: &str) -> PathBuf {
+    root.join(ContentDigest::of_bytes(project.as_bytes()).as_str())
+}
+
+/// Recover a previously selected base pin for a single-destination operator.
+/// A file in the workspace alone cannot supply this approval. If another
+/// destination exists, require an independent choice of base from the host.
+/// Serialize selection changes as for [LocalDeployment::prepare]. Recheck
+/// the file against this digest before using it.
+pub async fn sole_destination_pin(
+    root: &Path,
+    project: &str,
+    team: &ContentDigest,
+) -> Result<ContentDigest> {
+    let mut entries = project_directory(root, project).read_dir()?;
+    let entry = entries.next().ok_or("missing destination")??;
+    if entries.next().is_some() || !entry.file_type()?.is_dir() {
+        return Err("expected a single destination".into());
+    }
+    let pin = ContentDigest::parse(
+        entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "invalid destination")?,
+    )?;
+    let store = SqliteStore::open_existing(entry.path().join("selection.sqlite"))?;
+    let selected = TeamSelector::new(&store, "local", project)?
+        .current()
+        .await?;
+    if selected.is_none_or(|selection| &selection.active != team) {
+        return Err("team is not selected at this destination".into());
+    }
+    Ok(pin)
+}
+
 impl<'a> LocalDeployment<'a> {
     /// `permits` narrows live access to local snapshots at dispatch time.
     pub fn new(
@@ -132,8 +167,7 @@ impl<'a> LocalDeployment<'a> {
             .base
             .map(|f| f.digest.clone())
             .unwrap_or_else(|| ContentDigest::of_bytes(&[]));
-        root.join(ContentDigest::of_bytes(self.project.as_bytes()).as_str())
-            .join(digest.as_str())
+        project_directory(root, self.project).join(digest.as_str())
     }
 
     /// Open the existing selector's store without creating a deployment.

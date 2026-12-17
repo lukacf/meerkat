@@ -60,6 +60,17 @@
 .portable-team-review > .subheading { margin-bottom: 8px; }
 .portable-team-review > p { font-size: 14px; line-height: 1.5; }
 .portable-team-pin { display: block; margin: 6px 0 12px; overflow-wrap: anywhere; user-select: all; }
+.portable-team-handoff { display: block; font-size: 14px; }
+.portable-team-handoff input {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 6px;
+  padding: 8px;
+  border: 1px solid var(--ep-line, var(--line));
+  border-radius: 6px;
+  font: 13px ui-monospace, monospace;
+}
 .portable-reads { margin: 16px 0; }
 .portable-reads h3 { margin: 0; font-size: 15px; }
 .portable-reads ul { margin: 4px 0 12px; padding: 0; list-style: none; }

@@ -50,7 +50,7 @@ function renderDock(agents: ConsoleAgent[], visibleControls?: NavKind[], sidebar
   return { view, refresh, chatPaneId, handlers, focusedPanelId: state.focusedPanelId };
 }
 
-const ALL_VIEWS: NavKind[] = ["topology", "timeline", "gating", "roster", "routing", "logs", "health", "access", "memory", "workgraph", "workorders", "schedules"];
+const ALL_VIEWS: NavKind[] = ["topology", "timeline", "gating", "roster", "routing", "logs", "health", "access", "memory", "workgraph", "workorders", "files", "schedules"];
 const ids = (container: HTMLElement, prefix: string) => [...container.querySelectorAll(`[data-testid^="${prefix}"]`)]
   .map((node) => node.getAttribute("data-testid")?.slice(prefix.length));
 
@@ -120,6 +120,9 @@ describe("MetaDock pane menu (B16)", () => {
     const { view, chatPaneId } = renderDock([agent("router", "Router")]);
     fireEvent.click(view.getByTestId(`pane-title:${chatPaneId}`));
     expect(ids(view.container, "pane-menu-view:")).toEqual(ALL_VIEWS);
+    const files = view.getByTestId("pane-menu-view:files");
+    expect(files.textContent).toBe("Files");
+    expect(files.querySelector("svg.pane-menu__icon use")?.getAttribute("href")).toBe("#i-folder");
   });
 
   it("opens on its search field, filters views and agents, and picks with the keyboard", () => {

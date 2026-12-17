@@ -1,6 +1,7 @@
 import React from "react";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { createWorkOrderItemTitles } from "../lib/work-order-item-titles";
 import type { HandoffContext } from "../lib/handoff-standing";
 import { WorkOrdersPanel, type WorkOrdersApi } from "./WorkOrdersPanel";
 import { WorkOrderObservations } from "../lib/work-order-observations";
@@ -143,15 +144,17 @@ describe("handoffs alongside Work orders", () => {
       { ...order, id: "unknown", standing: "unclassified" },
       order,
     ] : [] }));
-    const readItem = vi.fn(async () => null);
+    const readItem = vi.fn<NonNullable<WorkOrdersApi["readItem"]>>(async () => null);
     const door = api({ read, readItem });
     const refresh = vi.fn(), checkWork = vi.fn();
-    render(<WorkOrdersPanel api={door} handoffs={{ ...context, refresh, checkWork }} />);
+    render(<WorkOrdersPanel api={door} readTitles={createWorkOrderItemTitles()} handoffs={{ ...context, refresh, checkWork }} />);
     const warning = await screen.findByTestId("handoff-idle-warning");
     expect(warning.textContent).toContain("Review unanswered offers");
     expect(warning.textContent).toContain("Check unresolved prerequisites");
+    // The warning can render before the effect that reads the two item titles.
+    // Establish which items loaded before checking that review makes no further reads.
+    await waitFor(() => expect(readItem.mock.calls.map(([id]) => id).sort()).toEqual(["item", "other"]));
     const initialReads = read.mock.calls.length;
-    const initialItems = readItem.mock.calls.length;
     fireEvent.click(screen.getByRole("button", { name: "Review handoff" }));
     expect(screen.getByTestId("work-order-detail:offer").textContent).toContain("Awaiting acceptance");
     const next = () => fireEvent.click(screen.getByRole("button", { name: "Next handoff" }));
@@ -163,7 +166,7 @@ describe("handoffs alongside Work orders", () => {
     next();
     expect(screen.getByTestId("work-order-detail:offer")).toBeTruthy();
     expect(read).toHaveBeenCalledTimes(initialReads);
-    expect(readItem).toHaveBeenCalledTimes(initialItems);
+    expect(readItem).toHaveBeenCalledTimes(2);
     expect(refresh).toHaveBeenCalledTimes(1);
     expect(checkWork).not.toHaveBeenCalled();
     expect(door.send).not.toHaveBeenCalled();

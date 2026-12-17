@@ -572,13 +572,14 @@ test("buildRoutingSectionView projects runtime routing and delivery results with
       deliveries: [
         {
           delivery_id: "delivery-1",
+          receipt_contract: "adapter_receipt_v1",
           route_id: "route-000001",
           recipient: "vip@example.com",
           sink: "sms",
           target_module: "delivery",
           status: "sent",
           first_attempt_ms: 100,
-          final_attempt_ms: 200,
+          final_attempt_ms: 100,
           idempotency_key: "delivery-key-1",
           sink_adapter: "sms-mock",
           attempts: [
@@ -605,13 +606,14 @@ test("buildRoutingSectionView projects runtime routing and delivery results with
     deliveries: [
       {
         delivery_id: "delivery-1",
+        receipt_contract: "adapter_receipt_v1",
         route_id: "route-000001",
         recipient: "vip@example.com",
         sink: "sms",
         target_module: "delivery",
         status: "sent",
         first_attempt_ms: 100,
-        final_attempt_ms: 200,
+        final_attempt_ms: 100,
         idempotency_key: "delivery-key-1",
         sink_adapter: "sms-mock",
         attempts: [

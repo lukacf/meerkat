@@ -2022,6 +2022,7 @@ mod member_keyed_gating_audit_tests {
         }))
         .expect("a pending entry");
         let notice: crate::runtime::DeliveryRecord = serde_json::from_value(json!({
+            "receipt_contract": "adapter_receipt_v1",
             "delivery_id": "delivery-of-the-approval-notice",
             "route_id": "route-1",
             "recipient": "approvals@example.com",

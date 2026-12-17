@@ -7011,6 +7011,12 @@ or `unconfirmed` when the outcome is uncertain. Check the original key
 before retrying. The gateway records one attempt for each dispatch and
 returns the same record on a keyed replay.
 
+Check `receipt_contract` on every send and history record. Only
+`adapter_receipt_v1` with one matching attempt (number 1, zero backoff)
+attests an adapter outcome. Older gateways may synthesize both `sent`
+and its attempt. Treat missing, unsupported or inconsistent evidence as
+`unconfirmed` and reconcile before retrying.
+
 ### `meta/delivery/history`
 
 Return `{deliveries: DeliveryRecord[]}` as a bounded history snapshot, not a

@@ -35,6 +35,7 @@ it("reads delivery receipts and the audit cursor from the gateway", { skip, time
         const receipt = status === "unconfirmed" ? null : { status, adapter: "local" };
         const options = { resolution, payload: { fixture: receipt }, idempotency_key: status };
         const sent = await mob.sendDelivery(options);
+        assert.equal(sent.receiptContract, "adapter_receipt_v1");
         assert.equal(sent.status, status);
         assert.equal(sent.routeId, resolution.route_id);
         assert.equal(sent.firstAttemptMs, sent.finalAttemptMs);

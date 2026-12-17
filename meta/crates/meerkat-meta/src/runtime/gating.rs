@@ -2543,6 +2543,7 @@ mod notification_disposition_tests {
 
     fn record(status: DeliveryStatus) -> DeliveryRecord {
         DeliveryRecord {
+            receipt_contract: crate::runtime::DeliveryReceiptContract::AdapterReceiptV1,
             delivery_id: "delivery-000001".to_string(),
             route_id: "route-1".to_string(),
             mob_id: None,

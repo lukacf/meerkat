@@ -414,14 +414,6 @@ class RoutingResolution:
 DeliveryStatus = Literal["sent", "failed", "unconfirmed"]
 
 
-def _delivery_status(value: object) -> DeliveryStatus:
-    if value == "sent":
-        return "sent"
-    if value == "failed":
-        return "failed"
-    return "unconfirmed"
-
-
 @dataclass(frozen=True)
 class DeliveryAttempt:
     attempt: int
@@ -431,7 +423,11 @@ class DeliveryAttempt:
 
 @dataclass(frozen=True)
 class DeliveryResult:
-    """One dispatch. ``sent`` confirms acceptance by the adapter only."""
+    """One dispatch. ``sent`` confirms acceptance by the adapter only.
+
+    Legacy gateways can synthesize the status and attempts. In that case
+    ``receipt_contract`` is None, status is unconfirmed and attempts is empty.
+    """
 
     delivery_id: str
     status: DeliveryStatus
@@ -446,29 +442,37 @@ class DeliveryResult:
     idempotency_key: str | None
     sink_adapter: str | None
     mob_id: str | None
+    receipt_contract: Literal["adapter_receipt_v1"] | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> DeliveryResult:
+        # A single successful-looking attempt also occurred with retry_max=0
+        # before the receipt protocol. Check the envelope on every record.
+        rows = data.get("attempts")
+        row = rows[0] if isinstance(rows, list) and len(rows) == 1 else None
+        status = data.get("status")
+        observed = (
+            data.get("receipt_contract") == "adapter_receipt_v1"
+            and status in ("sent", "failed", "unconfirmed")
+            and isinstance(row, dict)
+            and type(row.get("attempt")) is int and row["attempt"] == 1
+            and row.get("status") == status
+            and type(row.get("backoff_ms")) is int and row["backoff_ms"] == 0
+        )
         return cls(
             delivery_id=data.get("delivery_id", ""),
-            status=_delivery_status(data.get("status")),
+            receipt_contract="adapter_receipt_v1" if observed else None,
+            status=status if observed else "unconfirmed",
             route_id=data.get("route_id", ""),
             recipient=data.get("recipient", ""),
             sink=data.get("sink", ""),
             target_module=data.get("target_module", ""),
             payload=data.get("payload"),
-            attempts=tuple(
-                DeliveryAttempt(
-                    attempt=row["attempt"],
-                    status=_delivery_status(row.get("status")),
-                    backoff_ms=row["backoff_ms"],
-                )
-                for row in data.get("attempts", [])
-            ),
+            attempts=(DeliveryAttempt(1, status, 0),) if observed else (),
             first_attempt_ms=data.get("first_attempt_ms", 0),
             final_attempt_ms=data.get("final_attempt_ms", 0),
             idempotency_key=data.get("idempotency_key"),
-            sink_adapter=data.get("sink_adapter"),
+            sink_adapter=data.get("sink_adapter") if observed else None,
             mob_id=data.get("mob_id"),
         )
 

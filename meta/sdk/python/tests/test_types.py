@@ -1,4 +1,8 @@
 """Tests for typed return models (from_dict)."""
+
+import json
+from pathlib import Path
+
 import pytest
 from meerkat_meta.types import (
     AgentMemoryForgetResult,
@@ -707,12 +711,57 @@ class TestRoutingResolution:
 
 
 class TestDeliveryResult:
-    def test_from_dict(self):
-        r = DeliveryResult.from_dict({"status": "sent", "delivery_id": "d-1"})
-        assert r.status == "sent"
+    @pytest.mark.parametrize("status", ["sent", "failed", "unconfirmed"])
+    def test_from_dict(self, status):
+        raw = {
+            "delivery_id": "d-1",
+            "receipt_contract": "adapter_receipt_v1",
+            "status": status,
+            "attempts": [{"attempt": 1, "status": status, "backoff_ms": 0}],
+        }
+        r = DeliveryResult.from_dict(raw)
+        assert r.delivery_id == "d-1"
+        assert r.receipt_contract == "adapter_receipt_v1"
+        assert r.status == r.attempts[0].status == status
+        history = DeliveryHistoryResult.from_dict(
+            {"deliveries": [raw, {**raw, "receipt_contract": None}]}
+        )
+        assert history.deliveries[0] == r
+        assert history.deliveries[1].receipt_contract is None
+        assert history.deliveries[1].status == "unconfirmed"
+
+    def test_released_gateway_synthesizes_success_even_without_retries(self):
+        path = Path(__file__).parents[2] / "fixtures" / "delivery-0.9.26.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        history = DeliveryHistoryResult.from_dict(data)
+        assert len(history.deliveries) == 3
+        for wire, parsed in zip(data["deliveries"], history.deliveries, strict=True):
+            assert wire["status"] == "sent"
+            assert parsed == DeliveryResult.from_dict(wire)
+            assert parsed.delivery_id == wire["delivery_id"]
+            assert parsed.status == "unconfirmed"
+            assert parsed.attempts == ()
+            assert parsed.receipt_contract is None
+
+    def test_unknown_contract_or_inconsistent_evidence_is_not_a_receipt(self):
+        attempt = {"attempt": 1, "status": "sent", "backoff_ms": 0}
+        valid = {
+            "status": "sent", "sink_adapter": "legacy",
+            "receipt_contract": "adapter_receipt_v1", "attempts": [attempt],
+        }
+        for change in (
+            {"receipt_contract": "adapter_receipt_v2"}, {"status": "future"},
+            {"status": "failed"}, {"attempts": [attempt, attempt]},
+            {"attempts": []}, {"attempts": [None]},
+            {"attempts": [{**attempt, "attempt": True}]},
+            {"attempts": [{**attempt, "backoff_ms": 1}]},
+        ):
+            result = DeliveryResult.from_dict({**valid, **change})
+            assert result.status == "unconfirmed"
+            assert result.receipt_contract is result.sink_adapter is None
+            assert result.attempts == ()
         for raw in ({"delivered": True}, {"status": "future"}, {}):
             assert DeliveryResult.from_dict(raw).status == "unconfirmed"
-        assert r.delivery_id == "d-1"
 
 
 class TestMemoryQueryResult:
@@ -817,7 +866,7 @@ class TestDeliveryHistoryResult:
             {"deliveries": [{"delivery_id": "d1", "status": "sent"}]}
         )
         assert r.deliveries[0].delivery_id == "d1"
-        assert r.deliveries[0].status == "sent"
+        assert r.deliveries[0].status == "unconfirmed"
 
 
 class TestGatingEvaluateResult:

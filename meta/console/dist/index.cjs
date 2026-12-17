@@ -21989,35 +21989,22 @@ function normalizeRoutingSectionView(value) {
     if (!deliveryId || !routeId || !recipient || !sink || !targetModule || !status || firstAttempt === void 0 || finalAttempt === void 0) {
       return null;
     }
-    const attempts = Array.isArray(delivery.attempts) ? delivery.attempts.map((attemptRaw) => {
-      const attempt = attemptRaw && typeof attemptRaw === "object" ? attemptRaw : null;
-      if (!attempt) {
-        return null;
-      }
-      const attemptNumber = normalizeFiniteNumber(attempt.attempt);
-      const attemptStatus = trimString(attempt.status);
-      const backoff = normalizeFiniteNumber(attempt.backoff_ms);
-      if (attemptNumber === void 0 || !attemptStatus || backoff === void 0) {
-        return null;
-      }
-      return {
-        attempt: attemptNumber,
-        status: attemptStatus,
-        backoff_ms: backoff
-      };
-    }).filter((attempt) => Boolean(attempt)) : [];
+    const rows2 = delivery.attempts;
+    const row = Array.isArray(rows2) && rows2.length === 1 ? rows2[0] : null;
+    const observed = delivery.receipt_contract === "adapter_receipt_v1" && (status === "sent" || status === "failed" || status === "unconfirmed") && delivery.status === status && row?.attempt === 1 && row.status === status && row.backoff_ms === 0;
     return {
       delivery_id: deliveryId,
+      ...observed ? { receipt_contract: "adapter_receipt_v1" } : {},
       route_id: routeId,
       recipient,
       sink,
       target_module: targetModule,
-      status,
+      status: observed ? status : "unconfirmed",
       first_attempt_ms: firstAttempt,
       final_attempt_ms: finalAttempt,
-      attempts,
+      attempts: observed ? [{ attempt: 1, status, backoff_ms: 0 }] : [],
       ...trimString(delivery.idempotency_key) ? { idempotency_key: trimString(delivery.idempotency_key) } : {},
-      ...trimString(delivery.sink_adapter) ? { sink_adapter: trimString(delivery.sink_adapter) } : {}
+      ...observed && trimString(delivery.sink_adapter) ? { sink_adapter: trimString(delivery.sink_adapter) } : {}
     };
   }).filter((entry) => Boolean(entry)) : [];
   return { routes, deliveries };
@@ -122427,7 +122414,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "5a19d9c9f74a".trim() : "";
+  const named = true ? "b015ca0feaa3".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page) {

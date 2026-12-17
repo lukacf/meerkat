@@ -185,6 +185,10 @@ fn phase0_contract_009_runtime_routes_and_delivery_history_project_without_host_
     );
     assert_eq!(history["result"]["deliveries"][0]["sink"], json!("sms"));
     assert_eq!(
+        history["result"]["deliveries"][0]["receipt_contract"],
+        json!("adapter_receipt_v1")
+    );
+    assert_eq!(
         history["result"]["deliveries"][0]["target_module"],
         json!("delivery")
     );
@@ -924,6 +928,7 @@ fn an_approval_notice_is_a_delivery_of_the_mob_its_action_came_from() {
                 "first_attempt_ms",
                 "idempotency_key",
                 "payload",
+                "receipt_contract",
                 "recipient",
                 "route_id",
                 "sink",
@@ -1229,6 +1234,10 @@ fn a_resolution_and_a_delivery_of_the_default_mob_have_the_members_they_always_h
     );
     assert_eq!(sent["result"]["status"], json!("sent"), "{sent}");
     assert_eq!(
+        sent["result"]["receipt_contract"],
+        json!("adapter_receipt_v1")
+    );
+    assert_eq!(
         members(&sent["result"]),
         [
             "attempts",
@@ -1237,6 +1246,7 @@ fn a_resolution_and_a_delivery_of_the_default_mob_have_the_members_they_always_h
             "first_attempt_ms",
             "idempotency_key",
             "payload",
+            "receipt_contract",
             "recipient",
             "route_id",
             "sink",
@@ -2189,9 +2199,10 @@ fn phase10_idempotent_replay_survives_routing_resolution_cache_eviction() {
         forged_replay_after_eviction["error"]["message"],
         json!("Invalid params: resolution does not match the trusted route for route_id")
     );
+    assert_eq!(replay_after_eviction["result"], first_send["result"]);
     assert_eq!(
-        replay_after_eviction["result"]["delivery_id"],
-        first_send["result"]["delivery_id"]
+        replay_after_eviction["result"]["receipt_contract"],
+        json!("adapter_receipt_v1")
     );
 }
 

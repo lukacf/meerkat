@@ -145,6 +145,18 @@ occupied receives a busy refusal.
 
 `DeliveryRecord` contains the delivery and route IDs, recipient, sink, target module, original payload, status, attempt records, first and final attempt timestamps, optional idempotency key, and optional `sink_adapter`.
 
+The gateway sets `"receipt_contract": "adapter_receipt_v1"` on each new
+record, keyed replay and history entry. The adapter does not supply this
+field. A gateway such as 0.9.26 could return `sent` even for a refusal or
+a missing response, including when retries were disabled.
+
+The current Python and TypeScript SDKs and Console check each record.
+A missing or unknown contract, or an attempt inconsistent with the
+contract, gives `unconfirmed` with no trusted attempts or adapter name.
+Keep the delivery ID for reconciliation. Upgrade the gateway and clients
+together before relying on acceptance. Never retry solely because a
+receipt could not be verified.
+
 A `delivery.send` tool returns one JSON object in `structuredContent` or
 one JSON text block. An equivalent text copy of structured content is
 fine. Conflicting results, additional blocks, arrays and fragments leave
@@ -179,7 +191,7 @@ Delivery dispatch emits a unified module event with:
 
 - `module: "delivery"`
 - `event_type: "send"`
-- payload fields `delivery_id`, `route_id`, `recipient`, `sink`, `status`, and `attempts`
+- payload fields `receipt_contract`, `delivery_id`, `route_id`, `recipient`, `sink`, `status`, and `attempts`
 
 Query bounded history with `meta/delivery/history`. The request supports optional `recipient` and `sink` filters plus a capped `limit`.
 

@@ -404,6 +404,7 @@ impl MetaRuntimeHandle {
         }];
         self.refresh_delivery_clocks_from_now();
         let record = DeliveryRecord {
+            receipt_contract: DeliveryReceiptContract::AdapterReceiptV1,
             delivery_id,
             route_id: trusted_resolution.route_id.clone(),
             mob_id: request.mob_id,
@@ -422,6 +423,7 @@ impl MetaRuntimeHandle {
         // The event names the delivery's mob as the record does: left out
         // for the default mob.
         let mut event_payload = serde_json::json!({
+            "receipt_contract": record.receipt_contract,
             "delivery_id": record.delivery_id,
             "route_id": record.route_id,
             "recipient": record.recipient,

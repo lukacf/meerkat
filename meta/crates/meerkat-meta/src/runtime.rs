@@ -849,7 +849,17 @@ pub struct DeliveryAttempt {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeliveryReceiptContract {
+    /// Exactly one dispatch classified by the adapter receipt protocol.
+    /// Older gateways could synthesize even a one-attempt success.
+    #[serde(rename = "adapter_receipt_v1")]
+    AdapterReceiptV1,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryRecord {
+    /// Set by the gateway, never inferred from payload or adapter text.
+    pub receipt_contract: DeliveryReceiptContract,
     pub delivery_id: String,
     pub route_id: String,
     /// The mob the delivery was sent for, when it is not the host's default

@@ -467,10 +467,10 @@ def review_while_files_change(binary, root, config, env):
     print("Passed file replacement during interactive review and recovery at the original epoch.")
 
 
-def prepare_running_read(binary, root, config, env, server):
+def prepare_running_read(binary, root, config, env, server, *, team=TEAM):
     """Prepare one optional read in chat, then restart with only the applied file."""
     base = HERE / "launch-brief.history.json"
-    args = [binary, "--team", TEAM, "--approved-sha256", PIN, "--project", "launch-brief",
+    args = [binary, "--team", team, "--approved-sha256", PIN, "--project", "launch-brief",
             "--meerkat-config", config, "--state-dir", root / "live-prepare",
             "--destination", base, "--destination-sha256", hashlib.sha256(base.read_bytes()).hexdigest(),
             "--interactive"]

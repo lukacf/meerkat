@@ -453,6 +453,28 @@ stale epochs. It also checks file changes during review, cancellation,
 and an existing grant across two updates at the operator prompt.
 No external account is needed.
 
+### Test the handoff from Forge
+
+On Linux, build the [Forge web app and Python environment](../../../../../meta/installer/DEVELOPMENT.md)
+from the `meta/` directory. Use the Console's Playwright installation
+with Chromium installed, or set `CHROME_EXECUTABLE` to the absolute path
+of a Chromium executable. From the repository root, run
+
+```sh
+sample=connect/crates/meerkat-connect/examples/portable_team
+meta/installer/.venv/bin/python "$sample/forge_acceptance.py" /path/to/portable_team
+```
+
+The test starts Forge on loopback in a temporary home. Chromium opens
+three Launch brief drafts and saves the team JSON. The test checks the
+guidance and displayed digest for each download, shuts down Forge and
+passes the files to the compiled operator. It checks which teams need
+startup data, then runs the mixed team against a local model fixture.
+The member asks for an optional read. The operator configures it, grants
+it separately, reopens the conversation and revokes access.
+
+### Test busy turns and HTTP reads
+
 On Linux, run `python3 "$sample/busy_acceptance.py" /path/to/portable_team`
 to hold a loopback model response through the 55-second ticket wait.
 The test checks that the operator can finish the pending turn after a

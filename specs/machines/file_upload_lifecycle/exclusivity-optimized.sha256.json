@@ -1,0 +1,29 @@
+{
+  "version": 2,
+  "schema": "FileUploadLifecycleMachine",
+  "typed_metadata_sha256": "f226633d32044bc5c561d8e511b7f859b8518e888680f37d715f5b316d0b8445",
+  "ci": {
+    "requested_profile": "ci",
+    "admission_profile": null,
+    "disposition": "original",
+    "model_sha256": "b88f86f11fefaa8eb7f20030f75927765bf92fd8dc1b4f3b44af8f4febad9450",
+    "config_sha256": "43c9ce984664812f2fd2d43a68f8b3db59c4261309ca1c392e3db91c44893620",
+    "incoming_companion_sha256": "4c25427d6262e87feb53a2d2da9ce9523c295f6cca08d7891a29ecf70cd8f464",
+    "output_companion_sha256": "4c25427d6262e87feb53a2d2da9ce9523c295f6cca08d7891a29ecf70cd8f464",
+    "admitted_transitions": {},
+    "domain_recipes": {},
+    "binding_orders": {}
+  },
+  "deep": {
+    "requested_profile": "deep",
+    "admission_profile": null,
+    "disposition": "original",
+    "model_sha256": "b88f86f11fefaa8eb7f20030f75927765bf92fd8dc1b4f3b44af8f4febad9450",
+    "config_sha256": "5c098775d6342da6eb2fe4d0a2074055377fce34f1604c3e44cf8a467bb0a582",
+    "incoming_companion_sha256": "4c25427d6262e87feb53a2d2da9ce9523c295f6cca08d7891a29ecf70cd8f464",
+    "output_companion_sha256": "4c25427d6262e87feb53a2d2da9ce9523c295f6cca08d7891a29ecf70cd8f464",
+    "admitted_transitions": {},
+    "domain_recipes": {},
+    "binding_orders": {}
+  }
+}

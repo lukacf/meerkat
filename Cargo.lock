@@ -3405,6 +3405,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "meerkat-files"
+version = "0.9.26"
+dependencies = [
+ "jsonschema",
+ "meerkat-authorization",
+ "meerkat-authorization-contracts",
+ "meerkat-contracts",
+ "meerkat-core",
+ "meerkat-machine-schema",
+ "meerkat-sqlite",
+ "parking_lot",
+ "rusqlite",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "uuid",
+]
+
+[[package]]
 name = "meerkat-gemini"
 version = "0.9.26"
 dependencies = [
@@ -3573,6 +3595,7 @@ name = "meerkat-machine-codegen"
 version = "0.9.26"
 dependencies = [
  "meerkat-core",
+ "meerkat-files",
  "meerkat-machine-schema",
  "meerkat-mob",
  "meerkat-runtime",
@@ -3750,6 +3773,7 @@ dependencies = [
  "meerkat-comms",
  "meerkat-contracts",
  "meerkat-core",
+ "meerkat-files",
  "meerkat-live",
  "meerkat-llm-core",
  "meerkat-mcp",
@@ -3787,6 +3811,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "winapi-util",
 ]
 
 [[package]]

@@ -149,6 +149,24 @@ pub use types::{
 };
 pub(crate) use types::{ConsoleHumanAttribution, ConsoleSendWaiter};
 
+/// The file owner evaluates both parties' rights against the actual
+/// member the lane will use. No grant travels on a Console frame.
+#[async_trait::async_trait]
+pub(crate) trait ConsoleFileAdmission: Send + Sync {
+    async fn check(
+        self: Arc<Self>,
+        member: &AgentIdentity,
+        generation: meerkat_mob::Generation,
+    ) -> Result<(), ConsoleSendError>;
+}
+
+enum ConsoleMemberInput<'a> {
+    Ordinary,
+    OperatorNotice(meerkat_runtime::OperatorNoticeMark),
+    Scheduled(&'a crate::schedule_wiring::ConsoleFire),
+    Files(&'a Arc<dyn ConsoleFileAdmission>),
+}
+
 // The admission evidence reader, for the send-evidence test seam.
 #[cfg(test)]
 pub(crate) use send_recovery::{AdmittedInput, SendAdmissionReader};
@@ -4480,7 +4498,7 @@ impl MetaConsoleAggregator {
         scope: &ConsoleSendScope,
         sender: Option<&ConsoleSender>,
     ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
-        Box::pin(self.send_scoped_as(request, scope, sender, None, None)).await
+        Box::pin(self.send_scoped_as(request, scope, sender, ConsoleMemberInput::Ordinary)).await
     }
 
     /// [`Self::send_scoped`] for a send made as the operator's urgent
@@ -4495,24 +4513,30 @@ impl MetaConsoleAggregator {
         sender: Option<&ConsoleSender>,
         mark: meerkat_runtime::OperatorNoticeMark,
     ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
-        Box::pin(self.send_scoped_as(request, scope, sender, Some(mark), None)).await
+        Box::pin(self.send_scoped_as(
+            request,
+            scope,
+            sender,
+            ConsoleMemberInput::OperatorNotice(mark),
+        ))
+        .await
     }
 
-    /// [`Self::send_scoped`], with what its two other doors add. With
+    /// [`Self::send_scoped`], with the selected admission. With
     /// `operator_notice` the send is the operator's urgent notice
     /// ([`Self::send_operator_notice_scoped`]). With `fire` it is the fire
     /// of a Console caller's scheduled send ([`Self::send_for_mob_of_a_fire`]):
     /// the fire is read against the member this lane finds for the send,
     /// before anything is reserved or recorded for it
     /// ([`crate::schedule_wiring::ConsoleFire`]). A fire that read does not
-    /// let through is not sent, and the fire keeps why.
+    /// let through is not sent, and the fire keeps why. File messages
+    /// require a current read check against the resolved seat.
     async fn send_scoped_as(
         &self,
         request: ConsoleSendRequest,
         scope: &ConsoleSendScope,
         sender: Option<&ConsoleSender>,
-        operator_notice: Option<meerkat_runtime::OperatorNoticeMark>,
-        fire: Option<&crate::schedule_wiring::ConsoleFire>,
+        input: ConsoleMemberInput<'_>,
     ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
         validate_send_request(&request)?;
         let Some(resolved) = Box::pin(self.resolve_send_member(&request.identity)).await? else {
@@ -4544,7 +4568,7 @@ impl MetaConsoleAggregator {
         // member the send's name spells in the roster of the mob the send
         // path serves; a member of a mob inside it, and one the Console
         // found under another name, is read before the send path only.
-        if let Some(fire) = fire
+        if let ConsoleMemberInput::Scheduled(fire) = &input
             && !resolved.nested()
             && fire.names(resolved.member.agent_identity.as_str())
             && let Some((runtime_id, _fence)) = resolved.member.binding_atoms()
@@ -4557,6 +4581,12 @@ impl MetaConsoleAggregator {
 
         let content = content_input_from_value(&request.content)?;
         let handling_mode = parse_handling_mode(request.handling_mode.as_deref())?;
+        let operator_notice = match &input {
+            ConsoleMemberInput::OperatorNotice(mark) => Some(*mark),
+            ConsoleMemberInput::Ordinary
+            | ConsoleMemberInput::Scheduled(_)
+            | ConsoleMemberInput::Files(_) => None,
+        };
         // A notice is for the member's next turn, and only a member with a
         // local session takes one: refused before anything is reserved.
         // (A member placed on another host is refused at its dispatch, as
@@ -4622,6 +4652,19 @@ impl MetaConsoleAggregator {
         .await
         .map_err(|err| ConsoleSendError::InvalidContent(err.to_string()))?;
 
+        // The actual dispatch is fenced by this exact binding. An alias,
+        // nested mob or replacement member cannot reuse the read check.
+        if let ConsoleMemberInput::Files(files) = &input {
+            let Some((runtime_id, _)) = resolved.member.binding_atoms() else {
+                return Err(ConsoleSendError::NotAddressable(request.identity));
+            };
+            if resolved.nested() {
+                return Err(ConsoleSendError::NotAddressable(request.identity));
+            }
+            Arc::clone(files)
+                .check(&resolved.member.agent_identity, runtime_id.generation)
+                .await?;
+        }
         let dedupe_key = scope.dedupe_key(
             &resolved.entry.runtime_key,
             &request.identity,
@@ -5554,6 +5597,23 @@ impl MetaConsoleAggregator {
         Box::pin(self.send_scoped(request, scope, sender)).await
     }
 
+    /// An authenticated file message uses the same owner and replay path
+    /// as a Console send. The recipient must already have the exact grant.
+    pub(crate) async fn send_with_files(
+        &self,
+        request: ConsoleSendRequest,
+        mob: Option<&meerkat_mob::MobId>,
+        scope: &ConsoleSendScope,
+        sender: Option<&ConsoleSender>,
+        files: &Arc<dyn ConsoleFileAdmission>,
+    ) -> Result<ConsoleInteractionAccepted, ConsoleSendError> {
+        if self.names_another_mob(mob)? {
+            return Err(ConsoleSendError::UnknownIdentity(request.identity));
+        }
+        Box::pin(self.send_scoped_as(request, scope, sender, ConsoleMemberInput::Files(files)))
+            .await
+    }
+
     /// [`Self::send_for_mob`] for the fire of a Console caller's scheduled
     /// send: the lane has `fire` read against the member it finds for the
     /// send, before it reserves or records anything for it
@@ -5572,7 +5632,8 @@ impl MetaConsoleAggregator {
         if self.names_another_mob(mob)? {
             return Err(ConsoleSendError::UnknownIdentity(request.identity));
         }
-        Box::pin(self.send_scoped_as(request, scope, sender, None, Some(fire))).await
+        Box::pin(self.send_scoped_as(request, scope, sender, ConsoleMemberInput::Scheduled(fire)))
+            .await
     }
 
     /// [`Self::send_for_mob`] for a send made as the operator's urgent

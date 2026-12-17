@@ -52,7 +52,16 @@ PYTHON_SDK_GATEWAY = CARGO_INCREMENTAL=0 python3 -I sdk/python/scripts/built_gat
 test-python: ## Run Python SDK tests
 	@echo "$(YELLOW)Running Python SDK tests…$(NC)"
 	@gateway_bin="$$($(PYTHON_SDK_GATEWAY))" && \
-		META_GATEWAY_BIN="$$gateway_bin" PYTHONPATH=sdk/python python3 -m pytest sdk/python/tests/ -q --require-gateway-cases
+		META_GATEWAY_BIN="$$gateway_bin" PYTHONPATH=sdk/python python3 -m pytest sdk/python/tests/ -q --require-gateway-cases && \
+		if [ "$$META_TEST_SHARED_FILES" = 1 ]; then \
+			META_GATEWAY_BIN="$$gateway_bin" PYTHONPATH=..:../connect/sdk/python/src:sdk/python \
+			python3 -m pytest -q \
+				../connect/sdk/python/tests/test_channel_attachments.py \
+				../connect/sdk/python/tests/test_file_ingress.py \
+				../connect/sdk/python/tests/test_file_egress.py \
+				../connect/sdk/python/tests/test_file_handoff.py \
+				../connect/sdk/python/tests/test_files_joint_gateway.py; \
+		fi
 	@echo "$(GREEN)Python SDK tests passed.$(NC)"
 
 # The three held-question rows of each SDK need a question set that is

@@ -190,6 +190,7 @@ futures = "0.3"
 fs2 = "0.4"
 object_store = { version = "0.13", features = ["fs"] }
 meerkat-core = { workspace = true }
+meerkat-files = { workspace = true }
 meerkat-client = { workspace = true, default-features = true }
 # The raw client wrappers carry the wrapped client's controller surface and
 # prepared (governed) dispatch, whose types meerkat-client does not re-export.
@@ -254,6 +255,9 @@ icu_properties = { version = "2.4", default-features = false, features = ["compi
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 # Safe nonblocking pipe readiness and non-reaping child-exit observation.
 rustix = { version = "1.1.6", features = ["fs", "event", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
 
 [features]
 extension-state = ["dep:meta-extension-state"]

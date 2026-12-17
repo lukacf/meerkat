@@ -962,6 +962,8 @@ pub struct InboxSender {
     /// ([`InboxSender::install_send_status_source`]). Shared by every
     /// clone. It is no part of the queue: a read is never an entry.
     send_status_source: SendStatusSourceSlot,
+    /// The host of the drain that accepts required local file pins.
+    peer_files: Arc<RwLock<Option<Arc<dyn meerkat_core::comms::PeerFileAccess>>>>,
 }
 
 /// Where an inbox keeps the source of its send status answers.
@@ -992,6 +994,7 @@ impl Inbox {
                 dropped_count: None,
                 left: Arc::new(AtomicBool::new(false)),
                 send_status_source: Arc::new(RwLock::new(None)),
+                peer_files: Default::default(),
             },
         )
     }
@@ -1044,6 +1047,7 @@ impl Inbox {
                 dropped_count: Some(dropped_count),
                 left: Arc::new(AtomicBool::new(false)),
                 send_status_source: Arc::new(RwLock::new(None)),
+                peer_files: Default::default(),
             },
         )
     }
@@ -1167,6 +1171,14 @@ impl Inbox {
 }
 
 impl InboxSender {
+    pub(crate) fn set_peer_file_access(&self, host: Arc<dyn meerkat_core::comms::PeerFileAccess>) {
+        *self.peer_files.write() = Some(host);
+    }
+
+    pub(crate) fn peer_file_access(&self) -> Option<Arc<dyn meerkat_core::comms::PeerFileAccess>> {
+        self.peer_files.read().clone()
+    }
+
     /// Whether two sender handles own the exact same inbox generation.
     ///
     /// Participant names and signing keys can be deliberately reused across
@@ -3001,6 +3013,7 @@ mod tests {
             dropped_count: Some(counter.clone()),
             left: Arc::new(AtomicBool::new(false)),
             send_status_source: Arc::new(RwLock::new(None)),
+            peer_files: Default::default(),
         };
 
         let first = sender.send_classified(InboxItem::External {
@@ -3039,6 +3052,7 @@ mod tests {
             dropped_count: Some(counter.clone()),
             left: Arc::new(AtomicBool::new(false)),
             send_status_source: Arc::new(RwLock::new(None)),
+            peer_files: Default::default(),
         };
 
         assert_eq!(
@@ -3092,6 +3106,7 @@ mod tests {
             dropped_count: Some(counter.clone()),
             left: Arc::new(AtomicBool::new(false)),
             send_status_source: Arc::new(RwLock::new(None)),
+            peer_files: Default::default(),
         };
 
         assert_eq!(
@@ -3151,6 +3166,7 @@ mod tests {
             dropped_count: Some(counter.clone()),
             left: Arc::new(AtomicBool::new(false)),
             send_status_source: Arc::new(RwLock::new(None)),
+            peer_files: Default::default(),
         };
 
         assert_eq!(
@@ -3221,6 +3237,7 @@ mod tests {
             dropped_count: Some(counter.clone()),
             left: Arc::new(AtomicBool::new(false)),
             send_status_source: Arc::new(RwLock::new(None)),
+            peer_files: Default::default(),
         };
 
         assert_eq!(
@@ -3288,6 +3305,7 @@ mod tests {
             dropped_count: Some(counter.clone()),
             left: Arc::new(AtomicBool::new(false)),
             send_status_source: Arc::new(RwLock::new(None)),
+            peer_files: Default::default(),
         };
 
         for _ in 0..CAPACITY {

@@ -214,7 +214,7 @@ RENAMED = {
 # that are the host's whichever mob is named.
 RUNTIME_ONLY = frozenset(
     """
-    connect serve shutdown wait_gateway_ended set_rust_http_base
+    connect serve shutdown wait_gateway_ended set_rust_http_base files
     on_schedule_fire on_decision_notice sse_bridge asgi mob_handle mob
     list_identities
     realm_mcp_servers realm_mcp_install realm_mcp_set_secret

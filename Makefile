@@ -1274,6 +1274,7 @@ bump-sdk-versions:
 regen-schemas:
 	@echo "$(GREEN)Emitting schemas...$(NC)"
 	$(CARGO) run -p meerkat-contracts --features schema --bin emit-schemas
+	$(CARGO) run -p meerkat-files --example emit-file-schemas
 	@echo "$(GREEN)Running SDK codegen...$(NC)"
 	$(PYTHON) tools/sdk-codegen/generate.py
 	@echo "$(GREEN)Syncing Bazel package-version metadata...$(NC)"

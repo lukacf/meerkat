@@ -12572,6 +12572,7 @@ impl Drop for RunStartHoldInFlightForTest<'_> {
 #[doc(hidden)]
 pub struct MeerkatMachineShared {
     native_work_authorization_host: crate::input_authority::NativeWorkAuthorizationSlot,
+    peer_files: Arc<crate::peer_attachments::PeerFileHost>,
     /// The grant owner this machine's realm open restored, installed by that
     /// composition before any session is registered. The realm's terminal
     /// close ends its custody ([`MeerkatMachine::release_realm_custody`]).
@@ -13688,6 +13689,19 @@ impl MeerkatMachine {
     #[must_use]
     pub fn session_control_authority(&self) -> MachineSessionControlAuthority {
         MachineSessionControlAuthority { _private: () }
+    }
+
+    /// Install the host that projects file metadata to its local members.
+    /// Already running drains and routers observe the binding on every use.
+    pub fn set_peer_file_access(
+        &self,
+        host: std::sync::Weak<dyn meerkat_core::comms::PeerFileAccess>,
+    ) {
+        self.peer_files.install(host);
+    }
+
+    pub(crate) fn peer_file_access(&self) -> Arc<dyn meerkat_core::comms::PeerFileAccess> {
+        self.peer_files.clone()
     }
 
     /// Install the machine-wide member-observation host (multi-host mobs
@@ -14914,6 +14928,7 @@ impl MeerkatMachine {
         Self {
             shared: Arc::new(MeerkatMachineShared {
                 native_work_authorization_host: Arc::new(std::sync::OnceLock::new()),
+                peer_files: Arc::default(),
                 #[cfg(feature = "local-authorization")]
                 realm_grant_custody: std::sync::OnceLock::new(),
                 consent_owner_loss_settlement: std::sync::OnceLock::new(),
@@ -15214,6 +15229,7 @@ impl MeerkatMachine {
         Ok(Self {
             shared: Arc::new(MeerkatMachineShared {
                 native_work_authorization_host: Arc::new(std::sync::OnceLock::new()),
+                peer_files: Arc::default(),
                 #[cfg(feature = "local-authorization")]
                 realm_grant_custody: std::sync::OnceLock::new(),
                 consent_owner_loss_settlement: std::sync::OnceLock::new(),

@@ -5,11 +5,10 @@
 //! message type grows for it. Every mark is optional and is omitted when
 //! absent.
 //!
-//! Reading is tolerant, writing is closed. Each mark is read on its own: a
-//! mark this release does not know, or one whose value it does not accept,
-//! is absent, and the marks beside it are read as they are, so a message that
-//! carries such a mark still arrives as the ordinary message it also is. A
-//! sender can only build a mark this release would read.
+//! Unknown and malformed optional marks are ignored independently so
+//! older messages remain readable. Required file pins are strict and their
+//! local route must prove support before dispatch. A malformed required pin
+//! is never interpreted as a request to send the text alone.
 
 use serde::de::{Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
@@ -37,6 +36,9 @@ pub struct PeerMessageMarks {
     /// to send.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attachments: Option<Vec<PeerAttachment>>,
+    /// Required file pins. No sender-declared metadata, grants or bytes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<crate::artifact::FileRevision>>,
 }
 
 impl<'de> Deserialize<'de> for PeerMessageMarks {
@@ -49,12 +51,15 @@ impl<'de> Deserialize<'de> for PeerMessageMarks {
             brief: Option<Arrived>,
             #[serde(default)]
             attachments: Option<Arrived>,
+            #[serde(default)]
+            files: Option<Vec<crate::artifact::FileRevision>>,
         }
 
         let arrived = ArrivedMarks::deserialize(deserializer)?;
         Ok(Self {
             brief: arrived.brief.and_then(Arrived::read_map),
             attachments: arrived.attachments.and_then(Arrived::read_list_of_maps),
+            files: arrived.files,
         })
     }
 }
@@ -208,8 +213,19 @@ impl PeerMessageMarks {
     /// Whether the message carries no mark at all. An empty value is omitted
     /// wherever the member is serialized.
     pub fn is_empty(&self) -> bool {
-        let Self { brief, attachments } = self;
-        brief.is_none() && attachments.is_none()
+        let Self {
+            brief,
+            attachments,
+            files,
+        } = self;
+        brief.is_none() && attachments.is_none() && files.is_none()
+    }
+
+    /// The same marks with required file pins set.
+    #[must_use]
+    pub fn with_files(mut self, files: Vec<crate::artifact::FileRevision>) -> Self {
+        self.files = Some(files);
+        self
     }
 
     /// The same marks with the brief mark set.

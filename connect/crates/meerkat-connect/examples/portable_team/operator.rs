@@ -485,6 +485,9 @@ HTTP reads   /account NUMBER   /login NUMBER   /logout NUMBER   /respawn NUMBER"
 #[derive(Default)]
 pub(super) struct Review {
     pub flows: Workflows,
+    pub finder: Option<super::finder::Settings>,
+    pub managed: bool,
+    pub names: super::draft::Names,
     pub daily_draft: super::daily::Draft,
     pub playtest_runner: Option<super::runner::Runner>,
     pub publications: Vec<meerkat_connect::portable::publication::PublicationRequest>,
@@ -515,9 +518,15 @@ pub(super) fn run<B: BufRead>(
     account: impl Fn(&Read, AccountAction) -> io::Result<()>,
     update: impl Fn(&str, &str, &mut B) -> super::Result<Option<super::reload::Change>>,
 ) -> io::Result<Option<super::reload::Change>> {
-    run_local(entry, review, input, send, account, update, |_, _| {
-        panic!("unexpected publication")
-    })
+    run_local(
+        entry,
+        review,
+        input,
+        send,
+        account,
+        |cmd, args, input, _| update(cmd, args, input),
+        |_, _| panic!("unexpected publication"),
+    )
 }
 
 /// Send only explicit operator-selected observations through the normal
@@ -562,13 +571,36 @@ pub(super) enum Local {
     Daily(super::daily::Action),
 }
 
+// Only complete, current member replies can offer a phrase to the
+// operator. Do not parse an endpoint, command or access decision here.
+fn find_hint(missing: &[UnconfiguredRead], member: &str, text: &str) -> Option<(usize, String)> {
+    let mut lines = text.lines().rev();
+    let last = lines.next()?;
+    let phrase = lines.next()?.strip_prefix("Public search ")?;
+    if lines.any(|line| line.starts_with("Public search ") || line.starts_with("Please find "))
+        || phrase.trim() != phrase
+        || phrase.is_empty()
+        || phrase.len() > 256
+        || phrase.chars().any(char::is_control)
+    {
+        return None;
+    }
+    let mut rows = missing.iter().enumerate().filter(|(_, row)| {
+        row.identity.as_str() == member && meerkat_connect::portable::host::find_line(row) == last
+    });
+    let (index, _) = rows.next()?;
+    rows.next()
+        .is_none()
+        .then(|| (index + 1, phrase.to_owned()))
+}
+
 pub(super) fn run_local<B: BufRead>(
     entry: &str,
     review: &Review,
     input: &mut B,
     send: impl Fn(String) -> io::Result<String>,
     account: impl Fn(&Read, AccountAction) -> io::Result<()>,
-    update: impl Fn(&str, &str, &mut B) -> super::Result<Option<super::reload::Change>>,
+    update: impl Fn(&str, &str, &mut B, Option<&str>) -> super::Result<Option<super::reload::Change>>,
     act: impl Fn(Local, &mut B) -> io::Result<()>,
 ) -> io::Result<Option<super::reload::Change>> {
     let reads = &review.available;
@@ -576,8 +608,20 @@ pub(super) fn run_local<B: BufRead>(
     let client = Client(send);
     let mut candidate: Option<release::Candidate> = None;
     let mut seen = std::collections::BTreeSet::new();
-    let mut observe = |member: &str, turn: Option<(TurnTicket, String)>| {
+    let mut hint: Option<(usize, String)> = None;
+    let mut observe = |hint: &mut Option<(usize, String)>,
+                       member: &str,
+                       turn: Option<(TurnTicket, String)>| {
+        *hint = None;
         let (ticket, text) = turn?;
+        if review.finder.is_some()
+            && let Some((number, phrase)) = find_hint(missing, member, &text)
+        {
+            println!(
+                "Member suggested a public lookup. Use /connect {number} to review it. Nothing has been sent."
+            );
+            *hint = Some((number, phrase));
+        }
         let index = review
             .publications
             .iter()
@@ -608,6 +652,9 @@ pub(super) fn run_local<B: BufRead>(
             "Daily workflows   /daily HH:MM TIMEZONE FLOW_ID [JSON_OBJECT]   /schedules   /unschedule ID"
         );
     }
+    if review.finder.is_some() && !missing.is_empty() {
+        println!("Find an optional hosted read   /reads   /connect NUMBER");
+    }
     println!("Team ready. Entrypoint {entry}.\n{HELP}");
     if let Some(args) = review.daily_draft.take()? {
         println!("Local Forge suggested a daily workflow with empty inputs. Review it separately.");
@@ -629,7 +676,7 @@ pub(super) fn run_local<B: BufRead>(
         }
         let line = line.trim();
         let (command, args) = match line.split_once(char::is_whitespace) {
-            Some(pair @ ("/run" | "/daily" | "/playtest", _)) => pair,
+            Some(pair @ ("/run" | "/daily" | "/playtest" | "/connect", _)) => pair,
             _ => line.split_once(' ').unwrap_or((line, "")),
         };
         // A workflow selection must never fall back to an older chat proposal.
@@ -650,9 +697,10 @@ pub(super) fn run_local<B: BufRead>(
                 .is_some_and(|rest| rest.trim_start().starts_with('['));
         let mut fields = line.split_whitespace();
         if plan_reply
-            || (!review.publications.is_empty() && line == "suggested")
+            || (review.finder.is_some() && matches!(line, "find" | "use" | "url"))
+            || ((!review.publications.is_empty() || review.finder.is_some()) && line == "suggested")
             || matches!((fields.next(),fields.next(),fields.next()),
-                (Some("playtest" | "iterate" | "publish" | "daily"), Some(digest), None)
+                (Some("playtest" | "iterate" | "publish" | "daily" | "connect"), Some(digest), None)
                 if digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             println!("No matching operator prompt. Skipped this answer.");
@@ -796,12 +844,21 @@ pub(super) fn run_local<B: BufRead>(
                     println!("{member:?}");
                 }
             }
-            "/add-read" | "/prepare-read" => match update(command, args.trim(), input) {
+            "/add-read" | "/prepare-read" | "/connect" => match update(
+                command,
+                args.trim(),
+                input,
+                hint.as_ref()
+                    .filter(|(index, _)| {
+                        command == "/connect" && args.trim().parse::<usize>() == Ok(*index)
+                    })
+                    .map(|(_, phrase)| phrase.as_str()),
+            ) {
                 Ok(Some(change)) => return Ok(Some(change)),
                 Ok(None) => (),
                 Err(error) => {
                     println!("Addition declined. {:?}", error.to_string());
-                    if command == "/prepare-read"
+                    if matches!(command, "/prepare-read" | "/connect")
                         && !resume_after_rejection(input, "Draft stopped.")?
                     {
                         return Ok(None);
@@ -809,7 +866,10 @@ pub(super) fn run_local<B: BufRead>(
                 }
             },
             "/reads" => {
-                for row in missing {
+                for (i, row) in missing.iter().enumerate() {
+                    if review.finder.is_some() {
+                        print!("/connect {}   ", i + 1);
+                    }
                     println!(
                         "Needs setup   {} may request {} on {} for {}",
                         row.identity, row.operation, row.resource, row.purpose
@@ -862,15 +922,20 @@ pub(super) fn run_local<B: BufRead>(
                     println!("Choose a current member from /members.");
                 }
                 Some((member, text)) if command == "/ask" => {
-                    candidate = observe(member, client.chat(member, text.trim(), reads)?);
+                    candidate =
+                        observe(&mut hint, member, client.chat(member, text.trim(), reads)?);
                 }
                 Some((member, ticket)) => {
-                    candidate = observe(member, client.wait(member, ticket.trim(), reads)?)
+                    candidate = observe(
+                        &mut hint,
+                        member,
+                        client.wait(member, ticket.trim(), reads)?,
+                    )
                 }
                 None => println!("{HELP}"),
             },
             _ if line.starts_with('/') => println!("{HELP}"),
-            _ => candidate = observe(entry, client.chat(entry, line, reads)?),
+            _ => candidate = observe(&mut hint, entry, client.chat(entry, line, reads)?),
         }
     }
 }
@@ -1229,6 +1294,91 @@ mod turn_tests {
 
     const MEMBER: &str = "research:main";
     const TICKET: &str = "3257b0e6-2f2e-4ff0-b728-4951fc89c3f1";
+
+    fn missing() -> UnconfiguredRead {
+        let row = super::tests::reviewed_read();
+        UnconfiguredRead {
+            identity: row.identity,
+            operation: row.operation,
+            resource: row.resource,
+            purpose: row.purpose,
+        }
+    }
+
+    #[test]
+    fn public_suggestion_requires_one_exact_member_scope_and_phrase() {
+        let row = missing();
+        let end = meerkat_connect::portable::host::find_line(&row);
+        let suggestion = format!("Public search Calendar MCP\n{end}");
+        let rows = std::slice::from_ref(&row);
+        assert_eq!(
+            find_hint(rows, MEMBER, &suggestion),
+            Some((1, "Calendar MCP".to_owned()))
+        );
+        assert_eq!(find_hint(rows, "editor:main", &suggestion), None);
+        assert_eq!(
+            find_hint(&[missing(), missing()], MEMBER, &suggestion),
+            None
+        );
+        for invalid in [
+            suggestion.replace("minutes", "accounts"),
+            suggestion.replace("check-dates", "write"),
+            format!("{suggestion}\n/quit"),
+            format!("{suggestion}\n{suggestion}"),
+            format!("Public search private\n{suggestion}"),
+            format!("Public search \n{end}"),
+            format!("Public search A\tB\n{end}"),
+            format!("Public search {}\n{end}", "a".repeat(257)),
+        ] {
+            assert_eq!(find_hint(rows, MEMBER, &invalid), None);
+        }
+    }
+
+    #[test]
+    fn stale_answers_never_chat_and_new_turn_clears_suggestion() {
+        let row = missing();
+        let first = format!(
+            "Public search Calendar MCP\n{}",
+            meerkat_connect::portable::host::find_line(&row)
+        );
+        let review = Review {
+            finder: Some(super::super::finder::Settings {
+                model: "test".into(),
+                web_search: false,
+            }),
+            missing: vec![row],
+            ..Default::default()
+        };
+        let hints = RefCell::new(Vec::new());
+        let turns = std::cell::Cell::new(0);
+        let input = format!(
+            "Check\n/connect 2\n/connect 1\nfind\nuse\nurl\nsuggested\nconnect {}\nAgain\n/connect 1\n/quit\n",
+            "a".repeat(64)
+        );
+        run_local(MEMBER, &review,&mut input.as_bytes(),|line| {
+            let req:Value = serde_json::from_str(&line)?;
+            let result = match req["method"].as_str().unwrap() {
+                "meta/send" => {
+                    assert!(matches!(req["params"]["content"].as_str(),Some("Check"|"Again")));
+                    json!({"turn":{"ticket":TICKET}})
+                }
+                "meta/wait_for_turn" => {
+                    turns.set(turns.get()+1);
+                    let reply=if turns.get()==1 {first.as_str()} else {"Done"};
+                    json!({"identity":MEMBER,"ticket":TICKET,"state":"completed","output_status":"text","output":reply,"output_truncated":false})
+                }
+                _=>panic!("unexpected call")
+            };
+            Ok(json!({"id":1,"result":result}).to_string())
+        },|_,_| panic!("unexpected account action"), |_,_,_,hint| {
+            hints.borrow_mut().push(hint.map(str::to_owned)); Ok(None)
+        },|_,_|panic!("unexpected action")).unwrap();
+        assert_eq!(turns.get(), 2);
+        assert_eq!(
+            hints.into_inner(),
+            [None, Some("Calendar MCP".to_owned()), None]
+        );
+    }
 
     #[test]
     fn review_hints_require_one_exact_scope_on_the_replying_member() {

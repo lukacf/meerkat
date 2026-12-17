@@ -4,6 +4,7 @@ mod daily;
 mod draft;
 mod finder;
 mod http;
+mod managed;
 mod open;
 mod operator;
 mod playtest;
@@ -76,6 +77,8 @@ struct Options {
     /// Trusted absolute executable for separately confirmed tests of private releases.
     #[arg(long, requires = "interactive")]
     playtest_runner: Option<runner::Runner>,
+    #[arg(skip)]
+    finder: Option<finder::Settings>,
     // Only the local Forge handoff can propose this extra terminal review.
     #[arg(skip)]
     daily_draft: daily::Draft,
@@ -166,7 +169,14 @@ async fn run_with_config(
     {
         return Err("The local playtest example requires a standalone host without governance or process confinement rules".into());
     }
-    let mut expected = None;
+    // Guided restarts look up only the current selection's committed additions.
+    // A directory listing must never decide which services to load.
+    let mut expected = if guided && options.add_reads.is_empty() && options.apply_reads_at.is_none()
+    {
+        managed::recover(&mut options).await?
+    } else {
+        None
+    };
     while let Some((change, selection)) =
         Box::pin(run_team(&options, &config, expected.as_ref(), guided)).await?
     {
@@ -359,19 +369,23 @@ async fn run_team(
                 .ok_or("expected a required HTTP server from --check")
         })
         .transpose()?;
-    let start = match options.apply_reads_at {
-        Some(epoch) => Start::Append { epoch, expected },
-        None => Start::Open,
-    };
     let mut accounts = None;
-    let result = Box::pin(inputs.prepare(root, start, |state| {
+    let resolver = |state: Option<&std::path::Path>| {
         let (resolver, owner) = http::Accounts::open(project, state, config)?;
         if state.is_some() {
             accounts = Some(owner);
         }
         Ok(resolver)
-    }))
-    .await;
+    };
+    let result = match (options.apply_reads_at, expected) {
+        (None, Some(selection)) => {
+            Box::pin(inputs.resume_selected(root, selection, resolver)).await
+        }
+        (Some(epoch), _) => {
+            Box::pin(inputs.prepare(root, Start::Append { epoch, expected }, resolver)).await
+        }
+        (None, None) => Box::pin(inputs.prepare(root, Start::Open, resolver)).await,
+    };
     let local = result.map_err(|error| -> Box<dyn std::error::Error + Send + Sync> {
         match error.downcast_ref::<DeclarationError>() {
             Some(DeclarationError::Review { fields, epoch }) => format!(
@@ -420,6 +434,7 @@ async fn run_team(
         prepared,
         accounts,
         options.interactive,
+        guided,
         &inputs,
         &local.generation_dir,
     ))
@@ -431,6 +446,7 @@ async fn serve(
     team: PreparedMetaTeam,
     accounts: Option<http::Accounts<'_>>,
     interactive: bool,
+    guided: bool,
     inputs: &reload::Inputs<'_>,
     generation: &std::path::Path,
 ) -> Result<Option<reload::Change>> {
@@ -454,9 +470,23 @@ async fn serve(
         let team = PortableTeam::parse(&inputs.options.project, inputs.team)?;
         let mut flows = operator::Workflows::from_team(&team)?;
         flows.binding = daily::binding(inputs);
+        let managed = guided && cfg!(unix) && inputs.managed();
+        let finder = if managed {
+            inputs.options.finder.clone()
+        } else {
+            None
+        };
+        let names = if finder.is_some() {
+            inputs.reserved_names()?
+        } else {
+            Default::default()
+        };
         Some(Arc::new(operator::Review {
             daily_draft: inputs.options.daily_draft.clone(),
             playtest_runner: inputs.options.playtest_runner.clone(),
+            managed,
+            finder,
+            names,
             publications: publication_requests,
             available: optional_reads,
             missing: unconfigured_reads,
@@ -891,6 +921,7 @@ mod tests {
                 startup: StartupAccount::default(),
                 interactive: false,
                 playtest_runner: None,
+                finder: None,
                 daily_draft: Default::default(),
             };
             assert!(run(options).await.unwrap_err().to_string().contains(reason));
@@ -921,6 +952,7 @@ mod tests {
             startup: StartupAccount::default(),
             interactive: false,
             playtest_runner: None,
+            finder: None,
             daily_draft: Default::default(),
         };
         assert!(

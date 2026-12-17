@@ -448,7 +448,7 @@ mod tests {
                     &mut input,
                     |_| panic!("unexpected chat"),
                     |_, _| panic!("unexpected account command"),
-                    |_, _, _| panic!("unexpected addition"),
+                    |_, _, _, _| panic!("unexpected addition"),
                     |action, _| {
                         let operator::Local::Daily(Action::Create(spec)) = action else {
                             panic!("unexpected operator action")

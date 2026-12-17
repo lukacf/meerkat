@@ -1,8 +1,8 @@
-//! Ordered file pins for one team selection. The caller holds Meta’s state claim
-//! and has already checked the files and their scopes. A pin grants no access.
+//! Ordered file pins for one team selection. Previewing the pins requires no
+//! claim. Startup checks them again under Meta's claim. A pin grants no access.
 
 use super::{ContentDigest, DeclarationError, Result};
-use meerkat_mob::{MobDefinition, MobStorage};
+use meerkat_mob::{MobDefinition, MobDefinitionSnapshot, MobStorage};
 use meerkat_mobkit::{
     mob_composition_manifest::{
         MobStorageProvenance, persistent_mob_storage, verify_before_resume,
@@ -83,6 +83,35 @@ pub(super) struct Update {
     pub receipt: SpecUpdateReceipt,
 }
 
+async fn snapshot(path: &Path) -> Result<Option<MobDefinitionSnapshot>> {
+    if path.try_exists()? {
+        Ok(MobStorage::read_definition_snapshot(path).await?)
+    } else {
+        Ok(None)
+    }
+}
+
+fn desired_definition(supplied: &MobDefinition) -> MobDefinition {
+    let mut desired = supplied.clone();
+    auto_mark_declared_resume_overrides(&mut desired);
+    desired
+}
+
+// Recovering pins must never turn a crash between pin and commit into a
+// declaration. Only explicit preparation can propose or retry that update.
+pub(super) async fn verify_resume(
+    state: &Path,
+    supplied: &MobDefinition,
+    digests: &[ContentDigest],
+) -> Result<()> {
+    let path = state.join(EVENT_LOG_DB_FILE_NAME);
+    match snapshot(&path).await? {
+        Some(stored) if stored.definition() == &desired_definition(supplied) => Ok(()),
+        None if digests.is_empty() => Ok(()),
+        _ => Err("pinned files lack a matching committed team definition".into()),
+    }
+}
+
 pub(super) async fn configure(
     store: &dyn ToolkitStore,
     generation: Uuid,
@@ -98,20 +127,14 @@ pub(super) async fn configure(
         return Ok(None);
     }
     let path = state.join(EVENT_LOG_DB_FILE_NAME);
-    let snapshot = if path.try_exists()? {
-        MobStorage::read_definition_snapshot(&path).await?
-    } else {
-        None
-    };
-    let Some(snapshot) = snapshot else {
+    let Some(snapshot) = snapshot(&path).await? else {
         if apply_at.is_some() {
             return Err("no existing team definition at this destination".into());
         }
         pin(store, generation, digests).await?;
         return Ok(None);
     };
-    let mut desired = supplied.clone();
-    auto_mark_declared_resume_overrides(&mut desired);
+    let desired = desired_definition(supplied);
     if snapshot.definition() == &desired {
         if old_len != digests.len() {
             return Err("stored team already has these gates without matching file pins".into());
@@ -151,28 +174,58 @@ pub(super) async fn configure(
     }))
 }
 
-pub(super) async fn existing(
+async fn read(
     store: &dyn ToolkitStore,
     generation: Uuid,
-    digests: &[ContentDigest],
 ) -> Result<Option<(StoredRecord, Vec<ContentDigest>)>> {
     store.capabilities().require_durable_contract()?;
     if generation.is_nil() {
         return Err("missing team selection generation".into());
     }
+    let Some(record) = store.get(&key(generation)).await? else {
+        return Ok(None);
+    };
+    let prior = decode(generation, &record)?;
+    Ok(Some((record, prior)))
+}
+
+pub(super) async fn pinned(
+    store: &dyn ToolkitStore,
+    generation: Uuid,
+) -> Result<Vec<ContentDigest>> {
+    Ok(read(store, generation)
+        .await?
+        .map(|(_, pins)| pins)
+        .unwrap_or_default())
+}
+
+pub(super) async fn verify_pins(
+    store: &dyn ToolkitStore,
+    generation: Uuid,
+    digests: &[ContentDigest],
+) -> Result<()> {
+    if pinned(store, generation).await? != digests {
+        return Err(CONFLICT.into());
+    }
+    Ok(())
+}
+
+pub(super) async fn existing(
+    store: &dyn ToolkitStore,
+    generation: Uuid,
+    digests: &[ContentDigest],
+) -> Result<Option<(StoredRecord, Vec<ContentDigest>)>> {
     if !distinct(digests) {
         return Err("duplicate destination file digest".into());
     }
-    let current = store.get(&key(generation)).await?;
-    let prior = current
+    let current = read(store, generation).await?;
+    if current
         .as_ref()
-        .map(|r| decode(generation, r))
-        .transpose()?
-        .unwrap_or_default();
-    if !digests.starts_with(&prior) {
+        .is_some_and(|(_, prior)| !digests.starts_with(prior))
+    {
         return Err("supply all previously pinned destination files unchanged and in order before new files".into());
     }
-    Ok(current.map(|record| (record, prior)))
+    Ok(current)
 }
 
 async fn pin(store: &dyn ToolkitStore, generation: Uuid, digests: &[ContentDigest]) -> Result<()> {
@@ -283,6 +336,8 @@ mod tests {
             pin(&store, generation, pins).await.unwrap();
         }
         let store = SqliteStore::open_existing(&path).unwrap();
+        assert_eq!(pinned(&store, generation).await.unwrap(), pins);
+        assert!(verify_resume(&state, &desired, pins).await.is_err());
         let retry = |at, old: MobDefinition| {
             configure(&store, generation, pins, &state, &desired, at, move |_| {
                 Ok(old)
@@ -298,6 +353,7 @@ mod tests {
                 .is_some()
         );
         assert!(retry(None, prior.clone()).await.unwrap().is_none());
+        verify_resume(&state, &desired, pins).await.unwrap();
         assert!(retry(NonZeroU64::new(1), prior).await.is_err());
         let snapshot = MobStorage::read_definition_snapshot(state.join(EVENT_LOG_DB_FILE_NAME))
             .await
@@ -329,15 +385,20 @@ mod tests {
         };
         let store = SqliteStore::open_existing(&path).unwrap();
         pin(&store, id, &pins[..2]).await.unwrap();
+        verify_pins(&store, id, &pins[..2]).await.unwrap();
+        assert!(verify_pins(&store, id, &pins).await.is_err());
         let reordered = [pins[1].clone(), pins[0].clone()];
         let changed = [pins[0].clone(), pins[2].clone()];
         for invalid in [&pins[..0], &pins[..1], &reordered, &changed] {
+            assert!(verify_pins(&store, id, invalid).await.is_err());
             assert!(pin(&store, id, invalid).await.is_err());
         }
         assert_eq!(store.get(&key(id)).await.unwrap().unwrap(), first);
         pin(&store, id, &pins).await.unwrap();
         let other = Uuid::new_v4();
         pin(&store, other, &reordered).await.unwrap();
+        assert_eq!(pinned(&store, other).await.unwrap(), reordered);
+        assert_eq!(pinned(&store, id).await.unwrap(), pins);
         let saved = store.get(&key(id)).await.unwrap().unwrap();
         assert_eq!(saved.revision, 2);
         assert_eq!(decode(id, &saved).unwrap(), pins);
@@ -427,6 +488,7 @@ mod tests {
             })
             .await
             .unwrap();
+        assert!(pinned(&store, id).await.is_err());
         for list in [&pins[..2], &pins[..]] {
             assert_eq!(
                 pin(&store, id, list).await.unwrap_err().to_string(),

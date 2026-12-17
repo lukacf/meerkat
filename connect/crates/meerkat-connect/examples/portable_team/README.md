@@ -62,11 +62,11 @@ independently approved file digest to choose that destination explicitly.
 It can have existing accounts and grants. Stop the previous host before
 changing selections.
 
-Optional reads remain unavailable until configured and granted. If you add
-reads after launch, include each `--add-reads FILE --add-reads-sha256 PIN`
-pair in order on subsequent opens. After reviewing an interrupted
-addition, you can also supply `--apply-reads-at EPOCH` to `open` using
-the exact Meta epoch. See below for inspection and sign-out commands.
+Optional reads remain unavailable until configured and granted. On Unix,
+`open` keeps private copies of new additions for [guided restart](#find-a-read-for-a-running-member).
+If you previously supplied external files, include each
+`--add-reads FILE --add-reads-sha256 PIN` pair in order on subsequent opens.
+See [restart and recovery](#restart-and-recovery) after an interruption.
 
 ## Find a missing startup read
 
@@ -121,8 +121,9 @@ governance rules, confinement or preconfigured MCP servers.
 
 A blank line, missing evidence, malformed reply or mismatched operation
 stops setup. Restart with a more specific question or use `/http` to
-enter a known route manually. The finder covers required hosted reads.
-It cannot install local programs, grant optional access or publish builds.
+enter a known route manually. The same finder can help a
+[running member](#find-a-read-for-a-running-member). It cannot install
+local programs, grant optional access or publish builds.
 
 ## Reuse live reads during setup
 
@@ -477,6 +478,57 @@ workflow can be canceled while an already-started member turn resumes.
 That turn can still spend model tokens and use its approved reads.
 Check the member's activity as well as the workflow before retrying.
 
+## Find a read for a running member
+
+Suppose the researcher needs a document to confirm a launch date. The team
+already declares that it may request this read, but there is no tool for
+it yet. On Unix, use `portable_team open TEAM --find-reads MODEL` or pass
+`--find-reads MODEL` to the local Forge launcher. Add `--web-search` only
+if the question can go to a search provider. The same
+[host restrictions and disclosure rules](#find-a-missing-startup-read)
+apply as at startup. Forge can be closed throughout.
+
+1. Ask the member what it needs or type `/reads`. Choose a missing scope,
+   for example `/connect 1`. Check the member, operation, resource and
+   purpose. The latest member reply can supply a proposed public search
+   phrase for that one scope. It cannot initiate a search.
+2. Enter your own public description or type `suggested` to select the
+   member's wording. Check it for private details. Only `find` sends
+   the displayed question to a fresh finder session. If setup stops and
+   the terminal asks for `/resume-chat`, it discards input until you
+   type that command or `/quit`.
+3. Check the cited source independently. Select a verified endpoint,
+   confirm the exact read-only operation, review or correct the public
+   arguments and enter the account subject as in startup setup. Never
+   paste credentials. The member can see the final public arguments.
+4. Finish outstanding turns. Review the fixed scope, generated names and
+   proposed update. Press Enter to decline or type the fresh
+   `connect DIGEST` from this prompt. Meta can rebuild only an idle team.
+   Open turn tickets expire. **Existing daily schedules will no longer
+   run on the changed deployment.** Use `/schedules`, `/unschedule` and
+   a fresh `/daily` to review and restore each schedule.
+5. Check `/reads` again. Use the newly configured row number, which may
+   differ from the missing scope number. Sign in with `/login N`, check
+   `/account N`, then use `/grant N` and type the tool name for ten
+   minutes of access. Use `/respawn N` and confirm the idle member's name
+   to make the tool available in its existing session. Ask it to continue.
+   To end access, use `/revoke N`. Use `/logout N` to sign out locally.
+
+On a guided restart, open the same team with the same state directory.
+No finder flags are needed. The host checks the selected generation's
+ordered file digests against private copies in `STATE/reads/DIGEST.json`.
+This includes manual additions accepted from this guided session.
+An unrelated file in that directory has no effect. A missing or changed
+selected file stops the launch. Restore the original private file before
+retrying. Opening the team never renews a grant.
+
+Deployments using external addition paths stay on the explicit file
+workflow below. They cannot use `/connect`. After an interrupted update,
+inspect the selected pins and epoch before retrying. For an explicit
+recovery, supply each reviewed file and digest in order, including any
+private copies. Only use `--apply-reads-at EPOCH` for an update you
+have checked again against the current definition.
+
 ## Add a read after the team asks for it
 
 An operator can provide a missing optional read without giving the team
@@ -586,7 +638,7 @@ starts run `run_with_decision` without the one-time update flag.
 
 ### Restart and recovery
 
-Keep every added file unchanged. Supply each `--add-reads` and matching
+For the explicit file workflow, keep every added file unchanged. Supply each `--add-reads` and matching
 `--add-reads-sha256` in their original order on each restart. Append one
 file per update to an existing team. A file can cover several missing
 optional scopes. It cannot replace a route, reuse a tool or server name,
@@ -1056,6 +1108,11 @@ profile and target directory.
   --features meta-host --example portable_team http_operator_processes \
   -- --ignored
 ```
+
+The `connect_http_operator_processes` case uses a member suggestion and
+a disposable finder. It checks declined disclosure, stale confirmation,
+a live read, rejection of missing and changed files, and resumption with
+the same conversation and grant before revocation and sign-out.
 
 The scripted researcher lists candidates, reads a recipe by digest and
 quotes its reference in a reply. The operator uses that reference after

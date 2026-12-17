@@ -33,7 +33,7 @@ pub(super) struct Open {
     /// Trusted absolute executable for separately confirmed tests of private releases.
     #[arg(long)]
     playtest_runner: Option<super::runner::Runner>,
-    /// Offer /find for a public description of a missing startup read.
+    /// Offer /find and /connect for missing hosted reads in the trusted terminal.
     #[arg(long, value_name="MODEL", value_parser=super::finder::model_id)]
     find_reads: Option<String>,
     /// Allow Core web search during a confirmed /find request.
@@ -172,6 +172,13 @@ impl Open {
             meerkat_config: self.meerkat_config,
             interactive: true,
             playtest_runner: self.playtest_runner,
+            finder: self
+                .find_reads
+                .clone()
+                .map(|model| super::finder::Settings {
+                    model,
+                    web_search: self.web_search,
+                }),
             daily_draft,
             add_reads: self.add_reads,
             add_reads_sha256: self.add_reads_sha256,

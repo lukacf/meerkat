@@ -31,6 +31,11 @@ enum Request {
     ),
     Hold(release::Candidate, oneshot::Sender<Option<release::Prompt>>),
     Decide(bool, oneshot::Sender<String>),
+    Find(
+        String,
+        oneshot::Sender<super::Result<meerkat_connect::provisioning::lead::ReadLead>>,
+    ),
+    Cache(Vec<u8>, oneshot::Sender<super::Result<std::path::PathBuf>>),
     Preview(Vec<u8>, oneshot::Sender<Result<reload::Preview, String>>),
 }
 
@@ -59,7 +64,6 @@ fn exchange(
     requests: mpsc::Sender<Request>,
     entry: String,
     interactive: Option<Arc<operator::Review>>,
-    project: String,
 ) -> io::Result<Option<reload::Change>> {
     let mut input = io::stdin().lock();
     let submit = |command| {
@@ -90,8 +94,8 @@ fn exchange(
                 println!("{result}");
                 Ok(())
             },
-            |command, args, input| {
-                reload::request(&project, &reads, command, args, input, |bytes| {
+            |command, args, input, suggested| {
+                let preview = |bytes| -> super::Result<_> {
                     let (reply, response) = oneshot::channel();
                     requests
                         .blocking_send(Request::Preview(bytes, reply))
@@ -99,7 +103,34 @@ fn exchange(
                     Ok(response
                         .blocking_recv()
                         .map_err(|_| "no preview received")??)
-                })
+                };
+                let cache = |bytes| {
+                    let (reply, response) = oneshot::channel();
+                    requests
+                        .blocking_send(Request::Cache(bytes, reply))
+                        .map_err(|_| "Meta stopped")?;
+                    response
+                        .blocking_recv()
+                        .map_err(|_| "Read storage interrupted")?
+                };
+                if command == "/connect" {
+                    return reload::connect(
+                        &reads,
+                        args,
+                        suggested,
+                        input,
+                        |need| {
+                            let (reply, response) = oneshot::channel();
+                            requests
+                                .blocking_send(Request::Find(need, reply))
+                                .map_err(|_| "Meta stopped")?;
+                            response.blocking_recv().map_err(|_| "Finder stopped")?
+                        },
+                        preview,
+                        cache,
+                    );
+                }
+                reload::request(&reads, command, args, input, preview, cache)
             },
             |action, input| {
                 let candidate = match action {
@@ -291,10 +322,8 @@ async fn serve_commands(
     // A blocking terminal read cannot be cancelled. Keep it off Tokio's
     // blocking pool and give the I/O thread no runtime handle or team state.
     let (sender, mut requests) = mpsc::channel(1);
-    let project = inputs.options.project.clone();
     let review = interactive.clone();
-    let worker =
-        thread::Builder::new().spawn(move || exchange(sender, entry, interactive, project))?;
+    let worker = thread::Builder::new().spawn(move || exchange(sender, entry, interactive))?;
     // Keep the held gate here. The terminal sees only its prompt, and
     // interrupting the read cannot drop the sole handle to a pending gate.
     let mut pending: Option<release::Held> = None;
@@ -377,6 +406,41 @@ async fn serve_commands(
         let response = async {
             let (command, reply) = match request {
                 Request::Operator(cmd, reply) => (cmd, reply),
+                Request::Find(need, reply) => {
+                    let result = match review.as_ref().and_then(|plan| plan.finder.as_ref()) {
+                        Some(settings)
+                            if inputs.files_unchanged() && runtime.speaks_for_composition() =>
+                        {
+                            let finder = super::finder::Finder {
+                                model: &settings.model,
+                                web_search: settings.web_search,
+                                config: inputs.config,
+                            };
+                            Box::pin(finder.query(&need)).await
+                        }
+                        _ => Err("Finder unavailable for this deployment".into()),
+                    };
+                    let _ = reply.send(result);
+                    return;
+                }
+                Request::Cache(bytes, reply) => {
+                    let result = match inputs.options.state_dir.as_deref() {
+                        Some(root)
+                            if inputs.files_unchanged()
+                                && runtime.speaks_for_composition()
+                                && review.as_ref().is_some_and(|plan| plan.managed) =>
+                        {
+                            super::managed::save(
+                                root,
+                                &bytes,
+                                &super::ContentDigest::of_bytes(&bytes),
+                            )
+                        }
+                        _ => Err("The selected deployment changed".into()),
+                    };
+                    let _ = reply.send(result);
+                    return;
+                }
                 Request::Playtest(candidate, reply) => {
                     submitted = None;
                     let test = match &review {

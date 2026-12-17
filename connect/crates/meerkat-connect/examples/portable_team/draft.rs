@@ -99,7 +99,7 @@ fn http_route(input: &mut impl BufRead, source: Source, row: Value) -> Result<Va
 }
 
 mod startup;
-pub(super) use startup::StartupDraft;
+pub(super) use startup::{Names, StartupDraft, found};
 
 pub(super) fn startup(team: &super::PortableTeam, input: &mut impl BufRead) -> Result<Vec<u8>> {
     StartupDraft::collect(team, input, None, None)?.document()
@@ -166,7 +166,7 @@ pub(super) fn collect(
     document_bytes(&document)
 }
 
-fn document_bytes(document: &serde_json::Value) -> Result<Vec<u8>> {
+pub(super) fn document_bytes(document: &serde_json::Value) -> Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec_pretty(document)?;
     bytes.push(b'\n');
     Ok(bytes)
@@ -292,7 +292,7 @@ fn confirm_and_save(
     save_private(path, bytes)
 }
 
-fn save_private(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn save_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("expected a file path")?)?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;

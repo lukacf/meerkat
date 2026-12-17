@@ -28,6 +28,43 @@ pub(super) struct Inputs<'a> {
 }
 
 impl Inputs<'_> {
+    // Keep manually located additions on their explicit restart path. Never
+    // silently start a combined deployment that needs both modes of recovery.
+    pub(super) fn managed(&self) -> bool {
+        let Some(root) = self.options.state_dir.as_deref() else {
+            return false;
+        };
+        self.options.add_reads.len() == self.additions.len()
+            && self
+                .options
+                .add_reads
+                .iter()
+                .zip(self.additions)
+                .all(|(path, bytes)| {
+                    super::managed::verify(root, &ContentDigest::of_bytes(bytes))
+                        .is_ok_and(|selected| path.canonicalize().is_ok_and(|p| p == selected))
+                })
+    }
+
+    pub(super) fn reserved_names(&self) -> Result<draft::Names> {
+        let mut names = draft::Names::default();
+        for bytes in self
+            .destination
+            .into_iter()
+            .chain(self.additions.iter().map(Vec::as_slice))
+        {
+            let doc: Value = serde_json::from_slice(bytes)?;
+            for field in ["snapshots", "startup_http_reads", "http_reads"] {
+                if let Some(rows) = doc[field].as_array() {
+                    for row in rows {
+                        names.reserve(row);
+                    }
+                }
+            }
+        }
+        Ok(names)
+    }
+
     // Avoid interrupting a healthy team when one of its inputs has gone
     // missing. The startup digest checks still decide what can be mounted.
     pub fn files_unchanged(&self) -> bool {
@@ -92,13 +129,93 @@ impl Inputs<'_> {
     }
 }
 
+fn warn_about_schedules(review: &operator::Review) {
+    if !review.flows.reviewed.is_empty() {
+        println!(
+            "Existing daily schedules cannot run on the changed team. After updating, check /schedules, remove the old entries with /unschedule and review each /daily again."
+        );
+    }
+}
+
+/// Configure only an already declared missing read. The original team
+/// epoch, private route bytes and one-time challenge are checked together.
+/// Nothing here can issue the separate identity grant.
+pub(super) fn connect(
+    review: &operator::Review,
+    args: &str,
+    suggested: Option<&str>,
+    input: &mut impl BufRead,
+    find: impl FnOnce(String) -> Result<meerkat_connect::provisioning::lead::ReadLead>,
+    preview: impl FnOnce(Vec<u8>) -> Result<Preview>,
+    cache: impl FnOnce(Vec<u8>) -> Result<PathBuf>,
+) -> Result<Option<Change>> {
+    let settings = review
+        .finder
+        .as_ref()
+        .ok_or("Open with --find-reads MODEL and managed additions to enable discovery")?;
+    let number = args
+        .parse::<usize>()
+        .map_err(|_| "Choose a /connect number from /reads")?;
+    let scope = number
+        .checked_sub(1)
+        .and_then(|i| review.missing.get(i))
+        .ok_or("Choose a /connect number from /reads")?;
+    println!(
+        "{} may request {} on {} for {}. Setup alone gives no access.",
+        scope.identity, scope.operation, scope.resource, scope.purpose
+    );
+    let need = super::finder::confirm(&settings.model, settings.web_search, suggested, input)?;
+    let lead = find(need)?;
+    let mut route = draft::found(
+        input,
+        lead,
+        json!({"member":scope.identity,"operation":scope.operation,"resource":scope.resource,"purpose":scope.purpose}),
+    )?;
+    review
+        .names
+        .clone()
+        .assign(&mut route, scope.resource.as_str(), number);
+    let bytes =
+        draft::document_bytes(&json!({"project":review.flows.project,"http_reads":[route]}))?;
+    let digest = ContentDigest::of_bytes(&bytes);
+    let proposed = preview(bytes.clone())?;
+    let epoch = proposed.epoch;
+    let rendered = serde_json::to_string_pretty(&json!({
+        "review_id":uuid::Uuid::new_v4(),
+        "project":review.flows.project,"deployment":review.flows.binding,
+        "epoch":epoch,"addition_sha256":digest,"proposal":proposed.report
+    }))?;
+    println!(
+        "Review this optional read and the fixed arguments. Verify the endpoint and account you entered.\n{rendered}"
+    );
+    println!(
+        "Applying saves the private route and rebuilds the idle team. Open tickets expire. Sign-in and a grant are separate."
+    );
+    warn_about_schedules(review);
+    let expected = format!("connect {}", ContentDigest::of_bytes(rendered.as_bytes()));
+    print!("Type {expected} to declare this update or press Enter to cancel > ");
+    if !operator::confirmed(input, &expected)? {
+        println!("Cancelled. No definition change requested.");
+        return Ok(None);
+    }
+    let path = cache(bytes)?;
+    println!(
+        "Stored private read {digest}. After setup, check /reads for the new number. Use /login, /grant and /respawn in that order."
+    );
+    Ok(Some(Change {
+        path,
+        digest,
+        epoch,
+    }))
+}
+
 pub(super) fn request(
-    project: &str,
     review: &operator::Review,
     command: &str,
     args: &str,
     input: &mut impl BufRead,
     preview: impl FnOnce(Vec<u8>) -> Result<Preview>,
+    cache: impl FnOnce(Vec<u8>) -> Result<PathBuf>,
 ) -> Result<Option<Change>> {
     if review.missing.is_empty() {
         return Err("no unconfigured optional reads".into());
@@ -117,7 +234,12 @@ pub(super) fn request(
     }
     let path = PathBuf::from(path);
     let bytes = if guided {
-        draft::collect(project, &review.missing, &review.suggestions, input)?
+        draft::collect(
+            &review.flows.project,
+            &review.missing,
+            &review.suggestions,
+            input,
+        )?
     } else {
         fs::read(&path)?
     };
@@ -132,7 +254,13 @@ pub(super) fn request(
     let epoch = proposal.epoch;
     println!("Review the additional reads at Meta epoch {epoch}.");
     println!("{}", serde_json::to_string_pretty(&proposal.report)?);
-    println!("If applied, keep the file and include these arguments on every restart.");
+    if review.managed {
+        println!(
+            "Applying stores a private copy for guided restart. Keep the original and these arguments for recovery."
+        );
+    } else {
+        println!("If applied, keep the file and include these arguments on every restart.");
+    }
     println!(
         "  File for --add-reads   {path:?}\n  Digest for --add-reads-sha256   {}",
         digest.as_str()
@@ -140,6 +268,7 @@ pub(super) fn request(
     println!(
         "Applying will rebuild the idle team. Open turn tickets expire. No new grant will be issued."
     );
+    warn_about_schedules(review);
     print!("Type apply {epoch} to declare this update or press Enter to cancel > ");
     if !operator::confirmed(input, &format!("apply {epoch}"))? {
         println!("Cancelled. No definition change requested.");
@@ -148,6 +277,7 @@ pub(super) fn request(
     if fs::read(&path)? != bytes {
         return Err("the addition changed during review".into());
     }
+    let path = if review.managed { cache(bytes)? } else { path };
     Ok(Some(Change {
         path,
         digest,
@@ -184,6 +314,10 @@ mod tests {
     use super::*;
     use meerkat_connect::embedded::{Id, UnconfiguredRead};
 
+    fn no_cache(_: Vec<u8>) -> Result<PathBuf> {
+        panic!("unexpected cache write")
+    }
+
     fn review() -> operator::Review {
         operator::Review {
             missing: vec![UnconfiguredRead {
@@ -207,9 +341,14 @@ mod tests {
         let mut input = "apply 1\n".as_bytes();
         let mut review = review();
         for expected in ["reviewed SHA-256", "no unconfigured"] {
-            let result = request("project", &review, "/add-read", &args, &mut input, |_| {
-                panic!("unexpected preview")
-            });
+            let result = request(
+                &review,
+                "/add-read",
+                &args,
+                &mut input,
+                |_| panic!("unexpected preview"),
+                no_cache,
+            );
             assert!(result.err().unwrap().to_string().contains(expected));
             assert_eq!(input, b"apply 1\n");
             review.missing.clear();
@@ -225,7 +364,6 @@ mod tests {
         let args = format!("{} {}", digest.as_str(), file.display());
         let confirm = |mut input: &[u8]| {
             request(
-                "project",
                 &review(),
                 "/add-read",
                 &args,
@@ -237,6 +375,7 @@ mod tests {
                         report: Value::Null,
                     })
                 },
+                no_cache,
             )
             .unwrap()
         };
@@ -249,6 +388,45 @@ mod tests {
         assert_eq!(change.epoch.get(), 7);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn guided_manual_addition_uses_private_copy_only_after_confirmation() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("manual.json");
+        let data = b"reviewed";
+        fs::write(&file, data).unwrap();
+        let digest = ContentDigest::of_bytes(data);
+        let args = format!("{digest} {}", file.display());
+        let mut review = review();
+        review.managed = true;
+        let confirm = |mut input: &[u8]| {
+            request(
+                &review,
+                "/add-read",
+                &args,
+                &mut input,
+                |_| {
+                    Ok(Preview {
+                        epoch: NonZeroU64::new(7).unwrap(),
+                        report: Value::Null,
+                    })
+                },
+                |bytes| super::super::managed::save(root.path(), &bytes, &digest),
+            )
+            .unwrap()
+        };
+        assert!(confirm(b"apply 6\n").is_none());
+        assert!(!root.path().join("reads").exists());
+        let change = confirm(b"apply 7\n").unwrap();
+        assert_ne!(change.path, file);
+        fs::remove_file(&file).unwrap();
+        assert_eq!(
+            super::super::managed::verify(root.path(), &digest).unwrap(),
+            change.path
+        );
+        assert_eq!(fs::read(change.path).unwrap(), data);
+    }
+
     #[test]
     fn oversized_draft_answer_cannot_supply_the_next_command() {
         let mut bytes = vec![b'a'; 1024 * 1024 + 1];
@@ -256,12 +434,12 @@ mod tests {
         let mut input = bytes.as_slice();
         assert!(
             request(
-                "project",
                 &review(),
                 "/prepare-read",
                 "new.json",
                 &mut input,
-                |_| panic!("unexpected preview")
+                |_| panic!("unexpected preview"),
+                no_cache
             )
             .is_err()
         );

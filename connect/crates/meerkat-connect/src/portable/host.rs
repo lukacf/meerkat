@@ -163,6 +163,15 @@ pub struct ReviewedRead {
     pub public_arguments: PublicReadArguments,
 }
 
+/// A scoped request for help preparing a missing read. This text is a
+/// hint only. It carries no provider, account, tool name or authority.
+pub fn find_line(row: &UnconfiguredRead) -> String {
+    format!(
+        "Please find {} on {} for {} ({}).",
+        row.operation, row.resource, row.purpose, row.identity
+    )
+}
+
 impl ReviewedRead {
     /// An optional last line in a member's reply. A host may highlight the
     /// matching row for the replying member. This discloses only the declared
@@ -348,8 +357,8 @@ impl PortableTeam {
                     .get_mut(row.identity.as_str())
                     .ok_or(HostError::UnresolvedGate)?;
                 instructions.push(format!(
-                    "Optional read of {} on {} for {}. This needs destination setup.",
-                    row.operation, row.resource, row.purpose
+                    "Optional read of {} on {} for {}. This needs destination setup. If needed, explain why. If the operator supports public lookup, you may propose one search. Put Public search followed by a space and up to 256 bytes of public service terms on its own line. Omit private data, selectors, project names and account details. End a setup suggestion with this exact line.\n{}",
+                    row.operation, row.resource, row.purpose, find_line(row)
                 ));
             }
             let mut discovery = BTreeMap::new();

@@ -392,6 +392,13 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "Requires the built portable_team example, Python 3 and Linux."]
+    async fn connect_http_operator_processes() {
+        operator_processes("connect_acceptance.py", 1).await;
+    }
+
+    #[cfg(target_os = "linux")]
     async fn operator_processes(script: &str, logins: usize) {
         let peer = McpOAuthFixture::spawn().await.unwrap();
         let binary = std::env::current_exe()
@@ -419,6 +426,9 @@ mod tests {
             assert!(!log.contains(marker));
         }
         assert!(output.status.success(), "{log}");
+        if script == "connect_acceptance.py" {
+            assert!(log.contains("Verified /connect through live read, restart and revocation."));
+        }
         if script == "startup_acceptance.py"
             && std::env::var("CONNECT_GUIDED_INTERVIEW").as_deref() == Ok("1")
         {

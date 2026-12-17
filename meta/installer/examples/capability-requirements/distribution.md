@@ -44,6 +44,10 @@ add `--find-reads MODEL` to the launcher command. At the terminal type
 `/find` and review the public description before sending it to that model.
 You can enable Core web search for these questions with `--web-search`.
 Only the terminal operator selects the endpoint, account and access.
+On Unix, this also enables [finding a read for a running member](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#find-a-read-for-a-running-member).
+Use `/reads` and `/connect N` for a declared optional read. The team can
+resume with the saved route after Forge exits. Account sign-in and a
+time-limited grant remain separate steps.
 To [reuse live reads](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#reuse-live-reads-during-setup)
 from a previous team, add `--read-catalog /absolute/path/to/startup.json SHA256`
 with the previously reviewed digest. Connect proposes exact matches in the

@@ -60,30 +60,11 @@ fn manual(
         let lead = finder
             .ok_or("The host must enable --find-reads MODEL to offer /find")?
             .find(input)?;
-        let source = choose_source(input, false)?;
-        let mut route = choose_endpoint(
+        let route = found(
             input,
-            source,
+            lead,
             json!({"member":member,"operation":operation,"resource":resource,"purpose":purpose}),
         )?;
-        if ask(
-            input,
-            "Type the independently verified read-only operation to select this suggestion",
-        )? != lead.operation
-        {
-            return Err("Operation did not match. No authorization issued.".into());
-        }
-        let args = ask(
-            input,
-            "Check all public arguments. Type use to accept them or enter a corrected JSON object",
-        )?;
-        let arguments = match args.as_str() {
-            "use" => lead.public_arguments,
-            _ => serde_json::from_str(&args).map_err(|_| "Invalid fixed public arguments")?,
-        };
-        route["raw_operation"] = json!(lead.operation);
-        route["public_arguments"] = json!(arguments);
-        route["account"] = json!(ask(input, "Verified account subject ID only")?);
         return Ok(Binding::Found(route));
     }
     if tool == "/http" {
@@ -100,6 +81,67 @@ fn manual(
         "operator_reviewed": false, "tool": tool, "data": {"text": text},
         "description": format!("Read the saved local excerpt for {operation} on {resource} for {purpose}. It does not refresh automatically."),
     })))
+}
+
+pub(in super::super) fn found(
+    input: &mut impl BufRead,
+    lead: meerkat_connect::provisioning::lead::ReadLead,
+    row: Value,
+) -> Result<Value> {
+    super::super::finder::describe(&lead)?;
+    let source = choose_source(input, false)?;
+    let mut route = choose_endpoint(input, source, row)?;
+    if ask(
+        input,
+        "Type the independently verified read-only operation to select this suggestion",
+    )? != lead.operation
+    {
+        return Err("Operation did not match. No authorization issued.".into());
+    }
+    let args = ask(
+        input,
+        "Check all public arguments. Type use to accept them or enter a corrected JSON object",
+    )?;
+    let arguments = match args.as_str() {
+        "use" => lead.public_arguments,
+        _ => serde_json::from_str(&args).map_err(|_| "Invalid fixed public arguments")?,
+    };
+    route["raw_operation"] = json!(lead.operation);
+    route["public_arguments"] = json!(arguments);
+    route["account"] = json!(ask(input, "Verified account subject ID only")?);
+    Ok(route)
+}
+
+#[derive(Clone, Default)]
+pub(in super::super) struct Names {
+    tools: BTreeSet<String>,
+    servers: BTreeSet<String>,
+}
+
+impl Names {
+    pub(in super::super) fn reserve(&mut self, binding: &Value) {
+        if let Some(name) = binding["tool"].as_str() {
+            self.tools.insert(name.to_owned());
+        }
+        if let Some(name) = binding["server"].as_str() {
+            self.servers.insert(name.to_owned());
+        }
+    }
+    pub(in super::super) fn assign(&mut self, route: &mut Value, resource: &str, number: usize) {
+        let base: String = resource
+            .bytes()
+            .map(|b| {
+                if b.is_ascii_alphanumeric() {
+                    b as char
+                } else {
+                    '_'
+                }
+            })
+            .take(64)
+            .collect();
+        route["server"] = json!(unique(&mut self.servers, &format!("connect-{number}")));
+        route["tool"] = json!(unique(&mut self.tools, &base));
+    }
 }
 
 fn unique(names: &mut BTreeSet<String>, base: &str) -> String {
@@ -195,42 +237,19 @@ impl<'a> StartupDraft<'a> {
         let mut routes = Vec::new();
         // Reserve all operator and catalog names first, including later
         // assignments. The same resource may be needed by multiple members.
-        let mut tools = BTreeSet::new();
-        let mut servers = BTreeSet::new();
+        let mut names = Names::default();
         for row in &self.assignments {
             let binding = match &row.binding {
                 Binding::Found(_) => continue,
                 Binding::Local(v) | Binding::Live(v) | Binding::Proposed { route: v, .. } => v,
             };
-            if let Some(name) = binding["tool"].as_str() {
-                tools.insert(name.to_owned());
-            }
-            if let Some(name) = binding["server"].as_str() {
-                servers.insert(name.to_owned());
-            }
+            names.reserve(binding);
         }
         for (index, row) in self.assignments.iter().enumerate() {
             match &row.binding {
                 Binding::Found(data) => {
                     let mut route = data.clone();
-                    let base: String = row
-                        .scope
-                        .access
-                        .resource
-                        .as_str()
-                        .bytes()
-                        .map(|b| {
-                            if b.is_ascii_alphanumeric() {
-                                b as char
-                            } else {
-                                '_'
-                            }
-                        })
-                        .take(64)
-                        .collect();
-                    route["server"] =
-                        json!(unique(&mut servers, &format!("connect-{}", index + 1)));
-                    route["tool"] = json!(unique(&mut tools, &base));
+                    names.assign(&mut route, row.scope.access.resource.as_str(), index + 1);
                     routes.push(route);
                 }
                 Binding::Proposed { route, .. } | Binding::Live(route) => {

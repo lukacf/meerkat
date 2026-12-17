@@ -30,7 +30,12 @@ inputs, use `--interactive` to talk to members and manage their optional
 reads. You can [use a local excerpt alongside a reviewed HTTP read](crates/meerkat-connect/examples/portable_team/README.md#use-a-document-from-an-http-service)
 and sign in through the host browser. You can also
 [add a missing read after the team asks](crates/meerkat-connect/examples/portable_team/README.md#add-a-read-after-the-team-asks-for-it)
-and keep the same conversation. At the operator prompt, `/prepare-read`
+and keep the same conversation. On Unix, a member can suggest a public
+lookup for one of its missing reads. With `open --find-reads MODEL`, use
+[`/connect N`](crates/meerkat-connect/examples/portable_team/README.md#find-a-read-for-a-running-member)
+to review the question, find a hosted service and configure the read.
+The host restores approved routes on restart without calling the finder.
+For manual setup, `/prepare-read`
 guides you through setup and `/add-read` accepts an already reviewed file.
 After confirmation, the host rebuilds the idle team. Grant access separately.
 Let a selected member

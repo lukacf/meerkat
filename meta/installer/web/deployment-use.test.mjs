@@ -1866,3 +1866,133 @@ test("uncertain runtime status retains manual copy without a clickable primary a
   assert.deepEqual(firstJobPrimaryActions({ use, commandUnconfirmed: true }), ["Copy task"]);
   assert.deepEqual(firstJobPrimaryActions({ use, selectionBlocked: true }), []);
 });
+
+function changeScheduleField(element, value) {
+  return act(async () => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), "value").set.call(element, value);
+    element.dispatchEvent(new element.ownerDocument.defaultView.Event("change", { bubbles: true }));
+  });
+}
+
+const studio = { ...guide, status: "ready", proposal: null, readiness: { ready: true, context_ready: true, decision_blockers: [] },
+  blueprint: { project: { slug: "daily-studio" }, target: "linux", topology: { entrypoint: "lead:main" },
+    agent_classes: [
+      { id: "lead", name: "Studio director", instances: 1, tools: { schedule: true } },
+      { id: "producer", name: "Producer", instances: 1, members: [{ key: "maya", name: "Maya" }],
+        tools: { schedule: true }, instructions: "Private instructions" },
+      { id: "review", name: "Game tester", instances: 1, tools: { read_only: true, schedule: true } },
+      { id: "art", name: "Artist", instances: 1, tools: {} },
+    ],
+    flows: [
+      { id: "briefing", name: "Morning briefing", steps: [{ agent: "lead:main" }] },
+      { id: "playtest", name: "Test game", description: "Check the daily game before release.",
+        steps: [{ agent: "review:main", prompt: "Private workflow text" }, { agent: "art:main" }] },
+    ] } };
+const studioReceipt = { ...installed, source_kind: "native-team", source_id: nextSource,
+  build_id: null };
+const studioMetadata = { ...metadata, source_kind: "native-team", source_id: nextSource,
+  guide_id: studio.id, build_id: null, continuation: { available: false } };
+
+test("installed team prepares a confirmed workflow request without sending, persisting or changing Console access", async () => {
+  await mountedInstalledReport(null, async ({ window, document, calls, admissions, rerender }) => {
+    const copied = [];
+    window.navigator.clipboard = { writeText: async value => copied.push(value) };
+    const details = document.querySelector(".deployment-use-schedule");
+    assert.ok(details);
+    details.open = true;
+    const [flow, member, repeat, zone] = details.querySelectorAll("select");
+    assert.deepEqual([...member.options].map(option => option.value), ["lead:main", "producer:maya"]);
+    await changeScheduleField(flow, "playtest");
+    await changeScheduleField(member, "producer:maya");
+    await changeScheduleField(zone, "UTC");
+    assert.match(details.textContent, /Check the daily game before release.*Game tester, Artist/);
+    assert.ok(details.querySelector("input[type=checkbox]") === null);
+    await changeScheduleField(details.querySelector("input[type=time]"), "08:35");
+    const confirm = () => details.querySelector("input[type=checkbox]");
+    const copy = () => namedButton(document, "Copy schedule request");
+    assert.ok(copy() === undefined);
+    await act(async () => confirm().click());
+    await act(async () => copy().click());
+    const request = details.querySelector("textarea").value;
+    assert.deepEqual(copied, [request]);
+    assert.match(request, /producer:maya.*flow playtest in mob daily-studio.*Every day at 08:35 \(UTC\)/);
+    assert.match(request, /existing schedules.*uncertain result.*Read back the schedule ID/);
+    assert.doesNotMatch(request, /Private|http|Check the daily game/);
+    assert.equal(document.querySelector("a[href]").href, installed.console_url);
+    assert.doesNotMatch(JSON.stringify(window.sessionStorage), /playtest|08:35|producer:maya/);
+    await changeScheduleField(repeat, "Monday to Friday");
+    assert.equal(confirm().checked, false);
+    assert.ok(copy() === undefined);
+    await act(async () => confirm().click());
+    window.navigator.clipboard = undefined;
+    await act(async () => copy().click());
+    assert.match(details.textContent, /copy it manually/);
+    assert.match(details.querySelector("textarea").value, /Monday to Friday/);
+    await changeScheduleField(flow, "briefing");
+    assert.equal(confirm().checked, false);
+    for (const flags of [
+      { blocked: true }, { commandUnconfirmed: true }, { receipt: { ...studioReceipt, current: false } },
+      { receipt: { ...studioReceipt, source_verified: false } }, { receipt: { ...studioReceipt, source_digest: archive } },
+      { state: { ...studio, proposal: studio.blueprint } }, { state: { ...studio, readiness: { ready: false } } },
+      { state: { ...studio, service_preparation: { status: "unavailable" } } },
+      { state: { ...studio, blueprint: { ...studio.blueprint, flows: [] } } },
+      { state: { ...studio, blueprint: { ...studio.blueprint, agent_classes:
+        studio.blueprint.agent_classes.map(agent => ({ ...agent, tools: { read_only: true, schedule: true } })) } } },
+    ]) {
+      await rerender(null, flags);
+      assert.ok(document.querySelector(".deployment-use-schedule") === null);
+    }
+    assert.ok(calls.every(call => call.method === "GET"));
+    assert.deepEqual(admissions, []);
+  }, studioMetadata, null, { nativeTeam: true, expectDisclosure: false,
+    props: { state: studio, receipt: studioReceipt, build: null } });
+});
+
+test("application scheduling requires the installed accepted source and native chat handoff", async () => {
+  const build = { ...checked, acceptance_trusted: true, acceptance_current: true,
+    acceptance: { status: "pass" }, ready_to_package: true };
+  await mountedInstalledReport(noUi, async ({ document, rerender }) => {
+    const schedule = () => document.querySelector(".deployment-use-schedule");
+    assert.ok(schedule());
+    await rerender(declaredUi);
+    assert.ok(schedule() === null);
+    await rerender(null);
+    assert.ok(schedule() === null);
+    for (const change of [{ acceptance_trusted: false }, { build_id: "different" },
+      { source_digest: nextSource }, { cleanup_pending: true }]) {
+      await rerender(noUi, { build: { ...build, ...change } });
+      assert.ok(schedule() === null);
+    }
+  }, { ...metadata, guide_id: studio.id }, null, { props: { state: studio,
+    receipt: { ...installed, source_digest: undefined }, build } });
+});
+
+test("an earlier installed design can still open Console but cannot borrow the latest Guide workflows", async () => {
+  await mountedInstalledReport(null, async ({ document }) => {
+    assert.equal(document.querySelector("a[href]").href, installed.console_url);
+    assert.ok(document.querySelector(".deployment-use-schedule") === null);
+  }, { ...studioMetadata, current: false, current_guide_version: null }, null, {
+    nativeTeam: true, expectDisclosure: false, props: { state: studio, receipt: studioReceipt, build: null },
+  });
+});
+
+test("the studio can keep Stockholm time while its operator travels and changing zones requires new confirmation", async () => {
+  await mountedInstalledReport(null, async ({ document }) => {
+    const details = document.querySelector(".deployment-use-schedule");
+    details.open = true;
+    const zone = details.querySelectorAll("select")[3];
+    const choices = [...zone.options].map(option => option.value);
+    assert.ok(choices.includes("UTC"));
+    assert.ok(choices.includes("Europe/Stockholm"));
+    assert.equal(choices[0], Intl.DateTimeFormat().resolvedOptions().timeZone);
+    assert.equal(new Set(choices).size, choices.length);
+    await changeScheduleField(details.querySelector("input[type=time]"), "09:00");
+    await changeScheduleField(zone, "Europe/Stockholm");
+    await act(async () => details.querySelector("input[type=checkbox]").click());
+    assert.match(details.querySelector("textarea").value, /Every day at 09:00 \(Europe\/Stockholm\)/);
+    await changeScheduleField(zone, "UTC");
+    assert.equal(details.querySelector("input[type=checkbox]").checked, false);
+    assert.ok(details.querySelector("textarea") === null);
+  }, studioMetadata, null, { nativeTeam: true, expectDisclosure: false,
+    props: { state: studio, receipt: studioReceipt, build: null } });
+});

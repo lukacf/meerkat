@@ -565,3 +565,34 @@ test('Advanced authors, reviews and saves service reads, then invalidates the re
     assert.equal(state.calls.some(call => call.url === '/api/blueprint/package'), false);
   });
 });
+
+test('A mixed plan can go to Connect without exporting the team or installing anything', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const state = capabilityFixture();
+  const draft = JSON.parse(state.values.get(DRAFT_KEY));
+  draft.agent_classes[0].tools.read_only = false;
+  const member = 'planner:main', rows = draft.requirements[member];
+  const upload = { operation: 'build.publish', role: 'service_connector', resource: 'studio-daily',
+    effect: 'write', purpose: 'game-release', review: 'operator' };
+  rows.may_request.push(upload);
+  state.values.set(DRAFT_KEY, JSON.stringify(draft));
+  const requirements = { schema_version: 1, project: draft.project.slug,
+    needs: [{ ...rows.needs[0], member }], may_request: [{ ...upload, member }] };
+  state.validationReply(() => jsonResponse({ valid: true, files: [], resolved: { requirements },
+    package_availability: { available: false, reason: 'This host cannot resolve the declared operations.' } }));
+  await mountedApp(t, state, async ({ document }) => {
+    await enterAdvanced(document);
+    await click(document, 'Review package');
+    assert.equal(showsExport(document), false);
+    assert.equal(button(document, 'Download deployment').disabled, true);
+    const preview = document.querySelector('[aria-label="Connect tool plan"]');
+    assert.deepEqual(JSON.parse(preview.querySelector('pre').textContent), requirements);
+    const before = state.calls.length;
+    await click(document, 'Save tool plan');
+    assert.equal(state.calls.length, before);
+    assert.equal(state.downloads.length, 1);
+    const [{ name, href }] = state.downloads;
+    assert.equal(name, 'owned-export-draft.requirements.json');
+    assert.deepEqual(JSON.parse(await state.blobs.get(href).text()), requirements);
+  });
+});

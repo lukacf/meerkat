@@ -145,6 +145,10 @@ async def test_daily_studio_clarifies_success_release_and_scope_before_build(stu
     assert all(not row["tools"]["schedule"] and not row["tools"]["mcp"]
                for row in saved["proposal"]["agent_classes"])
     plan = compile_requirements(saved["proposal"])
+    from launchkit.server import validate_blueprint
+    preview = await validate_blueprint(saved["proposal"])
+    assert preview["resolved"]["requirements"] == plan.model_dump(mode="json")
+    assert "portable_team" not in preview and not preview["package_availability"]["available"]
     # Compare the same document that the standalone Rust consumer reads.
     connect = Path(__file__).resolve().parents[3] / "connect/crates/meerkat-connect"
     if connect.is_dir():

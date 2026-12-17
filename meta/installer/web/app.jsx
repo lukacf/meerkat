@@ -565,10 +565,18 @@ export function App() {
       if (advancedOwner.current === owner) setValidating(false);
     }
   }
-  function saveTeam() {
+  function saveReviewedFile(kind) {
     const review = activeReview.current;
     if (!review || review.owner !== advancedOwner.current || review.blueprint !== latest.current ||
-        review.result !== validation || !validation?.portable_team || validating) return;
+        review.result !== validation || !validation?.valid || validating) return;
+    if (kind === "requirements") {
+      const requirements = validation.resolved?.requirements;
+      if (!requirements || requirements.project !== bp.project.slug) return;
+      downloadBlob(new Blob([JSON.stringify(requirements, null, 2) + "\n"], { type: "application/json" }),
+        `${bp.project.slug}.requirements.json`);
+      return;
+    }
+    if (kind !== "team" || !validation.portable_team) return;
     // Keep the exact reviewed UTF-8 bytes, including the final newline.
     downloadBlob(new Blob([validation.portable_team], { type: "application/json" }), `${bp.project.slug}.team.json`);
   }
@@ -955,7 +963,7 @@ export function App() {
           validating={validating}
           validate={validate}
           download={download}
-          saveTeam={saveTeam}
+          saveReviewedFile={saveReviewedFile}
         />
       )}
     </div>
@@ -3126,7 +3134,7 @@ function Deployment({
   validating,
   validate,
   download,
-  saveTeam,
+  saveReviewedFile,
 }) {
   const [selected, setSelected] = useState("");
   const unavailable = validation?.package_availability?.available === false;
@@ -3134,6 +3142,8 @@ function Deployment({
   const declared = requirements.length > 0;
   const needs = requirements.some(row => row.needs?.length);
   const optional = requirements.some(row => row.may_request?.length);
+  const toolPlan = declared && validation?.valid === true && validation.resolved?.requirements?.project === bp.project.slug
+    ? validation.resolved.requirements : null;
   const portable = validation?.valid === true &&
     typeof validation.portable_team_sha256 === "string" && /^[a-f0-9]{64}$/.test(validation.portable_team_sha256) &&
     typeof validation.portable_team === "string" && validation.portable_team.trim().length > 0;
@@ -3360,9 +3370,23 @@ function Deployment({
           </Button>
         </div>
       </div>
-      {(unavailable || portable) && (
+      {(unavailable || portable || toolPlan) && (
         <section className="package-preview">
           {unavailable && <p className="notice amber" role="status">{validation.package_availability.reason}</p>}
+          {toolPlan && (
+            <section aria-label="Connect tool plan">
+              <div className="subheading">
+                <h2>Tools for this team</h2>
+                <Button icon="download" disabled={validating} onClick={() => saveReviewedFile("requirements")}>Save tool plan</Button>
+              </div>
+              <p>Connect can use this plan to look for matching tools. Each member needs its startup tools
+                before it can run. Later requests require operator review. Saving the plan grants no access.</p>
+              <details>
+                <summary>Inspect {bp.project.slug}.requirements.json</summary>
+                <pre style={{ maxHeight: "24rem", overflow: "auto", whiteSpace: "pre-wrap", overflowWrap: "anywhere" }}>{JSON.stringify(toolPlan, null, 2)}</pre>
+              </details>
+            </section>
+          )}
           {declared && !portable && validation.valid === true && (
             <p>To save team JSON, use a local Mac or Linux target with fixed members and API key models.
               Enable Native read-only policy in each class’s Tools tab. Keep only native memory and service reads,
@@ -3372,7 +3396,7 @@ function Deployment({
             <section aria-label="Portable team definition" style={{ marginTop: "1rem" }}>
               <div className="subheading">
                 <h2>Read-only team definition</h2>
-                <Button icon="download" disabled={validating} onClick={saveTeam}>Save team JSON</Button>
+                <Button icon="download" disabled={validating} onClick={() => saveReviewedFile("team")}>Save team JSON</Button>
               </div>
               <p>Take this team to a compatible host. The JSON contains no installer and grants no access.</p>
               <p>A person must review the complete file before deployment. Record the approved digest separately

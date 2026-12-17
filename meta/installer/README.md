@@ -657,6 +657,22 @@ that selection's exact SDK source. Recurring-work guidance stays available, whil
 native scheduling capabilities come from the tools actually granted by that
 runtime. Documentation does not establish installed execution.
 
+For a plan with declared service operations, open Advanced and review the
+package. **Save tool plan** gives the destination a requirements file even
+when it cannot import the whole team. A producer might need to read an
+ideas repository at startup and request a release upload later. The
+[Connect host](../../connect/crates/meerkat-connect/PROVISIONING.md#when-a-colony-needs-tools)
+can match both operations to potential tools. The file grants no access
+and cannot clear pending service checks.
+
+After installation, look for **Schedule a recurring workflow** next to the
+Console link. It appears for a current, verified team with a workflow and
+a member configured for scheduling. Choose the workflow, recipient, time
+and time zone. Review the overlap and missed-run policy. Copy the request
+and send it to that member in the protected Console. Check the scheduler's
+readback for the ID and next run, then check the first result separately.
+Changing the plan or copying a request does not create a schedule.
+
 An optional timing disclosure shows the host's recorded build phases.
 Native runs include tool execution and delivery, so phase durations overlap.
 These measurements help locate waits; they do not isolate model inference time.

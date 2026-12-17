@@ -5155,10 +5155,10 @@ impl MetaConsoleAggregator {
 
     /// Settle, from native admission evidence, the console sends a previous
     /// process accepted but did not see settle. One page runs before
-    /// serving. Each page walks up to [`send_recovery::SEND_SWEEP_WINDOW`]
-    /// indexed rows and examines up to [`send_recovery::SEND_SWEEP_LIMIT`]
-    /// sends under one deadline. A background task continues backwards,
-    /// releasing the log and yielding between pages. Each evidence read
+    /// serving. The first page walks up to [`send_recovery::SEND_SWEEP_WINDOW`]
+    /// indexed rows. Background pages walk up to [`send_recovery::SEND_BACKGROUND_WINDOW`],
+    /// releasing the log and yielding between pages. Each page examines up to
+    /// [`send_recovery::SEND_SWEEP_LIMIT`] sends under one deadline. Each evidence read
     /// gets [`send_recovery::BOOT_SEND_READ_BOUND`]. A send whose store did
     /// not answer in time stays unsettled for its sender's recovery, which
     /// waits longer. Evidence only: a send whose input was admitted is
@@ -5240,12 +5240,17 @@ impl MetaConsoleAggregator {
         before: Option<u64>,
         deadline: tokio::time::Instant,
     ) -> ConsoleLogResult<(Vec<ConsoleFrame>, Option<u64>)> {
+        let window = if before.is_some() {
+            send_recovery::SEND_BACKGROUND_WINDOW
+        } else {
+            send_recovery::SEND_SWEEP_WINDOW
+        };
         tokio::time::timeout_at(
             deadline,
             self.inner.store.send_recovery_page(
                 mob,
                 before,
-                send_recovery::SEND_SWEEP_WINDOW,
+                window,
                 send_recovery::SEND_SWEEP_LIMIT,
             ),
         )

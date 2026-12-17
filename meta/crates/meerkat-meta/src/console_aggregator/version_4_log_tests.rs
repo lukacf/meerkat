@@ -283,6 +283,10 @@ async fn every_read(
         "unsettled sends".to_string(),
         serde_json::to_value(store.unsettled_send_frames(1000, 100).await?)?,
     );
+    reads.insert(
+        "send recovery page".to_string(),
+        serde_json::to_value(store.send_recovery_page(None, None, 1000, 100).await?)?,
+    );
     let mut activity: Vec<(String, u64)> = store
         .latest_activity_times(&["alice".to_string(), "bob".to_string()])
         .await?
@@ -501,6 +505,10 @@ async fn a_log_stamped_above_version_4_while_it_is_open_refuses_every_operation(
         (
             "the unsettled sends",
             refusal(store.unsettled_send_frames(1000, 100).await),
+        ),
+        (
+            "send recovery",
+            refusal(store.send_recovery_page(None, None, 1000, 100).await),
         ),
         (
             "a member's last activity",

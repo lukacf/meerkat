@@ -464,9 +464,18 @@ impl SessionTaintTracker {
         }
     }
 
-    /// Observe one agent event for `identity` (the observe-only agent-event
-    /// stream is per-member, so attribution is the subscription's).
+    /// Observe an event without an envelope. Use the subscription's binding
+    /// when the source session is unavailable.
     pub fn observe_agent_event(&self, identity: &str, event: &AgentEvent) {
+        self.observe_session_event(identity, None, event);
+    }
+
+    fn observe_session_event(
+        &self,
+        identity: &str,
+        receiver: Option<&meerkat_core::SessionId>,
+        event: &AgentEvent,
+    ) {
         match event {
             AgentEvent::RunStarted { session_id, .. } => {
                 self.note_current_session(identity, &session_id.to_string());
@@ -474,7 +483,7 @@ impl SessionTaintTracker {
             AgentEvent::PeerContentIngested {
                 peer, sender_taint, ..
             } => {
-                self.observe_peer_input(identity, None, peer.as_ref(), *sender_taint);
+                self.observe_peer_input(identity, receiver, peer.as_ref(), *sender_taint);
             }
             // Taint on result *ingestion*: these are the events whose content
             // enters the conversation context. Errors taint too — an error
@@ -482,14 +491,15 @@ impl SessionTaintTracker {
             AgentEvent::ToolResultReceived { name, .. }
             | AgentEvent::ToolExecutionCompleted { name, .. } => {
                 if let ToolContentTrust::Untrusted { source } = self.config.classify_tool(name) {
-                    self.mark_identity_tainted(identity, source);
+                    self.mark_ingestion(identity, receiver, source);
                 }
             }
             // Provider-executed server tools (web search / grounding /
             // provider-native): typed, and always untrusted (§10.1).
             AgentEvent::ServerToolContent { kind, .. } => {
-                self.mark_identity_tainted(
+                self.mark_ingestion(
                     identity,
+                    receiver,
                     format!("provider server tool '{}'", kind.provider_name()),
                 );
             }
@@ -718,9 +728,6 @@ impl SessionTaintTracker {
             .cloned()
     }
 
-    /// This carries the receiver incarnation when Core supplied it. An
-    /// old event can taint evidence of the old session without moving the
-    /// current binding or marking its replacement.
     fn observe_peer_input(
         &self,
         identity: &str,
@@ -735,6 +742,18 @@ impl SessionTaintTracker {
             || reason.to_string(),
             |peer| format!("{reason} ({})", peer.id),
         );
+        self.mark_ingestion(identity, receiver, source);
+    }
+
+    /// A tool or peer event can arrive after the member has moved on.
+    /// When Core supplies a session, retain evidence there without moving
+    /// the binding or declaring taint for the replacement.
+    fn mark_ingestion(
+        &self,
+        identity: &str,
+        receiver: Option<&meerkat_core::SessionId>,
+        source: String,
+    ) {
         let Some(receiver) = receiver else {
             self.mark_identity_tainted(identity, source);
             return;
@@ -980,17 +999,7 @@ pub trait MemberAgentEventSink: Send + Sync {
 
 impl MemberAgentEventSink for SessionTaintTracker {
     fn observe(&self, identity: &str, envelope: &meerkat_core::event::EventEnvelope<AgentEvent>) {
-        if let (
-            meerkat_core::event::EventSourceIdentity::Session { session_id },
-            AgentEvent::PeerContentIngested {
-                peer, sender_taint, ..
-            },
-        ) = (&envelope.source, &envelope.payload)
-        {
-            self.observe_peer_input(identity, Some(session_id), peer.as_ref(), *sender_taint);
-        } else {
-            self.observe_agent_event(identity, &envelope.payload);
-        }
+        self.observe_session_event(identity, envelope.source.session_id(), &envelope.payload);
     }
 }
 
@@ -1536,6 +1545,64 @@ mod tests {
                 .is_some()
         );
         assert!(tracker.identity_taint("member").is_none());
+    }
+
+    #[test]
+    fn deferred_tool_events_stay_with_the_session_that_used_the_tool() {
+        use meerkat_core::comms::SenderContentTaint;
+        use meerkat_core::event::{EventEnvelope, EventSourceIdentity};
+
+        for event in [
+            tool_result("web_search"),
+            AgentEvent::ToolExecutionCompleted {
+                id: "call".into(),
+                name: "web_search".into(),
+                is_error: true,
+                duration_ms: 7,
+            },
+            AgentEvent::ServerToolContent {
+                assistant_message_id: None,
+                id: None,
+                kind: ServerToolKind::WebSearch,
+                content: json!({"results": []}),
+            },
+        ] {
+            let tracker = SessionTaintTracker::new(ContentTrustConfig::default());
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let sink = calls.clone();
+            tracker.set_outbound_taint_declarer(Arc::new(move |_, taint| {
+                sink.lock().unwrap().push(taint)
+            }));
+            let old = SessionId::new();
+            let mut envelope = EventEnvelope::new("test", 1, None, event);
+            envelope.source = EventSourceIdentity::session(old.clone());
+
+            tracker.note_current_session("reader", &old.to_string());
+            tracker.note_current_session("reader", "replacement");
+            tracker.observe("reader", &envelope);
+            assert!(tracker.identity_taint("reader").is_none());
+            assert!(
+                tracker
+                    .evidence_quarantine_reason(&old.to_string())
+                    .is_some()
+            );
+            assert!(calls.lock().unwrap().is_empty());
+
+            // A reset can leave a gap before the next session is known.
+            // Do not transfer a scoped event across that gap.
+            tracker.clear_identity("reader");
+            tracker.observe("reader", &envelope);
+            assert!(tracker.identity_taint("reader").is_some());
+            tracker.note_current_session("reader", "after-reset");
+            assert!(tracker.identity_taint("reader").is_none());
+            tracker.note_current_session("reader", &old.to_string());
+            assert!(tracker.identity_taint("reader").is_some());
+            tracker.observe("reader", &envelope);
+            assert_eq!(
+                calls.lock().unwrap().as_slice(),
+                [None, Some(SenderContentTaint::Tainted)]
+            );
+        }
     }
 
     #[test]

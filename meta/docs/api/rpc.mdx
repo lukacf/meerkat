@@ -3115,8 +3115,20 @@ is a list of strings, the agent's standing brief. `context` is any JSON,
 descriptive only. `labels` is a string map; an agent that gives
 `decision.approval_branch`, the label of Meerkat's approval branches, is
 refused `reserved_key` at `agents[i].labels`, and no agent of the request
-is created. `peers` lists the agents it can message, by name: agents of
-the mob, or other agents of the same create. Nothing else is wired to it.
+is created.
+
+`peers` names the explicit connections you request to existing agents in the
+mob or to other agents in this batch. **An empty list does not guarantee
+isolation.** When the mob seats a new agent, its definition can also connect
+members through `role_wiring` rules that pair their profiles or through
+`auto_wire_orchestrator`. A member exempt from definition wiring is neither
+a source nor a target of those rules. The exemption does not prevent wiring
+that an identity explicitly owns.
+
+To check recorded connections, read `wired_to` on `meta/get_member` or
+`meta/list_members`. For live connections, read `peer_connectivity` on
+`meta/member_status` when available. See [roster entries](/concepts/roster#lightweight-roster-entries).
+
 `first_message` is its first turn, run once. `addressability`
 (`addressable`, the default, or `internal_only`) says who reaches it, and
 `runtime_mode_override` (`autonomous_host` or `turn_driven`; absent, the

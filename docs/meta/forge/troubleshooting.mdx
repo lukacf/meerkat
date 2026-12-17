@@ -4,7 +4,7 @@ description: "Messages that Forge and its packages print, what they mean and wha
 icon: "life-ring"
 ---
 
-*Mirrored from Meerkat Meta main at [8e5a74e967a2](https://github.com/lukacf/meerkat/commit/8e5a74e967a29ff1f9938a0ac8f268fa0ce89698) on 2026-12-17; Meta version 0.9.26 at that commit.*
+*Mirrored from Meerkat Meta main at [a54a68bfc9d9](https://github.com/lukacf/meerkat/commit/a54a68bfc9d926d7b9c38f4c253898fbdd9d28f1) on 2026-12-17; Meta version 0.9.26 at that commit.*
 
 Forge reports problems as messages in its terminal, in its pages, or in the
 terminal of an installed package. Most recovery actions keep your saved setups,
@@ -96,7 +96,12 @@ the download again and extract it into a new folder.
 
 ### The package and its runtimes do not match
 
-A package [records what it pairs](/meta/forge/reference#version-and-runtimes):
+These examples describe **builds from source** with a pairing record. The
+published 0.3.1 and 0.3.0 ZIPs do not have that record. See the
+[quickstart](/meta/forge/quickstart) for their actual runtime versions.
+
+A build from source [records what it pairs](/meta/forge/reference#version-and-runtimes):
+
 its Forge release, the Meta release of the setup team, the Meta release that
 agent teams install, and the application runtime. When a start finds another
 pairing than the recorded one, it stops with one line that names both sides.

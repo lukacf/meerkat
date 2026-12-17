@@ -29,8 +29,8 @@ use tokio::time::sleep;
 use meerkat_meta::decisions::{AuthPolicy, BigQueryNaming, ConsolePolicy, RuntimeOpsPolicy};
 use meerkat_meta::mob_handle_runtime::{SessionCreatedContext, SessionHook};
 use meerkat_meta::runtime::{
-    DeliverySendRequest, GatingDecideRequest, GatingDecision, GatingEvaluateRequest,
-    GatingPendingEntry, GatingRiskTier, RuntimeRoute,
+    DeliverySendRequest, DeliveryStatus, GatingDecideRequest, GatingDecision,
+    GatingEvaluateRequest, GatingPendingEntry, GatingRiskTier, RuntimeRoute,
 };
 use meerkat_meta::unified_runtime::{DesiredPeerEdge, EdgeDiscovery, UnifiedRuntime};
 use meerkat_meta::{
@@ -354,7 +354,7 @@ pub async fn seed_runtime(runtime: &UnifiedRuntime, scenario: &IncidentScenario)
             })
             .await
             .with_context(|| format!("resolve delivery recipient {}", delivery.recipient))?;
-        runtime
+        let record = runtime
             .send_delivery(DeliverySendRequest {
                 mob_id: None,
                 resolution,
@@ -363,6 +363,13 @@ pub async fn seed_runtime(runtime: &UnifiedRuntime, scenario: &IncidentScenario)
             })
             .await
             .with_context(|| format!("seed delivery {}", delivery.idempotency_key))?;
+        if record.status != DeliveryStatus::Sent {
+            bail!(
+                "seed delivery {} returned {}",
+                delivery.idempotency_key,
+                record.status.as_str()
+            );
+        }
     }
 
     for gating in &scenario.gating {

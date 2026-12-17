@@ -3585,7 +3585,7 @@ else
   bad "setup-tlc-ci is missing, unpinned, off the mirror, or no longer reports the jar digest"
 fi
 if [ -z "$(grep -rlF 'tlaplus/tlaplus/releases' .github)" ] \
-  && [ "$(grep -rlF 'uses: ./.github/actions/setup-tlc-ci' .github | sort | tr '\n' ' ')" = ".github/actions/setup-buildbuddy-ci/action.yml .github/workflows/cargo.yml .github/workflows/ci.yml .github/workflows/nightly.yml " ]; then
+  && [ "$(grep -rlF 'uses: ./.github/actions/setup-tlc-ci' .github | sort | tr '\n' ' ')" = ".github/actions/setup-buildbuddy-ci/action.yml .github/workflows/cargo.yml .github/workflows/ci.yml .github/workflows/meta-ci.yml .github/workflows/nightly.yml " ]; then
   ok "every TLC install goes through setup-tlc-ci; no workflow downloads the rolling tlaplus jar"
 else
   bad "a workflow or action installs TLC outside setup-tlc-ci, or downloads the rolling tlaplus jar"

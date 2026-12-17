@@ -1196,11 +1196,14 @@ class CiWorkflowTests(unittest.TestCase):
         # The record's adapter is the module's answer, and the example's
         # start fails on a delivery its modules do not serve.
         delivery = (ROOT / "crates/meerkat-meta/src/runtime/delivery.rs").read_text()
-        self.assertIn('payload.get("adapter").and_then(Value::as_str)', delivery)
-        self.assertIn("outcome.sink_adapter = Some(adapter.to_string());", delivery)
+        self.assertIn("Ok(blocks) => Ok(decode_receipt(&blocks))", delivery)
+        self.assertIn("sink_adapter: receipt.adapter,", delivery)
+        self.assertIn('assert.equal(record.status, "sent",', check)
+        self.assertIn('assert.deepEqual(record.attempts, [{ attempt: 1, status: "sent", backoff_ms: 0 }])', check)
         example = (pack / "incident_command_center.rs").read_text()
         seed = example[example.index("pub async fn seed_runtime("):example.index("async fn wait_for_scenario_wiring(")]
         self.assertIn('.with_context(|| format!("seed delivery {}", delivery.idempotency_key))?;', seed)
+        self.assertIn("if record.status != DeliveryStatus::Sent {", seed)
 
     def test_the_acceptance_job_refuses_a_binary_console_backends_did_not_build(self):
         """The pack and digest steps of console-backends and the unpack step
@@ -1391,6 +1394,21 @@ class CiWorkflowTests(unittest.TestCase):
         # The step passes one --test per pattern, without letting the shell
         # expand them against the checkout.
         self.assertIn('read -r -a patterns <<< "${TESTS}"\n', job_block("rust-integration"))
+
+    def test_the_machine_shard_installs_the_pinned_checker_and_runs_it(self):
+        job = load(CI_WORKFLOW)["jobs"]["rust-integration"]
+        holders = [row["shard"] for row in job["strategy"]["matrix"]["include"]
+                   if any(fnmatch.fnmatchcase("meta_machines", pattern) for pattern in row["tests"].split())]
+        self.assertEqual(len(holders), 1, holders)
+        steps = steps_of(job)
+        installers = [step for step in steps if step.get("uses") == "./.github/actions/setup-tlc-ci"]
+        self.assertEqual(len(installers), 1)
+        installer = installers[0]
+        self.assertEqual(installer.get("if"), f"matrix.shard == {holders[0]}")
+        self.assertFalse(installer.get("with"), "use the repository action's pinned defaults")
+        build = next(step for step in steps if step.get("name") == "Integration tests")
+        self.assertLess(steps.index(installer), steps.index(build))
+        self.assertEqual(build["env"].get("META_MACHINE_TLC"), "1")
 
     def test_the_sdk_held_question_rows_run_in_the_shard_that_builds_their_seed(self):
         """The held-question rows of the two SDKs need a question set that

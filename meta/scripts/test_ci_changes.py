@@ -1174,6 +1174,7 @@ class MonorepoTests(unittest.TestCase):
             # The root files every Rust job runs, marked.
             ("scripts/repo-cargo", "//scripts/repo-cargo"),
             (".github/actions/setup-sccache-ci/action.yml", "//.github/actions/setup-sccache-ci/action.yml"),
+            (".github/actions/setup-tlc-ci/action.yml", "//.github/actions/setup-tlc-ci/action.yml"),
             # The release candidate declaration, marked like them.
             ("ci/release-candidate", "//ci/release-candidate"),
             # Nothing else: Core, Connect, the root CI, its scripts and docs.

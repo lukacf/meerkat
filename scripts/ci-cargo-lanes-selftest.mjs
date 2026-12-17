@@ -5331,12 +5331,13 @@ if (section()) {
       assert.ok(plan.products.floor_checks.includes(product), `${label}: the product's floor check runs`);
       assert.deepEqual(plan.reader_rows, [], `${label}: no Core reader row`);
       if (event === "push") {
-        // The push documents the product's packages the change reaches, in
-        // rows of its own, and no Core row.
+        // The widest package can have consumers in another product.
+        // Each gets its own rows. assertRowsSingleProduct also verifies
+        // the exact package set in each product and assertNoCore the floor.
         assert.deepEqual(
-          [...new Set(plan.rustdoc_rows.map((row) => row.product))],
-          [product],
-          `${label}: the product's rustdoc rows only`,
+          [...new Set(plan.rustdoc_rows.map((row) => row.product))].sort(),
+          [...new Set(plan.closure.map((name) => productOf(plan, name)))].sort(),
+          `${label}: rustdoc covers only products in the reverse-dependency closure`,
         );
         assert.deepEqual(
           unitLanesOf(plan.main_unit_shards, label).flatMap((shard) => shard.packages).sort(),
@@ -5764,6 +5765,18 @@ if (section()) {
     "Core's own closure-check row is no downstream row",
   );
   const meta = planFor(["meta/crates/meerkat-meta/src/lib.rs"], ["--event", "push"]);
+  // Connect's console and native host depend on meerkat-meta through
+  // the meerkat-mobkit alias, even when a different Meta package has
+  // the widest build closure. Verify these two edges independently.
+  const connectDocs = meta.rustdoc_rows.filter((row) => row.product === "connect");
+  for (const consumer of ["meerkat-connect", "toolkit-mobkit"]) {
+    assert.ok(meta.closure.includes(consumer), `Meta reaches ${consumer} through the workspace alias`);
+    assert.equal(
+      connectDocs.filter((row) => row.flags.split(" ").includes(consumer)).length,
+      1,
+      `a Meta push documents ${consumer} exactly once`,
+    );
+  }
   assert.deepEqual(meta.row_products.closure_check.filter((row) => row.downstream), [], "without a Core change no row is downstream");
   // A Core change can break a product's test targets, which no pull request
   // row checks when it invalidates meerkat-mob's build: the products'

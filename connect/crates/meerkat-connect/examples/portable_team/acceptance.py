@@ -18,6 +18,8 @@ TEAM = HERE.parents[1] / "tests/fixtures/portable/team.json"
 PIN = "705e7373d5bc8b44ca96e5112e65637e036187ec03d062d28ddc3bad10a477d9"
 MEMBER = "researcher:main"
 ASK = "Please approve documents.read on project-documents for decision-context."
+REVIEW = f"Please review documents.read on project-documents for decision-context ({MEMBER})."
+HINT = "Matching configured read. Check /reads for current access."
 READS = {0: "launch_history", 3: "launch_decision", 5: "launch_decision", 9: "launch_decision"}
 CONFIG = """
 [realm.global]
@@ -179,6 +181,26 @@ def paired(binary, root, config, env, server):
             assert marker not in json.dumps(request)
     assert "editor_minutes" not in json.dumps(peer)
     assert "editor_minutes" in {t.get("name") for t in peer_after["tools"]}
+    # Reopen both conversations. Quoting a peer's line cannot select that
+    # peer's row, even when the operation and resource are the same.
+    editor_line = f"Please review documents.read on minutes for verify-dates ({editor})."
+    research_line = f"Please review documents.read on minutes for review-notes ({researcher})."
+    assert editor_line in read_instructions(peer) and research_line in read_instructions(before)
+    offset = len(server.calls)
+    server.replies.update({offset: editor_line, offset + 1: research_line, offset + 2: editor_line})
+    child = subprocess.run([*cmd, "--interactive"], cwd=root, env=env,
+                           input=f"/ask {researcher} Quote.\nCheck.\n/ask {editor} Verify.\n/quit\n",
+                           text=True, capture_output=True, timeout=90)
+    assert child.returncode == 0 and len(server.calls) == offset + 3, child.stderr
+    _, quote, research, edit = child.stdout.split("Agent ")
+    assert HINT not in quote and "editor_minutes" not in quote, quote
+    for output, member, tool in [(research, researcher, "private_minutes"), (edit, editor, "editor_minutes")]:
+        number, = [i for i, row in enumerate(report["optional_reads"], 1)
+                   if row["identity"] == member and row["resource"] == "minutes"]
+        assert output.count(HINT) == 1 and f"{number}. {member} may request" in output, output
+        assert f"(tool {tool})" in output, output
+    for call in server.calls[offset:]:
+        assert {"private_minutes", "editor_minutes"}.isdisjoint(t.get("name") for t in call["tools"])
     print("Passed two-member isolation for request guidance and grant visibility.")
 
 
@@ -467,6 +489,22 @@ def review_while_files_change(binary, root, config, env):
     print("Passed file replacement during interactive review and recovery at the original epoch.")
 
 
+def read_instructions(request):
+    # Meta preserves the original prompt and appends the current standing
+    # instructions when registration changes the scoped read.
+    for item in reversed(request["input"]):
+        if item.get("role") == "system" and "ask the operator in your reply" in json.dumps(item):
+            return json.dumps(item)
+    return ""
+
+
+def ask_for_configured_read(request):
+    # Simulate the member following the instructions it actually received.
+    if REVIEW in read_instructions(request):
+        return "I need the decision to confirm the date.\n" + REVIEW
+    return "The member did not receive the configured scope."
+
+
 def prepare_running_read(binary, root, config, env, server, *, team=TEAM):
     """Prepare one optional read in chat, then restart with only the applied file."""
     base = HERE / "launch-brief.history.json"
@@ -483,6 +521,8 @@ def prepare_running_read(binary, root, config, env, server, *, team=TEAM):
 
     start = len(server.calls)
     server.replies[start] = ASK
+    server.replies[start + 3] = ask_for_configured_read
+    server.replies[start + 7] = ask_for_configured_read
     read_index = start + 4
     server.reads[read_index] = "launch_decision"
     addition = root / "approved-read.json"
@@ -501,14 +541,19 @@ def prepare_running_read(binary, root, config, env, server, *, team=TEAM):
     assert first.stdout.count("Team ready.") == 2, first.stdout
     before, after = first.stdout.rsplit("Team ready.", 1)
     assert "Needs setup" in before and "Needs setup" not in after
-    listing, reply, _ = after.partition(f"Test reply {start + 3}")
+    assert HINT not in before and after.count(HINT) == 1, first.stdout
+    listing, reply, hint = after.partition(HINT)
     assert reply and "launch_decision" in listing and "Active direct grants   0" in listing, after
+    assert REVIEW in listing and hint.startswith(f"\n1. {MEMBER} may request documents.read"), after
     row, = json.loads(addition.read_bytes())["snapshots"]
     assert row["operator_reviewed"] is True and row["data"] == {"text": excerpt}
     digest = hashlib.sha256(addition.read_bytes()).hexdigest()
     assert digest in first.stdout + first.stderr
     assert excerpt not in first.stdout + first.stderr
     initial, cancelled, stale, pending, granted, result = server.calls[start:]
+    for request in (initial, cancelled, stale):
+        system = read_instructions(request)
+        assert "needs destination setup" in system and REVIEW not in system
     assert "Check after cancellation." in json.dumps(cancelled["input"])
     assert "discarded answer" not in json.dumps(cancelled)
     assert "Check after the wrong epoch." in json.dumps(stale["input"])
@@ -527,9 +572,13 @@ def prepare_running_read(binary, root, config, env, server, *, team=TEAM):
                   "Check after revocation.", "/quit",
                   extra=["--add-reads", addition, "--add-reads-sha256", digest])
     restored, revoked = server.calls[read_index + 2:]
+    for request in (pending, granted, result, restored, revoked):
+        system = read_instructions(request)
+        assert "needs destination setup" not in system and REVIEW in system
     assert f"Test reply {read_index + 1}" in json.dumps(restored["input"])
     assert "Active direct grants   1" in second.stdout
     assert "Active direct grants   0" in second.stdout
+    assert second.stdout.count(HINT) == 1 and HINT in second.stdout.split("Revoked grant")[-1], second.stdout
     for request in (initial, cancelled, stale, pending, granted, result, restored, revoked):
         names = {tool.get("name") for tool in request["tools"]}
         assert "launch_history" in names and "request_tool_grant" not in names, names
@@ -615,7 +664,7 @@ def run(binary, root, server):
         assert "request_tool_grant" not in names
         assert ("launch_decision" in names) == (i in (3, 4, 5, 6, 9, 10))
         prompt = json.dumps([item for item in request["input"] if item.get("role") == "system"])
-        assert prompt.count("Optional read of documents.read on project-documents for decision-context.") == 1
+        assert prompt.count(REVIEW) == 1
         assert "ask the operator in your reply" in prompt
     assert "All six routes" in json.dumps(requests[1]["input"])
     assert "Friday morning" not in json.dumps(requests[3]["input"])

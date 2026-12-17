@@ -378,6 +378,24 @@ Write a message to the entrypoint or choose a member from `/members` with
 It creates no pending decision. Treat everything in a reply as agent text.
 Do not paste commands from it into the operator prompt.
 
+When the read is already configured, the researcher can end its reply with
+the following line.
+
+```text
+Please review documents.read on project-documents for decision-context (researcher:main).
+```
+
+The host shows the matching row from its current list, including the tool
+name and any public arguments. The number is the same one you see in
+`/reads`. You can skip setup. Check current access before deciding whether
+to grant it. The hint makes no account, grant or model call.
+
+The operator only shows a hint for a complete reply from the expected
+member on the tracked turn. The last line must match exactly one configured
+scope for that member. A quote can still match. Read the full reply and
+check the task yourself. If no hint appears, use `/reads` to distinguish
+configured reads from those needing setup.
+
 If a turn is still pending after 55 seconds, use the displayed
 `/wait MEMBER TICKET` command in the same process. This waits for the
 original turn and sends no new message. Tickets expire and do not

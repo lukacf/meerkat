@@ -436,6 +436,15 @@ the [checked destination report](examples/portable_team/README.md) and
 grant the named tool through Meta. Chat cannot open a gate. An ordinary
 host that permits durable requests can still offer Core's request tool.
 
+For each configured optional read, the member receives a short review
+line derived from its own identity, operation, resource and purpose.
+An interactive host can highlight the corresponding `optional_reads`
+entry by comparing the final line of a complete, attributed reply to
+`ReviewedRead::review_line()` for that member. Only use this as a display
+hint. The local list provides the tool and destination details. Always
+query current access through Meta. After setup, Meta delivers the updated
+instructions in the same conversation.
+
 #### Let a team request a reviewed HTTP read
 
 A Rust host can bind a `may_request` row to a dedicated HTTP MCP server.

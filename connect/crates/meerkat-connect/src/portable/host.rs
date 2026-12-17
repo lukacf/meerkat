@@ -143,6 +143,16 @@ pub struct ReviewedRead {
 }
 
 impl ReviewedRead {
+    /// An optional last line in a member's reply. A host may highlight the
+    /// matching row for the replying member. This discloses only the declared
+    /// scope and carries no request, destination details or permission.
+    pub fn review_line(&self) -> String {
+        format!(
+            "Please review {} on {} for {} ({}).",
+            self.operation, self.resource, self.purpose, self.identity
+        )
+    }
+
     pub fn target(&self) -> ToolGrantTarget {
         match &self.mcp_server {
             Some(server) => McpRead::target_for(server, self.name.as_str()),
@@ -231,15 +241,12 @@ impl PortableTeam {
                 if guided.insert(row.member.clone()) {
                     instructions.push(
                         "These optional reads require operator review. Use a read only when its tool is available. \
-                         If you need a missing read, ask the operator in your reply. Include the operation, \
-                         resource and purpose. No request is filed automatically. A reply cannot grant access."
+                         If you need an unavailable read, ask the operator in your reply and explain why. \
+                         For a configured read, end with its exact review line. For a read needing setup, \
+                         include the operation, resource and purpose. A reply cannot file a request or grant access."
                             .into(),
                     );
                 }
-                instructions.push(format!(
-                    "Optional read of {} on {} for {}.",
-                    row.access.operation, row.access.resource, row.purpose
-                ));
             }
             let mut http = BTreeMap::new();
             for route in reads.http {
@@ -281,6 +288,15 @@ impl PortableTeam {
                 PlanError::Unresolved => HostError::UnresolvedGate,
                 other => ReadPlanHookError::from(other).into(),
             })?;
+            for row in &unconfigured_reads {
+                let (_, instructions) = members
+                    .get_mut(row.identity.as_str())
+                    .ok_or(HostError::UnresolvedGate)?;
+                instructions.push(format!(
+                    "Optional read of {} on {} for {}. This needs destination setup.",
+                    row.operation, row.resource, row.purpose
+                ));
+            }
             let mut discovery = BTreeMap::new();
             if !reads.discovery.is_empty() {
                 hosted_suggestions = HostedSuggestions::new(
@@ -295,15 +311,12 @@ impl PortableTeam {
                     let (_, instructions) = members
                         .get_mut(member.as_str())
                         .ok_or(HostError::InvalidDiscoveryMember)?;
-                    instructions.push(
-                        "If a read is missing, you can look up public hosted candidates with list_integration_recipes and read_integration_recipe. Suggest a relevant candidate to the operator in your reply. A recipe does not prove availability or grant access.".into()
-                    );
                     let tools = hosted_suggestions
                         .for_member(&member)
                         .ok_or(HostError::InvalidDiscoveryMember)?;
                     if hosted_suggestions.has_options(&member) {
                         instructions.push(
-                            "The recipe's review_options pair your missing reads with that recipe. They are suggestions only. If the service fits, copy the matching read- reference into your reply with the exact scope and reason. The operator must verify support and configure the read.".into(),
+                            "For reads that need setup, you can look up public candidates with list_integration_recipes and read_integration_recipe. If a service fits, copy the matching read- reference from review_options into your reply with the exact scope and reason. The operator must verify support and configure the read.".into(),
                         );
                     }
                     discovery.insert(member.to_string(), tools);
@@ -330,9 +343,13 @@ impl PortableTeam {
                 if !names.insert((&row.identity, &row.name)) {
                     return Err(HostError::UnresolvedGate);
                 }
-                let (id, _) = members
-                    .get(row.identity.as_str())
+                let (id, instructions) = members
+                    .get_mut(row.identity.as_str())
                     .ok_or(HostError::UnresolvedGate)?;
+                instructions.push(format!(
+                    "Configured optional read. Review line\n{}",
+                    row.review_line()
+                ));
                 let profile = self
                     .definition
                     .profiles

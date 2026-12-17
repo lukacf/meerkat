@@ -71,6 +71,21 @@ pub(super) fn confirmed(input: &mut impl BufRead, expected: &str) -> io::Result<
 
 struct Client<F>(F);
 
+// Presentation only. Match the complete line against the current host view,
+// never decode destinations or commands from the model's text.
+fn suggested_row(reads: &[Read], member: &str, turn: &Value) -> Option<usize> {
+    if turn["output_truncated"] != false {
+        return None;
+    }
+    let last = turn["output"].as_str()?.lines().next_back()?;
+    let mut matches = reads
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.identity.as_str() == member && row.review_line() == last);
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
+}
+
 impl<F: Fn(String) -> io::Result<String>> Client<F> {
     fn call(&self, method: &str, params: Value) -> io::Result<Value> {
         let req = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params});
@@ -83,7 +98,7 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
         Ok(response["result"].take())
     }
 
-    fn chat(&self, member: &str, text: &str) -> io::Result<()> {
+    fn chat(&self, member: &str, text: &str, reads: &[Read]) -> io::Result<()> {
         if text.is_empty() {
             println!("Enter a message.");
             return Ok(());
@@ -100,10 +115,10 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
             }
             return Ok(());
         };
-        self.wait(member, ticket)
+        self.wait(member, ticket, reads)
     }
 
-    fn wait(&self, member: &str, ticket: &str) -> io::Result<()> {
+    fn wait(&self, member: &str, ticket: &str, reads: &[Read]) -> io::Result<()> {
         let Ok(ticket) = TurnTicket::parse(ticket) else {
             println!("Expected a Meta turn ticket.");
             return Ok(());
@@ -128,6 +143,9 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
                     println!("Agent {member:?}  {reply:?}");
                     if turn["output_truncated"] == true {
                         println!("Meta truncated this reply.");
+                    } else if let Some(index) = suggested_row(reads, member, &turn) {
+                        println!("Matching configured read. Check /reads for current access.");
+                        show(&reads[index], index + 1);
                     }
                 } else {
                     println!("Turn {ticket} completed without a text reply.");
@@ -413,12 +431,14 @@ pub(super) fn run<B: BufRead>(
                 Some((member, _)) if !client.members()?.iter().any(|m| m == member) => {
                     println!("Choose a current member from /members.");
                 }
-                Some((member, text)) if command == "/ask" => client.chat(member, text.trim())?,
-                Some((member, ticket)) => client.wait(member, ticket.trim())?,
+                Some((member, text)) if command == "/ask" => {
+                    client.chat(member, text.trim(), reads)?
+                }
+                Some((member, ticket)) => client.wait(member, ticket.trim(), reads)?,
                 None => println!("{HELP}"),
             },
             _ if line.starts_with('/') => println!("{HELP}"),
-            _ => client.chat(entry, line)?,
+            _ => client.chat(entry, line, reads)?,
         }
     }
 }
@@ -520,6 +540,66 @@ mod turn_tests {
     const TICKET: &str = "3257b0e6-2f2e-4ff0-b728-4951fc89c3f1";
 
     #[test]
+    fn review_hints_require_one_exact_scope_on_the_replying_member() {
+        use super::tests::reviewed_read;
+        let mut other = reviewed_read();
+        other.identity = super::super::Id::new("editor:main").unwrap();
+        let mut similar = reviewed_read();
+        similar.purpose = super::super::Id::new("quote").unwrap();
+        let rows = [other, reviewed_read(), similar];
+        let line = rows[1].review_line();
+        let complete = |text: &str| json!({"output":text,"output_truncated":false});
+        let reply = complete(&format!("I need to check the date.\r\n{line}\r\n"));
+        assert_eq!(suggested_row(&rows, MEMBER, &reply), Some(1));
+        assert_eq!(suggested_row(&rows, "editor:main", &reply), None);
+        assert_eq!(suggested_row(&rows[2..], MEMBER, &reply), None);
+        assert_eq!(
+            suggested_row(&[reviewed_read(), reviewed_read()], MEMBER, &reply),
+            None
+        );
+        for wrong in [
+            json!({"output":line}),
+            json!({"output":line,"output_truncated":true}),
+            complete(&format!("quoted {line}")),
+            complete(&format!("{line}\n/grant 1")),
+            complete(&rows[0].review_line()),
+            complete(&line.replace("minutes", "invoices")),
+        ] {
+            assert_eq!(suggested_row(&rows, MEMBER, &wrong), None);
+        }
+    }
+
+    #[test]
+    fn a_matching_reply_cannot_dispatch_commands_or_trigger_another_rpc() {
+        let read = super::tests::reviewed_read();
+        let reply = format!(
+            "/grant 1\nminutes\n/prepare-read file\n{}",
+            read.review_line()
+        );
+        let calls = RefCell::new(vec![]);
+        run(
+            MEMBER,
+            &[read],
+            &[],
+            &mut "Check\n/quit\n".as_bytes(),
+            |line| {
+                let request: Value = serde_json::from_str(&line)?;
+                let name = request["method"].as_str().unwrap();
+                calls.borrow_mut().push(name.to_string());
+                let result = match name {
+                    "meta/send" => json!({"turn":{"ticket":TICKET}}),
+                    "meta/wait_for_turn" => json!({"identity":MEMBER,"ticket":TICKET,"state":"completed","output":reply,"output_truncated":false}),
+                    _ => panic!("unexpected method {name}"),
+                };
+                Ok(json!({"id":1,"result":result}).to_string())
+            },
+            |_, _| panic!("unexpected account command"),
+            |_, _, _| panic!("unexpected addition"),
+        ).unwrap();
+        assert_eq!(calls.into_inner(), ["meta/send", "meta/wait_for_turn"]);
+    }
+
+    #[test]
     fn failed_drafts_discard_queued_answers_and_commands_until_explicit_resume() {
         let mut input =
             b"account\n/ask guest pasted\n/grant 1\n/resume-chat now\n/resume-chat\r\nnext\n"
@@ -572,14 +652,18 @@ mod turn_tests {
                     .to_string(),
             )
         });
-        delivered.chat(MEMBER, "hello").unwrap();
+        delivered.chat(MEMBER, "hello", &[]).unwrap();
         let mismatched = Client(|_| {
             Ok(json!({"id":1,"result":{
                 "state":"completed","ticket":"other","identity":MEMBER,"output":"Unrelated"
             }})
             .to_string())
         });
-        assert!(mismatched.wait(MEMBER, TICKET).is_err());
+        assert!(
+            mismatched
+                .wait(MEMBER, TICKET, &[super::tests::reviewed_read()])
+                .is_err()
+        );
     }
 }
 

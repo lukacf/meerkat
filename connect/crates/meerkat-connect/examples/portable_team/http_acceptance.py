@@ -9,7 +9,7 @@ import tempfile
 import threading
 from urllib.parse import urlsplit
 
-from acceptance import ASK, CONFIG, HERE, MEMBER, PIN, TEAM, Provider
+from acceptance import ASK, CONFIG, HERE, HINT, MEMBER, PIN, TEAM, Provider, ask_for_configured_read
 
 
 def run(root, model, binary, endpoint, account, echo):
@@ -70,6 +70,7 @@ visit(callback)
         return f"{ASK} Please review {reference}"
 
     model.replies[2] = suggest_recipe
+    model.replies[3] = ask_for_configured_read
     model.arguments = {0: {"limit": 20}, 1: select_recipe, 5: arguments, 7: dict(reversed(list(arguments.items())))}
     doc["http_reads"][0].update(url=endpoint, account=account, raw_operation="echo",
                                 public_arguments=arguments)
@@ -244,7 +245,11 @@ visit(callback)
     assert live.stdout.count("Team ready.") == 2, live.stdout
     _, unchanged, first = live.stdout.split("Team ready.")
     assert unchanged.count(f"Needs setup   {MEMBER} may request documents.read") == 2, unchanged
-    assert "Needs setup" not in first and "Test reply 3" in first, first
+    assert "Needs setup" not in first and first.count(HINT) == 1, first
+    hint = first.split(HINT)[1].split("operator >")[0]
+    assert f"1. {MEMBER} may request documents.read" in hint and "example-org" in hint, hint
+    assert "launch-documents" in hint and "launch_decision" in hint, hint
+    assert endpoint not in hint and account not in hint, hint
     # Requesting the same grant again must preserve the one active grant.
     assert first.count("Granted for ten minutes.") == 1, first
     granted = first.split("Granted for ten minutes.")[1]

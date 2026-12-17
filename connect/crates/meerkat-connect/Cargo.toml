@@ -31,6 +31,7 @@ doc = false
 default = ["cli"]
 cli = ["setup", "dep:clap"]
 console = ["setup", "meta-host", "dep:axum"]
+mcp-host = ["dep:meerkat-mcp", "dep:meerkat-auth-core"]
 meta-host = [
     "dep:toolkit-store",
     "dep:meerkat-mob",
@@ -119,6 +120,8 @@ toolkit-mobkit = { path = "../toolkit-mobkit", features = ["native-host"], optio
 toolkit-mobkit = { path = "../toolkit-mobkit", features = ["test-support"] }
 
 [dev-dependencies]
+clap = { version = "4.5", features = ["derive"] }
+tokio.workspace = true
 # Canonical definitions for mandatory mob comms in the fresh SDK fixture.
 meerkat-comms = { workspace = true }
 # Native definitions for the fresh SDK host's expected surface, not a capture.
@@ -128,7 +131,7 @@ rusqlite.workspace = true
 toolkit-store = { path = "../toolkit-store" }
 meerkat-workgraph = { workspace = true }
 # Native fault controls are available only to this crate's tests.
-meerkat = { workspace = true, default-features = true, features = ["test-support"] }
+meerkat = { workspace = true, default-features = true, features = ["test-support", "test-mcp-oauth-fixtures"] }
 meerkat-client = { workspace = true, default-features = true }
 meerkat-mob = { workspace = true }
 axum = "0.8"
@@ -255,3 +258,10 @@ test = false
 [[example]]
 name = "shared_driver_acceptance"
 required-features = ["setup"]
+
+# Local stdio operator host for a Forge export. No setup host or terminal.
+[[example]]
+name = "portable_team"
+path = "examples/portable_team/main.rs"
+required-features = ["meta-host"]
+test = true

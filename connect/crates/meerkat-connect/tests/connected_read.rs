@@ -413,27 +413,22 @@ async fn a_router_refresh_after_registration_invalidates_the_mapping() {
     run_session(Scenario::Stale).await;
 }
 
-struct Fixture {
-    tmp: tempfile::TempDir,
+struct Fixture<'a> {
+    root: &'a std::path::Path,
     machine: Arc<MeerkatMachine>,
     host: Arc<Host>,
     decisions: DurableDecisionService,
     bindings: meerkat_core::SessionRuntimeBindings,
 }
 
-impl Fixture {
-    async fn new() -> Self {
-        Self::open(tempfile::tempdir().unwrap(), SessionId::new()).await
-    }
-
-    async fn open(tmp: tempfile::TempDir, session: SessionId) -> Self {
+impl<'a> Fixture<'a> {
+    async fn open(root: &'a std::path::Path, session: SessionId) -> Self {
         let store =
-            meerkat_runtime::store::SqliteRuntimeStore::new(tmp.path().join("runtime.sqlite3"))
-                .unwrap();
+            meerkat_runtime::store::SqliteRuntimeStore::new(root.join("runtime.sqlite3")).unwrap();
         let machine = Arc::new(MeerkatMachine::persistent_without_blobs(Arc::new(store)).unwrap());
         let host = Arc::new(Host(session.clone()));
         let decisions = DurableDecisionService::new(Arc::new(
-            meerkat_store::SqliteDecisionStore::in_store_path(tmp.path()),
+            meerkat_store::SqliteDecisionStore::in_store_path(root),
         ));
         machine.set_tool_grant_request_host(Some(ToolGrantRequestHost {
             decisions: decisions.clone(),
@@ -444,19 +439,12 @@ impl Fixture {
         }));
         let bindings = machine.prepare_bindings(session).await.unwrap();
         Self {
-            tmp,
+            root,
             machine,
             host,
             decisions,
             bindings,
         }
-    }
-
-    async fn reopen(self) -> Self {
-        let session = self.host.0.clone();
-        let tmp = self.tmp;
-        drop((self.machine, self.host, self.bindings, self.decisions));
-        Self::open(tmp, session).await
     }
 
     fn build(&self, scenario: Scenario) -> AgentBuildConfig {
@@ -477,17 +465,17 @@ impl Fixture {
     }
 
     fn assert_no_calls(&self) {
-        assert!(!self.tmp.path().join("calls").exists());
+        assert!(!self.root.join("calls").exists());
     }
 
     fn assert_dormant(&self) {
-        assert!(!self.tmp.path().join("starts").exists());
+        assert!(!self.root.join("starts").exists());
         self.assert_no_calls();
     }
 
     fn assert_started_once(&self) {
         assert_eq!(
-            std::fs::read_to_string(self.tmp.path().join("starts")).unwrap(),
+            std::fs::read_to_string(self.root.join("starts")).unwrap(),
             "started\n"
         );
     }
@@ -573,10 +561,10 @@ impl Fixture {
         assert_eq!(turn(agent, "Read").await, "3 tickets");
         self.revoke(held).await;
         // A call using the previous turn's tool name is refused immediately.
-        assert_read_refused(agent).await;
+        assert_read_revoked(agent).await;
         assert_eq!(turn(agent, "Check").await, "closed");
         assert_eq!(
-            std::fs::read_to_string(self.tmp.path().join("calls")).unwrap(),
+            std::fs::read_to_string(self.root.join("calls")).unwrap(),
             "today\n"
         );
     }
@@ -587,17 +575,28 @@ async fn turn(agent: &mut DynAgent, prompt: &str) -> String {
     agent.run(prompt.to_owned().into()).await.unwrap().text
 }
 
-async fn assert_read_refused(agent: &mut DynAgent) {
+async fn assert_read_refused(agent: &mut DynAgent) -> String {
     let outcome = agent
         .dispatch_external_tool_call(ToolCall::new("retry".into(), TODAY.into(), json!({})))
         .await
         .unwrap();
     assert!(outcome.result.is_error);
+    outcome.result.text_content().to_string()
+}
+
+async fn assert_read_revoked(agent: &mut DynAgent) {
+    let refusal: Value = serde_json::from_str(&assert_read_refused(agent).await).unwrap();
+    assert_eq!(refusal["error"], "policy_denied");
+    assert_eq!(
+        refusal["data"]["code"],
+        meerkat_core::TOOL_GRANT_REVOKED_CODE
+    );
 }
 
 async fn run_session(scenario: Scenario) {
-    let fixture = Fixture::new().await;
-    let config = peer_config(fixture.tmp.path());
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::open(dir.path(), SessionId::new()).await;
+    let config = peer_config(fixture.root);
     let tickets = mount(&fixture.bindings, config, scenario).await;
     let requests =
         McpReadRequests::new(&fixture.bindings, tickets.clone(), vec![launch_read()]).unwrap();
@@ -606,7 +605,7 @@ async fn run_session(scenario: Scenario) {
         Arc::new(requests),
         tickets.clone(),
     ])));
-    let mut agent = AgentFactory::new(fixture.tmp.path())
+    let mut agent = AgentFactory::new(fixture.root)
         .build_agent(build, &Config::default())
         .await
         .unwrap();
@@ -619,99 +618,16 @@ async fn run_session(scenario: Scenario) {
     tickets.shutdown().await;
 }
 
-#[tokio::test]
-async fn the_same_session_starts_its_configured_server_only_on_a_build_with_a_live_grant() {
-    let fixture = Fixture::new().await;
-    let subject = ToolGrantSubject::session(fixture.host.0.clone());
-    let script = Arc::new(Script {
-        step: AtomicUsize::new(0),
-        scenario: Scenario::Configured,
-    });
-    let build = |fixture: &Fixture, transcript: Option<&[u8]>| {
-        let mut next = fixture.build(Scenario::Configured);
-        next.agent_llm_client_override = Some(script.clone());
-        next.mcp_servers = vec![peer_config(fixture.tmp.path())];
-        next.wait_for_mcp = true;
-        next.resume_session = transcript.map(|bytes| serde_json::from_slice(bytes).unwrap());
-        next.external_tools = Some(Arc::new(
-            McpReadRequests::configured(&fixture.bindings, vec![launch_read()]).unwrap(),
-        ));
-        let factory = AgentFactory::new(fixture.tmp.path())
-            .with_mcp_stdio_launch_profile(McpStdioLaunchProfile::trusted_host())
-            .mcp_call_context_provider(Arc::new(LaunchReads));
-        async move { factory.build_agent(next, &Config::default()).await.unwrap() }
-    };
-    // Only the serialized session and Core's two stores carry runtime state
-    // across builds. The external scripted model keeps its place in the test.
-    let save = |agent: DynAgent| serde_json::to_vec(agent.session()).unwrap();
-    let mut agent = build(&fixture, None).await;
-    fixture.assert_dormant();
-    let held = fixture.request(&mut agent).await.unwrap();
-    fixture.assert_dormant();
+#[path = "connected_read/onboarding.rs"]
+mod onboarding;
 
-    let transcript = save(agent);
-    let fixture = fixture.reopen().await;
-    let mut agent = build(&fixture, Some(&transcript)).await;
-    let repeat: Value = serde_json::from_str(&turn(&mut agent, "Ask again").await).unwrap();
-    assert_eq!(repeat["phase"], DecisionPhase::Open.as_str());
-    assert_eq!(repeat["request_id"], held.decision_id.as_str());
-    assert_eq!(repeat["joined"], true);
-    assert_eq!(
-        fixture
-            .machine
-            .list_tool_grant_requests(&fixture.decisions, &subject, false)
-            .unwrap()
-            .len(),
-        1
-    );
-    fixture.assert_dormant();
-
-    // Lose the runtime after the operator decided but before issuance.
-    let transcript = save(agent);
-    approve(&fixture.decisions, &held, &fixture.host);
-    let fixture = fixture.reopen().await;
-    assert!(
-        fixture
-            .machine
-            .list_tool_grants(&subject, None)
-            .await
-            .unwrap()
-            .grants
-            .is_empty()
-    );
-    fixture.execute(&held).await;
-    fixture.assert_dormant();
-
-    let fixture = fixture.reopen().await;
-    let mut agent = build(&fixture, Some(&transcript)).await;
-    fixture.assert_started_once();
-    fixture.assert_no_calls();
-    fixture.read_then_revoke(&mut agent, &held).await;
-
-    let transcript = save(agent);
-    let fixture = fixture.reopen().await;
-    let mut agent = build(&fixture, Some(&transcript)).await;
-    assert_eq!(turn(&mut agent, "Check after rebuilding").await, "closed");
-    fixture.assert_started_once();
-    let grants = fixture
-        .machine
-        .list_tool_grants(&subject, None)
-        .await
-        .unwrap();
-    assert_eq!(grants.grants.len(), 1);
-    assert_eq!(
-        grants.grants[0].record.grant_id,
-        ToolGrantId::approved(&held.decision_id)
-    );
-    assert_eq!(
-        grants.grants[0].status,
-        meerkat_runtime::tool_grant::ToolGrantStatus::Revoked
-    );
-}
+#[path = "connected_read/restart.rs"]
+mod restart;
 
 #[tokio::test]
 async fn an_optional_snapshot_opens_only_by_name_through_cores_request_tool() {
-    let fixture = Fixture::new().await;
+    let dir = tempfile::tempdir().unwrap();
+    let fixture = Fixture::open(dir.path(), SessionId::new()).await;
     let session = fixture.bindings.session_id().clone();
     let plan = ReadPlan::parse(
         "launch-brief",
@@ -760,7 +676,7 @@ async fn an_optional_snapshot_opens_only_by_name_through_cores_request_tool() {
     let mut build = fixture.build(Scenario::Snapshot);
     build.host_tools = options.host_tools;
     build.grant_gated_tools = options.grant_gated_tools;
-    let mut agent = AgentFactory::new(fixture.tmp.path())
+    let mut agent = AgentFactory::new(fixture.root)
         .build_agent(build, &Config::default())
         .await
         .unwrap();
@@ -787,6 +703,6 @@ async fn an_optional_snapshot_opens_only_by_name_through_cores_request_tool() {
         json!({"day":"today"})
     );
     fixture.revoke(held).await;
-    assert_read_refused(&mut agent).await;
+    assert_read_revoked(&mut agent).await;
     assert_eq!(turn(&mut agent, "Check").await, "closed");
 }

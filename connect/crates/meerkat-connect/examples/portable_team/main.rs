@@ -1,0 +1,296 @@
+//! Small trusted single-operator host. The operator owns stdin and the
+//! destination files. Never expose this stream to an agent or the network.
+mod stdio;
+
+use clap::Parser;
+use meerkat_connect::{
+    embedded::{Id, ServiceAccess, SnapshotCatalog, SnapshotScope},
+    portable::{
+        PortableTeam,
+        host::HostReads,
+        selection::{ContentDigest, TeamSelector},
+    },
+};
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    collections::BTreeSet,
+    fs,
+    num::NonZeroU64,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+#[derive(Parser)]
+#[command(about = "Check or host an approved Forge team on local operator stdio")]
+struct Options {
+    #[arg(long)]
+    project: String,
+    #[arg(long)]
+    team: PathBuf,
+    /// SHA-256 from the operator's independent review of the entire team.
+    #[arg(long)]
+    approved_sha256: String,
+    /// Trusted local excerpts scoped to specific members. Never from the team.
+    #[arg(long)]
+    snapshots: Option<PathBuf>,
+    /// Trusted destination model settings, loaded by the Meta gateway parser.
+    #[arg(long)]
+    meerkat_config: Option<PathBuf>,
+    /// Validate the local inputs without opening stores or starting Meta.
+    #[arg(long, conflicts_with = "state_dir")]
+    check: bool,
+    /// Private directory reserved for this host, outside the Forge export.
+    #[arg(long, required_unless_present = "check")]
+    state_dir: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Destination {
+    project: Id,
+    snapshots: Vec<Excerpt>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Excerpt {
+    member: Id,
+    operation: Id,
+    resource: Id,
+    purpose: Id,
+    operator_reviewed: bool,
+    tool: String,
+    description: String,
+    data: serde_json::Map<String, Value>,
+}
+
+fn catalog(team: &PortableTeam, project: &str, source: Option<&[u8]>) -> Result<SnapshotCatalog> {
+    let mut catalog = SnapshotCatalog::default();
+    let mut names = BTreeSet::new();
+    if let Some(bytes) = source {
+        let input: Destination =
+            serde_json::from_slice(bytes).map_err(|_| "invalid destination snapshot document")?;
+        if input.project.as_str() != project {
+            return Err("snapshot project differs from the reviewed project".into());
+        }
+        for row in input.snapshots {
+            if !names.insert(row.tool.clone()) {
+                return Err("use a different tool name for every destination scope".into());
+            }
+            catalog.insert(
+                SnapshotScope {
+                    project: input.project.clone(),
+                    member: row.member,
+                    access: ServiceAccess {
+                        operation: row.operation,
+                        resource: row.resource,
+                    },
+                    purpose: row.purpose,
+                    operator_reviewed: row.operator_reviewed,
+                },
+                &row.tool,
+                &row.description,
+                NonZeroU64::MIN,
+                Value::Object(row.data),
+                // One trusted local operator. The plan resolves the exact member
+                // and the adapter checks the session. Core owns optional grants.
+                |_| true,
+            )?;
+        }
+    }
+    let mut missing = Vec::new();
+    let mut expected = 0;
+    for row in team.plan.requirements()? {
+        expected += 1;
+        if !catalog.contains(&row) {
+            missing.push(format!(
+                "{} requires {} on {} for {} ({})",
+                row.member,
+                row.access.operation,
+                row.access.resource,
+                row.purpose,
+                if row.operator_reviewed {
+                    "operator review"
+                } else {
+                    "startup"
+                }
+            ));
+        }
+    }
+    if !missing.is_empty() {
+        return Err(missing.join("\n").into());
+    }
+    if expected != names.len() {
+        return Err("snapshot document contains unused scopes".into());
+    }
+    Ok(catalog)
+}
+
+async fn run(options: Options) -> Result<()> {
+    let bytes = fs::read(&options.team)?;
+    let approved = ContentDigest::parse(options.approved_sha256)?;
+    if ContentDigest::of_bytes(&bytes) != approved {
+        return Err("team does not match the approved SHA-256".into());
+    }
+    let project = &options.project;
+    let team = PortableTeam::parse(project, &bytes)?;
+    let snapshots = options.snapshots.map(fs::read).transpose()?;
+    let records = Arc::new(catalog(&team, project, snapshots.as_deref())?);
+    let config = options
+        .meerkat_config
+        .as_deref()
+        .map(meerkat_mobkit::gateway_composition::load_gateway_host_config)
+        .transpose()?
+        .unwrap_or_default();
+    let reads = HostReads::new(records.clone());
+    if options.check {
+        let (_, entry) = team.into_meta_builder(Some(reads))?;
+        println!(
+            "Checked {project} ({approved}), entrypoint {}",
+            entry.as_str()
+        );
+        return Ok(());
+    }
+
+    // A different destination input must never inherit a live grant for an
+    // earlier meaning of the same name. Keep its state entirely separate.
+    let root = options
+        .state_dir
+        .ok_or("missing destination state directory")?
+        .join(ContentDigest::of_bytes(project.as_bytes()).as_str())
+        .join(ContentDigest::of_bytes(snapshots.as_deref().unwrap_or_default()).as_str());
+    let mut dirs = fs::DirBuilder::new();
+    dirs.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
+    dirs.create(&root)?;
+    let store = toolkit_store::SqliteStore::open(root.join("selection.sqlite"))?;
+    let selector = TeamSelector::new(&store, "local", project)?;
+    // The operator reviewed the complete design including model choices.
+    // This check covers static inputs only. Boot still needs provider access.
+    let ready = async |candidate: &PortableTeam| {
+        candidate
+            .plan
+            .requirements()
+            .is_ok_and(|mut rows| rows.all(|row| records.contains(&row)))
+    };
+    let selected = match selector.current().await? {
+        None => selector.activate(None, &approved, &bytes, ready).await?,
+        Some(current) => current,
+    };
+    let (_, team) = selector
+        .recover(selected.revision, &approved, &bytes, ready)
+        .await?;
+    let state = root.join(selected.generation.to_string());
+    dirs.create(&state)?;
+    serve(team, reads, &state, config).await
+}
+
+async fn serve(
+    team: PortableTeam,
+    reads: HostReads,
+    state: &Path,
+    config: meerkat_core::Config,
+) -> Result<()> {
+    let (builder, entry) = team.into_meta_builder(Some(reads))?;
+    let builder = builder
+        .meerkat_config(config)
+        .session_identity_config_root(state)
+        .persistent_state(state)
+        .continuity_from_state_dir(state)
+        .await?;
+    let runtime = Box::pin(builder.build()).await?;
+    let result = stdio::serve(&runtime, entry.as_str()).await;
+    let report = Box::pin(runtime.shutdown()).await;
+    result?;
+    if !report.cleanup_completed() {
+        return Err("incomplete Meta shutdown".into());
+    }
+    Ok(())
+}
+
+#[tokio::main(worker_threads = 2)]
+async fn main() -> Result<()> {
+    run(Options::parse()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEAM: &[u8] = include_bytes!("../../tests/fixtures/portable/team.json");
+    const EXCERPTS: &[u8] = include_bytes!("launch-brief.snapshots.json");
+    const PROJECT: &str = "launch-brief";
+
+    #[test]
+    fn both_forge_examples_have_exact_destination_scopes() {
+        for (project, source, records) in [
+            (PROJECT, TEAM, EXCERPTS),
+            (
+                "launch-desk",
+                include_bytes!("../../tests/fixtures/portable/paired.json").as_slice(),
+                include_bytes!("paired.snapshots.json").as_slice(),
+            ),
+        ] {
+            let team = PortableTeam::parse(project, source).unwrap();
+            let local = catalog(&team, project, Some(records)).unwrap();
+            team.into_meta_builder(Some(HostReads::new(Arc::new(local))))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn missing_scope_diagnostic_covers_startup_and_optional_reads() {
+        let team = PortableTeam::parse(PROJECT, TEAM).unwrap();
+        let err = catalog(&team, PROJECT, None).err().unwrap().to_string();
+        assert!(err.contains("messages.history on launch-channel"));
+        assert!(err.contains("documents.read on project-documents"));
+        assert!(err.contains("operator review"));
+    }
+
+    #[test]
+    fn a_destination_cannot_change_the_declared_scope_or_reuse_a_name() {
+        let team = PortableTeam::parse(PROJECT, TEAM).unwrap();
+        for (key, wrong) in [
+            ("member", Value::from("publisher:main")),
+            ("operation", Value::from("messages.history")),
+            ("resource", Value::from("finance")),
+            ("purpose", Value::from("other")),
+            ("operator_reviewed", Value::Bool(false)),
+            ("tool", Value::from("launch_history")),
+        ] {
+            let mut doc: Value = serde_json::from_slice(EXCERPTS).unwrap();
+            doc["snapshots"][1][key] = wrong;
+            let bytes = serde_json::to_vec(&doc).unwrap();
+            assert!(catalog(&team, PROJECT, Some(&bytes)).is_err(), "{key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn changed_bytes_stop_before_state_creation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("team.json");
+        let state = tmp.path().join("state");
+        fs::write(&file, [TEAM, b"\n"].concat()).unwrap();
+        let options = Options {
+            project: PROJECT.into(),
+            team: file,
+            approved_sha256: ContentDigest::of_bytes(TEAM).to_string(),
+            snapshots: None,
+            meerkat_config: None,
+            state_dir: Some(state.clone()),
+            check: false,
+        };
+        assert!(
+            run(options)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("SHA-256")
+        );
+        assert!(!state.exists());
+    }
+}

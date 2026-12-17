@@ -136,6 +136,34 @@ SQLite stores while the request is pending, between approval and issuance,
 after issuance and after revocation. It verifies that the pending request
 joins the original decision and that only one grant and one read occur.
 
+### Request an account-bound HTTP read before login
+
+With default features off, enable `mcp-host` for
+[`FixedHttpRead`](src/fixed_http_read.rs). Use a dedicated host factory
+and a server whose operator has reviewed a single read with empty arguments.
+The descriptor must select the expected OAuth account, permit exactly that
+raw operation and give it one explicit published name. The service must
+fix the resource itself.
+
+1. Construct `FixedHttpRead::reviewed` from the trusted destination config,
+   service access, purpose and requested lifetime. Extend the session's
+   gates with `read.gate()` on every build. Register `read.request()`
+   through `McpReadRequests::configured` before adding the server.
+2. On a matching held decision, use Core's `HostAuthService` with
+   `read.identity()` to check account status. When needed, offer login on
+   the operator channel and verify the selected account there. Login alone
+   cannot issue the pending grant.
+3. After Core approval, supply the same configuration from `read.server()`
+   and the host's OAuth resolver on the next session build. Use the read
+   as its MCP call context provider. It checks the descriptor, operation
+   and empty argument object before transport. It refuses other destinations,
+   so never replace a provider that owns other policies.
+
+The [HTTP test](tests/connected_read/onboarding.rs) exercises a local
+OAuth callback, a scoped call and native revocation while the account
+stays connected. The [process-loss test](tests/connected_read/restart.rs)
+kills successive local hosts between committed steps of the stdio flow.
+
 ### Resolve a team’s service requirements
 
 For a Rust host that already has a reviewed application, pass its portable
@@ -219,6 +247,10 @@ The [portable team test](tests/mobkit_setup_member/portable_team.rs) supplies
 both records and checks that a restart cannot grant optional access.
 
 ### Run a portable team on Meta
+
+The [local operator example](examples/portable_team/README.md) runs a Forge
+export with no custom Rust code. It checks host inputs and serves Meta’s
+native JSON-RPC over trusted local stdio.
 
 Use `default-features = false, features = ["meta-host"]` on the dependency
 above to add Meta's session hook without building Connect's setup adapter,

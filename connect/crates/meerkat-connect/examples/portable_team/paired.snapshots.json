@@ -1,0 +1,35 @@
+{
+  "project": "launch-desk",
+  "snapshots": [
+    {
+      "member": "research:main",
+      "operation": "messages.history",
+      "resource": "launch-channel",
+      "purpose": "collect-updates",
+      "operator_reviewed": false,
+      "tool": "launch_history",
+      "description": "Read the launch channel discussion",
+      "data": {
+        "messages": [
+          "The seed library will open on Thursday. The first collection includes basil, beans and sunflowers.",
+          "Will the gardening club offer a seed exchange on opening day?"
+        ]
+      }
+    },
+    {
+      "member": "editor:main",
+      "operation": "documents.read",
+      "resource": "release-calendar",
+      "purpose": "check-dates",
+      "operator_reviewed": false,
+      "tool": "release_calendar",
+      "description": "Read the release calendar",
+      "data": {
+        "event": "Seed library opening",
+        "day": "Friday",
+        "time": "10 a.m.",
+        "location": "Community garden"
+      }
+    }
+  ]
+}

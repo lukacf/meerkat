@@ -1,5 +1,9 @@
 # Export the launch team for a Rust host
 
+To try a team without writing a host, follow the
+[local Meta example](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md).
+It accepts the exact Forge download and a separate local snapshot file.
+
 From `meta/installer`, use Forge’s Python environment to compile the [example
 Blueprint](blueprint.json) into a single UTF-8 file.
 

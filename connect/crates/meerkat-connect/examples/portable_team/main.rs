@@ -4,6 +4,7 @@ mod additions;
 mod draft;
 mod http;
 mod operator;
+mod reload;
 mod stdio;
 
 use clap::{CommandFactory, FromArgMatches, Parser};
@@ -12,7 +13,7 @@ use meerkat_connect::{
     portable::{
         PortableTeam,
         host::{HostReads, PreparedMetaTeam},
-        selection::{ContentDigest, TeamSelector},
+        selection::{ContentDigest, TeamSelection, TeamSelector},
     },
 };
 use serde::Deserialize;
@@ -228,21 +229,47 @@ fn catalog_with_additions(
     Ok(catalog)
 }
 
-async fn run(options: Options) -> Result<()> {
+async fn run(mut options: Options) -> Result<()> {
+    // Keep the same trusted model and confinement configuration across team builds.
+    let config = options
+        .meerkat_config
+        .as_deref()
+        .map(meerkat_mobkit::gateway_composition::load_gateway_host_config)
+        .transpose()?
+        .unwrap_or_default();
+    let mut expected = None;
+    while let Some((change, selection)) =
+        Box::pin(run_team(&options, &config, expected.as_ref())).await?
+    {
+        expected = Some(selection);
+        options.add_reads.push(change.path);
+        options
+            .add_reads_sha256
+            .push(change.digest.as_str().to_owned());
+        options.apply_reads_at = Some(change.epoch);
+    }
+    Ok(())
+}
+
+async fn run_team(
+    options: &Options,
+    config: &meerkat_core::Config,
+    expected: Option<&TeamSelection>,
+) -> Result<Option<(reload::Change, TeamSelection)>> {
     let bytes = fs::read(&options.team)?;
-    let approved = ContentDigest::parse(options.approved_sha256)?;
+    let approved = ContentDigest::parse(options.approved_sha256.clone())?;
     if ContentDigest::of_bytes(&bytes) != approved {
         return Err("team does not match the approved SHA-256".into());
     }
     let project = &options.project;
     let team = PortableTeam::parse(project, &bytes)?;
-    let destination = options.destination.map(fs::read).transpose()?;
+    let destination = options.destination.as_ref().map(fs::read).transpose()?;
     let destination_digest = destination.as_deref().map(ContentDigest::of_bytes);
     if !options.check && destination_digest.is_some() && options.destination_sha256.is_none() {
         return Err("review the destination with --check and supply --destination-sha256 (alias --snapshots-sha256)".into());
     }
-    if let Some(pin) = options.destination_sha256
-        && destination_digest.as_ref() != Some(&ContentDigest::parse(pin)?)
+    if let Some(pin) = &options.destination_sha256
+        && destination_digest.as_ref() != Some(&ContentDigest::parse(pin.clone())?)
     {
         return Err("destination or snapshot file differs from the reviewed SHA-256".into());
     }
@@ -260,17 +287,11 @@ async fn run(options: Options) -> Result<()> {
         .iter()
         .map(|bytes| ContentDigest::of_bytes(bytes))
         .collect();
-    for (digest, pin) in digests.iter().zip(options.add_reads_sha256) {
-        if digest != &ContentDigest::parse(pin)? {
+    for (digest, pin) in digests.iter().zip(&options.add_reads_sha256) {
+        if digest != &ContentDigest::parse(pin.clone())? {
             return Err("additional reads differ from the reviewed SHA-256".into());
         }
     }
-    let config = options
-        .meerkat_config
-        .as_deref()
-        .map(meerkat_mobkit::gateway_composition::load_gateway_host_config)
-        .transpose()?
-        .unwrap_or_default();
     let catalog = |team, additions: &[Vec<u8>]| {
         catalog_with_additions(team, project, destination.as_deref(), additions)
     };
@@ -278,14 +299,8 @@ async fn run(options: Options) -> Result<()> {
     // Only offer scopes that the host would report as unconfigured. Validate
     // the proposed bytes through exactly the same path as an --add-reads file.
     let check_reads = |sources: &Sources| {
-        http::Accounts::attach(
-            sources.host_reads(),
-            project,
-            &sources.routes,
-            None,
-            &config,
-        )
-        .map(|(reads, _)| reads)
+        http::Accounts::attach(sources.host_reads(), project, &sources.routes, None, config)
+            .map(|(reads, _)| reads)
     };
     if options.draft_read.is_some() {
         if !options.check {
@@ -350,7 +365,7 @@ async fn run(options: Options) -> Result<()> {
             )?;
         }
         println!("{report}");
-        return Ok(());
+        return Ok(None);
     }
 
     team.prepare_meta(Some(reads))?;
@@ -358,6 +373,7 @@ async fn run(options: Options) -> Result<()> {
     // earlier meaning of the same name. Keep its state entirely separate.
     let root = options
         .state_dir
+        .as_ref()
         .ok_or("missing destination state directory")?
         .join(ContentDigest::of_bytes(project.as_bytes()).as_str())
         .join(
@@ -392,6 +408,9 @@ async fn run(options: Options) -> Result<()> {
         None => selector.activate(None, &approved, &bytes, ready).await?,
         Some(current) => current,
     };
+    if expected.is_some_and(|prior| prior != &selected) {
+        return Err("team selection changed during the rebuild".into());
+    }
     let (_, team) = selector
         .recover(selected.revision, &approved, &bytes, ready)
         .await?;
@@ -406,7 +425,7 @@ async fn run(options: Options) -> Result<()> {
         project,
         &records.routes,
         Some(&state),
-        &config,
+        config,
     )?;
     let mut prepared = team.prepare_meta(Some(reads))?;
     // Use Meta's own state claim and startup checks across review, update
@@ -425,13 +444,8 @@ async fn run(options: Options) -> Result<()> {
             destination.as_deref(),
             &additions[..count],
         )?;
-        let (reads, _) = http::Accounts::attach(
-            sources.host_reads(),
-            project,
-            &sources.routes,
-            None,
-            &config,
-        )?;
+        let (reads, _) =
+            http::Accounts::attach(sources.host_reads(), project, &sources.routes, None, config)?;
         Ok(base_team.prepare_meta(Some(reads))?.definition)
     };
     if let Some((storage, provenance)) = Box::pin(additions::configure(
@@ -447,15 +461,24 @@ async fn run(options: Options) -> Result<()> {
     {
         prepared.builder = prepared.builder.mob_storage(storage, provenance);
     }
-    prepared.builder = prepared.builder.meerkat_config(config);
-    Box::pin(serve(prepared, accounts, options.interactive)).await
+    prepared.builder = prepared.builder.meerkat_config(config.clone());
+    let inputs = reload::Inputs {
+        options,
+        team: &bytes,
+        destination: destination.as_deref(),
+        additions: &additions,
+        config,
+    };
+    let change = Box::pin(serve(prepared, accounts, options.interactive, &inputs)).await?;
+    Ok(change.map(|change| (change, selected)))
 }
 
 async fn serve(
     team: PreparedMetaTeam,
     accounts: Option<http::Accounts>,
     interactive: bool,
-) -> Result<()> {
+    inputs: &reload::Inputs<'_>,
+) -> Result<Option<reload::Change>> {
     let PreparedMetaTeam {
         definition: _,
         builder,
@@ -464,22 +487,55 @@ async fn serve(
         unconfigured_reads,
     } = team;
     let runtime = Box::pin(builder.build()).await?;
-    let result = Box::pin(stdio::serve(
-        &runtime,
-        entrypoint.as_str(),
-        interactive.then_some(operator::Review {
+    let review = interactive.then(|| {
+        Arc::new(operator::Review {
             available: optional_reads,
             missing: unconfigured_reads,
-        }),
-        accounts.as_ref(),
-    ))
-    .await;
+        })
+    });
+    let result = loop {
+        let change = match Box::pin(stdio::serve(
+            &runtime,
+            entrypoint.as_str(),
+            review.clone(),
+            inputs,
+            accounts.as_ref(),
+        ))
+        .await
+        {
+            Ok(Some(change)) => change,
+            other => break other,
+        };
+        if !inputs.files_unchanged() {
+            println!(
+                "A running team file changed or is unavailable. Restore it before applying the addition."
+            );
+            continue;
+        }
+        match Box::pin(reload::close(&runtime, &change)).await {
+            Ok(true) => break Ok(Some(change)),
+            Ok(false) => continue,
+            Err(error) => break Err(error),
+        }
+    };
+    let mut task = runtime.mob_handle().actor_task_watch();
     let report = Box::pin(runtime.shutdown()).await;
-    result?;
+    drop(runtime);
+    let change = result?;
     if !report.cleanup_completed() {
         return Err("incomplete Meta shutdown".into());
     }
-    Ok(())
+    if change.is_some() {
+        use meerkat_mobkit::MobTerminalShutdownOutcome;
+        if !matches!(&report.mob_terminal_shutdown, MobTerminalShutdownOutcome::Completed(r) if r.is_clean())
+            || task.wait().await != meerkat_mob::MobActorTaskWait::Returned
+        {
+            return Err(
+                "Meta did not confirm a clean actor shutdown. No rebuild attempted.".into(),
+            );
+        }
+    }
+    Ok(change)
 }
 
 #[tokio::main(worker_threads = 2)]

@@ -97,14 +97,17 @@ visit(callback)
             public_arguments=expected["http_reads"][0]["public_arguments"])] if configured else [])
         return [*args, *pins, "--state-dir", root / "state", "--interactive"]
 
-    def chat(command, *lines):
+    def interactive(command, *lines):
         child = subprocess.run(command, cwd=root, env=env, input="\n".join(lines) + "\n",
                                capture_output=True, text=True, timeout=60)
         output = child.stdout + child.stderr
         assert "/authorize" not in output and "canary-" not in output
         assert account not in output and other_account not in output and endpoint not in output
         assert child.returncode == 0, output
-        return output
+        return child
+
+    def chat(command, *lines):
+        return interactive(command, *lines).stdout
 
     def rejected(command, message=None):
         result = subprocess.run(command, cwd=root, env=env, input="/quit\n",
@@ -175,9 +178,29 @@ visit(callback)
     cmd = checked(base, addition, draft_report=report)
     rejected(cmd, "--apply-reads-at 1")
     rejected([*cmd, "--apply-reads-at", "2"], "--apply-reads-at 1")
-    first = chat([*cmd, "--apply-reads-at", "1"], "Can you read it after configuration?", "/account 1", "/reads", "/login 1", "/reads",
-                 "Did login alone grant access?", "/grant 1", "launch_decision",
-                 "/respawn 1", MEMBER, "Check the document.", "/quit")
+    # Start without the route. Each rejected live addition must leave the
+    # same team serving /reads. Accept the exact draft in this process.
+    digest, = report["add_reads_sha256"]
+    add = f"/add-read {digest} {addition}"
+    live = interactive(initial,
+                       f"/add-read {'0' * 64} {addition}", "/reads",
+                       add, "apply 2", "/reads",
+                       add, "apply 1",
+                       "Can you read it after configuration?", "/account 1", "/reads",
+                       "/login 1", "/reads", "Did login alone grant access?",
+                       "/grant 1", "launch_decision", "/grant 1",
+                       "/respawn 1", MEMBER, "/reads", "Check the document.", "/quit")
+    update = "Meta updated the team definition from epoch 1 to 2."
+    assert live.stderr.count(update) == 1, live.stderr
+    assert live.stdout.count("Team ready.") == 2, live.stdout
+    _, unchanged, first = live.stdout.split("Team ready.")
+    assert unchanged.count(f"Needs setup   {MEMBER} may request documents.read") == 2, unchanged
+    assert "Needs setup" not in first and "Test reply 3" in first, first
+    # Requesting the same grant again must preserve the one active grant.
+    assert first.count("Granted for ten minutes.") == 1, first
+    granted = first.split("Granted for ten minutes.")[1]
+    counts = [line.split()[-1] for line in granted.splitlines() if "Active direct grants" in line]
+    assert counts == ["1", "1", "1"], granted
     before, authorized, after = first.partition("Account authorized.")
     assert "Account sign-in required." in before and "Active direct grants   0" in before, first
     assert authorized and "Active direct grants   0" in after, first

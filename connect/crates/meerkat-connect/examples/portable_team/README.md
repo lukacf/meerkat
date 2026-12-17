@@ -76,7 +76,45 @@ run_launch_brief --destination-sha256 "$history_pin" --state-dir "$desk" --inter
 
 Ask for the launch date. The researcher can explain the missing read in
 a reply. Enter `/reads` to see the unnumbered setup row. No tool, grant
-or sign-in is available for it. Finish outstanding turns and enter `/quit`.
+or sign-in is available for it. Choose either of the following paths.
+
+### From the operator prompt
+
+Keep the prompt open. Finish outstanding turns. Enter
+`/prepare-read /absolute/path/decision.json` with a new filename in a
+private directory. Follow the [guided setup](#prepare-a-missing-read-with-guided-setup)
+prompts below, starting with `1` and `text` for the sample excerpt.
+Confirming the tool name only saves the file.
+
+For a file you already reviewed, enter `/add-read SHA256 FILE` instead.
+Use the digest of the exact bytes you reviewed independently. Paths in
+these commands are literal. Spaces are allowed. Leave off shell quotes
+and expand home paths yourself.
+
+Check the member, scope, tool, any public arguments and the displayed
+Meta epoch. Record the file path and digest for restarts. Press Enter
+to cancel or type the exact confirmation shown, such as `apply 1`.
+Cancelling leaves any saved draft on disk without applying it.
+
+The operator process stays open. The whole team goes offline briefly
+while the host shuts it down and reopens it on the same state. If Meta
+cannot confirm the team is idle, finish outstanding work with `/wait`
+and review the saved file again with `/add-read`. Tickets expire across
+the rebuild. The host never resends a message for you.
+
+After `Team ready`, enter `/reads` again. Row numbers can change. Existing
+grants keep their original expiry. For the new local read, verify the
+target, enter `/grant 1` if it is row 1 and confirm `launch_decision`.
+For a remote read, follow [the HTTP instructions](#authorize-an-http-read).
+The conversation continues with the same member.
+
+On every restart include `--add-reads FILE --add-reads-sha256 SHA256`
+for each applied file in order. See [restart and recovery](#restart-and-recovery)
+if the host stops during an update.
+
+### Between runs
+
+Finish outstanding turns and enter `/quit`.
 
 Review [the decision](launch-brief.decision.json) and its exact scope.
 This file supplies the missing read. The same format can include a
@@ -112,6 +150,8 @@ Check `/reads`. The same conversation continues. Adding a file grants
 nothing. Use `/grant` only after reviewing the numbered row and confirming
 the tool name. Row numbers can change after an addition. On subsequent
 starts run `run_with_decision` without the one-time update flag.
+
+### Restart and recovery
 
 Keep every added file unchanged. Supply each `--add-reads` and matching
 `--add-reads-sha256` in their original order on each restart. Append one
@@ -409,7 +449,14 @@ document. Two interactive sessions check explicit confirmation, restart
 and revocation, including an agent reply that resembles a command.
 It adds a read to teams with and without a startup read, tests competing
 hosts, then checks two successive updates, including wrong file order and
-stale epochs. No external account is needed.
+stale epochs. It also checks file changes during review, cancellation,
+and an existing grant across two updates at the operator prompt.
+No external account is needed.
+
+On Linux, run `python3 "$sample/busy_acceptance.py" /path/to/portable_team`
+to hold a loopback model response through the 55-second ticket wait.
+The test checks that the operator can finish the pending turn after a
+refused update and then apply the read once the team is idle.
 
 On Linux, also exercise the compiled operator with a temporary local
 browser fixture and Core's OAuth and MCP test server. The test needs the

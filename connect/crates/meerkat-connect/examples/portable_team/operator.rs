@@ -59,7 +59,7 @@ fn active_grant(row: &Read, grant: &Value) -> bool {
 }
 
 // An unfinished line may be only a prefix sent by a disconnected writer.
-fn confirmed(input: &mut impl BufRead, expected: &str) -> io::Result<bool> {
+pub(super) fn confirmed(input: &mut impl BufRead, expected: &str) -> io::Result<bool> {
     io::stdout().flush()?;
     let confirmation = read_line(input)?;
     let name = confirmation.as_deref().and_then(|line| {
@@ -296,6 +296,7 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
 
 const HELP: &str = "Write a message to the entrypoint or use /ask MEMBER MESSAGE.
 Commands   /members   /wait MEMBER TICKET   /reads   /grant NUMBER   /revoke NUMBER   /help   /quit
+Missing reads   /prepare-read NEW_FILE   /add-read SHA256 FILE
 HTTP reads   /account NUMBER   /login NUMBER   /logout NUMBER   /respawn NUMBER";
 
 pub(super) struct Review {
@@ -303,36 +304,42 @@ pub(super) struct Review {
     pub missing: Vec<UnconfiguredRead>,
 }
 
-pub(super) fn run(
+pub(super) fn run<B: BufRead>(
     entry: &str,
     reads: &[Read],
     missing: &[UnconfiguredRead],
-    input: &mut impl BufRead,
+    input: &mut B,
     send: impl Fn(String) -> io::Result<String>,
     account: impl Fn(&Read, AccountAction) -> io::Result<()>,
-) -> io::Result<()> {
+    update: impl Fn(&str, &str, &mut B) -> super::Result<Option<super::reload::Change>>,
+) -> io::Result<Option<super::reload::Change>> {
     let client = Client(send);
     println!("Team ready. Entrypoint {entry}.\n{HELP}");
     loop {
         print!("operator > ");
         io::stdout().flush()?;
         let Some(line) = read_line(input)? else {
-            return Ok(());
+            return Ok(None);
         };
         // A disconnected writer may have sent only a prefix of a command.
         if !line.ends_with('\n') {
-            return Ok(());
+            return Ok(None);
         }
         let line = line.trim();
         let (command, args) = line.split_once(' ').unwrap_or((line, ""));
         match command {
             "" => (),
-            "/quit" => return Ok(()),
+            "/quit" => return Ok(None),
             "/members" => {
                 for member in client.members()? {
                     println!("{member:?}");
                 }
             }
+            "/add-read" | "/prepare-read" => match update(command, args.trim(), input) {
+                Ok(Some(change)) => return Ok(Some(change)),
+                Ok(None) => (),
+                Err(error) => println!("Addition declined. {:?}", error.to_string()),
+            },
             "/reads" => {
                 for row in missing {
                     println!(
@@ -342,7 +349,7 @@ pub(super) fn run(
                 }
                 if !missing.is_empty() {
                     println!(
-                        "Use --check --draft-read NEW_FILE to prepare a missing read or --check --add-reads FILE to review one. Setup grants no access."
+                        "Use /prepare-read NEW_FILE or /add-read SHA256 FILE. Setup grants no access."
                     );
                 } else if reads.is_empty() {
                     println!("This team has no optional reads.");
@@ -518,6 +525,7 @@ mod turn_tests {
                 Ok(json!({"id":1,"result":result}).to_string())
             },
             |_, _| panic!("unexpected account command"),
+            |_, _, _| panic!("unexpected addition"),
         )
         .unwrap();
         assert!(expected.into_inner().next().is_none());
@@ -595,9 +603,10 @@ mod http_tests {
                 Ok(json!({"id":1,"result":answer}).to_string())
             },
             |_, _| panic!("unexpected account command"),
+            |_, _, _| panic!("unexpected addition"),
         );
         assert!(expected.into_inner().next().is_none());
-        result
+        result.map(|_| ())
     }
 
     #[test]
@@ -617,6 +626,7 @@ mod http_tests {
                 calls.borrow_mut().push(login);
                 Ok(())
             },
+            |_, _, _| panic!("unexpected addition"),
         )
         .unwrap();
         assert_eq!(

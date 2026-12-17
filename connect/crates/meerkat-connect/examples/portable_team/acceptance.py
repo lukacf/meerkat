@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 
 HERE = Path(__file__).resolve().parent
@@ -368,7 +369,7 @@ def successive_reads(binary, root, config, env):
     second.write_text(json.dumps(archive))
     state = root / "successive"
 
-    def host(*files, epoch=None, error=None):
+    def host(*files, epoch=None, error=None, commands="/reads\n/quit\n"):
         args = [binary, "--team", team, "--approved-sha256", hashlib.sha256(team.read_bytes()).hexdigest(),
                 "--project", "launch-brief", "--meerkat-config", config, "--state-dir", state,
                 "--destination", base, "--destination-sha256", hashlib.sha256(base.read_bytes()).hexdigest(),
@@ -377,7 +378,7 @@ def successive_reads(binary, root, config, env):
             args.extend(["--add-reads", file, "--add-reads-sha256", hashlib.sha256(file.read_bytes()).hexdigest()])
         if epoch:
             args.extend(["--apply-reads-at", str(epoch)])
-        child = subprocess.run(args, env=env, cwd=root, input="/reads\n/quit\n",
+        child = subprocess.run(args, env=env, cwd=root, input=commands,
                                capture_output=True, text=True, timeout=30)
         if error:
             assert child.returncode and error in child.stderr, child.stderr
@@ -394,6 +395,147 @@ def successive_reads(binary, root, config, env):
     host(first, error="previously pinned")
     assert host(first, second).count("Active direct grants   0") == 2
     print("Passed successive declarations, stale revision, reorder and omission checks.")
+
+    state = root / "successive-interactive"
+
+    def add(path):
+        return f"/add-read {hashlib.sha256(path.read_bytes()).hexdigest()} {path}\n"
+
+    output = host(commands=(
+        add(first) + "apply 1\n/grant 1\nlaunch_decision\n"
+        + add(second) + "apply 1\n/reads\n"
+        + add(second) + "apply 2\n/reads\n/quit\n"
+    ))
+    _, _, stale, latest = output.split("Team ready.")
+    assert "Needs setup" in stale and "Active direct grants   1" in stale, stale
+    for listing in (latest, host(first, second)):
+        assert "Needs setup" not in listing, listing
+        assert listing.count("Active direct grants   1") == 1, listing
+        assert listing.count("Active direct grants   0") == 1, listing
+        assert "(tool launch_decision)\n  Active direct grants   1" in listing, listing
+        assert "(tool archived_decision)\n  Active direct grants   0" in listing, listing
+    print("Passed repeated operator updates with an existing grant and pinned restart.")
+
+
+def review_while_files_change(binary, root, config, env):
+    """Change inputs between the review prompt and the operator's answer."""
+    team = root / "changing.json"
+    catalog = root / "changing history.json"
+    addition = root / "new decision.json"
+    team.write_bytes(TEAM.read_bytes())
+    catalog.write_bytes((HERE / "launch-brief.history.json").read_bytes())
+    addition.write_bytes((HERE / "launch-brief.decision.json").read_bytes())
+
+    def digest(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    args = [binary, "--team", team, "--approved-sha256", digest(team),
+            "--project", "launch-brief", "--state-dir", root / "changing-state",
+            "--meerkat-config", config, "--interactive",
+            "--destination", catalog, "--destination-sha256", digest(catalog)]
+    add = f"/add-read {digest(addition)} {addition}\n".encode()
+    with subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0) as host:
+        def until(marker):
+            deadline = time.monotonic() + 25
+            output = bytearray()
+            while marker not in output:
+                left = deadline - time.monotonic()
+                assert left > 0 and select.select([host.stdout], [], [], left)[0], output
+                data = host.stdout.read(8192)
+                assert data, output
+                output.extend(data)
+            return output
+        try:
+            until(b"operator > ")
+            for file in (addition, catalog, team):
+                host.stdin.write(add)
+                until(b"apply 1 to declare")
+                original = file.read_bytes()
+                file.write_bytes(original + b"\n")
+                host.stdin.write(b"apply 1\n/reads\n")
+                refused = until(b"Needs setup")
+                assert b"changed" in refused and b"Meta updated" not in refused, refused
+                file.write_bytes(original)
+            # All three refusals left the original epoch applicable.
+            output, _ = host.communicate(add + b"apply 1\n/reads\n/quit\n", timeout=40)
+            assert host.returncode == 0 and output.count(b"from epoch 1 to 2.") == 1, output
+            assert b"Active direct grants   0" in output and b"Needs setup" not in output
+        finally:
+            if host.poll() is None:
+                host.kill()
+    print("Passed file replacement during interactive review and recovery at the original epoch.")
+
+
+def prepare_running_read(binary, root, config, env, server):
+    """Prepare one optional read in chat, then restart with only the applied file."""
+    base = HERE / "launch-brief.history.json"
+    args = [binary, "--team", TEAM, "--approved-sha256", PIN, "--project", "launch-brief",
+            "--meerkat-config", config, "--state-dir", root / "live-prepare",
+            "--destination", base, "--destination-sha256", hashlib.sha256(base.read_bytes()).hexdigest(),
+            "--interactive"]
+
+    def chat(*lines, extra=()):
+        child = subprocess.run([*args, *extra], cwd=root, env=env, input="\n".join(lines) + "\n",
+                               capture_output=True, text=True, timeout=90)
+        assert child.returncode == 0, (child.stdout, child.stderr)
+        return child
+
+    start = len(server.calls)
+    server.replies[start] = ASK
+    read_index = start + 4
+    server.reads[read_index] = "launch_decision"
+    addition = root / "approved-read.json"
+    fields = ("1", "text", "launch_decision", "Read the launch decision")
+    excerpt = "Publish the trail map on Friday morning."
+    first = chat(
+        "What source do you need?",
+        "/prepare-read cancelled.json", "", "Check after cancellation.",
+        "/prepare-read stale.json", *fields, "Stale excerpt.", "launch_decision", "apply 2",
+        "/reads", "Check after the wrong epoch.",
+        f"/prepare-read {addition.name}", *fields, excerpt, "launch_decision", "apply 1",
+        "/reads", "Check before the grant.",
+        "/grant 1", "launch_decision", "Read the new decision.", "/quit",
+    )
+    assert not (root / "cancelled.json").exists()
+    assert first.stdout.count("Team ready.") == 2, first.stdout
+    before, after = first.stdout.rsplit("Team ready.", 1)
+    assert "Needs setup" in before and "Needs setup" not in after
+    listing, reply, _ = after.partition(f"Test reply {start + 3}")
+    assert reply and "launch_decision" in listing and "Active direct grants   0" in listing, after
+    row, = json.loads(addition.read_bytes())["snapshots"]
+    assert row["operator_reviewed"] is True and row["data"] == {"text": excerpt}
+    digest = hashlib.sha256(addition.read_bytes()).hexdigest()
+    assert digest in first.stdout + first.stderr
+    assert excerpt not in first.stdout + first.stderr
+    initial, cancelled, stale, pending, granted, result = server.calls[start:]
+    assert "Check after cancellation." in json.dumps(cancelled["input"])
+    assert "Check after the wrong epoch." in json.dumps(stale["input"])
+    assert ASK in json.dumps(pending["input"])
+    assert f"Test reply {start + 2}" in json.dumps(pending["input"])
+    assert excerpt not in json.dumps(granted)
+    read, = (item for item in result["input"] if item.get("type") == "function_call_output"
+             and item["call_id"] == f"call_{read_index}")
+    assert excerpt in json.dumps(read), read
+
+    # The rebuild pinned the file. A fresh process must supply its exact bytes.
+    omitted = subprocess.run(args, cwd=root, env=env, input="/quit\n",
+                             capture_output=True, text=True, timeout=30)
+    assert omitted.returncode and "previously pinned" in omitted.stderr, omitted.stderr
+    second = chat("/reads", "Check after restart.", "/revoke 1", "/reads",
+                  "Check after revocation.", "/quit",
+                  extra=["--add-reads", addition, "--add-reads-sha256", digest])
+    restored, revoked = server.calls[read_index + 2:]
+    assert f"Test reply {read_index + 1}" in json.dumps(restored["input"])
+    assert "Active direct grants   1" in second.stdout
+    assert "Active direct grants   0" in second.stdout
+    for request in (initial, cancelled, stale, pending, granted, result, restored, revoked):
+        names = {tool.get("name") for tool in request["tools"]}
+        assert "launch_history" in names and "request_tool_grant" not in names, names
+        expected = request is granted or request is result or request is restored
+        assert ("launch_decision" in names) == expected, names
+        assert "Stale excerpt." not in json.dumps(request)
+    print("Passed live preparation, cancellation, epoch check, rebuild, explicit grant and restart.")
 
 
 def run(binary, root, server):
@@ -487,6 +629,8 @@ def run(binary, root, server):
     for with_history in (True, False):
         late_read(binary, root, config, env, server, with_history)
     successive_reads(binary, root, config, env)
+    review_while_files_change(binary, root, config, env)
+    prepare_running_read(binary, root, config, env, server)
 
 
 if __name__ == "__main__":

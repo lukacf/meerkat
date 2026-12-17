@@ -4467,6 +4467,17 @@ impl StewardEngine {
     /// start for the ends no steward heard; unknown pending ids are not
     /// ours and are ignored.
     pub async fn resolve_gating_notice(&self, notice: GatingResolutionNotice) {
+        self.resolve_and_confirm(notice, &GateOwner::new()).await;
+    }
+
+    /// Retire the proof only after the last mapping is known to be gone.
+    /// An operator may already have invalidated it, while an escalation
+    /// whose re-key failed can still have a consumer under an earlier id.
+    pub(crate) async fn resolve_and_confirm(
+        &self,
+        notice: GatingResolutionNotice,
+        owner: &GateOwner,
+    ) {
         // A pre-epoch sequential pending ID was reissued by every restart, so
         // a decision under one (including a gate restored from such a
         // snapshot) cannot prove which promotion it was about. It never
@@ -4480,22 +4491,82 @@ impl StewardEngine {
             );
             return;
         }
-        let promotion = match self
-            .store
-            .pending_promotion_by_id(&self.realm, &notice.pending_id)
-            .await
-        {
-            Ok(Some(promotion)) => promotion,
-            Ok(None) => return,
+        let id = notice.pending_id.clone();
+        let tracked = if let Some(owner) = owner.upgrade() {
+            owner.lock().await.promotion_hops(&id).is_some()
+        } else {
+            false
+        };
+        if tracked {
+            // The gate can end before the steward has saved its initial
+            // mapping. Join that handoff, then release before store I/O.
+            drop(self.linking_promotions.write().await);
+        }
+        let terminal = tracked && notice.next_pending_id.is_none();
+        let mapped = match self.store.pending_promotion_by_id(&self.realm, &id).await {
+            Ok(Some(promotion)) => {
+                self.resolve_mapped_promotion(notice, promotion).await;
+                true
+            }
+            Ok(None) => false,
             Err(err) => {
                 tracing::warn!(
-                    pending_id = %notice.pending_id,
+                    pending_id = %id,
                     error = %err,
                     "agent memory steward: promotion lookup failed"
                 );
                 return;
             }
         };
+        if !terminal {
+            return;
+        }
+        let Some(owner) = owner.upgrade() else {
+            return;
+        };
+        if mapped {
+            // Settlement can fail. Never infer it from the task returning.
+            if !self.mapping_absent(&id).await {
+                return;
+            }
+        } else {
+            // The common single-hop absence is already confirmed. Only
+            // an absent successor needs more reads. A concurrent re-key
+            // moves forward, so visit oldest first and recheck the tail.
+            let hops = {
+                let gate = owner.lock().await;
+                let Some(hops) = gate.promotion_hops(&id) else {
+                    return;
+                };
+                (hops.len() > 1).then(|| hops.to_vec())
+            };
+            if let Some(hops) = hops {
+                for hop in hops {
+                    if !self.mapping_absent(&hop).await {
+                        return;
+                    }
+                }
+            }
+        }
+        owner.lock().await.consume_promotion_end(&id);
+    }
+
+    async fn mapping_absent(&self, id: &str) -> bool {
+        match self.store.pending_promotion_by_id(&self.realm, id).await {
+            Ok(mapping) => mapping.is_none(),
+            Err(err) => {
+                tracing::warn!(pending_id = %id, error = %err,
+                    "agent memory steward: unable to confirm promotion settlement");
+                false
+            }
+        }
+    }
+
+    async fn resolve_mapped_promotion(
+        &self,
+        notice: GatingResolutionNotice,
+        promotion: PendingPromotion,
+    ) {
         if notice.approved {
             // The write limit wins over an approval: a promotion staged
             // while the steward had no limit is not committed into a scope
@@ -5200,43 +5271,6 @@ pub struct PromotionGateResolver {
 }
 
 type GateOwner = std::sync::Weak<tokio::sync::Mutex<crate::runtime::MetaRuntimeHandle>>;
-
-impl StewardEngine {
-    /// A task completing is insufficient evidence of settlement. It can
-    /// return early after a failed lookup or while a stage is still waiting.
-    pub(crate) async fn resolve_and_confirm(
-        &self,
-        notice: GatingResolutionNotice,
-        owner: &GateOwner,
-    ) {
-        let id = notice.pending_id.clone();
-        let tracking = if let Some(owner) = owner.upgrade() {
-            owner.lock().await.promotion_depends_on(&id)
-        } else {
-            false
-        };
-        if tracking {
-            // Join the end of any pending-id handoff. Release before I/O.
-            drop(self.linking_promotions.write().await);
-        }
-        let staged = tracking
-            && notice.next_pending_id.is_none()
-            && matches!(
-                self.store.pending_promotion_by_id(&self.realm, &id).await,
-                Ok(Some(_))
-            );
-        self.resolve_gating_notice(notice).await;
-        if staged
-            && matches!(
-                self.store.pending_promotion_by_id(&self.realm, &id).await,
-                Ok(None)
-            )
-            && let Some(owner) = owner.upgrade()
-        {
-            owner.lock().await.consume_promotion_end(&id);
-        }
-    }
-}
 
 impl PromotionGateResolver {
     pub fn new(engine: Arc<StewardEngine>, handle: tokio::runtime::Handle) -> Self {
@@ -7931,6 +7965,150 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("gate status")
+    }
+
+    async fn promotion_request(
+        owner: &tokio::sync::Mutex<crate::MetaRuntimeHandle>,
+    ) -> crate::runtime::GatingEvaluateResult {
+        crate::MetaRuntimeHandle::prepare_gating_on(
+            owner,
+            steward_r3("Promote the reviewed fact"),
+            None,
+            None,
+            true,
+        )
+        .await
+        .0
+    }
+
+    #[tokio::test]
+    async fn invalidated_promotion_releases_capacity_on_the_terminal_notice_without_restart() {
+        use crate::memory::review::QuarantineDecision;
+
+        let fixture = build_fixture(vec![], vec![]);
+        let owner = Arc::new(tokio::sync::Mutex::new(gating_owner()));
+        let id = promotion_request(&owner).await.pending_id.expect("gate");
+        let (title, body) = ("Policy", "ask the secondary first");
+        let origin = seed_quarantined(&fixture.store, "identity:worker", title, body).await;
+        let token = stage_gated_promotion_batch(&fixture, &origin).await;
+        map_gate(&fixture, &id, &origin, &token).await;
+        fixture
+            .store
+            .review_quarantined(operator_review(
+                &origin,
+                title,
+                body,
+                QuarantineDecision::Tombstone,
+            ))
+            .await
+            .expect("operator invalidates the stage");
+        assert_eq!(gate_status(&fixture, &id), "expired");
+
+        let notice = approve_and_capture(&mut *owner.lock().await, id.clone());
+        // All other slots hold live promotions. The outstanding proof, not
+        // the pending queue, prevents the last admission.
+        for _ in 1..512 {
+            promotion_request(&owner).await.pending_id.expect("room");
+        }
+        assert_eq!(
+            promotion_request(&owner).await.fallback_reason.as_deref(),
+            Some("pending_capacity")
+        );
+        for _ in 0..2 {
+            fixture
+                .engine
+                .resolve_and_confirm(notice.clone(), &Arc::downgrade(&owner))
+                .await;
+        }
+        assert!(owner.lock().await.promotion_hops(&id).is_none());
+        promotion_request(&owner)
+            .await
+            .pending_id
+            .expect("one slot released");
+        assert_eq!(gate_status(&fixture, &id), "expired");
+        assert!(mob_titles(&fixture).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_absent_successor_does_not_consume_a_predecessors_promotion_proof() {
+        use crate::runtime::{GatingDecideRequest, GatingDecision, GatingEscalationRoutes};
+
+        let fixture = build_fixture(vec![], vec![]);
+        let owner = Arc::new(tokio::sync::Mutex::new(gating_owner()));
+        let weak = Arc::downgrade(&owner);
+        let prior = promotion_request(&owner).await.pending_id.expect("gate");
+        let origin = seed_quarantined(&fixture.store, "identity:worker", "Title", "Fact").await;
+        let token = stage_gated_promotion_batch(&fixture, &origin).await;
+        map_gate(&fixture, &prior, &origin, &token).await;
+        let (successor, terminal) = {
+            let mut gate = owner.lock().await;
+            gate.set_gating_escalation_routes(GatingEscalationRoutes {
+                default: Some("operator".to_owned()),
+                ..GatingEscalationRoutes::default()
+            });
+            let next = gate
+                .decide_gating_action(GatingDecideRequest {
+                    pending_id: prior.clone(),
+                    approver_id: "first".to_owned(),
+                    decision: GatingDecision::Escalate,
+                    reason: None,
+                })
+                .expect("escalate")
+                .next_pending_id
+                .expect("successor");
+            let notice = approve_and_capture(&mut gate, next.clone());
+            (next, notice)
+        };
+        // The successor ended but the earlier re-key has not landed.
+        fixture
+            .engine
+            .resolve_and_confirm(terminal.clone(), &weak)
+            .await;
+        assert!(owner.lock().await.promotion_hops(&prior).is_some());
+        assert_eq!(gate_status(&fixture, &prior), "pending");
+        fixture
+            .engine
+            .resolve_and_confirm(gate_notice(&prior, false, Some(&successor)), &weak)
+            .await;
+        assert!(owner.lock().await.promotion_hops(&successor).is_some());
+        fixture.engine.resolve_and_confirm(terminal, &weak).await;
+        assert!(owner.lock().await.promotion_hops(&successor).is_none());
+        assert_eq!(gate_status(&fixture, &successor), "committed");
+    }
+
+    #[tokio::test]
+    async fn settlement_joins_registration_and_keeps_a_proof_on_a_mapping_read_error() {
+        let fixture = build_fixture(vec![], vec![]);
+        let owner = Arc::new(tokio::sync::Mutex::new(gating_owner()));
+        let weak = Arc::downgrade(&owner);
+        let linking = fixture.engine.linking_promotions.read().await;
+        let id = promotion_request(&owner).await.pending_id.expect("gate");
+        let terminal = approve_and_capture(&mut *owner.lock().await, id.clone());
+        let mut settlement = Box::pin(fixture.engine.resolve_and_confirm(terminal.clone(), &weak));
+        assert!(futures::poll!(&mut settlement).is_pending());
+        assert!(fixture.engine.linking_promotions.try_read().is_err());
+        let origin = seed_quarantined(&fixture.store, "identity:worker", "Title", "Fact").await;
+        let token = stage_gated_promotion_batch(&fixture, &origin).await;
+        map_gate(&fixture, &id, &origin, &token).await;
+        // A malformed optional text field makes the pending row unreadable.
+        let db = rusqlite::Connection::open(fixture.store.path_for_realm(REALM)).expect("open");
+        db.execute(
+            "UPDATE pending_promotions SET rationale = x'80' WHERE pending_id = ?1",
+            [&id],
+        )
+        .expect("unreadable mapping");
+        drop(linking);
+        settlement.await;
+        assert!(owner.lock().await.promotion_hops(&id).is_some());
+        assert_eq!(gate_status(&fixture, &id), "pending");
+        db.execute(
+            "UPDATE pending_promotions SET rationale = NULL WHERE pending_id = ?1",
+            [&id],
+        )
+        .expect("restore mapping");
+        fixture.engine.resolve_and_confirm(terminal, &weak).await;
+        assert!(owner.lock().await.promotion_hops(&id).is_none());
+        assert_eq!(gate_status(&fixture, &id), "committed");
     }
 
     /// The gate-registration interleaving fails closed. The steward stages

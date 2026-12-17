@@ -26,7 +26,8 @@ use uuid::Uuid;
 mod attachment;
 pub use attachment::{
     MAX_PEER_ATTACHMENTS, PeerAttachment, PeerAttachmentContent, PeerAttachmentsRefusal,
-    check_peer_attachments, peer_attachment_notice_lines,
+    PeerFileAccess, PeerFileMetadata, PeerFileRefusal, check_peer_attachments, check_peer_files,
+    peer_attachment_notice_lines, resolve_peer_file,
 };
 
 /// Comms request intent used for all supervisor bridge commands.
@@ -2564,6 +2565,8 @@ impl std::fmt::Display for PeerWakeRefusal {
 #[derive(Debug, Clone, thiserror::Error)]
 #[non_exhaustive]
 pub enum SendError {
+    #[error(transparent)]
+    PeerFile(#[from] PeerFileRefusal),
     #[error("peer not found: {0}")]
     PeerNotFound(String),
     #[error("peer offline")]

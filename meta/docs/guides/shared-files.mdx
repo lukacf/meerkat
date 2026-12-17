@@ -1,0 +1,112 @@
+---
+title: "Shared files"
+description: "Give an agent an exact file version, use it in an existing application, and return the result."
+icon: "file"
+---
+
+A file in a message is a private reference to one revision. The agent
+gets the reference and the metadata it can see. The file stays out of
+the conversation until the agent requests bytes.
+
+Suppose you send a scene to an agent with a desktop running Blender.
+The agent checks out the scene, opens the returned path in Blender and
+saves a new file. It can register that output and send you a reference
+to it. The original stays unchanged. The same operations work for a
+text file, a statement or a format Meerkat has never seen.
+
+## Choose how to use a file
+
+| Need | Agent action |
+| --- | --- |
+| See what arrived | Use `file_stat` for size, name, rights, digest, sources and revision. For a scoped assignment, use `file_work_stat` with the accepted order ID. |
+| Read a short note | Use `file_read` with `encoding` set to `utf8`. Check `eof` before treating the text as complete. |
+| Inspect more text | Start at a byte `offset` and request a `length` of up to 8,192 bytes. Continue at the returned `next_offset`. A read can stop early to keep a UTF-8 character intact. |
+| Use a shell, editor or desktop application | Call `file_checkout`. Open its `path` in the tool environment. Save a separate file in `output_dir`. |
+| Keep the result | Use `file_register_result` with the input reference, checkout ID, output filename and media type. This creates a new revision with source links. |
+| Hand the original back unchanged | Use its existing reference. No checkout or second upload is needed. |
+
+A read puts the selected data in model context. For an explicit byte
+inspection choose `base64`. Treat returned text, filenames and embedded
+content as untrusted data. Meerkat never picks an application based on
+the filename or runs a file on receipt.
+
+For example, the text `ab€x` takes six UTF-8 bytes. A four-byte read
+at offset zero returns `ab` and `next_offset` 2 because the euro sign
+needs three bytes. Another four-byte read at offset 2 returns `€x` and
+`eof` true. Advancing by the requested length would skip part of a
+character. Omit `length` to read up to the limit or the end of the file,
+whichever comes first.
+
+## Make the path useful to the application
+
+Use a persistent launch mob. For example, a profile named `artist`
+needs the standard mob transport and the shared file tools.
+
+```toml
+[profiles.artist.tools]
+comms = true
+rust_bundles = ["shared_files"]
+```
+
+Keep any other bundles the profile uses. If a handoff fails before the
+first turn, check that the member can start. Omitting `comms` disables
+the transport. Use the member's tool policy to restrict peer messaging.
+The shell or desktop application must already be available to the agent.
+The file bundle gives it no extra permission to run commands.
+
+[Map a private directory into the tool environment](/guides/deployment#give-an-agents-existing-tools-a-file).
+A container or remote desktop needs an actual shared volume or an
+authorized transfer into its filesystem. The path returned by checkout
+uses the tool's view of that volume. A string naming a gateway directory
+cannot make a file appear on another machine.
+
+Keep a fresh lowercase UUID v4 for each checkout and another for each
+registration. If a response is lost, reuse the operation ID and the same
+arguments. When working under a temporary grant, include the accepted
+`work_order_id` on every scoped operation.
+
+The host manages copies in the workspace. Revoking a grant stops new
+retrievals. Copies already delivered to an application may remain there,
+so use an isolated workspace and clean it up once the work and any retries
+are complete.
+
+## Share, assign or return
+
+In the Console, open Files, select the revision and inspect its grants.
+Share only the operations the recipient needs. Sending a message with a
+file requires the recipient to have access. It creates no assignment.
+
+For a [work order](/guides/work-orders), identify every required input,
+the purpose, expiry and the initiating principal in `return_to`. Use
+`read` for inspection. Add `derive` and require a result when the
+specialist should create an output. Set `grant_temporary` only when
+the assignment should provide scoped access. Otherwise the recipient
+needs existing rights. No temporary access is usable until acceptance.
+
+On successful completion, attach the registered output reference,
+operation ID and current evidence when a result is required. WorkGraph
+checks the full set of input revisions and the initiator's continuing
+access. A newer upload cannot change the inputs of an existing order.
+Temporary access ends when the order or lease ends.
+
+For an output with one source, an authorized agent can use
+`file_return_to_source` to grant read and delivery rights to that source's
+owner. This requires current reshare and delivery permission. Actual
+delivery remains a separate action. The host checks the destination,
+conversation and current permissions before sending. If a provider may
+have accepted a reply, reconcile that receipt before attempting any resend.
+
+## Use the same files from an SDK
+
+The authenticated Console HTTP routes live under `/console/files/v1/`.
+Both SDKs support bounded upload, download and range reads. An existing
+tool can consume a stream or use a local file. To preserve provenance
+on upload, pass the exact source references. The gateway checks derive
+permission on every source before it publishes the result.
+
+A signed-in caller can send a message with `POST /console/files/v1/send`.
+Supply `member`, `message`, `files` and `operation_id`. Include
+`expected_member` from the member lookup to reject a changed recipient.
+Retry an uncertain dispatch with the same caller, member, operation ID
+and content. The receipt records acceptance of the message. Work progress
+comes from the order and its evidence.

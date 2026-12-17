@@ -53,6 +53,9 @@ pub(crate) struct BesideEnvelope {
     pub(crate) governed_origin: Option<meerkat_core::GovernedSendOrigin>,
     /// The delivery marks of a peer message.
     pub(crate) marks: PeerMessageMarks,
+    /// In-process compatibility check against the actual destination's host.
+    /// This handle is never persisted or transmitted.
+    pub(crate) file_host: Option<std::sync::Weak<dyn meerkat_core::comms::PeerFileAccess>>,
 }
 
 impl From<Option<meerkat_core::GovernedSendOrigin>> for BesideEnvelope {
@@ -61,6 +64,7 @@ impl From<Option<meerkat_core::GovernedSendOrigin>> for BesideEnvelope {
         Self {
             governed_origin,
             marks: PeerMessageMarks::default(),
+            file_host: None,
         }
     }
 }

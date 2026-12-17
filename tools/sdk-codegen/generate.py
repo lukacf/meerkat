@@ -8498,6 +8498,49 @@ def verify_contract_inventory_coverage(
     )
 
 
+def generate_meta_file_contract(schema: dict, output_root: Path) -> None:
+    """Project the service vocabulary used by both Meta SDKs and Console.
+
+    Only the common, typed control operations are in FileCommand. Transport
+    endpoints for binary frames and caller lookup belong to the gateway.
+    """
+    command = schema["FileCommand"]
+    response_defs = schema["FileReply"]["$defs"]
+
+    def tags(union: dict, field: str) -> list[str]:
+        return [variant["properties"][field]["const"] for variant in union["oneOf"]]
+
+    rights = command["$defs"]["FileRight"]["enum"]
+    if rights != response_defs["FileRight"]["enum"]:
+        raise ValueError("FileRight differs between request and response")
+    vocabulary = [
+        ("FILE_RIGHTS", "FileRight", rights),
+        ("FILE_OPERATIONS", "FileOperation", tags(command, "op")),
+        ("FILE_STATUSES", "FileStatus", tags(response_defs["FileStatus"], "status")),
+        ("FILE_ERROR_CODES", "FileErrorCode", schema["FileErrorCode"]["enum"]),
+    ]
+    header = "Generated from artifacts/schemas/files.json by make regen-schemas."
+    limit = f'MAX_CHUNK_BYTES = {schema["max_chunk_bytes"]}'
+    py = [f"# {header}", "from typing import Literal, get_args", "", limit]
+    ts = [f"// {header}", f"export const {limit};"]
+    for constant, name, values in vocabulary:
+        if not values or not all(isinstance(v, str) for v in values) or len(set(values)) != len(values):
+            raise ValueError(f"Expected unique string values for {name}")
+        items = "\n".join(f"    {json.dumps(value)}," for value in values)
+        py.extend(["", f"{name} = Literal[\n{items}\n]",
+                   f"{constant}: tuple[{name}, ...] = get_args({name})"])
+        ts.extend(["", f"export const {constant} = {json.dumps(values)} as const;",
+                   f"export type {name} = (typeof {constant})[number];"])
+    for path, lines in [
+        ("meta/sdk/python/meerkat_meta/_file_contract.py", py),
+        ("meta/sdk/typescript/src/file-contract.generated.ts", ts),
+        ("meta/console/src/lib/file-contract.generated.ts", ts),
+    ]:
+        output = output_root / path
+        output.parent.mkdir(parents=True, exist_ok=True)
+        _write_generated(output, "\n".join(lines) + "\n")
+
+
 def main():
     args = parse_args()
     root = (args.root or Path(__file__).resolve().parent.parent.parent).resolve()
@@ -8510,6 +8553,9 @@ def main():
 
     schemas = load_schemas(artifacts_dir)
     print(f"Loaded {len(schemas)} schema files")
+
+    generate_meta_file_contract(schemas["files"], output_root)
+    print("Generated Meta file contracts")
 
     # Load available capabilities for conditional codegen
     available_caps = load_available_capabilities(artifacts_dir)

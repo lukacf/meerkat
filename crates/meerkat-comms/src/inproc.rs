@@ -90,8 +90,12 @@ pub(crate) struct InprocDelivery {
 /// must not launder it into either.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InprocDeliveryOutcome {
+    /// Compatibility refused before anything was handed to the queue.
+    FileRefused(meerkat_core::comms::PeerFileRefusal),
     Resolved(IngressDeliveryOutcome),
-    Unconfirmed { park_bound: std::time::Duration },
+    Unconfirmed {
+        park_bound: std::time::Duration,
+    },
 }
 
 #[cfg(test)]
@@ -103,6 +107,7 @@ impl InprocDelivery {
     #[allow(clippy::panic)]
     fn resolved_outcome(&self) -> IngressDeliveryOutcome {
         match self.outcome {
+            InprocDeliveryOutcome::FileRefused(reason) => panic!("file dispatch refused: {reason}"),
             InprocDeliveryOutcome::Resolved(outcome) => outcome,
             InprocDeliveryOutcome::Unconfirmed { park_bound } => panic!(
                 "expected a receiver-resolved inproc delivery, got unconfirmed after {park_bound:?}"
@@ -1445,7 +1450,7 @@ impl InprocRegistry {
                 envelope_id: delivery.envelope_id,
                 outcome: InprocDeliveryOutcome::Unconfirmed { park_bound: budget },
             },
-            InprocDeliveryOutcome::Resolved(_) => delivery,
+            InprocDeliveryOutcome::Resolved(_) | InprocDeliveryOutcome::FileRefused(_) => delivery,
         })
     }
 
@@ -1504,6 +1509,25 @@ impl InprocRegistry {
         park_bound: std::time::Duration,
         beside: crate::signed_extras::BesideEnvelope,
     ) -> Result<InprocDelivery, InprocSendError> {
+        // Check the actual resolved inbox after any wake. A missing drain
+        // or a different machine cannot silently consume text without the
+        // required revision. No file handle is copied into a queue entry.
+        if beside.marks.files.is_some() {
+            let compatible = beside
+                .file_host
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .zip(sender.peer_file_access())
+                .is_some_and(|(source, receiver)| Arc::ptr_eq(&source, &receiver));
+            if !compatible {
+                return Ok(InprocDelivery {
+                    envelope_id,
+                    outcome: InprocDeliveryOutcome::FileRefused(
+                        meerkat_core::comms::PeerFileRefusal::Unsupported,
+                    ),
+                });
+            }
+        }
         let response_uses_legacy_queue_semantics = matches!(&kind, MessageKind::Response { .. });
         let mut envelope = Envelope {
             id: envelope_id,

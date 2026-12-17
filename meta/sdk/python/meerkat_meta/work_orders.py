@@ -77,6 +77,7 @@ from dataclasses import dataclass
 from typing import Any, Mapping
 
 from .errors import WORK_ORDER_REFUSAL_KINDS, ContractMismatchError
+from .files import WorkOrderFileResult, WorkOrderFiles
 
 __all__ = [
     "WORK_ORDER_CARRIED",
@@ -100,6 +101,8 @@ __all__ = [
     "WorkOrderExchangeMember",
     "WorkOrderExchangePair",
     "WorkOrderExchangeSeat",
+    "WorkOrderFileResult",
+    "WorkOrderFiles",
     "WorkOrderFollowedPair",
     "WorkOrderNotCarried",
     "WorkOrderOffer",
@@ -379,6 +382,9 @@ class WorkOrderOffer:
     set. ``extra`` holds any further member of Core's request, sent under
     its own name.
 
+    A local assignment can also request a temporary grant for its pinned
+    inputs with WorkOrderFiles.
+
     The offerer is the caller and never a member of the offer. The other
     side's order (``counterpart_order``) and the realm (``realm_id``) are
     never sent: the gateway refuses both, and an offer that names either
@@ -431,11 +437,17 @@ class WorkOrderOffer:
         description: str | None = None,
         parent: Mapping[str, Any] | None = None,
         terms: Mapping[str, Any] | None = None,
+        files: WorkOrderFiles | None = None,
         supersedes: str | None = None,
         namespace: str | None = None,
     ) -> WorkOrderOffer:
         """Offer a proposed item titled ``title`` to ``acceptor``. Nothing
-        is created until the offer is accepted."""
+        is created until the offer is accepted. Optional file terms request
+        access to pinned inputs. They confer no access on their own."""
+        if files is not None:
+            if terms is not None and "files" in terms:
+                raise ValueError("supply file terms only once")
+            terms = {**(terms or {}), "files": files.to_dict()}
         if not isinstance(title, str):
             raise TypeError("title must be a string")
         proposed: dict[str, Any] = {"title": title}
@@ -556,6 +568,7 @@ def work_order_input_params(
     outcome: str | None = None,
     evidence: Any = None,
     result: str | None = None,
+    file_result: WorkOrderFileResult | None = None,
     extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """The members of an input on an existing order (Core's
@@ -586,6 +599,8 @@ def work_order_input_params(
         if not result:
             raise ValueError("result must not be empty: leave it out to state none")
         params["result"] = result
+    if file_result is not None:
+        params["file_result"] = file_result.to_dict()
     for key, value in (extra or {}).items():
         if key in _INPUT_NEVER_SENT:
             raise ValueError(f"{key} is not a member of an order input")
@@ -685,6 +700,7 @@ _ORDER_NAMED: frozenset[str] = frozenset(
         "updated_at",
         "terminal_at",
         "standing",
+        "files_unavailable",
         "carried",
         "not_yet_carried",
     }
@@ -785,6 +801,21 @@ class WorkOrderRead:
     carried: str | None = None
     not_yet_carried: bool = False
     extra: Mapping[str, Any] = dataclasses.field(default_factory=dict)
+    files_unavailable: bool | None = None
+
+    @property
+    def files(self) -> WorkOrderFiles | None:
+        """File terms disclosed to this reader of the order."""
+        if self.terms is None or "files" not in self.terms:
+            return None
+        return WorkOrderFiles.from_dict(self.terms["files"])
+
+    @property
+    def file_result(self) -> WorkOrderFileResult | None:
+        """A published result when the closure exposes one to this reader."""
+        if self.closure is None or "file_result" not in self.closure:
+            return None
+        return WorkOrderFileResult.from_dict(self.closure["file_result"])
 
     @property
     def known_kind(self) -> bool:
@@ -816,6 +847,8 @@ class WorkOrderRead:
                 f"a work order's id must be a string, got {type(order_id).__name__}"
             )
         decisions = data.get("decisions")
+        if "files_unavailable" in data and type(data["files_unavailable"]) is not bool:
+            raise ContractMismatchError("invalid file availability on work order")
         return cls(
             id=order_id,
             version=_count(data.get("version")),
@@ -848,6 +881,7 @@ class WorkOrderRead:
             # Said only where the gateway says true: nothing else is one.
             not_yet_carried=data.get("not_yet_carried") is True,
             extra=_rest(data, _ORDER_NAMED),
+            files_unavailable=data.get("files_unavailable"),
         )
 
 

@@ -3573,6 +3573,11 @@
       "why": "The schema emitter (make regen-schemas) writes artifacts/schemas; no test reads it through this binary."
     },
     {
+      "source": "crates/meerkat-files/examples/emit-file-schemas.rs",
+      "literal": "artifacts/schemas",
+      "why": "The file schema emitter writes its output here. Its test generates the schema in memory from the service types."
+    },
+    {
       "source": "crates/meerkat-mcp-server/src/tests/skill_resources_config_tests.rs",
       "literal": "docs",
       "why": "The documents directory of a plugin fixture that Plugin::new builds below a tempdir; the skill resource rows write and read only that fixture, not the repository's docs."

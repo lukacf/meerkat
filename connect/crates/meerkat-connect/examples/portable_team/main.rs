@@ -1,5 +1,7 @@
 //! Small trusted single-operator host. The operator owns stdin and the
 //! destination files. Never expose this stream to an agent or the network.
+#[cfg(unix)]
+mod background;
 mod daily;
 mod draft;
 mod finder;
@@ -156,11 +158,14 @@ fn load_config(options: &mut Options) -> Result<meerkat_core::Config> {
     Ok(config)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
+#[derive(Clone, Copy)]
+enum Mode<'a> {
+    Service(
+        #[cfg(unix)] Option<&'a background::Control>,
+        #[cfg(not(unix))] std::marker::PhantomData<&'a ()>,
+    ),
     Direct,
     Guided,
-    Service,
 }
 
 async fn run(mut options: Options) -> Result<()> {
@@ -200,6 +205,11 @@ async fn run_with_config(
     .await?
     {
         expected = Some(selection);
+        let change = match change {
+            reload::Change::Addition(addition) => addition,
+            #[cfg(unix)]
+            reload::Change::Background(launch) => return launch.start().await,
+        };
         options.add_reads.push(change.path);
         options
             .add_reads_sha256
@@ -213,9 +223,9 @@ async fn run_team(
     options: &Options,
     config: &meerkat_core::Config,
     expected: Option<&TeamSelection>,
-    mode: Mode,
+    mode: Mode<'_>,
 ) -> Result<Option<(reload::Change, TeamSelection)>> {
-    let guided = mode == Mode::Guided;
+    let guided = matches!(mode, Mode::Guided);
     let bytes = fs::read(&options.team)?;
     let approved = ContentDigest::parse(options.approved_sha256.clone())?;
     let team_file = ReviewedFile::new(&bytes, &approved)
@@ -442,7 +452,12 @@ async fn run_team(
     prepared.builder = prepared.builder.meerkat_config(config.clone());
     let inputs = reload::Inputs {
         selection: &selected,
-        unattended: mode == Mode::Service,
+        unattended: matches!(mode, Mode::Service(_)),
+        #[cfg(unix)]
+        background: match mode {
+            Mode::Service(control) => control,
+            _ => None,
+        },
         options,
         team: &bytes,
         destination: destination.as_deref(),
@@ -562,13 +577,14 @@ async fn serve(
     if !report.cleanup_completed() {
         return Err("incomplete Meta shutdown".into());
     }
-    if change.is_some() {
+    if change.is_some() || inputs.unattended {
         use meerkat_mobkit::MobTerminalShutdownOutcome;
         if !matches!(&report.mob_terminal_shutdown, MobTerminalShutdownOutcome::Completed(r) if r.is_clean())
             || task.wait().await != meerkat_mob::MobActorTaskWait::Returned
         {
             return Err(
-                "Meta did not confirm a clean actor shutdown. No rebuild attempted.".into(),
+                "Meta did not confirm a clean actor shutdown. Recheck the team before restarting."
+                    .into(),
             );
         }
     }
@@ -577,7 +593,7 @@ async fn serve(
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
-    let matches = Options::command()
+    let cli = Options::command()
         .subcommand_negates_reqs(true)
         .args_conflicts_with_subcommands(true)
         .subcommand(<service::Serve as clap::Args>::augment_args(
@@ -599,8 +615,17 @@ async fn main() -> Result<()> {
         )
         .subcommand(clap::Command::new("hosted-reads").about(
             "List bundled read-only MCP endpoint candidates for review, without a team or network",
-        ))
-        .get_matches();
+        ));
+    #[cfg(unix)]
+    let cli = cli.subcommand(<background::Inspect as clap::Args>::augment_args(
+        clap::Command::new("background")
+            .about("Check or stop the background host of one local team"),
+    ));
+    let matches = cli.get_matches();
+    #[cfg(unix)]
+    if let Some(args) = matches.subcommand_matches("background") {
+        return background::Inspect::from_arg_matches(args)?.run().await;
+    }
     if let Some(args) = matches.subcommand_matches("serve") {
         return Box::pin(service::Serve::from_arg_matches(args)?.run()).await;
     }

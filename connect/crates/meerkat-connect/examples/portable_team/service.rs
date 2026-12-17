@@ -19,6 +19,9 @@ pub(super) struct Serve {
     profile: PathBuf,
     /// Exact SHA-256 printed after saving the profile.
     sha256: String,
+    #[cfg(unix)]
+    #[arg(long, hide = true)]
+    background_id: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -132,6 +135,40 @@ impl Profile {
         Ok(())
     }
 
+    #[cfg(unix)]
+    pub(super) fn background(
+        &self,
+        input: &mut impl BufRead,
+    ) -> Result<Option<super::background::Launch>> {
+        let profile = serde_json::to_vec_pretty(self)?;
+        if profile.len() as u64 > LIMIT {
+            return Err("Service profile too large".into());
+        }
+        let review =
+            serde_json::to_vec(&(uuid::Uuid::new_v4(), ContentDigest::of_bytes(&profile)))?;
+        let expected = format!("background {}", ContentDigest::of_bytes(&review));
+        println!(
+            "Run this team on this computer after closing Forge. Current Core schedules may incur charges. No automatic restart, sign-in or build approval. Stopping allows up to 15 minutes for scheduled work, after which you may need to check interrupted runs."
+        );
+        println!("{}", std::str::from_utf8(&profile)?);
+        println!("Reopen this same team to stop it or check its results.");
+        print!(
+            "Type {expected} to close this operator and run the team, or press Enter to cancel > "
+        );
+        if !operator::confirmed(input, &expected)? {
+            println!("Cancelled. No background handoff.");
+            return Ok(None);
+        }
+        self.validate()?;
+        let launch = super::background::Launch {
+            state: self.state.clone(),
+            team: self.team.sha256.clone(),
+            profile,
+        };
+        launch.check_slot()?;
+        Ok(Some(launch))
+    }
+
     pub(super) fn save(&self, path: &Path, input: &mut impl BufRead) -> Result<()> {
         let parent = canonical(
             path.parent()
@@ -204,6 +241,22 @@ impl Serve {
 
     pub(super) async fn run(self) -> Result<()> {
         let p = self.read()?;
+        #[cfg(unix)]
+        let control = self
+            .background_id
+            .map(|id| -> Result<_> {
+                super::background::Control::bind(
+                    &p.state,
+                    &p.team.sha256,
+                    uuid::Uuid::parse_str(&id)?,
+                    p.selection.generation,
+                )
+            })
+            .transpose()?;
+        #[cfg(unix)]
+        let mode = Mode::Service(control.as_ref());
+        #[cfg(not(unix))]
+        let mode = Mode::Service(std::marker::PhantomData);
         let mut options = Options {
             project: p.project,
             team: p.team.path,
@@ -229,16 +282,15 @@ impl Serve {
         if options.config_pin != p.model_config.map(|f| f.sha256) {
             return Err("Model configuration changed".into());
         }
-        if Box::pin(super::run_team(
-            &options,
-            &config,
-            Some(&p.selection),
-            Mode::Service,
-        ))
-        .await?
-        .is_some()
+        if Box::pin(super::run_team(&options, &config, Some(&p.selection), mode))
+            .await?
+            .is_some()
         {
             return Err("Unexpected change in unattended service".into());
+        }
+        #[cfg(unix)]
+        if let Some(control) = control {
+            control.finish().await;
         }
         Ok(())
     }
@@ -270,6 +322,7 @@ impl Startup {
         self,
         runtime: &Arc<UnifiedRuntime>,
         review: Arc<operator::Review>,
+        #[cfg(unix)] control: Option<&super::background::Control>,
     ) -> Result<Option<reload::Change>> {
         let mut actor = runtime.mob_handle().actor_task_watch();
         #[cfg(unix)]
@@ -297,6 +350,14 @@ impl Startup {
         eprintln!(
             "Service ready. Core owns the calendar. Stop the service before reopening the operator."
         );
+        let local_stop = async {
+            #[cfg(unix)]
+            if let Some(control) = control {
+                return control.wait(false).await;
+            }
+            std::future::pending::<Result<()>>().await
+        };
+        tokio::pin!(local_stop);
         let mut health = tokio::time::interval(Duration::from_secs(2));
         // On failure dropping Core's handle stops its worker. Do not wait
         // indefinitely for status from an actor that can no longer answer.
@@ -309,6 +370,7 @@ impl Startup {
             tokio::select! {
                 _ = &mut ended => return Err(lost.into()),
                 result = &mut stop_request => { result?; break; },
+                result = &mut local_stop => { result?; break; },
                 _ = health.tick() => {
                     if !scheduler.running() || !runtime.speaks_for_composition() {
                         return Err("Service lost its scheduler or composition authority. Check /schedules after restart.".into());
@@ -317,9 +379,24 @@ impl Startup {
             }
         }
         eprintln!("Stopping service. Finishing any scheduled work.");
+        // A detached host has no terminal from which to interrupt an
+        // indefinitely uncertain admission. Keep status available and
+        // report uncertainty instead of inventing a terminal Core result.
+        let drain = async {
+            #[cfg(unix)]
+            if let Some(control) = control {
+                tokio::select! {
+                    result = control.wait(true) => return result,
+                    result = tokio::time::timeout(super::background::DRAIN, scheduler.shutdown()) => {
+                        return result.map_err(|_| "Scheduled work still pending. Check /schedules after restart.")?;
+                    }
+                }
+            }
+            scheduler.shutdown().await
+        };
         tokio::select! {
             _ = &mut ended => return Err(lost.into()),
-            result = scheduler.shutdown() => result?,
+            result = drain => result?,
         }
         Ok(None)
     }

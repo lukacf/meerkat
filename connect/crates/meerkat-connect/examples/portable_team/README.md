@@ -537,9 +537,51 @@ Check the member's activity as well as the workflow before retrying.
 
 ## Run without a terminal
 
-Once a daily workflow is working, the same computer can run it with
-Forge closed and nobody signed in to the operator terminal. In the
-operator, check `/schedules`, then choose a **new file in a private
+### Leave a team running locally
+
+On Linux or macOS, open the team in Forge, approve a daily schedule
+and check `/schedules`. Type `/background` in the operator terminal.
+Review the deployment and confirm the displayed line. Pressing Enter
+alone keeps you in the operator. Wait for **Background team ready**
+before closing Forge.
+
+The local host hands off the same generation, reads and calendar to a
+separate process. It can spend tokens and use the existing account access
+while you are away. It cannot approve a release. If the host refuses the
+handoff because the team is busy, let the work finish and try again.
+If startup fails after the operator closes, check status and reopen the
+team. A late run can be skipped.
+
+To return, choose **Review team JSON** and open the same saved team in
+Forge. After team review you can confirm the stop or press Enter to
+leave it running. Once the background host confirms shutdown, the
+operator opens on the same state. Use `/schedules` and `/status RUN_ID`
+to see results. To leave it running again, repeat `/background`.
+
+For a status check without opening a team, use the state directory and
+team digest shown during setup. This also works for direct `--interactive`
+launches. Add `--stop` to request a stop with terminal confirmation.
+
+```sh
+portable_team background STATE_DIRECTORY TEAM_SHA256
+portable_team background STATE_DIRECTORY TEAM_SHA256 --stop
+```
+
+* One background host can run per team digest and state directory. Use
+  separate state directories for separate destinations. The local Unix
+  socket only answers status and stop requests. It lives in a private
+  directory under `/tmp`. Keep that directory intact while the host runs.
+* The background process waits up to 15 minutes for scheduled work when
+  stopping. Check status during that wait. An interrupted or unconfirmed
+  run needs inspection after restart. Stopping leaves the calendar intact.
+  To cancel future starts, use `/unschedule` in the operator.
+* This uses the current login environment. A logout, reboot, process
+  failure or sign-in expiry can interrupt work. Use a supervisor if you
+  need restart management.
+
+### Use a process supervisor
+
+In the operator, check `/schedules`, then choose a **new file in a private
 directory** owned by the account that will run the team.
 
 ```text
@@ -1183,7 +1225,9 @@ confirm in the terminal. Otherwise the test downloads the team and uses
 reopens before the scheduled run. On Linux, set both `CONNECT_LOCAL_STUDIO=1`
 and `CONNECT_STUDIO_SERVICE=1` to approve a profile and run the scheduled
 studio without a terminal. In that case the operator reopens only after
-shutdown. The playtester receives HTML from the producer. The test checks that
+shutdown. To test direct handoff instead, set `CONNECT_LOCAL_STUDIO=1`
+and `CONNECT_STUDIO_BACKGROUND=1`. The exercise reopens the studio during
+a model call and checks status while waiting for that call to finish. The playtester receives HTML from the producer. The test checks that
 no file appeared, stops future runs and reopens once more. The operator
 selects the original proposal, rejects a stale confirmation, checks the
 content digest and verifies the approval in Meta after another restart.
@@ -1200,6 +1244,8 @@ to check the same briefing without stdin. This exercise restarts the
 service before the scheduled minute, requests shutdown during a model
 turn and verifies the completed run after two reopens. It also checks
 changed files, a competing host and removal of the last schedule.
+Run `python3 -B "$sample/background_acceptance.py" /path/to/portable_team`
+to check two direct handoffs and a stale stop across host replacement.
 
 ### Test private replay comparisons
 

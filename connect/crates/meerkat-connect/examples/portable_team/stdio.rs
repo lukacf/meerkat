@@ -118,6 +118,23 @@ fn exchange(
                         .blocking_recv()
                         .map_err(|_| "Read storage interrupted")?
                 };
+                #[cfg(unix)]
+                if command == "/background" {
+                    let (reply, response) = oneshot::channel();
+                    requests
+                        .blocking_send(Request::Profile(reply))
+                        .map_err(|_| "Meta stopped")?;
+                    let Some(profile) = response
+                        .blocking_recv()
+                        .map_err(|_| "Service review interrupted")?
+                    else {
+                        println!(
+                            "Check the current deployment and /schedules. At least one active, matching schedule is required."
+                        );
+                        return Ok(None);
+                    };
+                    return Ok(profile.background(input)?.map(reload::Change::Background));
+                }
                 if command == "/connect" {
                     return reload::connect(
                         &reads,
@@ -349,7 +366,13 @@ pub(super) async fn serve(
     }
     if inputs.unattended {
         let host = startup.ok_or("missing service startup")?;
-        return Box::pin(host.run(runtime, interactive.ok_or("missing service review")?)).await;
+        return Box::pin(host.run(
+            runtime,
+            interactive.ok_or("missing service review")?,
+            #[cfg(unix)]
+            inputs.background,
+        ))
+        .await;
     }
     let scheduler = match &interactive {
         Some(review) if !review.flows.reviewed.is_empty() => Some(daily::Daily::start(

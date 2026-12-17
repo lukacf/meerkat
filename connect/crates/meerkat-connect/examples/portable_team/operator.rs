@@ -665,6 +665,10 @@ pub(super) fn run_local<B: BufRead>(
             "Daily workflows   /daily HH:MM TIMEZONE FLOW_ID [JSON_OBJECT]   /schedules   /unschedule ID\nUnattended host   /service NEW_FILE"
         );
     }
+    #[cfg(unix)]
+    if !review.flows.reviewed.is_empty() {
+        println!("Run in the background on this computer   /background");
+    }
     if review.finder.is_some() && !missing.is_empty() {
         println!("Find an optional hosted read   /reads   /connect NUMBER");
     }
@@ -717,7 +721,7 @@ pub(super) fn run_local<B: BufRead>(
             || (review.finder.is_some() && matches!(line, "find" | "use" | "url"))
             || ((!review.publications.is_empty() || review.finder.is_some()) && line == "suggested")
             || matches!((fields.next(),fields.next(),fields.next()),
-                (Some("playtest" | "iterate" | "publish" | "daily" | "connect" | "service"), Some(digest), None)
+                (Some("playtest" | "iterate" | "publish" | "daily" | "connect" | "service" | "background" | "stop"), Some(digest), None)
                 if digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             println!("No matching operator prompt. Skipped this answer.");
@@ -742,6 +746,19 @@ pub(super) fn run_local<B: BufRead>(
                     println!(
                         "For a completed proposal with a response from another member, use /publish NUMBER RUN_ID STEP_ID."
                     );
+                }
+            }
+            #[cfg(unix)]
+            "/background" => {
+                candidate = None;
+                if review.flows.reviewed.is_empty() || !args.is_empty() {
+                    println!("Use /background after scheduling a workflow.");
+                    continue;
+                }
+                match update(command, "", input, None) {
+                    Ok(Some(change)) => return Ok(Some(change)),
+                    Ok(None) => (),
+                    Err(error) => println!("Background handoff declined. {:?}", error.to_string()),
                 }
             }
             "/service" => {

@@ -91,11 +91,12 @@ keep their existing controls.
    inputs each day while the host is running. Use `/schedules` to
    check existing schedules. Publication always needs separate approval.
 6. Ask the team a question or type `/flows`. To let the colony run
-   on this computer with Forge closed, use `/service NEW_FILE` after
-   scheduling and follow the [unattended host guide](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#run-without-a-terminal).
-   Use `/quit`
-   to close it and keep Forge open. Choose **Review team JSON** again to
-   reopen a team. Ctrl-C stops the foreground group.
+   on this computer with Forge closed, type `/background` after scheduling,
+   confirm and wait for **Background team ready**. Choose **Review team
+   JSON** and open the same team again to stop it and see the results.
+   For restart management, see the [unattended host guide](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#run-without-a-terminal).
+   To close a foreground team and keep Forge open, use `/quit`. Ctrl-C
+   stops the foreground group.
 
 The suggestion stays out of the saved design and team file. A confirmed
 schedule belongs to the destination and survives a restart. Leaving the

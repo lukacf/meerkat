@@ -54,9 +54,15 @@ def open_from_browser(binary, root, node, server, daily, start, *, studio=False)
     args = [sys.executable, "-B", Path(__file__).resolve(), binary, root, node]
     with subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
-        def command(line, *, challenge=None):
+        closing = False
+
+        def command(line, *, challenge=None, exit_operator=False):
+            nonlocal closing
             child.stdin.write((line + "\n").encode())
             child.stdin.flush()
+            if exit_operator:
+                closing = True
+                return
             if challenge is not None:
                 return review_prompt(child, challenge)
             return prompt(child, 60)
@@ -91,10 +97,13 @@ def open_from_browser(binary, root, node, server, daily, start, *, studio=False)
                 ready = command(setup)
             assert "Team ready." in ready and not server.calls, ready
             yield command, schedules
-            child.stdin.write(b"/quit\n")
-            child.stdin.flush()
-            tail, _ = child.communicate(timeout=30)
+            if not closing:
+                child.stdin.write(b"/quit\n")
+                child.stdin.flush()
+            tail, _ = child.communicate(timeout=60 if closing else 30)
             assert child.returncode == 0 and b"operator exited with status 0" in tail, tail
+            if closing:
+                assert b"Background team ready." in tail, tail
         finally:
             if child.poll() is None:
                 child.kill()

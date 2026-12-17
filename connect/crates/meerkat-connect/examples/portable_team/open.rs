@@ -163,6 +163,10 @@ impl Open {
                     .join(approved.as_str())
             }
         };
+        #[cfg(unix)]
+        if root.is_dir() && !super::background::reopen(&root, &approved).await? {
+            return Err("Left the background team running. No operator opened.".into());
+        }
         eprintln!("Opening {project} with private state in {root:?}.");
         let mut options = Options {
             team: self.file,

@@ -614,8 +614,9 @@ function LocalTeamDaily({ flows, daily, onChange, error, locked }) {
         <datalist id={zonesId}>{zones.map(zone => <option key={zone} value={zone} />)}</datalist>
       </div>
       {error && <p role="status">{error}</p>}
-      <p>Keep the local team host running. Each run starts with no inputs.
-        Approve the schedule separately in the terminal. Publication still needs its own approval.
+      <p>Each run starts with no inputs. Approve the schedule separately in the terminal.
+        To keep working after Forge closes, type <code>/background</code> there and confirm.
+        Reopen this team to stop it and see results. Publication still needs its own approval.
         This timing leaves the saved team and JSON export unchanged.</p>
     </>}
   </div>;

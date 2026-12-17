@@ -295,8 +295,13 @@ impl Daily {
                     );
                 }
                 let schedule = service.create(*spec).await?;
+                let handoff = if cfg!(unix) {
+                    "Use /background to keep the team running after you close Forge."
+                } else {
+                    "Use /service NEW_FILE to run under a supervisor."
+                };
                 Ok(format!(
-                    "Schedule {} saved. Keep this operator open for daily runs or use /service NEW_FILE.",
+                    "Schedule {} saved. Keep this operator open for daily runs. {handoff}",
                     schedule.schedule_id
                 ))
             }

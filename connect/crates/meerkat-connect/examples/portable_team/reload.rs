@@ -8,7 +8,13 @@ use meerkat_mobkit::UnifiedRuntime;
 use serde_json::{Value, json};
 use std::{fs, io::BufRead, num::NonZeroU64, path::PathBuf};
 
-pub(super) struct Change {
+pub(super) enum Change {
+    Addition(Addition),
+    #[cfg(unix)]
+    Background(super::background::Launch),
+}
+
+pub(super) struct Addition {
     pub path: PathBuf,
     pub digest: ContentDigest,
     pub epoch: NonZeroU64,
@@ -22,6 +28,8 @@ pub(super) struct Preview {
 pub(super) struct Inputs<'a> {
     pub selection: &'a super::TeamSelection,
     pub unattended: bool,
+    #[cfg(unix)]
+    pub background: Option<&'a super::background::Control>,
     pub options: &'a super::Options,
     pub team: &'a [u8],
     pub destination: Option<&'a [u8]>,
@@ -204,11 +212,11 @@ pub(super) fn connect(
     println!(
         "Stored private read {digest}. After setup, check /reads for the new number. Use /login, /grant and /respawn in that order."
     );
-    Ok(Some(Change {
+    Ok(Some(Change::Addition(Addition {
         path,
         digest,
         epoch,
-    }))
+    })))
 }
 
 pub(super) fn request(
@@ -280,11 +288,11 @@ pub(super) fn request(
         return Err("the addition changed during review".into());
     }
     let path = if review.managed { cache(bytes)? } else { path };
-    Ok(Some(Change {
+    Ok(Some(Change::Addition(Addition {
         path,
         digest,
         epoch,
-    }))
+    })))
 }
 
 // The observation rejects unknown or unaccounted work. The actor makes
@@ -292,13 +300,20 @@ pub(super) fn request(
 // force-close when the team cannot attest it is idle.
 pub(super) async fn close(runtime: &UnifiedRuntime, change: &Change) -> Result<bool> {
     let mob = runtime.mob_handle();
-    if !matches!(mob.definition_revision().await, Ok(Some(epoch)) if epoch == change.epoch.get()) {
+    let revision = match change {
+        Change::Addition(change) => Some(change.epoch.get()),
+        #[cfg(unix)]
+        Change::Background(_) => None,
+    };
+    if let Some(expected) = revision
+        && !matches!(mob.definition_revision().await, Ok(Some(epoch)) if epoch == expected)
+    {
         println!("Meta could not confirm the reviewed definition epoch. No update requested.");
         return Ok(false);
     }
     if !matches!(mob.observe_idle().await, Ok(observation) if matches!(observation.standing(), MobStanding::Idle))
     {
-        println!("Team not confirmed idle. Finish outstanding work before applying the file.");
+        println!("Team not confirmed idle. Finish outstanding work before changing the host.");
         return Ok(false);
     }
     match mob.close_if_idle().await? {
@@ -315,6 +330,14 @@ pub(super) async fn close(runtime: &UnifiedRuntime, change: &Change) -> Result<b
 mod tests {
     use super::*;
     use meerkat_connect::embedded::{Id, UnconfiguredRead};
+
+    fn addition(change: Change) -> Addition {
+        match change {
+            Change::Addition(change) => change,
+            #[cfg(unix)]
+            Change::Background(_) => panic!("unexpected background handoff"),
+        }
+    }
 
     fn no_cache(_: Vec<u8>) -> Result<PathBuf> {
         panic!("unexpected cache write")
@@ -384,7 +407,7 @@ mod tests {
         for line in ["", "\n", "apply 7", "apply 6\n", "apply 7 \n"] {
             assert!(confirm(line.as_bytes()).is_none());
         }
-        let change = confirm(b"apply 7\r\n").unwrap();
+        let change = addition(confirm(b"apply 7\r\n").unwrap());
         assert_eq!(change.path, file);
         assert_eq!(change.digest, digest);
         assert_eq!(change.epoch.get(), 7);
@@ -419,7 +442,7 @@ mod tests {
         };
         assert!(confirm(b"apply 6\n").is_none());
         assert!(!root.path().join("reads").exists());
-        let change = confirm(b"apply 7\n").unwrap();
+        let change = addition(confirm(b"apply 7\n").unwrap());
         assert_ne!(change.path, file);
         fs::remove_file(&file).unwrap();
         assert_eq!(

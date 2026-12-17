@@ -2628,7 +2628,11 @@ mod notification_disposition_tests {
             target_module: "delivery".to_string(),
             payload: Value::Null,
             status,
-            attempts: Vec::new(),
+            attempts: vec![crate::runtime::DeliveryAttempt {
+                attempt: 1,
+                status,
+                backoff_ms: 0,
+            }],
             first_attempt_ms: 0,
             final_attempt_ms: 0,
             idempotency_key: None,

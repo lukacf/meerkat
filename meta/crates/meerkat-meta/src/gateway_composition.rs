@@ -2830,12 +2830,14 @@ mod tests {
             now_ms.saturating_add(u64::try_from(due_in.as_millis()).unwrap_or(u64::MAX));
         for entry in &mut stored.pending {
             entry.deadline_at_ms = if entry.pending_id == state.overdue {
-                now_ms.saturating_sub(1_000)
+                entry.created_at_ms
             } else {
                 state.due_later_at_ms
             };
-            entry.created_at_ms = entry.created_at_ms.min(entry.deadline_at_ms);
         }
+        // The ledger binds the deadline and the immutable request together.
+        // Move both for this fixture without changing the approval's origin.
+        stored.sync_deadlines_for_test();
         if stored.pending.len() != 2 {
             return Err(format!("two approvals are pending: {:?}", stored.pending).into());
         }

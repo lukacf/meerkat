@@ -45,8 +45,11 @@ async def ordinary_build(tmp_path, meta_product, monkeypatch, request):
     monkeypatch.setattr(deployment, "require_available_console_port", lambda *args, **kwargs: None)
     monkeypatch.setattr(deployment, "observe_local_console_port", lambda *args, **kwargs: None)
     store = GuideStore(tmp_path / "guide")
-    guide = GuideService(store, architect=SimpleNamespace())
-    implementation = ImplementationService(tmp_path / "forge", guide)
+    interview = getattr(meta_product, "interview", None)
+    guide = GuideService(store, architect=interview or SimpleNamespace())
+    implementation = ImplementationService(tmp_path / "forge", guide, require_service_checks=interview is not None)
+    if interview is not None:
+        guide.service_preparation_provider = implementation.service_preparation
     service = deployment.DeploymentService(tmp_path / "forge", guide, implementation)
     owner = LocalApplicationRegistry(guide_store=store, implementation=implementation,
         deployment=service, runtime_target=meta_product.target,
@@ -62,11 +65,14 @@ async def ordinary_build(tmp_path, meta_product, monkeypatch, request):
         registry=owner, target=meta_product.target, gateway=meta_product.gateway,
         destination=tmp_path / "installed team")
     try:
-        saved = new_guide(f, ordinary=True)
-        saved["proposal"]["target"] = "mac" if f.target.target == "macos-arm64" else "linux"
-        for row in saved["proposal"]["agent_classes"]:
-            row.update(provider="openai", model="gpt-6-astra")
-        saved = store.save(saved, saved["version"])
+        if interview is not None:
+            saved = await interview.accept(guide)
+        else:
+            saved = new_guide(f, ordinary=True)
+            saved["proposal"]["target"] = "mac" if f.target.target == "macos-arm64" else "linux"
+            for row in saved["proposal"]["agent_classes"]:
+                row.update(provider="openai", model="gpt-6-astra")
+            saved = store.save(saved, saved["version"])
         f.guide_id, f.version = saved["id"], saved["version"]
         result = await build(f, saved)
         f.build_id = result["build_id"]

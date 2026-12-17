@@ -3,8 +3,8 @@
 Set META_GATEWAY_BIN to the checkout's rpc_gateway on Linux x86-64. As in
 test_meta_only_turn, the accepted Build and OpenAI provider are fixtures.
 The installer, generated application, SDK, gateway, schedules and flow are real.
-This exercises an independently prepared starter colony. It does not deploy the
-unresolved Guide draft from test_game_studio_guide.
+A scripted architect takes a local-only briefing through Guide acceptance.
+The external services in test_game_studio_guide remain a separate design.
 """
 import asyncio
 from contextlib import closing
@@ -22,7 +22,8 @@ from launchkit import deployment, deployment_application_bootstrap as bootstrap
 from launchkit.meta_host_startup import ExactFile
 from launchkit.runtime_candidates import PRODUCT_TARGETS
 from launchkit.runtime_dependencies import platform_target
-import test_meta_only_install
+from launchkit.blueprint import starter_blueprint
+from launchkit.server import GuideResponse
 from test_meta_only_install import meta_installed, ordinary_build
 from test_meta_only_turn import real_meta_product
 from test_meta_toolkit_runtime_selection import put
@@ -75,16 +76,54 @@ def build(context):
 """
 
 
-@pytest.fixture
-def meta_product(real_meta_product, monkeypatch):
-    # Keep the starter's fixed roster, per-instance profiles and native DAG.
-    new_guide = test_meta_only_install.new_guide
+class BriefingInterview:
+    """Script the two model replies. The user chooses timing and publication authority."""
 
-    def studio(*args, **kwargs):
-        saved = new_guide(*args, **kwargs)
-        proposal = saved["proposal"]
-        lead = next(row for row in proposal["agent_classes"] if row["id"] == "lead")
-        lead["tools"]["schedule"] = True
+    async def accept(self, guide):
+        initial = await guide.create()
+        state = await guide.respond(initial["id"], GuideResponse(version=initial["version"],
+            text="On my Linux machine, have four agents review our local daily game briefing for me "
+                 "in Console. Compare player retention with A/B results. Keep history locally. No outside services."))
+        assert state["question"]["id"] == "release"
+        assert not any(row["tools"]["schedule"] for row in state["proposal"]["agent_classes"])
+        reviewed = await guide.respond(state["id"], GuideResponse(version=state["version"],
+            text="Have the lead schedule the briefing every 24 hours starting after installation. "
+                 "Recommend whether to release. I handle all publishing myself."))
+        accepted = await guide.apply(reviewed["id"], reviewed["version"])
+        assert accepted["status"] == "ready" and not accepted.get("service_preparation")
+        assert accepted["brief"]["service_requirements"] == []
+        return accepted
+
+    async def message(self, prompt, blueprint, *, guide_context):
+        current = guide_context["current_user_message"]
+        brief = guide_context["brief"]
+        first = guide_context["current_question"]["id"] == "purpose"
+        question = None
+        if first:
+            proposal = starter_blueprint().model_dump(mode="json")
+            proposal["target"] = "linux"
+            proposal["project"]["name"] = "Daily game briefing"
+            for row in proposal["agent_classes"]:
+                row.update(provider="openai", model="gpt-6-astra")
+                row["tools"]["schedule"] = False
+            summaries = {"outcome": "A daily review of player retention and A/B results.",
+                "audience": "The studio owner.", "interfaces": "Console.",
+                "ownership": "Four agents review the game together.", "inputs": "Local briefing.",
+                "knowledge": "Keep local history.", "destination": "The owner's Linux machine."}
+            brief["requirements"] = [{"id": "briefing", "outcome": current["text"],
+                "disposition": "supported", "source_message_ids": [current["id"]]}]
+            brief["service_requirements"] = []
+            question = {"stage": "autonomy", "id": "release", "title": "When should we run and who publishes?",
+                "description": "The team can prepare a recommendation for you.", "multiple": False, "options": []}
+        else:
+            proposal = blueprint
+            summaries = {"authority": "Recommend only. The owner publishes.",
+                         "workflow": "The lead schedules a daily review after installation."}
+            lead = next(row for row in proposal["agent_classes"] if row["id"] == "lead")
+            lead["tools"]["schedule"] = True
+        for topic, summary in summaries.items():
+            brief["facts"][topic] = {"status": "confirmed", "summary": summary,
+                                     "source_message_ids": [current["id"]]}
         prompts = {
             "investigate": "Analyze player retention for the daily game.",
             "challenge": "Check the A/B experiment for the daily game.",
@@ -93,9 +132,14 @@ def meta_product(real_meta_product, monkeypatch):
         }
         for step in proposal["flows"][0]["steps"]:
             step["prompt"] = prompts[step["id"]]
-        return saved
+        return {"proposal": proposal, "guide": {"brief": brief, "question": question,
+                "design_changed": True, "message": "The team prepares a release recommendation.",
+                "publication_mode": "advance" if first else "refinement"}}
 
-    monkeypatch.setattr(test_meta_only_install, "new_guide", studio)
+
+@pytest.fixture
+def meta_product(real_meta_product):
+    real_meta_product.interview = BriefingInterview()
     real_meta_product.application_source = _APPLICATION
     return real_meta_product
 

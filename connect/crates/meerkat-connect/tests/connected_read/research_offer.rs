@@ -102,7 +102,8 @@ impl AgentLlmClient for ResearchModel {
                 && offered("propose_connector")
                 && offered("request_connector")
         );
-        assert!(!offered(HISTORY));
+        let step = self.0.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(offered(HISTORY), step >= 12);
         let call = |id: &str, name: &str, args: Value| AssistantBlock::ToolUse {
             id: id.into(),
             name: name.into(),
@@ -142,7 +143,7 @@ impl AgentLlmClient for ResearchModel {
             assert_eq!(entry["tool"], HISTORY);
             json!({"id": entry["id"].as_str().unwrap()})
         };
-        let block = match self.0.fetch_add(1, Ordering::SeqCst) {
+        let block = match step {
             0 => call(
                 "public",
                 "find_connector",
@@ -190,6 +191,8 @@ impl AgentLlmClient for ResearchModel {
                 call("request", "request_connector", current)
             }
             11 => answer(&success("request").to_string()),
+            12 => call("history", HISTORY, json!({"channel":"#launch"})),
+            13 => answer(&success("history").to_string()),
             step => panic!("unexpected model step {step}"),
         };
         let stop = if matches!(block, AssistantBlock::ToolUse { .. }) {
@@ -203,10 +206,22 @@ impl AgentLlmClient for ResearchModel {
     }
 }
 
-#[tokio::test]
-async fn only_a_current_host_reviewed_offer_can_be_requested_after_public_research() {
-    let root = tempfile::tempdir().unwrap();
-    let fixture = Fixture::open(root.path(), SessionId::new()).await;
+fn synthetic_offer(release: &[u8]) -> Connector {
+    Connector {
+        manifest: ContentDigest::of_bytes(release),
+        server: Id::new("slack").unwrap(),
+        operation: Id::new("channel_history").unwrap(),
+        tool: HISTORY.into(),
+        description: "Read messages from Slack".into(),
+        effect: DeclaredEffect::Read,
+        duration_ms: 600_000,
+    }
+}
+
+async fn research_and_request<T>(
+    fixture: &Fixture<'_>,
+    review: impl FnOnce(&Proposal) -> (Connector, T),
+) -> (DynAgent, Arc<McpRouterAdapter>, StoredDecision, T) {
     let session = fixture.bindings.session_id();
     let subject = ToolGrantSubject::session(session.clone());
     let requests = || {
@@ -230,7 +245,7 @@ async fn only_a_current_host_reviewed_offer_can_be_requested_after_public_resear
     build.grant_gated_tools = Some(GrantGatedTools::default().with_unconfigured_mcp_servers());
     build.agent_llm_client_override = Some(Arc::new(ResearchModel(AtomicUsize::new(0))));
     build.external_tools = Some(Arc::new(tools));
-    let mut agent = AgentFactory::new(root.path())
+    let mut agent = AgentFactory::new(fixture.root)
         .with_mcp_adapter_composer(live.clone())
         .build_agent(build, &Config::default())
         .await
@@ -253,16 +268,8 @@ async fn only_a_current_host_reviewed_offer_can_be_requested_after_public_resear
     assert!(router.tool_catalog().is_empty());
 
     // Neither the search response nor the inbox can write this catalog.
-    let mut reviewed = Connector {
-        manifest: ContentDigest::of_bytes(b"host-reviewed first release"),
-        server: Id::new("slack").unwrap(),
-        operation: Id::new("channel_history").unwrap(),
-        tool: HISTORY.into(),
-        description: "Read messages from Slack".into(),
-        effect: DeclaredEffect::Read,
-        duration_ms: 600_000,
-    };
-    *host.write().unwrap() = Catalog::new(vec![reviewed.clone()]).unwrap();
+    *host.write().unwrap() =
+        Catalog::new(vec![synthetic_offer(b"host-reviewed first release")]).unwrap();
     assert_eq!(
         turn(&mut agent, "Find the reviewed option.").await,
         "Found a reviewed connector"
@@ -270,7 +277,7 @@ async fn only_a_current_host_reviewed_offer_can_be_requested_after_public_resear
     assert!(requests().is_empty());
 
     // The host replaces the manifest while the old candidate is in the transcript.
-    reviewed.manifest = ContentDigest::of_bytes(b"host-reviewed replacement release");
+    let (reviewed, retained) = review(proposal);
     *host.write().unwrap() = Catalog::new(vec![reviewed.clone()]).unwrap();
     let reply = turn(&mut agent, "Request access.").await;
     let receipt: Value = serde_json::from_str(&reply).unwrap();
@@ -299,4 +306,19 @@ async fn only_a_current_host_reviewed_offer_can_be_requested_after_public_resear
     assert_eq!(search.0.load(Ordering::SeqCst), 1);
     assert_eq!(agent.session().id(), session);
     assert!(router.active_server_names().await.is_empty());
+    (agent, router, held.clone(), retained)
 }
+
+#[tokio::test]
+async fn only_a_current_host_reviewed_offer_can_be_requested_after_public_research() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = Fixture::open(root.path(), SessionId::new()).await;
+    research_and_request(&fixture, |_| {
+        (synthetic_offer(b"host-reviewed replacement release"), ())
+    })
+    .await;
+}
+
+#[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
+#[path = "acquisition.rs"]
+mod acquisition;

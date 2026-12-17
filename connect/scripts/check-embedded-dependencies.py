@@ -23,7 +23,7 @@ def tree(*options: str) -> dict[str, set[str]]:
 
 
 def check() -> None:
-    for feature in ("embedded", "mcp-host", "local-mcpb", "local-live", "connector-research", "meta-host", "default", "console"):
+    for feature in ("embedded", "mcp-host", "local-mcpb", "local-live", "remote-mcpb", "connector-research", "meta-host", "default", "console"):
         options = [] if feature == "default" else ["--no-default-features"]
         if feature not in ("embedded", "default"):
             options.extend(["--features", feature])
@@ -43,7 +43,7 @@ def check() -> None:
             required.update({"meerkat-meta", "meerkat-mcp"})
         else:
             forbidden.update({"meerkat-meta", "toolkit-store"})
-            if feature == "local-live":
+            if feature in ("local-live", "remote-mcpb"):
                 required.add("meerkat-runtime")
             else:
                 forbidden.add("meerkat-runtime")

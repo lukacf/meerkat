@@ -80,6 +80,11 @@ pub mod protected_parent;
 pub mod provider_setup;
 #[cfg(feature = "setup")]
 mod public_document;
+#[cfg(any(
+    feature = "setup",
+    all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos"))
+))]
+mod public_https;
 #[cfg(feature = "setup")]
 pub mod realm;
 mod recipe_discovery;

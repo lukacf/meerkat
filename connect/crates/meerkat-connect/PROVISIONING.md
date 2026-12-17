@@ -12,7 +12,7 @@ later. Set `CONNECT_FIXTURE_NODE` to an absolute Node path if necessary.
 
 ```sh
 ./scripts/repo-cargo test --locked -p meerkat-connect --no-default-features \
-  --features local-live,connector-research --test connected_read
+  --features remote-mcpb --lib --test connected_read
 ```
 
 The [workbook exercise](tests/connected_read/workbook.rs) uses a scripted
@@ -30,11 +30,19 @@ lead. The host receives a proposal, independently reviews the software
 and updates the catalog. The agent can then request the current candidate.
 An old candidate ID cannot request a changed selection.
 
+The [acquisition exercise](tests/connected_read/acquisition.rs) takes that
+proposal through installation using a local mirror. The installer process
+exits and the test removes the mirror. The host verifies the retained
+installation, tries to attach before access is granted, then issues the
+native approval. The original agent reads the channel through its new
+tool. A separate loopback TLS test exercises the handoff from a pinned
+HTTPS download into staging. These tests need no public network access.
+
 ## Embed it
 
 ```toml
 [dependencies]
-meerkat-connect = { path = "connect/crates/meerkat-connect", default-features = false, features = ["local-live", "connector-research"] }
+meerkat-connect = { path = "connect/crates/meerkat-connect", default-features = false, features = ["remote-mcpb"] }
 ```
 
 Start with the session's permitted tool catalog, including deferred tools.
@@ -60,28 +68,43 @@ When a capability is missing, use the following interfaces in
    returned text, citations and `propose_connector` fields as untrusted.
    The host owns deduplication by session, run and call. A proposal carries
    no installation command and creates no grant.
-4. The host verifies the source, software, account needs and policy, then
-   publishes a reviewed offer. Hosts decide how to obtain and retain the
-   exact bytes. This library does not download arbitrary search results.
-   The agent calls `request_connector` with the candidate ID. Core owns
-   the request, decision, grant, expiry and revocation. A request receipt
-   describes a decision. Wait for the published tool before using it.
-5. With `local-mcpb`, use `mcpb::stage` on a blocking worker. Supply three
-   independently retained document pins, the archive, a trusted Node
-   executable and an empty private directory. Keep exclusive custody of
-   the directory and executable through use. Retain failed attempts for
-   inspection. Process launch requires a separate host software decision.
-6. With `local-live`, call `live::attach` between turns under the host's
-   exclusive session and router control. Supply a `live::LiveSession` with the current bindings,
-   exact router and `|| agent.tool_catalog_view()` for the combined catalog.
-   Include the decision, offer, staged package and checked Node version. The
-   helper verifies the staged tree and active grant, asks Core to start the
+4. The host reviews a provider, its release and the access it needs. With
+   `remote-mcpb`, keep the unmodified proposal and a host-authored
+   [recipe](src/provisioning/recipe.rs) together as an
+   `acquisition::Selection`. Verify the publisher, archive SHA-256,
+   entrypoint, public settings, input schema, effect over **all** arguments
+   and license. Retain the reviewed JSON and its independent SHA-256 pin.
+   Never accept a self-reported digest or a model's assertion of approval.
+5. Pass the saved selection, review pin and original proposal to
+   `ReviewedBundle::from_review`. Call `install` on the result for HTTPS,
+   or `stage` on a blocking worker for a local mirror. Install uses the
+   reviewed archive URL. A citation is only evidence. Connect refuses
+   redirects, ambiguous URLs, nonpublic addresses and changed bytes.
+   Keep a private, empty 0700 root per attempt and a trusted Node executable
+   under exclusive host control. Reconcile failures before retrying.
+6. Publish `installation.offer()` in the host catalog. The agent asks for
+   the candidate ID with `request_connector`. Core owns the decision, grant,
+   expiry and revocation. Wait for the tool to appear before using it.
+7. After separate process launch approval, call `installation.attach`
+   between turns under exclusive session and router control. Supply
+   `live::LiveSession` with the current bindings, exact router and
+   `|| agent.tool_catalog_view()`, the native decision and the observed
+   Node version. The helper verifies the staged tree and active grant, asks Core to start the
    gated server and checks its published operation and input schema.
    On cancellation or an unconfirmed outcome inspect the router before
    resuming. Keep server and tool identities stable until old grants and
    pending decisions have retired. The host owns removal and shutdown.
 
-This first local path supports one explicitly mapped operation per
+For recovery retain `installation.staged().evidence()` with the review
+under host custody, outside the installation directory. Repeat
+`from_review` and use `reopen` on a blocking worker to verify the tree in
+place. No archive download or prior process is needed. The host still has
+to check access and launch policy before attachment. Hosts already holding
+pinned package, activation and configuration documents can use the
+lower-level `local-mcpb` staging and recovery APIs and `local-live`
+attachment without enabling HTTPS acquisition.
+
+This local path supports one explicitly mapped operation per
 self-contained Node MCPB with public arguments and no account. It refuses
 governed attachment. Governed realms must use their native installation and
 attachment controls. Stock realm hosts may need to reopen after installation.

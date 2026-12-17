@@ -8,7 +8,7 @@ use meerkat_connect::provisioning::{
 use meerkat_core::AgentToolDispatcher;
 use std::{
     fs,
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -46,7 +46,7 @@ pub(super) fn tools(fixture: &Fixture<'_>) -> Arc<dyn AgentToolDispatcher> {
     Arc::new(ConnectorTools::new(&fixture.bindings, move || Ok(catalog.clone())).unwrap())
 }
 
-fn node() -> (PathBuf, String) {
+pub(super) fn node() -> (PathBuf, String) {
     let executable = std::env::var_os("CONNECT_FIXTURE_NODE").unwrap_or_else(|| "node".into());
     let output = Command::new(executable)
         .args(["-p", "JSON.stringify([process.execPath, process.version])"])
@@ -54,6 +54,29 @@ fn node() -> (PathBuf, String) {
         .expect("Node 22.2 or newer for the MCPB test");
     assert!(output.status.success());
     serde_json::from_slice(&output.stdout).unwrap()
+}
+
+pub(super) fn python() -> Command {
+    let executable =
+        std::env::var("CONNECT_FIXTURE_PYTHON").unwrap_or_else(|_| "/usr/bin/python3".into());
+    assert!(Path::new(&executable).is_absolute());
+    let mut command = Command::new(executable);
+    command.arg("-I");
+    command
+}
+
+pub(super) fn generate(root: &Path) {
+    fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+    let generator =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/provisioning/fixtures/generate.py");
+    assert!(
+        python()
+            .arg(generator)
+            .arg(root)
+            .status()
+            .unwrap()
+            .success()
+    );
 }
 
 pub(super) struct Prepared {

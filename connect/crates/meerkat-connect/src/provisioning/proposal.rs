@@ -65,7 +65,7 @@ pub(super) fn definition() -> Arc<ToolDef> {
     ))
 }
 
-fn citation(source: &str) -> bool {
+pub(super) fn citation(source: &str) -> bool {
     let Ok(url) = Url::parse(source) else {
         return false;
     };
@@ -90,6 +90,13 @@ fn parse(call: ToolCallView<'_>) -> Result<Proposal, ToolError> {
     // ConnectorTools bounds the raw object. Deserialize directly so duplicate
     // keys fail instead of silently replacing an earlier value.
     let proposal: Proposal = call.parse_args().map_err(|_| invalid())?;
+    if !valid(&proposal) {
+        return Err(invalid());
+    }
+    Ok(proposal)
+}
+
+pub(super) fn valid(proposal: &Proposal) -> bool {
     for (text, limit) in [
         (&proposal.need, 256),
         (&proposal.provider, 128),
@@ -98,7 +105,7 @@ fn parse(call: ToolCallView<'_>) -> Result<Proposal, ToolError> {
         (&proposal.rationale, 1024),
     ] {
         if text.len() > limit || text.trim().is_empty() || text.chars().any(char::is_control) {
-            return Err(invalid());
+            return false;
         }
     }
     if !proposal.provider.starts_with(char::is_alphanumeric)
@@ -113,9 +120,9 @@ fn parse(call: ToolCallView<'_>) -> Result<Proposal, ToolError> {
             .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))
         || !citation(&proposal.source)
     {
-        return Err(invalid());
+        return false;
     }
-    Ok(proposal)
+    true
 }
 
 pub(super) async fn dispatch(

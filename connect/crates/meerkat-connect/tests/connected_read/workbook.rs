@@ -1,11 +1,11 @@
 //! One agent discovers, requests and uses two locally packaged MCP servers.
 //! Only the model and external services are scripted.
 use super::live_add::LiveRouter;
-use super::provision_host::{Prepared, tools};
+use super::provision_host::{Prepared, generate, python, tools};
 use super::*;
 use meerkat_connect::provisioning::live::AttachError;
 use meerkat_core::AgentToolDispatcher;
-use std::{fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
+use std::path::Path;
 
 const HISTORY: &str = "slack_channel_history";
 const WORKBOOK: &str = "excel_create_workbook";
@@ -107,15 +107,6 @@ impl AgentLlmClient for WorkbookModel {
     }
 }
 
-fn python() -> Command {
-    let executable =
-        std::env::var("CONNECT_FIXTURE_PYTHON").unwrap_or_else(|_| "/usr/bin/python3".into());
-    assert!(Path::new(&executable).is_absolute());
-    let mut command = Command::new(executable);
-    command.arg("-I");
-    command
-}
-
 // Read the actual OOXML cells independently of the server's response.
 fn verify_workbook(path: &Path) {
     let output = python()
@@ -146,17 +137,7 @@ with zipfile.ZipFile(sys.argv[1]) as book:
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_agent_acquires_slack_and_excel_and_exports_channel_numbers() {
     let root = tempfile::tempdir().unwrap();
-    fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
-    let generator =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/provisioning/fixtures/generate.py");
-    assert!(
-        python()
-            .arg(generator)
-            .arg(root.path())
-            .status()
-            .unwrap()
-            .success()
-    );
+    generate(root.path());
     let output = root.path().join("output/launch.xlsx");
     let fixture = Fixture::open(root.path(), SessionId::new()).await;
     let session = fixture.bindings.session_id();

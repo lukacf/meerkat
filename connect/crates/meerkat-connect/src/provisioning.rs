@@ -4,12 +4,18 @@
 //! Never reuse a server/tool pair for a different manifest while any decision
 //! or grant for it survives. Grants apply to all arguments of a published tool.
 
+#[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
+pub mod acquisition;
+#[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
+pub mod download;
 #[cfg(all(feature = "local-live", any(target_os = "linux", target_os = "macos")))]
 pub mod live;
 #[cfg(all(feature = "local-mcpb", any(target_os = "linux", target_os = "macos")))]
 pub mod mcpb;
 #[cfg(feature = "connector-research")]
 pub mod proposal;
+#[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
+pub mod recipe;
 #[cfg(feature = "connector-research")]
 pub mod research;
 

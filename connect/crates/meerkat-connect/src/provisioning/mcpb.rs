@@ -7,15 +7,17 @@ use meerkat_core::{
     mcp_config::{McpServerAccess, reject_realm_server_env_references},
 };
 use std::{
+    ffi::OsStr,
     fs::{self, File},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 use toolkit_package::{
-    ActivationManifest, ContentDigest, Id, IntegrationPackage, McpbInstallPlan, ValidationError,
+    ActivationManifest, ContentDigest, Id, IntegrationPackage, McpbInstallPlan, ValidatedManifest,
+    ValidationError,
     local_artifacts::{
         LocalArtifactInputs, LocalArtifactLayout, LocalArtifactPreparer, PreparationError,
-        PreparationLimits,
+        PreparationLimits, PreparedArtifactEvidence, PreparedLocalArtifact,
     },
     strict_mcpb_json,
 };
@@ -35,6 +37,19 @@ pub struct McpbInputs<'a> {
     pub node: &'a Path,
 }
 
+/// Host-retained inputs for a previously staged selection. Supply the same
+/// reviewed bytes, pins, component and paths used for [`stage`]. The host
+/// keeps its evidence independently of the files in the staging directory.
+pub struct McpbReopen<'a> {
+    pub package: (&'a [u8], &'a ContentDigest),
+    pub activation: (&'a [u8], &'a ContentDigest),
+    pub configuration: (&'a [u8], &'a ContentDigest),
+    pub component: &'a Id,
+    pub root: &'a Path,
+    pub node: &'a Path,
+    pub evidence: &'a PreparedArtifactEvidence,
+}
+
 /// Verified software and its proposed Core configuration. The host must keep
 /// the root and runtime under its exclusive control through any later use.
 pub struct StagedMcpb {
@@ -45,30 +60,32 @@ pub struct StagedMcpb {
 
 struct Verification {
     root: PathBuf,
-    selected: toolkit_package::ValidatedManifest,
-    evidence: toolkit_package::local_artifacts::PreparedArtifactEvidence,
+    selected: ValidatedManifest,
+    evidence: PreparedArtifactEvidence,
 }
 
 impl Verification {
     fn recheck(&self) -> Result<(), StageError> {
-        let dir = Dir::open_ambient_dir(&self.root, cap_std::ambient_authority())
-            .map_err(|_| StageError::Root)?;
-        let metadata = dir.dir_metadata().map_err(|_| StageError::Root)?;
-        if cap_std::fs::MetadataExt::mode(&metadata) & 0o777 != 0o700 {
-            return Err(StageError::Root);
-        }
-        LocalArtifactPreparer::new(dir).reopen_verified(
+        let (root, _) = reopen_artifact(
+            &self.root,
             &self.selected,
             &self.selected.manifest().portable_mcp_entries[0].component,
-            &LocalArtifactLayout::Zip,
             &self.evidence,
-            &PreparationLimits::default(),
         )?;
+        if root != self.root {
+            return Err(StageError::Root);
+        }
         Ok(())
     }
 }
 
 impl StagedMcpb {
+    /// Retain this observation with the original host inputs for [`reopen`].
+    /// It conveys no installation or launch authority.
+    pub fn evidence(&self) -> &PreparedArtifactEvidence {
+        &self.verification.evidence
+    }
+
     /// Reopen and verify all staged files against the pinned archive. This
     /// blocking check cannot replace exclusive directory custody through use.
     pub fn recheck(&self) -> Result<(), StageError> {
@@ -122,7 +139,7 @@ pub enum StageError {
     Selection(#[from] ValidationError),
     #[error("MCPB staging requires an explicit operation_tools mapping")]
     MissingOperations,
-    #[error("expected a private, empty, absolute staging directory")]
+    #[error("expected a private absolute staging directory with the selected contents")]
     Root,
     #[error("expected an absolute path to an executable Node file")]
     Node,
@@ -140,7 +157,7 @@ fn document<T: serde::de::DeserializeOwned>(
     serde_json::from_value(json).map_err(|_| StageError::Document(name))
 }
 
-fn private_root(path: &Path) -> Result<(PathBuf, Dir), StageError> {
+fn private_root(path: &Path, expected_child: Option<&str>) -> Result<(PathBuf, Dir), StageError> {
     if !path.is_absolute() || !path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return Err(StageError::Root);
     }
@@ -148,17 +165,36 @@ fn private_root(path: &Path) -> Result<(PathBuf, Dir), StageError> {
     let dir =
         Dir::open_ambient_dir(&path, cap_std::ambient_authority()).map_err(|_| StageError::Root)?;
     let metadata = dir.dir_metadata().map_err(|_| StageError::Root)?;
-    if path.to_str().is_none()
-        || cap_std::fs::MetadataExt::mode(&metadata) & 0o777 != 0o700
-        || dir
-            .entries()
-            .map_err(|_| StageError::Root)?
-            .next()
-            .is_some()
-    {
+    if path.to_str().is_none() || cap_std::fs::MetadataExt::mode(&metadata) & 0o777 != 0o700 {
+        return Err(StageError::Root);
+    }
+    let mut entries = dir.entries().map_err(|_| StageError::Root)?;
+    let first = entries
+        .next()
+        .transpose()
+        .map_err(|_| StageError::Root)?
+        .map(|entry| entry.file_name());
+    if first.as_deref() != expected_child.map(OsStr::new) || entries.next().is_some() {
         return Err(StageError::Root);
     }
     Ok((path, dir))
+}
+
+fn reopen_artifact(
+    root: &Path,
+    selected: &ValidatedManifest,
+    component: &Id,
+    evidence: &PreparedArtifactEvidence,
+) -> Result<(PathBuf, PreparedLocalArtifact), StageError> {
+    let (root, directory) = private_root(root, Some(evidence.locator()))?;
+    let prepared = LocalArtifactPreparer::new(directory).reopen_verified(
+        selected,
+        component,
+        &LocalArtifactLayout::Zip,
+        evidence,
+        &PreparationLimits::default(),
+    )?;
+    Ok((root, prepared))
 }
 
 /// Stage one previously approved selection in a fresh host-owned directory.
@@ -167,42 +203,16 @@ fn private_root(path: &Path) -> Result<(PathBuf, Dir), StageError> {
 /// Before attaching the server, check the selected Node version against
 /// [`McpbInstallPlan::check_node_version`] and apply the host's runtime policy.
 pub fn stage(inputs: McpbInputs<'_>) -> Result<StagedMcpb, StageError> {
-    for (name, (bytes, expected)) in [
-        ("package", inputs.package),
-        ("activation", inputs.activation),
-        ("configuration", inputs.configuration),
-    ] {
-        if bytes.len() > 1024 * 1024 {
-            return Err(StageError::TooLarge(name));
-        }
-        if ContentDigest::of_bytes(bytes) != *expected {
-            return Err(StageError::DigestMismatch(name));
-        }
-    }
-    let package: IntegrationPackage = document("package", inputs.package.0)?;
-    let activation: ActivationManifest = document("activation", inputs.activation.0)?;
-    let selected = activation.validate(&package)?;
-    McpbInstallPlan::validate_selection(&package, &selected, inputs.component)?;
-    McpbInstallPlan::validate_configuration(&selected, inputs.configuration.0)?;
-    // The validated MCPB profile has one independent portable service.
-    let operations = selected.manifest().portable_mcp_entries[0]
-        .operation_tools
-        .as_ref()
-        .ok_or(StageError::MissingOperations)?;
-
-    if !inputs.node.is_absolute() {
-        return Err(StageError::Node);
-    }
-    let node = inputs.node.canonicalize().map_err(|_| StageError::Node)?;
-    let metadata = fs::metadata(&node).map_err(|_| StageError::Node)?;
-    if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
-        return Err(StageError::Node);
-    }
-    let command = node.to_str().ok_or(StageError::Node)?;
-    let (root, directory) = private_root(inputs.root)?;
-    let owner = LocalArtifactPreparer::new(directory);
-    let prepared = owner.prepare(
-        &selected,
+    let review = Review::validate(
+        inputs.package,
+        inputs.activation,
+        inputs.configuration,
+        inputs.component,
+        inputs.node,
+    )?;
+    let (root, directory) = private_root(inputs.root, None)?;
+    let prepared = LocalArtifactPreparer::new(directory).prepare(
+        &review.selected,
         inputs.component,
         LocalArtifactLayout::Zip,
         LocalArtifactInputs {
@@ -211,35 +221,132 @@ pub fn stage(inputs: McpbInputs<'_>) -> Result<StagedMcpb, StageError> {
         },
         &PreparationLimits::default(),
     )?;
-    let plan = McpbInstallPlan::new(
-        &package,
-        &selected,
+    review.project(root, prepared)
+}
+
+/// Recover a staged connector using its retained payload and the host's
+/// original evidence. This blocking check verifies the full tree in place
+/// and rebuilds the launch plan. It never extracts, repairs or starts it.
+/// The host still owns the Node binary, its compatibility and all approvals.
+pub fn reopen(inputs: McpbReopen<'_>) -> Result<StagedMcpb, StageError> {
+    let review = Review::validate(
+        inputs.package,
+        inputs.activation,
+        inputs.configuration,
         inputs.component,
-        &prepared,
-        inputs.configuration.0,
+        inputs.node,
     )?;
-    let tree = root.join(prepared.evidence().locator()).join("tree");
-    let script = tree.join(&plan.entrypoint.executable);
-    let mut args = vec![script.to_str().ok_or(StageError::Launch)?.to_owned()];
-    args.extend(plan.entrypoint.arguments.iter().cloned());
-    let mut server =
-        McpServerConfig::stdio(plan.mcp_name.as_str(), command, args, Default::default())
-            .with_cwd(tree.to_str().ok_or(StageError::Launch)?)
-            .map_err(|_| StageError::Launch)?;
-    server.access = Some(McpServerAccess::allowing(operations.values().cloned()));
-    server.validate_access().map_err(|_| StageError::Launch)?;
-    reject_realm_server_env_references(std::slice::from_ref(&server))
+    let (root, prepared) = reopen_artifact(
+        inputs.root,
+        &review.selected,
+        inputs.component,
+        inputs.evidence,
+    )?;
+    review.project(root, prepared)
+}
+
+struct Review<'a> {
+    package: IntegrationPackage,
+    selected: ValidatedManifest,
+    component: &'a Id,
+    configuration: &'a [u8],
+    command: String,
+    access: McpServerAccess,
+}
+
+impl<'a> Review<'a> {
+    fn validate(
+        package: (&[u8], &ContentDigest),
+        activation: (&[u8], &ContentDigest),
+        configuration: (&'a [u8], &ContentDigest),
+        component: &'a Id,
+        node: &Path,
+    ) -> Result<Self, StageError> {
+        for (name, (bytes, expected)) in [
+            ("package", package),
+            ("activation", activation),
+            ("configuration", configuration),
+        ] {
+            if bytes.len() > 1024 * 1024 {
+                return Err(StageError::TooLarge(name));
+            }
+            if ContentDigest::of_bytes(bytes) != *expected {
+                return Err(StageError::DigestMismatch(name));
+            }
+        }
+        let package: IntegrationPackage = document("package", package.0)?;
+        let activation: ActivationManifest = document("activation", activation.0)?;
+        let selected = activation.validate(&package)?;
+        McpbInstallPlan::validate_selection(&package, &selected, component)?;
+        McpbInstallPlan::validate_configuration(&selected, configuration.0)?;
+        // The validated MCPB profile has one independent portable service.
+        let operations = selected.manifest().portable_mcp_entries[0]
+            .operation_tools
+            .as_ref()
+            .ok_or(StageError::MissingOperations)?;
+
+        let access = McpServerAccess::allowing(operations.values().cloned());
+        if !node.is_absolute() {
+            return Err(StageError::Node);
+        }
+        let node = node.canonicalize().map_err(|_| StageError::Node)?;
+        let metadata = fs::metadata(&node).map_err(|_| StageError::Node)?;
+        if !metadata.is_file() || metadata.mode() & 0o111 == 0 {
+            return Err(StageError::Node);
+        }
+        let command = node
+            .into_os_string()
+            .into_string()
+            .map_err(|_| StageError::Node)?;
+        Ok(Self {
+            package,
+            selected,
+            component,
+            configuration: configuration.0,
+            command,
+            access,
+        })
+    }
+
+    fn project(
+        self,
+        root: PathBuf,
+        prepared: PreparedLocalArtifact,
+    ) -> Result<StagedMcpb, StageError> {
+        let plan = McpbInstallPlan::new(
+            &self.package,
+            &self.selected,
+            self.component,
+            &prepared,
+            self.configuration,
+        )?;
+        let tree = root.join(prepared.evidence().locator()).join("tree");
+        let script = tree.join(&plan.entrypoint.executable);
+        let mut args = vec![script.to_str().ok_or(StageError::Launch)?.to_owned()];
+        args.extend(plan.entrypoint.arguments.iter().cloned());
+        let mut server = McpServerConfig::stdio(
+            plan.mcp_name.as_str(),
+            self.command,
+            args,
+            Default::default(),
+        )
+        .with_cwd(tree.to_str().ok_or(StageError::Launch)?)
         .map_err(|_| StageError::Launch)?;
-    let verification = std::sync::Arc::new(Verification {
-        root,
-        selected,
-        evidence: prepared.evidence().clone(),
-    });
-    Ok(StagedMcpb {
-        plan,
-        server,
-        verification,
-    })
+        server.access = Some(self.access);
+        server.validate_access().map_err(|_| StageError::Launch)?;
+        reject_realm_server_env_references(std::slice::from_ref(&server))
+            .map_err(|_| StageError::Launch)?;
+        let verification = std::sync::Arc::new(Verification {
+            root,
+            selected: self.selected,
+            evidence: prepared.evidence().clone(),
+        });
+        Ok(StagedMcpb {
+            plan,
+            server,
+            verification,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -331,11 +438,27 @@ mod tests {
         let root = parent.path().join("root");
         fs::create_dir(&root).unwrap();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(matches!(private_root(&root), Err(StageError::Root)));
+        assert!(matches!(private_root(&root, None), Err(StageError::Root)));
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         let alias = parent.path().join("alias");
         symlink(&root, &alias).unwrap();
-        assert!(matches!(private_root(&alias), Err(StageError::Root)));
-        assert!(private_root(&root).is_ok());
+        assert!(matches!(private_root(&alias, None), Err(StageError::Root)));
+        assert!(private_root(&root, None).is_ok());
+    }
+
+    #[test]
+    fn recovery_requires_the_original_prepared_directory_alone() {
+        let root = tempfile::tempdir().unwrap();
+        fs::set_permissions(root.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let recover = || private_root(root.path(), Some("prepared"));
+        assert!(matches!(recover(), Err(StageError::Root)));
+        fs::create_dir(root.path().join("prepared")).unwrap();
+        assert!(recover().is_ok());
+        assert!(matches!(
+            private_root(root.path(), None),
+            Err(StageError::Root)
+        ));
+        fs::create_dir(root.path().join("incomplete")).unwrap();
+        assert!(matches!(recover(), Err(StageError::Root)));
     }
 }

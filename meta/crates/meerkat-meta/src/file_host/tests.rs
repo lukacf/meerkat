@@ -12,12 +12,16 @@ use meerkat_files::{FileCommand, FileReply, FileResultRequest};
 use meerkat_mob::{MobDefinition, ProfileName, SpawnMemberSpec};
 use sha2::{Digest, Sha256};
 
-const MOB: &str = "shared-files";
+// The local transport reserves a participant name process-wide. Reuse
+// the name on restart only inside the same fixture.
+fn fixture_mob() -> String {
+    format!("files-{}", uuid::Uuid::new_v4().simple())
+}
 
-async fn launch(dir: &Path) -> MobRuntime {
+async fn launch(dir: &Path, mob: &str) -> MobRuntime {
     let definition = MobDefinition::from_toml(&format!(
         r#"[mob]
-id = "{MOB}"
+id = "{mob}"
 [profiles.worker]
 model = "gpt-5.5"
 [profiles.worker.tools]
@@ -141,6 +145,7 @@ fn upload_bytes(files: &FileService, actor: &PrincipalRef, bytes: &[u8]) -> File
 
 #[test]
 fn no_ephemeral_fallback_and_no_authority_from_another_mob_or_seat() {
+    const MOB: &str = "shared-files";
     let dir = tempfile::tempdir().expect("dir");
     let incarnation = MobIncarnationId::mint();
     let scratch = MetaStorageLayout::declared_ephemeral(dir.path().to_owned());
@@ -170,7 +175,8 @@ fn no_ephemeral_fallback_and_no_authority_from_another_mob_or_seat() {
 #[tokio::test]
 async fn moving_a_members_session_keeps_its_principal_but_retires_the_old_caller() {
     let dir = tempfile::tempdir().expect("dir");
-    let runtime = launch(dir.path()).await;
+    let mob = fixture_mob();
+    let runtime = launch(dir.path(), &mob).await;
     let principal = seat(&runtime, "finance").await;
     let handle = runtime.handle();
     let host = runtime.file_host().expect("host");
@@ -202,8 +208,9 @@ async fn moving_a_members_session_keeps_its_principal_but_retires_the_old_caller
 #[tokio::test]
 async fn a_restored_launch_reopens_one_store_and_a_recreated_seat_has_no_access() {
     let dir = tempfile::tempdir().expect("dir");
+    let mob = fixture_mob();
     let (principal, revision) = {
-        let runtime = launch(dir.path()).await;
+        let runtime = launch(dir.path(), &mob).await;
         assert!(runtime.files_configured());
         // A bare wrapper of that exact handle has no claim on its state
         // directory. Only a clone of the real launch shares the binding.
@@ -221,7 +228,7 @@ async fn a_restored_launch_reopens_one_store_and_a_recreated_seat_has_no_access(
         runtime.handle().shutdown().await.expect("shutdown");
         (principal, revision)
     };
-    let runtime = launch(dir.path()).await;
+    let runtime = launch(dir.path(), &mob).await;
     let files = runtime.file_service().expect("reopened");
     let finance = AgentIdentity::from("finance");
     assert_eq!(
@@ -252,9 +259,10 @@ async fn revoking_a_direct_share_never_silently_issues_a_temporary_replacement()
 
 async fn grant_lifetime(temporary: bool) {
     let dir = tempfile::tempdir().expect("dir");
+    let mob = fixture_mob();
     let key = |s: &str| WorkAdmissionKey::new(s).expect("key");
     let (order_id, revision, initiator, holder) = {
-        let runtime = launch(dir.path()).await;
+        let runtime = launch(dir.path(), &mob).await;
         let initiator = seat(&runtime, "personal").await;
         let holder = seat(&runtime, "finance").await;
         let files = runtime.file_service().expect("service");
@@ -262,12 +270,19 @@ async fn grant_lifetime(temporary: bool) {
         let personal = as_member(&runtime, "personal").await;
         let finance = as_member(&runtime, "finance").await;
         let offer = |return_to: PrincipalRef| {
-            assignment(std::slice::from_ref(&revision), return_to, temporary, false)
+            assignment(
+                &mob,
+                std::slice::from_ref(&revision),
+                return_to,
+                temporary,
+                false,
+            )
         };
         assert!(
             personal
                 .offer_order(
                     assignment(
+                        &mob,
                         std::slice::from_ref(&revision),
                         initiator.clone(),
                         false,
@@ -327,7 +342,7 @@ async fn grant_lifetime(temporary: bool) {
         runtime.handle().shutdown().await.expect("shutdown");
         (id, revision, initiator, holder)
     };
-    let runtime = launch(dir.path()).await;
+    let runtime = launch(dir.path(), &mob).await;
     let host = runtime.file_host().expect("restored host");
     let finance = as_member(&runtime, "finance").await;
     let personal = as_member(&runtime, "personal").await;
@@ -432,6 +447,7 @@ async fn grant_lifetime(temporary: bool) {
 }
 
 fn assignment(
+    mob: &str,
     inputs: &[FileRevision],
     return_to: PrincipalRef,
     grant_temporary: bool,
@@ -447,7 +463,7 @@ fn assignment(
     .expect("terms");
     binding.grant_temporary = grant_temporary;
     OfferWorkOrderRequest::assign(
-        WorkOrderDesignation::local(WorkOwnerKey::mob_agent(MOB, "finance").expect("owner")),
+        WorkOrderDesignation::local(WorkOwnerKey::mob_agent(mob, "finance").expect("owner")),
         ProposedWorkItem::new("Inspect pinned file"),
     )
     .with_terms(
@@ -462,13 +478,14 @@ async fn a_closed_assignment_requires_a_committed_report_and_ends_holder_access(
     use meerkat::{AddEvidenceRequest, WorkEvidenceRef, WorkOrderEvidenceRef, WorkOrderFileResult};
     use uuid::Uuid;
     let dir = tempfile::tempdir().expect("dir");
+    let mob = fixture_mob();
     let key = |s: &str| WorkAdmissionKey::new(s).expect("key");
     // Bytes provided by a downstream worker. Meerkat records provenance
     // and validates the registration without interpreting the format.
     const OUTPUT: &[u8] = b"worker result\0\xf7";
     let operation = Uuid::new_v4();
     let (initiator, holder, inputs, id, report) = {
-        let runtime = launch(dir.path()).await;
+        let runtime = launch(dir.path(), &mob).await;
         let initiator = seat(&runtime, "personal").await;
         let holder = seat(&runtime, "finance").await;
         let files = runtime.file_service().expect("files");
@@ -481,7 +498,7 @@ async fn a_closed_assignment_requires_a_committed_report_and_ends_holder_access(
         let finance = as_member(&runtime, "finance").await;
         let offered = personal
             .offer_order(
-                assignment(&inputs, initiator.clone(), true, true),
+                assignment(&mob, &inputs, initiator.clone(), true, true),
                 key("binary-offer"),
             )
             .await
@@ -532,7 +549,7 @@ async fn a_closed_assignment_requires_a_committed_report_and_ends_holder_access(
         (initiator, holder, inputs, id, report)
     };
     // Recover after registration and before the graph commits completion.
-    let runtime = launch(dir.path()).await;
+    let runtime = launch(dir.path(), &mob).await;
     let files = runtime.file_service().expect("files");
     let finance = as_member(&runtime, "finance").await;
     let personal = as_member(&runtime, "personal").await;
@@ -617,8 +634,9 @@ async fn cancelling_accepted_work_while_checkout_is_stalled_stops_the_next_chunk
     use std::time::Duration;
 
     let dir = tempfile::tempdir().expect("dir");
+    let mob = fixture_mob();
     let destination = tempfile::tempdir().expect("workspace");
-    let runtime = launch(dir.path()).await;
+    let runtime = launch(dir.path(), &mob).await;
     let initiator = seat(&runtime, "personal").await;
     let holder = seat(&runtime, "finance").await;
     let host = runtime.file_host().expect("host");
@@ -648,7 +666,13 @@ async fn cancelling_accepted_work_while_checkout_is_stalled_stops_the_next_chunk
     let key = |s: &str| WorkAdmissionKey::new(s).expect("key");
     let offered = personal
         .offer_order(
-            assignment(std::slice::from_ref(&revision), initiator, true, false),
+            assignment(
+                &mob,
+                std::slice::from_ref(&revision),
+                initiator,
+                true,
+                false,
+            ),
             key("slow-offer"),
         )
         .await

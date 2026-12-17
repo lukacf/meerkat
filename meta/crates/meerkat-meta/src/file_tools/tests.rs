@@ -206,10 +206,11 @@ async fn a_missing_context_or_backend_never_establishes_a_caller() {
 }
 
 async fn persistent_runtime(dir: &std::path::Path) -> MobRuntime {
-    let definition = MobDefinition::from_toml(
+    // Local comms participants share the process namespace across tests.
+    let definition = MobDefinition::from_toml(&format!(
         r#"
         [mob]
-        id = "files-tools"
+        id = "files-tools-{}"
         [profiles.worker]
         model = "gpt-5.5"
         [profiles.worker.tools]
@@ -221,7 +222,8 @@ async fn persistent_runtime(dir: &std::path::Path) -> MobRuntime {
         [profiles.other.tools]
         comms = true
     "#,
-    )
+        uuid::Uuid::new_v4()
+    ))
     .expect("definition");
     let (storage, provenance) =
         crate::mob_composition_manifest::persistent_mob_storage(dir.join("mob.sqlite3"))
@@ -316,7 +318,7 @@ async fn current_session_and_wiring_govern_share_read_and_revoke() {
             .get()
             .is_some()
     );
-    let tools = tools();
+    let tools = FileTools::new(handle.mob_id().clone()).expect("member bundle");
     tools.bind(&runtime);
     let list = dispatch(&tools, Some(&owner), "file_list", &json!({}), false).await;
     assert_eq!(list["files"], json!([]));
@@ -506,7 +508,7 @@ async fn workspace_registration_and_source_return_require_separate_authorization
     let handle = runtime.handle();
     let owner = seat(&runtime, "author", "worker").await;
     let analyst = seat(&runtime, "analyst", "worker").await;
-    let tools = tools();
+    let tools = FileTools::new(handle.mob_id().clone()).expect("member bundle");
     tools.bind(&runtime);
     let list = dispatch(&tools, Some(&owner), "file_list", &json!({}), false).await;
     let principal = serde_json::from_value(list["caller"].clone()).expect("principal");
@@ -628,7 +630,7 @@ async fn exercise_order(derive: bool) {
     let sender = seat(&runtime, "sender", "worker").await;
     let worker = seat(&runtime, "reader", "worker").await;
     let host = runtime.file_host().expect("host");
-    let tools = tools();
+    let tools = FileTools::new(handle.mob_id().clone()).expect("member bundle");
     tools.bind(&runtime);
     let backend = host.file_tools.get().expect("installed");
     let (principal, initiator) = host.for_session(&handle, &sender).await.expect("caller");

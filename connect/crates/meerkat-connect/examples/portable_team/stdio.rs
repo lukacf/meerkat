@@ -66,8 +66,7 @@ fn exchange(
     if let Some(reads) = interactive {
         return operator::run(
             &entry,
-            &reads.available,
-            &reads.missing,
+            &reads,
             &mut input,
             send,
             |row, action| {
@@ -114,6 +113,13 @@ pub(super) async fn serve(
     inputs: &reload::Inputs<'_>,
     accounts: Option<&Accounts<'_>>,
 ) -> super::Result<Option<reload::Change>> {
+    if let Some(review) = &interactive
+        && !review
+            .flows
+            .matches_definition(runtime.mob_handle().definition())
+    {
+        return Err("Meta workflows differ from the reviewed team".into());
+    }
     let live = runtime
         .identity_first_context()
         .ok_or("missing Meta identity context")?;

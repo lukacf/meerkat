@@ -12,8 +12,9 @@ assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
 const blueprint = new URL('../../../../../meta/installer/examples/capability-requirements/blueprint.json', import.meta.url);
 const browser = await chromium.launch({ executablePath: process.env.CHROME_EXECUTABLE || undefined });
 try {
-  for (const variant of ['mixed', 'optional', 'startup']) {
-    const draft = JSON.parse(await readFile(blueprint, 'utf8'));
+  for (const variant of ['mixed', 'optional', 'startup', 'briefing']) {
+    const source = variant === 'briefing' ? new URL('team-of-two/briefing.json', blueprint) : blueprint;
+    const draft = JSON.parse(await readFile(source, 'utf8'));
     const reads = draft.requirements['researcher:main'];
     if (variant === 'optional') reads.needs = [];
     if (variant === 'startup') reads.may_request = [];
@@ -31,7 +32,12 @@ try {
     const handoff = page.getByLabel('Portable team definition');
     const text = await handoff.innerText();
     assert.equal(text.includes('Configure every startup read'), variant !== 'optional');
-    assert.equal(text.includes('/prepare-read NEW_FILE'), variant !== 'startup');
+    assert.equal(text.includes('/prepare-read NEW_FILE'), variant === 'mixed' || variant === 'optional');
+    assert.equal(text.includes('Workflow data sharing'), variant === 'briefing');
+    if (variant === 'briefing') {
+      assert.ok(text.includes('research:main shares the full output of step research with editor:main.'));
+      assert.ok(text.includes('editor:main receives all run inputs.'));
+    }
     const pending = page.waitForEvent('download');
     await handoff.getByText('Save team JSON', { exact: true }).click();
     const file = join(output, variant + '.json');

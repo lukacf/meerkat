@@ -55,8 +55,11 @@ struct Options {
     #[arg(long, conflicts_with = "state_dir")]
     check: bool,
     /// Guide a trusted operator through creating one missing optional read in a new file.
-    #[arg(long, requires = "check", value_name = "NEW_FILE")]
+    #[arg(long, requires = "check", conflicts_with_all = ["state_dir", "interactive"], value_name = "NEW_FILE")]
     draft_read: Option<PathBuf>,
+    /// Prepare the required local excerpts in a new file without starting the team.
+    #[arg(long, requires = "check", conflicts_with_all = ["state_dir", "interactive", "destination", "add_reads", "draft_read"], value_name = "NEW_FILE")]
+    draft_startup: Option<PathBuf>,
     /// Offer local operator commands instead of raw Meta JSON-RPC.
     #[arg(long, conflicts_with = "check")]
     interactive: bool,
@@ -154,13 +157,19 @@ async fn run_team(
         .map_err(|_| "additional reads differ from the reviewed SHA-256")?;
     if options.check {
         let team = PortableTeam::parse(project, &bytes)?;
-        let destination_digest = destination.as_deref().map(ContentDigest::of_bytes);
+        let startup_draft = options
+            .draft_startup
+            .as_ref()
+            .map(|_| draft::startup(&team, &mut std::io::stdin().lock()))
+            .transpose()?;
+        let destination = startup_draft.as_ref().or(destination.as_ref());
+        let destination_digest = destination.map(|bytes| ContentDigest::of_bytes(bytes));
         let mut digests = additions
             .iter()
             .map(|bytes| ContentDigest::of_bytes(bytes))
             .collect::<Vec<_>>();
         let catalog = |team, additions: &[Vec<u8>]| {
-            catalog_with_additions(team, destination.as_deref(), additions)
+            catalog_with_additions(team, destination.map(Vec::as_slice), additions)
         };
         let mut records = catalog(&team, &additions)?;
         // Only offer scopes that the host would report as unconfigured. Validate
@@ -202,6 +211,7 @@ async fn run_team(
                 "tool": name,
             }));
         }
+        let workflows = operator::Workflows::from_team(&team)?.report();
         let prepared = team.prepare_meta(Some(reads))?;
         let report = serde_json::json!({
             "project": project,
@@ -217,6 +227,7 @@ async fn run_team(
             })).collect::<Vec<_>>(),
             "entrypoint": prepared.entrypoint.as_str(),
             "startup_reads": startup,
+            "workflows": workflows,
             "optional_reads": prepared.optional_reads.iter().map(operator::report).collect::<Vec<_>>(),
         });
         let report = serde_json::to_string_pretty(&report)?;
@@ -226,6 +237,11 @@ async fn run_team(
                 additions.last().ok_or("missing draft")?,
                 &mut std::io::stdin().lock(),
             )?;
+        }
+        if let (Some(path), Some(bytes)) =
+            (options.draft_startup.as_deref(), startup_draft.as_deref())
+        {
+            draft::save_startup(path, bytes, &mut std::io::stdin().lock())?;
         }
         println!("{report}");
         return Ok(None);
@@ -297,14 +313,20 @@ async fn serve(
         unconfigured_reads,
         hosted_suggestions,
     } = team;
-    let runtime = Box::pin(builder.build()).await?;
-    let review = interactive.then(|| {
-        Arc::new(operator::Review {
+    let review = if interactive {
+        Some(Arc::new(operator::Review {
             available: optional_reads,
             missing: unconfigured_reads,
             suggestions: hosted_suggestions,
-        })
-    });
+            flows: operator::Workflows::from_team(&PortableTeam::parse(
+                &inputs.options.project,
+                inputs.team,
+            )?)?,
+        }))
+    } else {
+        None
+    };
+    let runtime = Box::pin(builder.build()).await?;
     let result = loop {
         let change = match Box::pin(stdio::serve(
             &runtime,
@@ -401,6 +423,41 @@ mod tests {
             reviewed.snapshots().clone(),
             swapped.snapshots().clone(),
         )
+    }
+
+    #[test]
+    fn startup_excerpt_authoring_is_an_offline_new_destination_only() {
+        let parse = |draft: &str, extra: &[&str]| {
+            Options::try_parse_from(
+                [
+                    "portable_team",
+                    "--project",
+                    "desk",
+                    "--team",
+                    "team.json",
+                    "--approved-sha256",
+                    "digest",
+                    draft,
+                    "new.json",
+                ]
+                .into_iter()
+                .chain(extra.iter().copied()),
+            )
+        };
+        for draft in ["--draft-startup", "--draft-read"] {
+            assert!(parse(draft, &["--check"]).is_ok());
+            assert!(parse(draft, &["--state-dir", "state"]).is_err());
+            assert!(parse(draft, &["--interactive", "--state-dir", "state"]).is_err());
+            assert!(parse(draft, &[]).is_err());
+        }
+        for flag in [
+            "--add-reads",
+            "--destination",
+            "--draft-read",
+            "--snapshots",
+        ] {
+            assert!(parse("--draft-startup", &["--check", flag, "other.json"]).is_err());
+        }
     }
 
     #[test]
@@ -641,6 +698,7 @@ mod tests {
                 state_dir: Some(state.clone()),
                 check: false,
                 draft_read: None,
+                draft_startup: None,
                 interactive: false,
             };
             assert!(run(options).await.unwrap_err().to_string().contains(reason));
@@ -667,6 +725,7 @@ mod tests {
             state_dir: Some(state.clone()),
             check: false,
             draft_read: None,
+            draft_startup: None,
             interactive: false,
         };
         assert!(

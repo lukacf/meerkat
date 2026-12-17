@@ -5,6 +5,9 @@
 #[path = "portable_http/preparation.rs"]
 mod preparation;
 
+#[path = "portable_http/flow.rs"]
+mod flow;
+
 #[path = "portable_http/local.rs"]
 mod local;
 

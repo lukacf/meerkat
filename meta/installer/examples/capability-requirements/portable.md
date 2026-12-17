@@ -41,6 +41,28 @@ member can ask its operator for access in conversation. The operator
 grants the specific tool through Meta. Core checks live grants after
 restart and on every call. The destination still checks the data binding.
 
+## Share a result between two members
+
+Try the [launch desk Blueprint](team-of-two/briefing.json). The researcher
+reads a channel. The editor reads a release calendar and compares its dates
+with the researcher's summary. The two members have different service tools.
+
+When a saved Guide design is waiting for service setup, select **Review
+tools and exports**, then **Review team JSON** beside **Save tool plan**.
+You can also find both under manual exports. In Advanced,
+use **Prepare the destination host**. Check **Workflow data sharing** and
+open each step's instructions before saving. Each step receives all inputs
+from the person starting the workflow. A dependency passes the previous
+step's full output to the next member, even if that member cannot query the
+original service. A summary can repeat private data. Review these transfers
+separately from service access and peer connections.
+
+Each step names one fixed member. Use plain prompts without double braces.
+Forge adds the inputs and dependency outputs to the native workflow.
+Saving the file starts no work and creates no schedule.
+[Run the briefing](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#run-a-two-member-briefing)
+on a host that supports portable workflows. Older hosts reject these files.
+
 ## What the file contains
 
 Version 1 has six fields.
@@ -48,7 +70,7 @@ Version 1 has six fields.
 | Field | Meaning |
 | --- | --- |
 | `schema_version` | Integer `1` |
-| `definition_toml` | Native Meta definition with project ID, inline instructions, provider, model and a read-only profile for each initial member |
+| `definition_toml` | Native Meta definition with project ID, inline instructions, provider, model and a read-only profile for each initial member and any declared workflows |
 | `roster` | Fixed `DurableAgentSpec` rows with exact identities, profiles, display names and labels |
 | `edges` | Resolved peer pairs with endpoints `a` and `b` |
 | `entrypoint` | Initial member identity, here `researcher:main` |
@@ -70,7 +92,7 @@ provider and model. Version 1 supports local Mac and Linux plans with the
 default model authentication mode and read-only service operations.
 
 The exporter refuses cloud targets, setup helpers, profile-only classes,
-managed model bindings, flows, MCP connections, knowledge services, workspace
+managed model bindings, MCP connections, knowledge services, workspace
 tools, notes, built-ins, shell access, WorkGraph, schedules and native tool
 bundles. It handles Blueprint data only. Application callbacks, credentials,
 operator decisions and live runtime state stay outside the file. Existing

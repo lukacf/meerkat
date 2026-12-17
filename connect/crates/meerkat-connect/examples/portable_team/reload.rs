@@ -186,14 +186,13 @@ mod tests {
 
     fn review() -> operator::Review {
         operator::Review {
-            available: vec![],
-            suggestions: Default::default(),
             missing: vec![UnconfiguredRead {
                 identity: Id::new("research:main").unwrap(),
                 operation: Id::new("documents.read").unwrap(),
                 resource: Id::new("minutes").unwrap(),
                 purpose: Id::new("review").unwrap(),
             }],
+            ..Default::default()
         }
     }
 

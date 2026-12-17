@@ -357,6 +357,21 @@ that member's build.
 
 #### Use the operator's destination files in a Rust host
 
+For a workflow, call `team.workflows()?` before handing the team to Meta.
+Each [reviewed workflow](src/portable/workflow.rs) exposes its fixed steps,
+members and transfers. Compare `matches_definition` against the runtime's
+current definition before launching. Pass `request(params)` as the parameters
+of one `meta/run_flow` call. This binds each role to its exact roster member.
+All steps receive the activation object. Each declared dependency shares
+its entire output, including any information a member copied from a read.
+
+Use `admitted` on Meta's result to obtain the run ID. An unverified reply
+requires checking the native ledger before retrying. Pass that ID and the
+`meta/flow_status` result to `status` to check the recorded workflow, role
+targets and native state. See the [two-member run](tests/portable_http/flow.rs)
+or [try it locally](examples/portable_team/README.md#run-a-two-member-briefing).
+The host needs no Forge process or independent workflow scheduler.
+
 With `meta-host`, the same library reads the [base destination](examples/portable_team/launch-brief.history.json)
 and [additional reads](examples/portable_team/launch-brief.decision.json)
 used by the operator. The host supplies the approved bytes and a check

@@ -1,11 +1,16 @@
 //! Local presentation only. The operator selects a reviewed scope, Meta
 //! supplies the current gate and grant IDs, and Core adjudicates every use.
 
-use super::{http::AccountAction, stdio::read_line};
+use super::{PortableTeam, http::AccountAction, stdio::read_line};
 use meerkat_connect::embedded::UnconfiguredRead;
 pub(super) use meerkat_connect::portable::host::ReviewedRead as Read;
+use meerkat_connect::portable::workflow::ReviewedWorkflow;
+use meerkat_mob::{MobDefinition, MobRunStatus, RunId};
 use meerkat_mobkit::identity_first::TurnTicket;
+#[cfg(test)]
+use meerkat_mobkit::member_comms_id::roster_member_id_for_identity;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
 fn target(row: &Read) -> Value {
@@ -71,6 +76,108 @@ pub(super) fn confirmed(input: &mut impl BufRead, expected: &str) -> io::Result<
 
 struct Client<F>(F);
 
+// Only the approved definition supplies names. Compare Core's exact run
+// configuration both when opening the operator and when reading a receipt.
+#[derive(Default)]
+pub(super) struct Workflows {
+    project: String,
+    reviewed: BTreeMap<String, ReviewedWorkflow>,
+}
+
+impl Workflows {
+    pub(super) fn from_team(team: &PortableTeam) -> super::Result<Self> {
+        Ok(Self {
+            project: team.definition.id.as_str().to_owned(),
+            reviewed: team.workflows()?,
+        })
+    }
+
+    pub(super) fn matches_definition(&self, definition: &MobDefinition) -> bool {
+        self.project == definition.id.as_str()
+            && self.reviewed.len() == definition.flows.len()
+            && self
+                .reviewed
+                .values()
+                .all(|flow| flow.matches_definition(definition))
+    }
+
+    pub(super) fn report(&self) -> Value {
+        let mut report = json!({});
+        for (name, flow) in &self.reviewed {
+            report[name] = json!({
+                "definition_digest": flow.definition_digest(),
+                "all_steps_receive_parameters": true,
+                "steps": flow.steps(),
+            });
+        }
+        report
+    }
+
+    fn request<'a>(&self, args: &'a str) -> Option<(&'a str, Value)> {
+        let (name, input) = args.split_once(char::is_whitespace).unwrap_or((args, "{}"));
+        let flow = self.reviewed.get(name)?;
+        if input.len() > 16 * 1024 {
+            return None;
+        }
+        Some((name, flow.request_from_json(input).ok()?))
+    }
+
+    fn admitted(&self, name: &str, reply: &Value) -> Option<RunId> {
+        self.reviewed.get(name)?.admitted(reply)
+    }
+
+    fn summary(&self, id: &RunId, run: &Value, step: Option<&str>) -> Option<String> {
+        let name = run["flow_id"].as_str()?;
+        let flow = self.reviewed.get(name)?;
+        let status = flow.status(id, run)?;
+        let summary = format!("Workflow {name} run {id}   {}", run["status"].as_str()?);
+        let declared = |key: &str| flow.steps().iter().any(|row| row.step == key);
+        if let Some(step) = step
+            && !declared(step)
+        {
+            return Some(format!("{summary}\nChoose an exact step ID from /flows."));
+        }
+        if status != MobRunStatus::Completed {
+            return Some(summary);
+        }
+        let outputs = &run["root_step_outputs"];
+        let (label, output) = match step {
+            Some(step) => match outputs.get(step) {
+                Some(value) => (format!("Step {step} output"), value),
+                None => return Some(format!("{summary}\nNo output recorded for step {step}.")),
+            },
+            None => {
+                let Some(rows) = outputs.as_object() else {
+                    return Some(summary);
+                };
+                if rows.keys().any(|key| !declared(key)) {
+                    return None;
+                }
+                ("Step outputs".to_owned(), outputs)
+            }
+        };
+        // Select first so a long earlier result cannot hide a later one.
+        // Model output stays on a single quoted line. Never feed it to stdin.
+        let output = output.to_string();
+        let mut shown = String::from("\"");
+        let truncated = output.chars().any(|ch| {
+            let escaped = ch.escape_debug();
+            if shown.len() + escaped.clone().map(char::len_utf8).sum::<usize>() + 1 > 4096 {
+                return true;
+            }
+            shown.extend(escaped);
+            false
+        });
+        shown.push('"');
+        let suffix = match (truncated, step) {
+            (true, None) => " (truncated) Use /status RUN_ID STEP_ID for one step.",
+            (true, Some(_)) => " (truncated)",
+            _ => "",
+        };
+        Some(format!("{summary}\n{label}   {shown}{suffix}"))
+    }
+}
+
 // Presentation only. Match the complete line against the current host view,
 // never decode destinations or commands from the model's text.
 fn suggested_row(reads: &[Read], member: &str, turn: &Value) -> Option<usize> {
@@ -96,6 +203,36 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
             )));
         }
         Ok(response["result"].take())
+    }
+
+    fn start_flow(&self, flows: &Workflows, name: &str, request: Value) {
+        let response = self.call("meta/run_flow", request);
+        match response.ok().and_then(|value| flows.admitted(name, &value)) {
+            Some(id) => println!("Workflow {name} started. Check /status {id}"),
+            None => println!(
+                "Workflow start unconfirmed. Inspect Meta's run ledger before submitting again."
+            ),
+        }
+    }
+
+    fn flow_status(&self, flows: &Workflows, args: &str) {
+        let mut words = args.split_whitespace();
+        let id = words.next().and_then(|word| word.parse::<RunId>().ok());
+        let step = words.next();
+        let (Some(id), None) = (id, words.next()) else {
+            println!("Use /status RUN_ID [STEP_ID] with the run ID from Meta.");
+            return;
+        };
+        if !flows.reviewed.is_empty()
+            && let Ok(run) = self.call("meta/flow_status", json!({"run_id":id}))
+            && let Some(summary) = flows.summary(&id, &run, step)
+        {
+            println!("{summary}");
+        } else {
+            println!(
+                "Could not verify this run against the reviewed team. Check Meta's run ledger."
+            );
+        }
     }
 
     fn chat(&self, member: &str, text: &str, reads: &[Read]) -> io::Result<()> {
@@ -314,20 +451,22 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
 
 const HELP: &str = "Write a message to the entrypoint or use /ask MEMBER MESSAGE.
 Commands   /members   /wait MEMBER TICKET   /reads   /grant NUMBER   /revoke NUMBER   /help   /quit
+Workflows   /flows   /run FLOW_ID [JSON_OBJECT]   /status RUN_ID [STEP_ID]
 Missing reads   /prepare-read NEW_FILE   /add-read SHA256 FILE
 HTTP reads   /account NUMBER   /login NUMBER   /logout NUMBER   /respawn NUMBER";
 
+#[derive(Default)]
 pub(super) struct Review {
+    pub flows: Workflows,
     pub available: Vec<Read>,
     pub missing: Vec<UnconfiguredRead>,
     pub suggestions: meerkat_connect::hosted_read::HostedSuggestions,
 }
 
-// A bad early answer can leave pasted routing details or account IDs
-// queued on stdin. Discard them before returning to the chat parser.
-fn resume_after_draft(input: &mut impl BufRead) -> io::Result<bool> {
+// Discard the tail of pasted parameters or routing details before chat resumes.
+fn resume_after_rejection(input: &mut impl BufRead, reason: &str) -> io::Result<bool> {
     loop {
-        print!("Draft stopped. Input is discarded until /resume-chat or /quit > ");
+        print!("{reason} Input is discarded until /resume-chat or /quit > ");
         io::stdout().flush()?;
         match read_line(input)?.as_deref() {
             Some("/resume-chat\n" | "/resume-chat\r\n") => return Ok(true),
@@ -339,13 +478,14 @@ fn resume_after_draft(input: &mut impl BufRead) -> io::Result<bool> {
 
 pub(super) fn run<B: BufRead>(
     entry: &str,
-    reads: &[Read],
-    missing: &[UnconfiguredRead],
+    review: &Review,
     input: &mut B,
     send: impl Fn(String) -> io::Result<String>,
     account: impl Fn(&Read, AccountAction) -> io::Result<()>,
     update: impl Fn(&str, &str, &mut B) -> super::Result<Option<super::reload::Change>>,
 ) -> io::Result<Option<super::reload::Change>> {
+    let reads = &review.available;
+    let missing = &review.missing;
     let client = Client(send);
     println!("Team ready. Entrypoint {entry}.\n{HELP}");
     loop {
@@ -359,10 +499,48 @@ pub(super) fn run<B: BufRead>(
             return Ok(None);
         }
         let line = line.trim();
-        let (command, args) = line.split_once(' ').unwrap_or((line, ""));
+        let (command, args) = match line.split_once(char::is_whitespace) {
+            Some(("/run", args)) => ("/run", args),
+            _ => line.split_once(' ').unwrap_or((line, "")),
+        };
         match command {
             "" => (),
             "/quit" => return Ok(None),
+            "/flows" => {
+                if review.flows.reviewed.is_empty() {
+                    println!("This team has no workflows.");
+                } else {
+                    for (id, flow) in &review.flows.reviewed {
+                        println!("Workflow {id}");
+                        for step in flow.steps() {
+                            println!("  {}   {}", step.step, step.member);
+                            if !step.receives_outputs_from.is_empty() {
+                                println!(
+                                    "    Receives full output from {}",
+                                    step.receives_outputs_from.join(", ")
+                                );
+                            }
+                        }
+                    }
+                    println!(
+                        "Each /run starts a new run. All steps receive the parameters. Keep secrets out."
+                    );
+                }
+            }
+            "/run" => match review.flows.request(args.trim()) {
+                Some((name, request)) => client.start_flow(&review.flows, name, request),
+                None => {
+                    println!(
+                        "Choose an ID from /flows. Use /run FLOW_ID with an optional single-line JSON object up to 16 KiB."
+                    );
+                    if (args.contains(['{', '[']) || args.split_whitespace().nth(1).is_some())
+                        && !resume_after_rejection(input, "Workflow input rejected.")?
+                    {
+                        return Ok(None);
+                    }
+                }
+            },
+            "/status" => client.flow_status(&review.flows, args.trim()),
             "/members" => {
                 for member in client.members()? {
                     println!("{member:?}");
@@ -373,7 +551,9 @@ pub(super) fn run<B: BufRead>(
                 Ok(None) => (),
                 Err(error) => {
                     println!("Addition declined. {:?}", error.to_string());
-                    if command == "/prepare-read" && !resume_after_draft(input)? {
+                    if command == "/prepare-read"
+                        && !resume_after_rejection(input, "Draft stopped.")?
+                    {
                         return Ok(None);
                     }
                 }
@@ -532,6 +712,235 @@ mod tests {
 }
 
 #[cfg(test)]
+mod workflow_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn team() -> PortableTeam {
+        PortableTeam::parse(
+            "launch-desk",
+            include_bytes!("../../tests/fixtures/portable/briefing.json"),
+        )
+        .unwrap()
+    }
+
+    fn reviewed() -> Workflows {
+        Workflows::from_team(&team()).unwrap()
+    }
+
+    fn public_targets() -> Value {
+        json!({"research":["research:main"],"editor":["editor:main"]})
+    }
+
+    fn roster_targets() -> Value {
+        json!({"research":[roster_member_id_for_identity("research:main")],
+            "editor":[roster_member_id_for_identity("editor:main")]})
+    }
+
+    #[test]
+    fn workflow_roles_require_exactly_one_reviewed_member_and_the_original_definition() {
+        let mut team = team();
+        let flows = Workflows::from_team(&team).unwrap();
+        assert!(flows.matches_definition(&team.definition));
+        team.definition
+            .flows
+            .values_mut()
+            .next()
+            .unwrap()
+            .description = Some("changed".into());
+        assert!(!flows.matches_definition(&team.definition));
+        let member = team.roster.pop().unwrap();
+        assert!(Workflows::from_team(&team).is_err());
+        team.roster.push(member.clone());
+        team.roster.push(member);
+        assert!(Workflows::from_team(&team).is_err());
+    }
+
+    #[test]
+    fn admission_requires_the_exact_public_binding_echo() {
+        let flows = reviewed();
+        let id = RunId::new();
+        let mut reply = json!({"run_id":id});
+        assert!(flows.admitted("briefing", &reply).is_none());
+        reply["role_targets"] = public_targets();
+        assert_eq!(flows.admitted("briefing", &reply).as_ref(), Some(&id));
+        reply["role_targets"]["research"] = json!(["research:main", "guest:main"]);
+        assert!(flows.admitted("briefing", &reply).is_none());
+        reply["role_targets"]["research"] = json!(["guest:main"]);
+        assert!(flows.admitted("briefing", &reply).is_none());
+    }
+
+    #[test]
+    fn only_reviewed_workflows_with_bounded_object_inputs_can_start() {
+        let flows = reviewed();
+        assert_eq!(
+            flows.request("briefing").unwrap().1,
+            json!({"flow_id":"briefing","params":{},"role_targets":public_targets()})
+        );
+        for input in [
+            "",
+            "other {}",
+            "briefing []",
+            "briefing null",
+            "briefing {",
+            "briefing {} {}",
+            r#"briefing {"a":1,"a":2}"#,
+            r#"briefing {"topic":[{"a":1,"\u0061":2}]}"#,
+        ] {
+            assert!(flows.request(input).is_none());
+        }
+        let sized = |bytes: usize| format!("briefing {{\"x\":\"{}\"}}", "a".repeat(bytes - 8));
+        assert!(flows.request(&sized(16384)).is_some());
+        assert!(flows.request(&sized(16385)).is_none());
+    }
+
+    #[test]
+    fn status_must_match_the_exact_run_and_reviewed_configuration() {
+        let flows = reviewed();
+        let id = RunId::new();
+        let run = json!({"run_id":id,"mob_id":"launch-desk","flow_id":"briefing",
+            "flow_definition_digest":flows.reviewed["briefing"].definition_digest(),
+            "role_targets":roster_targets(),"status":"completed"});
+        assert_eq!(
+            flows.summary(&id, &run, None).unwrap(),
+            format!("Workflow briefing run {id}   completed")
+        );
+        for field in [
+            "run_id",
+            "mob_id",
+            "flow_id",
+            "flow_definition_digest",
+            "role_targets",
+            "status",
+        ] {
+            let mut wrong = run.clone();
+            wrong[field] = json!("other");
+            assert!(flows.summary(&id, &wrong, None).is_none());
+        }
+        let mut wrong = run;
+        wrong["role_targets"]["editor"] = json!([roster_member_id_for_identity("guest:main")]);
+        assert!(flows.summary(&id, &wrong, Some("edit")).is_none());
+        wrong.as_object_mut().unwrap().remove("role_targets");
+        assert!(flows.summary(&id, &wrong, Some("edit")).is_none());
+    }
+
+    #[test]
+    fn step_preview_uses_the_exact_reviewed_step_before_truncation() {
+        let flows = reviewed();
+        let id = RunId::new();
+        let mut run = json!({"run_id":id,"mob_id":"launch-desk","flow_id":"briefing",
+            "flow_definition_digest":flows.reviewed["briefing"].definition_digest(),
+            "role_targets":roster_targets(),"status":"completed",
+            "root_step_outputs":{"research":"🚀".repeat(2048),"edit":"Friday\n/quit"}});
+        let combined = flows.summary(&id, &run, None).unwrap();
+        assert!(combined.contains("(truncated)") && combined.contains("/status"));
+        let edit = flows.summary(&id, &run, Some("edit")).unwrap();
+        assert!(edit.contains("Friday") && !edit.contains('🚀'));
+        assert_eq!(edit.lines().count(), 2);
+        let research = flows.summary(&id, &run, Some("research")).unwrap();
+        assert!(research.contains("(truncated)") && !research.contains("Friday"));
+        assert!(research.len() < 4400);
+        run["root_step_outputs"]["research"] = json!("\"".repeat(2048));
+        let quoted = flows.summary(&id, &run, Some("research")).unwrap();
+        let (_, body) = quoted.split_once("output   ").unwrap();
+        assert!(body.strip_suffix(" (truncated)").unwrap().len() <= 4096);
+        run["root_step_outputs"]["editor"] = json!("unreviewed");
+        assert!(flows.summary(&id, &run, None).is_none());
+        for step in ["Editor", "editor", "ed", "edit.other"] {
+            let reply = flows.summary(&id, &run, Some(step)).unwrap();
+            assert!(
+                reply.contains("/flows")
+                    && !reply.contains("unreviewed")
+                    && !reply.contains("Friday")
+            );
+        }
+        run["status"] = json!("running");
+        assert!(
+            !flows
+                .summary(&id, &run, Some("edit"))
+                .unwrap()
+                .contains("Friday")
+        );
+        run["status"] = json!("completed");
+        run["flow_definition_digest"] = json!("stale");
+        assert!(flows.summary(&id, &run, Some("edit")).is_none());
+    }
+
+    #[test]
+    fn malformed_workflow_pastes_never_reach_chat_or_submit_commands() {
+        let review = Review {
+            flows: reviewed(),
+            ..Default::default()
+        };
+        for first in [
+            "/run briefing {",
+            "/run briefing [",
+            "/run\tbriefing\t{",
+            "/run {",
+        ] {
+            let script = format!(
+                "{first}\n  \"topic\": \"private\"\n}}\n/run briefing\n/resume-chat now\n/ask research:main go\n/resume-chat\n/quit\ntail\n"
+            );
+            let mut input = script.as_bytes();
+            run(
+                "research:main",
+                &review,
+                &mut input,
+                |_| panic!("unexpected RPC"),
+                |_, _| panic!("unexpected account command"),
+                |_, _, _| panic!("unexpected addition"),
+            )
+            .unwrap();
+            assert_eq!(input, b"tail\n");
+        }
+    }
+
+    #[test]
+    fn an_uncertain_start_and_a_status_read_never_submit_again() {
+        let id = RunId::new();
+        let review = Review {
+            flows: reviewed(),
+            ..Default::default()
+        };
+        let script = format!(
+            "/flows\n/run absent\n/run briefing {{\"role_targets\": [1]}}\n/status bad\n/status {id} edit extra\n/status {id} edit\n/run briefing"
+        );
+        let calls = RefCell::new(Vec::new());
+        run(
+            "research:main",
+            &review,
+            &mut script.as_bytes(),
+            |line| {
+                let request: Value = serde_json::from_str(&line)?;
+                calls
+                    .borrow_mut()
+                    .push((request["method"].clone(), request["params"].clone()));
+                if request["method"] == "meta/run_flow" {
+                    return Err(io::Error::other("reply lost"));
+                }
+                Ok(json!({"id":1,"result":{"run_id":id,"mob_id":"launch-desk","flow_id":"briefing",
+                "flow_definition_digest":review.flows.reviewed["briefing"].definition_digest(),
+                "role_targets":roster_targets(),"status":"completed",
+                "root_step_outputs":{"edit":"/run briefing\n/quit"}}}).to_string())
+            },
+            |_, _| panic!("unexpected account command"),
+            |_, _, _| panic!("unexpected addition"),
+        )
+        .unwrap();
+        assert_eq!(
+            calls.into_inner(),
+            [
+                (
+                    json!("meta/run_flow"),
+                    json!({"flow_id":"briefing","params":{"role_targets":[1]},"role_targets":public_targets()})
+                ),
+                (json!("meta/flow_status"), json!({"run_id":id})),
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
 mod turn_tests {
     use super::*;
     use std::cell::RefCell;
@@ -579,8 +988,7 @@ mod turn_tests {
         let calls = RefCell::new(vec![]);
         run(
             MEMBER,
-            &[read],
-            &[],
+            &Review { available: vec![read], ..Default::default() },
             &mut "Check\n/quit\n".as_bytes(),
             |line| {
                 let request: Value = serde_json::from_str(&line)?;
@@ -604,10 +1012,10 @@ mod turn_tests {
         let mut input =
             b"account\n/ask guest pasted\n/grant 1\n/resume-chat now\n/resume-chat\r\nnext\n"
                 .as_slice();
-        assert!(resume_after_draft(&mut input).unwrap());
+        assert!(resume_after_rejection(&mut input, "Draft stopped.").unwrap());
         assert_eq!(input, b"next\n");
         for stop in ["/quit\n", "/resume-chat", "account\n", ""] {
-            assert!(!resume_after_draft(&mut stop.as_bytes()).unwrap());
+            assert!(!resume_after_rejection(&mut stop.as_bytes(), "Draft stopped.").unwrap());
         }
     }
 
@@ -623,8 +1031,10 @@ mod turn_tests {
         ].into_iter());
         run(
             MEMBER,
-            &[super::tests::reviewed_read()],
-            &[],
+            &Review {
+                available: vec![super::tests::reviewed_read()],
+                ..Default::default()
+            },
             &mut transcript,
             |line| {
                 let request: Value = serde_json::from_str(&line)?;
@@ -701,8 +1111,10 @@ mod http_tests {
         let expected = RefCell::new(replies.into_iter());
         let result = run(
             MEMBER,
-            &[http()],
-            &[],
+            &Review {
+                available: vec![http()],
+                ..Default::default()
+            },
             &mut text.as_bytes(),
             |line| {
                 let request: Value = serde_json::from_str(&line)?;
@@ -733,8 +1145,10 @@ mod http_tests {
                 .as_bytes();
         run(
             MEMBER,
-            &[reviewed_read(), http()],
-            &[],
+            &Review {
+                available: vec![reviewed_read(), http()],
+                ..Default::default()
+            },
             &mut input,
             |_| panic!("unexpected RPC"),
             |row, login| {

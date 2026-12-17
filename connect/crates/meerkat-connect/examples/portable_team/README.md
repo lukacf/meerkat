@@ -49,6 +49,79 @@ team. It places a native grant gate on that member. Keep the JSON data
 limited to the record that member may see. No record may contain an
 account secret or a full service export.
 
+## Run a two-member briefing
+
+Use the [launch desk Blueprint](../../../../../meta/installer/examples/capability-requirements/team-of-two/briefing.json)
+to compare a channel discussion against a release calendar. Each member
+gets one tool. The researcher sends the entire result of the research step
+to the editor. That result can contain channel information. Both members
+receive the inputs you supply at launch. Review the prompts, handoff and
+[two local excerpts](paired.snapshots.json) before starting.
+
+From the workspace root, use the checked-in Forge export or substitute
+your own reviewed file and its SHA-256.
+
+```sh
+connect=connect/crates/meerkat-connect
+sample=$connect/examples/portable_team
+run_launch_desk() {
+  ./scripts/repo-cargo run --locked -p meerkat-connect --no-default-features \
+    --features meta-host --example portable_team -- \
+    --project launch-desk --team "$connect/tests/fixtures/portable/briefing.json" \
+    --approved-sha256 92d36f6226506f200ebbed74eeb52d8dccf66c5ca3a8a164c2edc07ce8e0d050 \
+    "$@"
+}
+source_file=$sample/paired.snapshots.json
+run_launch_desk --check --destination "$source_file"
+```
+
+To try your own local copies, let the operator prepare a new file in a
+private directory. Skip this step to use the sample file.
+
+```sh
+source_file="$HOME/launch-desk-excerpts.json"
+run_launch_desk --check --draft-startup "$source_file"
+```
+
+For each required read, check the member and resource. Give it a unique
+tool name and one line of text that member may read. For example, name
+the editor's calendar tool `release_calendar` and the researcher's channel
+tool `launch_history`. A blank line cancels. Review every assignment and
+type the project slug to save. The file contains the excerpts in clear text.
+They are static copies. Keep credentials out and assume the model can
+see the entire excerpt. Saving starts no model or team. To check a saved
+file again, run `run_launch_desk --check --destination "$source_file"`.
+
+Check both startup reads and the steps in `workflows.briefing`. Set `destination_pin` to the reviewed
+`destination_sha256`. With the model provider configured, start the host.
+
+```sh
+run_launch_desk --destination "$source_file" --destination-sha256 "$destination_pin" \
+  --state-dir "$HOME/.local/state/launch-desk" --interactive
+```
+
+Enter these commands one at a time.
+
+```text
+/flows
+/run briefing {"topic":"seed-library"}
+```
+
+The operator submits one request to Meta with the exact reviewed member
+for each role. Supply a single-line JSON object up to 16 KiB, or omit it
+for an empty object. If the operator rejects pasted parameters, enter
+`/resume-chat` on a separate line to resume. On admission, the operator
+prints a run ID. Use `/status RUN_ID`
+to check progress and `/status RUN_ID edit` to see the editor's result.
+Results are quoted and limited to 4 KiB per request. Treat them as
+untrusted text. The two excerpts disagree about the opening day. Look
+for this conflict in the briefing.
+
+After `/quit`, start with the same files and state directory to inspect
+the run again. If the start response was lost, check the native run ledger
+before submitting again. A second `/run` starts a new run. This workflow
+does not schedule a future run or publish an announcement.
+
 ## Add a read after the team asks for it
 
 An operator can provide a missing optional read without giving the team
@@ -508,12 +581,27 @@ meta/installer/.venv/bin/python "$sample/forge_acceptance.py" /path/to/portable_
 ```
 
 The test starts Forge on loopback in a temporary home. Chromium opens
-three Launch brief drafts and saves the team JSON. The test checks the
+three Launch brief drafts and the two-member Launch desk workflow. The test checks the
 guidance and displayed digest for each download, shuts down Forge and
 passes the files to the compiled operator. It checks which teams need
-startup data, then runs the mixed team against a local model fixture.
+startup data, runs the briefing with a local model fixture and reopens the
+editor's result after restart. It also runs the mixed team.
 The member asks for an optional read. The operator configures it, grants
 it separately, reopens the conversation and revokes access.
+
+For the guided path, run the following with the same prerequisites.
+
+```sh
+meta/installer/.venv/bin/python "$sample/guided_download.py" /path/to/portable_team
+```
+
+A scripted architect answers a two-turn interview. Chromium accepts the
+design, reloads it from Forge, reviews the workflow and downloads it.
+After the server stops, the host collects two local excerpts. The test
+checks cancellation, file protection, both members' actual tool lists,
+the research handoff and the result after reopening the host. The
+timeline and animation services stay offline. Omit the executable path
+to test only the interview and download.
 
 ### Test busy turns and HTTP reads
 

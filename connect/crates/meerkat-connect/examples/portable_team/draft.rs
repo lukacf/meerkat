@@ -47,6 +47,40 @@ enum Source {
     Hosted(hosted_read::HostedReadPin),
 }
 
+pub(super) fn startup(team: &super::PortableTeam, input: &mut impl BufRead) -> Result<Vec<u8>> {
+    let project = team.definition.id.as_str();
+    let mut required = team
+        .plan
+        .requirements()?
+        .filter(|row| !row.operator_reviewed)
+        .peekable();
+    if required.peek().is_none() {
+        return Err("this team has no required startup reads".into());
+    }
+    eprintln!("Prepare local startup excerpts for {project}. A blank line cancels.");
+    eprintln!("Each member can read its assigned excerpt at startup without a separate grant.");
+    eprintln!("These are static copies. No live service is connected. Never enter credentials.");
+    let mut snapshots = Vec::new();
+    for scope in required {
+        let member = scope.member;
+        let operation = &scope.access.operation;
+        let resource = &scope.access.resource;
+        let purpose = scope.purpose;
+        eprintln!("{member} requires {operation} on {resource} for {purpose} at startup.");
+        let tool = ask(
+            input,
+            "Unique tool name (1 to 64 ASCII letters, digits, _ or -)",
+        )?;
+        let text = ask(input, "One line of local text this member may read")?;
+        snapshots.push(json!({
+            "member": member, "operation": operation, "resource": resource, "purpose": purpose,
+            "operator_reviewed": false, "tool": tool, "data": {"text": text},
+            "description": format!("Read the saved local excerpt for {operation} on {resource} for {purpose}. It does not refresh automatically."),
+        }));
+    }
+    document_bytes(&json!({"project": project, "snapshots": snapshots}))
+}
+
 pub(super) fn collect(
     project: &str,
     missing: &[UnconfiguredRead],
@@ -141,9 +175,47 @@ pub(super) fn collect(
         row["account"] = json!(ask(input, "Verified account subject ID only")?);
         json!({"project":project,"http_reads":[row]})
     };
-    let mut bytes = serde_json::to_vec_pretty(&document)?;
+    document_bytes(&document)
+}
+
+fn document_bytes(document: &serde_json::Value) -> Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec_pretty(document)?;
     bytes.push(b'\n');
     Ok(bytes)
+}
+
+// The caller has already checked these exact bytes against the team's catalog.
+pub(super) fn save_startup(path: &Path, bytes: &[u8], input: &mut impl BufRead) -> Result<()> {
+    let file: serde_json::Value = serde_json::from_slice(bytes)?;
+    let project = file["project"].as_str().ok_or("missing project in draft")?;
+    let rows = file["snapshots"]
+        .as_array()
+        .ok_or("missing startup excerpts")?;
+    if file.as_object().is_none_or(|doc| doc.len() != 2)
+        || rows.is_empty()
+        || rows.iter().any(|row| row["operator_reviewed"] != false)
+    {
+        return Err("expected only required startup excerpts".into());
+    }
+    eprintln!("Review all startup reads for {project} before saving to {path:?}.");
+    for row in rows {
+        eprintln!(
+            "  {} requires {} on {} for {} using tool {}",
+            row["member"], row["operation"], row["resource"], row["purpose"], row["tool"]
+        );
+    }
+    eprintln!(
+        "The file includes private excerpt text. Each listed read is available at startup without a separate grant."
+    );
+    confirm_and_save(
+        path,
+        bytes,
+        input,
+        "Type the exact project slug to save without starting the team",
+        project,
+    )?;
+    eprintln!("Saved the startup excerpts. Keep this file private. No team started.");
+    Ok(())
 }
 
 pub(super) fn save(path: &Path, bytes: &[u8], input: &mut impl BufRead) -> Result<()> {
@@ -182,26 +254,122 @@ pub(super) fn save(path: &Path, bytes: &[u8], input: &mut impl BufRead) -> Resul
         eprintln!("  Uses the direct URL you entered.");
     }
     let tool = row["tool"].as_str().ok_or("missing tool in draft")?;
-    if ask(
+    confirm_and_save(
+        path,
+        bytes,
         input,
         "Type the published tool name to save without activating",
-    )? != tool
-    {
+        tool,
+    )?;
+    eprintln!("Saved one draft. Review the file before using --add-reads. No grant issued.");
+    Ok(())
+}
+
+fn confirm_and_save(
+    path: &Path,
+    bytes: &[u8],
+    input: &mut impl BufRead,
+    prompt: &str,
+    expected: &str,
+) -> Result<()> {
+    if ask(input, prompt)? != expected {
         return Err("confirmation did not match, draft cancelled".into());
     }
     let mut temp = tempfile::NamedTempFile::new_in(path.parent().ok_or("expected a file path")?)?;
     temp.write_all(bytes)?;
     temp.as_file().sync_all()?;
     temp.persist_noclobber(path).map_err(|e| e.error)?;
-    eprintln!("Saved one draft. Review the file before using --add-reads. No grant issued.");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{PortableTeam, catalog};
     use super::*;
     use meerkat_connect::embedded::Id;
     use std::fs;
+
+    const MIXED: &[u8] = include_bytes!("../../tests/fixtures/portable/team.json");
+
+    #[test]
+    fn startup_uses_only_required_scopes_and_keeps_the_excerpt_out_of_the_description() {
+        let team = PortableTeam::parse("launch-brief", MIXED).unwrap();
+        let mut input = "launch_history\r\nFriday at 10 a.m.\r\nnext\n".as_bytes();
+        let bytes = startup(&team, &mut input).unwrap();
+        assert_eq!(input, b"next\n");
+        let file: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let rows = file["snapshots"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(file["project"], "launch-brief");
+        assert_eq!(rows[0]["member"], "researcher:main");
+        assert_eq!(rows[0]["operation"], "messages.history");
+        assert_eq!(rows[0]["resource"], "launch-channel");
+        assert_eq!(rows[0]["purpose"], "weekly-summary");
+        assert_eq!(rows[0]["operator_reviewed"], false);
+        assert_eq!(rows[0]["tool"], "launch_history");
+        assert_eq!(rows[0]["data"], json!({"text":"Friday at 10 a.m."}));
+        let description = rows[0]["description"].as_str().unwrap();
+        assert!(description.contains("local excerpt") && !description.contains("Friday"));
+        let records = catalog(&team, Some(&bytes)).unwrap();
+        for scope in team.plan.requirements().unwrap() {
+            assert_eq!(
+                records.snapshots().contains(&scope),
+                !scope.operator_reviewed
+            );
+        }
+    }
+
+    #[test]
+    fn startup_preserves_member_pairings_and_requires_a_complete_project_confirmation() {
+        let team = PortableTeam::parse(
+            "launch-desk",
+            include_bytes!("../../tests/fixtures/portable/paired.json"),
+        )
+        .unwrap();
+        let bytes = startup(
+            &team,
+            &mut "release_calendar\nFriday\nlaunch_history\nThursday\n".as_bytes(),
+        )
+        .unwrap();
+        catalog(&team, Some(&bytes)).unwrap();
+        let file: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(file["snapshots"][0]["member"], "editor:main");
+        assert_eq!(file["snapshots"][0]["data"]["text"], "Friday");
+        assert_eq!(file["snapshots"][1]["member"], "research:main");
+        assert_eq!(file["snapshots"][1]["data"]["text"], "Thursday");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("startup.json");
+        for answer in [
+            "",
+            "\n",
+            "launch-desk",
+            "launch_history\n",
+            "launch-desk \n",
+        ] {
+            assert!(save_startup(&path, &bytes, &mut answer.as_bytes()).is_err());
+            assert!(!path.exists());
+        }
+        save_startup(&path, &bytes, &mut "launch-desk\r\n".as_bytes()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), bytes);
+        fs::write(&path, b"existing").unwrap();
+        assert!(save_startup(&path, &bytes, &mut "launch-desk\n".as_bytes()).is_err());
+        assert_eq!(fs::read(path).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn startup_cancels_without_a_required_scope_or_complete_answers() {
+        let team = PortableTeam::parse("launch-brief", MIXED).unwrap();
+        for answer in ["", "\n", "launch_history\n\n", "launch_history\npartial"] {
+            assert!(startup(&team, &mut answer.as_bytes()).is_err());
+        }
+        let mut file: serde_json::Value = serde_json::from_slice(MIXED).unwrap();
+        file["requirements"]["needs"] = json!([]);
+        let optional =
+            PortableTeam::parse("launch-brief", &serde_json::to_vec(&file).unwrap()).unwrap();
+        let mut input = "unused\n".as_bytes();
+        assert!(startup(&optional, &mut input).is_err());
+        assert_eq!(input, b"unused\n");
+    }
 
     fn scope(member: &str, purpose: &str) -> UnconfiguredRead {
         UnconfiguredRead {

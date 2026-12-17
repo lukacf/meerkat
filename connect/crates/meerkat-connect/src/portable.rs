@@ -13,11 +13,17 @@ pub mod host;
 pub(crate) mod http;
 pub mod local;
 pub mod selection;
+pub mod workflow;
 
 use crate::embedded::{PlanError, ReadPlan, valid_member_identity};
 use meerkat_mob::{
     DiagnosticSeverity, MobDefinition, MobRuntimeMode, ProfileName, ResumeOverrideField,
-    ToolConfig, definition::SkillSource, validate_definition,
+    ToolConfig,
+    definition::{
+        CollectionPolicy, DependencyMode, DispatchMode, FlowNodeFailurePolicy, FlowStepSpec,
+        FrameSpec, SkillSource,
+    },
+    validate_definition,
 };
 use meerkat_mobkit::identity_first::{
     AgentAddressability, AgentIdentity, DisplayName, DurableAgentSpec, ManagedPeerEdge,
@@ -256,15 +262,79 @@ impl Member {
     }
 }
 
+// Preserve the producer's information flow. Every step gets the public
+// activation parameters and the outputs of its listed dependencies. An
+// authored template must not silently read from an additional member.
+fn portable_message(step: &FlowStepSpec) -> bool {
+    let meerkat_core::types::ContentInput::Text(message) = &step.message else {
+        return false;
+    };
+    let mut rest = message.as_str();
+    for dependency in step.depends_on.iter().rev() {
+        let name = dependency.as_str();
+        let suffix = format!("\n\nOutput from {name}:\n{{{{ steps.{name} }}}}");
+        let Some(prefix) = rest.strip_suffix(&suffix) else {
+            return false;
+        };
+        rest = prefix;
+    }
+    rest.strip_suffix("\n\nActivation parameters:\n{{ params }}")
+        .is_some_and(|prompt| {
+            (1..=12_000).contains(&prompt.chars().count())
+                && !prompt.contains("{{")
+                && !prompt.contains("}}")
+        })
+}
+
+// This is the Forge wire subset, not a second workflow interpreter.
+// Core owns graph validation, dependency ordering, dispatch and completion.
+fn portable_flows(def: &MobDefinition) -> bool {
+    let valid_id = |s: &str| {
+        s.len() <= 40
+            && s.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-'))
+    };
+    def.flows.len() <= 32
+        && def.flows.iter().all(|(id, flow)| {
+            valid_id(id.as_str())
+                && (1..=1024).contains(&flow.steps.len())
+                && flow.root == FrameSpec::from_flat_steps(&flow.steps)
+                && flow.steps.iter().all(|(name, step)| {
+                    valid_id(name.as_str())
+                        && def.profiles.contains_key(&step.role)
+                        && step.dispatch_mode == DispatchMode::OneToOne
+                        && step.collection_policy == CollectionPolicy::All
+                        && step.condition.is_none()
+                        && matches!(step.timeout_ms, Some(1_000..=1_800_000))
+                        && step.expected_schema_ref.is_none()
+                        && step.branch.is_none()
+                        && step.depends_on_mode == DependencyMode::All
+                        && step.allowed_tools.is_none()
+                        && step.blocked_tools.is_none()
+                        && step.failure_policy == FlowNodeFailurePolicy::Escalate
+                        && step.output_format.is_none()
+                        && step.depends_on.len() <= flow.steps.len()
+                        && step.depends_on.iter().collect::<BTreeSet<_>>().len()
+                            == step.depends_on.len()
+                        && portable_message(step)
+                })
+        })
+}
+
 fn parse_definition(project: &str, text: &str) -> Result<MobDefinition, PortableTeamError> {
     let parsed = MobDefinition::parse_toml(text).map_err(|_| PortableTeamError::Definition)?;
     let mut def = parsed.definition;
     if def.id.as_str() != project {
         return Err(PortableTeamError::Project);
     }
-    // Only profiles and inline skills may extend a plain mob. In particular,
-    // the document's edges are the sole topology, with no automatic wiring.
+    // Only profiles, inline skills and fixed workflows may extend a plain mob.
+    // The document's edges are the sole topology, with no automatic wiring.
     let empty = MobDefinition::explicit(def.id.clone());
+    if !portable_flows(&def) {
+        return Err(PortableTeamError::Definition);
+    }
+    let flows = std::mem::take(&mut def.flows);
     let profiles = std::mem::take(&mut def.profiles);
     let skills = std::mem::take(&mut def.skills);
     if def != empty
@@ -275,6 +345,7 @@ fn parse_definition(project: &str, text: &str) -> Result<MobDefinition, Portable
     {
         return Err(PortableTeamError::Definition);
     }
+    def.flows = flows;
     def.profiles = profiles;
     def.skills = skills;
     for binding in def.profiles.values() {
@@ -307,7 +378,8 @@ fn parse_definition(project: &str, text: &str) -> Result<MobDefinition, Portable
         }
     }
     if validate_definition(&def)
-        .iter()
+        .into_iter()
+        .chain(meerkat_mob::SpecValidator::validate(&def))
         .any(|d| d.severity == DiagnosticSeverity::Error)
     {
         return Err(PortableTeamError::Definition);
@@ -426,6 +498,80 @@ mod tests {
         ] {
             assert!(PortableTeam::parse(PROJECT, changed.as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn accepts_only_the_reviewed_flat_workflow_and_its_declared_transfers() {
+        let mut document: Value =
+            serde_json::from_slice(include_bytes!("../tests/fixtures/portable/briefing.json"))
+                .unwrap();
+        let native = document["definition_toml"].as_str().unwrap().to_owned();
+        let parse =
+            |doc: &Value| PortableTeam::parse("launch-desk", &serde_json::to_vec(doc).unwrap());
+        let team = parse(&document).unwrap();
+        assert_eq!(team.definition.flows.len(), 1);
+        let flow = &team.definition.flows["briefing"];
+        assert_eq!(flow.steps["research"].role.as_str(), "research");
+        assert_eq!(flow.steps["edit"].role.as_str(), "editor");
+        for (before, after) in [
+            ("role = \"editor\"", "role = \"other\""),
+            ("one_to_one", "fan_out"),
+            (
+                "timeout_ms = 120000",
+                "timeout_ms = 120000\nfailure_policy = \"continue\"",
+            ),
+            (
+                "timeout_ms = 120000",
+                "timeout_ms = 120000\ndepends_on_mode = \"any\"",
+            ),
+            (
+                "timeout_ms = 120000",
+                "timeout_ms = 120000\ncollection_policy = { type = \"any\" }",
+            ),
+            ("timeout_ms = 120000", "timeout_ms = 999"),
+            (
+                "timeout_ms = 120000",
+                "timeout_ms = 120000\nallowed_tools = [\"extra\"]",
+            ),
+            (
+                "timeout_ms = 120000",
+                "timeout_ms = 120000\noutput_format = \"json\"",
+            ),
+            (
+                "[flows.briefing]",
+                "[flows.briefing]\nroot = { nodes = {} }",
+            ),
+            ("Read the latest", "Read {{ steps.edit }} and the latest"),
+            ("{{ steps.research }}", "{{ steps.someone_else }}"),
+            ("depends_on = [\"research\"]", "depends_on = []"),
+            ("{{ params }}", "{{ params.other }}"),
+        ] {
+            assert!(
+                native.contains(before),
+                "fixture no longer contains {before}"
+            );
+            document["definition_toml"] = json!(native.replace(before, after));
+            assert!(
+                matches!(parse(&document), Err(PortableTeamError::Definition)),
+                "{after}"
+            );
+        }
+        // Every template is consistent with its dependency list. Only Core's
+        // graph validator knows the resulting structure is cyclic.
+        let cyclic = native
+            .replacen("depends_on = []", "depends_on = [\"edit\"]", 1)
+            .replacen(
+                "{{ params }}",
+                r"{{ params }}\n\nOutput from edit:\n{{ steps.edit }}",
+                1,
+            );
+        let parsed = MobDefinition::parse_toml(&cyclic).unwrap().definition;
+        assert!(portable_flows(&parsed));
+        document["definition_toml"] = json!(cyclic);
+        assert!(matches!(
+            parse(&document),
+            Err(PortableTeamError::Definition)
+        ));
     }
 
     fn two_researchers() -> Value {

@@ -1,8 +1,9 @@
 # Run a Forge team on the destination
 
 This Rust example embeds Connect in an ordinary Meta host. It accepts one
-trusted local operator on stdin. It starts no Forge process or setup agent
-and serves no public endpoint. An explicit HTTP sign-in opens a temporary
+trusted local operator on stdin or
+[runs an approved schedule without a terminal](#run-without-a-terminal).
+It starts no Forge process or setup agent and serves no public endpoint. An explicit HTTP sign-in opens a temporary
 loopback callback. You can use the same library from your own host. The example is a development tool and ships with no release binary.
 
 Use a private state directory and an independently reviewed team file.
@@ -509,9 +510,9 @@ before confirming the exact `daily` line. Enter alone cancels.
 Supply JSON on one line. If the host rejects a paste and pauses chat,
 enter `/resume-chat` on a line of its own to continue.
 
-* Keep the interactive host running. Core stores the calendar and runs
-  due occurrences while this host owns the team. Reopen the same files
-  and state directory to resume. Raw JSON-RPC mode does not start this
+* Keep either the interactive host or the [unattended host](#run-without-a-terminal)
+  running. Core stores the calendar and dispatches due occurrences.
+  Reopen the same files and state directory to resume. Raw JSON-RPC mode does not start this
   operator's schedule worker. Late starts may be skipped. A new run can
   overlap earlier work.
 * Use `/schedules` to see the schedule ID, next planned time when available,
@@ -533,6 +534,52 @@ failure before admission can leave no matching run. After a crash the
 workflow can be canceled while an already-started member turn resumes.
 That turn can still spend model tokens and use its approved reads.
 Check the member's activity as well as the workflow before retrying.
+
+## Run without a terminal
+
+Once a daily workflow is working, the same computer can run it with
+Forge closed and nobody signed in to the operator terminal. In the
+operator, check `/schedules`, then choose a **new file in a private
+directory** owned by the account that will run the team.
+
+```text
+/service /home/alex/studio/host.json
+```
+
+Check the project, generation, working and state directories, paths and digests
+of all inputs. Confirm the displayed `service` line or press Enter to
+cancel. The profile saves references to those files. It contains no
+account credentials, schedule inputs or model configuration contents.
+Keep both the files and the printed command private. Saving starts
+nothing. Type `/quit` and wait for the operator to finish before running
+the printed command. Use the same account, model environment and working
+directory. For example, the service section of a Linux user unit could be
+
+```ini
+[Service]
+Type=simple
+WorkingDirectory=/home/alex/studio
+ExecStart=/home/alex/bin/portable_team serve /home/alex/studio/host.json REPLACE_WITH_PRINTED_SHA256
+TimeoutStopSec=15min
+```
+
+Use the actual absolute paths and the **profile** digest. Arrange
+provider access through your supervisor's private environment. Keep
+secrets out of the unit and command line. Allow enough time for the
+longest run to finish on shutdown. This example leaves installation and
+restart policy to the host operator.
+
+* Wait for `Service ready` on stderr. There is no stdin, chat, sign-in
+  or publication prompt. Scheduled work can spend tokens and use the
+  team's existing access. A second host cannot take over.
+* Stop the service with SIGTERM on Unix or Ctrl-C in a foreground
+  terminal. Wait for exit, then reopen the original team to inspect
+  results, review builds, sign in again or change schedules.
+* Each start checks the same deployment and reads the current Core
+  calendar. Later approved schedule changes apply automatically. Removing
+  the last schedule prevents startup. The profile cannot recreate one.
+  If the selection, reads or configuration changes, review the team
+  and save a new profile. Never update the digest to skip review.
 
 ## Find a read for a running member
 
@@ -1132,8 +1179,11 @@ meta/installer/.venv/bin/python -B "$sample/studio_acceptance.py" /path/to/porta
 This takes about two minutes. Set `CONNECT_LOCAL_STUDIO=1` to open the
 studio directly from Chromium, choose a daily start with empty inputs and
 confirm in the terminal. Otherwise the test downloads the team and uses
-`/daily` with a fixed theme. In both cases Forge stops and the operator
-reopens before the scheduled run. The playtester receives HTML from the producer. The test checks that
+`/daily` with a fixed theme. By default Forge stops and the operator
+reopens before the scheduled run. On Linux, set both `CONNECT_LOCAL_STUDIO=1`
+and `CONNECT_STUDIO_SERVICE=1` to approve a profile and run the scheduled
+studio without a terminal. In that case the operator reopens only after
+shutdown. The playtester receives HTML from the producer. The test checks that
 no file appeared, stops future runs and reopens once more. The operator
 selects the original proposal, rejects a stale confirmation, checks the
 content digest and verifies the approval in Meta after another restart.
@@ -1144,6 +1194,12 @@ request shutdown while the first model response is outstanding. To test
 abrupt interruption on Linux, set `CONNECT_DAILY_CRASH=1` instead. This
 kills only the temporary test host and checks member recovery separately
 from workflow cancellation.
+
+On Linux, run `python3 -B "$sample/service_acceptance.py" /path/to/portable_team`
+to check the same briefing without stdin. This exercise restarts the
+service before the scheduled minute, requests shutdown during a model
+turn and verifies the completed run after two reopens. It also checks
+changed files, a competing host and removal of the last schedule.
 
 ### Test private replay comparisons
 

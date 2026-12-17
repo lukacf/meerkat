@@ -576,6 +576,7 @@ pub(super) fn offer_iteration(
 }
 
 pub(super) enum Local {
+    Service(std::path::PathBuf),
     Compare(Option<replay::Selection>),
     Playtest(release::Candidate),
     Publish(release::Candidate),
@@ -661,7 +662,7 @@ pub(super) fn run_local<B: BufRead>(
     }
     if !review.flows.reviewed.is_empty() {
         println!(
-            "Daily workflows   /daily HH:MM TIMEZONE FLOW_ID [JSON_OBJECT]   /schedules   /unschedule ID"
+            "Daily workflows   /daily HH:MM TIMEZONE FLOW_ID [JSON_OBJECT]   /schedules   /unschedule ID\nUnattended host   /service NEW_FILE"
         );
     }
     if review.finder.is_some() && !missing.is_empty() {
@@ -716,7 +717,7 @@ pub(super) fn run_local<B: BufRead>(
             || (review.finder.is_some() && matches!(line, "find" | "use" | "url"))
             || ((!review.publications.is_empty() || review.finder.is_some()) && line == "suggested")
             || matches!((fields.next(),fields.next(),fields.next()),
-                (Some("playtest" | "iterate" | "publish" | "daily" | "connect"), Some(digest), None)
+                (Some("playtest" | "iterate" | "publish" | "daily" | "connect" | "service"), Some(digest), None)
                 if digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
         {
             println!("No matching operator prompt. Skipped this answer.");
@@ -742,6 +743,16 @@ pub(super) fn run_local<B: BufRead>(
                         "For a completed proposal with a response from another member, use /publish NUMBER RUN_ID STEP_ID."
                     );
                 }
+            }
+            "/service" => {
+                if review.flows.reviewed.is_empty()
+                    || args.trim().is_empty()
+                    || args.chars().any(char::is_control)
+                {
+                    println!("Use /service NEW_FILE after scheduling a workflow.");
+                    continue;
+                }
+                act(Local::Service(args.trim().into()), input)?;
             }
             "/compare" => {
                 candidate = None;

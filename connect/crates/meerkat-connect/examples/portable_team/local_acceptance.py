@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 
 from acceptance import CONFIG, Provider
 from busy_acceptance import prompt
-from daily_acceptance import DAILY, SCHEDULES
+from daily_acceptance import DAILY, SCHEDULES, review_prompt
 from forge_acceptance import operator_environment
 from guided_download import TEAM, exercise
 
@@ -54,9 +54,11 @@ def open_from_browser(binary, root, node, server, daily, start, *, studio=False)
     args = [sys.executable, "-B", Path(__file__).resolve(), binary, root, node]
     with subprocess.Popen(args, cwd=root, env=env, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
-        def command(line):
+        def command(line, *, challenge=None):
             child.stdin.write((line + "\n").encode())
             child.stdin.flush()
+            if challenge is not None:
+                return review_prompt(child, challenge)
             return prompt(child, 60)
 
         try:

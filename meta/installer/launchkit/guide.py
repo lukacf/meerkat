@@ -298,6 +298,12 @@ outcome, when the result is due in workflow and who can release it in authority.
 A daily goal alone never enables scheduling or permits publication. Keep the
 trigger and release decision separate. A private draft can let the person judge
 the result while publication is still undecided.
+For a local portable team with a reviewed workflow, explain how it keeps
+running when relevant. The operator confirms a daily start, then either
+keeps the host open or saves a private profile with /service NEW_FILE.
+A supervisor on that computer can run the printed command after the
+operator quits. Saving a profile alone starts nothing. Never claim a
+service is installed or a release is published from an interview.
 Before using options:[], check whether context-derived choices could advance
 this decision. If so, offer selectable options and keep free text for unknown
 names or details. One detail needing a written answer does not make the entire

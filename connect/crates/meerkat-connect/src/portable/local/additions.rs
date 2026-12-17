@@ -97,18 +97,13 @@ fn desired_definition(supplied: &MobDefinition) -> MobDefinition {
     desired
 }
 
-// Recovering pins must never turn a crash between pin and commit into a
-// declaration. Only explicit preparation can propose or retry that update.
-pub(super) async fn verify_resume(
-    state: &Path,
-    supplied: &MobDefinition,
-    digests: &[ContentDigest],
-) -> Result<()> {
+// Selection can precede the first Meta build, even with no additions. Resume
+// must neither finish that first build nor retry a pending declaration.
+pub(super) async fn verify_resume(state: &Path, supplied: &MobDefinition) -> Result<()> {
     let path = state.join(EVENT_LOG_DB_FILE_NAME);
     match snapshot(&path).await? {
         Some(stored) if stored.definition() == &desired_definition(supplied) => Ok(()),
-        None if digests.is_empty() => Ok(()),
-        _ => Err("pinned files lack a matching committed team definition".into()),
+        _ => Err("selection lacks a matching committed team definition".into()),
     }
 }
 
@@ -337,7 +332,7 @@ mod tests {
         }
         let store = SqliteStore::open_existing(&path).unwrap();
         assert_eq!(pinned(&store, generation).await.unwrap(), pins);
-        assert!(verify_resume(&state, &desired, pins).await.is_err());
+        assert!(verify_resume(&state, &desired).await.is_err());
         let retry = |at, old: MobDefinition| {
             configure(&store, generation, pins, &state, &desired, at, move |_| {
                 Ok(old)
@@ -353,7 +348,7 @@ mod tests {
                 .is_some()
         );
         assert!(retry(None, prior.clone()).await.unwrap().is_none());
-        verify_resume(&state, &desired, pins).await.unwrap();
+        verify_resume(&state, &desired).await.unwrap();
         assert!(retry(NonZeroU64::new(1), prior).await.is_err());
         let snapshot = MobStorage::read_definition_snapshot(state.join(EVENT_LOG_DB_FILE_NAME))
             .await

@@ -1,0 +1,326 @@
+//! Host-only handoff to a process supervisor. The profile identifies a
+//! deployment. Meta still owns selection and execution, Core the calendar.
+use super::{ContentDigest, Mode, Options, Result, TeamSelection, daily, draft, operator, reload};
+use meerkat_mobkit::UnifiedRuntime;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{self, BufRead, Read},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+const LIMIT: u64 = 1024 * 1024;
+
+#[derive(clap::Args)]
+pub(super) struct Serve {
+    /// Private profile saved with /service in the trusted terminal.
+    profile: PathBuf,
+    /// Exact SHA-256 printed after saving the profile.
+    sha256: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    path: PathBuf,
+    sha256: ContentDigest,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Profile {
+    version: u8,
+    project: String,
+    selection: TeamSelection,
+    working_directory: PathBuf,
+    state: PathBuf,
+    team: File,
+    destination: Option<File>,
+    additions: Vec<File>,
+    model_config: Option<File>,
+}
+
+fn canonical(path: &Path) -> Result<PathBuf> {
+    let canonical = path.canonicalize()?;
+    if canonical
+        .to_str()
+        .is_none_or(|s| s.chars().any(char::is_control))
+    {
+        return Err("Expected a UTF-8 path without control characters".into());
+    }
+    Ok(canonical)
+}
+
+impl File {
+    fn reviewed(path: &Path, sha256: ContentDigest) -> Result<Self> {
+        let file = Self {
+            path: canonical(path)?,
+            sha256,
+        };
+        file.check()?;
+        Ok(file)
+    }
+    fn check(&self) -> Result<()> {
+        if canonical(&self.path)? != self.path
+            || !self.path.is_file()
+            || ContentDigest::of_bytes(&fs::read(&self.path)?) != self.sha256
+        {
+            return Err("A reviewed service input changed".into());
+        }
+        Ok(())
+    }
+}
+
+impl Profile {
+    pub(super) fn capture(inputs: &reload::Inputs<'_>) -> Result<Self> {
+        let o = inputs.options;
+        let pinned =
+            |path: &Path, bytes: &[u8]| File::reviewed(path, ContentDigest::of_bytes(bytes));
+        let profile = Self {
+            version: 1,
+            project: o.project.clone(),
+            selection: inputs.selection.clone(),
+            working_directory: canonical(Path::new("."))?,
+            state: canonical(o.state_dir.as_deref().ok_or("missing state")?)?,
+            team: pinned(&o.team, inputs.team)?,
+            destination: o
+                .destination
+                .as_deref()
+                .zip(inputs.destination)
+                .map(|(p, b)| pinned(p, b))
+                .transpose()?,
+            additions: o
+                .add_reads
+                .iter()
+                .zip(inputs.additions)
+                .map(|(p, b)| pinned(p, b))
+                .collect::<Result<_>>()?,
+            model_config: o
+                .meerkat_config
+                .as_deref()
+                .zip(o.config_pin.as_ref())
+                .map(|(path, pin)| File::reviewed(path, pin.clone()))
+                .transpose()?,
+        };
+        if profile.model_config.is_some() != o.meerkat_config.is_some() || !inputs.files_unchanged()
+        {
+            return Err("The deployment changed".into());
+        }
+        Ok(profile)
+    }
+
+    fn validate(&self) -> Result<()> {
+        if canonical(Path::new("."))? != self.working_directory {
+            return Err("Start the service in the reviewed working directory".into());
+        }
+        if self.version != 1
+            || self.selection.active != self.team.sha256
+            || !self.state.is_dir()
+            || canonical(&self.state)? != self.state
+        {
+            return Err("Invalid service deployment".into());
+        }
+        for file in std::iter::once(&self.team)
+            .chain(&self.destination)
+            .chain(&self.additions)
+            .chain(&self.model_config)
+        {
+            file.check()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn save(&self, path: &Path, input: &mut impl BufRead) -> Result<()> {
+        let parent = canonical(
+            path.parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new(".")),
+        )?;
+        let path = parent.join(path.file_name().ok_or("Choose a new file")?);
+        let display = path
+            .to_str()
+            .filter(|s| !s.chars().any(char::is_control))
+            .ok_or("Invalid profile path")?;
+        if path.try_exists()? {
+            return Err("Choose a new profile file".into());
+        }
+        let bytes = serde_json::to_vec_pretty(self)?;
+        if bytes.len() as u64 > LIMIT {
+            return Err("Service profile too large".into());
+        }
+        let digest = ContentDigest::of_bytes(&bytes);
+        let challenge = serde_json::to_string(
+            &serde_json::json!({"review":uuid::Uuid::new_v4(),"path":display,"sha256":digest}),
+        )?;
+        let expected = format!("service {}", ContentDigest::of_bytes(challenge.as_bytes()));
+        println!(
+            "Private profile for {display:?}. This saves paths and file digests. It starts no process."
+        );
+        println!("{}", std::str::from_utf8(&bytes)?);
+        println!(
+            "Serving resumes this generation and its current Core schedules, including later changes made by the operator. Runs may incur charges. No sign-in prompts, command channel or build approval."
+        );
+        print!("Type {expected} to save, or press Enter to cancel > ");
+        if !operator::confirmed(input, &expected)? {
+            println!("Cancelled. No profile saved.");
+            return Ok(());
+        }
+        self.validate()?;
+        draft::save_private(&path, &bytes)?;
+        #[cfg(unix)]
+        fs::File::open(parent)?.sync_all()?;
+        println!("Saved private profile. Stop this host with /quit before starting the service.");
+        println!(
+            "portable_team serve '{}' {digest}",
+            display.replace('\'', "'\\''")
+        );
+        Ok(())
+    }
+}
+
+impl Serve {
+    fn read(&self) -> Result<Profile> {
+        let digest = ContentDigest::parse(self.sha256.clone())?;
+        let meta = self.profile.symlink_metadata()?;
+        if !meta.is_file() || meta.len() > LIMIT {
+            return Err("Expected a regular service profile up to 1 MiB".into());
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(&self.profile)?
+            .take(LIMIT + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > LIMIT || ContentDigest::of_bytes(&bytes) != digest {
+            return Err("Service profile differs from its reviewed SHA-256".into());
+        }
+        let profile: Profile = serde_json::from_slice(&bytes)?;
+        if serde_json::to_vec_pretty(&profile)? != bytes {
+            return Err("Expected the original service profile".into());
+        }
+        profile.validate()?;
+        Ok(profile)
+    }
+
+    pub(super) async fn run(self) -> Result<()> {
+        let p = self.read()?;
+        let mut options = Options {
+            project: p.project,
+            team: p.team.path,
+            approved_sha256: p.team.sha256.to_string(),
+            state_dir: Some(p.state),
+            destination: p.destination.as_ref().map(|f| f.path.clone()),
+            destination_sha256: p.destination.map(|f| f.sha256.to_string()),
+            add_reads: p.additions.iter().map(|f| f.path.clone()).collect(),
+            add_reads_sha256: p.additions.iter().map(|f| f.sha256.to_string()).collect(),
+            meerkat_config: p.model_config.as_ref().map(|f| f.path.clone()),
+            config_pin: None,
+            startup: Default::default(),
+            interactive: false,
+            check: false,
+            draft_startup: None,
+            draft_read: None,
+            daily_draft: Default::default(),
+            playtest_runner: None,
+            finder: None,
+            apply_reads_at: None,
+        };
+        let config = super::load_config(&mut options)?;
+        if options.config_pin != p.model_config.map(|f| f.sha256) {
+            return Err("Model configuration changed".into());
+        }
+        if Box::pin(super::run_team(
+            &options,
+            &config,
+            Some(&p.selection),
+            Mode::Service,
+        ))
+        .await?
+        .is_some()
+        {
+            return Err("Unexpected change in unattended service".into());
+        }
+        Ok(())
+    }
+}
+
+/// Register stop listeners before Core can dispatch an occurrence.
+pub(super) struct Startup {
+    calendar: meerkat::ScheduleService,
+    #[cfg(unix)]
+    stop: tokio::signal::unix::Signal,
+    #[cfg(unix)]
+    interrupt: tokio::signal::unix::Signal,
+}
+
+impl Startup {
+    pub(super) async fn prepare(generation: &Path, review: &operator::Review) -> Result<Self> {
+        #[cfg(unix)]
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            calendar: daily::calendar(generation, Some(review)).await?,
+            #[cfg(unix)]
+            stop: signal(SignalKind::terminate())?,
+            #[cfg(unix)]
+            interrupt: signal(SignalKind::interrupt())?,
+        })
+    }
+
+    pub(super) async fn run(
+        self,
+        runtime: &Arc<UnifiedRuntime>,
+        review: Arc<operator::Review>,
+    ) -> Result<Option<reload::Change>> {
+        let mut actor = runtime.mob_handle().actor_task_watch();
+        #[cfg(unix)]
+        let (mut stop, mut interrupt) = (self.stop, self.interrupt);
+        let stop_request = async {
+            #[cfg(unix)]
+            {
+                tokio::select! {
+                    result = interrupt.recv() => result,
+                    result = stop.recv() => result,
+                }
+                .ok_or_else(|| io::Error::other("Termination listener stopped"))
+            }
+            #[cfg(not(unix))]
+            tokio::signal::ctrl_c().await
+        };
+        tokio::pin!(stop_request);
+        // A stop received during bootstrap must not start a new worker.
+        tokio::select! {
+            biased;
+            result = &mut stop_request => { result?; return Ok(None); }
+            () = std::future::ready(()) => {}
+        }
+        let scheduler = daily::Daily::start(runtime, review, self.calendar)?;
+        eprintln!(
+            "Service ready. Core owns the calendar. Stop the service before reopening the operator."
+        );
+        let mut health = tokio::time::interval(Duration::from_secs(2));
+        // On failure dropping Core's handle stops its worker. Do not wait
+        // indefinitely for status from an actor that can no longer answer.
+        // wait() is bounded. Pending means the actor is still working.
+        let ended =
+            async { while matches!(actor.wait().await, meerkat_mob::MobActorTaskWait::Pending) {} };
+        tokio::pin!(ended);
+        let lost = "Team actor stopped unexpectedly. Check /schedules after restart.";
+        loop {
+            tokio::select! {
+                _ = &mut ended => return Err(lost.into()),
+                result = &mut stop_request => { result?; break; },
+                _ = health.tick() => {
+                    if !scheduler.running() || !runtime.speaks_for_composition() {
+                        return Err("Service lost its scheduler or composition authority. Check /schedules after restart.".into());
+                    }
+                }
+            }
+        }
+        eprintln!("Stopping service. Finishing any scheduled work.");
+        tokio::select! {
+            _ = &mut ended => return Err(lost.into()),
+            result = scheduler.shutdown() => result?,
+        }
+        Ok(None)
+    }
+}

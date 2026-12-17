@@ -13,6 +13,7 @@ mod release_gate;
 mod release_run;
 mod reload;
 mod runner;
+mod service;
 mod stdio;
 
 use clap::{CommandFactory, FromArgMatches, Parser};
@@ -60,6 +61,8 @@ struct Options {
     /// Trusted destination model settings, loaded by the Meta gateway parser.
     #[arg(long)]
     meerkat_config: Option<PathBuf>,
+    #[arg(skip)]
+    config_pin: Option<ContentDigest>,
     #[command(flatten)]
     startup: StartupAccount,
     /// Print the startup reads and optional grant targets as JSON without starting Meta.
@@ -140,17 +143,28 @@ fn catalog_with_additions(
     )?)
 }
 
-fn load_config(options: &Options) -> Result<meerkat_core::Config> {
-    Ok(options
-        .meerkat_config
-        .as_deref()
-        .map(meerkat_mobkit::gateway_composition::load_gateway_host_config)
-        .transpose()?
-        .unwrap_or_default())
+fn load_config(options: &mut Options) -> Result<meerkat_core::Config> {
+    let Some(path) = options.meerkat_config.as_deref() else {
+        return Ok(Default::default());
+    };
+    let pin = ContentDigest::of_bytes(&fs::read(path)?);
+    let config = meerkat_mobkit::gateway_composition::load_gateway_host_config(path)?;
+    if ContentDigest::of_bytes(&fs::read(path)?) != pin {
+        return Err("Model configuration changed during setup".into());
+    }
+    options.config_pin = Some(pin);
+    Ok(config)
 }
 
-async fn run(options: Options) -> Result<()> {
-    let config = load_config(&options)?;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Direct,
+    Guided,
+    Service,
+}
+
+async fn run(mut options: Options) -> Result<()> {
+    let config = load_config(&mut options)?;
     Box::pin(run_with_config(options, config, false)).await
 }
 
@@ -177,8 +191,13 @@ async fn run_with_config(
     } else {
         None
     };
-    while let Some((change, selection)) =
-        Box::pin(run_team(&options, &config, expected.as_ref(), guided)).await?
+    while let Some((change, selection)) = Box::pin(run_team(
+        &options,
+        &config,
+        expected.as_ref(),
+        if guided { Mode::Guided } else { Mode::Direct },
+    ))
+    .await?
     {
         expected = Some(selection);
         options.add_reads.push(change.path);
@@ -194,8 +213,9 @@ async fn run_team(
     options: &Options,
     config: &meerkat_core::Config,
     expected: Option<&TeamSelection>,
-    guided: bool,
+    mode: Mode,
 ) -> Result<Option<(reload::Change, TeamSelection)>> {
+    let guided = mode == Mode::Guided;
     let bytes = fs::read(&options.team)?;
     let approved = ContentDigest::parse(options.approved_sha256.clone())?;
     let team_file = ReviewedFile::new(&bytes, &approved)
@@ -414,16 +434,15 @@ async fn run_team(
         println!("{message}");
         return Ok(None);
     }
-    if !local.destination.startup_servers().is_empty() {
-        let owner = accounts
-            .as_ref()
-            .ok_or("required account owner unavailable")?;
-        Box::pin(owner.verify_startup(guided)).await?;
+    if !local.destination.startup_servers().is_empty() && accounts.is_none() {
+        return Err("required account owner unavailable".into());
     }
     let mut prepared = local.prepared;
     let selected = local.selection;
     prepared.builder = prepared.builder.meerkat_config(config.clone());
     let inputs = reload::Inputs {
+        selection: &selected,
+        unattended: mode == Mode::Service,
         options,
         team: &bytes,
         destination: destination.as_deref(),
@@ -433,7 +452,6 @@ async fn run_team(
     let change = Box::pin(serve(
         prepared,
         accounts,
-        options.interactive,
         guided,
         &inputs,
         &local.generation_dir,
@@ -445,7 +463,6 @@ async fn run_team(
 async fn serve(
     team: PreparedMetaTeam,
     accounts: Option<http::Accounts<'_>>,
-    interactive: bool,
     guided: bool,
     inputs: &reload::Inputs<'_>,
     generation: &std::path::Path,
@@ -466,7 +483,7 @@ async fn serve(
     } else {
         builder.keep_gating_state(true)
     };
-    let review = if interactive {
+    let review = if inputs.options.interactive || inputs.unattended {
         let team = PortableTeam::parse(&inputs.options.project, inputs.team)?;
         let mut flows = operator::Workflows::from_team(&team)?;
         flows.binding = daily::binding(inputs);
@@ -496,6 +513,20 @@ async fn serve(
     } else {
         None
     };
+    if inputs.unattended && review.as_ref().is_none_or(|r| r.flows.reviewed.is_empty()) {
+        return Err("This deployment has no reviewed workflow".into());
+    }
+    // Retain the very same Core calendar through dispatch. A removed
+    // schedule must stop unattended startup before HTTP checks or Meta boot.
+    let mut startup = if inputs.unattended {
+        let plan = review.as_deref().ok_or("missing service review")?;
+        Some(service::Startup::prepare(generation, plan).await?)
+    } else {
+        None
+    };
+    if let Some(owner) = &accounts {
+        Box::pin(owner.verify_startup(guided)).await?;
+    }
     let runtime = Arc::new(Box::pin(builder.build()).await?);
     let result = loop {
         let change = match Box::pin(stdio::serve(
@@ -505,6 +536,7 @@ async fn serve(
             inputs,
             accounts.as_ref(),
             generation,
+            startup.take(),
         ))
         .await
         {
@@ -548,6 +580,10 @@ async fn main() -> Result<()> {
     let matches = Options::command()
         .subcommand_negates_reqs(true)
         .args_conflicts_with_subcommands(true)
+        .subcommand(<service::Serve as clap::Args>::augment_args(
+            clap::Command::new("serve")
+                .about("Run an existing scheduled team under a supervisor without operator input"),
+        ))
         .subcommand(<open::Open as clap::Args>::augment_args(
             clap::Command::new("open").about("Open a reviewed Forge team with guided local setup"),
         ))
@@ -565,6 +601,9 @@ async fn main() -> Result<()> {
             "List bundled read-only MCP endpoint candidates for review, without a team or network",
         ))
         .get_matches();
+    if let Some(args) = matches.subcommand_matches("serve") {
+        return Box::pin(service::Serve::from_arg_matches(args)?.run()).await;
+    }
     if let Some(args) = matches.subcommand_matches("playroom") {
         let path = args
             .get_one::<PathBuf>("output")
@@ -939,6 +978,7 @@ mod tests {
                 add_reads_sha256: vec![],
                 apply_reads_at: None,
                 meerkat_config: None,
+                config_pin: None,
                 state_dir: Some(state.clone()),
                 check: false,
                 draft_read: None,
@@ -970,6 +1010,7 @@ mod tests {
             add_reads_sha256: vec![],
             apply_reads_at: None,
             meerkat_config: None,
+            config_pin: None,
             state_dir: Some(state.clone()),
             check: false,
             draft_read: None,

@@ -170,6 +170,7 @@ impl Open {
             approved_sha256: approved.to_string(),
             state_dir: Some(root.clone()),
             meerkat_config: self.meerkat_config,
+            config_pin: None,
             interactive: true,
             playtest_runner: self.playtest_runner,
             finder: self
@@ -190,7 +191,7 @@ impl Open {
             draft_startup: None,
             startup: Default::default(),
         };
-        let config = super::load_config(&options)?;
+        let config = super::load_config(&mut options)?;
         if !team.plan.requirements()?.any(|row| !row.operator_reviewed) {
             if self.destination_sha256.is_some() {
                 return Err("no startup file expected for this team".into());

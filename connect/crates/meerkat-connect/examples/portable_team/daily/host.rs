@@ -21,10 +21,16 @@ pub(super) struct Host {
     registry: Weak<HostRunnableRegistry>,
 }
 
-pub(super) async fn start(path: &Path, runner: Arc<dyn HostRunnable>) -> crate::Result<Host> {
+pub(super) async fn open(path: &Path) -> crate::Result<ScheduleService> {
     let path = path.to_owned();
     let store = tokio::task::spawn_blocking(move || SqliteScheduleStore::open(path)).await??;
-    let service = ScheduleService::new(Arc::new(store));
+    Ok(ScheduleService::new(Arc::new(store)))
+}
+
+pub(super) fn start(
+    service: ScheduleService,
+    runner: Arc<dyn HostRunnable>,
+) -> crate::Result<Host> {
     let mut registry = HostRunnableRegistry::new();
     let name = super::name();
     registry.register(name.clone(), runner)?;
@@ -47,6 +53,10 @@ pub(super) async fn start(path: &Path, runner: Arc<dyn HostRunnable>) -> crate::
 }
 
 impl Host {
+    pub(super) fn running(&self) -> bool {
+        self.handle.is_running()
+    }
+
     pub(super) async fn shutdown(self) -> crate::Result<()> {
         self.handle.shutdown().await;
         // Core can still be awaiting an already dispatched callback after

@@ -26,6 +26,7 @@ enum Command {
 enum Request {
     Operator(Command, oneshot::Sender<String>),
     Daily(daily::Action, oneshot::Sender<String>),
+    Profile(oneshot::Sender<Option<super::service::Profile>>),
     Recent(oneshot::Sender<Option<replay::Recent>>),
     Compare(replay::Selection, oneshot::Sender<Option<replay::Pair>>),
     Playtest(release::Candidate, oneshot::Sender<Option<playtest::Test>>),
@@ -149,6 +150,25 @@ fn exchange(
                                 "Schedule change uncertain. Check /schedules."
                             ))?
                         );
+                        return Ok(());
+                    }
+                    operator::Local::Service(path) => {
+                        let (reply, response) = oneshot::channel();
+                        requests
+                            .blocking_send(Request::Profile(reply))
+                            .map_err(|_| io::Error::other("Meta stopped"))?;
+                        let Some(profile) = response
+                            .blocking_recv()
+                            .map_err(|_| io::Error::other("Meta stopped during service review"))?
+                        else {
+                            println!(
+                                "Check the current deployment and /schedules. At least one active, matching schedule is required."
+                            );
+                            return Ok(());
+                        };
+                        if let Err(err) = profile.save(&path, input) {
+                            println!("Service profile unconfirmed. {:?}", err.to_string());
+                        }
                         return Ok(());
                     }
                     operator::Local::Compare(selection) => {
@@ -281,6 +301,7 @@ pub(super) async fn serve(
     inputs: &reload::Inputs<'_>,
     accounts: Option<&Accounts<'_>>,
     generation: &std::path::Path,
+    startup: Option<super::service::Startup>,
 ) -> super::Result<Option<reload::Change>> {
     if let Some(review) = &interactive
         && !review
@@ -305,14 +326,14 @@ pub(super) async fn serve(
 
     // Ask the same Meta owner that will accept requests. Materializing a
     // roster alone does not establish member readiness.
-    let startup = serde_json::json!({
+    let bootstrap = serde_json::json!({
         "jsonrpc": "2.0", "id": "startup", "method": "meta/wait_identity_bootstrap",
         "params": {"target": "startup_ready", "timeout_ms": 60000}
     });
     // Keep the large native RPC and login futures off the operator stack.
     let reply = Box::pin(handle_unified_rpc_json(
         runtime,
-        &startup.to_string(),
+        &bootstrap.to_string(),
         Duration::from_secs(65),
         None,
         Some(&context),
@@ -326,15 +347,16 @@ pub(super) async fn serve(
     if interactive.is_none() {
         eprintln!("Team ready. Entrypoint {entry}. Send Meta JSON-RPC on stdin. EOF shuts down.");
     }
+    if inputs.unattended {
+        let host = startup.ok_or("missing service startup")?;
+        return Box::pin(host.run(runtime, interactive.ok_or("missing service review")?)).await;
+    }
     let scheduler = match &interactive {
-        Some(review) if !review.flows.reviewed.is_empty() => Some(
-            Box::pin(daily::Daily::start(
-                runtime,
-                review.clone(),
-                &generation.join("reviewed-flows.sqlite"),
-            ))
-            .await?,
-        ),
+        Some(review) if !review.flows.reviewed.is_empty() => Some(daily::Daily::start(
+            runtime,
+            review.clone(),
+            daily::calendar(generation, None).await?,
+        )?),
         _ => None,
     };
     let result = Box::pin(serve_commands(
@@ -484,6 +506,19 @@ async fn serve_commands(
                         _ => Err("The selected deployment changed".into()),
                     };
                     let _ = reply.send(result);
+                    return;
+                }
+                Request::Profile(reply) => {
+                    let profile = match (&review, scheduler) {
+                        (Some(plan), Some(owner))
+                            if runtime.speaks_for_composition()
+                                && owner.ready(plan).await.is_ok() =>
+                        {
+                            super::service::Profile::capture(inputs).ok()
+                        }
+                        _ => None,
+                    };
+                    let _ = reply.send(profile);
                     return;
                 }
                 Request::Recent(reply) => {

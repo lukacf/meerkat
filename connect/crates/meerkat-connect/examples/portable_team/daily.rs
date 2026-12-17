@@ -211,11 +211,64 @@ pub(super) fn prompt(
 
 pub(super) struct Daily(host::Host);
 
+// Only inspect the live Core owner. Profiles never carry copied triggers
+// or schedule IDs and cannot restore a removed schedule.
+async fn require_current(service: &meerkat::ScheduleService, review: &Review) -> Result<()> {
+    let mut active = false;
+    for row in service.list().await? {
+        if row.phase != meerkat::SchedulePhase::Active {
+            continue;
+        }
+        let valid = match row.target {
+            TargetBinding::HostRunnable(target) if target.runnable == name() => target
+                .params
+                .as_ref()
+                .and_then(|p| request(review, p.get()))
+                .is_some(),
+            _ => false,
+        };
+        if !valid {
+            return Err(
+                "A schedule does not match this deployment. Review /schedules before serving."
+                    .into(),
+            );
+        }
+        active = true;
+    }
+    if !active {
+        return Err("No active workflow schedules. Review /schedules before serving.".into());
+    }
+    Ok(())
+}
+
+pub(super) async fn calendar(
+    generation: &Path,
+    unattended: Option<&Review>,
+) -> Result<meerkat::ScheduleService> {
+    let path = generation.join("reviewed-flows.sqlite");
+    if unattended.is_some() && !path.symlink_metadata()?.is_file() {
+        return Err("Expected an existing Core calendar".into());
+    }
+    let service = host::open(&path).await?;
+    if let Some(review) = unattended {
+        require_current(&service, review).await?;
+    }
+    Ok(service)
+}
+
 impl Daily {
-    pub(super) async fn start(
+    pub(super) fn running(&self) -> bool {
+        self.0.running()
+    }
+
+    pub(super) async fn ready(&self, review: &Review) -> Result<()> {
+        require_current(&self.0.service, review).await
+    }
+
+    pub(super) fn start(
         runtime: &Arc<UnifiedRuntime>,
         review: Arc<Review>,
-        path: &Path,
+        calendar: meerkat::ScheduleService,
     ) -> Result<Self> {
         if !runtime.speaks_for_composition() {
             return Err("only the active host can start schedules".into());
@@ -224,7 +277,7 @@ impl Daily {
             runtime: Arc::downgrade(runtime),
             flows: review,
         };
-        Ok(Self(host::start(path, Arc::new(runner)).await?))
+        Ok(Self(host::start(calendar, Arc::new(runner))?))
     }
 
     pub(super) async fn shutdown(self) -> Result<()> {
@@ -243,7 +296,7 @@ impl Daily {
                 }
                 let schedule = service.create(*spec).await?;
                 Ok(format!(
-                    "Schedule {} saved. Keep this operator open for daily runs.",
+                    "Schedule {} saved. Keep this operator open for daily runs or use /service NEW_FILE.",
                     schedule.schedule_id
                 ))
             }
@@ -463,6 +516,23 @@ mod tests {
             }
             assert_eq!(applied.get(), i32::from(answer == confirmation));
         }
+    }
+
+    #[tokio::test]
+    async fn service_only_resumes_a_live_matching_calendar() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut review = reviewed();
+        assert!(calendar(dir.path(), Some(&review)).await.is_err());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        let owner = calendar(dir.path(), None).await.unwrap();
+        assert!(require_current(&owner, &review).await.is_err());
+        let spec = parse(&review, "09:03 Europe/Stockholm briefing {}").unwrap();
+        owner.create(spec).await.unwrap();
+        drop(owner);
+        drop(calendar(dir.path(), Some(&review)).await.unwrap());
+        review.flows.binding = "second".into();
+        assert!(calendar(dir.path(), Some(&review)).await.is_err());
     }
 
     #[test]

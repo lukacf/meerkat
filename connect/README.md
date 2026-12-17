@@ -19,6 +19,9 @@ The [Rust library](crates/meerkat-connect/README.md) lets a host offer
 specific read tools and use Core for grants. A Forge team can travel as
 a reviewed JSON file. The destination supplies the local data, model
 configuration and operator. The running team needs no Forge process.
+After confirming a daily workflow, the operator can
+[hand it to a local supervisor](crates/meerkat-connect/examples/portable_team/README.md#run-without-a-terminal)
+and close the terminal. Core keeps the schedule and Meta keeps the team.
 A Rust host can [load the same reviewed destination files](crates/meerkat-connect/README.md#use-the-operators-destination-files-in-a-rust-host)
 and apply its own caller checks without running a Connect binary.
 A Rust host can also [bind an optional read to a reviewed HTTP MCP server](crates/meerkat-connect/README.md#let-a-team-request-a-reviewed-http-read).

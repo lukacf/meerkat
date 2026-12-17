@@ -88,9 +88,12 @@ keep their existing controls.
    when the team is ready. Review the workflow, time, zone and members.
    Press Enter to skip scheduling and keep the team open. Confirm the
    displayed `daily` line to schedule. This starts the workflow with empty
-   inputs each day while the operator is running. Use `/schedules` to
+   inputs each day while the host is running. Use `/schedules` to
    check existing schedules. Publication always needs separate approval.
-6. Ask the team a question or type `/flows`. Use `/quit`
+6. Ask the team a question or type `/flows`. To let the colony run
+   on this computer with Forge closed, use `/service NEW_FILE` after
+   scheduling and follow the [unattended host guide](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#run-without-a-terminal).
+   Use `/quit`
    to close it and keep Forge open. Choose **Review team JSON** again to
    reopen a team. Ctrl-C stops the foreground group.
 

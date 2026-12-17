@@ -286,9 +286,9 @@ impl<'a> LocalDeployment<'a> {
             .await
     }
 
-    /// Reopen only the observed selection with its exact ordered additions.
-    /// A missing selection or a pending declaration requires separate host
-    /// action. No activation, pin write or definition update is attempted.
+    /// Reopen only a committed Meta definition with the observed selection
+    /// and exact ordered additions. Even without additions the first build
+    /// must have committed. No activation, pin write or update is attempted.
     /// The resolver and claim follow the same contract as [Self::prepare].
     pub async fn resume_selected(
         self,
@@ -398,7 +398,7 @@ impl<'a> LocalDeployment<'a> {
         // The declaration checks again and fences its own write.
         if resume {
             additions::verify_pins(&store, selected.generation, &digests).await?;
-            additions::verify_resume(&state, &checked, &digests).await?;
+            additions::verify_resume(&state, &checked).await?;
         } else {
             additions::existing(&store, selected.generation, &digests).await?;
         }
@@ -525,6 +525,55 @@ mod tests {
         assert!(observe().await.unwrap().is_none());
         let first = Box::pin(open()).await.unwrap();
         assert_eq!(selector.current().await.unwrap(), Some(first.selection));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn base_only_resume_requires_a_committed_definition() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let project = "base-only-resume";
+        let [design, history] = [TEAM, BASE].map(|file| file.replace("launch-brief", project));
+        let team = ContentDigest::of_bytes(design.as_bytes());
+        let base = ContentDigest::of_bytes(history.as_bytes());
+        let deployment = || {
+            LocalDeployment::new(
+                project,
+                ReviewedFile::new(design.as_bytes(), &team).unwrap(),
+                Some(ReviewedFile::new(history.as_bytes(), &base).unwrap()),
+                [],
+                |_, _| true,
+            )
+            .unwrap()
+        };
+
+        // The operator stopped after selecting the team, before Meta started.
+        drop(
+            Box::pin(deployment().prepare(root, Start::Open, no_http))
+                .await
+                .unwrap(),
+        );
+        let (selected, pins) = pinned_additions(root, project, &team, Some(&base))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(pins.is_empty());
+        let resume = || deployment().resume_selected(root, &selected, no_http);
+        assert!(Box::pin(resume()).await.is_err());
+
+        let first = Box::pin(deployment().prepare(root, Start::Open, no_http))
+            .await
+            .unwrap();
+        assert_eq!(first.selection, selected);
+        let runtime = Box::pin(first.prepared.builder.build()).await.unwrap();
+        assert!(Box::pin(runtime.shutdown()).await.cleanup_completed());
+        drop(runtime);
+
+        let resumed = Box::pin(resume()).await.unwrap();
+        assert_eq!(resumed.selection, selected);
+        assert_eq!(resumed.generation_dir, first.generation_dir);
+        assert!(resumed.update.is_none());
+        let runtime = Box::pin(resumed.prepared.builder.build()).await.unwrap();
+        assert!(Box::pin(runtime.shutdown()).await.cleanup_completed());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

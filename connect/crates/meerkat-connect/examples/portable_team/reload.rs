@@ -20,6 +20,8 @@ pub(super) struct Preview {
 }
 
 pub(super) struct Inputs<'a> {
+    pub selection: &'a super::TeamSelection,
+    pub unattended: bool,
     pub options: &'a super::Options,
     pub team: &'a [u8],
     pub destination: Option<&'a [u8]>,

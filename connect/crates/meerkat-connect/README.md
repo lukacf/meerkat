@@ -73,6 +73,27 @@ to Core in the same build. A selected artifact, recovered transcript or
 available provider never serves as approval. An operator can withdraw a
 record at the provider independently of revoking a grant in Core.
 
+### When to model a lifecycle
+
+Embedded Connect has no separate approval machine. After a restart, ask
+Core for the current decision and grant. A transcript can still say
+“approved” after the operator has revoked access. A local copy of that
+decision would give the host two answers to the same question.
+
+[Team selection](#select-a-version-and-recover-it-after-restart) needs
+one conditional write. Even a rollback advances the revision, so an old
+writer cannot win simply because the original digest is active again.
+The selector has no work to resume between choosing a file and starting
+the team. The host owns startup.
+
+Revisit this boundary if Connect takes responsibility for completing a
+multi-step operation across crashes. For example, an installer may need
+to recover after an external install succeeded but before it recorded
+the result. First check whether an existing owner can handle recovery.
+If Connect owns a new lifecycle, specify its transitions once, generate
+the Rust kernel and TLA+ from that definition, and check interrupted
+effects, duplicate requests and concurrent recovery with TLC.
+
 ### Ask for a read on an existing MCP connection
 
 If Core already makes the tool available, use it directly, including through

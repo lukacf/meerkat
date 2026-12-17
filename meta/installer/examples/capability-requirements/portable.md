@@ -66,6 +66,11 @@ Forge adds the inputs and dependency outputs to the native workflow.
 Saving the file starts no work and creates no schedule.
 [Run the briefing](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#run-a-two-member-briefing)
 on a host that supports portable workflows. Older hosts reject these files.
+On the interactive host you can also
+[set a daily time](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#set-a-daily-time)
+after checking the inputs and the destination. The host must be running
+when work is due. Scheduling a draft and review gives no one permission
+to publish it.
 
 ## What the file contains
 

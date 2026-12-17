@@ -80,13 +80,15 @@ struct Client<F>(F);
 // configuration both when opening the operator and when reading a receipt.
 #[derive(Default)]
 pub(super) struct Workflows {
-    project: String,
-    reviewed: BTreeMap<String, ReviewedWorkflow>,
+    pub(super) binding: String,
+    pub(super) project: String,
+    pub(super) reviewed: BTreeMap<String, ReviewedWorkflow>,
 }
 
 impl Workflows {
     pub(super) fn from_team(team: &PortableTeam) -> super::Result<Self> {
         Ok(Self {
+            binding: String::new(),
             project: team.definition.id.as_str().to_owned(),
             reviewed: team.workflows()?,
         })
@@ -113,7 +115,7 @@ impl Workflows {
         report
     }
 
-    fn request<'a>(&self, args: &'a str) -> Option<(&'a str, Value)> {
+    pub(super) fn request<'a>(&self, args: &'a str) -> Option<(&'a str, Value)> {
         let (name, input) = args.split_once(char::is_whitespace).unwrap_or((args, "{}"));
         let flow = self.reviewed.get(name)?;
         if input.len() > 16 * 1024 {
@@ -500,19 +502,24 @@ pub(super) fn run<B: BufRead>(
     account: impl Fn(&Read, AccountAction) -> io::Result<()>,
     update: impl Fn(&str, &str, &mut B) -> super::Result<Option<super::reload::Change>>,
 ) -> io::Result<Option<super::reload::Change>> {
-    run_with_release(entry, review, input, send, account, update, |_, _| {
+    run_local(entry, review, input, send, account, update, |_, _| {
         panic!("unexpected publication")
     })
 }
 
-pub(super) fn run_with_release<B: BufRead>(
+pub(super) enum Local {
+    Publish(release::Candidate),
+    Daily(super::daily::Action),
+}
+
+pub(super) fn run_local<B: BufRead>(
     entry: &str,
     review: &Review,
     input: &mut B,
     send: impl Fn(String) -> io::Result<String>,
     account: impl Fn(&Read, AccountAction) -> io::Result<()>,
     update: impl Fn(&str, &str, &mut B) -> super::Result<Option<super::reload::Change>>,
-    publish: impl Fn(release::Candidate, &mut B) -> io::Result<()>,
+    act: impl Fn(Local, &mut B) -> io::Result<()>,
 ) -> io::Result<Option<super::reload::Change>> {
     let reads = &review.available;
     let missing = &review.missing;
@@ -537,6 +544,11 @@ pub(super) fn run_with_release<B: BufRead>(
     if !review.publications.is_empty() {
         println!("Local build proposals   /releases   /publish NUMBER");
     }
+    if !review.flows.reviewed.is_empty() {
+        println!(
+            "Daily workflows   /daily HH:MM TIMEZONE FLOW_ID [JSON_OBJECT]   /schedules   /unschedule ID"
+        );
+    }
     println!("Team ready. Entrypoint {entry}.\n{HELP}");
     loop {
         print!("operator > ");
@@ -550,7 +562,7 @@ pub(super) fn run_with_release<B: BufRead>(
         }
         let line = line.trim();
         let (command, args) = match line.split_once(char::is_whitespace) {
-            Some(("/run", args)) => ("/run", args),
+            Some(pair @ ("/run" | "/daily", _)) => pair,
             _ => line.split_once(' ').unwrap_or((line, "")),
         };
         match command {
@@ -571,11 +583,28 @@ pub(super) fn run_with_release<B: BufRead>(
                     .ok()
                     .and_then(|i| i.checked_sub(1));
                 match candidate.take() {
-                    Some(proposal) if Some(proposal.index) == index => publish(proposal, input)?,
+                    Some(proposal) if Some(proposal.index) == index => {
+                        act(Local::Publish(proposal), input)?
+                    }
                     other => {
                         candidate = other;
                         println!("No matching build in the latest reply. See /releases.");
                     }
+                }
+            }
+            "/daily" | "/schedules" | "/unschedule" => {
+                use super::daily::Prompt;
+                match super::daily::prompt(review, command, args.trim(), input)? {
+                    Prompt::Apply(action) => act(Local::Daily(action), input)?,
+                    Prompt::Invalid
+                        if command == "/daily"
+                            && (args.contains(['{', '['])
+                                || args.split_whitespace().nth(3).is_some())
+                            && !resume_after_rejection(input, "Schedule input rejected.")? =>
+                    {
+                        return Ok(None);
+                    }
+                    Prompt::Invalid | Prompt::Cancelled => (),
                 }
             }
             "/flows" => {
@@ -951,6 +980,9 @@ mod workflow_tests {
             "/run briefing [",
             "/run\tbriefing\t{",
             "/run {",
+            "/daily 09:00 UTC briefing {",
+            "/daily\t09:00 UTC briefing [",
+            "/daily 09:00 UTC briefing invalid",
         ] {
             let script = format!(
                 "{first}\n  \"topic\": \"private\"\n}}\n/run briefing\n/resume-chat now\n/ask research:main go\n/resume-chat\n/quit\ntail\n"

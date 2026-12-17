@@ -394,6 +394,8 @@ test('Advanced reviews activation inputs and every cross-member output before sa
     await enterAdvanced(document);
     await click(document, 'Review package');
     const sharing = document.querySelector('[aria-label="Workflow data sharing"]');
+    assert.match(document.body.textContent, /\/daily 09:00 UTC briefing/);
+    assert.match(document.body.textContent, /\/unschedule ID/);
     assert.match(sharing.textContent, /planner:main receives all run inputs/);
     assert.match(sharing.textContent, /editor:main receives all run inputs/);
     assert.ok(sharing.textContent.includes('/run briefing'));

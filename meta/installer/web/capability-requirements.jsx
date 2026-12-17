@@ -181,6 +181,19 @@ export function PortableTeamReview({ plan, validation, children }) {
         <input type="text" readOnly spellCheck={false} value={`${project} ${validation.portable_team_sha256}`}
           onFocus={event => event.currentTarget.select()} onClick={event => event.currentTarget.select()} />
       </label>
+      {plan.flows?.length > 0 && <details>
+        <summary>Run once or every day</summary>
+        <p>At the destination operator prompt, use <code>/flows</code> to check the steps.
+          Choose a workflow and replace the example time and time zone before confirming a daily run.</p>
+        {plan.flows.map(flow => <p key={flow.id}>
+          <strong>{flow.name}</strong><br />
+          <code>/run {flow.id}</code><br />
+          <code>/daily 09:00 UTC {flow.id}</code>
+        </p>)}
+        <p>Keep the operator running. Late starts may be skipped and runs can overlap.
+          Check <code>/schedules</code> or stop future runs with <code>/unschedule ID</code>.
+          {publications.length > 0 && " A scheduled run cannot approve a release."}</p>
+      </details>}
     </section>
   );
 }

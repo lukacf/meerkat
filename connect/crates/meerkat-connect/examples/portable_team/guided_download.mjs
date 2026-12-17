@@ -85,11 +85,17 @@ try {
   const instructions = await review.innerText();
   assert.ok(instructions.includes('--check --draft-startup NEW_FILE'));
   assert.ok(instructions.includes('/http') && instructions.includes('--startup-login SERVER'));
-  if (!studio) {
-    const sharing = await review.getByLabel('Workflow data sharing').innerText();
+  const sharing = await review.getByLabel('Workflow data sharing').innerText();
+  if (studio) {
+    assert.ok(sharing.includes('producer:main shares the full output of step build with tester:main.'));
+    assert.ok(sharing.includes('tester:main receives all run inputs.'));
+  } else {
     assert.ok(sharing.includes('research:main shares the full output of step research with editor:main.'));
     assert.ok(sharing.includes('editor:main receives all run inputs.'));
   }
+  await review.getByText('Run once or every day', { exact: true }).click();
+  assert.ok((await review.innerText()).includes('/daily 09:00 UTC ' + (studio ? 'prototype' : 'briefing')));
+  if (studio) assert.ok((await review.innerText()).includes('A scheduled run cannot approve a release.'));
   await review.getByText('Inspect ' + filename, { exact: true }).click();
   await review.locator('pre').waitFor();
   assert.deepEqual(downloads, []);

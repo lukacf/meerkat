@@ -371,6 +371,10 @@ requires checking the native ledger before retrying. Pass that ID and the
 targets and native state. See the [two-member run](tests/portable_http/flow.rs)
 or [try it locally](examples/portable_team/README.md#run-a-two-member-briefing).
 The host needs no Forge process or independent workflow scheduler.
+The interactive example can [run a reviewed workflow daily](examples/portable_team/README.md#set-a-daily-time).
+Core owns the calendar. Each occurrence uses its delivery key to start
+one Meta run with the reviewed role targets. The operator approves the
+schedule separately from any release.
 
 With `meta-host`, the same library reads the [base destination](examples/portable_team/launch-brief.history.json)
 and [additional reads](examples/portable_team/launch-brief.decision.json)

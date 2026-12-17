@@ -99,6 +99,18 @@ class StudioGuide:
                            "resource": "studio-ideas", "purpose": "game-design"}],
                 "may_request": [{"role": "service_connector", "effect": "write", "operation": "build.publish",
                                  "resource": "studio-daily", "purpose": "game-release", "review": "operator"}]}}
+            blueprint["flows"] = [{
+                "id": "prototype", "name": "Game prototype",
+                "description": "Propose a browser game and review its source privately.",
+                "steps": [
+                    {"id": "build", "agent": "producer:main",
+                     "prompt": "Use issues.read on studio-ideas to choose one idea. Propose a self-contained "
+                               "HTML game in your reply for private review. Keep the game offline."},
+                    {"id": "review", "agent": "tester:main", "depends_on": ["build"],
+                     "prompt": "Review the source only. Could a new player finish one round on a phone "
+                               "without instructions? Explain the controls and flag likely obstacles. "
+                               "Leave execution, device playtesting, hosting and release pending."},
+                ]}]
         return {"proposal": blueprint, "guide": {
             "brief": brief, "question": followup, "design_changed": True,
             "message": "The producer prepares a private build and the playtester checks it before release.",
@@ -158,9 +170,21 @@ async def test_daily_studio_clarifies_success_release_and_scope_before_build(stu
     team = json.loads(data)
     assert team["schema_version"] == 2
     assert team["requirements"] == preview["resolved"]["requirements"] == plan.model_dump(mode="json")
-    profiles = tomllib.loads(team["definition_toml"])["profiles"]
+    definition = tomllib.loads(team["definition_toml"])
+    profiles = definition["profiles"]
     assert set(profiles) == {"producer", "tester"}
     assert all(row["tools"]["read_only"] and not row["tools"]["schedule"] for row in profiles.values())
+    [flow] = saved["proposal"]["flows"]
+    assert flow["id"] == "prototype"
+    build, review = flow["steps"]
+    assert (build["agent"], review["agent"]) == ("producer:main", "tester:main")
+    assert "issues.read on studio-ideas" in build["prompt"] and "HTML game" in build["prompt"]
+    assert "Review the source only" in review["prompt"] and "device playtesting" in review["prompt"]
+    steps = definition["flows"]["prototype"]["steps"]
+    assert set(steps) == {"build", "review"}
+    assert steps["build"]["role"] == "producer" and steps["build"]["depends_on"] == []
+    assert steps["review"]["role"] == "tester" and steps["review"]["depends_on"] == ["build"]
+    assert steps["review"]["message"].endswith("Output from build:\n{{ steps.build }}")
     assert not preview["files"] and not preview["package_availability"]["available"]
     with pytest.raises(ValueError, match="capability requirements"):
         build_archive(saved["proposal"])

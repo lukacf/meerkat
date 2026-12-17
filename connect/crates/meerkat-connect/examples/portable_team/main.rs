@@ -1,5 +1,6 @@
 //! Small trusted single-operator host. The operator owns stdin and the
 //! destination files. Never expose this stream to an agent or the network.
+mod daily;
 mod draft;
 mod http;
 mod open;
@@ -396,7 +397,14 @@ async fn run_team(
         additions: &additions,
         config,
     };
-    let change = Box::pin(serve(prepared, accounts, options.interactive, &inputs)).await?;
+    let change = Box::pin(serve(
+        prepared,
+        accounts,
+        options.interactive,
+        &inputs,
+        &local.generation_dir,
+    ))
+    .await?;
     Ok(change.map(|change| (change, selected)))
 }
 
@@ -405,6 +413,7 @@ async fn serve(
     accounts: Option<http::Accounts<'_>>,
     interactive: bool,
     inputs: &reload::Inputs<'_>,
+    generation: &std::path::Path,
 ) -> Result<Option<reload::Change>> {
     let PreparedMetaTeam {
         definition: _,
@@ -424,17 +433,19 @@ async fn serve(
     };
     let review = if interactive {
         let team = PortableTeam::parse(&inputs.options.project, inputs.team)?;
+        let mut flows = operator::Workflows::from_team(&team)?;
+        flows.binding = daily::binding(inputs);
         Some(Arc::new(operator::Review {
             publications: publication_requests,
             available: optional_reads,
             missing: unconfigured_reads,
             suggestions: hosted_suggestions,
-            flows: operator::Workflows::from_team(&team)?,
+            flows,
         }))
     } else {
         None
     };
-    let runtime = Box::pin(builder.build()).await?;
+    let runtime = Arc::new(Box::pin(builder.build()).await?);
     let result = loop {
         let change = match Box::pin(stdio::serve(
             &runtime,
@@ -442,6 +453,7 @@ async fn serve(
             review.clone(),
             inputs,
             accounts.as_ref(),
+            generation,
         ))
         .await
         {

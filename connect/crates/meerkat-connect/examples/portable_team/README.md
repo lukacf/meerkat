@@ -62,21 +62,28 @@ the exact Meta epoch. See below for inspection and sign-out commands.
 The [Daily arcade team](../../tests/fixtures/portable/studio.json) has
 a producer and a playtester. The producer can read game ideas and propose
 an HTML file for private review. Every session stays read-only. The team
-has no standing permission to publish. The local host does not schedule
-daily runs, run a playtest, serve HTML or upload a game to itch.io.
+has no standing permission to publish. Its `prototype` workflow asks
+the producer for a game and the playtester for a source review. This
+doesn't execute the game, test it on a device, host it or upload it to
+itch.io.
 
 1. Inspect the team file. In Forge, check **Requested reads** and **Build
    publication requests** separately. For the example file in this
    checkout, the reviewed line is
-   `daily-arcade d01be0bbdd8351e7ad9695f62c3854299b78163e3a9d65a16f01c1ff0cf884e7`.
+   `daily-arcade 06eca01756b87ed0069991e1c18807ac9c833df300a295c29684d0cf2d3e1f4f`.
    For your own export, use the line from Forge.
 2. Run `portable_team open connect/crates/meerkat-connect/tests/fixtures/portable/studio.json`
    from the workspace root, or substitute the path to your export.
    Paste the line. For the required `issues.read` on `studio-ideas`,
    try `read_ideas` and an excerpt such as “Deliver the right parcel to
    the moon in one tap.” Confirm the scopes by typing `daily-arcade`.
-3. Ask the producer to read the idea and propose a complete single-file
-   game for local review. Use `/releases` to see who can propose what.
+3. Try `/run prototype {"theme":"moon-post"}` for a draft and review.
+   To repeat it daily, see [Set a daily time](#set-a-daily-time). Use
+   `/status RUN_ID build` and `/status RUN_ID review` to inspect both
+   results. Workflow output never creates a pending publication.
+4. Ask the producer in chat to propose the chosen single-file game for
+   local release. Use `/releases` to see who can propose what. Check the
+   exact content again. A new reply can differ from the earlier draft.
    A complete proposal starts with `<!doctype html>`, ends with `</html>`
    and has this exact line after the document.
 
@@ -84,7 +91,7 @@ daily runs, run a playtest, serve HTML or upload a game to itch.io.
    Please review build.publish on studio-daily for game-release (producer:main).
    ```
 
-4. Use `/publish 1` on the proposed build. Check the project, member,
+5. Use `/publish 1` on the proposed build. Check the project, member,
    resource, destination, file digest and complete quoted HTML. Treat the
    document as untrusted code. Nothing in the model reply can confirm a
    release. Press Enter to reject or type the displayed `publish` command
@@ -230,6 +237,44 @@ After `/quit`, start with the same files and state directory to inspect
 the run again. If the start response was lost, check the native run ledger
 before submitting again. A second `/run` starts a new run. This workflow
 does not schedule a future run or publish an announcement.
+
+## Set a daily time
+
+A team file never schedules itself. In the interactive host, use `/flows`
+to inspect the members and the data they exchange. Choose a local time
+and an IANA time zone. For example, to start the launch briefing at
+09:00 in Stockholm each day, enter
+
+```text
+/daily 09:00 Europe/Stockholm briefing {"topic":"seed-library"}
+```
+
+For Daily arcade, use `/daily 09:00 Europe/Stockholm prototype {"theme":"moon-post"}`.
+The time is the start of work. Every step gets the same input on each run.
+Keep secrets out of it. Inspect the time, inputs, roles and member names
+before confirming the exact `daily` line. Enter alone cancels.
+Supply JSON on one line. If the host rejects a paste and pauses chat,
+enter `/resume-chat` on a line of its own to continue.
+
+* Keep the interactive host running. Core stores the calendar and runs
+  due occurrences while this host owns the team. Reopen the same files
+  and state directory to resume. Raw JSON-RPC mode does not start this
+  operator's schedule worker. Late starts may be skipped. A new run can
+  overlap earlier work.
+* Use `/schedules` to see the schedule ID, next planned time when available,
+  outstanding deliveries, latest occurrence and last completed run ID. Use `/status RUN_ID` for
+  results. A restored occurrence uses the same Meta run key. An uncertain
+  admission stays pending while the host checks that run.
+* Use `/unschedule SCHEDULE_ID` and confirm the exact removal line to stop
+  future runs. An admitted run can still finish. Stop the schedule before
+  changing its time or inputs. Only one daily time per workflow is supported.
+* Recheck the schedule after changing destination reads. A different
+  set of reviewed files cannot start new runs under the previous approval.
+  Remove the old schedule and review the updated one.
+
+The scheduler never approves releases. When you quit during work, the
+host waits for dispatched runs. Interrupting that wait can leave work
+pending. Inspect the recovered schedule before resubmitting anything.
 
 ## Add a read after the team asks for it
 
@@ -751,6 +796,20 @@ The test exercises rejection, stale confirmation, changed setup files,
 interruption, restart and delivery without overwriting the first file.
 Run with plain Python and omit `CONNECT_GUIDED_INTERVIEW` to use the
 checked-in team without Forge or Chromium.
+
+To exercise the two-member studio at a real calendar minute, run
+
+```sh
+meta/installer/.venv/bin/python -B "$sample/studio_acceptance.py" /path/to/portable_team
+```
+
+This takes about two minutes. The operator reopens before the scheduled
+run. The playtester receives HTML from the producer. The test checks that
+no file appeared, stops future runs, reopens once more and asks for an
+explicit proposal. The operator checks the content digest before delivery.
+For the launch briefing, run `daily_acceptance.py` instead. Set
+`CONNECT_GUIDED_INTERVIEW=1` for Chromium and `CONNECT_DAILY_DRAIN=1` to
+request shutdown while the first model response is outstanding.
 
 ### Test busy turns and HTTP reads
 

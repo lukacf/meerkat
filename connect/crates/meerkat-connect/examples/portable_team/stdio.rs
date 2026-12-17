@@ -1,7 +1,7 @@
 //! Trusted operator stdio. Only Meta interprets requests and produces replies.
 
 use super::{
-    Id,
+    Id, daily,
     http::{AccountAction, Accounts},
     operator, release, reload,
 };
@@ -22,6 +22,7 @@ enum Command {
 
 enum Request {
     Operator(Command, oneshot::Sender<String>),
+    Daily(daily::Action, oneshot::Sender<String>),
     Hold(release::Candidate, oneshot::Sender<Option<release::Prompt>>),
     Decide(bool, oneshot::Sender<String>),
     Preview(Vec<u8>, oneshot::Sender<Result<reload::Preview, String>>),
@@ -66,7 +67,7 @@ fn exchange(
     };
     let send = |line| submit(Command::Rpc(line));
     if let Some(reads) = interactive {
-        return operator::run_with_release(
+        return operator::run_local(
             &entry,
             &reads,
             &mut input,
@@ -94,7 +95,23 @@ fn exchange(
                         .map_err(|_| "no preview received")??)
                 })
             },
-            |candidate, input| {
+            |action, input| {
+                let candidate = match action {
+                    operator::Local::Daily(action) => {
+                        let (reply, response) = oneshot::channel();
+                        requests
+                            .blocking_send(Request::Daily(action, reply))
+                            .map_err(|_| io::Error::other("Meta stopped"))?;
+                        println!(
+                            "{}",
+                            response.blocking_recv().map_err(|_| io::Error::other(
+                                "Schedule change uncertain. Check /schedules."
+                            ))?
+                        );
+                        return Ok(());
+                    }
+                    operator::Local::Publish(candidate) => candidate,
+                };
                 let (reply, response) = oneshot::channel();
                 requests
                     .blocking_send(Request::Hold(candidate, reply))
@@ -134,11 +151,12 @@ fn exchange(
 }
 
 pub(super) async fn serve(
-    runtime: &UnifiedRuntime,
+    runtime: &Arc<UnifiedRuntime>,
     entry: &str,
     interactive: Option<Arc<operator::Review>>,
     inputs: &reload::Inputs<'_>,
     accounts: Option<&Accounts<'_>>,
+    generation: &std::path::Path,
 ) -> super::Result<Option<reload::Change>> {
     if let Some(review) = &interactive
         && !review
@@ -184,6 +202,42 @@ pub(super) async fn serve(
     if interactive.is_none() {
         eprintln!("Team ready. Entrypoint {entry}. Send Meta JSON-RPC on stdin. EOF shuts down.");
     }
+    let scheduler = match &interactive {
+        Some(review) if !review.flows.reviewed.is_empty() => Some(
+            Box::pin(daily::Daily::start(
+                runtime,
+                review.clone(),
+                &generation.join("reviewed-flows.sqlite"),
+            ))
+            .await?,
+        ),
+        _ => None,
+    };
+    let result = Box::pin(serve_commands(
+        runtime,
+        entry,
+        interactive,
+        inputs,
+        accounts,
+        scheduler.as_ref(),
+        &context,
+    ))
+    .await;
+    if let Some(owner) = scheduler {
+        Box::pin(owner.shutdown()).await?;
+    }
+    result
+}
+
+async fn serve_commands(
+    runtime: &UnifiedRuntime,
+    entry: &str,
+    interactive: Option<Arc<operator::Review>>,
+    inputs: &reload::Inputs<'_>,
+    accounts: Option<&Accounts<'_>>,
+    scheduler: Option<&daily::Daily>,
+    context: &IdentityFirstContext,
+) -> super::Result<Option<reload::Change>> {
     let entry = entry.to_owned();
 
     // A blocking terminal read cannot be cancelled. Keep it off Tokio's
@@ -232,6 +286,23 @@ pub(super) async fn serve(
             let _ = reply.send(status);
             continue;
         }
+        if let Request::Daily(action, reply) = request {
+            let status = match (&scheduler, &review) {
+                (Some(owner), Some(plan)) if runtime.speaks_for_composition() => {
+                    if matches!(action, daily::Action::Create(_)) && !inputs.files_unchanged() {
+                        "Cannot schedule after a reviewed file changed. Restore the original files."
+                            .into()
+                    } else {
+                        Box::pin(owner.execute(plan, action)).await.unwrap_or_else(|_| {
+                            "Schedule operation unconfirmed. Check the time zone and /schedules before retrying.".into()
+                        })
+                    }
+                }
+                _ => "Daily workflows require the active reviewed team.".into(),
+            };
+            let _ = reply.send(status);
+            continue;
+        }
         if let Request::Hold(candidate, reply) = request {
             let result = match &review {
                 Some(review) => Box::pin(release::hold(
@@ -268,7 +339,7 @@ pub(super) async fn serve(
                     let _ = reply.send(result);
                     return;
                 }
-                Request::Decide(..) | Request::Hold(..) => unreachable!(),
+                Request::Decide(..) | Request::Daily(..) | Request::Hold(..) => unreachable!(),
             };
             let response = match command {
                 Command::Rpc(line) => {
@@ -283,7 +354,7 @@ pub(super) async fn serve(
                         &line,
                         Duration::from_secs(60),
                         None,
-                        Some(&context),
+                        Some(context),
                     ))
                     .await;
                     if let Some(scope) = scope {

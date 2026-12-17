@@ -75,6 +75,9 @@ pub enum DeclarationError {
 /// supply model settings and extensions. Keep the state paths, storage,
 /// roster, hooks, definition, topology and MCP policy intact.
 pub struct LocalTeam {
+    /// Private state directory within the claimed generation. Open any
+    /// host-owned stores only while this runtime holds its claim.
+    pub generation_dir: std::path::PathBuf,
     pub prepared: PreparedMetaTeam,
     pub selection: TeamSelection,
     /// The live catalog used for this build. Withdrawals can only narrow
@@ -305,6 +308,7 @@ impl<'a> LocalDeployment<'a> {
             return Err(SelectionError::Conflict.into());
         }
         Ok(LocalTeam {
+            generation_dir: state,
             prepared,
             selection: selected,
             destination: self.records,

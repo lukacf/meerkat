@@ -71,6 +71,17 @@ def session(binary, root, team, review_line, first=False):
 
         def command(line):
             send(line)
+            if line.startswith(("/daily ", "/unschedule ")):
+                from daily_acceptance import DAILY, REMOVE, review_prompt
+                daily = line.startswith("/daily ")
+                rendered, answer = review_prompt(child, DAILY if daily else REMOVE)
+                assert answer, rendered
+                if daily:
+                    assert all(word in rendered for word in
+                               ("prototype", "producer:main", "tester:main", "moon-post", line.split()[1]))
+                else:
+                    assert answer == "remove " + line.split()[1]
+                send(answer)
             return prompt(child, 70)
 
         def hold():

@@ -123,11 +123,12 @@ toolkit-mobkit = { path = "../toolkit-mobkit", features = ["native-host"], optio
 # Read-only recovery observation for the real Driver late-adoption child control.
 toolkit-mobkit = { path = "../toolkit-mobkit", features = ["test-support"] }
 # Exercise the MCP adapter and restart fixtures with setup disabled.
-meerkat-runtime = { workspace = true, features = ["sqlite-store"] }
 meerkat-store = { workspace = true, features = ["sqlite"] }
 nix = "=0.31.3"
 
 [dev-dependencies]
+url.workspace = true
+meerkat-runtime = { workspace = true, features = ["sqlite-store"] }
 futures-util = "0.3"
 meerkat-llm-core.workspace = true
 clap = { version = "4.5", features = ["derive"] }

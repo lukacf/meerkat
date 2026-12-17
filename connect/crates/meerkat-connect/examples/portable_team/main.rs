@@ -1,5 +1,6 @@
 //! Small trusted single-operator host. The operator owns stdin and the
 //! destination files. Never expose this stream to an agent or the network.
+mod http;
 mod operator;
 mod stdio;
 
@@ -34,16 +35,16 @@ struct Options {
     /// SHA-256 from the operator's independent review of the entire team.
     #[arg(long)]
     approved_sha256: String,
-    /// Trusted local excerpts scoped to specific members. Never from the team.
-    #[arg(long)]
-    snapshots: Option<PathBuf>,
-    /// Required with --snapshots at startup. Use the digest reviewed with --check.
-    #[arg(long, requires = "snapshots")]
-    snapshots_sha256: Option<String>,
+    /// Reviewed destination file with local excerpts and optional HTTP reads.
+    #[arg(long, visible_alias = "snapshots")]
+    destination: Option<PathBuf>,
+    /// Required with --destination at startup. Use the digest reviewed with --check.
+    #[arg(long, requires = "destination", visible_alias = "snapshots-sha256")]
+    destination_sha256: Option<String>,
     /// Trusted destination model settings, loaded by the Meta gateway parser.
     #[arg(long)]
     meerkat_config: Option<PathBuf>,
-    /// Print the checked team and optional grant targets as JSON without starting Meta.
+    /// Print the startup reads and optional grant targets as JSON without starting Meta.
     #[arg(long, conflicts_with = "state_dir")]
     check: bool,
     /// Offer local operator commands instead of raw Meta JSON-RPC.
@@ -58,7 +59,28 @@ struct Options {
 #[serde(deny_unknown_fields)]
 struct Destination {
     project: Id,
+    #[serde(default)]
     snapshots: Vec<Excerpt>,
+    #[serde(default)]
+    http_reads: Vec<http::Route>,
+}
+
+struct Sources {
+    local: Arc<SnapshotCatalog>,
+    routes: http::Routes,
+}
+
+impl Sources {
+    fn contains(&self, row: &meerkat_connect::embedded::ReadRequirement<'_>) -> bool {
+        self.local.contains(row)
+            || (row.operator_reviewed
+                && self.routes.values().any(|(member, read)| {
+                    let request = read.request();
+                    member == row.member
+                        && request.access == *row.access
+                        && request.purpose == *row.purpose
+                }))
+    }
 }
 
 #[derive(Deserialize)]
@@ -74,20 +96,34 @@ struct Excerpt {
     data: serde_json::Map<String, Value>,
 }
 
-fn catalog(team: &PortableTeam, project: &str, source: Option<&[u8]>) -> Result<SnapshotCatalog> {
-    let mut catalog = SnapshotCatalog::default();
+fn catalog(team: &PortableTeam, project: &str, source: Option<&[u8]>) -> Result<Sources> {
+    let mut local = SnapshotCatalog::default();
+    let mut routes = http::Routes::new();
     let mut names = BTreeSet::new();
     if let Some(bytes) = source {
         let input: Destination =
-            serde_json::from_slice(bytes).map_err(|_| "invalid destination snapshot document")?;
+            serde_json::from_slice(bytes).map_err(|_| "invalid destination document")?;
         if input.project.as_str() != project {
-            return Err("snapshot project differs from the reviewed project".into());
+            return Err("destination project differs from the reviewed project".into());
+        }
+        for row in input.http_reads {
+            if !names.insert(row.tool.clone()) {
+                return Err("use a different tool name for every destination scope".into());
+            }
+            let member = row.member.clone();
+            let read = row.reviewed()?;
+            if routes
+                .insert(read.request().server, (member, read))
+                .is_some()
+            {
+                return Err("use a distinct MCP server name for each HTTP read".into());
+            }
         }
         for row in input.snapshots {
             if !names.insert(row.tool.clone()) {
                 return Err("use a different tool name for every destination scope".into());
             }
-            catalog.insert(
+            local.insert(
                 SnapshotScope {
                     project: input.project.clone(),
                     member: row.member,
@@ -108,6 +144,10 @@ fn catalog(team: &PortableTeam, project: &str, source: Option<&[u8]>) -> Result<
             )?;
         }
     }
+    let catalog = Sources {
+        local: Arc::new(local),
+        routes,
+    };
     let mut missing = Vec::new();
     let mut expected = 0;
     for row in team.plan.requirements()? {
@@ -131,7 +171,7 @@ fn catalog(team: &PortableTeam, project: &str, source: Option<&[u8]>) -> Result<
         return Err(missing.join("\n").into());
     }
     if expected != names.len() {
-        return Err("snapshot document contains unused scopes".into());
+        return Err("destination document contains unused or duplicate scopes".into());
     }
     Ok(catalog)
 }
@@ -144,37 +184,64 @@ async fn run(options: Options) -> Result<()> {
     }
     let project = &options.project;
     let team = PortableTeam::parse(project, &bytes)?;
-    let snapshots = options.snapshots.map(fs::read).transpose()?;
-    let snapshot_digest = snapshots.as_deref().map(ContentDigest::of_bytes);
-    if !options.check && snapshot_digest.is_some() && options.snapshots_sha256.is_none() {
-        return Err("review the snapshots with --check and supply --snapshots-sha256".into());
+    let destination = options.destination.map(fs::read).transpose()?;
+    let destination_digest = destination.as_deref().map(ContentDigest::of_bytes);
+    if !options.check && destination_digest.is_some() && options.destination_sha256.is_none() {
+        return Err("review the destination with --check and supply --destination-sha256 (alias --snapshots-sha256)".into());
     }
-    if let Some(pin) = options.snapshots_sha256
-        && snapshot_digest.as_ref() != Some(&ContentDigest::parse(pin)?)
+    if let Some(pin) = options.destination_sha256
+        && destination_digest.as_ref() != Some(&ContentDigest::parse(pin)?)
     {
-        return Err("snapshot file differs from the reviewed SHA-256".into());
+        return Err("destination or snapshot file differs from the reviewed SHA-256".into());
     }
-    let records = Arc::new(catalog(&team, project, snapshots.as_deref())?);
+    let records = catalog(&team, project, destination.as_deref())?;
     let config = options
         .meerkat_config
         .as_deref()
         .map(meerkat_mobkit::gateway_composition::load_gateway_host_config)
         .transpose()?
         .unwrap_or_default();
-    let reads = HostReads::new(records.clone());
+    // Validate all optional names and routes before creating any durable state.
+    // The check uses a memory-only account service and starts no server.
+    let local = records.local.clone();
+    let (reads, _) = http::Accounts::attach(
+        HostReads::new(local.clone()),
+        project,
+        &records.routes,
+        None,
+        &config,
+    )?;
     if options.check {
+        let mut startup = Vec::new();
+        for row in team
+            .plan
+            .requirements()?
+            .filter(|row| !row.operator_reviewed)
+        {
+            let name = local.tool_name(&row).ok_or("startup record unavailable")?;
+            startup.push(serde_json::json!({
+                "identity": row.member,
+                "operation": row.access.operation,
+                "resource": row.access.resource,
+                "purpose": row.purpose,
+                "tool": name,
+            }));
+        }
         let prepared = team.prepare_meta(Some(reads))?;
         let report = serde_json::json!({
             "project": project,
             "team_sha256": approved.as_str(),
-            "snapshots_sha256": snapshot_digest.as_ref().map(ContentDigest::as_str),
+            "snapshots_sha256": destination_digest.as_ref().map(ContentDigest::as_str),
+            "destination_sha256": destination_digest.as_ref().map(ContentDigest::as_str),
             "entrypoint": prepared.entrypoint.as_str(),
+            "startup_reads": startup,
             "optional_reads": prepared.optional_reads.iter().map(operator::report).collect::<Vec<_>>(),
         });
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
 
+    team.prepare_meta(Some(reads))?;
     // A different destination input must never inherit a live grant for an
     // earlier meaning of the same name. Keep its state entirely separate.
     let root = options
@@ -182,7 +249,7 @@ async fn run(options: Options) -> Result<()> {
         .ok_or("missing destination state directory")?
         .join(ContentDigest::of_bytes(project.as_bytes()).as_str())
         .join(
-            snapshot_digest
+            destination_digest
                 .unwrap_or_else(|| ContentDigest::of_bytes(&[]))
                 .as_str(),
         );
@@ -210,17 +277,26 @@ async fn run(options: Options) -> Result<()> {
         .await?;
     let state = root.join(selected.generation.to_string());
     dirs.create(&state)?;
-    serve(
+    let (reads, accounts) = http::Accounts::attach(
+        HostReads::new(local),
+        project,
+        &records.routes,
+        Some(&state),
+        &config,
+    )?;
+    Box::pin(serve(
         team.prepare_meta(Some(reads))?,
+        accounts,
         &state,
         config,
         options.interactive,
-    )
+    ))
     .await
 }
 
 async fn serve(
     team: PreparedMetaTeam,
+    accounts: Option<http::Accounts>,
     state: &Path,
     config: meerkat_core::Config,
     interactive: bool,
@@ -237,11 +313,12 @@ async fn serve(
         .continuity_from_state_dir(state)
         .await?;
     let runtime = Box::pin(builder.build()).await?;
-    let result = stdio::serve(
+    let result = Box::pin(stdio::serve(
         &runtime,
         entrypoint.as_str(),
         interactive.then_some(optional_reads),
-    )
+        accounts.as_ref(),
+    ))
     .await;
     let report = Box::pin(runtime.shutdown()).await;
     result?;
@@ -253,7 +330,7 @@ async fn serve(
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
-    run(Options::parse()).await
+    Box::pin(run(Options::parse())).await
 }
 
 #[cfg(test)]
@@ -264,7 +341,7 @@ mod tests {
     const EXCERPTS: &[u8] = include_bytes!("launch-brief.snapshots.json");
     const PROJECT: &str = "launch-brief";
 
-    fn two_optional_reads() -> (PortableTeam, SnapshotCatalog, SnapshotCatalog) {
+    fn two_optional_reads() -> (PortableTeam, Arc<SnapshotCatalog>, Arc<SnapshotCatalog>) {
         let mut export: Value = serde_json::from_slice(TEAM).unwrap();
         let requests = export["requirements"]["may_request"]
             .as_array_mut()
@@ -286,7 +363,7 @@ mod tests {
         records["snapshots"][1]["tool"] = "archived_decision".into();
         records["snapshots"][2]["tool"] = "launch_decision".into();
         let swapped = load(&records);
-        (team, reviewed, swapped)
+        (team, reviewed.local, swapped.local)
     }
 
     #[test]
@@ -296,7 +373,7 @@ mod tests {
 
         let (team, reviewed, swapped) = two_optional_reads();
         let member = team.entrypoint.as_str();
-        let plan = team.plan.with_reviewed_names(&reviewed).unwrap();
+        let plan = team.plan.with_reviewed_names(reviewed.as_ref()).unwrap();
         assert!(
             plan.reviewed_tools()
                 .map(|(row, name)| (row.access.resource.as_str(), name.as_str()))
@@ -307,20 +384,20 @@ mod tests {
         );
         let session = SessionId::new();
         assert!(
-            plan.for_member(session.clone(), member, &reviewed)
+            plan.for_member(session.clone(), member, reviewed.as_ref())
                 .unwrap()
                 .is_some()
         );
         for id in [session, SessionId::new()] {
             assert!(matches!(
-                plan.for_member(id, member, &swapped),
+                plan.for_member(id, member, swapped.as_ref()),
                 Err(PlanError::Registration(
                     RegistrationError::ReviewedNameMismatch
                 ))
             ));
         }
         assert!(matches!(
-            plan.with_reviewed_names(&swapped),
+            plan.with_reviewed_names(swapped.as_ref()),
             Err(PlanError::Registration(
                 RegistrationError::ReviewedNameMismatch
             ))
@@ -341,7 +418,7 @@ mod tests {
         };
         use meerkat_mobkit::{SessionHook, member_comms_id::roster_member_id_for_identity};
 
-        struct Direct(SnapshotCatalog);
+        struct Direct(Arc<SnapshotCatalog>);
         impl ReadResolver for Direct {
             fn required(&self, intent: ReadIntent<'_>) -> Option<Arc<dyn PreparedRead>> {
                 self.0.required(intent)
@@ -410,7 +487,7 @@ mod tests {
         ] {
             let team = PortableTeam::parse(project, source).unwrap();
             let local = catalog(&team, project, Some(records)).unwrap();
-            team.into_meta_builder(Some(HostReads::new(Arc::new(local))))
+            team.into_meta_builder(Some(HostReads::new(local.local)))
                 .unwrap();
         }
     }
@@ -460,8 +537,8 @@ mod tests {
                 project: PROJECT.into(),
                 team: team.clone(),
                 approved_sha256: ContentDigest::of_bytes(TEAM).to_string(),
-                snapshots: Some(file.clone()),
-                snapshots_sha256,
+                destination: Some(file.clone()),
+                destination_sha256: snapshots_sha256,
                 meerkat_config: None,
                 state_dir: Some(state.clone()),
                 check: false,
@@ -482,8 +559,8 @@ mod tests {
             project: PROJECT.into(),
             team: file,
             approved_sha256: ContentDigest::of_bytes(TEAM).to_string(),
-            snapshots: None,
-            snapshots_sha256: None,
+            destination: None,
+            destination_sha256: None,
             meerkat_config: None,
             state_dir: Some(state.clone()),
             check: false,

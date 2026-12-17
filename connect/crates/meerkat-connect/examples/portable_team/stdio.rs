@@ -1,6 +1,10 @@
 //! Trusted operator stdio. Only Meta interprets requests and produces replies.
 
-use super::operator;
+use super::{
+    Id,
+    http::{AccountAction, Accounts},
+    operator,
+};
 use meerkat_mobkit::{UnifiedRuntime, handle_unified_rpc_json, rpc::IdentityFirstContext};
 use std::{
     io::{self, BufRead, Read, Write},
@@ -10,7 +14,12 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 
 const MAX_LINE_BYTES: u64 = 1024 * 1024;
-type Request = (String, oneshot::Sender<String>);
+enum Command {
+    Rpc(String),
+    Account { server: Id, action: AccountAction },
+}
+
+type Request = (Command, oneshot::Sender<String>);
 
 pub(super) fn read_line(input: &mut impl BufRead) -> io::Result<Option<String>> {
     let mut line = String::new();
@@ -30,17 +39,29 @@ fn exchange(
     interactive: Option<Vec<operator::Read>>,
 ) -> io::Result<()> {
     let mut input = io::stdin().lock();
-    let send = |line| {
+    let submit = |command| {
         let (reply, response) = oneshot::channel();
         requests
-            .blocking_send((line, reply))
+            .blocking_send((command, reply))
             .map_err(|_| io::Error::other("Meta stopped"))?;
         response
             .blocking_recv()
             .map_err(|_| io::Error::other("Meta stopped before replying"))
     };
+    let send = |line| submit(Command::Rpc(line));
     if let Some(reads) = interactive {
-        return operator::run(&entry, &reads, &mut input, send);
+        return operator::run(&entry, &reads, &mut input, send, |row, action| {
+            let Some(server) = row.mcp_server.clone() else {
+                return Ok(());
+            };
+            if action == AccountAction::Login {
+                println!("Checking the account. Complete any sign-in in your local browser.");
+                io::stdout().flush()?;
+            }
+            let result = submit(Command::Account { server, action })?;
+            println!("{result}");
+            Ok(())
+        });
     }
     while let Some(line) = read_line(&mut input)? {
         let response = send(line)?;
@@ -58,6 +79,7 @@ pub(super) async fn serve(
     runtime: &UnifiedRuntime,
     entry: &str,
     interactive: Option<Vec<operator::Read>>,
+    accounts: Option<&Accounts>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let live = runtime
         .identity_first_context()
@@ -79,13 +101,14 @@ pub(super) async fn serve(
         "jsonrpc": "2.0", "id": "startup", "method": "meta/wait_identity_bootstrap",
         "params": {"target": "startup_ready", "timeout_ms": 60000}
     });
-    let reply = handle_unified_rpc_json(
+    // Keep the large native RPC and login futures off the operator stack.
+    let reply = Box::pin(handle_unified_rpc_json(
         runtime,
         &startup.to_string(),
         Duration::from_secs(65),
         None,
         Some(&context),
-    )
+    ))
     .await;
     let response: serde_json::Value = serde_json::from_str(&reply)?;
     let status = &response["result"];
@@ -105,10 +128,16 @@ pub(super) async fn serve(
         biased;
         interrupt = tokio::signal::ctrl_c() => interrupt?,
         () = async {
-            while let Some((line, reply)) = requests.recv().await {
-                let response = handle_unified_rpc_json(
-                    runtime, &line, Duration::from_secs(60), None, Some(&context),
-                ).await;
+            while let Some((command, reply)) = requests.recv().await {
+                let response = match command {
+                    Command::Rpc(line) => Box::pin(handle_unified_rpc_json(
+                        runtime, &line, Duration::from_secs(60), None, Some(&context),
+                    )).await,
+                    Command::Account { server, action } => match accounts {
+                        Some(owner) => Box::pin(owner.command(&server, action)).await.to_owned(),
+                        None => "No HTTP reads configured.".to_owned(),
+                    },
+                };
                 let _ = reply.send(response);
             }
         } => worker.join().map_err(|_| "operator stdio thread panicked")??,

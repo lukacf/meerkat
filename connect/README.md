@@ -16,7 +16,8 @@ Core handles sign-in, grants, server startup and revocation.
 Start with the [portable team example](crates/meerkat-connect/examples/portable_team/README.md).
 Use `--check` to inspect the team without calling a model. With reviewed
 inputs, use `--interactive` to talk to members and manage their optional
-reads. This development path covers read-only teams. The published
+reads. You can [use a local excerpt alongside a reviewed HTTP read](crates/meerkat-connect/examples/portable_team/README.md#use-a-document-from-an-http-service)
+and sign in through the host browser. This development path covers read-only teams. The published
 0.9.16 packages below use the original setup workflow.
 
 ## Install and use

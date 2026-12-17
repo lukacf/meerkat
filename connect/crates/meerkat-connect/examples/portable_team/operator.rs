@@ -1,7 +1,7 @@
 //! Local presentation only. The operator selects a reviewed scope, Meta
 //! supplies the current gate and grant IDs, and Core adjudicates every use.
 
-use super::stdio::read_line;
+use super::{http::AccountAction, stdio::read_line};
 pub(super) use meerkat_connect::portable::host::ReviewedRead as Read;
 use meerkat_mobkit::identity_first::TurnTicket;
 use serde_json::{Value, json};
@@ -44,6 +44,21 @@ fn matches_grant(row: &Read, grant: &Value) -> bool {
     grant["subject"]["kind"] == "identity"
         && grant["subject"]["identity"] == row.identity.as_str()
         && grant["target"] == target(row)
+}
+
+fn active_grant(row: &Read, grant: &Value) -> bool {
+    matches_grant(row, grant) && grant["status"] == "active"
+}
+
+// An unfinished line may be only a prefix sent by a disconnected writer.
+fn confirmed(input: &mut impl BufRead, expected: &str) -> io::Result<bool> {
+    io::stdout().flush()?;
+    let confirmation = read_line(input)?;
+    let name = confirmation.as_deref().and_then(|line| {
+        line.strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+    });
+    Ok(name == Some(expected))
 }
 
 struct Client<F>(F);
@@ -130,15 +145,60 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
             .collect()
     }
 
+    fn respawn(&self, row: &Read, input: &mut impl BufRead) -> io::Result<()> {
+        println!(
+            "Wait until {} is idle. Rebuilding keeps the conversation but can interrupt new work.",
+            row.identity
+        );
+        print!("Type the exact member name to rebuild, or press Enter to cancel > ");
+        if !confirmed(input, row.identity.as_str())? {
+            println!("Cancelled.");
+            return Ok(());
+        }
+
+        // The operator may have waited beyond the grant window. Recheck the
+        // live route, then take one idle observation immediately before acting.
+        let identity = json!({"identity": row.identity});
+        let list = self.call("meta/tool_grants/list", identity.clone())?;
+        if !gated(row, &list["gate"])
+            || !list["grants"]
+                .as_array()
+                .is_some_and(|grants| grants.iter().any(|g| active_grant(row, g)))
+        {
+            println!("Meta no longer confirms the reviewed gate and grant. Check /reads.");
+            return Ok(());
+        }
+        let status = self.call("meta/member_status", json!({"member_id": row.identity}))?;
+        if status["status"] != "active"
+            || status["progress"]["run_state"] != "idle"
+            || status["progress"]["in_flight_work"] != 0
+            || !status["current_session_id"].is_string()
+        {
+            println!("Meta did not confirm an idle member session. No rebuild requested.");
+            return Ok(());
+        }
+        let receipt = self.call("meta/respawn", identity)?;
+        if receipt["identity"] != row.identity.as_str()
+            || receipt["session_id"] != status["current_session_id"]
+            || !receipt["generation"].is_u64()
+        {
+            return Err(io::Error::other(
+                "Rebuild unconfirmed. Check Meta before retrying.",
+            ));
+        }
+        println!(
+            "Meta rebuilt {} on the same session at generation {}. Check /reads before asking again.",
+            row.identity, receipt["generation"]
+        );
+        Ok(())
+    }
+
     fn review(&self, row: &Read, action: &str, input: &mut impl BufRead) -> io::Result<()> {
         let list = self.call("meta/tool_grants/list", json!({"identity":row.identity}))?;
         let grants = list["grants"]
             .as_array()
             .ok_or_else(|| io::Error::other("Missing grant list"))?;
-        let current: Vec<_> = grants
-            .iter()
-            .filter(|g| matches_grant(row, g) && g["status"] == "active")
-            .collect();
+        let current: Vec<_> = grants.iter().filter(|g| active_grant(row, g)).collect();
         println!("  Active direct grants   {}", current.len());
         for grant in &current {
             // Countdown for display only. Meta reports the actual status.
@@ -168,13 +228,7 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
             print!(
                 "Type the tool name to grant ten minutes of access, or press Enter to cancel > "
             );
-            io::stdout().flush()?;
-            let confirmation = read_line(input)?;
-            let name = confirmation.as_deref().and_then(|line| {
-                line.strip_suffix("\r\n")
-                    .or_else(|| line.strip_suffix('\n'))
-            });
-            if name != Some(row.name.as_str()) {
+            if !confirmed(input, row.name.as_str())? {
                 println!("Cancelled.");
                 return Ok(());
             }
@@ -185,16 +239,29 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
                     "reason": format!("{} on {} for {}",row.operation,row.resource,row.purpose)
                 }),
             )?;
-            if !matches_grant(row, &result["grant"]) || result["grant"]["status"] != "active" {
+            if !active_grant(row, &result["grant"]) {
                 return Err(io::Error::other(
                     "Unexpected grant receipt. Check Meta before retrying.",
                 ));
             }
             if result["applies"] == "at_next_build" {
                 println!("Granted for ten minutes. Takes effect on the next member build.");
+                if row.mcp_server.is_some() && list["gate"]["running"].is_object() {
+                    println!(
+                        "When the member is idle, use /respawn NUMBER with its row from /reads."
+                    );
+                }
             } else {
                 println!("Granted for ten minutes. Ask again in a new turn.");
             }
+        } else if action == "/respawn" {
+            if current.is_empty() || !gated(row, &list["gate"]) {
+                println!(
+                    "Rebuilding requires an active direct grant and the reviewed server gate. Check /reads."
+                );
+                return Ok(());
+            }
+            return self.respawn(row, input);
         } else if action == "/revoke" {
             match current.as_slice() {
                 [] => println!("No direct grant to revoke."),
@@ -220,13 +287,15 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
 }
 
 const HELP: &str = "Write a message to the entrypoint or use /ask MEMBER MESSAGE.
-Commands   /members   /wait MEMBER TICKET   /reads   /grant NUMBER   /revoke NUMBER   /help   /quit";
+Commands   /members   /wait MEMBER TICKET   /reads   /grant NUMBER   /revoke NUMBER   /help   /quit
+HTTP reads   /account NUMBER   /login NUMBER   /logout NUMBER   /respawn NUMBER";
 
 pub(super) fn run(
     entry: &str,
     reads: &[Read],
     input: &mut impl BufRead,
     send: impl Fn(String) -> io::Result<String>,
+    account: impl Fn(&Read, AccountAction) -> io::Result<()>,
 ) -> io::Result<()> {
     let client = Client(send);
     println!("Team ready. Entrypoint {entry}.\n{HELP}");
@@ -259,11 +328,32 @@ pub(super) fn run(
                     client.review(row, command, input)?;
                 }
             }
-            "/grant" | "/revoke" => {
+            "/grant" | "/revoke" | "/respawn" | "/login" | "/account" | "/logout" => {
                 let number = args.trim().parse::<usize>().unwrap_or_default();
                 if let Some(row) = number.checked_sub(1).and_then(|i| reads.get(i)) {
                     show(row, number);
-                    client.review(row, command, input)?;
+                    match command {
+                        "/login" | "/logout" | "/account" | "/respawn"
+                            if row.mcp_server.is_none() =>
+                        {
+                            println!("Choose an HTTP read from /reads.")
+                        }
+                        "/login" => account(row, AccountAction::Login)?,
+                        "/account" => account(row, AccountAction::Status)?,
+                        "/logout" => {
+                            if let Some(server) = &row.mcp_server {
+                                print!(
+                                    "This removes the local sign-in. Revoke member access separately. Type the server name to sign out > "
+                                );
+                                if confirmed(input, server.as_str())? {
+                                    account(row, AccountAction::Logout)?;
+                                } else {
+                                    println!("Cancelled.");
+                                }
+                            }
+                        }
+                        _ => client.review(row, command, input)?,
+                    }
                 } else {
                     println!("Choose a number from /reads.");
                 }
@@ -401,6 +491,7 @@ mod turn_tests {
                 }
                 Ok(json!({"id":1,"result":result}).to_string())
             },
+            |_, _| panic!("unexpected account command"),
         )
         .unwrap();
         assert!(expected.into_inner().next().is_none());
@@ -423,5 +514,163 @@ mod turn_tests {
             .to_string())
         });
         assert!(mismatched.wait(MEMBER, TICKET).is_err());
+    }
+}
+
+#[cfg(test)]
+mod http_tests {
+    use super::tests::reviewed_read;
+    use super::*;
+    use std::cell::RefCell;
+
+    const MEMBER: &str = "research:main";
+    const LIST: &str = "meta/tool_grants/list";
+    const STATUS: &str = "meta/member_status";
+    const RESPAWN: &str = "meta/respawn";
+
+    fn http() -> Read {
+        let mut row = reviewed_read();
+        row.mcp_server = Some(super::super::Id::new("documents").unwrap());
+        row
+    }
+
+    fn granted() -> Value {
+        let view = json!({"gated":{"mcp_servers":["documents"]}});
+        json!({"gate":{"next_build":view,"running":view},"grants":[{
+            "subject":{"kind":"identity","identity":MEMBER},
+            "status":"active","grant_id":"direct","target":target(&http())
+        }]})
+    }
+
+    fn idle() -> Value {
+        json!({"status":"active","current_session_id":"same",
+               "progress":{"run_state":"idle","in_flight_work":0}})
+    }
+
+    fn script(text: &str, replies: Vec<(&str, Value)>) -> io::Result<()> {
+        let expected = RefCell::new(replies.into_iter());
+        let result = run(
+            MEMBER,
+            &[http()],
+            &mut text.as_bytes(),
+            |line| {
+                let request: Value = serde_json::from_str(&line)?;
+                let (method, answer) = expected.borrow_mut().next().expect("unexpected RPC");
+                assert_eq!(request["method"], method);
+                match method {
+                    STATUS => assert_eq!(request["params"], json!({"member_id":MEMBER})),
+                    "meta/tool_grants/grant" => {
+                        assert_eq!(request["params"]["identity"], MEMBER);
+                        assert_eq!(request["params"]["target"], target(&http()));
+                    }
+                    _ => assert_eq!(request["params"], json!({"identity":MEMBER})),
+                }
+                Ok(json!({"id":1,"result":answer}).to_string())
+            },
+            |_, _| panic!("unexpected account command"),
+        );
+        assert!(expected.into_inner().next().is_none());
+        result
+    }
+
+    #[test]
+    fn only_explicit_http_commands_reach_the_account_callback() {
+        let calls = RefCell::new(Vec::new());
+        let mut input =
+            "/account 1\n/login 1\n/respawn 1\n/login 0\n/account 3\n/account 2\n/login 2\n/logout 1\n/logout 2\nwrong\n/logout 2\ndocuments\n/logout 2\ndocuments"
+                .as_bytes();
+        run(
+            MEMBER,
+            &[reviewed_read(), http()],
+            &mut input,
+            |_| panic!("unexpected RPC"),
+            |row, login| {
+                assert_eq!(row.mcp_server.as_ref().unwrap().as_str(), "documents");
+                calls.borrow_mut().push(login);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            calls.into_inner(),
+            [
+                AccountAction::Status,
+                AccountAction::Login,
+                AccountAction::Logout
+            ]
+        );
+    }
+
+    #[test]
+    fn grant_never_rebuilds_and_respawn_needs_a_complete_exact_member_confirmation() {
+        let mut before = granted();
+        before["grants"] = json!([]);
+        script(
+            "/grant 1\nminutes\n",
+            vec![
+                (LIST, before),
+                (
+                    "meta/tool_grants/grant",
+                    json!({"grant":granted()["grants"][0],"applies":"at_next_build"}),
+                ),
+            ],
+        )
+        .unwrap();
+        for confirmation in [
+            "",
+            "research:main",
+            "research:main \n",
+            "minutes\n",
+            "/login 1\n",
+        ] {
+            script(
+                &format!("/respawn 1\n{confirmation}"),
+                vec![(LIST, granted())],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn respawn_rechecks_the_grant_gate_and_idle_session_before_acting() {
+        let input = "/respawn 1\nresearch:main\n";
+        let mut ended = granted();
+        ended["grants"][0]["status"] = json!("revoked");
+        let mut wrong = granted();
+        wrong["grants"][0]["target"]["tools"] = json!(["other"]);
+        let mut ungated = granted();
+        ungated["gate"]["next_build"] = json!({});
+        for changed in [ended, wrong, ungated] {
+            script("/respawn 1\n", vec![(LIST, changed.clone())]).unwrap();
+            script(input, vec![(LIST, granted()), (LIST, changed)]).unwrap();
+        }
+        for progress in [
+            Value::Null,
+            json!({"run_state":"run_open","in_flight_work":0}),
+            json!({"run_state":"idle","in_flight_work":1}),
+        ] {
+            let mut busy = idle();
+            busy["progress"] = progress;
+            script(
+                input,
+                vec![(LIST, granted()), (LIST, granted()), (STATUS, busy)],
+            )
+            .unwrap();
+        }
+        for session in ["same", "unexpected"] {
+            let result = script(
+                input,
+                vec![
+                    (LIST, granted()),
+                    (LIST, granted()),
+                    (STATUS, idle()),
+                    (
+                        RESPAWN,
+                        json!({"identity":MEMBER,"session_id":session,"generation":2}),
+                    ),
+                ],
+            );
+            assert_eq!(result.is_ok(), session == "same");
+        }
     }
 }

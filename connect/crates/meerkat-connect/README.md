@@ -340,8 +340,9 @@ host that permits durable requests can still offer Core's request tool.
 #### Let a team request a reviewed HTTP read
 
 A Rust host can bind a `may_request` row to a dedicated HTTP MCP server.
-The [operator example](examples/portable_team/README.md) uses local
-snapshots. The [HTTP integration test](tests/portable_http.rs) shows the
+The [operator example](examples/portable_team/README.md#use-a-document-from-an-http-service)
+can load a reviewed HTTP destination and handle sign-in. The
+[HTTP integration test](tests/portable_http.rs) shows the
 same Forge declaration running with a local history and a remote document.
 
 Build a `FixedHttpRead` from the destination's reviewed configuration.

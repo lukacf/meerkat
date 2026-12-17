@@ -2,14 +2,15 @@
 
 This Rust example embeds Connect in an ordinary Meta host. It accepts one
 trusted local operator on stdin. It starts no Forge process or setup agent
-and listens on no network port. You can use the same library from your own
-host. The example is a development tool and ships with no release binary.
+and serves no public endpoint. An explicit HTTP sign-in opens a temporary
+loopback callback. You can use the same library from your own host. The example is a development tool and ships with no release binary.
 
 Use a private state directory and an independently reviewed team file.
 Inspect the roster, models, prompts, memory settings, links and declared
 reads before approving the exact file digest. The operator controls the
-model configuration and supplies any local excerpts separately. A model
-may receive these excerpts during a turn and they can remain in history.
+model configuration and supplies any local excerpts and reviewed HTTP
+routes separately. A model may receive read results during a turn and
+they can remain in history.
 
 ## Check a team without starting it
 
@@ -31,8 +32,9 @@ pin=705e7373d5bc8b44ca96e5112e65637e036187ec03d062d28ddc3bad10a477d9
 The check validates the bytes, parses the design, checks each destination
 scope and assembles the Meta builder. It opens no team store and makes no
 model request. Read the JSON report alongside the snapshot file. Check
-the exact member, operation, resource, purpose and destination tool for
-each entry in `optional_reads`. The report omits excerpt bodies. Keep
+each entry in `startup_reads` first. These tools are available without
+a separate operator grant. Check the exact member, operation, resource,
+purpose and destination target for each entry in `optional_reads`. The report omits excerpt bodies. Keep
 `snapshots_sha256` from the reviewed report for startup. The check
 establishes neither provider readiness nor a live grant.
 
@@ -43,6 +45,68 @@ purpose to one named tool. The operator review flag must agree with the
 team. It places a native grant gate on that member. Keep the JSON data
 limited to the record that member may see. No record may contain an
 account secret or a full service export.
+
+## Use a document from an HTTP service
+
+The [mixed destination](launch-brief.destination.json) uses the same team
+file. History stays local. The optional document comes from a reviewed
+Streamable HTTP MCP operation. The placeholder endpoint is deliberately
+unreachable. Copy the file outside the repository and review these fields.
+
+| Field | What to check |
+| --- | --- |
+| `member`, `operation`, `resource`, `purpose` | Match one `may_request` row exactly. Startup reads still require local excerpts. |
+| `server`, `tool` | Give each server and published tool its own name. |
+| `url` | Supply the canonical HTTPS endpoint without user information, query or fragment. HTTP is accepted only on loopback IP addresses. |
+| `account` | Use the provider's stable subject ID. Keep passwords and tokens out of this file. |
+| `raw_operation` | Review the actual server operation. It must be read-only, accept `{}` and restrict the result to the declared resource at the server. |
+
+The server must support Core's browser login and account verification.
+Connect cannot verify what an arbitrary server does behind an operation
+name. Never use a general search or write operation here.
+
+With `team` and `pin` from the first example, check the entire
+destination before running it. The report omits the URL and account ID.
+Compare the server and published name in the grant target with the file
+you reviewed. Keep the resulting `destination_sha256`.
+
+```sh
+destination=/path/to/reviewed-destination.json
+./scripts/repo-cargo run --locked -p meerkat-connect --no-default-features \
+  --features meta-host --example portable_team -- \
+  --project launch-brief --team "$team" --approved-sha256 "$pin" \
+  --destination "$destination" --check
+```
+
+To start, replace `--check` with `--interactive --state-dir /path/to/private/state`
+and `--destination-sha256 "$reviewed_destination_digest"`. The original
+`--snapshots` and `--snapshots-sha256` options are aliases. The digest
+covers every byte of the file including all HTTP routes.
+
+### Authorize an HTTP read
+
+Use the row number from `/reads`. These steps assume the document is row 1.
+
+1. Ask the researcher to find the decision. Check its attributed reply.
+2. Use `/account 1` for local status. If needed use `/login 1` and finish
+   sign-in in the browser on the host within three minutes. Core stores
+   the account in the selected generation's private `mcp-accounts` directory
+   using its file backend. No login URL goes to agent chat or JSON-RPC.
+3. Check `/reads` again. Signing in leaves the member grant unchanged.
+   To grant ten minutes of access, use `/grant 1` and confirm the tool name.
+4. If the grant takes effect on the next build, first delivery can start
+   a new member. For a running member wait until it is idle, use
+   `/respawn 1` and confirm the exact identity. This rebuild keeps the
+   session and conversation. The host checks for idle work immediately
+   before the rebuild. Work arriving after that check could be interrupted.
+5. Ask the member to read the decision. Use `/revoke 1` to end its grant.
+   Use `/logout 1` and type the exact server name to remove the local
+   sign-in. Signing out leaves member grants and provider permissions
+   unchanged. Revoke access separately before retiring a destination.
+
+Only interactive mode offers these account commands. A later launch in
+either mode can reuse the account for the same generation. Protect the
+state directory as you would a local credential store.
 
 ## Run the team
 
@@ -145,10 +209,10 @@ generation and its Meta history. A different team digest for that project
 and snapshot set is refused. Use a new state directory for a new design,
 or integrate the library's reviewed update and rollback API.
 
-Changing even one byte of the snapshots file uses separate state. This
+Changing even one byte of the destination file uses separate state. This
 isolates grants when a tool name could acquire a new meaning. Restoring
-the earlier bytes reopens their original state, including any grants still
-live there. Revoke old access explicitly before changing destinations.
+the earlier bytes reopens their original state, including any saved
+accounts and grants still live there. Revoke old access explicitly before changing destinations.
 To refresh data within the same session use a host-owned live adapter.
 
 ## Exercise the example locally
@@ -162,3 +226,20 @@ It also checks a two-member variant with different purposes for the same
 document. Two interactive sessions check explicit confirmation, restart
 and revocation, including an agent reply that resembles a command.
 No external account is needed.
+
+On Linux, also exercise the compiled operator with a temporary local
+browser fixture and Core's OAuth and MCP test server. The test needs the
+executable beside its test harness, so build it first using the same
+profile and target directory.
+
+```sh
+./scripts/repo-cargo build --locked -p meerkat-connect --no-default-features \
+  --features meta-host --example portable_team
+./scripts/repo-cargo test --locked -p meerkat-connect --no-default-features \
+  --features meta-host --example portable_team http::tests::http_operator_processes \
+  -- --ignored --exact
+```
+
+The test checks status, login, a separate grant, same-session rebuild,
+two reads across process restarts, isolation after changing the account,
+revocation and local sign-out. No third-party provider is contacted.

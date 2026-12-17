@@ -94,9 +94,14 @@ impl SnapshotCatalog {
     /// Inventory only. Does not test caller access, submit a proposal or
     /// guarantee the tool name will be available in the final catalog.
     pub fn contains(&self, row: &ReadRequirement<'_>) -> bool {
-        self.records
-            .get(&SnapshotScope::key(row))
-            .is_some_and(|record| record.live())
+        self.tool_name(row).is_some()
+    }
+
+    /// The local tool name for a live record in a destination review.
+    /// The name alone says nothing about a session's ability to call it.
+    pub fn tool_name(&self, row: &ReadRequirement<'_>) -> Option<&meerkat_core::types::ToolName> {
+        let record = self.records.get(&SnapshotScope::key(row))?;
+        record.live().then_some(&record.definition.name)
     }
 
     /// Permanently withdraw the record across all builds using this catalog.
@@ -137,8 +142,10 @@ impl ReadResolver for SnapshotCatalog {
         &self,
         row: ReadRequirement<'_>,
     ) -> Option<meerkat_core::types::ToolName> {
-        let record = self.records.get(&SnapshotScope::key(&row))?;
-        (row.operator_reviewed && record.live()).then(|| record.definition.name.clone())
+        if !row.operator_reviewed {
+            return None;
+        }
+        self.tool_name(&row).cloned()
     }
 
     fn required(&self, intent: ReadIntent<'_>) -> Option<Arc<dyn PreparedRead>> {

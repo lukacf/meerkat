@@ -240,8 +240,8 @@ impl MetaRuntimeHandle {
         // module nor the history.
         if request.resolution.mob_id != request.mob_id {
             return Err(DeliverySendError::ResolutionOfAnotherMob {
-                resolution_mob_id: request.resolution.mob_id.clone(),
-                request_mob_id: request.mob_id.clone(),
+                resolution_mob_id: request.resolution.mob_id,
+                request_mob_id: request.mob_id,
             });
         }
         if self.delivery_draining || !self.is_module_loaded("delivery") {
@@ -365,6 +365,9 @@ impl MetaRuntimeHandle {
             // published into its replacement's history.
             return Err(DeliverySendError::MobRetired);
         }
+        // The reservation no longer needs the payload. Move it into
+        // history without copying the JSON tree under the owner lock.
+        drop(flight.request);
         let answer = match receipt {
             Ok(receipt) => Ok(self.record_dispatch(dispatch, receipt)),
             Err(error) => {
@@ -389,8 +392,8 @@ impl MetaRuntimeHandle {
     ) -> Arc<DeliveryRecord> {
         let delivery_sequence = dispatch.sequence;
         let delivery_id = format!("delivery-{delivery_sequence:06}");
-        let request = dispatch.request;
-        let trusted_resolution = &request.resolution;
+        let request = Arc::unwrap_or_clone(dispatch.request);
+        let trusted_resolution = request.resolution;
         let first_attempt_ms = dispatch.first_attempt_ms;
         let final_attempt_ms = first_attempt_ms;
         let status = receipt.status;
@@ -401,18 +404,18 @@ impl MetaRuntimeHandle {
         }];
         self.refresh_delivery_clocks_from_now();
         let record = DeliveryRecord {
-            delivery_id: delivery_id.clone(),
+            delivery_id,
             route_id: trusted_resolution.route_id.clone(),
-            mob_id: request.mob_id.clone(),
+            mob_id: request.mob_id,
             recipient: trusted_resolution.recipient.clone(),
             sink: trusted_resolution.sink.clone(),
             target_module: trusted_resolution.target_module.clone(),
-            payload: request.payload.clone(),
+            payload: request.payload,
             status,
             attempts,
             first_attempt_ms,
             final_attempt_ms,
-            idempotency_key: request.idempotency_key.clone(),
+            idempotency_key: request.idempotency_key,
             sink_adapter: receipt.adapter,
         };
 
@@ -450,13 +453,13 @@ impl MetaRuntimeHandle {
 
         let mob = Self::delivery_history_key(record.mob_id.as_ref());
         let record = Arc::new(record);
-        if let Some(key) = &request.idempotency_key {
+        if let Some(key) = &record.idempotency_key {
             let scoped = Self::scoped_idempotency_key(&record.route_id, key);
             self.delivery_idempotency.insert(
                 scoped.clone(),
                 DeliveryIdempotencyEntry {
                     record: Arc::clone(&record),
-                    canonical_resolution: trusted_resolution.clone(),
+                    canonical_resolution: trusted_resolution,
                 },
             );
             let keys = self.delivery_replay_order.entry(mob.clone()).or_default();

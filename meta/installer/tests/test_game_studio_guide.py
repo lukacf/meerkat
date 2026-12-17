@@ -1,0 +1,173 @@
+"""Exercise the saved Forge interview with a scripted model and no live services."""
+
+from copy import deepcopy
+
+import pytest
+
+from launchkit.capability_requirements import compile_requirements
+from launchkit.guide import GuideService
+from launchkit.guide_store import GuideStore
+from launchkit.implementation import ImplementationService
+from launchkit.server import GuideResponse
+
+
+IDEA = ("Build me a studio that makes a new web game every day. Take ideas from GitHub "
+        "issues and publish the games on itch.io.")
+
+
+def question(stage, key, title, detail, options=()):
+    return {"id": key, "stage": stage, "title": title, "description": detail, "multiple": False,
+            "options": [{"id": code, "label": label, "description": text} for code, label, text in options]}
+
+
+class StudioGuide:
+    """Script only the model response. Forge owns the conversation, evidence and validation."""
+
+    async def message(self, prompt, blueprint, *, guide_context):
+        assert "A daily goal alone never enables scheduling" in prompt
+        current = guide_context["current_user_message"]
+        source = current["id"]
+        brief = deepcopy(guide_context["brief"])
+        facts = brief["facts"]
+        key = guide_context["current_question"]["id"]
+        followup = None
+
+        def confirmed(summary):
+            return {"summary": summary, "status": "confirmed", "source_message_ids": [source]}
+
+        if key == "purpose":
+            facts.update(outcome=confirmed("Create a new playable web game every day."),
+                         workflow={"status": "unresolved", "summary": "Daily game, deadline undecided.",
+                                   "source_message_ids": [source]},
+                         authority={"status": "unresolved", "summary": "Who approves a release?"},
+                         ownership={"status": "proposed", "summary": "A producer and a playtester."})
+            brief["requirements"] = [
+                {"id": "daily", "outcome": current["text"], "disposition": "open",
+                 "extension": "Implement the daily trigger, playable build and release checks.",
+                 "source_message_ids": [source]}]
+            brief["service_requirements"] = [
+                {"id": "ideas", "requirement_id": "daily", "service": "GitHub", "capability": "read",
+                 "operation": "Read candidate game ideas from issues", "source_message_ids": [source]},
+                {"id": "publish", "requirement_id": "daily", "service": "itch.io", "capability": "write",
+                 "operation": "Upload a game build to its public page", "source_message_ids": [source]}]
+            blueprint = {
+                "project": {"name": "Daily arcade", "slug": "daily-arcade", "description": current["text"]},
+                "topology": {"entrypoint": "producer:main"},
+                "agent_classes": [
+                    {"id": "producer", "name": "Producer", "description": "Own the daily game.",
+                     "instructions": "Choose one idea and prepare a browser game for private review."},
+                    {"id": "tester", "name": "Playtester", "description": "Check playability independently.",
+                     "instructions": "Try the daily build and report the first failure to the producer.",
+                     "tools": {"read_only": True}}],
+            }
+            followup = question("purpose", "success", "What makes a game ready to show you?",
+                                "Give the playtester a concrete acceptance check.")
+        elif key == "success":
+            facts["outcome"]["summary"] += " " + current["text"]
+            facts["outcome"]["source_message_ids"].append(source)
+            blueprint["agent_classes"][1]["instructions"] += " " + current["text"]
+            followup = question("purpose", "deadline", "When should the daily build be ready?",
+                                "Include your time zone so the team can plan the playtest.")
+        elif key == "deadline":
+            facts["workflow"] = confirmed(current["text"])
+            followup = question("autonomy", "release", "Who decides when a game goes public?",
+                                "A private build can stay available while you review it.", [
+                                    ("review", "I approve every release", "Hold each upload for my decision."),
+                                    ("auto", "Publish after testing", "Release each game that passes the checks.")])
+        elif key == "release":
+            assert current["selected"] == ["review"]
+            facts["authority"] = confirmed(current["text"])
+            blueprint["agent_classes"][0]["instructions"] += " Wait for the studio owner's approval before each upload."
+            followup = question("connections", "scope", "Which repository and game page may the team use?",
+                                "Name the project boundaries. Keep account details private.")
+        else:
+            assert key == "scope"
+            facts["inputs"] = confirmed(current["text"])
+            for row, resource in zip(brief["service_requirements"], ["studio/ideas", "studio/daily"], strict=True):
+                row["resource"] = resource
+                row["source_message_ids"].append(source)
+            blueprint["requirements"] = {"producer:main": {
+                "needs": [{"role": "service_connector", "effect": "read", "operation": "issues.read",
+                           "resource": "studio-ideas", "purpose": "game-design"}],
+                "may_request": [{"role": "service_connector", "effect": "write", "operation": "build.publish",
+                                 "resource": "studio-daily", "purpose": "game-release", "review": "operator"}]}}
+        return {"proposal": blueprint, "guide": {
+            "brief": brief, "question": followup, "design_changed": True,
+            "message": "The producer prepares a private build and the playtester checks it before release.",
+            "publication_mode": "advance" if followup else "refinement"}}
+
+
+@pytest.fixture
+def studio(tmp_path, monkeypatch):
+    monkeypatch.setattr("launchkit.guide.planner_capability", lambda: {"available": True})
+    service = GuideService(GuideStore(tmp_path / "guide"), StudioGuide())
+    builder = ImplementationService(tmp_path, service, require_service_checks=True)
+    service.service_preparation_provider = builder.service_preparation
+    return service
+
+
+async def answer(studio, state, text="", **kwargs):
+    return await studio.respond(state["id"], GuideResponse(version=state["version"], text=text, **kwargs))
+
+
+async def test_daily_studio_clarifies_success_release_and_scope_before_build(studio):
+    draft = await answer(studio, await studio.create(), IDEA)
+    assert draft["question"]["id"] == "success"
+    assert draft["brief"]["facts"]["ownership"]["status"] == "proposed"
+    assert draft["proposal"]["topology"]["entrypoint"] == "producer:main"
+    assert all(not item["tools"]["schedule"] for item in draft["proposal"]["agent_classes"])
+    assert all(row["resource"] == "" for row in draft["brief"]["service_requirements"])
+
+    check = "A new player must finish one round on a phone without instructions."
+    state = await answer(studio, draft, check)
+    assert state["question"]["id"] == "deadline"
+    assert check in state["proposal"]["agent_classes"][1]["instructions"]
+    state = await answer(studio, state, "Every day at 9 am in Stockholm.")
+    assert state["question"]["id"] == "release"
+    assert state["brief"]["facts"]["authority"]["status"] == "unresolved"
+    assert state["question"]["allow_text"]
+    assert [item["id"] for item in state["question"]["options"]] == ["review", "auto"]
+    state = await answer(studio, state, "Hold it overnight if I am away.", selected=["review"])
+    assert state["question"]["id"] == "scope"
+    state = await answer(studio, state, "Only studio/ideas issues and my studio/daily game page.")
+
+    saved = GuideStore(studio.store.root).get(state["id"])
+    evidence = [message["id"] for message in saved["messages"] if message["role"] == "user"]
+    facts = saved["brief"]["facts"]
+    assert facts["outcome"]["source_message_ids"] == evidence[:2]
+    assert facts["workflow"]["source_message_ids"] == [evidence[2]]
+    assert facts["authority"]["source_message_ids"] == [evidence[3]]
+    assert "I approve every release" in facts["authority"]["summary"]
+    assert "overnight" in facts["authority"]["summary"]
+    assert facts["inputs"]["source_message_ids"] == [evidence[4]]
+    assert all(not row["tools"]["schedule"] and not row["tools"]["mcp"]
+               for row in saved["proposal"]["agent_classes"])
+    plan = compile_requirements(saved["proposal"])
+    assert [(row.member, row.operation, row.effect) for row in plan.needs] == [
+        ("producer:main", "issues.read", "read")]
+    assert [(row.member, row.operation, row.effect, row.review) for row in plan.may_request] == [
+        ("producer:main", "build.publish", "write", "operator")]
+    assert saved["status"] == "refining" and saved["readiness"]["implementation_blockers"]
+    assert "service_preparation" not in saved
+    checks = state["service_preparation"]
+    assert checks["status"] == "unavailable"
+    assert [(op["service"], op["capability"], op["resource"]) for op in checks["required_operations"]] == [
+        ("GitHub", "read", "studio/ideas"), ("itch.io", "write", "studio/daily")]
+
+
+async def test_studio_rejects_assistant_evidence_for_user_authority_without_changing_the_draft(studio, monkeypatch):
+    draft = await answer(studio, await studio.create(), IDEA)
+    original = studio.architect.message
+    before = studio.store.get(draft["id"])
+
+    async def unsupported(*args, **kwargs):
+        result = await original(*args, **kwargs)
+        result["guide"]["brief"]["facts"]["authority"] = {
+            "status": "confirmed", "summary": "Publish automatically.",
+            "source_message_ids": [draft["messages"][-1]["id"]]}
+        return result
+
+    monkeypatch.setattr(studio.architect, "message", unsupported)
+    with pytest.raises(ValueError, match="authority fact cites a missing or non-user message"):
+        await answer(studio, draft, "A visitor can finish a round.")
+    assert GuideStore(studio.store.root).get(draft["id"]) == before

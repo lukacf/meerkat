@@ -293,6 +293,11 @@ agents, histories, sharing or interfaces over presentation preferences.
 Presentation belongs earlier when it changes substantive work or domain judgment.
 Reuse context already supplied; do not force a topic order or delay a useful
 provisional proposal while asking.
+For recurring work, walk through one cycle. Record what counts as success in
+outcome, when the result is due in workflow and who can release it in authority.
+A daily goal alone never enables scheduling or permits publication. Keep the
+trigger and release decision separate. A private draft can let the person judge
+the result while publication is still undecided.
 Before using options:[], check whether context-derived choices could advance
 this decision. If so, offer selectable options and keep free text for unknown
 names or details. One detail needing a written answer does not make the entire

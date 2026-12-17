@@ -382,11 +382,9 @@ impl Book {
         changed
     }
 
-    pub(super) fn promotion_depends_on(&self, id: &str) -> bool {
-        self.by_hop
-            .get(id)
-            .and_then(|action| self.ledger.chains.get(action))
-            .is_some_and(|chain| chain.promotion)
+    pub(super) fn promotion_hops(&self, id: &str) -> Option<&[String]> {
+        let chain = self.ledger.chains.get(self.by_hop.get(id)?)?;
+        chain.promotion.then_some(chain.hops.as_slice())
     }
 
     pub(super) fn take_interrupted(&mut self) -> Vec<Interrupted> {

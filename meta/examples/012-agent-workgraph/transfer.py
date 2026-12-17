@@ -10,7 +10,7 @@ from meerkat_meta import Meta
 
 CONFIG = Path(__file__).with_name('transfer.toml').resolve()
 EDITOR = {'kind': 'agent', 'id': 'mob/note-transfer/agent/editor'}
-REVIEWER = {'kind': 'agent', 'id': 'mob/note-transfer/agent/reviewer'}
+REVIEWER = {'kind': 'agent', 'id': 'mob/note-transfer/agent/reviewer-7'}
 
 
 def verify(order, item, events, answer, title, finding):
@@ -53,9 +53,9 @@ async def run(gateway, root):
     try:
         mob = rt.mob_handle()
         await mob.ensure_member('editor', 'editor', additional_instructions=[
-            'You offer work to your peer reviewer. When notified of closure, call '
+            'You offer work to your peer reviewer-7. When notified of closure, call '
             'workgraph_order_get on that order. Reply with just READBACK <order_id> <closure.result>.'])
-        await mob.ensure_member('reviewer', 'reviewer', additional_instructions=[
+        await mob.ensure_member('reviewer-7', 'reviewer', additional_instructions=[
             f'Your inventory worksheet is batch {batch}, north {north}, south {south}. Your finding '
             'is the batch ID, colon, then the sum of both counts (no spaces). When editor sends a transfer order ID, read '
             'and accept it with workgraph_order_accept. Read the same item, attach the finding '
@@ -64,8 +64,9 @@ async def run(gateway, root):
             'that the order closed, giving only its ID, never the finding. Do not create a new item.'])
         await mob.send('editor', f'Create exactly one work item titled {title}. Claim it with '
                        f'owner key {EDITOR}. Offer a transfer (not assign) of that item and its '
-                       f'claimed revision to local key {REVIEWER}. On success, use peers and '
-                       'send_message to notify reviewer with the order ID. End this turn; the '
+                       'claimed revision to reviewer-7. Set acceptor to '
+                       '{"kind":"member_id","member_id":"reviewer-7"}. On success, use peers and '
+                       'send_message to notify reviewer-7 with the order ID. End this turn; the '
                        'reviewer will notify you on closure. Do not release or close the item.')
         for _ in range(180):
             snapshot = await mob.member_status('editor')
@@ -77,8 +78,8 @@ async def run(gateway, root):
                 verify(order, item, await mob.workgraph_events(), answer, title, finding)
                 accepted = order.decisions[1]
                 print(f"{item.id}: editor (r{accepted['item_revision_before']}) -> "
-                      f"reviewer (r{accepted['item_revision_after']}) at acceptance.")
-                print(f'{order.id}: reviewer closed with evidence; editor read back {finding}.')
+                      f"reviewer-7 (r{accepted['item_revision_after']}) at acceptance.")
+                print(f'{order.id}: reviewer-7 closed with evidence; editor read back {finding}.')
                 return
             await asyncio.sleep(1)
         raise TimeoutError('No matching editor readback; do not resend this assignment')

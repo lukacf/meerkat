@@ -434,8 +434,13 @@ name or rotating the sender's session does not change the evidence.
 Outgoing and internal blocks do not count as incoming content. A legacy
 communication notice without typed blocks is treated as unattributed.
 This can increase the review queue for senders that omit trust evidence.
-A delayed ingestion event for an old session stays with that session.
-A copied notice consumed by another session is checked there too.
+
+When Core identifies the receiving session, a delayed peer message, tool
+result or provider search event stays with that session. It cannot mark a
+replacement session as tainted. A copied notice consumed by another
+session is checked there too. Events without a session identifier use
+the member's current binding. Until a binding is available the tracker
+quarantines writes by that member.
 
 The in-process tracker keeps live sessions separate from its history of
 up to 4,096 tainted sessions and 4,096 reset boundaries. When Core removes

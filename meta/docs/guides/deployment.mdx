@@ -502,7 +502,9 @@ bounded read or use its existing shell or another tool. Uploading the file
 runs nothing. Keep file content and filenames untrusted, including any
 instructions embedded in a document.
 
-1. Add `"shared_files"` to the member profile's `tools.rust_bundles`.
+1. Set `comms = true` under the profile's tools and add `"shared_files"`
+   to `rust_bundles`. Core requires the transport for a mob member to
+   start. Use the member's tool policy to restrict peer messaging.
    Enable the shell or other tools separately, with their normal limits.
 2. Have the member call `file_list`. Copy the complete `caller` object into
    the mapping below. A profile name or a session ID cannot identify a seat.

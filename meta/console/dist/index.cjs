@@ -101877,7 +101877,7 @@ function SendToAgent({ item, api, scope, ...team }) {
     } catch (error48) {
       if (controller.signal.aborted) return;
       if (!pending && error48 instanceof FileFailure && [400, 403, 404, 409, 422].includes(error48.httpStatus)) {
-        setNotice(error48.kind === "unsupported" ? "Handoff unavailable. Check that the recipient has file tools and the gateway supports durable sends." : "The gateway refused this handoff. Check the recipient and their access to this version.");
+        setNotice(error48.kind === "unsupported" ? "Handoff unavailable. Check that the agent can start with comms and shared_files enabled, and that the gateway supports durable sends." : "The gateway refused this handoff. Check the recipient and their access to this version.");
         clearAttempt(operation2);
       } else {
         setPending(operation2);
@@ -123682,7 +123682,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "018257f4dddf".trim() : "";
+  const named = true ? "ba7bcf6d99a9".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page2) {

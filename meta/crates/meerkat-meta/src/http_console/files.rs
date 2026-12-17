@@ -317,6 +317,7 @@ async fn execute(
 enum Problem {
     Unauthenticated,
     FileMessageDenied,
+    FileMemberStartup,
     Caller(ConsoleCallerRefusal),
     ReadOnly,
     MediaType,
@@ -344,6 +345,11 @@ impl IntoResponse for Problem {
                 StatusCode::FORBIDDEN,
                 FileError::Denied.code(),
                 "Check that you and this agent can read every attached revision and that you may message this agent.".into(),
+            ),
+            Self::FileMemberStartup => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                FileError::Unsupported.code(),
+                "The agent could not start. Check its startup status, comms = true and shared_files tools before retrying. No message was dispatched.".into(),
             ),
             Self::Caller(error) => (
                 match error {

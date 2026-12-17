@@ -24,7 +24,7 @@ use meerkat_core::{
     types::{ContentBlock, ContentInput},
 };
 use meerkat_files::{FileError, FileMessage};
-use meerkat_mob::{AgentIdentity, Generation, MobMemberEndpointStatus};
+use meerkat_mob::{AgentIdentity, Generation, MobError, MobMemberEndpointStatus, MobMemberStatus};
 use std::{collections::BTreeSet, sync::Arc};
 
 pub(crate) const FILES_REQUIRE_AUTHENTICATED_SEND: &str =
@@ -154,15 +154,29 @@ async fn receiving_session(
 ) -> Result<meerkat_core::SessionId, Problem> {
     let runtime = &admission.runtime;
     let handle = runtime.handle();
-    if handle.member_unmaterialized(target) {
+    // A failed restore leaves the member Broken. The first request and
+    // retries must agree, without interpreting or disclosing startup logs.
+    let broken = matches!(
+        handle
+            .member_lifecycle_status(target)
+            .map_err(|_| FileError::Unavailable)?,
+        MobMemberStatus::Broken
+    );
+    if broken || handle.member_unmaterialized(target) {
         Arc::clone(admission)
             .authorize()
             .await
             .map_err(|error| refusal(AdmittedConsoleSendError::Send(error)))?;
+        if broken {
+            return Err(Problem::FileMemberStartup);
+        }
         handle
             .ensure_member_live(target)
             .await
-            .map_err(|_| FileError::Unavailable)?;
+            .map_err(|error| match error {
+                MobError::MemberRestoreFailed { .. } => Problem::FileMemberStartup,
+                _ => Problem::File(FileError::Unavailable),
+            })?;
     }
     let endpoint = handle
         .member_endpoint_status(target)

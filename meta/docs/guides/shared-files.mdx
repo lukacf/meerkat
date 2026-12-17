@@ -39,10 +39,20 @@ whichever comes first.
 
 ## Make the path useful to the application
 
-Use a persistent launch mob and enable the `shared_files` Rust bundle on
-the profiles that need the tools. The shell or desktop application
-must already be available to the agent. The file bundle gives it no
-extra permission to run commands.
+Use a persistent launch mob. For example, a profile named `artist`
+needs the standard mob transport and the shared file tools.
+
+```toml
+[profiles.artist.tools]
+comms = true
+rust_bundles = ["shared_files"]
+```
+
+Keep any other bundles the profile uses. If a handoff fails before the
+first turn, check that the member can start. Omitting `comms` disables
+the transport. Use the member's tool policy to restrict peer messaging.
+The shell or desktop application must already be available to the agent.
+The file bundle gives it no extra permission to run commands.
 
 [Map a private directory into the tool environment](/guides/deployment#give-an-agents-existing-tools-a-file).
 A container or remote desktop needs an actual shared volume or an

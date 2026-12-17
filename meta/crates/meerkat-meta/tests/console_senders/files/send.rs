@@ -185,56 +185,9 @@ async fn share_read(app: &axum::Router, alice: &str, file: &Value, grantee: &Val
 /// owns its grant. The identity-first lane must check the encoded seat.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn identity_first_message_uses_the_resolved_member_grant() {
-    use meerkat_meta::identity_first::{
-        AgentAddressability, AgentIdentity, DurableAgentSpec, MutableRosterProvider,
-    };
     let state = state_dir();
     let identity = "personal:alice";
-    let definition = MobDefinition::from_toml(&format!(
-        r#"
-[mob]
-id = "{}"
-[profiles.personal]
-model = "gpt-5.5"
-external_addressable = true
-runtime_mode = "turn_driven"
-[profiles.personal.tools]
-comms = true
-rust_bundles = ["shared_files"]
-"#,
-        mob_id("identity-files")
-    ))
-    .unwrap();
-    let spec = DurableAgentSpec {
-        identity: AgentIdentity::parse(identity).unwrap(),
-        profile: meerkat_mob::ProfileName::from("personal"),
-        addressability: AgentAddressability::Addressable,
-        display_name: None,
-        labels: Default::default(),
-        context: None,
-        additional_instructions: Vec::new(),
-        initial_message: None,
-        runtime_mode_override: Some(meerkat_mob::MobRuntimeMode::TurnDriven),
-        backend: None,
-        binding: None,
-        placement: None,
-    };
-    let runtime = Box::pin(
-        UnifiedRuntimeBuilder::default()
-            .definition(definition)
-            .persistent_state(state.path())
-            .continuity_from_state_dir(state.path())
-            .await
-            .unwrap()
-            .roster_provider(Arc::new(MutableRosterProvider::new(vec![spec])))
-            .identity_runtime_instance_id("identity-file-message")
-            .comms(true)
-            .default_llm_client(Arc::new(TestClient::default()))
-            .build(),
-    )
-    .await
-    .unwrap();
-    assert!(runtime.identity_runtime().is_some());
+    let runtime = identity_member(state.path(), identity, true).await;
     let app = runtime.build_reference_app_router(decisions(true));
     let alice = person_bearer(ALICE);
     let original = upload_private(&app, &alice).await;
@@ -301,6 +254,118 @@ async fn missing_file_consumer_refuses_the_whole_handoff_before_dispatch() {
     .await;
     assert_eq!(refusal["code"], "unsupported");
     assert!(user_inputs(&app, &alice).await.is_empty());
+    let released = shutdown_runtime(&runtime, WAIT).await;
+    drop((app, runtime));
+    released.wait().await;
+    close_mob_state(state, WAIT).await;
+}
+
+async fn identity_member(state: &Path, identity: &str, comms: bool) -> UnifiedRuntime {
+    use meerkat_meta::identity_first::{
+        AgentAddressability, AgentIdentity, DurableAgentSpec, MutableRosterProvider,
+    };
+    let definition = MobDefinition::from_toml(&format!(
+        r#"
+[mob]
+id = "{}"
+[profiles.personal]
+model = "gpt-5.5"
+external_addressable = true
+runtime_mode = "turn_driven"
+[profiles.personal.tools]
+comms = {comms}
+rust_bundles = ["shared_files"]
+"#,
+        mob_id("identity-files")
+    ))
+    .unwrap();
+    let spec = DurableAgentSpec {
+        identity: AgentIdentity::parse(identity).unwrap(),
+        profile: meerkat_mob::ProfileName::from("personal"),
+        addressability: AgentAddressability::Addressable,
+        display_name: None,
+        labels: Default::default(),
+        context: None,
+        additional_instructions: Vec::new(),
+        initial_message: None,
+        runtime_mode_override: Some(meerkat_mob::MobRuntimeMode::TurnDriven),
+        backend: None,
+        binding: None,
+        placement: None,
+    };
+    let runtime = Box::pin(
+        UnifiedRuntimeBuilder::default()
+            .definition(definition)
+            .persistent_state(state)
+            .continuity_from_state_dir(state)
+            .await
+            .unwrap()
+            .roster_provider(Arc::new(MutableRosterProvider::new(vec![spec])))
+            .identity_runtime_instance_id("identity-file-message")
+            .comms(true)
+            .default_llm_client(Arc::new(TestClient::default()))
+            .build(),
+    )
+    .await
+    .unwrap();
+    assert!(runtime.identity_runtime().is_some());
+    runtime
+}
+
+/// Core refuses to materialize this profile. Both the first failure and
+/// a retry against the broken member must stop before message reservation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_member_startup_is_actionable_before_dispatch_and_on_retry() {
+    let state = state_dir();
+    let identity = "personal:alice";
+    let runtime = identity_member(state.path(), identity, false).await;
+    let app = runtime.build_reference_app_router(decisions(true));
+    let alice = person_bearer(ALICE);
+    let original = upload_private(&app, &alice).await;
+    let file = &original["file"];
+    let target = call(
+        &app,
+        &alice,
+        "member",
+        json!({"member":identity}),
+        StatusCode::OK,
+    )
+    .await;
+    let principal = &target["principal"];
+    share_read(&app, &alice, file, principal).await;
+    let request = json!({
+        "member":identity, "expected_member":principal,
+        "message":CAPTION, "files":[file], "operation_id":uuid::Uuid::new_v4()
+    });
+    for _ in 0..2 {
+        let refusal = call(
+            &app,
+            &alice,
+            "send",
+            request.clone(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        )
+        .await;
+        assert_eq!(refusal["code"], "unsupported");
+        let message = refusal["message"].as_str().unwrap();
+        assert!(message.contains("comms = true"));
+        assert!(!message.contains("wiring error"));
+        assert!(!message.contains(principal["id"].as_str().unwrap()));
+    }
+    let page = rpc(
+        &app,
+        &alice,
+        "meta/console/query_timeline",
+        json!({"identity":identity}),
+    )
+    .await;
+    assert!(
+        page["result"]["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|frame| frame["kind"] != "user_input")
+    );
     let released = shutdown_runtime(&runtime, WAIT).await;
     drop((app, runtime));
     released.wait().await;

@@ -193,7 +193,7 @@ describe("Files", () => {
 
   it.each([
     [403, "denied", /gateway refused this handoff/],
-    [422, "unsupported", /recipient has file tools/],
+    [422, "unsupported", /agent can start with comms and shared_files enabled.*gateway supports durable sends/],
   ] as const)("never silently grants access after a refused handoff (%s)", async (status, code, words) => {
     await detail(true, "test");
     routes.send = () => json({ code }, status);
@@ -202,6 +202,7 @@ describe("Files", () => {
     await waitFor(() => expect(screen.getByText("Send version 3")).toHaveProperty("disabled", false));
     fireEvent.click(screen.getByText("Send version 3"));
     await screen.findByText(words);
+    expect(screen.queryByText("Retry handoff")).toBeNull();
     expect(calls.some(c => c.route === "share")).toBe(false);
     expect(window.sessionStorage.length).toBe(0);
   });

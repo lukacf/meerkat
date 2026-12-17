@@ -1,13 +1,20 @@
 //! Compose a reviewed portable team with a fresh Meta runtime builder.
 //! Assembly uses the destination's registry without starting a member.
 
-use super::PortableTeam;
+use super::{
+    PortableTeam,
+    http::{HttpPolicy, HttpRead, MemberHttp},
+};
 use crate::{
-    embedded::{Id, PlanError, ReadResolver},
+    embedded::{Id, McpRead, PlanError, ReadResolver},
+    fixed_http_read::FixedHttpRead,
     meta::{ReadPlanHook, ReadPlanHookError},
 };
 use async_trait::async_trait;
-use meerkat_core::{tool_grant::REQUEST_TOOL_GRANT_TOOL, types::ToolName};
+use meerkat_core::{
+    tool_grant::{REQUEST_TOOL_GRANT_TOOL, ToolGrantTarget},
+    types::ToolName,
+};
 use meerkat_mobkit::{
     UnifiedRuntime, UnifiedRuntimeBuilder,
     identity_first::{
@@ -23,12 +30,37 @@ use std::{
 /// Destination-owned adapters. Core gates each optional read with a scoped
 /// tool grant, including when Meta rebuilds the member after a restart.
 pub struct HostReads {
+    http: Vec<HttpRead>,
     resolver: Arc<dyn ReadResolver + Send + Sync>,
 }
 
 impl HostReads {
     pub fn new(resolver: Arc<dyn ReadResolver + Send + Sync>) -> Self {
-        Self { resolver }
+        Self {
+            resolver,
+            http: vec![],
+        }
+    }
+
+    /// Select a dedicated, already scoped HTTP operation for one optional
+    /// read. Supply the same Core resolver the operator uses for this realm.
+    /// Give every route a distinct server name. For multiple routes on one
+    /// member, clone the same resolver Arc. Keep these mappings fixed for
+    /// the lifetime of the member's decisions.
+    pub fn with_http_read(
+        mut self,
+        project: Id,
+        member: Id,
+        read: Arc<FixedHttpRead>,
+        auth: Arc<dyn meerkat_mcp::McpAuthResolver>,
+    ) -> Self {
+        self.http.push(HttpRead {
+            project,
+            member,
+            read,
+            auth,
+        });
+        self
     }
 }
 
@@ -38,6 +70,8 @@ pub enum HostError {
     MissingReads,
     #[error("each optional read requires a distinct destination tool name on its member profile")]
     UnresolvedGate,
+    #[error("expected one distinct destination MCP server for an exact optional member scope")]
+    InvalidHttpRead,
     #[error(transparent)]
     Hook(#[from] ReadPlanHookError),
 }
@@ -76,6 +110,20 @@ pub struct ReviewedRead {
     pub resource: Id,
     pub purpose: Id,
     pub name: ToolName,
+    /// Native server grant, narrowed to the published name. Local reads
+    /// have no server and use a single-tool grant.
+    pub mcp_server: Option<Id>,
+}
+
+impl ReviewedRead {
+    pub fn target(&self) -> ToolGrantTarget {
+        match &self.mcp_server {
+            Some(server) => McpRead::target_for(server, self.name.as_str()),
+            None => ToolGrantTarget::Tool {
+                name: self.name.clone(),
+            },
+        }
+    }
 }
 
 /// A Meta builder and the operator view derived from the same read plan.
@@ -96,8 +144,9 @@ impl PortableTeam {
     /// full plan against destination policy before startup.
     ///
     /// Configure persistence, continuity, models and modules on the returned
-    /// builder. Its definition, roster, topology and session hook belong to
-    /// this composition. Replacing them can remove required checks. For a
+    /// builder. This composition owns its definition, roster, topology,
+    /// session hook and, for HTTP reads, MCP call context provider.
+    /// Replacing them can remove required checks. For a
     /// custom session hook chain, compose [`ReadPlanHook`] directly instead.
     pub fn into_meta_builder(
         self,
@@ -113,7 +162,7 @@ impl PortableTeam {
         let mut optional_reads = Vec::new();
         let has_reads = self.plan.members().next().is_some();
         let mut builder = UnifiedRuntime::builder();
-        if has_reads {
+        if has_reads || reads.as_ref().is_some_and(|r| !r.http.is_empty()) {
             let reads = reads.ok_or(HostError::MissingReads)?;
             // Meta issues identity grants against the profile. Project the
             // destination's names there once, before Core builds its gate.
@@ -128,6 +177,24 @@ impl PortableTeam {
                     )
                 })
                 .collect();
+            let mut http = BTreeMap::new();
+            for route in reads.http {
+                let request = route.read.request();
+                self.plan
+                    .take_mcp_read(&route.project, &route.member, &request)
+                    .map_err(|_| HostError::InvalidHttpRead)?;
+                optional_reads.push(ReviewedRead {
+                    identity: route.member.clone(),
+                    operation: request.access.operation,
+                    resource: request.access.resource,
+                    purpose: request.purpose,
+                    name: request.tool.into(),
+                    mcp_server: Some(request.server),
+                });
+                http.entry(route.member.to_string())
+                    .or_insert_with(|| MemberHttp::new(route.auth.clone()))
+                    .add(route)?;
+            }
             self.plan = self
                 .plan
                 .with_reviewed_names(reads.resolver.as_ref())
@@ -135,9 +202,28 @@ impl PortableTeam {
                     PlanError::Unresolved => HostError::UnresolvedGate,
                     other => ReadPlanHookError::from(other).into(),
                 })?;
-            for (row, name) in self.plan.reviewed_tools() {
+            optional_reads.extend(self.plan.reviewed_tools().map(|(row, name)| ReviewedRead {
+                identity: row.member.clone(),
+                operation: row.access.operation.clone(),
+                resource: row.access.resource.clone(),
+                purpose: row.purpose.clone(),
+                name: name.clone(),
+                mcp_server: None,
+            }));
+            optional_reads.sort_by(|a, b| {
+                (&a.identity, &a.operation, &a.resource).cmp(&(
+                    &b.identity,
+                    &b.operation,
+                    &b.resource,
+                ))
+            });
+            let mut names = BTreeSet::new();
+            for row in &optional_reads {
+                if !names.insert((&row.identity, &row.name)) {
+                    return Err(HostError::UnresolvedGate);
+                }
                 let (id, instructions) = members
-                    .get_mut(row.member.as_str())
+                    .get_mut(row.identity.as_str())
                     .ok_or(HostError::UnresolvedGate)?;
                 let profile = self
                     .definition
@@ -149,7 +235,7 @@ impl PortableTeam {
                 // profile can only ask its operator in an ordinary reply.
                 // Show logical scopes from this member's reviewed declaration,
                 // never the destination's private adapter inventory.
-                if profile.tools.grant_gated.tools.is_empty() {
+                if profile.tools.grant_gated.is_empty() {
                     profile.tools.deny.push(REQUEST_TOOL_GRANT_TOOL.into());
                     instructions.push(
                         "These optional reads require operator review. Use a read only when its tool is available. \
@@ -160,24 +246,30 @@ impl PortableTeam {
                 }
                 instructions.push(format!(
                     "Optional read of {} on {} for {}.",
-                    row.access.operation, row.access.resource, row.purpose
+                    row.operation, row.resource, row.purpose
                 ));
-                if !profile.tools.grant_gated.tools.insert(name.clone()) {
+                if let Some(server) = &row.mcp_server {
+                    let read = http
+                        .get(row.identity.as_str())
+                        .and_then(|member| member.reads.get(server.as_str()))
+                        .ok_or(HostError::InvalidHttpRead)?;
+                    profile.tools.mcp_servers.push(read.server().clone());
+                    profile.tools.grant_gated.extend(&read.gate());
+                    profile.tools.discovery.inline.push(row.name.to_string());
+                } else if !profile.tools.grant_gated.tools.insert(row.name.clone()) {
                     return Err(HostError::UnresolvedGate);
                 }
-                optional_reads.push(ReviewedRead {
-                    identity: row.member.clone(),
-                    operation: row.access.operation.clone(),
-                    resource: row.access.resource.clone(),
-                    purpose: row.purpose.clone(),
-                    name: name.clone(),
-                });
             }
-            let hook = ReadPlanHook::new(
+            if !http.is_empty() {
+                builder =
+                    builder.mcp_call_context_provider(Arc::new(HttpPolicy::from_members(&http)?));
+            }
+            let hook = ReadPlanHook::with_http(
                 self.definition.id.clone(),
                 &self.roster,
                 self.plan,
                 reads.resolver,
+                http,
             )?;
             builder = builder.session_hook(Arc::new(hook));
         }

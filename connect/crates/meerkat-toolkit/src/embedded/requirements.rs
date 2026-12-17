@@ -291,6 +291,38 @@ impl ReadPlan {
         }))
     }
 
+    /// Move one optional scope to a native MCP profile instead of installing
+    /// a second local adapter. The host must install the reviewed server, its
+    /// native gate and its call policy together before starting the member.
+    pub fn take_mcp_read(
+        &mut self,
+        project: &Id,
+        member: &Id,
+        read: &super::McpRead,
+    ) -> Result<(), PlanError> {
+        let rows = self.members.get_mut(member).ok_or(PlanError::Unresolved)?;
+        let row = rows.scopes.get(&read.access).ok_or(PlanError::Unresolved)?;
+        if project != &self.project
+            || row.purpose != read.purpose
+            || row.effect != DeclaredEffect::Read
+            || !matches!(
+                row.admission,
+                Admission::Optional {
+                    reviewed_name: None
+                }
+            )
+            || !super::valid_tool_name(&read.tool)
+        {
+            return Err(PlanError::Unresolved);
+        }
+        rows.scopes.remove(&read.access);
+        rows.request_count -= 1;
+        if rows.scopes.is_empty() {
+            self.members.remove(member);
+        }
+        Ok(())
+    }
+
     /// Bind each optional scope to one destination name before projecting
     /// the member gates. Session builds must publish exactly that name.
     /// A pin carries no approval and cannot be changed on the same plan.

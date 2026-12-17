@@ -9,6 +9,7 @@
 //! profile keys. It never starts a runtime, resolves a credential or grants access.
 
 pub mod host;
+pub(crate) mod http;
 pub mod selection;
 
 use crate::embedded::{PlanError, ReadPlan, valid_member_identity};

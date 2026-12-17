@@ -5174,13 +5174,22 @@ if (section()) {
   assert.equal(tree.status, 0, `embedded Connect dependency tree: ${tree.stderr}`);
   assert.match(tree.stdout, /^meerkat-connect .+\|$/m, "embedded Connect enables no setup features");
   assert.doesNotMatch(tree.stdout, /^(?:meerkat-meta|toolkit-mobkit|meerkat-forge) /m, "embedded Connect builds without Meta or Forge");
+  const mcp = spawnSync(
+    join(root, "scripts/repo-cargo"),
+    ["tree", "--locked", "-p", "meerkat-connect", "--no-default-features", "--features", "mcp-host", "-e", "normal,build", "--prefix", "none", "-f", "{p}|{f}"],
+    { cwd: root, encoding: "utf8" },
+  );
+  assert.equal(mcp.status, 0, `MCP host dependency tree: ${mcp.stderr}`);
+  assert.match(mcp.stdout, /^meerkat-connect .+\|mcp-host$/m, "only the MCP host feature is enabled");
+  assert.match(mcp.stdout, /^meerkat-mcp /m, "Core provides the MCP router");
+  assert.doesNotMatch(mcp.stdout, /^(?:meerkat-meta|toolkit-mobkit|meerkat-forge) /m, "MCP host builds without Meta or Forge");
   const meta = spawnSync(
     join(root, "scripts/repo-cargo"),
     ["tree", "--locked", "-p", "meerkat-connect", "--no-default-features", "--features", "meta-host", "-e", "normal,build", "--prefix", "none", "-f", "{p}|{f}"],
     { cwd: root, encoding: "utf8" },
   );
   assert.equal(meta.status, 0, `Meta host dependency tree: ${meta.stderr}`);
-  assert.match(meta.stdout, /^meerkat-connect .+\|meta-host$/m, "only the Meta host feature is enabled");
+  assert.match(meta.stdout, /^meerkat-connect .+\|mcp-host,meta-host$/m, "Meta host includes the reviewed MCP adapter");
   assert.match(meta.stdout, /^meerkat-meta /m, "Meta provides the session hook");
   assert.doesNotMatch(meta.stdout, /^(?:toolkit-mobkit|meerkat-forge) /m, "Meta host needs no setup adapter");
 }

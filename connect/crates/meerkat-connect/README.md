@@ -311,7 +311,7 @@ hook. Keep those settings in place. The hook checks the runtime-assigned
 member, profile and realm at each build. A missing required operation stops
 that member's build.
 
-For optional reads the destination supplies `ReadResolver::reviewed_tool_name`
+For local optional reads the destination supplies `ReadResolver::reviewed_tool_name`
 before the member exists. The builder adds these names to the native
 member profiles. The read plan binds each name to its exact scope.
 Every fresh or resumed build checks the adapter's published name against
@@ -336,6 +336,59 @@ pending decision. The operator can match the attributed request against
 the [checked destination report](examples/portable_team/README.md) and
 grant the named tool through Meta. Chat cannot open a gate. An ordinary
 host that permits durable requests can still offer Core's request tool.
+
+#### Let a team request a reviewed HTTP read
+
+A Rust host can bind a `may_request` row to a dedicated HTTP MCP server.
+The [operator example](examples/portable_team/README.md) uses local
+snapshots. The [HTTP integration test](tests/portable_http.rs) shows the
+same Forge declaration running with a local history and a remote document.
+
+Build a `FixedHttpRead` from the destination's reviewed configuration.
+The server must limit the operation to the intended resource and accept
+an empty argument object. Keep the URL, published name, account and scope
+fixed while sessions or decisions can refer to them. Forge supplies none
+of the connection settings. Use the destination's Core `HostAuthService`
+bound to the team's realm for both operator login and the MCP resolver.
+
+```rust
+use meerkat_connect::{embedded::Id, portable::{PortableTeam, host::HostReads}};
+use std::sync::Arc;
+
+let team = PortableTeam::parse("launch-brief", approved_bytes)?;
+let account = Arc::new(auth.mcp_oauth_authority()?);
+let reads = HostReads::new(local_resolver).with_http_read(
+    Id::new("launch-brief")?,
+    Id::new("researcher:main")?,
+    document.clone(),
+    account.clone(),
+);
+let prepared = team.prepare_meta(Some(reads))?;
+```
+
+Give each HTTP route a distinct server name. Clone the same resolver
+`Arc` for every route on one member. An HTTP-only team can supply
+`Arc::new(SnapshotCatalog::default())` as its local resolver. The
+composition installs the MCP call context provider on the returned builder.
+Keep it in place alongside the roster, topology, definition and session hook.
+
+1. Show the operator the member's requested scope and the matching
+   `prepared.optional_reads` entry. Check `document.identity()` through
+   the host and handle sign-in privately. Login leaves the grant unchanged.
+2. On operator approval, send the entry's identity and `entry.target()`
+   to `meta/tool_grants/grant` with the approved duration and reason.
+   The target names one server and one published tool. Use the same
+   mapping when checking `meta/tool_grants/list`.
+3. Follow the receipt. For `at_next_build`, the first delivery to a new
+   member can start the server. For a running member, wait until it is
+   idle and use `meta/respawn` to rebuild while keeping its session, or
+   wait for the next normal rebuild. Connect never interrupts a turn.
+4. Revoke the exact grant ID through `meta/tool_grants/revoke`. Core
+   checks the grant even if the model remembers the tool name.
+
+The test exercises first delivery, respawn and a fresh runtime reopening
+persistent state. It uses a scripted model, a loopback OAuth service and
+an in-memory account service that stays alive across the runtime restart.
 
 The [two-member test](tests/mobkit_setup_member/paired.rs) starts the
 [launch desk](tests/fixtures/portable/paired.json) and checks the live peer

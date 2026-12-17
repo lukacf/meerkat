@@ -7,6 +7,7 @@
 //! grants for optional reads on both fresh and resumed sessions.
 
 use crate::embedded::{PlanError, ReadPlan, ReadResolver};
+use crate::portable::http::MemberHttp;
 use async_trait::async_trait;
 use meerkat_core::{
     RealmId, mob_realm_id,
@@ -42,6 +43,7 @@ pub struct ReadPlanHook {
     realm: RealmId,
     members: BTreeMap<String, (AgentIdentity, ProfileName)>,
     plan: ReadPlan,
+    http: BTreeMap<String, MemberHttp>,
     resolver: Arc<dyn ReadResolver + Send + Sync>,
 }
 
@@ -54,6 +56,16 @@ impl ReadPlanHook {
         plan: ReadPlan,
         resolver: Arc<dyn ReadResolver + Send + Sync>,
     ) -> Result<Self, ReadPlanHookError> {
+        Self::with_http(mob_id, roster, plan, resolver, BTreeMap::new())
+    }
+
+    pub(crate) fn with_http(
+        mob_id: MobId,
+        roster: &[DurableAgentSpec],
+        plan: ReadPlan,
+        resolver: Arc<dyn ReadResolver + Send + Sync>,
+        http: BTreeMap<String, MemberHttp>,
+    ) -> Result<Self, ReadPlanHookError> {
         plan.validate_reads()?;
         let realm = mob_realm_id(mob_id.as_str()).map_err(|_| ReadPlanHookError::InvalidMob)?;
         let by_identity: BTreeMap<_, _> = roster
@@ -64,7 +76,11 @@ impl ReadPlanHook {
             return Err(ReadPlanHookError::DuplicateIdentity);
         }
         let mut members = BTreeMap::new();
-        for identity in plan.members() {
+        for identity in plan
+            .members()
+            .chain(http.keys().map(String::as_str))
+            .collect::<std::collections::BTreeSet<_>>()
+        {
             let spec = by_identity
                 .get(identity)
                 .ok_or(ReadPlanHookError::UnknownMember)?;
@@ -79,6 +95,7 @@ impl ReadPlanHook {
             realm,
             members,
             plan,
+            http,
             resolver,
         })
     }
@@ -125,7 +142,7 @@ impl SessionHook for ReadPlanHook {
                 "read plan session belongs to a different member or realm".into(),
             ));
         }
-        let session = carrier.id();
+        let session = carrier.id().clone();
         // The factory validates declared denials before it mounts the
         // grant request tool. Name that stock tool in the host vocabulary
         // so a portable profile can hide it through Core's own policy.
@@ -140,13 +157,22 @@ impl SessionHook for ReadPlanHook {
                 .or_default()
                 .insert(meerkat_core::tool_grant::REQUEST_TOOL_GRANT_TOOL);
         }
-        let dispatcher = self
+        let http = self.http.get(identity.as_str());
+        if let Some(source) = http {
+            source.install(build)?;
+        }
+        match self
             .plan
-            .for_member(session.clone(), identity.as_str(), self.resolver.as_ref())
+            .for_member(session, identity.as_str(), self.resolver.as_ref())
             .map_err(|err| SessionError::Unsupported(err.to_string()))?
-            .ok_or_else(|| SessionError::Unsupported("missing member read requirements".into()))?;
-        dispatcher
-            .install(build)
-            .map_err(|err| SessionError::Unsupported(err.to_string()))
+        {
+            Some(dispatcher) => dispatcher
+                .install(build)
+                .map_err(|err| SessionError::Unsupported(err.to_string())),
+            None if http.is_some() => Ok(()),
+            None => Err(SessionError::Unsupported(
+                "missing member read requirements".into(),
+            )),
+        }
     }
 }

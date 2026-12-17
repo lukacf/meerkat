@@ -51,9 +51,14 @@ enum Route {
 impl McpRead {
     /// The exact singleton target submitted to the Core approval owner.
     pub fn target(&self) -> ToolGrantTarget {
+        Self::target_for(&self.server, &self.tool)
+    }
+
+    /// The same singleton target for hosts issuing an operator grant.
+    pub fn target_for(server: &Id, tool: &str) -> ToolGrantTarget {
         ToolGrantTarget::McpServer {
-            server: self.server.to_string(),
-            tools: Some(BTreeSet::from([ToolName::from(self.tool.as_str())])),
+            server: server.to_string(),
+            tools: Some(BTreeSet::from([ToolName::from(tool)])),
         }
     }
 

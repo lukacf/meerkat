@@ -196,6 +196,16 @@ impl EmbeddedConnect {
     /// Preserve any stricter host gate. A name collision must never gate
     /// an unrelated host tool in place of a declared read.
     pub fn install(self, build: &mut SessionBuildOptions) -> Result<(), RegistrationError> {
+        // A dormant server may have no catalog until the next granted
+        // build. Its declared aliases are still reserved.
+        if build
+            .mcp_servers
+            .iter()
+            .flat_map(|s| s.tool_names.values())
+            .any(|name| self.reads.entries.contains_key(name.as_str()))
+        {
+            return Err(RegistrationError::InvalidCatalog);
+        }
         for source in [build.host_tools.as_ref(), build.external_tools.as_ref()]
             .into_iter()
             .flatten()

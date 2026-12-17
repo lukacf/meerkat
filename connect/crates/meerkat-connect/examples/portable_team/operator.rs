@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 
 fn target(row: &Read) -> Value {
-    json!({"kind": "tool", "name": row.name})
+    json!(row.target())
 }
 
 pub(super) fn report(row: &Read) -> Value {
@@ -21,13 +21,21 @@ fn show(row: &Read, number: usize) {
         "{number}. {} may request {} on {} for {} (tool {})",
         row.identity, row.operation, row.resource, row.purpose, row.name
     );
+    if let Some(server) = &row.mcp_server {
+        println!("  MCP server   {server}");
+    }
 }
 
 fn gated(row: &Read, gate: &Value) -> bool {
+    // Require the explicit gate we installed for this destination.
+    let (field, expected) = match &row.mcp_server {
+        Some(server) => ("mcp_servers", server.as_str()),
+        None => ("tools", row.name.as_str()),
+    };
     let includes = |view: &Value| {
-        view["gated"]["tools"]
+        view["gated"][field]
             .as_array()
-            .is_some_and(|names| names.iter().any(|name| name == row.name.as_str()))
+            .is_some_and(|names| names.iter().any(|name| name == expected))
     };
     includes(&gate["next_build"]) && (gate["running"].is_null() || includes(&gate["running"]))
 }
@@ -182,7 +190,11 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
                     "Unexpected grant receipt. Check Meta before retrying.",
                 ));
             }
-            println!("Granted for ten minutes. Ask again in a new turn.");
+            if result["applies"] == "at_next_build" {
+                println!("Granted for ten minutes. Takes effect on the next member build.");
+            } else {
+                println!("Granted for ten minutes. Ask again in a new turn.");
+            }
         } else if action == "/revoke" {
             match current.as_slice() {
                 [] => println!("No direct grant to revoke."),
@@ -282,6 +294,7 @@ mod tests {
             resource: Id::new("minutes").unwrap(),
             purpose: Id::new("check-dates").unwrap(),
             name: "minutes".into(),
+            mcp_server: None,
         }
     }
 
@@ -317,6 +330,24 @@ mod tests {
                 .unwrap();
             assert!(confirmation.is_empty());
         }
+    }
+
+    #[test]
+    fn server_gate_and_grant_must_match_the_reviewed_route() {
+        let mut row = reviewed_read();
+        row.mcp_server = Some(Id::new("documents").unwrap());
+        let tool = json!({"gated":{"tools":["minutes"]}});
+        let server = json!({"gated":{"mcp_servers":["documents"]}});
+        assert!(!gated(&row, &json!({"next_build":tool})));
+        assert!(!gated(&row, &json!({"next_build":server,"running":tool})));
+        assert!(gated(&row, &json!({"next_build":server,"running":server})));
+        let mut grant = json!({"subject":{"kind":"identity","identity":"research:main"},
+            "target":{"kind":"mcp_server","server":"documents","tools":["minutes"]}});
+        assert!(matches_grant(&row, &grant));
+        grant["target"]["tools"] = json!(["minutes", "agenda"]);
+        assert!(!matches_grant(&row, &grant));
+        grant["target"] = json!({"kind":"mcp_server", "server":"documents"});
+        assert!(!matches_grant(&row, &grant));
     }
 
     #[test]

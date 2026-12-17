@@ -13584,7 +13584,7 @@ fn apply_gateway_runtime_config_to_request(
     };
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
     match method {
-        "meta/gating/evaluate" => {
+        crate::approval_operations::EVALUATE => {
             let params = request.get_mut("params").and_then(Value::as_object_mut);
             if let Some(params) = params
                 && let Some(action) = params

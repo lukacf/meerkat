@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  GatingDecision,
   Meta,
   MetaRuntime,
   MobHandle,
@@ -3333,6 +3334,21 @@ describe("MobHandle.gatingWithdraw()", () => {
 });
 
 describe("MobHandle.gatingDecide()", () => {
+  it("exports the decision vocabulary and sends its wire value", async () => {
+    assert.deepEqual(GatingDecision, {
+      Approve: "approve",
+      Reject: "reject",
+      Escalate: "escalate",
+    });
+    const { handle, calls, setResponse } = createMockRuntime();
+    setResponse(() => ({ pending_id: "p-2", action_id: "a-2", decision: "reject" }));
+    await handle.gatingDecide("p-2", GatingDecision.Reject, "admin-1");
+    assert.deepEqual(calls, [{
+      method: "meta/gating/decide",
+      params: { pending_id: "p-2", decision: "reject", approver_id: "admin-1" },
+    }]);
+  });
+
   for (const [decision, outcome, nextPendingId] of [
     ["approve", "allowed", null],
     ["reject", "safe_draft", null],

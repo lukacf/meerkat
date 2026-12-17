@@ -462,24 +462,13 @@ fn parse_gating_decision(raw: &str) -> Result<GatingDecision, GatingParamsError>
     if normalized.is_empty() {
         return Err(GatingParamsError::DecisionRequired);
     }
-    GATING_DECISIONS
-        .iter()
-        .find(|(name, _)| *name == normalized)
-        .map(|(_, decision)| decision.clone())
+    crate::approval_operations::parse_decision(&normalized)
         .ok_or_else(|| GatingParamsError::UnknownDecision(raw.to_string()))
 }
 
-/// Every decision `gating/decide` accepts, by its wire name: the one list
-/// the parser reads and both decision errors name.
-const GATING_DECISIONS: [(&str, GatingDecision); 3] = [
-    ("approve", GatingDecision::Approve),
-    ("reject", GatingDecision::Reject),
-    ("escalate", GatingDecision::Escalate),
-];
-
 /// The accepted decisions as the errors list them.
 fn gating_decision_names() -> String {
-    GATING_DECISIONS
+    crate::approval_operations::DECISIONS
         .iter()
         .map(|(name, _)| *name)
         .collect::<Vec<_>>()

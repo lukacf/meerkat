@@ -55,7 +55,7 @@ use super::question_sets::{
 use super::*;
 use crate::ask_user::alerts::{
     AlertAcknowledge, AlertRefusal, HeldAlert, acknowledge_alert, acknowledgement_request,
-    alerts_result, held_alert, open_alerts,
+    alerts_result, open_alerts,
 };
 use crate::ask_user::decide_field::{DecideField, DecideFieldInvalid, DecideFieldReason};
 use crate::ask_user::{CONSOLE_CHANNEL, QuestionSetEvent, refused_answer};
@@ -90,18 +90,6 @@ pub(super) fn list(
             format!("the alerts could not be read: {error}"),
         ),
     }
-}
-
-/// The alert `pending_id` names in the runtime's durable decisions, when it
-/// names one. Any other id, a decision of another kind included, is not
-/// this branch's.
-pub(super) fn named(
-    runtime: &MobRuntime,
-    pending_id: &str,
-) -> Option<(RuntimeDecisions, HeldAlert)> {
-    let decisions = runtime.ask_user_slot().decisions()?;
-    let alert = held_alert(&decisions, pending_id)?;
-    Some((decisions, alert))
 }
 
 /// `meta/gating/decide` for the alert `alert`, after the arm refused a

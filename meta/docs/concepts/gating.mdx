@@ -500,15 +500,26 @@ including the possible delay in 0.9.24. Read open alerts with
 
 ## API methods
 
-The JSON-RPC methods are:
+The gateway exposes the following operations when gating is enabled. A
+named MCP token delegates a subset of its owner's current access. Discovery
+and dispatch both apply the token's permissions. Every decision still needs
+a live request that the caller can decide.
 
-- `meta/gating/evaluate`
-- `meta/gating/pending`
-- `meta/gating/decide`
-- `meta/gating/withdraw`
-- `meta/gating/audit`
-- `meta/gating/questions`
-- `meta/gating/alerts`
+| JSON-RPC method | Host | Console | Named MCP tool | Token permission |
+| --- | --- | --- | --- | --- |
+| `meta/gating/evaluate` | Yes | No | — | — |
+| `meta/gating/pending` | Yes | Yes | `meta_list_pending_approvals` | `approvals_read` |
+| `meta/gating/questions` | Yes | Yes | `meta_list_questions` | `approvals_read` |
+| `meta/gating/alerts` | Yes | Yes | `meta_list_alerts` | `approvals_read` |
+| `meta/gating/audit` | Yes | Yes | `meta_approval_audit` | `approvals_read` |
+| `meta/gating/decide` | Yes | With authority | `meta_decide_approval` | `approvals_decide` |
+| `meta/gating/withdraw` | Yes | No | — | — |
+
+The client can page through visible pending requests, questions and alerts
+with `cursor`. For the audit use `after_audit_id`. Send the digest you
+reviewed when answering questions or acknowledging an alert. The gateway
+resolves the target from the pending ID and attributes the decision to the
+caller. A token cannot select an approver by name.
 
 ## See also
 

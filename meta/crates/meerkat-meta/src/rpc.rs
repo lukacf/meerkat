@@ -852,20 +852,17 @@ pub fn handle_meta_rpc_json(
                 "meta/memory/index",
                 "meta/memory/query",
                 "meta/session_store/bigquery",
-                "meta/gating/evaluate",
-                "meta/gating/pending",
-                "meta/gating/questions",
-                "meta/gating/decide",
-                "meta/gating/withdraw",
-                "meta/gating/audit",
+            ];
+            methods.extend(crate::approval_operations::stdio_methods());
+            methods.extend_from_slice(&[
                 "meta/call_tool",
                 "meta/models/catalog",
                 storage_methods::STORAGE_DOCTOR_METHOD,
-            ];
+            ]);
             methods.extend_from_slice(MOBPACK_AUTHORING_METHODS);
             // The alerts members raise to a person: named last, after
             // every method an earlier release named.
-            methods.push("meta/gating/alerts");
+            methods.push(crate::approval_operations::ALERTS);
             JsonRpcResponse {
                 jsonrpc: JSONRPC_VERSION.to_string(),
                 id: response_id,
@@ -1318,7 +1315,8 @@ pub fn handle_meta_rpc_json(
                 },
             }
         }
-        "meta/gating/evaluate" => match parse_gating_evaluate_params(&request.params) {
+        crate::approval_operations::EVALUATE => match parse_gating_evaluate_params(&request.params)
+        {
             Ok(gating_request) => JsonRpcResponse {
                 jsonrpc: JSONRPC_VERSION.to_string(),
                 id: response_id,
@@ -1339,7 +1337,7 @@ pub fn handle_meta_rpc_json(
                 }),
             },
         },
-        "meta/gating/pending" => match parse_gating_pending_params(&request.params) {
+        crate::approval_operations::PENDING => match parse_gating_pending_params(&request.params) {
             Ok(()) => JsonRpcResponse {
                 jsonrpc: JSONRPC_VERSION.to_string(),
                 id: response_id,
@@ -1361,14 +1359,14 @@ pub fn handle_meta_rpc_json(
         },
         // This runtime handle keeps no durable decisions: it holds no
         // question set (`crate::ask_user`).
-        "meta/gating/questions" => {
+        crate::approval_operations::QUESTIONS => {
             question_set_methods::gating_questions_response(None, &request.params, response_id)
         }
         // Nor an alert (`crate::ask_user::alerts`).
-        "meta/gating/alerts" => {
+        crate::approval_operations::ALERTS => {
             alert_methods::gating_alerts_response(None, &request.params, response_id)
         }
-        "meta/gating/withdraw" => {
+        crate::approval_operations::WITHDRAW => {
             // The RPC caller is the embedding host: it withdraws requests it
             // minted on an actor's behalf. Console sessions have no route.
             match parse_gating_withdraw_params(&request.params).and_then(|withdraw_request| {
@@ -1390,7 +1388,7 @@ pub fn handle_meta_rpc_json(
                 },
             }
         }
-        "meta/gating/decide" => {
+        crate::approval_operations::DECIDE => {
             match parse_gating_decide_params(&request.params).and_then(|decide_request| {
                 runtime
                     .decide_gating_action(decide_request)
@@ -1410,7 +1408,7 @@ pub fn handle_meta_rpc_json(
                 },
             }
         }
-        "meta/gating/audit" => match parse_gating_audit_params(&request.params) {
+        crate::approval_operations::AUDIT => match parse_gating_audit_params(&request.params) {
             Ok(params) => {
                 let (entries, gap) = match params.after_audit_id.as_deref() {
                     Some(cursor) => {
@@ -2270,9 +2268,6 @@ pub(crate) const CANDIDATE_LAUNCH_REFUSED_METHODS: &[&str] = &[
     "meta/cross_mob/wire_local",
     "meta/cross_mob/unwire_local",
     "meta/topology/apply",
-    "meta/gating/decide",
-    "meta/gating/withdraw",
-    "meta/gating/evaluate",
     "meta/spawn_member",
     "meta/ensure_member",
     "meta/spawn_helper",
@@ -2397,6 +2392,8 @@ pub(crate) fn candidate_launch_refuses(
     state_dir: Option<&std::path::Path>,
 ) -> bool {
     CANDIDATE_LAUNCH_REFUSED_METHODS.contains(&method)
+        || crate::approval_operations::resolve(method)
+            .is_some_and(crate::approval_operations::Operation::writes)
         || mob_methods::is_member_declaration_mutating_method(method)
         || tool_grant_methods::is_tool_grant_mutating_method(method)
         || realm_mcp_methods::is_realm_mcp_mutating_method(method)
@@ -3277,12 +3274,9 @@ async fn handle_unified_rpc_json_inner(
                 "meta/memory/index",
                 "meta/memory/query",
                 "meta/session_store/bigquery",
-                "meta/gating/evaluate",
-                "meta/gating/pending",
-                "meta/gating/questions",
-                "meta/gating/decide",
-                "meta/gating/withdraw",
-                "meta/gating/audit",
+            ];
+            methods.extend(crate::approval_operations::stdio_methods());
+            methods.extend_from_slice(&[
                 "meta/call_tool",
                 "meta/models/catalog",
                 schedule_methods::SCHEDULE_TOOLS_METHOD,
@@ -3330,7 +3324,7 @@ async fn handle_unified_rpc_json_inner(
                 "meta/run_labels/delete",
                 storage_methods::STORAGE_DOCTOR_METHOD,
                 CONSOLE_REVOKE_SESSIONS_METHOD,
-            ];
+            ]);
             methods.extend_from_slice(MOBPACK_AUTHORING_METHODS);
             // DERIVED from the canonical registry, never listed. #343 listed these
             // literally here and in the dispatch; 0.8.21 then shipped them dead on
@@ -3557,7 +3551,7 @@ async fn handle_unified_rpc_json_inner(
             // The alerts members raise to a person, read as their question
             // sets are (the process's, whatever mob a request names): named
             // last, after every method an earlier release named.
-            methods.push("meta/gating/alerts");
+            methods.push(crate::approval_operations::ALERTS);
             // The open usage-audit verdicts on an identity's records and the
             // answer that a record is kept: listed wherever the provider
             // keeps such verdicts, with or without a steward (an empty page
@@ -4914,7 +4908,8 @@ async fn handle_unified_rpc_json_inner(
                 },
             }
         }
-        "meta/gating/evaluate" => match parse_gating_evaluate_params(&request.params) {
+        crate::approval_operations::EVALUATE => match parse_gating_evaluate_params(&request.params)
+        {
             Ok(gating_request) => {
                 // The gating owner is the host's: the request names the mob
                 // it was made for where that is not the launch mob.
@@ -4939,7 +4934,7 @@ async fn handle_unified_rpc_json_inner(
                 }),
             },
         },
-        "meta/gating/pending" => match parse_gating_pending_params(&request.params) {
+        crate::approval_operations::PENDING => match parse_gating_pending_params(&request.params) {
             Ok(()) => {
                 let pending = runtime.list_gating_pending().await;
                 JsonRpcResponse {
@@ -4964,48 +4959,19 @@ async fn handle_unified_rpc_json_inner(
         },
         // The open question sets the runtime's members asked
         // (`crate::ask_user`): the host reads them all.
-        "meta/gating/questions" => question_set_methods::gating_questions_response(
+        crate::approval_operations::QUESTIONS => question_set_methods::gating_questions_response(
             runtime.ask_user_slot().decisions().as_ref(),
             &request.params,
             response_id,
         ),
-        // A pending id that names a question set is answered through the
-        // decision owner; any other id, a decision of another kind
-        // included, is the gating owner's below.
-        "meta/gating/decide"
-            if question_set_methods::gating_decide_names_question_set(
-                runtime.ask_user_slot(),
-                &request.params,
-            ) =>
-        {
-            question_set_methods::gating_decide_question_set(
-                runtime.ask_user_slot(),
-                &request.params,
-                response_id,
-            )
-        }
         // The open alerts the runtime's members raised
         // (`crate::ask_user::alerts`): the host reads them all.
-        "meta/gating/alerts" => alert_methods::gating_alerts_response(
+        crate::approval_operations::ALERTS => alert_methods::gating_alerts_response(
             runtime.ask_user_slot().decisions().as_ref(),
             &request.params,
             response_id,
         ),
-        // A pending id that names an alert is acknowledged through the
-        // decision owner, on a branch of its own.
-        "meta/gating/decide"
-            if alert_methods::gating_decide_names_alert(
-                runtime.ask_user_slot(),
-                &request.params,
-            ) =>
-        {
-            alert_methods::gating_decide_alert(
-                runtime.ask_user_slot(),
-                &request.params,
-                response_id,
-            )
-        }
-        "meta/gating/withdraw" => {
+        crate::approval_operations::WITHDRAW => {
             // The RPC caller is the embedding host: it withdraws requests it
             // minted on an actor's behalf. Console sessions have no route.
             let withdraw_result = match parse_gating_withdraw_params(&request.params) {
@@ -5030,30 +4996,46 @@ async fn handle_unified_rpc_json_inner(
                 },
             }
         }
-        "meta/gating/decide" => {
-            let decide_result = match parse_gating_decide_params(&request.params) {
-                Ok(decide_request) => runtime
-                    .decide_gating_action(decide_request)
-                    .await
-                    .map_err(GatingParamsError::Decision),
-                Err(e) => Err(e),
-            };
-            match decide_result {
-                Ok(result) => JsonRpcResponse {
-                    jsonrpc: JSONRPC_VERSION.to_string(),
-                    id: response_id,
-                    result: Some(serde_json::to_value(result).unwrap_or(Value::Null)),
-                    error: None,
-                },
-                Err(err) => JsonRpcResponse {
-                    jsonrpc: JSONRPC_VERSION.to_string(),
-                    id: response_id,
-                    result: None,
-                    error: Some(gating_decide_rpc_error(err)),
-                },
+        crate::approval_operations::DECIDE => {
+            use crate::ask_user::NamedApproval;
+            match crate::ask_user::named_approval(runtime.ask_user_slot(), &request.params) {
+                Some(NamedApproval::Questions(decisions, set)) => {
+                    question_set_methods::decide_named(
+                        decisions,
+                        *set,
+                        &request.params,
+                        response_id,
+                    )
+                }
+                Some(NamedApproval::Alert(decisions, alert)) => {
+                    alert_methods::decide_named(decisions, *alert, &request.params, response_id)
+                }
+                None => {
+                    let decide_result = match parse_gating_decide_params(&request.params) {
+                        Ok(decide_request) => runtime
+                            .decide_gating_action(decide_request)
+                            .await
+                            .map_err(GatingParamsError::Decision),
+                        Err(e) => Err(e),
+                    };
+                    match decide_result {
+                        Ok(result) => JsonRpcResponse {
+                            jsonrpc: JSONRPC_VERSION.to_string(),
+                            id: response_id,
+                            result: Some(serde_json::to_value(result).unwrap_or(Value::Null)),
+                            error: None,
+                        },
+                        Err(err) => JsonRpcResponse {
+                            jsonrpc: JSONRPC_VERSION.to_string(),
+                            id: response_id,
+                            result: None,
+                            error: Some(gating_decide_rpc_error(err)),
+                        },
+                    }
+                }
             }
         }
-        "meta/gating/audit" => match parse_gating_audit_params(&request.params) {
+        crate::approval_operations::AUDIT => match parse_gating_audit_params(&request.params) {
             Ok(params) => {
                 let (entries, gap) = match params.after_audit_id.as_deref() {
                     Some(cursor) => {

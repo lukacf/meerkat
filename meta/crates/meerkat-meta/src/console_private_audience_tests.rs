@@ -384,6 +384,12 @@ fn every_console_method_is_in_the_member_field_table() {
     ] {
         literals(source, &mut methods);
     }
+    methods.extend(
+        crate::approval_operations::ALL
+            .iter()
+            .filter(|op| op.console().is_some())
+            .map(|op| op.method().to_owned()),
+    );
     // The console's own methods its dispatch names by constant.
     methods.extend(
         [

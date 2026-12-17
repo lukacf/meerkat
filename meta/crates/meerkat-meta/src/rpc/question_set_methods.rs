@@ -27,8 +27,8 @@ use crate::ask_user::decide_field::{
 };
 use crate::ask_user::{
     HOST_CHANNEL, HeldQuestionSet, QuestionSetChoice, QuestionSetDecide, QuestionSetEvent,
-    QuestionSetRefusal, answer_question_set, held_question_set, open_question_sets,
-    question_set_request, question_sets_result,
+    QuestionSetRefusal, answer_question_set, open_question_sets, question_set_request,
+    question_sets_result,
 };
 use crate::durable_decisions::RuntimeDecisions;
 use crate::runtime::GatingDecision;
@@ -148,39 +148,37 @@ pub(crate) fn gating_questions_response(
     }
 }
 
-/// The question set the `pending_id` of a decide's `params` names in the
-/// durable decisions `slot` was filled with (the host's: the slot is the
-/// process's, whatever mob a request names), when it names one.
-fn named_question_set(
-    slot: &crate::ask_user::AskUserSlot,
-    params: &Value,
-) -> Option<(RuntimeDecisions, HeldQuestionSet)> {
-    let pending_id = params.get("pending_id").and_then(Value::as_str)?.trim();
-    let decisions = slot.decisions()?;
-    let set = held_question_set(&decisions, pending_id)?;
-    Some((decisions, set))
-}
-
-/// Whether a `meta/gating/decide` with `params` names a question set. Any
-/// other id, a decision of another kind included, is the gating owner's to
-/// answer, as an unknown pending id.
+#[cfg(test)]
 pub(crate) fn gating_decide_names_question_set(
     slot: &crate::ask_user::AskUserSlot,
     params: &Value,
 ) -> bool {
-    named_question_set(slot, params).is_some()
+    matches!(
+        crate::ask_user::named_approval(slot, params),
+        Some(crate::ask_user::NamedApproval::Questions(..))
+    )
 }
 
-/// `meta/gating/decide` for a question set, as the host: `approve` with
-/// `answers` answers it, `reject` or `deny` dismisses it.
+#[cfg(test)]
 pub(crate) fn gating_decide_question_set(
     slot: &crate::ask_user::AskUserSlot,
     params: &Value,
     response_id: Value,
 ) -> JsonRpcResponse {
-    let Some((decisions, set)) = named_question_set(slot, params) else {
+    let Some(crate::ask_user::NamedApproval::Questions(decisions, item)) =
+        crate::ask_user::named_approval(slot, params)
+    else {
         return invalid(response_id, "pending_id names no question set");
     };
+    decide_named(decisions, *item, params, response_id)
+}
+
+pub(crate) fn decide_named(
+    decisions: RuntimeDecisions,
+    set: HeldQuestionSet,
+    params: &Value,
+    response_id: Value,
+) -> JsonRpcResponse {
     // A set that is no longer open takes no decision, so no correction
     // either: the decision's own refusal, before any field is read.
     if let Some(refusal) = set.not_open() {

@@ -12437,6 +12437,14 @@ instance started. Only the issuer and subject that created the token can
 list or revoke it. An administrator can use `meta/console/revoke_sessions`
 to invalidate all of a principal's credentials.
 
+The gateway uses the same grant status when listing, accepting a request
+and resuming work after a wait. A principal fence revokes older grants.
+A finite token expires at the first second of its deadline. A token that
+no longer satisfies the gateway's identity or route requirements is
+`restricted`. An active grant still needs permission for each operation and
+each resource. If the gateway cannot confirm a durable edit, it returns
+`503`. Check the list again before repeating the operation.
+
 A malformed request or unknown scope returns `400`. A stale caller scope
 returns `409`, an invalid name or expiration `422` and capacity exhaustion
 `429`. If a create response is lost, check the list before trying again and

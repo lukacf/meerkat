@@ -16,6 +16,7 @@ Module authoring helpers are available via::
 from __future__ import annotations
 
 # Builder + Runtime
+from ._approval_operations import GatingDecision
 from .builder import Meta, MetaBuilder
 from .runtime import (
     IdentitiesHandle,
@@ -1022,6 +1023,7 @@ __all__ = [
     "LoopIterationRecord",
     "RuntimeRouteResult",
     "GatingEvaluateResult",
+    "GatingDecision",
     "GatingDecisionResult",
     "GatingWithdrawResult",
     "GatingAuditPage",

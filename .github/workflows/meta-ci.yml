@@ -253,6 +253,8 @@ jobs:
       - run: scripts/verify-version-parity.sh
       - run: python3 scripts/verify-runtime-options-reachable.py
       - run: python3 scripts/verify-decorator-authority.py
+      - run: python3 scripts/approval-contract.py
+      - run: python3 scripts/test_approval_contract.py
       - run: python3 scripts/verify-session-service-decorators.py
       - run: python3 scripts/test_verify_session_service_decorators.py
       - run: python3 scripts/test_ci_workflow.py

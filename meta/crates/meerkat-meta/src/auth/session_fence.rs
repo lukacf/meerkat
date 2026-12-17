@@ -449,14 +449,25 @@ impl ConsoleSessionFences {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    pub(crate) fn read_mcp_grants<T>(&self, read: impl FnOnce(&PersonalGrants) -> T) -> T {
-        read(&self.read().mcp_grants)
+    /// One snapshot for a grant and its principal fence. In particular,
+    /// revocation and grant listing cannot observe different record revisions.
+    pub(super) fn read_mcp_grants<T>(
+        &self,
+        read: impl FnOnce(&PersonalGrants, &dyn Fn(&str) -> Option<u64>) -> T,
+    ) -> T {
+        let record = self.read();
+        read(&record.mcp_grants, &|principal| {
+            record
+                .fences
+                .get(principal)
+                .map(|f| f.not_before_epoch_seconds)
+        })
     }
 
     /// Serialize creation and revocation with principal fences. Re-check
     /// the issuing login inside the edit, after waiting for the writer.
     /// Detached embeddings have the same semantics in memory only.
-    pub(crate) fn edit_mcp_grants<T, E>(
+    pub(super) fn edit_mcp_grants<T, E>(
         &self,
         edit: impl FnOnce(&mut PersonalGrants) -> Result<T, E>,
     ) -> Result<Result<T, E>, ConsoleSessionFencesError> {

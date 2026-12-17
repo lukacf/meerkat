@@ -2594,6 +2594,45 @@ async fn streamable_http_rejects_foreign_origins_and_can_answer_with_sse() {
 
 /// Every tool in the complete inventory is closed over a specific method
 /// and its exact grants, independent of which subset a fixture advertises.
+/// Check actual descriptors at the MCP boundary, including the selectors
+/// and pagination added by the transport after the feature registers.
+#[test]
+fn approval_catalog_projects_the_same_rules_as_console_dispatch() {
+    use crate::approval_operations::{self as approvals, Audience, Page};
+    for &operation in approvals::ALL {
+        let method = operation.method();
+        let mut exposed = mcp_door::test_catalog().filter(|(_, key, _, _)| *key == method);
+        let Some(spec) = operation.tool() else {
+            assert!(exposed.next().is_none(), "{method}");
+            continue;
+        };
+        let (tool, _, scopes, changes) = exposed.next().expect("registered tool");
+        assert!(exposed.next().is_none(), "{method}");
+        assert_eq!(tool.name.as_ref(), spec.name);
+        assert_eq!(scopes, spec.required_permissions);
+        assert_eq!(changes, operation.writes());
+        let rule = operation.console().expect("Console operation");
+        assert_eq!(
+            console_method_judges_gating_requests(method),
+            rule.audience == Audience::GateOrigins
+        );
+        let input = tool.input_schema["properties"].as_object().expect("fields");
+        assert_eq!(input.contains_key("mobs"), rule.takes_mobs);
+        assert!(!input.contains_key("mob_id"));
+        assert_eq!(
+            input.contains_key("cursor"),
+            matches!(spec.page, Page::Rows(_))
+        );
+        assert_eq!(
+            input.contains_key("after_audit_id"),
+            spec.page == Page::NativeCursor
+        );
+        assert_eq!(input.contains_key("limit"), spec.page != Page::Single);
+        let output = tool.output_schema.as_deref().expect("result schema");
+        assert_eq!(output["properties"]["result"], spec.result());
+    }
+}
+
 #[test]
 fn scoped_inventory_has_valid_schemas_and_no_ambient_writes() {
     use crate::auth::mcp::Permission::{
@@ -3439,5 +3478,90 @@ async fn scoped_mcp_keeps_team_and_resource_rules_on_identical_rosters() -> Test
     assert_eq!(visible["members"][0]["agent_identity"], "beta");
     let _ = launch.shutdown().await;
     let _ = second.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_full_inventory_preserves_every_live_grant_then_reuses_a_revoked_slot() {
+    let app = with_the_door(state());
+    let login = person_token();
+    let mut issued = Vec::new();
+    for _ in 0..32 {
+        issued.push(
+            create_personal(&app, &login, &["approvals_read"], json!({"kind":"never"})).await,
+        );
+    }
+    let (status, refused) = management(
+        &app,
+        &login,
+        json!({
+            "action":"create","name":"excess","permissions":["approvals_decide"],
+            "expiration":{"kind":"duration","seconds":10},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(refused.get("token").is_none());
+    let revoked = &issued[12];
+    let revoke = json!({"action":"revoke_named","id":revoked["id"]});
+    let first = management(&app, &login, revoke.clone()).await;
+    assert_eq!(first.0, StatusCode::OK);
+    assert_eq!(management(&app, &login, revoke).await, first);
+    let (_, before) = management(&app, &login, json!({"action":"list"})).await;
+    let rows = before["tokens"].as_array().unwrap();
+    assert_eq!(rows.len(), 32);
+    assert!(
+        rows.iter()
+            .any(|r| r["id"] == revoked["id"] && r["status"] == "revoked")
+    );
+    let replacement =
+        create_personal(&app, &login, &["approvals_read"], json!({"kind":"never"})).await;
+    let (_, after) = management(&app, &login, json!({"action":"list"})).await;
+    let live = after["tokens"].as_array().unwrap();
+    assert_eq!(live.len(), 32);
+    assert!(
+        live.iter()
+            .all(|r| r["status"] == "active" && r["id"] != revoked["id"])
+    );
+    assert!(live.iter().any(|r| r["id"] == replacement["id"]));
+    for row in &issued {
+        assert_eq!(
+            pat_status(&app, row["token"].as_str().unwrap()).await,
+            if row["id"] == revoked["id"] {
+                StatusCode::UNAUTHORIZED
+            } else {
+                StatusCode::OK
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_credential_commit_discloses_nothing_and_does_not_publish_the_edit() -> TestResult
+{
+    let (_dir, fences) = durable_fences();
+    let mut console = state();
+    console.session_fences = fences.clone();
+    let app = with_the_door(console);
+    let login = person_token();
+    let path = fences.path().unwrap();
+    // Simulate a local storage failure after the owner opens the file.
+    std::fs::create_dir(path)?;
+    let (status, body) = management(
+        &app,
+        &login,
+        json!({
+            "action":"create","name":"unwritable","permissions":["approvals_decide"],
+            "expiration":{"kind":"never"},
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(!body.to_string().contains("mcp_pat_"));
+    assert!(body.get("token").is_none());
+    assert_eq!(
+        management(&app, &login, json!({"action":"list"})).await.1["tokens"],
+        json!([])
+    );
     Ok(())
 }

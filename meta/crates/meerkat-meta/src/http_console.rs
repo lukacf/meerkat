@@ -4783,13 +4783,9 @@ fn mob_stores_left_out_for(
 /// the gating reads, the decide, and the delivery history, which shows the
 /// record of an approval's notice as the pending list shows its request.
 fn console_method_judges_gating_requests(method: &str) -> bool {
-    matches!(
-        method,
-        "meta/gating/pending"
-            | "meta/gating/audit"
-            | "meta/gating/decide"
-            | "meta/delivery/history"
-    )
+    method == "meta/delivery/history"
+        || crate::approval_operations::console(method)
+            .is_some_and(|rule| rule.audience == crate::approval_operations::Audience::GateOrigins)
 }
 
 impl ServedMob {
@@ -10066,6 +10062,9 @@ fn host_plane_member_stated(params: &Value) -> Option<&'static str> {
 }
 
 fn is_console_mutating_rpc_method(method: &str) -> bool {
+    if let Some(operation) = crate::approval_operations::resolve(method) {
+        return operation.console().is_some() && operation.writes();
+    }
     // Delegated, not duplicated: the member-declaration family owns its own
     // read/mutate classification, so this surface cannot disagree with the stdin
     // surface about whether an adopt is a write.
@@ -10131,7 +10130,6 @@ fn is_console_mutating_rpc_method(method: &str) -> bool {
             | "meta/agent_memory/forget"
             | "meta/agent_memory/forget_in_scope"
             | "meta/memory/quarantine/decide"
-            | "meta/gating/decide"
             | "meta/mob_labels/set"
             | "meta/mob_labels/delete"
             | "meta/run_labels/set"
@@ -11268,6 +11266,9 @@ fn console_rpc_access_requirements(
                 .collect::<Vec<_>>(),
         )
     };
+    if let Some(rule) = crate::approval_operations::console(method) {
+        return one(rule.action, None);
+    }
     match method {
         // Unmapped would mean ABAC NO-OP: a durable tool-policy mutation
         // reachable with only console auth. The read is scoped to its subject;
@@ -11508,11 +11509,7 @@ fn console_rpc_access_requirements(
         "meta/flow_status" | "meta/list_flows" | "meta/list_runs" => {
             one(ACTION_AGENT_SPAWN, None)
         }
-        "meta/gating/decide" => one(ACTION_GATING_DECIDE, None),
-        "meta/gating/pending"
-        | "meta/gating/audit"
-        | "meta/gating/questions"
-        | "meta/gating/alerts" => one(ACTION_GATING_VIEW, None),
+
         crate::rpc::CONSOLE_AUDIT_METHOD => one(ACTION_AUDIT_VIEW, None),
         "meta/mob_events/query" | "meta/mob_events/subscribe" => one(ACTION_MOB_OBSERVE, None),
         "meta/reconcile_edges"
@@ -11784,6 +11781,7 @@ pub(crate) fn console_method_member_fields(method: &str) -> Option<&'static [Con
         TOPOLOGY_PLAN_METHOD, TOPOLOGY_QUERY_METHOD,
     };
     let fields: &'static [ConsoleMemberField] = match method {
+        method if crate::approval_operations::console(method).is_some() => NO_MEMBER,
         // Methods that create the member they name.
         "meta/ensure_member" | "meta/spawn_helper" | "meta/attach_existing_session" => NEW_MEMBER,
         // A remembered fact and a console schedule are for the identity
@@ -11926,11 +11924,6 @@ pub(crate) fn console_method_member_fields(method: &str) -> Option<&'static [Con
         | "meta/peer_pubkey"
         | "meta/delivery/history"
         | "meta/routing/routes/list"
-        | "meta/gating/pending"
-        | "meta/gating/questions"
-        | "meta/gating/alerts"
-        | "meta/gating/audit"
-        | "meta/gating/decide"
         | "meta/storage/doctor"
         | "meta/mobpacks/schema"
         | "meta/schedule/tools"
@@ -19991,12 +19984,13 @@ impl ConsoleDecideRefusal {
 /// (or `deny`), or `escalate`. Any other word is refused with the returned
 /// sentence.
 fn console_gating_decision(raw_decision: &str) -> Result<GatingDecision, String> {
-    match raw_decision {
-        "approve" => Ok(GatingDecision::Approve),
-        "reject" | "deny" => Ok(GatingDecision::Reject),
-        "escalate" => Ok(GatingDecision::Escalate),
-        _ => Err(format!("unsupported decision: {raw_decision}")),
-    }
+    let canonical = if raw_decision == "deny" {
+        "reject"
+    } else {
+        raw_decision
+    };
+    crate::approval_operations::parse_decision(canonical)
+        .ok_or_else(|| format!("unsupported decision: {raw_decision}"))
 }
 
 /// The checks a Console decision of an approval or a question set passes
@@ -20641,13 +20635,8 @@ async fn handle_console_runtime_rpc_with_visibility(
                 methods.extend_from_slice(&[
                     "meta/routing/routes/list",
                     "meta/delivery/history",
-                    "meta/gating/pending",
-                    "meta/gating/questions",
-                    "meta/gating/audit",
                 ]);
-                if can_mutate && decides {
-                    methods.push("meta/gating/decide");
-                }
+                methods.extend(crate::approval_operations::console_methods(can_mutate && decides));
             }
             if can_mutate {
                 methods.extend_from_slice(&[
@@ -20838,7 +20827,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             // question sets: named last, after every method an earlier
             // release named, and acknowledged through `meta/gating/decide`.
             if module_runtime.is_some() {
-                methods.push("meta/gating/alerts");
+                methods.push(crate::approval_operations::ALERTS);
             }
             // Intersect the advertised methods with the caller's grants, the
             // same way `/console/experience` does, so a non-admin doesn't get
@@ -23399,7 +23388,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             response_value(response_id, Some(answer), None)
         })
         .await,
-        "meta/gating/pending" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+        crate::approval_operations::PENDING => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             let Some(module_runtime) = &module_runtime else {
                 return response_value(
                     response_id,
@@ -23475,7 +23464,7 @@ async fn handle_console_runtime_rpc_with_visibility(
         // selector, so the answers agree. A set held by a member of another
         // mob needs its mob in its origin, and then the selector and the
         // caller's view of that mob here.
-        "meta/gating/questions" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+        crate::approval_operations::QUESTIONS => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             if module_runtime.is_none() {
                 return response_value(
                     response_id,
@@ -23493,7 +23482,7 @@ async fn handle_console_runtime_rpc_with_visibility(
         // A list of the host, by the rule of the question sets above: the
         // door takes the selector on it, and this arm does not read it. An
         // alert is a launch mob member's today, as a question set is.
-        "meta/gating/alerts" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+        crate::approval_operations::ALERTS => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             if module_runtime.is_none() {
                 return response_value(
                     response_id,
@@ -23508,7 +23497,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             alerts::list(runtime, access_view, response_id)
         })
         .await,
-        "meta/gating/audit" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+        crate::approval_operations::AUDIT => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             let Some(module_runtime) = &module_runtime else {
                 return response_value(
                     response_id,
@@ -23614,7 +23603,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             )
         })
         .await,
-        "meta/gating/decide" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+        crate::approval_operations::DECIDE => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             let Some(module_runtime) = &module_runtime else {
                 return response_value(
                     response_id,
@@ -23644,17 +23633,15 @@ async fn handle_console_runtime_rpc_with_visibility(
                     "approver_id is not accepted: the console decides as the signed-in person",
                 );
             }
-            // A pending id that names a question set (`crate::ask_user`) is
-            // decided by the same person under the same checks, and handed
-            // to the decision owner. Any other id, a decision of another
-            // kind included, is the gating owner's. So is the id of a set
-            // the read does not list to this caller: the branch answers
-            // nothing for it, here or when its decision commits, and it
-            // takes every later step as an id that is not pending.
-            if let Some((decisions, set)) = question_sets::named(runtime, pending_id)
-                && let Some(answer) = question_sets::decide(
+            // Resolve a decision-shaped id just once. A withheld question
+            // or alert must take the same path as an unknown id. For a
+            // gate id the first read is still under the gating owner.
+            use crate::ask_user::NamedApproval;
+            let named = crate::ask_user::named_approval(runtime.ask_user_slot(), &request.params);
+            let answer = match named {
+                Some(NamedApproval::Questions(decisions, set)) => question_sets::decide(
                     decisions,
-                    set,
+                    *set,
                     &request.params,
                     response_id.clone(),
                     access,
@@ -23663,21 +23650,10 @@ async fn handle_console_runtime_rpc_with_visibility(
                     authenticated_principal,
                     absent,
                 )
-                .await
-            {
-                return answer;
-            }
-            // A pending id that names an alert a member raised
-            // (`crate::ask_user::alerts`) is acknowledged on a branch of
-            // its own, by the same person under the same checks. An alert
-            // the read does not list to this caller is not this branch's:
-            // it answers nothing for it, here or when its decision commits,
-            // and the request takes every later step as an id that is not
-            // pending.
-            if let Some((decisions, alert)) = alerts::named(runtime, pending_id)
-                && let Some(answer) = alerts::decide(
+                .await,
+                Some(NamedApproval::Alert(decisions, alert)) => alerts::decide(
                     decisions,
-                    alert,
+                    *alert,
                     &request.params,
                     response_id.clone(),
                     access,
@@ -23686,19 +23662,12 @@ async fn handle_console_runtime_rpc_with_visibility(
                     authenticated_principal,
                     absent,
                 )
-                .await
-            {
+                .await,
+                None => None,
+            };
+            if let Some(answer) = answer {
                 return answer;
             }
-            // A request the pending list withholds from this caller is one
-            // it may not know of. The question-set branch above is called
-            // first, for any id: it reads the decision store only for an id
-            // of a decision's shape, and does more for a question set it
-            // finds than for an id it does not find. Nothing else
-            // on this route reads the request before the gating owner is
-            // held: every step up to there is the same for any id, and the
-            // owner answers a withheld request as an id that is not pending,
-            // so the caller cannot tell the two apart.
             let Some(decider) = ConsoleApprovalDecider::of(
                 governance,
                 authenticated_principal,

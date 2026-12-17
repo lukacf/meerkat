@@ -101,6 +101,13 @@ pub(super) fn tools(
 }
 
 pub(super) fn list_field(method: &str) -> Option<&'static str> {
+    if let Some(tool) = crate::approval_operations::tool(method) {
+        return match tool.page {
+            crate::approval_operations::Page::Rows(field) => Some(field),
+            crate::approval_operations::Page::NativeCursor
+            | crate::approval_operations::Page::Single => None,
+        };
+    }
     match method {
         ROSTER => Some("identities"),
         "meta/console/inspect_identity" => Some("peers"),
@@ -114,40 +121,38 @@ pub(super) fn list_field(method: &str) -> Option<&'static str> {
         "meta/list_members" | "meta/find_members" | "meta/mob_status" => Some("members"),
         "meta/routing/routes/list" => Some("routes"),
         "meta/workgraph/attention/list" => Some("attention"),
-        "meta/gating/pending" => Some("pending"),
-        "meta/gating/questions" => Some("question_sets"),
-        "meta/gating/alerts" => Some("alerts"),
         "meta/console/attention" => Some("items"),
         _ => None,
     }
 }
 
 fn bounded(method: &str) -> bool {
-    matches!(
-        method,
-        "meta/console/query_timeline"
-            | "meta/workgraph/list"
-            | "meta/workgraph/ready"
-            | "meta/workgraph/facts"
-            | "meta/workgraph/events"
-            | "meta/workgraph/snapshot"
-            | "meta/workgraph/orders/list"
-            | "meta/workgraph/orders/pending"
-            | "meta/mob_events/query"
-            | "meta/gating/audit"
-            | "meta/console/audit"
-            | "meta/decisions/list"
-            | "meta/topology/audit/query"
-            | "meta/delivery/history"
-            | "meta/memory/panel/records"
-            | "meta/memory/panel/quarantine"
-            | "meta/memory/panel/dreams"
-            | "meta/memory/panel/dream_runs"
-            | "meta/memory/panel/audit_verdicts"
-            | "meta/memory/panel/proposals"
-            | "meta/memory/panel/injections"
-            | "meta/memory/panel/harvests"
-    )
+    crate::approval_operations::tool(method)
+        .is_some_and(|tool| tool.page == crate::approval_operations::Page::NativeCursor)
+        || matches!(
+            method,
+            "meta/console/query_timeline"
+                | "meta/workgraph/list"
+                | "meta/workgraph/ready"
+                | "meta/workgraph/facts"
+                | "meta/workgraph/events"
+                | "meta/workgraph/snapshot"
+                | "meta/workgraph/orders/list"
+                | "meta/workgraph/orders/pending"
+                | "meta/mob_events/query"
+                | "meta/console/audit"
+                | "meta/decisions/list"
+                | "meta/topology/audit/query"
+                | "meta/delivery/history"
+                | "meta/memory/panel/records"
+                | "meta/memory/panel/quarantine"
+                | "meta/memory/panel/dreams"
+                | "meta/memory/panel/dream_runs"
+                | "meta/memory/panel/audit_verdicts"
+                | "meta/memory/panel/proposals"
+                | "meta/memory/panel/injections"
+                | "meta/memory/panel/harvests"
+        )
 }
 
 pub(super) fn describe(method: &str, properties: &mut Value) {

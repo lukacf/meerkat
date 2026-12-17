@@ -43,6 +43,7 @@ mod test_state_directory;
 
 pub mod access;
 pub mod actor_loop_health;
+pub(crate) mod approval_operations;
 pub mod ask_user;
 pub mod auth;
 pub mod baseline;

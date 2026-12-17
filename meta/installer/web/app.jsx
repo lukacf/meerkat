@@ -3130,7 +3130,10 @@ function Deployment({
 }) {
   const [selected, setSelected] = useState("");
   const unavailable = validation?.package_availability?.available === false;
-  const declared = Object.keys(bp.requirements || {}).length > 0;
+  const requirements = Object.values(bp.requirements || {});
+  const declared = requirements.length > 0;
+  const needs = requirements.some(row => row.needs?.length);
+  const optional = requirements.some(row => row.may_request?.length);
   const portable = validation?.valid === true &&
     typeof validation.portable_team_sha256 === "string" && /^[a-f0-9]{64}$/.test(validation.portable_team_sha256) &&
     typeof validation.portable_team === "string" && validation.portable_team.trim().length > 0;
@@ -3142,7 +3145,7 @@ function Deployment({
         eyebrow="YOUR SYSTEM, ON YOUR TERMS"
         title={declared ? "Review your team and its requirements." : "From blueprint to running team."}
         description={declared
-          ? "A compatible host must resolve the declared services before launch. You can save eligible read-only teams as JSON."
+          ? "Check which services the team needs at startup and which it can request later. You can save eligible read-only teams as JSON."
           : "Choose where your system lives. Inspect the exact package, then run the installer on your machine."}
       />
       <div className="deployment-targets">
@@ -3378,12 +3381,22 @@ function Deployment({
               {declared && (
                 <details>
                   <summary>Prepare the destination host</summary>
-                  <p>Give the operator the reviewed team file. Keep account settings and data on the destination.
-                    Check each member’s reads against the local tools before starting the team.</p>
-                  {Object.values(bp.requirements).some(row => row.may_request?.length) && (
-                    <p>In a read-only Meta team, a member asks for an optional read in a reply.
-                      Match the member, operation, resource and purpose to the local tool before granting access
-                      in Meta. Saying “approved” in chat leaves the tool closed.</p>
+                  <p>Give the operator the reviewed team file. Keep account settings and data on the destination.</p>
+                  {needs && (
+                    <p>Configure every startup read before launch. Check exactly what each member can read.
+                      These tools are available from the first turn without a separate operator grant.</p>
+                  )}
+                  {optional && (
+                    <>
+                      <p>The Connect operator can start the team with optional reads still missing.
+                        In a read-only Meta team, a member asks for an optional read in a reply.
+                        Match the member, operation, resource and purpose before granting access.
+                        Saying “approved” in chat leaves the tool closed.</p>
+                      <p>At the local operator prompt, use <code>/reads</code> to check the current tools.
+                        For a missing read, use <code>/prepare-read NEW_FILE</code> and review the target.
+                        Applying the file briefly restarts the idle team. Keep the file and digest for restarts.
+                        Check <code>/reads</code> again before granting access separately.</p>
+                    </>
                   )}
                 </details>
               )}

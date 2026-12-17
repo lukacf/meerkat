@@ -3,8 +3,11 @@
 Use the same prerequisites as guided_download.py. Only the architect and
 model are scripted. The actual minute boundary and restarts take 1–2 minutes.
 """
+import hashlib
 import http.server
 import json
+import os
+import shutil
 from pathlib import Path
 import sys
 import tempfile
@@ -13,6 +16,7 @@ import time
 
 from daily_acceptance import RUNS, SCHEDULES
 from guided_download import interview
+from local_acceptance import open_from_browser
 from release_acceptance import CONFIG, CONTENT, DIGEST, PROPOSAL, Provider, audit_entries, session
 
 
@@ -20,25 +24,38 @@ FEEDBACK = "The two parcels are tap targets. Test their spacing on a phone befor
 
 
 def exercise(binary, root, server):
-    team = interview(root, studio=True)
-    line = (root / "review.txt").read_text()
+    local = os.getenv("CONNECT_LOCAL_STUDIO") == "1"
     (root / "loopback.toml").write_text(CONFIG.format(port=server.server_port))
     server.calls, server.paths = [], []
     server.reads = {0: "read_ideas"}
     server.replies = {1: PROPOSAL, 2: FEEDBACK}
-    releases = root / "state/releases"
-
-    with session(binary, root, team, line, first=True) as (command, hold, _):
-        assert "prototype" in command("/flows")
-        assert not SCHEDULES.search(command("/schedules"))
-        assert hold() is None and not server.calls
+    if local:
         due = (int(time.time() + 60) // 60 + 1) * 60
         clock = time.strftime("%H:%M", time.gmtime(due))
-        command(f'/daily {clock} UTC prototype {{"theme":"moon-post"}}')
-        schedule, = SCHEDULES.findall(command("/schedules"))
-        print(f"Approved daily prototype at {clock} UTC. Reopening before its first run.", flush=True)
+        with open_from_browser(binary, root, shutil.which("node"), server, "approve", clock, studio=True) as opened:
+            command, (schedule,) = opened
+            assert "prototype" in command("/flows") and not server.calls
+        team, = (root / "forge/local-teams").glob("*.team.json")
+        digest = hashlib.sha256(team.read_bytes()).hexdigest()
+        line = f"daily-arcade {digest}"
+        state = root / ".local/state/meerkat/portable-teams" / digest
+        print(f"Approved the studio start at {clock} UTC in the terminal. Forge has stopped.", flush=True)
+    else:
+        team = interview(root, studio=True)
+        line = (root / "review.txt").read_text()
+        state = root / "state"
+        with session(binary, root, team, line, first=True) as (command, hold, _):
+            assert "prototype" in command("/flows")
+            assert not SCHEDULES.search(command("/schedules"))
+            assert hold() is None and not server.calls
+            due = (int(time.time() + 60) // 60 + 1) * 60
+            clock = time.strftime("%H:%M", time.gmtime(due))
+            command(f'/daily {clock} UTC prototype {{"theme":"moon-post"}}')
+            schedule, = SCHEDULES.findall(command("/schedules"))
+            print(f"Approved daily prototype at {clock} UTC. Reopening before its first run.", flush=True)
 
-    with session(binary, root, team, line) as (command, hold, _):
+    releases = state / "releases"
+    with session(binary, root, team, line, state=state) as (command, hold, _):
         assert time.time() < due and not server.calls
         while time.time() < due:
             assert not server.calls, "A model ran early"
@@ -59,12 +76,13 @@ def exercise(binary, root, server):
         assert len(server.calls) == 3
         assert "local idea" in json.dumps(server.calls[1]["input"])
         tester = json.dumps(server.calls[2]["input"])
-        assert "A crate of craters" in tester and "moon-post" in tester and "local idea" not in tester
+        assert "A crate of craters" in tester and "local idea" not in tester
+        assert ("moon-post" in tester) == (not local)
         assert hold() is None and not releases.exists()
         command("/unschedule " + schedule)
         print(f"Run {run} delivered the source to the playtester. No file released.", flush=True)
 
-    with session(binary, root, team, line) as (command, hold, _):
+    with session(binary, root, team, line, state=state) as (command, hold, _):
         assert not SCHEDULES.search(command("/schedules"))
         assert FEEDBACK in command(f"/status {run} review")
         assert len(server.calls) == 3 and hold() is None
@@ -88,7 +106,7 @@ def exercise(binary, root, server):
         target, = releases.rglob("*.html")
         assert target.read_bytes() == CONTENT
 
-    rows = audit_entries(binary, root, team, line)
+    rows = audit_entries(binary, root, team, line, state=state)
     for digest, outcome in [(stale, "rejection_decided"), (second, "rejection_decided"),
                             (challenge, "approval_decided")]:
         creation, = (r for r in rows if r["event_type"] == "pending_created"

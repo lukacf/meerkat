@@ -66,8 +66,8 @@ def publication_prompt(child):
 
 
 @contextlib.contextmanager
-def session(binary, root, team, review_line, first=False):
-    args = [binary, "open", team, "--state-dir", root / "state", "--meerkat-config", root / "loopback.toml"]
+def session(binary, root, team, review_line, first=False, *, state=None):
+    args = [binary, "open", team, "--state-dir", state or root / "state", "--meerkat-config", root / "loopback.toml"]
     with subprocess.Popen(args, cwd=root, env=operator_environment(root), stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
         def send(line):
@@ -117,8 +117,8 @@ def session(binary, root, team, review_line, first=False):
                 child.kill()
 
 
-def audit_entries(binary, root, team, review_line):
-    state = root / "state"
+def audit_entries(binary, root, team, review_line, *, state=None):
+    state = state or root / "state"
     startup = state / "startup.json"
     config = root / "loopback.toml"
     # Reopen in trusted local RPC mode and ask Meta, the decision owner.

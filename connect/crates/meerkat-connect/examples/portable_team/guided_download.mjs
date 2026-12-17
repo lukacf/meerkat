@@ -6,9 +6,11 @@ import { createRequire } from 'node:module';
 import { join } from 'node:path';
 
 const { chromium } = createRequire(new URL('../../../../../meta/console/package.json', import.meta.url))('playwright');
-const [origin, output, scenario] = process.argv.slice(2);
-const studio = scenario === 'studio';
-const local = scenario === 'local';
+const [origin, output, scenario, dailyStart] = process.argv.slice(2);
+const studio = scenario === 'studio' || scenario === 'local-studio';
+const local = scenario === 'local' || scenario === 'local-studio';
+const flow = studio ? 'prototype' : 'briefing';
+const timezone = studio ? 'UTC' : 'Europe/Stockholm';
 const slug = studio ? 'daily-arcade' : 'launch-desk';
 const filename = slug + '.team.json';
 assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
@@ -103,17 +105,30 @@ try {
   const open = review.getByRole('button', { name: 'Open on this computer', exact: true });
   if (local) {
     const expected = createHash('sha256').update(await review.locator('pre').textContent()).digest('hex');
+    const daily = review.getByRole('checkbox', { name: 'Review a daily start time in the terminal' });
+    assert.equal(await daily.isChecked(), false);
+    if (dailyStart) {
+      await daily.check();
+      assert.ok(await open.isDisabled());
+      assert.equal(await review.getByRole('combobox', { name: 'Daily workflow' }).inputValue(), flow);
+      await review.getByLabel('Daily start time', { exact: true }).fill(dailyStart);
+      await review.getByLabel('Daily time zone', { exact: true }).fill(timezone);
+      assert.ok(await open.isEnabled());
+    }
     const sent = page.waitForResponse(r => r.url().endsWith('/local-team'));
     await open.click();
     const response = await sent;
     assert.equal(response.status(), 202, await response.text());
     const selection = response.request().postDataJSON();
-    assert.deepEqual(Object.keys(selection).sort(), ['sha256', 'version']);
+    assert.deepEqual(Object.keys(selection).sort(), dailyStart ? ['daily', 'sha256', 'version'] : ['sha256', 'version']);
+    if (dailyStart) assert.deepEqual(selection.daily, {
+      flow, time: dailyStart, timezone,
+    });
     assert.equal(selection.sha256, expected);
     await review.getByText('Sent to the Forge terminal.', { exact: false }).waitFor();
     assert.ok(await open.isDisabled());
     assert.deepEqual(downloads, []);
-    assert.deepEqual(actions.map(path => path.split('/').at(-1)), ['start', 'respond', 'respond', 'apply', 'import', 'validate', 'local-team']);
+    assert.deepEqual(actions.map(path => path.split('/').at(-1)), ['start', ...Array(studio ? 6 : 2).fill('respond'), 'apply', 'import', 'validate', 'local-team']);
   } else {
     assert.equal(await open.count(), 0);
     const pending = page.waitForEvent('download');

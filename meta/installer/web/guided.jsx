@@ -570,6 +570,57 @@ const localTeamMessages = {
   unknown: "Delivery could not be confirmed. Check the Forge terminal before retrying.",
 };
 
+function dailyStartError(daily, flows) {
+  if (!daily) return "";
+  if (!/^[a-z][a-z0-9_-]{0,39}$/.test(daily.flow) || !flows?.some(flow => flow.id === daily.flow))
+    return "Choose a reviewed workflow.";
+  if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(daily.time)) return "Set a daily start time in hours and minutes.";
+  if (/^[A-Za-z][A-Za-z0-9/_+-]{0,127}$/.test(daily.timezone)) {
+    try {
+      const zone = new Intl.DateTimeFormat("en", { timeZone: daily.timezone }).resolvedOptions().timeZone;
+      if (zone === daily.timezone || Intl.supportedValuesOf?.("timeZone").includes(daily.timezone)) return "";
+      return "Use the time zone name " + zone + ".";
+    } catch { /* An incomplete or unknown zone stays editable. */ }
+  }
+  return "Choose an IANA time zone such as Europe/Stockholm or UTC.";
+}
+
+function LocalTeamDaily({ flows, daily, onChange, error, locked }) {
+  const zonesId = React.useId();
+  const [zones] = useState(() => [...new Set([Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+    "UTC", ...(Intl.supportedValuesOf?.("timeZone") ?? [])])]);
+  return <div className="portable-team-daily">
+    <label><input type="checkbox" checked={!!daily} disabled={locked}
+      onChange={event => onChange(event.target.checked
+        ? { flow: flows.length === 1 ? flows[0].id : "", time: "", timezone: zones[0] } : null)} />
+      Review a daily start time in the terminal</label>
+    <p>Reopening a team resumes its saved schedules even if you skip this step. Check <code>/schedules</code> in the terminal.</p>
+    {daily && <>
+      <div className="portable-daily-fields">
+        <label>Daily workflow
+          <select value={daily.flow} disabled={locked} onChange={event => onChange({ ...daily, flow: event.target.value })}>
+            {flows.length > 1 && <option value="">Choose a workflow</option>}
+            {flows.map(flow => <option key={flow.id} value={flow.id}>{flow.name} ({flow.id})</option>)}
+          </select>
+        </label>
+        <label>Daily start time
+          <input type="time" value={daily.time} disabled={locked}
+            onChange={event => onChange({ ...daily, time: event.target.value })} />
+        </label>
+        <label>Daily time zone
+          <input type="text" list={zonesId} value={daily.timezone} disabled={locked} spellCheck={false}
+            onChange={event => onChange({ ...daily, timezone: event.target.value })} />
+        </label>
+        <datalist id={zonesId}>{zones.map(zone => <option key={zone} value={zone} />)}</datalist>
+      </div>
+      {error && <p role="status">{error}</p>}
+      <p>Keep the local team host running. Each run starts with no inputs.
+        Approve the schedule separately in the terminal. Publication still needs its own approval.
+        This timing leaves the saved team and JSON export unchanged.</p>
+    </>}
+  </div>;
+}
+
 function GuideAvatar() {
   return (
     <span className="setup-avatar">
@@ -680,6 +731,7 @@ export function GuidedSetup({
   const [validation, setValidation] = useState(null),
     [teamReview, setTeamReview] = useState(null),
     [terminalStatus, setTerminalStatus] = useState(null),
+    [dailyStart, setDailyStart] = useState(null),
     [downloaded, setDownloaded] = useState(false),
     [nativeDownloadedKey, setNativeDownloadedKey] = useState(null),
     [packageBusy, setPackageBusy] = useState(false);
@@ -1888,6 +1940,7 @@ export function GuidedSetup({
     packagePreparing.current = true;
     terminalOwner.current = null;
     setTerminalStatus(null);
+    setDailyStart(null);
     setTeamReview(null);
     setPackageBusy(true);
     setError("");
@@ -1970,7 +2023,7 @@ export function GuidedSetup({
   }
   async function openLocalTeam() {
     const current = latestState.current;
-    if (!canOpenLocalTeam || !teamReview.ownsSelection() || terminalOwner.current === teamReview ||
+    if (!canOpenLocalTeam || terminalLocked || dailyError || !teamReview.ownsSelection() || terminalOwner.current === teamReview ||
         packagePreparing.current || latestLifecycle.current?.flags?.packageBusy || latestManualNote.current ||
         current.status !== "ready" || current.proposal != null || !current.blueprint) return;
     terminalOwner.current = teamReview;
@@ -1980,7 +2033,8 @@ export function GuidedSetup({
       const response = await fetch(`/api/guide/${encodeURIComponent(current.id)}/local-team`, {
         method: "POST", mode: "same-origin", redirect: "error",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ version: current.version, sha256: teamReview.file.portable_team_sha256 }),
+        body: JSON.stringify({ version: current.version, sha256: teamReview.file.portable_team_sha256,
+          ...(dailyStart && { daily: dailyStart }) }),
         signal: AbortSignal.timeout(30000),
       });
       if (response.status === 409) result = "conflict";
@@ -2244,6 +2298,8 @@ export function GuidedSetup({
   const canOpenLocalTeam = ready && hasSavedToolsGuide && Number.isSafeInteger(state.version) && state.version > 0 &&
     state.proposal == null && !!state.blueprint &&
     !blocked && teamReview?.localTerminal === true && teamReview.ownsSelection();
+  const terminalLocked = terminalStatus === "sending" || terminalStatus === "sent";
+  const dailyError = dailyStartError(dailyStart, toolsPlan?.flows);
   const toolPlanExport = toolsPlan && (hasRequirements || reviewableTeam) && !manualNote && (
     <div className="setup-review-card">
       <strong>{hasRequirements ? "Tools for" : "Read-only team for"} {toolsPlan.project.name}</strong>
@@ -2260,13 +2316,16 @@ export function GuidedSetup({
       </div>
       {reviewableTeam && teamReview?.ownsSelection() && (
         <PortableTeamReview plan={toolsPlan} validation={teamReview.file}>
+          {canOpenLocalTeam && toolsPlan.flows?.length > 0 &&
+            <LocalTeamDaily flows={toolsPlan.flows} daily={dailyStart} onChange={setDailyStart}
+              error={dailyError} locked={terminalLocked} />}
           <div className="portable-export-actions">
             <button type="button" className="setup-action primary" disabled={blocked} onClick={() => {
               if (!blocked && !packagePreparing.current && teamReview.ownsSelection())
                 savePortableTeam(toolsPlan, teamReview.file);
             }}>Save team JSON <Icon name="download" size={16} /></button>
             {canOpenLocalTeam && <button type="button" className="setup-action" onClick={openLocalTeam}
-              disabled={terminalStatus === "sending" || terminalStatus === "sent"}>Open on this computer</button>}
+              disabled={terminalLocked || !!dailyError}>Open on this computer</button>}
           </div>
           {canOpenLocalTeam && <p role="status">{localTeamMessages[terminalStatus ?? "ready"]}</p>}
         </PortableTeamReview>

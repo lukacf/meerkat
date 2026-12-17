@@ -70,6 +70,9 @@ struct Options {
     /// Offer local operator commands instead of raw Meta JSON-RPC.
     #[arg(long, conflicts_with = "check")]
     interactive: bool,
+    // Only the local Forge handoff can propose this extra terminal review.
+    #[arg(skip)]
+    daily_draft: daily::Draft,
     /// Private directory reserved for this host, outside the Forge export.
     #[arg(long, required_unless_present = "check")]
     state_dir: Option<PathBuf>,
@@ -437,6 +440,7 @@ async fn serve(
         let mut flows = operator::Workflows::from_team(&team)?;
         flows.binding = daily::binding(inputs);
         Some(Arc::new(operator::Review {
+            daily_draft: inputs.options.daily_draft.clone(),
             publications: publication_requests,
             available: optional_reads,
             missing: unconfigured_reads,
@@ -870,6 +874,7 @@ mod tests {
                 draft_startup: None,
                 startup: StartupAccount::default(),
                 interactive: false,
+                daily_draft: Default::default(),
             };
             assert!(run(options).await.unwrap_err().to_string().contains(reason));
             assert!(!state.exists());
@@ -898,6 +903,7 @@ mod tests {
             draft_startup: None,
             startup: StartupAccount::default(),
             interactive: false,
+            daily_draft: Default::default(),
         };
         assert!(
             run(options)

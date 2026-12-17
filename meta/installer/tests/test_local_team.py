@@ -18,6 +18,7 @@ from launchkit.guide_store import GuideStore
 from launchkit.portable_team import export_team
 
 
+DAILY = {"flow": "briefing", "time": "08:30", "timezone": "Europe/Stockholm"}
 ORIGIN = "http://127.0.0.1:8787"
 EXAMPLE = Path(__file__).resolve().parents[1] / "examples/capability-requirements/team-of-two/briefing.json"
 
@@ -113,6 +114,43 @@ async def test_terminal_gets_exact_reviewed_bytes_before_admission_ends(client, 
     assert selected.project == "launch-desk" and selected.digest == request["sha256"]
     assert selected.content == preview.json()["portable_team"].encode() == export_team(accepted["blueprint"])
     assert store.get(accepted["id"]) == accepted
+
+
+async def test_daily_draft_is_bound_to_one_review_and_never_exported(client, terminal, accepted):
+    path = endpoint(accepted)
+    request = selection(accepted)
+    for stale in ({"version": accepted["version"] + 1}, {"sha256": "0" * 64},
+                  {"daily": {**DAILY, "flow": "unreviewed"}}):
+        response = await client.post(path, json={**request, "daily": DAILY, **stale})
+        assert response.status_code == 409 and terminal.pending is None
+    response = await client.post(path, json={**request, "daily": DAILY})
+    assert response.status_code == 202 and response.json() == {"status": "sent_to_terminal"}
+    selected = await terminal.take()
+    assert selected.daily == local_team.DailyDraft(**DAILY)
+    assert selected.content == export_team(accepted["blueprint"])
+    assert server.guide.store.get(accepted["id"]) == accepted
+    assert (await client.post(path, json=request)).status_code == 409
+    assert terminal.pending is selected
+    terminal.finish(selected)
+    assert (await client.post(path, json=request)).status_code == 202
+    assert terminal.pending.daily is None
+
+
+async def test_daily_draft_takes_only_one_time_zone_and_workflow(client, terminal, accepted):
+    path = endpoint(accepted)
+    request = selection(accepted)
+    for draft in (None, True, [], [DAILY], {}, {"flow": "briefing"},
+                  *({**DAILY, key: value} for key, value in [
+                      ("params", {}), ("confirm", True), ("flow", "--help"), ("flow", "briefing other"),
+                      ("timezone", None), ("timezone", "A//B"), ("timezone", "A/"),
+                      ("timezone", "--read-catalog"), ("timezone", "UTC\n/quit"),
+                      ("timezone", "a" * 129), ("time", "8:30"), ("time", "24:00"), ("time", "00:60"),
+                      ("time", "08:30:00"), ("time", "08:30\n"), ("time", 830)])):
+        response = await client.post(path, json={**request, "daily": draft})
+        assert response.status_code == 422 and terminal.pending is None
+    duplicate = json.dumps({**request, "daily": DAILY}).replace('"time":', '"time":"07:00","time":')
+    response = await client.post(path, content=duplicate, headers={"Content-Type": "application/json"})
+    assert response.status_code == 422 and terminal.pending is None
 
 
 async def test_terminal_size_limit_applies_to_both_preview_and_admission(client, terminal, accepted, monkeypatch):
@@ -273,7 +311,8 @@ def command_line(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("with_catalog", [False, True])
-def test_only_the_cli_supplies_the_operator_read_catalog(command_line, tmp_path, proposal, monkeypatch, with_catalog):
+@pytest.mark.parametrize("with_daily", [False, True])
+def test_local_operator_arguments(command_line, tmp_path, proposal, monkeypatch, with_catalog, with_daily):
     import uvicorn
 
     config = tmp_path / "settings.toml"
@@ -306,7 +345,10 @@ def test_only_the_cli_supplies_the_operator_read_catalog(command_line, tmp_path,
             accepted = result.json()
             preview = await client.post("/api/blueprint/validate", json=accepted["blueprint"])
             assert preview.json()["local_team_terminal"] is True
-            response = await client.post(endpoint(accepted), json=selection(accepted))
+            request = selection(accepted)
+            if with_daily:
+                request["daily"] = DAILY
+            response = await client.post(endpoint(accepted), json=request)
             assert response.status_code == 202
             for reply in (result, preview, response):
                 assert catalog.name not in reply.text and pin not in reply.text
@@ -321,6 +363,8 @@ def test_only_the_cli_supplies_the_operator_read_catalog(command_line, tmp_path,
                 "--meerkat-config", config]
     if with_catalog:
         expected.extend(["--read-catalog", catalog, pin])
+    if with_daily:
+        expected.extend(["--review-daily", "08:30", "Europe/Stockholm", "briefing"])
     assert launched == [tuple(expected)]
 
 

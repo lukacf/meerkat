@@ -294,7 +294,16 @@ does not schedule a future run or publish an announcement.
 
 ## Set a daily time
 
-A team file never schedules itself. In the interactive host, use `/flows`
+A team file never schedules itself. When opening a team from the local
+Forge browser, you can select **Review a daily start time in the terminal**.
+Choose one workflow and enter a start time and time zone. The local host
+offers a separate schedule review after setup. Confirm the displayed
+`daily` line or press Enter to keep the team open without creating a
+schedule. This suggestion uses empty workflow inputs and lasts for one
+opening. The saved team and its digest remain unchanged. Only a confirmed
+schedule persists. Check `/schedules` when reopening a team.
+
+To set a time directly in the interactive host, use `/flows`
 to inspect the members and the data they exchange. Choose a local time
 and an IANA time zone. For example, to start the launch briefing at
 09:00 in Stockholm each day, enter
@@ -851,7 +860,10 @@ meta/installer/.venv/bin/python -B "$sample/local_terminal_acceptance.py" /path/
 
 The first check takes an accepted plan through Chromium to the operator
 without a download. It supplies two scoped reads and reopens the completed
-briefing after Forge exits. The second uses a fresh pseudo-terminal to
+briefing after Forge exits. Run it with `CONNECT_REVIEW_DAILY=approve`
+or `CONNECT_REVIEW_DAILY=cancel` to verify the browser's optional daily
+start and the resulting schedule count before and after restart.
+The second uses a fresh pseudo-terminal to
 test the actual launcher, cancellation, concurrent requests, retry and Ctrl-C.
 
 ### Test the studio interview and local release
@@ -876,8 +888,11 @@ To exercise the two-member studio at a real calendar minute, run
 meta/installer/.venv/bin/python -B "$sample/studio_acceptance.py" /path/to/portable_team
 ```
 
-This takes about two minutes. The operator reopens before the scheduled
-run. The playtester receives HTML from the producer. The test checks that
+This takes about two minutes. Set `CONNECT_LOCAL_STUDIO=1` to open the
+studio directly from Chromium, choose a daily start with empty inputs and
+confirm in the terminal. Otherwise the test downloads the team and uses
+`/daily` with a fixed theme. In both cases Forge stops and the operator
+reopens before the scheduled run. The playtester receives HTML from the producer. The test checks that
 no file appeared, stops future runs and reopens once more. The operator
 selects the original proposal, rejects a stale confirmation, checks the
 content digest and verifies the approval in Meta after another restart.

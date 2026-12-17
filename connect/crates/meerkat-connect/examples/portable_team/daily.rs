@@ -20,8 +20,53 @@ use std::{
     fmt::Write,
     io::{self, BufRead},
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
+
+/// One suggestion from the local Forge launch. Operator retries and team
+/// rebuilds share this slot. Nothing about the suggestion is persisted.
+#[derive(Clone, Default)]
+pub(super) struct Draft(Arc<Mutex<Option<String>>>);
+
+impl Draft {
+    pub(super) fn from_local(team: &crate::PortableTeam, fields: &[String]) -> Result<Self> {
+        if fields.is_empty() {
+            return Ok(Self::default());
+        }
+        let invalid = "expected --review-daily HH:MM TIMEZONE FLOW for a workflow in this team";
+        // Each argv value must be a single token. In particular the workflow
+        // name cannot carry a fourth field containing activation parameters.
+        if fields.len() != 3
+            || !fields[1]
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphabetic)
+            || fields[1].split('/').any(str::is_empty)
+            || fields
+                .iter()
+                .any(|s| s.is_empty() || s.chars().any(|c| c.is_whitespace() || c.is_control()))
+        {
+            return Err(invalid.into());
+        }
+        let args = fields.join(" ");
+        let review = Review {
+            flows: operator::Workflows::from_team(team)?,
+            ..Default::default()
+        };
+        // Validate now, but build the actual schedule only after the host
+        // has bound the reviewed team, destination and any additions.
+        parse(&review, &args).ok_or(invalid)?;
+        Ok(Self(Arc::new(Mutex::new(Some(args)))))
+    }
+
+    pub(super) fn take(&self) -> io::Result<Option<String>> {
+        Ok(self
+            .0
+            .lock()
+            .map_err(|_| io::Error::other("Daily draft unavailable"))?
+            .take())
+    }
+}
 
 pub(super) enum Action {
     List,
@@ -334,6 +379,89 @@ mod tests {
         Review {
             flows,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn local_draft_accepts_only_three_literal_fields_for_a_known_flow() {
+        let team = crate::PortableTeam::parse(
+            "launch-desk",
+            include_bytes!("../../tests/fixtures/portable/briefing.json"),
+        )
+        .unwrap();
+        assert!(
+            Draft::from_local(&team, &[])
+                .unwrap()
+                .take()
+                .unwrap()
+                .is_none()
+        );
+        for fields in [
+            ["9:03", "UTC", "briefing"],
+            ["24:00", "UTC", "briefing"],
+            ["09:60", "UTC", "briefing"],
+            ["09:00", "UTC\n", "briefing"],
+            ["09:00", "+0200", "briefing"],
+            ["09:00", "Europe//Stockholm", "briefing"],
+            ["09:00", "bad!", "briefing"],
+            ["09:00", "UTC", "missing"],
+            ["09:00", "UTC", "briefing {}"],
+            ["09:00", "UTC", "briefing\t{}"],
+            ["09:00", "UTC", "briefing\n/quit"],
+            ["09:00", "UTC briefing", "{}"],
+        ] {
+            assert!(
+                Draft::from_local(&team, &fields.map(str::to_owned)).is_err(),
+                "{fields:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_draft_uses_the_live_daily_challenge_once_even_on_cancellation() {
+        let team = crate::PortableTeam::parse(
+            "launch-desk",
+            include_bytes!("../../tests/fixtures/portable/briefing.json"),
+        )
+        .unwrap();
+        let fields = ["09:03", "Europe/Stockholm", "briefing"].map(str::to_owned);
+        let expected = parse(&reviewed(), &fields.join(" ")).unwrap();
+        let TargetBinding::HostRunnable(target) = &expected.target else {
+            panic!()
+        };
+        let args = target.params.as_ref().unwrap().get();
+        assert_eq!(request(&reviewed(), args).unwrap()["params"], json!({}));
+        let bytes = serde_json::to_vec_pretty(&expected).unwrap();
+        let confirmation = format!("daily {}", ContentDigest::of_bytes(&bytes));
+        for answer in ["", "daily stale", confirmation.as_str()] {
+            let draft = Draft::from_local(&team, &fields).unwrap();
+            let applied = std::cell::Cell::new(0);
+            for script in [format!("{answer}\n/quit\ntail"), "/quit\ntail".to_owned()] {
+                let mut input = script.as_bytes();
+                let review = Review {
+                    daily_draft: draft.clone(),
+                    ..reviewed()
+                };
+                operator::run_local(
+                    "research:main",
+                    &review,
+                    &mut input,
+                    |_| panic!("unexpected chat"),
+                    |_, _| panic!("unexpected account command"),
+                    |_, _, _| panic!("unexpected addition"),
+                    |action, _| {
+                        let operator::Local::Daily(Action::Create(spec)) = action else {
+                            panic!("unexpected operator action")
+                        };
+                        assert_eq!(*spec, expected);
+                        applied.set(applied.get() + 1);
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert_eq!(input, b"tail");
+            }
+            assert_eq!(applied.get(), i32::from(answer == confirmation));
         }
     }
 

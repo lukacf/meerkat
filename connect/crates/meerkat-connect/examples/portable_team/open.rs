@@ -12,6 +12,14 @@ use std::{
 // truncated document. Larger teams can still be reviewed separately in Forge.
 const MAX_REVIEW_BYTES: u64 = 1024 * 1024;
 
+struct Selection {
+    project: String,
+    approved: ContentDigest,
+    team: PortableTeam,
+    reviewed_bytes: Vec<u8>,
+    daily_draft: super::daily::Draft,
+}
+
 #[derive(clap::Args)]
 pub(super) struct Open {
     /// Team JSON saved from Forge.
@@ -19,6 +27,9 @@ pub(super) struct Open {
     /// Show a local Forge selection for terminal review. Requires explicit consent.
     #[arg(long, num_args = 2, value_names = ["PROJECT", "SHA256"], action = clap::ArgAction::Set)]
     review_local: Vec<String>,
+    /// Offer one daily workflow with empty inputs for separate terminal approval.
+    #[arg(long, requires = "review_local", num_args = 3, value_names = ["HH:MM", "TIMEZONE", "FLOW"], action = clap::ArgAction::Set)]
+    review_daily: Vec<String>,
     /// Private directory for this team. Defaults to a per-export directory under HOME.
     #[arg(long)]
     state_dir: Option<PathBuf>,
@@ -67,11 +78,7 @@ fn load_catalog(pair: &[String]) -> Result<Option<StartupCatalog>> {
 }
 
 impl Open {
-    fn review(
-        &self,
-        input: &mut impl BufRead,
-        output: &mut impl Write,
-    ) -> Result<(String, ContentDigest, PortableTeam, Vec<u8>)> {
+    fn review(&self, input: &mut impl BufRead, output: &mut impl Write) -> Result<Selection> {
         let line;
         let (project, digest) = match self.review_local.as_slice() {
             [] => {
@@ -100,6 +107,7 @@ impl Open {
         ReviewedFile::new(&bytes, &approved)
             .map_err(|_| "team does not match the approved SHA-256")?;
         let team = PortableTeam::parse(project, &bytes).map_err(|err| err.to_string())?;
+        let daily_draft = super::daily::Draft::from_local(&team, &self.review_daily)?;
         if !self.review_local.is_empty() {
             // Preserve original spelling, order and whitespace. Quote every line
             // so even control characters in the export remain inert on a terminal.
@@ -118,12 +126,23 @@ impl Open {
                 return Err("Team review cancelled.".into());
             }
         }
-        Ok((project.to_owned(), approved, team, bytes))
+        Ok(Selection {
+            project: project.to_owned(),
+            approved,
+            team,
+            reviewed_bytes: bytes,
+            daily_draft,
+        })
     }
 
     pub(super) async fn prepare(self) -> Result<(Options, meerkat_core::Config)> {
-        let (project, approved, team, reviewed_bytes) =
-            self.review(&mut io::stdin().lock(), &mut io::stderr())?;
+        let Selection {
+            project,
+            approved,
+            team,
+            reviewed_bytes,
+            daily_draft,
+        } = self.review(&mut io::stdin().lock(), &mut io::stderr())?;
         let root = match self.state_dir {
             Some(root) => root,
             None => {
@@ -143,6 +162,7 @@ impl Open {
             state_dir: Some(root.clone()),
             meerkat_config: self.meerkat_config,
             interactive: true,
+            daily_draft,
             add_reads: self.add_reads,
             add_reads_sha256: self.add_reads_sha256,
             destination: None,
@@ -244,9 +264,9 @@ mod tests {
         }
         let mut input = b"open launch-brief\n/quit\n".as_slice();
         let mut output = Vec::new();
-        let (project, approved, _, _) = open.review(&mut input, &mut output).unwrap();
-        assert_eq!(project, PROJECT);
-        assert_eq!(approved, digest);
+        let selection = open.review(&mut input, &mut output).unwrap();
+        assert_eq!(selection.project, PROJECT);
+        assert_eq!(selection.approved, digest);
         assert_eq!(input, b"/quit\n");
         let rendered = String::from_utf8(output).unwrap();
         assert_eq!(rendered.matches(digest.as_str()).count(), 1);
@@ -295,8 +315,32 @@ mod tests {
         let answer = format!("{PROJECT} {digest}\n/quit\n");
         let mut input = answer.as_bytes();
         let mut output = Vec::new();
-        assert_eq!(open.review(&mut input, &mut output).unwrap().1, digest);
+        assert_eq!(
+            open.review(&mut input, &mut output).unwrap().approved,
+            digest
+        );
         assert!(output.is_empty());
         assert_eq!(input, b"/quit\n");
+    }
+
+    #[test]
+    fn one_daily_draft_requires_a_local_selection_and_exactly_three_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let digest = ContentDigest::of_bytes(TEAM);
+        let flags = ["--review-local", PROJECT, digest.as_str()];
+        let local = flags.as_slice();
+        let daily = ["--review-daily", "09:00", "UTC", "briefing"].as_slice();
+        assert!(parse(&dir, daily).is_err());
+        assert!(parse(&dir, &[local, &daily[..3]].concat()).is_err());
+        assert!(parse(&dir, &[local, daily, &["{}"]].concat()).is_err());
+        assert!(parse(&dir, &[local, daily, daily].concat()).is_err());
+        let open = parse(&dir, &[local, daily].concat()).unwrap();
+        fs::write(&open.file, TEAM).unwrap();
+        // The selected team has no such workflow. Do not consume any input.
+        let mut input = b"open launch-brief\n".as_slice();
+        let mut output = Vec::new();
+        assert!(open.review(&mut input, &mut output).is_err());
+        assert!(output.is_empty());
+        assert_eq!(input, b"open launch-brief\n");
     }
 }

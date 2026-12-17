@@ -47,7 +47,7 @@ const { GuidedSetup } = await import(pathToFileURL(modulePath).href);
 
 async function manualExportRecovery(kind, scenario = null) {
   const portable = kind === 'portable';
-  const terminal = scenario === 'terminal' || scenario === 'terminal-departed';
+  const terminal = scenario?.startsWith('terminal');
   const offers = [];
   const checkedApplication = kind === 'checked-application' || portable;
   const plan = name => ({ schema_version: 2, target: 'mac', provider: 'openai', model: 'gpt-6.1-sol',
@@ -84,6 +84,10 @@ async function manualExportRecovery(kind, scenario = null) {
       { id: 'check', agent: 'editor:main', prompt: 'Check dates.', depends_on: ['research'] },
       { id: 'edit', agent: 'editor:main', prompt: 'Draft a brief.', depends_on: ['research', 'check'] },
     ] }];
+    if (scenario === 'terminal-daily') selectedPlan.flows.push({
+      id: 'prototype', name: 'Prototype', steps: [{ id: 'draft', agent: 'lead:main', prompt: 'Draft a game.' }],
+    });
+    if (scenario === 'terminal-no-flow') selectedPlan.flows = [];
   }
   const need = { role: 'service_connector', operation: 'issues.read', effect: 'read', resource: 'studio-ideas', purpose: 'game-design' };
   if (scenario) selectedPlan.requirements = { 'lead:main': { needs: [need] } };
@@ -120,7 +124,8 @@ async function manualExportRecovery(kind, scenario = null) {
   }
   if (portable && scenario !== 'unsupported') {
     validation.portable_team = JSON.stringify({ schema_version: publication ? 2 : 1, entrypoint: 'lead:main',
-      definition_toml: '[mob]\nid = "workshop-a"\n[flows.briefing]\ndescription = "Launch briefing 🚀"\n',
+      definition_toml: '[mob]\nid = "workshop-a"\n' +
+        selectedPlan.flows.map(flow => '[flows.' + flow.id + ']\ndescription = "' + flow.name + ' 🚀"\n').join(''),
       roster: [{ identity: 'lead:main' }, { identity: 'editor:main' }], edges: [],
       requirements: validation.resolved.requirements }, null, 2) + '\n';
     validation.portable_team_sha256 = scenario === 'bad-digest' ? '0'.repeat(64)
@@ -228,6 +233,13 @@ async function manualExportRecovery(kind, scenario = null) {
     assert.ok(node, `Missing actual guide control: ${label}`); return node;
   };
   const click = node => act(async () => { node.click(); await settle(); });
+  const setField = (node, value) => act(async () => {
+    const select = node.tagName === 'SELECT';
+    const proto = select ? dom.window.HTMLSelectElement.prototype : dom.window.HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(node, value);
+    node.dispatchEvent(new dom.window.Event(select ? 'change' : 'input', { bubbles: true }));
+    await settle();
+  });
   async function observeRead(index) {
     // Observe only the fake read already requested by the user's click, after existing fingerprints settle.
     for (let tries = 0; tries < 30 && !held[index]?.started; tries++) await act(settle);
@@ -281,6 +293,55 @@ async function manualExportRecovery(kind, scenario = null) {
           const open = action('Open on this computer');
           assert.ok(open && !open.disabled && action('Save team JSON'));
           assert.match(preview().textContent, /terminal for review/);
+          const toggle = () => preview().querySelector('.portable-team-daily input[type="checkbox"]');
+          const fields = () => preview().querySelector('.portable-daily-fields');
+          if (scenario === 'terminal-no-flow') assert.ok(!toggle());
+          else {
+            assert.equal(toggle().checked, false);
+            assert.match(preview().textContent, /Reopening a team resumes its saved schedules/);
+          }
+          assert.ok(!fields());
+          if (scenario === 'terminal') {
+            await click(toggle());
+            assert.ok(open.disabled);
+            await click(toggle());
+            assert.ok(!open.disabled && !fields(), 'Dropping the timing restores the team-only handoff');
+          }
+          const expected = { version: a.version, sha256: validation.portable_team_sha256 };
+          const daily = scenario === 'terminal-daily' || scenario === 'terminal-departed';
+          if (daily) {
+            await click(toggle());
+            assert.ok(open.disabled);
+            assert.match(preview().textContent, /no inputs/);
+            assert.match(preview().textContent, /Approve the schedule separately in the terminal/);
+            assert.match(preview().textContent, /Publication still needs its own approval/);
+            assert.match(preview().textContent, /saved team and JSON export unchanged/);
+            const flow = fields().querySelector('select');
+            const time = fields().querySelector('input[type="time"]');
+            const zone = fields().querySelector('input[type="text"]');
+            assert.equal(time.value, '');
+            assert.equal(zone.value, Intl.DateTimeFormat().resolvedOptions().timeZone);
+            assert.ok([...zone.list.options].some(item => item.value === 'Europe/Stockholm'));
+            await setField(time, '09:00');
+            if (scenario === 'terminal-daily') {
+              assert.equal(flow.value, '');
+              assert.ok(open.disabled, 'Choose one of the reviewed workflows');
+              await setField(flow, 'prototype');
+              assert.ok(!open.disabled);
+              await setField(time, '09:00:10');
+              assert.ok(open.disabled, 'Only exact minute start times are valid');
+              await setField(time, '09:00');
+              for (const invalid of ['', '+01:00', 'Unknown/Zone']) {
+                await setField(zone, invalid);
+                assert.ok(open.disabled);
+                await click(open);
+              }
+            } else assert.equal(flow.value, 'briefing');
+            await setField(zone, 'Europe/Stockholm');
+            assert.ok(!open.disabled);
+            expected.daily = { flow: scenario === 'terminal-daily' ? 'prototype' : 'briefing',
+              time: '09:00', timezone: 'Europe/Stockholm' };
+          }
           assert.equal(offers.length, 0);
           await act(async () => { open.click(); open.click(); await settle(); });
           assert.equal(offers.length, 1);
@@ -290,7 +351,9 @@ async function manualExportRecovery(kind, scenario = null) {
           assert.equal(options.mode, 'same-origin');
           assert.equal(options.redirect, 'error');
           assert.equal(options.headers['Content-Type'], 'application/json');
-          assert.deepEqual(JSON.parse(options.body), { version: a.version, sha256: validation.portable_team_sha256 });
+          assert.deepEqual(JSON.parse(options.body), expected);
+          const locked = () => [...preview().querySelectorAll('.portable-team-daily :is(input, select)')].every(input => input.disabled);
+          if (daily) assert.ok(locked(), 'Timing stays locked while sending');
           const reply = async (status, body = 'sent_to_terminal') => act(async () => {
             offers.at(-1).resolve({ status, json: async () => ({ status: body }) });
             await settle();
@@ -304,6 +367,18 @@ async function manualExportRecovery(kind, scenario = null) {
             await reply(202);
             assert.doesNotMatch(preview().textContent, /Sent to the Forge terminal/);
             assert.equal(named('Open on this computer').disabled, false);
+            assert.equal(toggle().checked, false);
+            assert.ok(!fields());
+            assert.equal(offers.length, 1);
+          } else if (scenario === 'terminal-daily') {
+            await reply(202);
+            assert.ok(open.disabled && locked(), 'The sent timing remains visible but locked');
+            await click(action('Save team JSON'));
+            assert.equal(downloads.length, 1);
+            assert.equal(await downloads[0].blob.text(), validation.portable_team);
+            await click(action('Review team JSON')); await observeRead(1); await finish(held[1]);
+            for (let tries = 0; tries < 30 && !preview(); tries++) await act(settle);
+            assert.equal(toggle().checked, false, 'Even reviewing the same file starts fresh');
             assert.equal(offers.length, 1);
           } else {
             await reply(409);
@@ -319,13 +394,14 @@ async function manualExportRecovery(kind, scenario = null) {
             await click(open);
             assert.equal(offers.length, 4);
           }
-          assert.equal(downloads.length, 0);
+          assert.equal(downloads.length, scenario === 'terminal-daily' ? 1 : 0);
           assert.equal(packageReads, 0);
           return;
         }
         if (scenario === 'valid' || serviceHold || publication) {
           for (let tries = 0; tries < 30 && !preview(); tries++) await act(settle);
           assert.ok(!action('Open on this computer'), 'The terminal requires both opt-in and an accepted guide');
+          assert.ok(!preview().querySelector('.portable-team-daily'));
           assert.equal(preview().querySelector('pre').textContent, validation.portable_team);
           assert.equal(preview().querySelector('.portable-team-pin').textContent, validation.portable_team_sha256);
           if (publication) {
@@ -441,6 +517,8 @@ test('manual checked-application export recovers a held ZIP body without losing 
   () => manualExportRecovery('checked-application'));
 for (const [scenario, outcome] of [
   ['terminal', 'sends one explicit saved version and digest to the terminal, with retry after refusal'],
+  ['terminal-daily', 'sends an optional daily workflow start for terminal review without changing the file'],
+  ['terminal-no-flow', 'offers no daily start for a team without workflows'],
   ['terminal-departed', 'ignores a late terminal acknowledgement after reopening a guide'],
   ['valid', 'reviews workflow transfers before saving exact compiler bytes without a ZIP'],
   ['publication', 'keeps optional build publication separate from startup reads and saves v2 JSON'],

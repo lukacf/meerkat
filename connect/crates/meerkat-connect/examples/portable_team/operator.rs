@@ -485,6 +485,7 @@ HTTP reads   /account NUMBER   /login NUMBER   /logout NUMBER   /respawn NUMBER"
 #[derive(Default)]
 pub(super) struct Review {
     pub flows: Workflows,
+    pub daily_draft: super::daily::Draft,
     pub publications: Vec<meerkat_connect::portable::publication::PublicationRequest>,
     pub available: Vec<Read>,
     pub missing: Vec<UnconfiguredRead>,
@@ -567,6 +568,14 @@ pub(super) fn run_local<B: BufRead>(
         );
     }
     println!("Team ready. Entrypoint {entry}.\n{HELP}");
+    if let Some(args) = review.daily_draft.take()? {
+        println!("Local Forge suggested a daily workflow with empty inputs. Review it separately.");
+        if let super::daily::Prompt::Apply(action) =
+            super::daily::prompt(review, "/daily", &args, input)?
+        {
+            act(Local::Daily(action), input)?;
+        }
+    }
     loop {
         print!("operator > ");
         io::stdout().flush()?;

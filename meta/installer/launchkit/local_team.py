@@ -16,11 +16,34 @@ from threading import Lock
 
 from fastapi import HTTPException, Request
 
-from .blueprint import parse_blueprint_json
+from .blueprint import ID, parse_blueprint_json
 from .portable_team import export_team
 from .projects import DraftConflict
 
 MAX_TEAM_BYTES = 1 << 20
+
+
+@dataclass(frozen=True)
+class DailyDraft:
+    """One unsaved suggestion for the native operator's existing calendar review."""
+
+    flow: str
+    time: str
+    timezone: str
+
+    @classmethod
+    def parse(cls, value: object) -> DailyDraft:
+        if (not isinstance(value, dict) or set(value) != {"flow", "time", "timezone"}
+                or not all(isinstance(item, str) for item in value.values())):
+            raise ValueError
+        # Only transport bounded, separate command arguments. Core resolves
+        # the zone and owns schedule validation, persistence and execution.
+        if (not re.fullmatch(ID, value["flow"])
+                or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", value["time"])
+                or not re.fullmatch(r"[A-Za-z][A-Za-z0-9/_+-]{0,127}", value["timezone"])
+                or "" in value["timezone"].split("/")):
+            raise ValueError
+        return cls(**value)
 
 
 @dataclass(frozen=True)
@@ -30,6 +53,7 @@ class SelectedTeam:
     project: str
     digest: str
     content: bytes
+    daily: DailyDraft | None = None
 
 
 class Terminal:
@@ -71,7 +95,7 @@ class Terminal:
                 self._selection = Future()
 
 
-def _select(store, terminal: Terminal, identity: str, version: int, digest: str):
+def _select(store, terminal: Terminal, identity: str, version: int, digest: str, daily: DailyDraft | None):
     # Never start a process under the saved Guide's writer reservation.
     reserved = None
     try:
@@ -86,7 +110,9 @@ def _select(store, terminal: Terminal, identity: str, version: int, digest: str)
             if hashlib.sha256(content).hexdigest() != digest:
                 raise DraftConflict("This review no longer matches the saved team.")
             project = state["blueprint"]["project"]["slug"]
-            team = SelectedTeam(identity, version, project, digest, content)
+            if daily and not any(flow["id"] == daily.flow for flow in state["blueprint"].get("flows", [])):
+                raise DraftConflict("Choose a workflow from the current team.")
+            team = SelectedTeam(identity, version, project, digest, content, daily)
             terminal.offer(team)
             reserved = team
     except BaseException:
@@ -109,15 +135,19 @@ async def send_to_terminal(request: Request, identity: str, store):
         if len(raw) > 512 or request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
             raise ValueError
         body = parse_blueprint_json(raw)
-        if (set(body) != {"version", "sha256"} or type(body["version"]) is not int
+        if (set(body) not in ({"version", "sha256"}, {"version", "sha256", "daily"})
+                or type(body["version"]) is not int
                 or body["version"] < 1 or not isinstance(body["sha256"], str)
                 or not re.fullmatch("[0-9a-f]{64}", body["sha256"])):
             raise ValueError
+        daily = DailyDraft.parse(body["daily"]) if "daily" in body else None
         store.identity(identity)
     except (ValueError, RecursionError):
-        raise HTTPException(422, "Expected a saved setup version and its reviewed team digest.") from None
+        raise HTTPException(
+            422, "Expected the saved version, reviewed team digest and optionally one daily start time."
+        ) from None
     try:
-        await asyncio.to_thread(_select, store, terminal, identity, body["version"], body["sha256"])
+        await asyncio.to_thread(_select, store, terminal, identity, body["version"], body["sha256"], daily)
     except DraftConflict as error:
         raise HTTPException(409, str(error)) from None
     except (ValueError, KeyError, TypeError, RecursionError):
@@ -178,6 +208,8 @@ async def operate(terminal: Terminal, root: Path, operator: Path, config: Path |
                 args.extend(["--meerkat-config", config])
             if read_catalog is not None:
                 args.extend(["--read-catalog", *read_catalog])
+            if team.daily is not None:
+                args.extend(["--review-daily", team.daily.time, team.daily.timezone, team.daily.flow])
             print(f"Forge setup {team.identity} · revision {team.version}\nTeam file {str(path)!r}", flush=True)
             process = await asyncio.create_subprocess_exec(*args)
             try:

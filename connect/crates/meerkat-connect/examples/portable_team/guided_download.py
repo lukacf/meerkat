@@ -68,7 +68,7 @@ async def scripted_message(prompt, blueprint, *, guide_context, command=None):
     return result
 
 
-async def exercise(root, node, studio, operator=None):
+async def exercise(root, node, studio, operator=None, *, daily_start=""):
     import uvicorn
     sys.path.insert(0, str(FORGE))
     from launchkit import planner
@@ -130,8 +130,11 @@ async def exercise(root, node, studio, operator=None):
                     if running.done():
                         raise RuntimeError("Forge did not start") from running.exception()
                     await asyncio.sleep(0.05)
+            scenario = "studio" if studio else "briefing"
+            if operator:
+                scenario = "local-studio" if studio else "local"
             browser = await asyncio.create_subprocess_exec(
-                node, HERE / "guided_download.mjs", origin, root, "local" if operator else "studio" if studio else "briefing")
+                node, HERE / "guided_download.mjs", origin, root, scenario, daily_start)
             try:
                 assert await asyncio.wait_for(browser.wait(), 90) == 0, "Guided download failed"
             finally:
@@ -162,8 +165,13 @@ async def exercise(root, node, studio, operator=None):
         assert facts["authority"]["status"] == "confirmed"
         assert "Stockholm" in facts["workflow"]["summary"]
         data = export_team(saved["proposal"] or saved["blueprint"])
-        assert data == (root / "daily-arcade.team.json").read_bytes()
         assert data == (TEAM.parent / "studio.json").read_bytes()
+        if operator:
+            assert not (root / "daily-arcade.team.json").exists() and not (root / "review.txt").exists()
+            [snapshot] = (root / "forge/local-teams").glob("*.team.json")
+            assert snapshot.read_bytes() == data and snapshot.stat().st_mode & 0o077 == 0
+            return
+        assert data == (root / "daily-arcade.team.json").read_bytes()
         print("The browser saved the reviewed studio with its publication request and required read.")
         return
     assert saved["status"] == "ready" and saved["proposal"] is None

@@ -53,17 +53,34 @@ keep their existing controls.
    choose **Use this plan**. Inspect **Review tools and exports** and
    **Review team JSON**. Check the proposed tools, models, data transfers
    and complete instructions.
-2. Choose **Open on this computer**. Forge rechecks the saved revision and
+2. For a recurring workflow, select **Review a daily start time in the
+   terminal**. Choose the workflow, its start time and time zone. For
+   example, if you want a game ready by 09:00, choose an earlier start
+   to leave time for review. The browser suggests its own zone. Check it
+   against the operation's location. Leave this off for manual runs.
+3. Choose **Open on this computer**. Forge rechecks the saved revision and
    compiles the accepted design again. Only an exact match can proceed.
    The browser cannot choose a program, path, model settings or permissions.
-3. Return to the terminal. Check the complete quoted team and digest.
+4. Return to the terminal. Check the complete quoted team and digest.
    Press Enter to cancel or type the displayed `open PROJECT` line. Supply
    the requested startup reads and confirm their scopes separately. An
    approval here starts setup for this export only. Keep credentials out
    of excerpts and chat.
-4. When the team is ready, ask it a question or type `/flows`. Use `/quit`
+5. If you chose a daily start, the terminal asks for a separate decision
+   when the team is ready. Review the workflow, time, zone and members.
+   Press Enter to skip scheduling and keep the team open. Confirm the
+   displayed `daily` line to schedule. This starts the workflow with empty
+   inputs each day while the operator is running. Use `/schedules` to
+   check existing schedules. Publication always needs separate approval.
+6. Ask the team a question or type `/flows`. Use `/quit`
    to close it and keep Forge open. Choose **Review team JSON** again to
    reopen a team. Ctrl-C stops the foreground group.
+
+The suggestion stays out of the saved design and team file. A confirmed
+schedule belongs to the destination and survives a restart. Leaving the
+box clear on a later open keeps existing schedules. Use `/unschedule ID`
+to stop one. For daily inputs or additional workflows, see
+[the operator guide](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#set-a-daily-time).
 
 One team can own the terminal at a time. If the browser loses the reply,
 check the terminal before retrying. The team file stays under

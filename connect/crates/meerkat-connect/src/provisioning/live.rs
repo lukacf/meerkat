@@ -1,4 +1,4 @@
-//! Attach one reviewed local connector to a running standalone session.
+//! Attach a reviewed connector to a running standalone session.
 
 use super::{Connector, mcpb::StagedMcpb};
 use meerkat_core::{
@@ -97,6 +97,27 @@ pub async fn attach(
     staged: &StagedMcpb,
     node_version: &str,
 ) -> Result<(), AttachError> {
+    attach_reviewed(
+        session,
+        decision,
+        offer,
+        Source::Bundle(staged, node_version),
+    )
+    .await
+}
+
+pub(super) enum Source<'a> {
+    Bundle(&'a StagedMcpb, &'a str),
+    #[cfg(feature = "agent-host")]
+    Http(&'a super::http::HttpOffer),
+}
+
+pub(super) async fn attach_reviewed(
+    session: LiveSession<'_, impl Fn() -> Option<meerkat_core::ToolCatalogView>>,
+    decision: &StoredDecision,
+    offer: &Connector,
+    source: Source<'_>,
+) -> Result<(), AttachError> {
     let LiveSession {
         machine,
         bindings,
@@ -119,20 +140,37 @@ pub async fn attach(
 
     let server = offer.server.as_str();
     let operation = offer.operation.as_str();
-    let plan = staged.plan();
-    let mut config = staged.server().clone();
-    if plan.manifest_digest != offer.manifest
-        || plan.mcp_name != offer.server
-        || config.name != server
+    let config = match source {
+        Source::Bundle(staged, node_version) => {
+            let plan = staged.plan();
+            if plan.manifest_digest != offer.manifest
+                || plan.mcp_name != offer.server
+                || plan.check_node_version(node_version).is_err()
+            {
+                return Err(AttachError::Software);
+            }
+            let mut config = staged.server().clone();
+            config
+                .tool_names
+                .insert(operation.into(), offer.tool.clone());
+            config.account = Some(McpAccountDeclaration::NoAccount);
+            config
+        }
+        #[cfg(feature = "agent-host")]
+        Source::Http(route) => {
+            if route.offer().id() != offer.id() || route.read().request().target() != offer.target()
+            {
+                return Err(AttachError::Registration);
+            }
+            route.read().server().clone()
+        }
+    };
+    if config.name != server
         || config.access != Some(McpServerAccess::allowing([operation]))
-        || plan.check_node_version(node_version).is_err()
+        || config.tool_names.get(operation) != Some(&offer.tool)
     {
         return Err(AttachError::Software);
     }
-    config
-        .tool_names
-        .insert(operation.into(), offer.tool.clone());
-    config.account = Some(McpAccountDeclaration::NoAccount);
 
     let body = ToolGrantIssueBody::of(decision).map_err(|_| AttachError::Request)?;
     if decision.descriptor.decision_id() != decision.decision_id
@@ -173,10 +211,17 @@ pub async fn attach(
     {
         return Err(AttachError::Conflict);
     }
-    let schema = staged.schema(operation).ok_or(AttachError::Software)?;
-    if !staged.ready_for_launch().await {
-        return Err(AttachError::Software);
-    }
+    let schema = match source {
+        Source::Bundle(staged, _) => {
+            let digest = staged.schema(operation).ok_or(AttachError::Software)?;
+            if !staged.ready_for_launch().await {
+                return Err(AttachError::Software);
+            }
+            Some(digest)
+        }
+        #[cfg(feature = "agent-host")]
+        Source::Http(_) => None,
+    };
     check_grant(machine, decision, &body).await?;
     if !current_adapter(bindings, router) {
         return Err(AttachError::Registration);
@@ -234,8 +279,14 @@ pub async fn attach(
     if !published.next().is_some_and(|entry| {
         entry.currently_callable()
             && entry.tool.name.as_str() == offer.tool
-            && toolkit_package::canonical_json(&entry.tool.input_schema)
-                .is_ok_and(|bytes| toolkit_package::ContentDigest::of_bytes(&bytes) == *schema)
+            && match schema {
+                Some(schema) => toolkit_package::canonical_json(&entry.tool.input_schema)
+                    .is_ok_and(|bytes| toolkit_package::ContentDigest::of_bytes(&bytes) == *schema),
+                None => {
+                    router.tool_mutation_class(&offer.tool)
+                        == meerkat_core::ToolMutationClass::ReadOnly
+                }
+            }
     }) || published.next().is_some()
         || check_grant(machine, decision, &body).await.is_err()
         || !current_adapter(bindings, router)

@@ -65,6 +65,81 @@ the trusted model configuration and pass `--web-search`. This uses Core's
 native search path. Use this only for conversations you can disclose to
 the search provider. A model's account of a release is unverified.
 
+### Add a hosted read during the conversation
+
+For an HTTP service, start on a trusted desktop with a browser. This path
+works without Node or a recipe. Add `--node` at startup if the agent might
+also need local software, such as the workbook writer.
+
+```sh
+./scripts/repo-cargo run --profile test --locked -p meerkat-connect \
+  --no-default-features --features agent-example --example connect_agent -- \
+  --config "$MODEL_CONFIG" --model "$MODEL" --continue-after-approval
+```
+
+1. Ask for a task that needs a hosted service. Have the agent propose the
+   exact read operation with a public citation. Inspect it with `/list`.
+   Check the provider, endpoint, account and read-only scope independently.
+   The host does not follow the suggestion's link.
+2. Enter `/http N` with the **suggestion** number. Supply a distinct server
+   name, the verified operation, the canonical HTTPS MCP endpoint and the
+   expected stable OAuth account subject. Keep login links and credentials
+   out of the terminal and conversation. The subject is an identifier.
+3. Enter the resource, purpose and public description. Specify the exact
+   arguments, one per line. For example, `channel=launch` is a string,
+   `limit:=20` is a number and `recent:=true` is a boolean. Finish with an
+   empty line. The model can see the description and arguments. Confirm
+   the service itself limits access appropriately. A resource label alone
+   cannot restrict the data returned.
+4. Review the summary. Type `accept NAME and continue` to publish the
+   candidate and have the agent request it. Use `accept NAME` to postpone
+   the next model turn. No connection has been made yet.
+5. Enter `/review N` with the **candidate** number. Type `deny NAME` to refuse
+   or `approve NAME` to proceed. Confirm `login NAME` to open the system
+   browser and sign in. Core checks the account. Only `connect NAME`
+   authorizes connection and issues the ten-minute grant. Cancelling at
+   this last step leaves the account signed in and the request open.
+6. Use `/account N` to check local sign-in. To sign out locally and end the
+   whole disposable session, including local tools, use `/logout N` and
+   confirm `logout NAME`. Provider permissions remain unchanged.
+
+For repeat use, predeclare a reviewed read with `--http-read FILE SHA256`.
+Supply the SHA-256 of the exact reviewed file. Repeat the flag for different
+servers. This skips proposal entry. Each request still requires review and
+account verification. This sample describes a fictional service.
+
+```json
+{
+  "server": "reports",
+  "operation": "history",
+  "tool": "reports_history",
+  "url": "https://service.example.org/mcp",
+  "account": "expected-subject",
+  "resource": "launch",
+  "purpose": "channel-report",
+  "public_arguments": {"channel": "launch"},
+  "description": "Read the launch channel"
+}
+```
+
+The service must work with Core's browser OAuth flow, dynamic client
+registration and account identification. The example has no form for
+preregistered client details. Use HTTPS without credentials, query or
+fragment. Local fixtures can use HTTP on `127.0.0.1` with an explicit port.
+
+On Linux, set `CONNECT_AGENT_BIN` to the absolute path of the built example
+and put Node 22.2+ on PATH to exercise the browser callback, denied read,
+approved read, workbook and logout with a scripted provider and local
+OAuth fixture. The fixture returns a fixed reply. In this test the workbook
+numbers come from the original prompt.
+
+```sh
+export CONNECT_AGENT_BIN
+./scripts/repo-cargo test --locked --profile test -p meerkat-connect \
+  --no-default-features --features agent-example --test connected_read \
+  http_agent:: -- --ignored
+```
+
 ### Prepare a suggested release
 
 For a self-contained Node MCPB the agent can include a public archive URL,
@@ -123,11 +198,11 @@ agent to discover the new candidate. Review access and launch separately.
 
 This is one disposable session with one trusted terminal. Use only software
 you trust to run as your OS user. It supports self-contained Node MCPBs
-with no account, one published operation per server, public settings and
-no in-place grant renewal. The example uses an explicit model file and
+without accounts and fixed HTTP reads with accounts. Each server publishes
+one operation. Settings are public and grants cannot be renewed in place. The example uses an explicit model file and
 its operator role policy. It rejects configured MCP servers, review rules
 requiring a governed host and configured process confinement. Keep those
-workloads on their native hosts. For account-bound services see the
+workloads on their native hosts. For a team using a shared service see the
 [HTTP read example](../portable_team/README.md).
 
 On ordinary exit the host retires the session's grants, shuts down Core's

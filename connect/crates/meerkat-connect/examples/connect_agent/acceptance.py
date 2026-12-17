@@ -89,7 +89,7 @@ def script(server, *, preapproved=False):
 
 
 @contextlib.contextmanager
-def terminal(args, root, env, *, expect_failure=False):
+def terminal(args, root, env, *, expect_failure=False, expect_exit=False):
     master, slave = pty.openpty()
     try:
         with subprocess.Popen(args, stdin=slave, stdout=slave, stderr=slave,
@@ -115,7 +115,7 @@ def terminal(args, root, env, *, expect_failure=False):
             try:
                 exchange()
                 yield exchange
-                if not expect_failure:
+                if not (expect_failure or expect_exit):
                     os.write(master, b"/quit\n")
                 code = child.wait(timeout=30)
                 if expect_failure:

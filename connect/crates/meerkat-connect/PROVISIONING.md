@@ -150,9 +150,34 @@ This local path supports one explicitly mapped operation per
 self-contained Node MCPB with public arguments and no account. It refuses
 governed attachment. Governed realms must use their native installation and
 attachment controls. Stock realm hosts may need to reopen after installation.
-The [hosted read path](README.md#let-a-team-request-a-reviewed-http-read)
-handles a different case with account-bound access. Neither exercise
-establishes live Slack sign-in or production Excel service support.
+
+## Give the same agent an account-backed read
+
+Enable `agent-host` to combine local installations and HTTP reads in one
+new standalone session. See the [interactive walkthrough](examples/connect_agent/README.md#add-a-hosted-read-during-the-conversation)
+for the descriptor and operator actions.
+
+1. Call `http_routes::HttpRoutes::build` with session-owned bindings, a
+   Core OAuth resolver, the grant gate for unconfigured MCP servers and
+   no initial servers. Retain the returned agent and routes together.
+   Use `routes.router()` for both transports. The factory installs the
+   call policy once. Keep existing realm policies on their native hosts.
+2. Between turns, verify the service, subject, read effect and provider
+   permissions. Construct `http::HttpOffer::reviewed` from the operator's
+   exact bytes and digest. Register it with `routes.register` before
+   publishing its offer. Keep the same Arc for attachment. The server
+   name stays bound to that review for the session.
+3. After a request, use Core's host auth service to confirm the designated
+   account. Get the operator's connection decision, execute the native
+   grant and call `routes.attach` with the original live session. The
+   grant covers the operation. The router's `FixedHttpRead` checks its
+   exact public arguments before each call. Sign-in alone grants no tool.
+4. Retire grants and shut down the router on exit. The example uses an
+   ephemeral account store. Signing out locally ends the session.
+
+For colony use see [team HTTP reads](README.md#let-a-team-request-a-reviewed-http-read).
+The local exercises do not establish live Slack sign-in or production Excel
+service support.
 
 ## When a colony needs tools
 

@@ -11,7 +11,7 @@ use std::{collections::BTreeMap, fs::File};
 
 // Both components are validated ASCII identifiers. Preserve the distinguishing
 // suffix for long or normalized names without silently aliasing two operations.
-fn published_name(server: &Id, operation: &str) -> String {
+pub(super) fn published_name(server: &Id, operation: &str) -> String {
     let raw = format!("{server}_{operation}");
     let mut name = raw.replace(['.', ':', '/', '@'], "_");
     if name != raw || name.len() > 64 {
@@ -60,12 +60,30 @@ pub(super) enum AfterAcceptance {
     Request,
 }
 
+pub(super) async fn acceptance(terminal: &Terminal, name: &Id) -> Result<AfterAcceptance> {
+    eprintln!(
+        "Append 'and continue' to ask the agent to request the tools now. This sends a model turn and may use available tools or incur charges."
+    );
+    let answer = terminal.ask(&format!("Type accept {name}")).await?;
+    let next_turn = if answer == format!("accept {name}") {
+        AfterAcceptance::Wait
+    } else if answer == format!("accept {name} and continue") {
+        AfterAcceptance::Request
+    } else {
+        return Err("Cancelled".into());
+    };
+    Ok(next_turn)
+}
+
 impl Session<'_> {
     pub(super) async fn prepare(
         &mut self,
         index: usize,
         terminal: &Terminal,
     ) -> Result<AfterAcceptance> {
+        if self.options.node.is_none() {
+            return Err("Start with --node to use local packages".into());
+        }
         let suggestions = self.inbox.proposals()?;
         let proposal = suggestions.get(index).ok_or("Unknown suggestion")?;
         let lead = proposal.bundle.as_ref().ok_or(
@@ -166,22 +184,11 @@ impl Session<'_> {
         eprintln!(
             "Acceptance makes this candidate discoverable. Access, installation and launch require separate decisions."
         );
-        eprintln!(
-            "Append 'and continue' to ask the agent to request the tools now. This sends a model turn and may use available tools or incur charges."
+        let next_turn = acceptance(terminal, &name).await?;
+        let candidate = Candidate::local(
+            Software::accepted(&bytes, &pin, proposal, archive)?,
+            pin.to_string(),
         );
-        let answer = terminal.ask(&format!("Type accept {name}")).await?;
-        let next_turn = if answer == format!("accept {name}") {
-            AfterAcceptance::Wait
-        } else if answer == format!("accept {name} and continue") {
-            AfterAcceptance::Request
-        } else {
-            return Err("Cancelled".into());
-        };
-        let candidate = Candidate {
-            software: Software::accepted(&bytes, &pin, proposal, archive)?,
-            pin: pin.to_string(),
-            installed: None,
-        };
         let next = offers(&self.candidates, Some(&candidate))?;
         self.publish(candidate, next)?;
         eprintln!(

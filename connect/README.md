@@ -4,6 +4,19 @@ Give your agents the tools they need. Meerkat Connect combines 100
 adopted OSS integrations with agent-led discovery and installation beyond the
 catalog. Describe a task, review the proposed access and let Connect guide setup.
 
+## Try the embedded host on this branch
+
+The [Rust library](crates/meerkat-connect/README.md) lets a host offer
+specific read tools and use Core for grants. A Forge team can travel as
+a reviewed JSON file. The destination supplies the local data, model
+configuration and operator. The running team needs no Forge process.
+
+Start with the [portable team example](crates/meerkat-connect/examples/portable_team/README.md).
+Use `--check` to inspect the team without calling a model. With reviewed
+inputs, use `--interactive` to talk to members and manage their optional
+reads. This development path covers read-only teams. The published
+0.9.16 packages below use the original setup workflow.
+
 ## Install and use
 
 Connect 0.9.16 is released for Linux x86_64 with glibc 2.39: its two programs

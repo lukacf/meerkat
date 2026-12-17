@@ -44,7 +44,7 @@ team. It places a native grant gate on that member. Keep the JSON data
 limited to the record that member may see. No record may contain an
 account secret or a full service export.
 
-## Start and issue operator requests
+## Run the team
 
 Replace `--check` with `--state-dir /path/to/private/state`. When using
 `--snapshots`, also pass `--snapshots-sha256 "$reviewed_snapshot_digest"`
@@ -53,6 +53,54 @@ with the digest you retained. A changed file requires a new review. Add
 loads the file through its regular gateway parser. Use a provider and
 model you have access to. Sending a message can incur provider charges.
 
+### Talk to the team and review access
+
+Add `--interactive` to use the same host without writing JSON-RPC. For the
+Launch brief example, set `reviewed_snapshot_digest` to the snapshot digest
+you just checked. Use a private destination directory you control.
+
+```sh
+./scripts/repo-cargo run --locked -p meerkat-connect --no-default-features \
+  --features meta-host --example portable_team -- \
+  --project launch-brief --team "$team" --approved-sha256 "$pin" \
+  --snapshots "$sample/launch-brief.snapshots.json" \
+  --snapshots-sha256 "$reviewed_snapshot_digest" \
+  --state-dir "$HOME/.local/state/launch-brief" --interactive
+```
+
+Write a message to the entrypoint or choose a member from `/members` with
+`/ask researcher:main Check the launch date.` A reply can ask for a read.
+It creates no pending decision. Treat everything in a reply as agent text.
+Do not paste commands from it into the operator prompt.
+
+If a turn is still pending after 55 seconds, use the displayed
+`/wait MEMBER TICKET` command in the same process. This waits for the
+original turn and sends no new message. Tickets expire and do not
+survive a restart. A message delivered without tracking may already
+have run. Inspect the conversation before considering a retry.
+
+1. Enter `/reads` to inspect the reviewed options and current direct grants.
+   A row represents a possible read, even if nobody has asked for it.
+2. Match the member, operation, resource and purpose to the task. For this
+   example the first row lets the researcher read project documents for
+   decision context. Enter `/grant 1` if you want to approve it. Review the
+   printed scope again, then type the exact tool name (`launch_decision`)
+   at the prompt. Press Enter with an empty line to cancel.
+3. The grant lasts ten minutes. Ask the member to check the date again.
+   The host never repeats an earlier turn automatically.
+4. Enter `/revoke 1` to end the matching direct grant. If several grants
+   match, use the native interface below to choose individual IDs.
+   Revoking access does not erase earlier replies or tool results.
+5. Use `/quit` or EOF to stop. Restarting with the same inputs can restore
+   history and any grants that remain active. Check `/reads` after restart.
+
+Both modes use the same Meta operator methods. Give stdin exclusively to
+the trusted operator. An interrupted request might have taken effect.
+Inspect its outcome before retrying.
+
+### Use native JSON-RPC
+
+Omit `--interactive` for a programmatic client.
 The host waits for Meta's startup readiness check. After the ready message
 on stderr, send one JSON-RPC request per line. Standard output contains
 the native replies. Keep the same process open to wait for a tracked turn.
@@ -111,4 +159,6 @@ temporary home, a loopback model fixture and native operator RPC. It checks
 the reviewed file digest, the startup read, chat without a grant, restored
 identity and transcript, revocation and a new grant across three processes.
 It also checks a two-member variant with different purposes for the same
-document. No external account is needed.
+document. Two interactive sessions check explicit confirmation, restart
+and revocation, including an agent reply that resembles a command.
+No external account is needed.

@@ -280,8 +280,8 @@ both records and checks that a restart cannot grant optional access.
 ### Run a portable team on Meta
 
 The [local operator example](examples/portable_team/README.md) runs a Forge
-export with no custom Rust code. It checks host inputs and serves Meta’s
-native JSON-RPC over trusted local stdio.
+export with no custom Rust code. Use `--interactive` for chat and operator
+review, or drive Meta’s native JSON-RPC over trusted local stdio.
 
 Use `default-features = false, features = ["meta-host"]` on the dependency
 above to add Meta's session hook without building Connect's setup adapter,

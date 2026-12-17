@@ -1,5 +1,6 @@
 //! Trusted operator stdio. Only Meta interprets requests and produces replies.
 
+use super::operator;
 use meerkat_mobkit::{UnifiedRuntime, handle_unified_rpc_json, rpc::IdentityFirstContext};
 use std::{
     io::{self, BufRead, Read, Write},
@@ -11,27 +12,38 @@ use tokio::sync::{mpsc, oneshot};
 const MAX_LINE_BYTES: u64 = 1024 * 1024;
 type Request = (String, oneshot::Sender<String>);
 
-fn exchange(requests: mpsc::Sender<Request>) -> io::Result<()> {
+pub(super) fn read_line(input: &mut impl BufRead) -> io::Result<Option<String>> {
+    let mut line = String::new();
+    let bytes = input.take(MAX_LINE_BYTES + 1).read_line(&mut line)?;
+    if bytes as u64 > MAX_LINE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Input exceeds 1 MiB",
+        ));
+    }
+    Ok((bytes != 0).then_some(line))
+}
+
+fn exchange(
+    requests: mpsc::Sender<Request>,
+    entry: String,
+    interactive: Option<Vec<operator::Read>>,
+) -> io::Result<()> {
     let mut input = io::stdin().lock();
-    loop {
-        let mut line = String::new();
-        let bytes = (&mut input).take(MAX_LINE_BYTES + 1).read_line(&mut line)?;
-        if bytes == 0 {
-            return Ok(());
-        }
-        if bytes as u64 > MAX_LINE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "RPC line exceeds 1 MiB",
-            ));
-        }
+    let send = |line| {
         let (reply, response) = oneshot::channel();
-        if requests.blocking_send((line, reply)).is_err() {
-            return Ok(());
-        }
-        let Ok(response) = response.blocking_recv() else {
-            return Ok(());
-        };
+        requests
+            .blocking_send((line, reply))
+            .map_err(|_| io::Error::other("Meta stopped"))?;
+        response
+            .blocking_recv()
+            .map_err(|_| io::Error::other("Meta stopped before replying"))
+    };
+    if let Some(reads) = interactive {
+        return operator::run(&entry, &reads, &mut input, send);
+    }
+    while let Some(line) = read_line(&mut input)? {
+        let response = send(line)?;
         // JSON-RPC notifications have no response.
         if !response.is_empty() {
             let mut output = io::stdout().lock();
@@ -39,11 +51,13 @@ fn exchange(requests: mpsc::Sender<Request>) -> io::Result<()> {
             output.flush()?;
         }
     }
+    Ok(())
 }
 
 pub(super) async fn serve(
     runtime: &UnifiedRuntime,
     entry: &str,
+    interactive: Option<Vec<operator::Read>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let live = runtime
         .identity_first_context()
@@ -78,12 +92,15 @@ pub(super) async fn serve(
     if status["ready"] != true || status["startup_ready"] != true || status["timed_out"] != false {
         return Err("Meta roster failed to reach startup readiness".into());
     }
-    eprintln!("Team ready. Entrypoint {entry}. Send Meta JSON-RPC on stdin. EOF shuts down.");
+    if interactive.is_none() {
+        eprintln!("Team ready. Entrypoint {entry}. Send Meta JSON-RPC on stdin. EOF shuts down.");
+    }
+    let entry = entry.to_owned();
 
     // A blocking terminal read cannot be cancelled. Keep it off Tokio's
     // blocking pool and give the I/O thread no runtime handle or team state.
     let (sender, mut requests) = mpsc::channel(1);
-    let worker = thread::Builder::new().spawn(move || exchange(sender))?;
+    let worker = thread::Builder::new().spawn(move || exchange(sender, entry, interactive))?;
     tokio::select! {
         biased;
         interrupt = tokio::signal::ctrl_c() => interrupt?,

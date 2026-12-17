@@ -1,13 +1,14 @@
 //! Small trusted single-operator host. The operator owns stdin and the
 //! destination files. Never expose this stream to an agent or the network.
+mod operator;
 mod stdio;
 
 use clap::Parser;
 use meerkat_connect::{
-    embedded::{Id, ReadResolver, ServiceAccess, SnapshotCatalog, SnapshotScope},
+    embedded::{Id, ServiceAccess, SnapshotCatalog, SnapshotScope},
     portable::{
         PortableTeam,
-        host::HostReads,
+        host::{HostReads, PreparedMetaTeam},
         selection::{ContentDigest, TeamSelector},
     },
 };
@@ -45,6 +46,9 @@ struct Options {
     /// Print the checked team and optional grant targets as JSON without starting Meta.
     #[arg(long, conflicts_with = "state_dir")]
     check: bool,
+    /// Offer local operator commands instead of raw Meta JSON-RPC.
+    #[arg(long, conflicts_with = "check")]
+    interactive: bool,
     /// Private directory reserved for this host, outside the Forge export.
     #[arg(long, required_unless_present = "check")]
     state_dir: Option<PathBuf>,
@@ -159,28 +163,13 @@ async fn run(options: Options) -> Result<()> {
         .unwrap_or_default();
     let reads = HostReads::new(records.clone());
     if options.check {
-        // Only the operator sees the mapping from logical reads to native
-        // targets. Keep excerpt bodies and model configuration out of it.
-        let mut optional_reads = Vec::new();
-        for row in team.plan.requirements()?.filter(|r| r.operator_reviewed) {
-            let name = records
-                .reviewed_tool_name(row)
-                .ok_or("missing grant target")?;
-            optional_reads.push(serde_json::json!({
-                "identity": row.member,
-                "operation": row.access.operation,
-                "resource": row.access.resource,
-                "purpose": row.purpose,
-                "target": {"kind": "tool", "name": name},
-            }));
-        }
-        let (_, entry) = team.into_meta_builder(Some(reads))?;
+        let prepared = team.prepare_meta(Some(reads))?;
         let report = serde_json::json!({
             "project": project,
             "team_sha256": approved.as_str(),
             "snapshots_sha256": snapshot_digest.as_ref().map(ContentDigest::as_str),
-            "entrypoint": entry.as_str(),
-            "optional_reads": optional_reads,
+            "entrypoint": prepared.entrypoint.as_str(),
+            "optional_reads": prepared.optional_reads.iter().map(operator::report).collect::<Vec<_>>(),
         });
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
@@ -221,16 +210,26 @@ async fn run(options: Options) -> Result<()> {
         .await?;
     let state = root.join(selected.generation.to_string());
     dirs.create(&state)?;
-    serve(team, reads, &state, config).await
+    serve(
+        team.prepare_meta(Some(reads))?,
+        &state,
+        config,
+        options.interactive,
+    )
+    .await
 }
 
 async fn serve(
-    team: PortableTeam,
-    reads: HostReads,
+    team: PreparedMetaTeam,
     state: &Path,
     config: meerkat_core::Config,
+    interactive: bool,
 ) -> Result<()> {
-    let (builder, entry) = team.into_meta_builder(Some(reads))?;
+    let PreparedMetaTeam {
+        builder,
+        entrypoint,
+        optional_reads,
+    } = team;
     let builder = builder
         .meerkat_config(config)
         .session_identity_config_root(state)
@@ -238,7 +237,12 @@ async fn serve(
         .continuity_from_state_dir(state)
         .await?;
     let runtime = Box::pin(builder.build()).await?;
-    let result = stdio::serve(&runtime, entry.as_str()).await;
+    let result = stdio::serve(
+        &runtime,
+        entrypoint.as_str(),
+        interactive.then_some(optional_reads),
+    )
+    .await;
     let report = Box::pin(runtime.shutdown()).await;
     result?;
     if !report.cleanup_completed() {
@@ -461,6 +465,7 @@ mod tests {
                 meerkat_config: None,
                 state_dir: Some(state.clone()),
                 check: false,
+                interactive: false,
             };
             assert!(run(options).await.unwrap_err().to_string().contains(reason));
             assert!(!state.exists());
@@ -482,6 +487,7 @@ mod tests {
             meerkat_config: None,
             state_dir: Some(state.clone()),
             check: false,
+            interactive: false,
         };
         assert!(
             run(options)

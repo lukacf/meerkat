@@ -300,6 +300,13 @@ impl Daily {
                             "Latest occurrence {} {:?}",
                             last.due_at_utc, last.phase
                         )?;
+                        if last.phase == OccurrencePhase::DeliveryFailed {
+                            writeln!(
+                                report,
+                                "Check /status {} for a possible run before retrying. An interrupted member turn can resume even when its workflow is canceled.",
+                                run_id(last)
+                            )?;
+                        }
                     }
                 }
                 Ok(if report.is_empty() {

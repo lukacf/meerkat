@@ -3,6 +3,7 @@
 Set CONNECT_GUIDED_INTERVIEW=1 to take the briefing and review line from Forge.
 The operator exits and reopens before the chosen minute, normally 1–2 minutes away.
 CONNECT_DAILY_DRAIN=1 also shuts down with the first model response outstanding.
+CONNECT_DAILY_CRASH=1 instead kills the test host before the first response.
 """
 import contextlib
 import hashlib
@@ -39,7 +40,10 @@ class TimedProvider(Provider):
         if not self.server.started.is_set():
             self.server.first_request = time.time()
             self.server.started.set()
-            assert self.server.proceed.wait(60), "Review host did not drain the active run"
+            assert self.server.proceed.wait(60), "Host did not stop with the active run"
+            if self.server.crash:
+                # The original connection was lost before any reply or tool call.
+                return
         super().do_POST()
 
 
@@ -63,7 +67,7 @@ def review_prompt(child, pattern):
 
 
 @contextlib.contextmanager
-def session(args, root, *, drain=None):
+def session(args, root, *, drain=None, crash=False):
     with subprocess.Popen(args, cwd=root, env=operator_environment(root), stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as child:
         def command(line, *, cancel=False, duplicate=False):
@@ -87,6 +91,11 @@ def session(args, root, *, drain=None):
             ready = prompt(child, 90)
             assert "Team ready. Entrypoint research:main." in ready, ready
             yield command
+            if crash:
+                child.kill()
+                child.wait(timeout=10)
+                drain.set()
+                return
             child.stdin.write(b"/quit\n")
             child.stdin.flush()
             if drain is not None:
@@ -120,6 +129,35 @@ def check_calls(server):
     assert "Community garden" in inputs[3]
 
 
+def check_interrupted(args, root, server, schedule, run):
+    # A member turn and a workflow have distinct recovery semantics. The
+    # former can resume while Core cancels the latter on loss of custody.
+    with session(args, root) as command:
+        deadline = time.monotonic() + 150
+        while True:
+            listing = command("/schedules")
+            assert SCHEDULES.findall(listing) == [schedule] and not RUNS.search(listing), listing
+            if "DeliveryFailed" in listing and len(server.calls) >= 2:
+                break
+            assert time.monotonic() < deadline, listing
+            time.sleep(0.5)
+        assert f"Check /status {run}" in listing and "member turn can resume" in listing, listing
+        status = command("/status " + run)
+        assert f"Workflow briefing run {run}   canceled" in status, status
+        command("/unschedule " + schedule)
+    with session(args, root) as command:
+        assert not SCHEDULES.search(command("/schedules"))
+        assert "   canceled" in command("/status " + run)
+    assert server.paths == ["/v1/responses"] * 2, server.paths
+    for request in server.calls:
+        tools = {tool["name"] for tool in request["tools"]}
+        assert "launch_history" in tools and "release_calendar" not in tools, tools
+        assert not any("schedule" in name for name in tools), tools
+    assert "seed-library" in json.dumps(server.calls[0]["input"])
+    assert "basil" in json.dumps(server.calls[1]["input"])
+    print(f"Run {run} canceled. The interrupted researcher turn resumed. No editor step or second replay.")
+
+
 def exercise(binary, root, server, team, review_line):
     project, digest = review_line.split()
     assert project == "launch-desk" and team.read_bytes() == TEAM.read_bytes()
@@ -136,7 +174,8 @@ def exercise(binary, root, server, team, review_line):
     server.calls, server.paths = [], []
     server.started = threading.Event()
     server.proceed = threading.Event()
-    drain = os.getenv("CONNECT_DAILY_DRAIN") == "1"
+    server.crash = os.getenv("CONNECT_DAILY_CRASH") == "1"
+    drain = server.crash or os.getenv("CONNECT_DAILY_DRAIN") == "1"
     if not drain:
         server.proceed.set()
 
@@ -156,7 +195,7 @@ def exercise(binary, root, server, team, review_line):
         assert SCHEDULES.findall(listing) == [schedule] and not RUNS.search(listing), listing
         print(f"Schedule {schedule} approved for {clock} UTC. Restarting before delivery.", flush=True)
 
-    with session(args, root, drain=server.proceed if drain else None) as command:
+    with session(args, root, drain=server.proceed if drain else None, crash=server.crash) as command:
         listing = command("/schedules")
         assert SCHEDULES.findall(listing) == [schedule] and not RUNS.search(listing), listing
         assert time.time() < due and not server.started.is_set(), "Expected a future first occurrence"
@@ -164,12 +203,14 @@ def exercise(binary, root, server, team, review_line):
         assert server.started.wait(due - time.time() + 120), "No scheduled model request"
         assert server.first_request >= due, "Workflow started before its approved UTC minute"
         if drain:
-            # The context manager sends /quit and unblocks the provider
-            # only when the host has entered the graceful drain.
+            # Keep the first request blocked until shutdown starts.
             listing = command("/schedules")
             pending = re.findall(rf"Use /status ({UUID})", listing)
             assert len(pending) == 1 and not RUNS.search(listing), listing
             print(f"Stopping with run {pending[0]} outstanding.", flush=True)
+
+    if server.crash:
+        return check_interrupted(args, root, server, schedule, pending[0])
 
     with session(args, root) as command:
         deadline = time.monotonic() + 120

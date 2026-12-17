@@ -275,6 +275,11 @@ enter `/resume-chat` on a line of its own to continue.
 The scheduler never approves releases. When you quit during work, the
 host waits for dispatched runs. Interrupting that wait can leave work
 pending. Inspect the recovered schedule before resubmitting anything.
+If the latest delivery failed, use the suggested `/status` command. A
+failure before admission can leave no matching run. After a crash the
+workflow can be canceled while an already-started member turn resumes.
+That turn can still spend model tokens and use its approved reads.
+Check the member's activity as well as the workflow before retrying.
 
 ## Add a read after the team asks for it
 
@@ -809,7 +814,10 @@ no file appeared, stops future runs, reopens once more and asks for an
 explicit proposal. The operator checks the content digest before delivery.
 For the launch briefing, run `daily_acceptance.py` instead. Set
 `CONNECT_GUIDED_INTERVIEW=1` for Chromium and `CONNECT_DAILY_DRAIN=1` to
-request shutdown while the first model response is outstanding.
+request shutdown while the first model response is outstanding. To test
+abrupt interruption on Linux, set `CONNECT_DAILY_CRASH=1` instead. This
+kills only the temporary test host and checks member recovery separately
+from workflow cancellation.
 
 ### Test busy turns and HTTP reads
 

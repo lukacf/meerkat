@@ -7,14 +7,19 @@ leaving the conversation.
 
 ## Run with a configured model
 
-The [interactive host](examples/connect_agent/README.md) starts one agent
+The [`meerkat-connect agent` command](examples/connect_agent/README.md) starts one agent
 with an empty MCP router. Bring reviewed recipes for on-demand installation
 or [review a release](examples/connect_agent/README.md#prepare-a-suggested-release)
 from the agent's research without writing a recipe. The host uses
 Core's model factory, native decisions, grant checks and live router.
 The two-fixture walkthrough requires no external service accounts.
 
-## Exercise the path locally
+Use the [live workbook check](examples/connect_agent/README.md#check-a-real-model)
+to verify the agent can discover both tools and produce the expected cells
+from fresh input on the configured provider. Record which provider and
+model handled the call. Treat scripted model runs as protocol checks.
+
+## Check the protocol offline
 
 From the workspace root on Linux or macOS, use Python 3 and Node 22.2 or
 later. Set `CONNECT_FIXTURE_NODE` to an absolute Node path if necessary.
@@ -100,7 +105,7 @@ When a capability is missing, use the following interfaces in
 2. Mount the dispatcher alongside Core's MCP router. For a first server,
    use `GrantGatedTools::default().with_unconfigured_mcp_servers()` in the
    build. Capture a weak reference to the session adapter via
-   `AgentFactory::with_mcp_adapter_composer`. The [example host](tests/connected_read/live_add.rs)
+   `AgentFactory::with_mcp_adapter_composer`. The [terminal host](tests/connected_read/live_add.rs)
    keeps Core's original dispatcher.
 3. The agent calls `find_connector` with a short service name or keywords.
    With `connector-research`, hosts can supply `with_public_search` and
@@ -152,12 +157,12 @@ outside the staged tree and retain their SHA-256 independently. The record
 includes the reviewed recipe, offer ID and Toolkit evidence. On a blocking
 worker, call `ReviewedBundle::reopen_receipt` with those bytes, the trusted
 digest, the installation root and the trusted Node path. A fresh session
-still needs its own grant. The [example host](examples/connect_agent/README.md#keep-installed-tools-for-another-session)
+still needs its own grant. The [terminal host](examples/connect_agent/README.md#keep-installed-tools-for-another-session)
 also handles entry locking, library selection and incomplete shutdown.
 Exercise it with the built example and a local scripted model.
 
 ```sh
-python3 -B connect/crates/meerkat-connect/examples/connect_agent/retained_acceptance.py /absolute/path/to/connect_agent
+python3 -B connect/crates/meerkat-connect/examples/connect_agent/retained_acceptance.py /absolute/path/to/meerkat-connect
 ```
 
 This local path supports one explicitly mapped operation per

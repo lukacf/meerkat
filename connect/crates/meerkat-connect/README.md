@@ -18,7 +18,12 @@ base dependency graph with
 `./scripts/repo-cargo tree --locked -p meerkat-connect --no-default-features -e normal,build`.
 The crate's development dependencies include native host fixtures for tests.
 
-The default `cli` feature enables the standalone terminal and `setup`. The
+The [`meerkat-connect agent` command](examples/connect_agent/README.md) lets
+a single agent acquire tools in a terminal. Use `agent-host` for an
+embedding host or `agent-cli` for the terminal with default features off.
+Both leave out Meta and Forge.
+
+The default `cli` feature enables the agent terminal and `setup`. The
 `setup` feature includes the native conversation, Forge support and the Unix
 host adapter. The `console` feature adds the application gateway and also
 enables `setup`.

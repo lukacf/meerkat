@@ -1,6 +1,6 @@
 """From an empty catalog to a workbook through two untrusted bundle leads.
 
-Run python3 -B prepare_acceptance.py PATH_TO_CONNECT_AGENT. The model endpoint
+Run python3 -B prepare_acceptance.py PATH_TO_MEERKAT_CONNECT. The model endpoint
 is scripted. The operator supplies independent pins, classification and settings.
 Set CONNECT_RETAIN_INSTALLS=1 to reuse the installations in a fresh session.
 """
@@ -139,7 +139,7 @@ def exercise(binary, root, provider, directory=None):
     config.write_text(LOOPBACK["CONFIG"].format(port=provider.server_port))
     output = root / "output/launch.xlsx"
     output.parent.mkdir(mode=0o700)
-    base = [binary, "--config", config, "--model", "gpt-6.1-sol", "--node", launcher,
+    base = [binary, "agent", "--config", config, "--model", "gpt-6.1-sol", "--node", launcher,
             "--continue-after-approval"]
     args = [*base, "--mirror", mirror]
     entries = {}
@@ -230,7 +230,7 @@ def exercise(binary, root, provider, directory=None):
 
 def main(retain):
     if not __debug__ or len(sys.argv) != 2:
-        raise SystemExit(f"Usage: python3 -B {Path(sys.argv[0]).name} PATH_TO_CONNECT_AGENT")
+        raise SystemExit(f"Usage: python3 -B {Path(sys.argv[0]).name} PATH_TO_MEERKAT_CONNECT")
     with tempfile.TemporaryDirectory() as tmp, \
             http.server.ThreadingHTTPServer(("127.0.0.1", 0), LOOPBACK["Provider"]) as server:
         root = Path(tmp).resolve()

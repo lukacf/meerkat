@@ -41,7 +41,7 @@ def exercise(binary, root, provider):
     node = shutil.which(os.getenv("CONNECT_FIXTURE_NODE", "node"))
     env = dict(HOME=str(root), PATH=os.defpath, TMPDIR=str(root), XDG_CONFIG_HOME=str(root / "config"),
                XDG_STATE_HOME=str(root / "state"), OPENAI_API_KEY="fixture-only")
-    args = [binary, "--config", config, "--model", "gpt-6.1-sol", "--node", Path(node).resolve(),
+    args = [binary, "agent", "--config", config, "--model", "gpt-6.1-sol", "--node", Path(node).resolve(),
             "--mirror", folder / "mirror", "--continue-after-approval"]
     for service, pin in pins.items():
         args.extend(["--recipe", folder / f"{service}.json", pin])
@@ -50,9 +50,11 @@ def exercise(binary, root, provider):
         pending = send("Put the numbers from Slack #launch into Excel and total them.")
         assert "Please review both requests." in pending, pending
         assert "/review 1" in pending and "/review 2" in pending, pending
+        assert "Type a task" in send("/review invalid")
+        assert "Type a task" in send("/review 0")
         for index, service in enumerate(pins, 1):
             assert not output.exists()
-            send(f"/review {index}", f"Type approve {service} or deny {service} > ".encode())
+            send("/review", f"Type approve {service} or deny {service} > ".encode())
             send(f"approve {service}", f"Type install {service} > ".encode())
             send(f"install {service}", f"Type launch {service} > ".encode())
             ready = send(f"launch {service}")
@@ -60,6 +62,7 @@ def exercise(binary, root, provider):
             if index == 1:
                 assert not output.exists() and len(provider.calls) == 5
         assert "The workbook is ready." in ready, ready
+        assert "No unique matching open request" in send("/review")
         assert len(provider.calls) == 8
     assert result(provider.calls[7], 6) == {"file": "launch.xlsx", "sum": 54}
     for i, message in enumerate(provider.calls):
@@ -77,7 +80,7 @@ def exercise(binary, root, provider):
 
 if __name__ == "__main__":
     if not __debug__ or len(sys.argv) != 2:
-        raise SystemExit("Usage: python3 -B workbook_acceptance.py PATH_TO_CONNECT_AGENT")
+        raise SystemExit("Usage: python3 -B workbook_acceptance.py PATH_TO_MEERKAT_CONNECT")
     with tempfile.TemporaryDirectory() as tmp, \
             http.server.ThreadingHTTPServer(("127.0.0.1", 0), LOOPBACK["Provider"]) as server:
         worker = threading.Thread(target=server.serve_forever)

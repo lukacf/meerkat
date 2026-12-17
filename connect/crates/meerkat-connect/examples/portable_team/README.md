@@ -34,11 +34,34 @@ printed `CARGO_TARGET_DIR`. Use the full path wherever this guide shows
 
 For a new interview, `./meta/installer/meta-forge serve --colony` builds
 the host and the Guide gateway from the same checkout. You can skip the
-manual build above. To exercise this path on Linux after preparation, run
-`meta/installer/.venv/bin/python -B connect/crates/meerkat-connect/examples/portable_team/source_colony_acceptance.py`.
-This starts the four Guide agents, uses a saved plan in a temporary home,
-then asks the colony a question through a loopback model. The test sends
-no Guide conversation to a provider.
+manual build above.
+
+### Verify the Guide with a real model
+
+Use a separate Forge test home. Select an available model on your
+provider, start the Guide in the browser and wait for it to be ready.
+The following check sends a game studio request to your running Guide.
+It can incur charges and saves a new interview. Use the port Forge
+printed and the exact configured Guide model.
+
+```sh
+sample=connect/crates/meerkat-connect/examples/portable_team
+meta/installer/.venv/bin/python -B "$sample/live_interview.py" \
+  --port "$FORGE_PORT" --model "$GUIDE_MODEL"
+```
+
+The check looks for native tool executions and a saved proposal and
+asks Forge whether that proposal can open on this computer. An initial
+proposal can still need work. Continue the interview in Forge, then pass
+`--inspect INTERVIEW_ID` to check the saved team without another model
+turn. Verify the route with the provider when recording a live result.
+Review the proposed team’s own model settings separately. A Guide and
+its deployed team can use different providers.
+
+For offline protocol checks only, `source_colony_acceptance.py` uses
+a saved plan in a temporary home and a loopback model.
+
+### Start a reviewed team
 
 With a trusted foreground operator and Forge on the same computer,
 [open an accepted team from the browser](../../../../../meta/installer/examples/capability-requirements/distribution.md#open-on-this-computer).

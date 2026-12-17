@@ -1,4 +1,4 @@
-//! Untrusted suggestions live only for the lifetime of this example session.
+//! Untrusted suggestions live only for the lifetime of this agent session.
 
 use async_trait::async_trait;
 use meerkat_connect::provisioning::proposal::{Proposal, ProposalError, ProposalSink};

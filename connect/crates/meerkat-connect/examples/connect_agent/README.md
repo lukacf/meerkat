@@ -2,8 +2,42 @@
 
 Ask for a result in a local Meerkat session. The agent can find a service,
 suggest missing software, ask for access, then use the new tool on a
-later turn of the same session. You can run this development example
-without Forge, Meta, a gateway or a previously configured MCP server.
+later turn of the same session. Run `meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL"`
+in a trusted terminal on Linux or macOS. It starts with no MCP servers.
+The default Connect build includes the command alongside setup and
+credential management. For a standalone build without Forge or Meta, run
+this from the workspace root.
+
+```sh
+./scripts/repo-cargo build --locked -p meerkat-connect \
+  --no-default-features --features agent-cli --bin meerkat-connect
+```
+
+## Check a real model
+
+On Linux or macOS with Python 3 and Node 22.2+, give this check an
+absolute path to a trusted Connect binary, a standalone Meerkat
+configuration and a model enabled on that route. Run this from the
+workspace root. The model provider receives a synthetic task and tool
+results. The check can incur inference charges.
+
+```sh
+sample=connect/crates/meerkat-connect/examples/connect_agent
+python3 -B "$sample/live_workbook.py" /absolute/path/to/meerkat-connect \
+  --config "$MODEL_CONFIG" --model "$MODEL"
+```
+
+The test operator automatically approves only the two local packages
+it builds from the checked-out fixtures. Review those sources first.
+The test generates three fresh numbers for the simulated Slack channel.
+It gives the model the task without the values, connector IDs or tool
+instructions. It then checks the cells and total in the actual XLSX
+and removes the temporary directory. It starts no model server. Use a
+live provider and record the route and model with your results.
+
+This checks acquisition from reviewed recipes. The model can ask for
+both at once or acquire one at a time. No external Slack account,
+public connector search or Microsoft subscription is involved.
 
 ## Try the workbook exercise
 
@@ -33,7 +67,7 @@ your shell. Run from the same workspace.
 
 ```sh
 ./scripts/repo-cargo run --profile test --locked -p meerkat-connect \
-  --no-default-features --features agent-example --example connect_agent -- \
+  --no-default-features --features agent-cli --bin meerkat-connect -- agent \
   --config "$MODEL_CONFIG" --model "$MODEL" --node "$(command -v node)" \
   --continue-after-approval --mirror "$demo/mirror" \
   --recipe "$demo/slack.json" "$SLACK_PIN" \
@@ -42,8 +76,9 @@ your shell. Run from the same workspace.
 
 1. Ask “Put the numbers from Slack #launch into an Excel workbook with
    their sum. Find and request both connectors.”
-2. Use `/list` to see candidates and outstanding requests. When both
-   have requests, use `/review 1` for Slack and `/review 2` for Excel.
+2. Use `/list` to see candidates and outstanding requests. Use `/review`
+   to open the first matching request in candidate order. Repeat for the
+   second request, or use `/review N` to select a candidate by number.
    Check the complete access terms. Denial leaves an uninstalled recipe
    untouched. Confirm installation to stage the local archive. Confirm
    process launch to submit the approval to Core and attach the server
@@ -73,7 +108,7 @@ also need local software, such as the workbook writer.
 
 ```sh
 ./scripts/repo-cargo run --profile test --locked -p meerkat-connect \
-  --no-default-features --features agent-example --example connect_agent -- \
+  --no-default-features --features agent-cli --bin meerkat-connect -- agent \
   --config "$MODEL_CONFIG" --model "$MODEL" --continue-after-approval
 ```
 
@@ -123,20 +158,18 @@ account verification. This sample describes a fictional service.
 ```
 
 The service must work with Core's browser OAuth flow, dynamic client
-registration and account identification. The example has no form for
+registration and account identification. The terminal has no form for
 preregistered client details. Use HTTPS without credentials, query or
 fragment. Local fixtures can use HTTP on `127.0.0.1` with an explicit port.
 
-On Linux, set `CONNECT_AGENT_BIN` to the absolute path of the built example
-and put Node 22.2+ on PATH to exercise the browser callback, denied read,
+On Linux, put Node 22.2+ on PATH to exercise the browser callback, denied read,
 approved read, workbook and logout with a scripted provider and local
 OAuth fixture. The fixture returns a fixed reply. In this test the workbook
 numbers come from the original prompt.
 
 ```sh
-export CONNECT_AGENT_BIN
 ./scripts/repo-cargo test --locked --profile test -p meerkat-connect \
-  --no-default-features --features agent-example --test connected_read \
+  --no-default-features --features agent-cli --test connected_read \
   http_agent:: -- --ignored
 ```
 
@@ -177,11 +210,11 @@ the current session without writing a recipe file.
    Use `--continue-after-approval` to resume the task after the last launch.
 
 To exercise this path without an external provider, run the following with
-the built example. It drives a real terminal with a scripted model, starts
+the built `meerkat-connect` executable. It drives a real terminal with a scripted model, starts
 with an empty catalog and no recipes, and checks the resulting workbook.
 
 ```sh
-python3 -B "$sample/prepare_acceptance.py" /absolute/path/to/connect_agent
+python3 -B "$sample/prepare_acceptance.py" /absolute/path/to/meerkat-connect
 ```
 
 ### When the release evidence is incomplete
@@ -211,7 +244,7 @@ Start a new session without the recipes or mirror.
 ```sh
 mv -i "$demo/output/launch.xlsx" "$demo/output/first.xlsx"
 ./scripts/repo-cargo run --profile test --locked -p meerkat-connect \
-  --no-default-features --features agent-example --example connect_agent -- \
+  --no-default-features --features agent-cli --bin meerkat-connect -- agent \
   --config "$MODEL_CONFIG" --model "$MODEL" --node "$(command -v node)" \
   --library "$HOME/my-connect-tools" "$LIBRARY_PIN" --continue-after-approval
 ```
@@ -242,7 +275,8 @@ recovered by trusting a new digest from disk.
 This is one disposable session with one trusted terminal. Use only software
 you trust to run as your OS user. It supports self-contained Node MCPBs
 without accounts and fixed HTTP reads with accounts. Each server publishes
-one operation. Settings are public and grants cannot be renewed in place. The example uses an explicit model file and
+one operation. Settings are public and grants cannot be renewed in place.
+The agent uses an explicit model file and
 its operator role policy. It rejects configured MCP servers, review rules
 requiring a governed host and configured process confinement. Keep those
 workloads on their native hosts. For a team using a shared service see the

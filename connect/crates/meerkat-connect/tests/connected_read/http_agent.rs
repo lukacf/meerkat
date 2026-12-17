@@ -1,5 +1,5 @@
 //! Exercise the terminal host with a real Core OAuth callback and stdio MCPB.
-//! Set CONNECT_AGENT_BIN to the absolute path of the built connect_agent example.
+//! Use the Connect executable produced for this integration test.
 #![cfg(target_os = "linux")]
 
 use meerkat::test_fixtures::mcp_oauth::{
@@ -12,10 +12,9 @@ use tokio::{
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires the built connect_agent example via CONNECT_AGENT_BIN and Node 22.2+"]
+#[ignore = "requires Python 3 and Node 22.2+"]
 async fn account_read_and_local_workbook_in_one_session() {
-    let binary = std::env::var_os("CONNECT_AGENT_BIN").expect("absolute path of the built example");
-    let binary = Path::new(&binary);
+    let binary = Path::new(env!("CARGO_BIN_EXE_meerkat-connect"));
     assert!(binary.is_absolute() && binary.is_file());
     let peer = McpOAuthFixture::spawn().await.unwrap();
     let python = std::env::var_os("CONNECT_FIXTURE_PYTHON").unwrap_or_else(|| "python3".into());

@@ -1,4 +1,4 @@
-"""Run python3 -B retained_acceptance.py PATH_TO_CONNECT_AGENT to exercise reuse."""
+"""Run python3 -B retained_acceptance.py PATH_TO_MEERKAT_CONNECT to exercise reuse."""
 import hashlib
 import json
 import os

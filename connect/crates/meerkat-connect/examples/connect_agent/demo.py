@@ -8,10 +8,10 @@ import sys
 GENERATOR = Path(__file__).resolve().parents[2] / "tests/provisioning/fixtures/generate.py"
 
 
-def prepare(root):
+def prepare(root, *, numbers=()):
     root = root.resolve()
     root.mkdir(mode=0o700)
-    subprocess.run([sys.executable, "-I", "-B", GENERATOR, root], check=True, timeout=20)
+    subprocess.run([sys.executable, "-I", "-B", GENERATOR, root, *map(str, numbers)], check=True, timeout=20)
     mirror = root / "mirror"
     mirror.mkdir(mode=0o700)
     pins = {}

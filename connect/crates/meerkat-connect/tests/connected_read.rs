@@ -621,7 +621,7 @@ async fn run_session(scenario: Scenario) {
 #[path = "connected_read/live_add.rs"]
 mod live_add;
 
-#[cfg(all(feature = "agent-example", target_os = "linux"))]
+#[cfg(all(feature = "agent-cli", target_os = "linux"))]
 #[path = "connected_read/http_agent.rs"]
 mod http_agent;
 #[path = "connected_read/onboarding.rs"]

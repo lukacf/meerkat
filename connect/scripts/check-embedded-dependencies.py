@@ -23,7 +23,7 @@ def tree(*options: str) -> dict[str, set[str]]:
 
 
 def check() -> None:
-    for feature in ("embedded", "mcp-host", "local-mcpb", "local-live", "remote-mcpb", "connector-research", "meta-host", "colony-host", "default", "console"):
+    for feature in ("embedded", "mcp-host", "local-mcpb", "local-live", "remote-mcpb", "agent-host", "agent-cli", "connector-research", "meta-host", "colony-host", "default", "console"):
         options = [] if feature == "default" else ["--no-default-features"]
         if feature not in ("embedded", "default"):
             options.extend(["--features", feature])
@@ -32,7 +32,7 @@ def check() -> None:
         for name in ("meerkat-connect", "meerkat-toolkit"):
             if name not in graph or ("setup" in graph[name]) != setup:
                 raise SystemExit(f"{feature} has unexpected {name} features {graph.get(name)}")
-        if feature == "default" and "cli" not in graph["meerkat-connect"]:
+        if feature == "default" and not {"cli", "agent-cli"} <= graph["meerkat-connect"]:
             raise SystemExit("Default Connect must still build the standalone CLI")
         if setup:
             continue
@@ -47,7 +47,13 @@ def check() -> None:
                     raise SystemExit("The colony host must run without Connect CLI or Core test support")
         else:
             forbidden.update({"meerkat-meta", "toolkit-store"})
-            if feature in ("local-live", "remote-mcpb"):
+            if feature in ("agent-host", "agent-cli"):
+                required.add("meerkat")
+                if "test-support" in graph.get("meerkat", set()):
+                    raise SystemExit(f"{feature} must run without Core test support")
+                if ("agent-cli" in graph["meerkat-connect"]) != (feature == "agent-cli"):
+                    raise SystemExit(f"{feature} has unexpected terminal features")
+            if feature in ("local-live", "remote-mcpb", "agent-host", "agent-cli"):
                 required.add("meerkat-runtime")
             else:
                 forbidden.add("meerkat-runtime")
@@ -61,7 +67,7 @@ def check() -> None:
             raise SystemExit(
                 f"{feature} missing packages {sorted(missing)}, unexpected packages {sorted(unexpected)}"
             )
-    print("Verified embedded, MCP, provisioning, research, Meta, colony, default CLI and console dependency graphs.")
+    print("Verified embedded, MCP, provisioning, research, standalone agent, Meta, colony, default CLI and console dependency graphs.")
 
 
 if __name__ == "__main__":

@@ -74,7 +74,7 @@ def verify_model(provider, count, private):
 def live_setup(root, env, config, provider, binary, endpoint, account, echo):
     # No Node, mirror, recipe, existing route or catalog entry. The citation
     # is never followed. Only the operator terminal supplies the actual route.
-    args = [binary, "--config", config, "--model", "gpt-6.1-sol", "--continue-after-approval"]
+    args = [binary, "agent", "--config", config, "--model", "gpt-6.1-sol", "--continue-after-approval"]
     provider.paths, provider.calls = [], []
     lead = dict(need="Slack", provider="Hosted service", operation="echo",
                 source="https://example.org/provider/docs", rationale="Check channel access.")
@@ -159,7 +159,7 @@ def exercise(root, provider, binary, endpoint, account, echo):
                                      description="Slack launch numbers")))
     digest = hashlib.sha256(route.read_bytes()).hexdigest()
     private = [str(root), account, endpoint, digest, "canary-", "/authorize?", "code_challenge="]
-    args = [binary, "--config", config, "--model", "gpt-6.1-sol", "--node", Path(node).resolve(),
+    args = [binary, "agent", "--config", config, "--model", "gpt-6.1-sol", "--node", Path(node).resolve(),
             "--mirror", folder / "mirror", "--recipe", folder / "excel.json", pins["excel"],
             "--http-read", route, digest, "--continue-after-approval"]
 
@@ -209,7 +209,7 @@ def exercise(root, provider, binary, endpoint, account, echo):
 
 if __name__ == "__main__":
     if not __debug__ or sys.platform != "linux" or len(sys.argv) != 5:
-        raise SystemExit("Run through the Linux connected_read test with CONNECT_AGENT_BIN set.")
+        raise SystemExit("Run through the Linux connected_read test with the agent-cli feature.")
     with tempfile.TemporaryDirectory() as tmp, \
             http.server.ThreadingHTTPServer(("127.0.0.1", 0), LOOPBACK["Provider"]) as provider:
         worker = threading.Thread(target=provider.serve_forever)

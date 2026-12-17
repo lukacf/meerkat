@@ -205,6 +205,28 @@ struct Request {
     id: ContentDigest,
 }
 
+// Provider-native web search is a separate tool. Advertising a catalog
+// search switch without an executor misdirects models away from that tool.
+fn find_definition(public_search: bool) -> Arc<ToolDef> {
+    let mut schema = json!({
+        "type": "object",
+        "properties": {
+            "need": {"type":"string","minLength":1,"maxLength":256},
+            "after": {"type":"string","pattern":"^[a-f0-9]{64}$"}
+        },
+        "required": ["need"],
+        "additionalProperties": false
+    });
+    let mut description = String::from(
+        "Find reviewed integrations in the local catalog by service or keyword, one need at a time. Pass next_after as after with the same need for more. Candidates are available for review, not installed tools.",
+    );
+    if public_search {
+        schema["properties"]["public_search"] = json!({"type":"boolean"});
+        description.push_str(" Set public_search only for a public query without private details and when external search is allowed. Search evidence cannot be installed directly.");
+    }
+    Arc::new(ToolDef::new(FIND, description, schema))
+}
+
 impl ConnectorTools {
     pub fn new(
         runtime: &SessionRuntimeBindings,
@@ -219,11 +241,7 @@ impl ConnectorTools {
             visibility: runtime.tool_visibility_owner().clone(),
             catalog: Box::new(catalog),
             definitions: Arc::from([
-                Arc::new(ToolDef::new(
-                    FIND,
-                    "Find missing integrations by service or keyword, one need at a time. Pass next_after as after with the same need for more. Candidates are available for review, not installed tools. Set public_search only for a public query without private details and when external search is allowed. Search evidence cannot be installed directly.",
-                    json!({"type":"object","properties":{"need":{"type":"string","minLength":1,"maxLength":256},"public_search":{"type":"boolean"},"after":{"type":"string","pattern":"^[a-f0-9]{64}$"}},"required":["need"],"additionalProperties":false}),
-                )),
+                find_definition(false),
                 Arc::new(ToolDef::new(
                     REQUEST,
                     "Request access to one connector by its exact candidate id. Ask for every tool needed. Wait for the host to provision it and the tool to appear before using it.",
@@ -242,6 +260,11 @@ impl ConnectorTools {
         mut self,
         search: Arc<dyn meerkat_llm_core::WebSearchExecutor>,
     ) -> Self {
+        let find = Arc::make_mut(&mut self.definitions)
+            .iter_mut()
+            .find(|tool| tool.name.as_str() == FIND)
+            .expect("ConnectorTools always defines find_connector");
+        *find = find_definition(true);
         self.search = Some(search);
         self
     }
@@ -421,6 +444,20 @@ impl AgentToolDispatcher for ConnectorTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_executor_backed_catalog_advertises_public_search() {
+        for enabled in [false, true] {
+            let tool = find_definition(enabled);
+            assert_eq!(
+                tool.input_schema["properties"]
+                    .get("public_search")
+                    .is_some(),
+                enabled
+            );
+            assert_eq!(tool.description.contains("public_search"), enabled);
+        }
+    }
 
     fn entry() -> Connector {
         Connector {

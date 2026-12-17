@@ -10,9 +10,10 @@ On this development branch an agent can ask for a connector even when its
 session started with no MCP servers. The host can offer public research,
 review proposed software and add an approved operation to that same agent.
 [Try the Slack-to-Excel exercise](crates/meerkat-connect/PROVISIONING.md)
-with two local servers and a real workbook. The host links the optional
-library directly. You can [reuse reviewed installations](crates/meerkat-connect/examples/connect_agent/README.md#keep-installed-tools-for-another-session)
-in another session with fresh access requests. It needs neither a Forge project nor a Connect executable.
+with two local servers and a real workbook. Use [`meerkat-connect agent`](crates/meerkat-connect/examples/connect_agent/README.md)
+to run the agent in a terminal or link the optional library into your own
+host. You can [reuse reviewed installations](crates/meerkat-connect/examples/connect_agent/README.md#keep-installed-tools-for-another-session)
+in another session with fresh access requests. An embedding host needs neither Forge nor a Connect executable.
 
 ## Try a team on this branch
 

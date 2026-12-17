@@ -1,32 +1,27 @@
 """Exercise the interactive connector host with a loopback model and local MCPB.
 
-Run python3 -B acceptance.py PATH_TO_CONNECT_AGENT with Node 22.2+ on PATH or
+Run python3 -B acceptance.py PATH_TO_MEERKAT_CONNECT with Node 22.2+ on PATH or
 set CONNECT_FIXTURE_NODE to the executable. No public search or live Slack.
 """
-import contextlib
 import hashlib
 import http.server
 import json
 import os
 from pathlib import Path
-import pty
 import runpy
-import select
 import shlex
 import shutil
-import signal
 import subprocess
 import sys
 import tempfile
 import threading
-import time
 
+from agent_terminal import CONNECT, terminal
 
 HERE = Path(__file__).resolve().parent
 # Load the shared Responses API fixture by path. Both examples use acceptance.py.
 LOOPBACK = runpy.run_path(str(HERE.parent / "portable_team/acceptance.py"))
 GENERATOR = HERE.parents[1] / "tests/provisioning/fixtures/generate.py"
-CONNECT = b"connect > "
 HISTORY = "slack_channel_history"
 SOURCE = "https://example.org/slack/releases"
 FIND = {"need": "Slack"}
@@ -86,50 +81,6 @@ def script(server, *, preapproved=False):
         server.reads.update({0: "find_connector", 1: "propose_connector", 3: "find_connector"})
         server.arguments.update({0: FIND, 1: PROPOSAL, 3: FIND})
         server.replies.update({2: "Waiting for software review.", 4: "No reviewed connector yet."})
-
-
-@contextlib.contextmanager
-def terminal(args, root, env, *, expect_failure=False, expect_exit=False):
-    master, slave = pty.openpty()
-    try:
-        with subprocess.Popen(args, stdin=slave, stdout=slave, stderr=slave,
-                              start_new_session=True, cwd=root, env=env) as child:
-            def exchange(line=None, expected=CONNECT):
-                if line is not None:
-                    data = (line + "\n").encode()
-                    assert os.write(master, data) == len(data)
-                output = bytearray()
-                deadline = time.monotonic() + 60
-                while not output.endswith(expected):
-                    assert child.poll() is None, output
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
-                        raise TimeoutError(f"Missing {expected!r} after {output!r}")
-                    chunk = os.read(master, 16384)
-                    assert chunk, output
-                    output.extend(chunk)
-                    if output.endswith(CONNECT) and expected != CONNECT:
-                        raise AssertionError(f"Expected {expected!r}, received {output!r}")
-                return output.decode()
-
-            try:
-                exchange()
-                yield exchange
-                if not (expect_failure or expect_exit):
-                    os.write(master, b"/quit\n")
-                code = child.wait(timeout=30)
-                if expect_failure:
-                    assert code == 1, code
-                elif code:
-                    os.set_blocking(master, False)
-                    raise AssertionError((code, os.read(master, 65536)))
-            finally:
-                if child.poll() is None:
-                    os.killpg(child.pid, signal.SIGKILL)
-                    child.wait()
-    finally:
-        os.close(master)
-        os.close(slave)
 
 
 def request_and_review(send, server, first):
@@ -246,7 +197,7 @@ def exercise(binary, root, server):
     mirror, recipe, pin = software(root, env)
     config = root / "loopback.toml"
     config.write_text(LOOPBACK["CONFIG"].format(port=server.server_port))
-    args = [binary, "--config", config, "--model", "gpt-6.1-sol", "--mirror", mirror]
+    args = [binary, "agent", "--config", config, "--model", "gpt-6.1-sol", "--mirror", mirror]
     # Core chooses native search or a search helper. Check the actual
     # model-facing surface, with no search queries executed by the fixture.
     for enabled in (False, True):
@@ -264,7 +215,7 @@ def exercise(binary, root, server):
 
 if __name__ == "__main__":
     if not __debug__ or len(sys.argv) != 2:
-        raise SystemExit("Usage: python3 -B acceptance.py PATH_TO_CONNECT_AGENT")
+        raise SystemExit("Usage: python3 -B acceptance.py PATH_TO_MEERKAT_CONNECT")
     with tempfile.TemporaryDirectory() as tmp, \
             http.server.ThreadingHTTPServer(("127.0.0.1", 0), LOOPBACK["Provider"]) as server:
         worker = threading.Thread(target=server.serve_forever)

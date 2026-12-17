@@ -16,7 +16,7 @@ release = false
 [[bin]]
 name = "meerkat-connect"
 path = "src/main.rs"
-required-features = ["cli"]
+required-features = ["agent-cli"]
 
 [[bin]]
 name = "toolkit_gateway"
@@ -35,11 +35,14 @@ required-features = ["colony-host"]
 # The existing setup conversation shares Forge and the Unix native host across
 # approvals, installation and session management.
 default = ["cli"]
-cli = ["setup", "dep:clap"]
+cli = ["setup", "agent-cli"]
 console = ["setup", "meta-host", "dep:axum"]
 mcp-host = ["dep:meerkat-mcp", "dep:meerkat-auth-core", "dep:serde"]
 agent-host = ["remote-mcpb", "dep:meerkat"]
-agent-example = ["agent-host", "dep:meerkat-models"]
+agent-cli = [
+    "agent-host", "dep:clap", "dep:meerkat-models", "dep:meerkat-store",
+    "dep:nix", "meerkat-runtime/sqlite-store",
+]
 remote-mcpb = ["local-live", "connector-research", "dep:reqwest", "dep:tempfile", "dep:sha2"]
 local-live = ["local-mcpb", "dep:meerkat-runtime", "dep:tokio"]
 connector-research = ["mcp-host", "dep:meerkat-llm-core", "dep:url"]
@@ -288,10 +291,3 @@ test = false
 [[example]]
 name = "shared_driver_acceptance"
 required-features = ["setup"]
-
-# A single local agent with no Forge or Meta dependency.
-[[example]]
-name = "connect_agent"
-path = "examples/connect_agent/main.rs"
-required-features = ["agent-example"]
-test = true

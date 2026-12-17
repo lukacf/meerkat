@@ -20,7 +20,7 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def generate(root, service, operation, description, argument, schema, effect, config):
+def generate(root, service, operation, description, argument, schema, effect, config, *, messages=None):
     destination = root / service
     destination.mkdir(mode=0o700)
     tool = {
@@ -37,6 +37,8 @@ def generate(root, service, operation, description, argument, schema, effect, co
     # Only fixed test sources and public schemas enter the archive. The host
     # supplies the output directory separately through the reviewed configuration.
     script = b"const tool = " + encode(tool) + b";\n"
+    if messages is not None:
+        script += b"const messages = " + encode(messages) + b";\n"
     script += (HERE / f"{service}.mjs").read_bytes() + (HERE / "stdio.mjs").read_bytes()
     manifest = {
         "manifest_version": "0.3",
@@ -96,7 +98,9 @@ def generate(root, service, operation, description, argument, schema, effect, co
         (destination / f"{name}.json").write_bytes(encode(value))
 
 
-def main(root):
+def main(root, numbers):
+    if len(numbers) != 3 or any(abs(n) > 1_000_000 for n in numbers):
+        raise ValueError("Expected three valid fixture numbers")
     if not root.is_absolute() or not root.is_dir() or root.is_symlink():
         raise ValueError("Expected an absolute test directory")
     root = root.resolve()
@@ -106,7 +110,7 @@ def main(root):
     output.mkdir(mode=0o700)
     generate(
         root, "slack", "channel_history", "Read three fixture messages from #launch.",
-        "channel", {"type": "string", "enum": ["#launch"]}, "read", {},
+        "channel", {"type": "string", "enum": ["#launch"]}, "read", {}, messages=list(map(str, numbers)),
     )
     generate(
         root, "excel", "create_workbook", "Create launch.xlsx with three numbers and their sum.",
@@ -118,4 +122,4 @@ def main(root):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    main(Path(sys.argv[1]), [int(n) for n in sys.argv[2:]] or [12, 18, 24])

@@ -30,6 +30,34 @@ fn help_is_available_without_a_terminal_or_provider_auth() {
     assert!(String::from_utf8_lossy(&output.stdout).contains("--realm"));
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn agent_rejects_realm_options_and_batch_input_before_loading_configuration() {
+    let root = tempfile::tempdir().unwrap();
+    let agent = ["agent", "--config", "absent.toml", "--model", "fixture"];
+    for (prefix, expected) in [
+        (
+            &["--state-root", "state"][..],
+            "cannot be combined with agent",
+        ),
+        (&[][..], "trusted local terminal"),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_meerkat-connect"))
+            .current_dir(root.path())
+            .args(prefix)
+            .args(agent)
+            .env_clear()
+            .env("HOME", root.path())
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(expected), "{error}");
+        assert!(root.path().read_dir().unwrap().next().is_none());
+    }
+}
+
 fn stdio_frames(input: &str) -> (Vec<serde_json::Value>, std::process::Output) {
     let root = tempfile::tempdir().unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_meerkat-connect"))

@@ -4,6 +4,8 @@ Use a persistent launch mob with an authenticated Console. The host supplies
 the signed-in person's bearer token to `runtime.files(token)`. Create a new
 client when reconnecting to another gateway. The SDK uses the runtime's HTTP
 origin, refuses redirects and leaves existing image blob calls unchanged.
+To accept file handoffs, the local recipient must have the shared files tools.
+Include `"shared_files"` in its profile's `tools.rust_bundles` list.
 
 Save a different `crypto.randomUUID()` for each logical operation before
 calling the gateway. Reuse it with exactly the same request after an

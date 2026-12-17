@@ -18,13 +18,136 @@ use crate::{
     FileError, FileReply, FileResultRequest, FileService, Upload,
     access::FileWork,
     now_ms, operation,
-    storage::{ResultProvenance, StoredVersion, UploadIntent, UploadStatus, digest_valid},
+    storage::{
+        ResultProvenance, StoredVersion, UploadIntent, UploadStatus, VerifiedUpload, digest_valid,
+    },
 };
 
 #[cfg(test)]
 mod tests;
 
+/// Opaque cursor for a single attempt. It contains no grant, live work
+/// observation, reader, graph guard or means of opening the staged bytes.
+#[must_use]
+pub struct PendingResult {
+    owner: PrincipalRef,
+    request: FileResultRequest,
+    binding: String,
+    upload: Upload,
+    needs_stream: bool,
+}
+
+impl PendingResult {
+    /// False on a frozen or committed replay. Skip reading the host file
+    /// and proceed directly to verification in that case.
+    pub fn needs_stream(&self) -> bool {
+        self.needs_stream
+    }
+
+    pub fn offset(&self) -> u64 {
+        self.upload.offset
+    }
+}
+
+/// An observation of the staged bytes. The file store accepts or rejects
+/// this proof only at publication under current authority.
+#[must_use]
+pub struct VerifiedResult {
+    request: FileResultRequest,
+    binding: String,
+    proof: VerifiedUpload,
+}
+
 impl FileService {
+    /// Start or replay a registration under the current order, then release
+    /// the graph guard before reading the next chunk from the host.
+    pub fn begin_result(
+        &self,
+        actor: &PrincipalRef,
+        work: Option<&FileWork<'_>>,
+        request: FileResultRequest,
+    ) -> Result<PendingResult, FileError> {
+        let result = Registration {
+            service: self,
+            actor,
+            work: work.copied(),
+            request: &request,
+        }
+        .begin();
+        self.observed(actor, Some(&request.file), "begin_result", result)
+    }
+
+    /// Append one bounded chunk under freshly acquired order authority.
+    /// The caller checks that the host stream ends at the declared length.
+    pub fn append_result(
+        &self,
+        actor: &PrincipalRef,
+        work: Option<&FileWork<'_>>,
+        mut pending: PendingResult,
+        bytes: &[u8],
+    ) -> Result<PendingResult, FileError> {
+        if !pending.needs_stream {
+            return Err(FileError::Conflict);
+        }
+        let registration = Registration {
+            service: self,
+            actor,
+            work: work.copied(),
+            request: &pending.request,
+        };
+        pending.upload = self.with_consistent_access(|| {
+            registration.reauthorize(&pending.binding)?;
+            let upload = &pending.upload;
+            Ok::<_, FileError>(self.store.append(
+                registration.owner(),
+                &upload.upload_id,
+                upload.attempt,
+                upload.offset,
+                bytes,
+                now_ms()?,
+            )?)
+        })?;
+        Ok(pending)
+    }
+
+    /// Verify the store's private staging object outside graph and grant
+    /// custody. No bytes, metadata or result reference can escape here.
+    pub fn verify_pending_result(
+        &self,
+        pending: PendingResult,
+    ) -> Result<VerifiedResult, FileError> {
+        let proof = self.store.verify_result_bytes(
+            &pending.owner,
+            &pending.upload,
+            pending.request.size_bytes,
+            &pending.request.sha256,
+            now_ms()?,
+        )?;
+        Ok(VerifiedResult {
+            request: pending.request,
+            binding: pending.binding,
+            proof,
+        })
+    }
+
+    /// Reacquire the accepted order before presenting the verification.
+    /// Every input, the holder and the current lease must still be live.
+    pub fn publish_result(
+        &self,
+        actor: &PrincipalRef,
+        work: Option<&FileWork<'_>>,
+        verified: VerifiedResult,
+    ) -> Result<FileReply, FileError> {
+        let registration = Registration {
+            service: self,
+            actor,
+            work: work.copied(),
+            request: &verified.request,
+        };
+        let result = registration.publish(&verified.binding, verified.proof);
+        registration.observe(result)
+    }
+
     /// Register one tool output. The request names the direct input or one
     /// member of the accepted order's complete, immutable input set. All
     /// required inputs constrain a delegated output, independently of what
@@ -41,19 +164,13 @@ impl FileService {
         request: FileResultRequest,
         reader: impl Read,
     ) -> Result<FileReply, FileError> {
-        let result = Registration {
+        let registration = Registration {
             service: self,
             actor,
             work: work.copied(),
             request: &request,
-        }
-        .register(reader);
-        let pin = match &result {
-            Ok(FileReply::WorkResult { file, .. }) => file.clone(),
-            Ok(FileReply::Version(version)) => version.file.clone(),
-            _ => request.file,
         };
-        self.observed(actor, Some(&pin), "register_result", result)
+        registration.observe(registration.register(reader))
     }
 }
 
@@ -89,7 +206,7 @@ impl Registration<'_> {
         Ok(())
     }
 
-    fn intent(&self) -> Result<UploadIntent, FileError> {
+    fn binding(&self) -> Result<String, FileError> {
         // Bind to the immutable terms. A renewable holder lease is checked
         // on each use and is never authority retained in the result.
         let terms = self.work.map(|w| {
@@ -109,6 +226,17 @@ impl Registration<'_> {
             self.request,
         ))
         .map_err(|_| FileError::InvalidRequest)?;
+        Ok(format!("{:x}", Sha256::digest(binding)))
+    }
+
+    fn reauthorize(&self, binding: &str) -> Result<(), FileError> {
+        if self.work.is_some_and(|w| self.actor != w.holder) || self.binding()? != binding {
+            return Err(FileError::Denied);
+        }
+        self.authorize()
+    }
+
+    fn intent(&self, binding: &str) -> Result<UploadIntent, FileError> {
         let mut intent = UploadIntent {
             operation_id: self.request.operation_id.clone(),
             filename: self.request.filename.clone(),
@@ -120,7 +248,7 @@ impl Registration<'_> {
             sources: self.inputs().to_vec(),
             origin: "tool_result".into(),
             result: Some(ResultProvenance {
-                request_sha256: format!("{:x}", Sha256::digest(binding)),
+                request_sha256: binding.to_owned(),
                 work_order_id: self.work.map(|w| w.order_id.to_owned()),
             }),
         };
@@ -142,9 +270,9 @@ impl Registration<'_> {
         Ok(intent)
     }
 
-    fn register(&self, reader: impl Read) -> Result<FileReply, FileError> {
+    fn begin(&self) -> Result<PendingResult, FileError> {
         let request = self.request;
-        let id = operation(&request.operation_id)?;
+        operation(&request.operation_id)?;
         if !digest_valid(&request.sha256) {
             return Err(FileError::InvalidRequest);
         }
@@ -158,8 +286,9 @@ impl Registration<'_> {
         }
         let store = &self.service.store;
         let owner = self.owner();
+        let binding = self.binding()?;
         let (upload, status) = self.service.with_consistent_access(|| {
-            let intent = self.intent()?;
+            let intent = self.intent(&binding)?;
             // Reserve or fence the previous attempt while still under the
             // same custody as the lookup. Every reader starts at byte zero.
             let prior = store.by_operation(owner, &intent.operation_id, now_ms()?)?;
@@ -184,42 +313,63 @@ impl Registration<'_> {
             };
             Ok((upload, status))
         })?;
-        let upload = match status {
-            Some(UploadStatus::Committed { version }) => {
-                return self
-                    .service
-                    .with_consistent_access(|| self.reply(version, id));
-            }
+        let needs_stream = match status {
             Some(UploadStatus::Cancelled) => return Err(FileError::Conflict),
             Some(UploadStatus::Expired) => return Err(FileError::Expired),
-            Some(UploadStatus::Verifying) => upload,
-            Some(UploadStatus::Uploading { .. }) | None => self.transfer(upload, reader)?,
+            Some(UploadStatus::Verifying | UploadStatus::Committed { .. }) => false,
+            Some(UploadStatus::Uploading { .. }) | None => true,
         };
-
-        // Verification can scan large outputs. Keep custody available for
-        // revocation while hashing, then check again at publication.
-        let verified = store.verify_result_bytes(
-            owner,
-            &upload,
-            self.request.size_bytes,
-            &self.request.sha256,
-            now_ms()?,
-        )?;
-        self.service.with_consistent_access(|| {
-            self.authorize()?;
-            let version = store.publish_result(owner, verified, now_ms()?)?;
-            self.reply(version, id)
+        if needs_stream && upload.offset != 0 {
+            return Err(FileError::Conflict);
+        }
+        Ok(PendingResult {
+            owner: owner.clone(),
+            request: request.clone(),
+            binding,
+            upload,
+            needs_stream,
         })
     }
 
-    fn transfer(&self, mut upload: Upload, mut reader: impl Read) -> Result<Upload, FileError> {
-        if upload.offset != 0 {
-            return Err(FileError::Conflict);
+    fn register(&self, reader: impl Read) -> Result<FileReply, FileError> {
+        let mut pending = self.begin()?;
+        if pending.needs_stream() {
+            pending = self.transfer(pending, reader)?;
         }
+        let verified = self.service.verify_pending_result(pending)?;
+        self.publish(&verified.binding, verified.proof)
+    }
+
+    fn publish(&self, binding: &str, proof: VerifiedUpload) -> Result<FileReply, FileError> {
+        self.service.with_consistent_access(|| {
+            self.reauthorize(binding)?;
+            let version = self
+                .service
+                .store
+                .publish_result(self.owner(), proof, now_ms()?)?;
+            self.reply(version, operation(&self.request.operation_id)?)
+        })
+    }
+
+    fn observe(&self, result: Result<FileReply, FileError>) -> Result<FileReply, FileError> {
+        let pin = match &result {
+            Ok(FileReply::WorkResult { file, .. }) => file.clone(),
+            Ok(FileReply::Version(version)) => version.file.clone(),
+            _ => self.request.file.clone(),
+        };
+        self.service
+            .observed(self.actor, Some(&pin), "register_result", result)
+    }
+
+    fn transfer(
+        &self,
+        mut pending: PendingResult,
+        mut reader: impl Read,
+    ) -> Result<PendingResult, FileError> {
         let size = self.request.size_bytes;
         let mut buffer = vec![0; self.service.limits().max_chunk_bytes as usize];
-        while upload.offset < size {
-            let n = (size - upload.offset).min(buffer.len() as u64) as usize;
+        while pending.offset() < size {
+            let n = (size - pending.offset()).min(buffer.len() as u64) as usize;
             self.authorize()?;
             reader
                 .read_exact(&mut buffer[..n])
@@ -227,22 +377,17 @@ impl Registration<'_> {
                     io::ErrorKind::UnexpectedEof => FileError::Integrity,
                     _ => FileError::Unavailable,
                 })?;
-            upload = self.service.with_consistent_access(|| {
-                self.authorize()?;
-                Ok::<_, FileError>(self.service.store.append(
-                    self.owner(),
-                    &upload.upload_id,
-                    upload.attempt,
-                    upload.offset,
-                    &buffer[..n],
-                    now_ms()?,
-                )?)
-            })?;
+            pending = self.service.append_result(
+                self.actor,
+                self.work.as_ref(),
+                pending,
+                &buffer[..n],
+            )?;
         }
         loop {
             self.authorize()?;
             match reader.read(&mut buffer[..1]) {
-                Ok(0) => return Ok(upload),
+                Ok(0) => return Ok(pending),
                 Ok(_) => return Err(FileError::Integrity),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(_) => return Err(FileError::Unavailable),

@@ -2,7 +2,7 @@
 //! workspace with ACLs. Pin each ancestor without write/delete sharing and
 //! inspect the handle opened on the reparse point itself. Only one validated
 //! component is ever appended to such a pinned path.
-use super::FileError;
+use super::{FileError, tool_root::windows_leaf as leaf};
 use std::{
     fs::{self, File, OpenOptions},
     io::ErrorKind,
@@ -17,8 +17,6 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_SHARE_READ: u32 = 1;
 const FILE_SHARE_DELETE: u32 = 4;
 const FILE_ATTRIBUTE_REPARSE_POINT: u64 = 0x400;
-
-use super::tool_root::windows_leaf as leaf;
 
 type Identity = (u64, u64);
 

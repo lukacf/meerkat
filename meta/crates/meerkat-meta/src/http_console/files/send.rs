@@ -10,7 +10,7 @@ use crate::{
         AdmittedConsoleSendError, ConsoleCallerRefusal, ConsoleSendGovernance, ConsoleSendPath,
         console_send_route_mob, send_as_admitted_console_caller,
     },
-    mob_handle_runtime::MobRuntime,
+    mob_handle_runtime::{LIVE_TOOLS_READ_BOUND, MobRuntime, live_resolved_tools_for_session},
     rpc::mob_addressing::NamedMob,
 };
 use axum::{
@@ -45,6 +45,7 @@ struct FileAdmission {
     runtime: MobRuntime,
     identity: String,
     recipient: PrincipalRef,
+    session: meerkat_core::SessionId,
     files: Vec<FileRevision>,
 }
 
@@ -66,18 +67,16 @@ impl crate::console_aggregator::ConsoleFileAdmission for FileAdmission {
             }
             FileHostError::Denied | FileHostError::File(_) => refused(),
         };
-        if self.recipient.id != member.as_str() {
-            return Err(refused());
-        }
         let handle = self.runtime.handle();
         let (principal, actor) = self
             .runtime
             .file_host()
             .ok_or_else(unavailable)?
-            .member_actor_principal(&handle, member)
+            .for_session(&handle, &self.session)
             .await
             .map_err(host_error)?;
-        if principal != self.recipient
+        if principal.id.as_str() != member.as_str()
+            || principal != self.recipient
             || actor.party().seat()
                 != Some(meerkat::WorkMemberSeat::new(
                     handle.incarnation(),
@@ -132,6 +131,55 @@ pub(super) fn supported(state: &ConsoleJsonState) -> bool {
             .is_some_and(|aggregator| aggregator.send_dedupe_durability().is_durable())
 }
 
+// File delivery requires a usable consumer. Check the visible tools on the
+// exact live session, without waking an unloaded agent or guessing from a
+// profile. The admission will check this same session against its seat.
+async fn receiving_session(
+    runtime: &MobRuntime,
+    target: &AgentIdentity,
+) -> Result<meerkat_core::SessionId, FileError> {
+    let handle = runtime.handle();
+    let endpoint = handle
+        .member_endpoint_status(target)
+        .await
+        .map_err(|_| FileError::Unavailable)?
+        .ok_or(FileError::NotFound)?;
+    // A local agent can receive a human turn without a peer endpoint.
+    if !matches!(
+        endpoint,
+        MobMemberEndpointStatus::Local(_) | MobMemberEndpointStatus::LocalUnavailable { .. }
+    ) || !runtime
+        .file_host()
+        .is_some_and(|host| host.file_tools.get().is_some())
+    {
+        return Err(FileError::Unsupported);
+    }
+    let session = handle
+        .resolve_bridge_session_id(target)
+        .await
+        .ok_or(FileError::Unsupported)?;
+    let snapshot = tokio::time::timeout(
+        LIVE_TOOLS_READ_BOUND,
+        live_resolved_tools_for_session(
+            runtime.session_service(),
+            target.as_str(),
+            session.clone(),
+        ),
+    )
+    .await
+    .map_err(|_| FileError::Unavailable)?
+    .map_err(|_| FileError::Unavailable)?
+    .ok_or(FileError::Unavailable)?;
+    if !snapshot
+        .tools
+        .iter()
+        .any(|name| name == crate::file_tools::STAT)
+    {
+        return Err(FileError::Unsupported);
+    }
+    Ok(session)
+}
+
 pub(super) async fn dispatch(
     state: &ConsoleJsonState,
     caller: Caller,
@@ -169,26 +217,7 @@ pub(super) async fn dispatch(
         .file_member_for_principal(&principal)
         .await
         .map_err(|_| FileError::NotFound)?;
-    // Only a local, session-backed member carries the human dispatch key
-    // and requester. Human input does not require a peer comms endpoint.
-    let handle = runtime.handle();
-    let endpoint = handle
-        .member_endpoint_status(&target)
-        .await
-        .map_err(|_| FileError::Unavailable)?
-        .ok_or(FileError::NotFound)?;
-    let row = handle
-        .get_member(&target)
-        .await
-        .map_err(|_| FileError::Unavailable)?
-        .ok_or(FileError::NotFound)?;
-    if !matches!(
-        endpoint,
-        MobMemberEndpointStatus::Local(_) | MobMemberEndpointStatus::LocalUnavailable { .. }
-    ) || row.bridge_session_id().is_none()
-    {
-        return Err(FileError::Unsupported.into());
-    }
+    let session = receiving_session(runtime, &target).await?;
     caller.check(runtime)?;
     check_audience(&caller, &identity)?;
     let request = ConsoleSendRequest {
@@ -208,6 +237,7 @@ pub(super) async fn dispatch(
         runtime: runtime.clone(),
         identity,
         recipient: principal,
+        session,
         files,
     }));
     let path = ConsoleSendPath::of_state(state).of_route(&route);

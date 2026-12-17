@@ -23,6 +23,7 @@ model = "gpt-5.5"
 [profiles.worker.tools]
 comms = true
 workgraph = true
+rust_bundles = ["shared_files"]
 "#
     ))
     .expect("definition");
@@ -340,7 +341,7 @@ async fn grant_lifetime(temporary: bool) {
     );
     assert!(
         host.with_file_work(&finance, &order_id, |service, work| {
-            service.command_with_work(work.holder, FileCommand::Usage, work)
+            service.command_with_work(work.holder, FileCommand::Usage {}, work)
         })
         .await
         .is_err()

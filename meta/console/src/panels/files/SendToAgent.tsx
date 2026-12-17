@@ -66,8 +66,10 @@ export function SendToAgent({ item, api, scope, ...team }: Team & { item: FileVe
       clearAttempt(operation);
     } catch (error) {
       if (controller.signal.aborted) return;
-      if (!pending && error instanceof FileFailure && [400, 403, 404, 409].includes(error.httpStatus)) {
-        setNotice("The gateway refused this handoff. Check the recipient and their access to this version.");
+      if (!pending && error instanceof FileFailure && [400, 403, 404, 409, 422].includes(error.httpStatus)) {
+        setNotice(error.kind === "unsupported"
+          ? "Handoff unavailable. Check that the recipient has file tools and the gateway supports durable sends."
+          : "The gateway refused this handoff. Check the recipient and their access to this version.");
         clearAttempt(operation);
       } else {
         setPending(operation);

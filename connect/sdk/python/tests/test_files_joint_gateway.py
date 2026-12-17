@@ -17,14 +17,14 @@ import os
 import time
 from collections import Counter
 from contextlib import asynccontextmanager, closing
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
 import httpx
 import pytest
 from meerkat_meta import FileRevision, FileServiceError, Meta
-from test_egress_topics import binding, managed
+from test_egress_topics import binding
 from test_file_egress import Slack
 
 from meerkat_toolkit.connectors._httpx_stream import prepare_httpx_client
@@ -34,7 +34,8 @@ from meerkat_toolkit.frontend.egress import (
     EgressAuthorizationRefusal,
     ProactiveEgress,
 )
-from meerkat_toolkit.frontend.file_egress import FileAccess, FileEgress, FileReply, SlackFileSender
+from meerkat_toolkit.frontend.file_egress import FileAccess, FileEgress, SlackFileSender
+from meerkat_toolkit.frontend.file_handoff import FileHandoff
 from meerkat_toolkit.frontend.file_ingress import FileIngress, FileStream, IngressTarget
 from meerkat_toolkit.frontend.inbox import InboxSourceProvenance, SQLiteChannelInbox
 
@@ -132,6 +133,23 @@ async def gateway(root, model, transport, *, crash):
         await runtime.shutdown()
 
 
+def intake_host(root, files, target):
+    def authorize(actual, provider):
+        if actual != target or provider is not None:
+            raise PermissionError
+        return files
+
+    inbox = SQLiteChannelInbox(path=root / "inbox.sqlite")
+    return inbox, FileIngress(inbox, authorize=authorize)
+
+
+@dataclass(frozen=True)
+class Delivery:
+    source: AttachmentSource
+    target: IngressTarget
+    pin: FileRevision
+
+
 async def accept_input(root, files, model, binary):
     if binary:
         content = FileStream(
@@ -164,13 +182,7 @@ async def accept_input(root, files, model, binary):
         source, provenance, part_id="p", agent_id="personal", account_id=_PERSON
     )
 
-    def authorize(actual, provider):
-        if actual != target or provider is not None:
-            raise PermissionError
-        return files
-
-    inbox = SQLiteChannelInbox(path=root / "inbox.sqlite")
-    ingress = FileIngress(inbox, authorize=authorize)
+    inbox, ingress = intake_host(root, files, target)
     offer = (
         None
         if binary
@@ -186,7 +198,7 @@ async def accept_input(root, files, model, binary):
             source,
             provenance,
             policies={"p": PartPolicy(20 << 20, offer and offer.url)},
-            reply_sender="s",
+            reply_sender="workspace",
             keep_caption=True,
         )
 
@@ -201,11 +213,21 @@ async def accept_input(root, files, model, binary):
             notices.append(dict(thread_id=thread_id, **kwargs))
             return {"outcome": "sent", "provider_message_id": "1"}
 
-        out = managed(
-            root / "notices",
-            send,
+        notices_db = root / "notices"
+        ProactiveEgress.migrate_format(
+            path=notices_db,
+            expected=ProactiveEgress.inspect_format(path=notices_db),
+            binding=binding(),
+        )
+        out = ProactiveEgress(
+            path=notices_db,
+            schema_mode="managed",
+            senders={"workspace": send},
+            sleep=asyncio.sleep,
             authorization_mode="enforced",
             authorize_delivery=lambda _: EgressAuthorizationDecision.ALLOWED,
+            health_sink=lambda _: None,
+            incident_sink=lambda _: None,
         )
         assert "20,971,520" in pending.notice and offer.url in pending.notice
         notice = await inbox.attachments.deliver_notice(pending.key, out)
@@ -231,7 +253,7 @@ async def accept_input(root, files, model, binary):
     assert version.sha256 == (hashlib.sha256(BINARY).hexdigest() if binary else STATEMENT_SHA)
     assert version.size_bytes == content.size_bytes
     assert not model.requests
-    return source, pin
+    return Delivery(source, target, pin)
 
 
 async def inaccessible(client, pin):
@@ -251,20 +273,41 @@ async def invoke(handle, model, member, step, tool, **arguments):
     return result
 
 
-async def delegate(handle, model, files, source, pin, binary, expires):
-    caller = await files.member("personal")
-    grant = await files.share(
-        pin,
-        caller,
+def handoff(root, files, target, pin, *, order=None, output=None):
+    _, ingress = intake_host(root, files, target)
+
+    def authorize(actual, request):
+        if (
+            actual != target
+            or request.member != target.agent_id
+            or request.policy_id != "policy"
+            or request.file != pin
+            or (
+                request.reply_file is not None
+                and (request.order_id != order or request.reply_file != output)
+            )
+        ):
+            raise PermissionError
+        return files
+
+    return FileHandoff(ingress, authorize=authorize)
+
+
+async def delegate(handle, model, files, delivery, transfer, binary, expires):
+    source, target, pin = delivery.source, delivery.target, delivery.pin
+    caller = await files.member(target.agent_id)
+    dispatched = await transfer.dispatch(
+        target,
+        member=target.agent_id,
+        expected_member=caller,
         rights=["read", "reshare"] if binary else ["read", "derive", "reshare", "deliver"],
         expires_at_ms=expires,
-        operation_id=str(uuid4()),
+        policy_id="policy",
     )
-    delivery = ("personal", source.caption, [pin], str(uuid4()))
-    admitted = await files.send(*delivery, expected_member=caller)
-    replay = await files.send(*delivery, expected_member=caller)
-    assert replay.interaction_id == admitted.interaction_id
-    assert admitted.identity == "personal"
+    replay = await transfer.recover(target)
+    assert replay.message.interaction_id == dispatched.message.interaction_id
+    assert dispatched.message.identity == target.agent_id
+    grant = dispatched.grant
     # Observe the actual first turn before a scripted tool request can
     # introduce any other reference into the transcript.
     async with asyncio.timeout(30):
@@ -274,14 +317,28 @@ async def delegate(handle, model, files, source, pin, binary, expires):
     visible = await invoke(handle, model, "personal", "mine", "file_list")
     assert visible["caller"] == caller.to_dict()
     assert [item["file"] for item in visible["files"]] == [pin.to_dict()]
+    assert await files.grants(pin) == (grant,)
+    accepted = await open_order(
+        handle,
+        model,
+        [pin],
+        visible["caller"],
+        expires,
+        "Check preview availability" if binary else "Compute totals",
+        result_required=not binary,
+    )
+    return grant, accepted
+
+
+async def open_order(handle, model, pins, caller, expires, purpose, *, result_required):
     terms = {
-        "inputs": [pin.to_dict()],
-        "rights": ["read"] if binary else ["read", "derive"],
+        "inputs": [pin.to_dict() for pin in pins],
+        "rights": ["read", "derive"] if result_required else ["read"],
         "grant_temporary": True,
-        "result_required": not binary,
+        "result_required": result_required,
         "expires_at_ms": expires - 60_000,
-        "return_to": visible["caller"],
-        "purpose": "Check preview availability" if binary else "Compute totals",
+        "return_to": caller,
+        "purpose": purpose,
     }
     request = {
         "kind": "assign",
@@ -297,7 +354,6 @@ async def delegate(handle, model, files, source, pin, binary, expires):
         handle, model, "personal", "offer-again", "workgraph_order_offer", **request
     )
     assert (replay["outcome"], replay["receipt"]["order_id"]) == ("replayed", order)
-    assert await files.grants(pin) == (grant,)
     accepted = await invoke(
         handle,
         model,
@@ -310,17 +366,13 @@ async def delegate(handle, model, files, source, pin, binary, expires):
         answer="full",
     )
     assert accepted["order"]["terms"]["files"] == terms
-    return grant, accepted["receipt"]
+    return accepted["receipt"]
 
 
-async def finish(handle, model, accepted, result):
+async def finish(handle, model, accepted, result, summary):
     item_id = accepted["item"]["item_id"]
     item = await handle.workgraph_get(item_id)
-    evidence = {"kind": "finding", "id": "outcome"}
-    if result is None:
-        evidence["summary"] = "No preview available."
-    else:
-        evidence["summary"] = "1,638,399 records scanned, 3 invalid amounts excluded."
+    evidence = {"kind": "finding", "id": "outcome", "summary": summary}
     await invoke(
         handle,
         model,
@@ -383,8 +435,7 @@ def finance_job(path, output_dir):
     assert report.read_bytes() == TOTALS
 
 
-async def checkout(root, handle, model, pin, order, binary):
-    reference = {"file": pin.to_dict(), "work_order_id": order}
+async def enable_workspace(root, handle, model):
     # The host supplies a distinct existing private directory to this
     # qualified seat. A profile name or session ID cannot confer access.
     principal = (await invoke(handle, model, "finance", "who", "file_list"))["caller"]
@@ -393,6 +444,12 @@ async def checkout(root, handle, model, pin, order, binary):
     config = root / "state" / "file-workspaces.json"
     config.write_text(json.dumps([{"principal": principal, "host_root": str(workspace)}]))
     config.chmod(0o600)
+    return workspace
+
+
+async def checkout(root, handle, model, pin, order, binary):
+    reference = {"file": pin.to_dict(), "work_order_id": order}
+    workspace = await enable_workspace(root, handle, model)
     # A deliberate read is the only part of the file exposed to the model.
     chunk = await invoke(
         handle,
@@ -468,10 +525,15 @@ async def test_shared_files_across_gateway_restarts(tmp_path, transport_factory,
 
     with closing(_SteppingModel()) as model:
         async with reopen() as (handle, files, stranger):
-            source, pin = await accept_input(tmp_path, files, model, binary)
+            delivery = await accept_input(tmp_path, files, model, binary)
+            source, target, pin = delivery.source, delivery.target, delivery.pin
             await inaccessible(stranger, pin)
             assert not (await handle.workgraph_list()).items
-            grant, accepted = await delegate(handle, model, files, source, pin, binary, expires)
+            assert not (await handle.workgraph_orders_list()).orders
+            transfer = handoff(tmp_path, files, target, pin)
+            grant, accepted = await delegate(
+                handle, model, files, delivery, transfer, binary, expires
+            )
             order = accepted["order_id"]
             assert (await handle.workgraph_orders_get(order)).state == "accepted"
 
@@ -539,7 +601,15 @@ async def test_shared_files_across_gateway_restarts(tmp_path, transport_factory,
                         handle, model, "finance", "resume", "file_register_result", **request
                     )
                     assert replay == result
-                await finish(handle, model, accepted, result)
+                await finish(
+                    handle,
+                    model,
+                    accepted,
+                    result,
+                    "No preview available."
+                    if binary
+                    else "1,638,399 records scanned, 3 invalid amounts excluded.",
+                )
                 if not binary:
                     report = await invoke(
                         handle, model, "personal", "report", "file_stat", file=result["file"]
@@ -559,25 +629,24 @@ async def test_shared_files_across_gateway_restarts(tmp_path, transport_factory,
                     assert (await files.stat(pin)).derived == (output,)
                     assert (await files.stat(output)).sources == (pin,)
                 await inaccessible(stranger, output)
-                reply = FileReply(
-                    issuer_id=_PERSON,
-                    logical_key=order,
-                    sender_id="workspace",
-                    recipient=source.sender_id,
-                    conversation_id=source.conversation,
-                    thread_id=source.thread_id,
+                transfer = handoff(tmp_path, files, target, pin, order=order, output=output)
+                reply = await transfer.reply(
+                    target,
                     file=output,
+                    order_id=order,
                     caption="No preview available."
                     if binary
                     else "Totals, excluding three invalid amounts.",
                 )
+                assert reply.recipient == source.sender_id and reply.issuer_id == _PERSON
                 held = True
                 queued = await egress().send(reply)
                 assert queued.delivery_state == "queued"
                 assert not slack.admissions
 
             async with reopen() as (handle, files, stranger):
-                assert (await handle.workgraph_orders_get(order)).state == "closed"
+                orders = (await handle.workgraph_orders_list()).orders
+                assert [(row.id, row.state) for row in orders] == [(order, "closed")]
                 assert [item.id for item in (await handle.workgraph_list()).items] == [
                     accepted["item"]["item_id"]
                 ]
@@ -698,4 +767,239 @@ async def test_agent_loses_only_the_revoked_source_and_its_descendants(tmp_path,
             )
             assert json.loads(denied)["code"] == "not_found"
             assert await files.read_range(report, 0, 4) == b"pair"
+            await inaccessible(stranger, report)
+
+
+async def test_interrupted_channel_and_selected_utf8_ranges(tmp_path, transport_factory):
+    data = "ab€xuntouched_tail".encode()
+    source = AttachmentSource(
+        "slack",
+        "event-2",
+        "U1",
+        "D1",
+        "100.02",
+        "Read the prefix only.",
+        (
+            AttachmentPart("a", "text/plain", len(data), filename="short.txt"),
+            AttachmentPart("b", "application/octet-stream", 9, filename="declined.bin"),
+        ),
+    )
+    provenance = InboxSourceProvenance(
+        "channel", "slack", "svc:host", "workspace", "principal", "U1", source.partition, "policy"
+    )
+    target = IngressTarget.for_source(
+        source, provenance, part_id="a", agent_id="personal", account_id=_PERSON
+    )
+
+    def host():
+        return intake_host(tmp_path, files, target)[1]
+
+    async def interrupted():
+        yield data[:4]
+        raise ConnectionError("channel stream interrupted")
+
+    stream = FileStream("short.txt", "text/plain", len(data), interrupted())
+    with closing(_SteppingModel()) as model:
+        async with gateway(tmp_path, model, transport_factory, crash=False) as (
+            handle,
+            files,
+            stranger,
+        ):
+            intake = host()
+            intake.bind_channel(target)
+            pending = intake.attachments.admit(
+                source,
+                provenance,
+                policies={"a": PartPolicy(), "b": PartPolicy(allowed=False)},
+                reply_sender="workspace",
+                keep_caption=True,
+            )
+            assert pending.dispatch_id is None
+            with pytest.raises(ConnectionError, match="channel stream interrupted"):
+                await intake.channel(target, stream)
+            assert not (await files.list()).files and not model.requests
+
+        async with gateway(tmp_path, model, transport_factory, crash=False) as (
+            handle,
+            files,
+            stranger,
+        ):
+            intake = host()
+            receipt = await intake.channel(
+                target,
+                replace(stream, chunks=chunks(data)),
+                restart=True,
+            )
+            assert receipt.dispatch_id == target.key
+            assert receipt.parts[1].file is None and receipt.parts[1].disposition == "rejected"
+            assert receipt.notice and not model.requests
+            pin = FileRevision.from_dict(receipt.parts[0].file)
+            await inaccessible(stranger, pin)
+            transfer = handoff(tmp_path, files, target, pin)
+            member = await files.member("personal")
+            send, observed = files.send, []
+
+            async def lose_reply(*args, **kwargs):
+                observed.append(await send(*args, **kwargs))
+                raise ConnectionError("lost delivery receipt")
+
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(files, "send", lose_reply)
+                with pytest.raises(ConnectionError, match="lost delivery receipt"):
+                    await transfer.dispatch(
+                        target,
+                        member="personal",
+                        expected_member=member,
+                        rights=["read"],
+                        expires_at_ms=int(time.time() * 1000) + 300_000,
+                        policy_id="policy",
+                    )
+            assert len(observed) == 1
+            async with asyncio.timeout(30):
+                while not model.requests:
+                    await asyncio.sleep(0.05)
+            assert source.caption in model.requests[0] and pin.artifact_id in model.requests[0]
+            assert "declined.bin" not in model.requests[0]
+
+        # Only the host's durable intake is available. Rejoin the exact
+        # admitted interaction and grant, without minting new operations.
+        async with gateway(tmp_path, model, transport_factory, crash=False) as (
+            handle,
+            files,
+            stranger,
+        ):
+            intake = host()
+            recovered_target = intake.target_for_part(intake.attachments.get(target.key).parts[0])
+            recovered = await handoff(tmp_path, files, recovered_target, pin).recover(
+                recovered_target
+            )
+            assert recovered.message.interaction_id == observed[0].interaction_id
+            assert recovered.message.input_frame_id == observed[0].input_frame_id
+            assert await files.grants(pin) == (recovered.grant,)
+            read = {"file": pin.to_dict(), "encoding": "utf8", "length": 4}
+            first = await invoke(handle, model, "personal", "first", "file_read", offset=0, **read)
+            assert first["untrusted_data"] == "ab" and first["next_offset"] == 2
+            second = await invoke(
+                handle,
+                model,
+                "personal",
+                "second",
+                "file_read",
+                offset=first["next_offset"],
+                **read,
+            )
+            assert second["untrusted_data"] == "€x" and second["next_offset"] == 6
+            assert not second["eof"]
+            assert all("untouched_tail" not in request for request in model.requests)
+            assert not (await handle.workgraph_list()).items
+            assert not (await handle.workgraph_orders_list()).orders
+
+
+async def test_closed_order_result_still_requires_both_inputs(tmp_path, transport_factory):
+    """The return seat owns this result. Ownership cannot replace either source grant."""
+    with closing(_SteppingModel()) as model:
+        async with gateway(tmp_path, model, transport_factory, crash=False) as (
+            handle,
+            files,
+            stranger,
+        ):
+            caller = await files.member("personal")
+            expires = int(time.time() * 1000) + 600_000
+            pins = []
+            for value in (b"left", b"right"):
+                raw = await files.upload_stream(
+                    chunks(value),
+                    filename=value.decode() + ".dat",
+                    size_bytes=len(value),
+                    media_type="application/octet-stream",
+                    operation_id=str(uuid4()),
+                )
+                grant = await files.share(
+                    raw.file,
+                    caller,
+                    rights=["read", "derive", "reshare", "deliver"],
+                    expires_at_ms=expires,
+                    operation_id=str(uuid4()),
+                )
+                pins.append(raw.file)
+            accepted = await open_order(
+                handle,
+                model,
+                pins,
+                caller.to_dict(),
+                expires,
+                "Join in order",
+                result_required=True,
+            )
+            order = accepted["order_id"]
+            await enable_workspace(tmp_path, handle, model)
+            inputs = []
+            for index, pin in enumerate(pins):
+                path = await invoke(
+                    handle,
+                    model,
+                    "finance",
+                    f"check-{index}",
+                    "file_checkout",
+                    file=pin.to_dict(),
+                    work_order_id=order,
+                    operation_id=str(uuid4()),
+                )
+                inputs.append(Path(path["path"]).read_bytes())
+            assert inputs == [b"left", b"right"]
+            joined = Path(path["output_dir"]) / "joined.dat"
+            joined.write_bytes(b"".join(inputs))
+            result = await invoke(
+                handle,
+                model,
+                "finance",
+                "register",
+                "file_register_result",
+                file=pins[-1].to_dict(),
+                work_order_id=order,
+                operation_id=str(uuid4()),
+                filename=joined.name,
+                media_type="application/octet-stream",
+                checkout_id=path["checkout_id"],
+            )
+            await finish(handle, model, accepted, result, "Joined two inputs.")
+            report = FileRevision.from_dict(result["file"])
+            await inaccessible(stranger, report)
+            await inaccessible(files, report)
+
+        async with gateway(tmp_path, model, transport_factory, crash=False) as (
+            handle,
+            files,
+            stranger,
+        ):
+            assert (await handle.workgraph_orders_get(order)).state == "closed"
+            visible = await invoke(
+                handle, model, "personal", "report", "file_stat", file=result["file"]
+            )
+            assert visible["sources"] == [pin.to_dict() for pin in pins]
+            assert visible["sha256"] == hashlib.sha256(b"leftright").hexdigest()
+            assert visible["work_order_id"] == order
+            # The one-owner shortcut cannot silently release a multi-input report.
+            refused = await _the_member_calls(
+                handle,
+                model,
+                "personal",
+                "return",
+                "file_return_to_source",
+                {
+                    "file": result["file"],
+                    "operation_id": str(uuid4()),
+                    "expires_at_ms": expires - 60_000,
+                },
+            )
+            assert json.loads(refused)["code"] == "denied"
+            await inaccessible(files, report)
+            await files.revoke(pins[-1], grant.grant_id)
+            page = await invoke(handle, model, "personal", "remaining", "file_list")
+            assert [item["file"] for item in page["files"]] == [pins[0].to_dict()]
+            hidden = await _the_member_calls(
+                handle, model, "personal", "hidden", "file_stat", {"file": result["file"]}
+            )
+            assert json.loads(hidden)["code"] == "not_found"
+            assert not (await invoke(handle, model, "finance", "expired", "file_list"))["files"]
             await inaccessible(stranger, report)

@@ -27,6 +27,7 @@ async function start(dir: string) {
   writeFileSync(mob, [
     "[mob]", 'id = "files-typescript"', "[profiles.analyst]",
     'model = "claude-haiku-5-5"', 'runtime_mode = "turn_driven"', "external_addressable = true",
+    "[profiles.analyst.tools]", 'rust_bundles = ["shared_files"]',
   ].join("\n"));
   return Meta.builder()
     .gateway(gateway as string)

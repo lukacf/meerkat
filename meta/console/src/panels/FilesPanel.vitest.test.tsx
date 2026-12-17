@@ -158,16 +158,30 @@ describe("Files", () => {
     expect(sessionStorage.getItem(other)).toBe("other");
   });
 
-  it("never silently grants access after a refused handoff", async () => {
+  it.each([
+    [403, "denied", /gateway refused this handoff/],
+    [422, "unsupported", /recipient has file tools/],
+  ] as const)("never silently grants access after a refused handoff (%s)", async (status, code, words) => {
     await detail(true, "test");
-    routes.send = () => json({ code: "denied" }, 403);
+    routes.send = () => json({ code }, status);
     fireEvent.click(screen.getByText("Send to agent"));
     fireEvent.change(screen.getByLabelText("Recipient"), { target: { value: "team:finance" } });
     await waitFor(() => expect(screen.getByText("Send version 3")).toHaveProperty("disabled", false));
     fireEvent.click(screen.getByText("Send version 3"));
-    await screen.findByText(/gateway refused this handoff/);
+    await screen.findByText(words);
     expect(calls.some(c => c.route === "share")).toBe(false);
     expect(window.sessionStorage.length).toBe(0);
+  });
+
+  it("explains the separate permissions to return a result without expanding an agent’s grant", async () => {
+    routes.stat = () => json({ ...item, rights: ["read", "derive", "reshare", "deliver"] });
+    await detail();
+    fireEvent.click(screen.getByText("Share this version"));
+    fireEvent.click(screen.getByLabelText("Read"));
+    fireEvent.click(screen.getByLabelText("Derive"));
+    expect(screen.getByText(/also requires Reshare and Deliver externally/)).toBeTruthy();
+    expect(screen.getByLabelText("Reshare")).toHaveProperty("checked", false);
+    expect(screen.getByLabelText("Deliver externally")).toHaveProperty("checked", false);
   });
 
   it("looks up the actual member and issues only explicitly selected rights", async () => {

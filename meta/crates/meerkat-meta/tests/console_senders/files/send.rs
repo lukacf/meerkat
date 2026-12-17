@@ -45,7 +45,7 @@ async fn committed_pins(runtime: &UnifiedRuntime, target: &str, expected: &Value
 async fn required_files_are_queued_once_with_current_grants_and_never_as_content_bytes() {
     let state = state_dir();
     let mob = mob_id("file-message");
-    let mut runtime = boot_with_member(state.path(), &mob).await;
+    let mut runtime = boot_file_member(state.path(), &mob).await;
     runtime.set_access_controller(everyone_views_and_sends());
     let app = runtime.build_reference_app_router(decisions(true));
     let alice = person_bearer(ALICE);
@@ -133,7 +133,7 @@ async fn required_files_are_queued_once_with_current_grants_and_never_as_content
     let released = shutdown_runtime(&runtime, WAIT).await;
     drop((app, runtime));
     released.wait().await;
-    let mut runtime = boot(state.path(), &mob).await;
+    let mut runtime = boot_file_runtime(state.path(), &mob).await;
     runtime.set_access_controller(everyone_views_and_sends());
     let app = runtime.build_reference_app_router(decisions(true));
     let again = call(&app, &alice, "send", request.clone(), StatusCode::OK).await;
@@ -200,6 +200,7 @@ external_addressable = true
 runtime_mode = "turn_driven"
 [profiles.personal.tools]
 comms = true
+rust_bundles = ["shared_files"]
 "#,
         mob_id("identity-files")
     ))
@@ -263,6 +264,43 @@ comms = true
     committed_pins(&runtime, member, &expected).await;
     let replay = call(&app, &alice, "send", request, StatusCode::OK).await;
     assert_eq!(first["interaction_id"], replay["interaction_id"]);
+    let released = shutdown_runtime(&runtime, WAIT).await;
+    drop((app, runtime));
+    released.wait().await;
+    close_mob_state(state, WAIT).await;
+}
+
+/// A grant alone cannot make an agent able to act on a required file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_file_consumer_refuses_the_whole_handoff_before_dispatch() {
+    let state = state_dir();
+    let runtime = boot_with_member(state.path(), &mob_id("plain-agent")).await;
+    let app = runtime.build_reference_app_router(decisions(true));
+    let alice = person_bearer(ALICE);
+    let file = upload_private(&app, &alice).await["file"].clone();
+    let target = call(
+        &app,
+        &alice,
+        "member",
+        json!({"member":MEMBER}),
+        StatusCode::OK,
+    )
+    .await;
+    share_read(&app, &alice, &file, &target["principal"]).await;
+    let request = json!({
+        "member":MEMBER, "message":CAPTION,
+        "files":[file],"operation_id":uuid::Uuid::new_v4()
+    });
+    let refusal = call(
+        &app,
+        &alice,
+        "send",
+        request,
+        StatusCode::UNPROCESSABLE_ENTITY,
+    )
+    .await;
+    assert_eq!(refusal["code"], "unsupported");
+    assert!(user_inputs(&app, &alice).await.is_empty());
     let released = shutdown_runtime(&runtime, WAIT).await;
     drop((app, runtime));
     released.wait().await;

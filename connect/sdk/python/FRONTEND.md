@@ -661,3 +661,51 @@ authorized destination. If a finalization receipt was lost, call
   `await ingress.snapshot(target, source)` for a committed copy only when
   the host can enforce the applicable source restrictions. A resolver must
   return a `ProviderRead` for the approved revision or refuse the read.
+
+### Hand a file to an agent and answer in the original thread
+
+Use `frontend.file_handoff.FileHandoff` for an admitted event with a
+`dispatch_id`. Choose this dispatch path once for the event. It sends the
+caption and exact revisions through the authenticated Console route.
+The agent can use its enabled file tools on those revisions.
+
+In this example `files` is the signed-in sender’s Meta Files client.
+The host supplies `authorize_handoff(target, request)`. It must check
+the current account, channel mapping, member, policy, file and requested
+rights before returning that client. For a reply also verify the private
+audience, work result and permission to release it. Deny by raising
+`PermissionError`. Derive the target from the first accepted part. For
+multiple accepted files, pass the rest in source order as
+`additional_targets` under the same policy.
+
+```python
+from meerkat_toolkit.frontend.file_handoff import FileHandoff
+
+handoff = FileHandoff(ingress, authorize=authorize_handoff)
+target = ingress.target_for_part(accepted_part)
+member = await files.member(target.agent_id)
+delivery = await handoff.dispatch(
+    target, member=target.agent_id, expected_member=member,
+    policy_id=target.provenance.policy_digest,
+)
+```
+
+This uses existing access. To issue an explicitly approved grant, pass
+`rights=("read",)` and an absolute `expires_at_ms` to `dispatch`. Grants are
+independent of delivery and retain their own expiry and revocation rules.
+If the host loses the response, reconstruct the helper and call
+`await handoff.recover(target)`. The inbox preserves the destination,
+revisions, policy, deadline and operation IDs. A dispatch receipt confirms
+Console admission. WorkGraph separately tracks commitments and results.
+
+To return the original revision or a registered result derived from these
+inputs, use the original inbox and the same managed `FileEgress` outbox.
+
+```python
+reply = await handoff.reply(target, file=result_file, order_id=order_id, caption=caption)
+status = await file_egress.send(reply)
+```
+
+The sender installation, recipient, conversation and thread come from
+the admitted event. One reply key survives restart. FileEgress checks
+authority at delivery and preserves unknown outcomes for reconciliation.

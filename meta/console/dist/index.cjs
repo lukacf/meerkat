@@ -101706,6 +101706,7 @@ function MemberPicker({ api, agents, launchMob, label: label2, onChange }) {
   ] });
 }
 function ShareForm({ api, item, agents, launchMob, change }) {
+  const help = import_react116.default.useId();
   const [selected, select] = import_react116.default.useState();
   const [rights2, setRights] = import_react116.default.useState([]);
   const [expiry, setExpiry] = import_react116.default.useState("");
@@ -101721,7 +101722,7 @@ function ShareForm({ api, item, agents, launchMob, change }) {
     /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("summary", { children: "Share this version" }),
     /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("form", { onSubmit: share, children: [
       /* @__PURE__ */ (0, import_jsx_runtime142.jsx)(MemberPicker, { api, agents, launchMob, label: "Team member", onChange: select }),
-      /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("fieldset", { children: [
+      /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("fieldset", { "aria-describedby": help, children: [
         /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("legend", { children: "Permissions" }),
         item.rights.map((right) => /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("label", { children: [
           /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("input", { type: "checkbox", checked: rights2.includes(right), onChange: (event) => {
@@ -101729,6 +101730,11 @@ function ShareForm({ api, item, agents, launchMob, change }) {
           } }),
           rightNames[right]
         ] }, right))
+      ] }),
+      /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("div", { id: help, children: [
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("small", { children: "Read lets the agent open this version. Derive lets it create a result from a version it can read." }),
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("small", { children: "Reshare lets the agent grant access to others. Deliver externally allows delivery to authorized recipients." }),
+        /* @__PURE__ */ (0, import_jsx_runtime142.jsx)("small", { children: "Returning a result to the owner of its single source also requires Reshare and Deliver externally. Both permissions apply to this version too." })
       ] }),
       /* @__PURE__ */ (0, import_jsx_runtime142.jsxs)("label", { children: [
         "Expires at (local time)",
@@ -101858,8 +101864,8 @@ function SendToAgent({ item, api, scope, ...team }) {
       clearAttempt(operation2);
     } catch (error48) {
       if (controller.signal.aborted) return;
-      if (!pending && error48 instanceof FileFailure && [400, 403, 404, 409].includes(error48.httpStatus)) {
-        setNotice("The gateway refused this handoff. Check the recipient and their access to this version.");
+      if (!pending && error48 instanceof FileFailure && [400, 403, 404, 409, 422].includes(error48.httpStatus)) {
+        setNotice(error48.kind === "unsupported" ? "Handoff unavailable. Check that the recipient has file tools and the gateway supports durable sends." : "The gateway refused this handoff. Check the recipient and their access to this version.");
         clearAttempt(operation2);
       } else {
         setPending(operation2);
@@ -123663,7 +123669,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "81cbd7b227ce".trim() : "";
+  const named = true ? "41c8e8855e24".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page2) {

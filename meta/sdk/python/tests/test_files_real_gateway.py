@@ -46,6 +46,7 @@ id = "files-python"
 external_addressable = true
 runtime_mode = "turn_driven"
 [profiles.researcher.tools]
+rust_bundles = ["shared_files"]
 comms = true
 """)
     runtime = await (

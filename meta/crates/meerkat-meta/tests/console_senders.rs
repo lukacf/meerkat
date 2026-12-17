@@ -123,6 +123,10 @@ fn service_bearer() -> String {
 
 /// A persistent composition over `state`, as a gateway boots one.
 async fn boot(state: &Path, mob_id: &str) -> UnifiedRuntime {
+    boot_with_tools(state, mob_id, "").await
+}
+
+async fn boot_with_tools(state: &Path, mob_id: &str, tools: &str) -> UnifiedRuntime {
     UnifiedRuntimeBuilder::default()
         .definition(
             MobDefinition::from_toml(&format!(
@@ -135,6 +139,7 @@ external_addressable = true
 runtime_mode = "autonomous_host"
 [profiles.agent.tools]
 comms = true
+{tools}
 "#
             ))
             .expect("definition"),
@@ -149,7 +154,10 @@ comms = true
 
 /// A booted composition with the one member every row sends to.
 async fn boot_with_member(state: &Path, mob_id: &str) -> UnifiedRuntime {
-    let runtime = boot(state, mob_id).await;
+    spawn_member(boot(state, mob_id).await).await
+}
+
+async fn spawn_member(runtime: UnifiedRuntime) -> UnifiedRuntime {
     runtime
         .spawn(SpawnMemberSpec::from_wire(
             "agent".to_string(),

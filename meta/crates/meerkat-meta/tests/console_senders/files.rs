@@ -6,6 +6,14 @@ mod send;
 use super::*;
 use sha2::{Digest, Sha256};
 
+async fn boot_file_runtime(state: &Path, mob_id: &str) -> UnifiedRuntime {
+    boot_with_tools(state, mob_id, r#"rust_bundles = ["shared_files"]"#).await
+}
+
+async fn boot_file_member(state: &Path, mob_id: &str) -> UnifiedRuntime {
+    spawn_member(boot_file_runtime(state, mob_id).await).await
+}
+
 fn post_file(route: &str, bearer: &str) -> axum::http::request::Builder {
     Request::builder()
         .method("POST")
@@ -176,6 +184,25 @@ async fn login_scope_body_limits_and_read_only() {
     );
     let upload = call(&app, &alice, "begin", begin(1), StatusCode::OK).await;
     chunk(&read_only, &alice, &upload, vec![0], StatusCode::FORBIDDEN).await;
+    chunk(&app, &alice, &upload, vec![1], StatusCode::OK).await;
+    let attempt = |u: &Value| json!({"upload_id":u["upload_id"],"attempt":u["attempt"]});
+    let retry = call(&app, &alice, "restart", attempt(&upload), StatusCode::OK).await;
+    assert_eq!(retry["offset"], 0);
+    assert_ne!(retry["attempt"], upload["attempt"]);
+    chunk(&app, &alice, &upload, vec![0], StatusCode::CONFLICT).await;
+    call(&app, &alice, "cancel", attempt(&retry), StatusCode::OK).await;
+    let status = call(
+        &app,
+        &alice,
+        "status",
+        json!({"upload_id":upload["upload_id"]}),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(status["status"], "cancelled");
+    let usage = call(&app, &alice, "usage", json!({}), StatusCode::OK).await;
+    assert_eq!(usage["pending_bytes"], 0);
+    assert_eq!(usage["logical_bytes"], 0);
     let released = shutdown_runtime(&runtime, WAIT).await;
     drop((app, open, read_only, runtime));
     released.wait().await;

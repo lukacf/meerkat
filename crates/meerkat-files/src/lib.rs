@@ -79,5 +79,6 @@ impl FileService {
 }
 
 mod results;
+pub use results::{PendingResult, VerifiedResult};
 
 pub use service::operation;

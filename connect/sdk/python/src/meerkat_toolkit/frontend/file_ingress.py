@@ -190,6 +190,11 @@ class FileIngress:
             """)
 
     @property
+    def inbox(self) -> SQLiteChannelInbox:
+        """The channel owner that also freezes the runtime dispatch input."""
+        return self._inbox
+
+    @property
     def attachments(self) -> AttachmentIngress:
         return self._inbox.attachments
 

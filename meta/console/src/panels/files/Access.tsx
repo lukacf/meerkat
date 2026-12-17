@@ -66,6 +66,7 @@ export function MemberPicker({ api, agents, launchMob, label, onChange }: Team &
 }
 
 function ShareForm({ api, item, agents, launchMob, change }: Team & { api: Api; item: FileVersion; change: Change }) {
+  const help = React.useId();
   const [selected, select] = React.useState<Recipient>();
   const [rights, setRights] = React.useState<FileGrant["rights"]>([]);
   const [expiry, setExpiry] = React.useState("");
@@ -83,7 +84,7 @@ function ShareForm({ api, item, agents, launchMob, change }: Team & { api: Api; 
       <summary>Share this version</summary>
       <form onSubmit={share}>
         <MemberPicker api={api} agents={agents} launchMob={launchMob} label="Team member" onChange={select} />
-        <fieldset>
+        <fieldset aria-describedby={help}>
           <legend>Permissions</legend>
           {item.rights.map(right => (
             <label key={right}>
@@ -94,6 +95,11 @@ function ShareForm({ api, item, agents, launchMob, change }: Team & { api: Api; 
             </label>
           ))}
         </fieldset>
+        <div id={help}>
+          <small>Read lets the agent open this version. Derive lets it create a result from a version it can read.</small>
+          <small>Reshare lets the agent grant access to others. Deliver externally allows delivery to authorized recipients.</small>
+          <small>Returning a result to the owner of its single source also requires Reshare and Deliver externally. Both permissions apply to this version too.</small>
+        </div>
         <label>Expires at (local time)
           <input type="datetime-local" required value={expiry} onChange={event => setExpiry(event.target.value)} />
         </label>

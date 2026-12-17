@@ -549,28 +549,11 @@ fn frozen_result_finishes_after_restart_without_reading_a_new_body() {
     let service = open(&dir);
     let owner = principal("owner");
     let req = request(&source(&service, &owner));
-    let registrar = Registration {
-        service: &service,
-        actor: &owner,
-        work: None,
-        request: &req,
-    };
-    let intent = registrar.intent().unwrap();
-    let upload = service
-        .store
-        .begin(&owner, &intent, now_ms().unwrap())
-        .unwrap();
-    let upload = registrar.transfer(upload, OUTPUT).unwrap();
-    service
-        .store
-        .verify_result_bytes(
-            &owner,
-            &upload,
-            req.size_bytes,
-            &req.sha256,
-            now_ms().unwrap(),
-        )
-        .unwrap();
+    let mut pending = service.begin_result(&owner, None, req.clone()).unwrap();
+    for chunk in OUTPUT.chunks(5) {
+        pending = service.append_result(&owner, None, pending, chunk).unwrap();
+    }
+    drop(service.verify_pending_result(pending).unwrap());
     drop(service);
     let service = open(&dir);
     let FileReply::Version(result) = service
@@ -677,4 +660,147 @@ fn a_restarted_attempt_fences_stale_reader_feedback() {
         unreachable!()
     };
     assert_eq!(read(&service, &owner, &replay.file), OUTPUT);
+}
+
+#[test]
+fn segmented_registration_requires_fresh_lease_and_exact_order_at_each_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = open(&dir);
+    let owner = principal("owner");
+    let actor = principal("worker");
+    let input = source(&service, &owner);
+    let order = work(&owner, &actor, &input);
+    let expired = FileWork {
+        holder_lease_expires_at_ms: Some(1),
+        ..order
+    };
+    let renewed = FileWork {
+        holder_lease_expires_at_ms: Some(now_ms().unwrap() + 45_000),
+        ..order
+    };
+    let req = request(&input);
+    let begin = || {
+        service
+            .begin_result(&actor, Some(&order), req.clone())
+            .unwrap()
+    };
+    let pending = begin();
+    assert!(pending.needs_stream());
+    assert!(matches!(
+        service.append_result(&actor, Some(&expired), pending, &OUTPUT[..5]),
+        Err(FileError::Denied)
+    ));
+    assert!(matches!(
+        service.append_result(&owner, None, begin(), &OUTPUT[..5]),
+        Err(FileError::Denied)
+    ));
+    let mut pending = begin();
+    for chunk in OUTPUT.chunks(5) {
+        pending = service
+            .append_result(&actor, Some(&renewed), pending, chunk)
+            .unwrap();
+    }
+    assert_eq!(pending.offset(), req.size_bytes);
+    let proof = service.verify_pending_result(pending).unwrap();
+    assert_eq!(
+        service
+            .publish_result(&actor, Some(&expired), proof)
+            .unwrap_err(),
+        FileError::Denied
+    );
+    let frozen = || {
+        let current = begin();
+        assert!(!current.needs_stream());
+        service.verify_pending_result(current).unwrap()
+    };
+    let different = FileWork {
+        order_id: "order_b",
+        ..renewed
+    };
+    assert_eq!(
+        service
+            .publish_result(&actor, Some(&different), frozen())
+            .unwrap_err(),
+        FileError::Denied
+    );
+    assert_eq!(
+        service.publish_result(&owner, None, frozen()).unwrap_err(),
+        FileError::Denied
+    );
+    assert!(
+        service
+            .stat(&owner, &input)
+            .unwrap()
+            .derived
+            .unwrap()
+            .is_empty()
+    );
+    let FileReply::WorkResult { file, .. } = service
+        .publish_result(&actor, Some(&renewed), frozen())
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    let FileReply::WorkResult { file: again, .. } = service
+        .publish_result(&actor, Some(&renewed), frozen())
+        .unwrap()
+    else {
+        unreachable!()
+    };
+    assert_eq!(again, file);
+    assert_eq!(read(&service, &owner, &file), OUTPUT);
+}
+
+#[test]
+fn revoking_scoped_access_stops_both_staging_and_publication_of_verified_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = open(&dir);
+    let owner = principal("owner");
+    let actor = principal("worker");
+    let input = source(&service, &owner);
+    let order = work(&owner, &actor, &input);
+    let grant = service.share_for_work(&input, &order).unwrap();
+    let begin = || {
+        service
+            .begin_result(&actor, Some(&order), request(&input))
+            .unwrap()
+    };
+    let append = |p, chunk: &[u8]| {
+        service
+            .append_result(&actor, Some(&order), p, chunk)
+            .unwrap()
+    };
+    let partial = append(begin(), &OUTPUT[..5]);
+    let mut complete = begin();
+    for chunk in OUTPUT.chunks(5) {
+        complete = append(complete, chunk);
+    }
+    let verified = service.verify_pending_result(complete).unwrap();
+    service
+        .command(
+            &owner,
+            FileCommand::Revoke {
+                file: input.clone(),
+                grant_id: grant.grant_id,
+            },
+        )
+        .unwrap();
+    assert!(
+        service
+            .append_result(&actor, Some(&order), partial, &OUTPUT[5..10])
+            .is_err()
+    );
+    assert!(
+        service
+            .publish_result(&actor, Some(&order), verified)
+            .is_err()
+    );
+    assert!(
+        service
+            .stat(&owner, &input)
+            .unwrap()
+            .derived
+            .unwrap()
+            .is_empty()
+    );
 }

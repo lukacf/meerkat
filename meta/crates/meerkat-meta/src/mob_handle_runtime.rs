@@ -9913,6 +9913,7 @@ impl MobBootstrapSpec {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = default_llm_client.clone();
         }
         LaunchMobComposition {
+            file_tools: None,
             judged_default_mob: JudgedDefaultMobDefinition::default(),
             session_service: self.session_service.clone(),
             runtime_adapter: self.runtime_adapter.clone(),
@@ -10151,7 +10152,17 @@ impl MobBootstrapSpec {
         // After the socket place's layer, which the composition's session
         // service carries, and before the mob set: the set is given the
         // composition whole.
-        self.launch_composition = Some(Arc::new(self.launch_mob_composition()));
+        let mut composition = self.launch_mob_composition();
+        // A host registration of this name keeps its dispatcher. Only the
+        // launch mob gets the built-in bundle, over its own durable storage.
+        if self.file_host_layout().is_some()
+            && !self.tool_bundles.contains_key(crate::file_tools::BUNDLE)
+        {
+            composition.file_tools = Some(Arc::new(crate::file_tools::FileTools::new(
+                self.definition.id.clone(),
+            )?));
+        }
+        self.launch_composition = Some(Arc::new(composition));
         if self.declared_store.is_some() && self.agent_mob_tools_install.is_none() {
             self.hold_mob_set_of_its_own()?;
         } else {
@@ -13060,6 +13071,8 @@ pub struct MobRuntime {
 #[derive(Clone)]
 struct MobRuntimeMobPart {
     handle: MobHandle,
+    /// The launch mob's revision-pinned files. Never inherited by another mob.
+    file_host: Option<Arc<crate::file_host::FileHost>>,
     baseline_member_specs: Arc<tokio::sync::RwLock<Vec<SpawnMemberSpec>>>,
     /// This mob's identity plane: the mob's one late-bound identity runtime
     /// slot. A mob built with agent mob tools shares the slot those tools
@@ -13696,6 +13709,7 @@ pub(crate) trait HostMobEntryWiring: Send + Sync {
 /// this value itself: the set never exists without the launch's
 /// composition, so no build of a mob of the host waits for it.
 pub(crate) struct LaunchMobComposition {
+    file_tools: Option<Arc<crate::file_tools::FileTools>>,
     /// What the launch judged of its default mob's store, written once by
     /// [`MobRuntime::prepare`] before it asks the mob set to serve that mob.
     judged_default_mob: JudgedDefaultMobDefinition,
@@ -13914,6 +13928,15 @@ impl LaunchMobComposition {
         }
         for (name, dispatcher) in &self.tool_bundles {
             builder = builder.register_tool_bundle(name.clone(), Arc::clone(dispatcher));
+        }
+        if let Some(tools) = &self.file_tools
+            && tools.mob_id() == mob_id
+        {
+            builder = builder.register_tool_bundle_with_account(
+                crate::file_tools::BUNDLE,
+                meerkat_core::OperationAccount::DeclaredNone,
+                tools.clone(),
+            );
         }
         #[cfg(feature = "extension-state")]
         if let Some(callback) = &self.before_activation {
@@ -14376,6 +14399,7 @@ impl MobRuntime {
         auto_mark_declared_resume_overrides(&mut spec.definition);
         let ephemeral_dir = spec._ephemeral_dir.clone();
         let hosted_mob_state = spec.hosted_mob_state();
+        let file_host_layout = spec.file_host_layout().cloned();
         let state_dir_claims = std::mem::take(&mut spec.state_dir_claims);
         let child_mob_root_claim = spec.child_mob_root_claim.clone();
         let session_service = spec.session_service.clone();
@@ -15013,8 +15037,14 @@ impl MobRuntime {
             handle.mob_id().clone(),
             identity_runtime_slot.unwrap_or_default(),
         );
+        let file_host = crate::file_host::FileHost::bind(
+            file_host_layout.as_ref(),
+            &handle,
+            spec.workgraph_service.as_ref(),
+        );
         let runtime = Self {
             mob: MobRuntimeMobPart {
+                file_host,
                 handle,
                 baseline_member_specs: Arc::new(tokio::sync::RwLock::new(Vec::new())),
                 identity_plane,
@@ -15072,6 +15102,10 @@ impl MobRuntime {
                 mob_memory_release: spec.mob_memory_release,
             },
         };
+        crate::peer_files::install(&runtime);
+        if let Some(tools) = &composition.file_tools {
+            tools.bind(&runtime);
+        }
         // Agent schedule tools attached over an injected schedule store
         // judge their targets with this runtime's mobs and with who its
         // members are private to. A wrapper built from a bootstrap spec is
@@ -15113,6 +15147,7 @@ impl MobRuntime {
         let identity_plane = MobIdentityPlane::detached(handle.mob_id().clone());
         Self {
             mob: MobRuntimeMobPart {
+                file_host: None,
                 handle,
                 baseline_member_specs: Arc::new(tokio::sync::RwLock::new(Vec::new())),
                 identity_plane,
@@ -15900,6 +15935,7 @@ impl MobRuntime {
         }
         Self {
             mob: MobRuntimeMobPart {
+                file_host: None,
                 identity_plane: MobIdentityPlane::detached(handle.mob_id().clone()),
                 handle,
                 baseline_member_specs: Arc::new(tokio::sync::RwLock::new(Vec::new())),
@@ -15937,6 +15973,11 @@ impl MobRuntime {
             Some(state) => state.quarantined_mobs().await,
             None => Ok(Vec::new()),
         }
+    }
+
+    /// Only a launch with its own durable layout carries a file service.
+    pub(crate) fn file_host(&self) -> Option<&Arc<crate::file_host::FileHost>> {
+        self.mob.file_host.as_ref()
     }
 
     /// The realm-scoped WorkGraph service the runtime was bootstrapped with.

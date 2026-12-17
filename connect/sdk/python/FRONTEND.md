@@ -567,3 +567,171 @@ receipts for all failed parts, can create the next occurrence.
 This extraction is implemented and locally tested. It does not establish live
 provider delivery, publication, installation, native C1 availability or completion
 of the Toolkit's full end-state requirements.
+
+## Attachment intake and notices
+
+A host can explain a refused attachment even if no agent runs. Use the
+`attachments` operations on the existing `SQLiteChannelInbox`. Do this after
+provider verification and sender admission, before committing the source
+cursor. Keep the ordinary text and legacy image paths for messages without
+file intake.
+
+For Telegram use `telegram_adapter.attachment_source(event)` after
+`normalize_update`. For Slack use `slack.attachment_source(event)` on a verified
+media event. Slack media remains unsupported as ordinary text. Edits, bot
+messages and unsupported routes do not become eligible through this API.
+Bind the host's `InboxSourceProvenance` to the verified sender, provider
+account, channel and exact `source.partition`. The host decides which sender
+can reply, how captions are handled, and whether the work requires every part.
+
+The example uses a host-supplied policy for each part. With a private upload
+service, pass its existing signed-in destination as `PartPolicy.upload_url`.
+Only set `smaller_allowed` or `text_allowed` when those alternatives are
+really available. Otherwise the notice includes the observed reason and any
+known limit, without promising another route.
+
+```python
+from meerkat_toolkit.frontend.attachments import PartPolicy
+
+policies = {
+    part.part_id: PartPolicy(
+        allowed=host.permits_file(part),
+        transport_limit=host.channel_download_limit,
+        text_allowed=host.accepts_text_summaries,
+    )
+    for part in source.parts
+}
+receipt = inbox.attachments.admit(
+    source, provenance, policies=policies,
+    reply_sender=host.authorized_reply_sender,  # None records a refused route
+    keep_caption=host.permits_caption,
+    require_all=host.requires_exact_set,
+)
+if receipt.notice is not None:
+    status = await inbox.attachments.deliver_notice(receipt.key, egress)
+```
+
+A pending fetch or authenticated upload delays publication. A committed
+revision makes a part available to authorized readers.
+Independent accepted siblings survive rejection or failure of another part.
+An exact set stays undispatched if any part is missing. Only an accepted
+inbox row enters ordinary dispatch. The host checks current file permissions
+before using a reference. No attachment ID grants access.
+
+After each transition, hand any notice to the same durable `ProactiveEgress`
+owner with enforced authorization and support for the exact thread.
+The authorization callback must recheck the audience and any upload offer
+at each attempt. A terminal denial uses `EgressAuthorizationRefusal`.
+`receipt.notice_refused` identifies an absent reply route. With a route,
+`status.delivery_state` reports the provider outcome independently of
+attachment acceptance. On restart, inspect `inbox.attachments.outstanding()`
+for pending transfers and unsubmitted notices. Recover submitted deliveries
+through egress. Retain the original provider account and host binding across
+replay. Do not resend a notice whose outcome is unknown.
+
+### Channel downloads, private uploads and provider sources
+
+Compose `frontend.file_ingress.FileIngress(inbox, authorize=...)` with the
+matching Meta Files SDK. The host callback checks current target, sender,
+account, audience and source permissions. It returns the authenticated
+`FileClient` or raises `PermissionError`. Create each `IngressTarget.for_source`
+from the verified source, provenance and host-selected part, agent and
+account IDs. For ordinary downloads call `ingress.bind_channel(target)`
+before acknowledging the input. For private upload use the offer below.
+After a restart, `ingress.target_for_part(part)` recovers the original
+authorized destination. If a finalization receipt was lost, call
+`await ingress.recover(target)` before requesting more bytes.
+
+- For Telegram call `await telegram_adapter.ingest_attachment(ingress, target,
+  event, transport, max_bytes=limit)`. On recovery pass `None` for the event
+  to use the retained pending file ID. The transport streams bounded blocks.
+  Other adapters supply a `FileStream` to `await ingress.channel(target, stream)`.
+- If a download exceeds the channel cap, an authorized host can issue
+  `ingress.offer(target, expires_at_ms=deadline, upload_url=build_url)` before
+  admission and pass `offer.url` to the part policy. For a limit first observed
+  during a Telegram download, pass the same deadline and URL builder to
+  `ingest_attachment`. The URL must lead to an authenticated host endpoint.
+  Resolve `ingress.target_for_session(session_id, account_id=..., sender_id=...)`
+  there from the signed-in caller. Then call `await ingress.upload(target,
+  session_id, stream)`. Use `restart=True` only to abandon a known partial
+  transfer. Call `await ingress.cancel(target, session_id)` on cancellation
+  and `await ingress.expire_pending()` during the host deadline sweep.
+- With an authorized provider resolver, use `await ingress.open_live(target,
+  source)` to recheck a pinned provider revision at each open. Use
+  `await ingress.snapshot(target, source)` for a committed copy only when
+  the host can enforce the applicable source restrictions. A resolver must
+  return a `ProviderRead` for the approved revision or refuse the read.
+
+### Hand a file to an agent and answer in the original thread
+
+Use `frontend.file_handoff.FileHandoff` for an admitted event with a
+`dispatch_id`. Choose this dispatch path once for the event. It sends the
+caption and exact revisions through the authenticated Console route.
+The agent can use its enabled file tools on those revisions.
+
+In this example `files` is the signed-in sender’s Meta Files client.
+The host supplies `authorize_handoff(target, request)`. It must check
+the current account, channel mapping, member, policy, file and requested
+rights before returning that client. For a reply also verify the private
+audience, work result and permission to release it. Deny by raising
+`PermissionError`. Derive the target from the first accepted part. For
+multiple accepted files, pass the rest in source order as
+`additional_targets` under the same policy.
+
+```python
+from meerkat_toolkit.frontend.file_handoff import FileHandoff
+
+handoff = FileHandoff(ingress, authorize=authorize_handoff)
+target = ingress.target_for_part(accepted_part)
+member = await files.member(target.agent_id)
+delivery = await handoff.dispatch(
+    target, member=target.agent_id, expected_member=member,
+    policy_id=target.provenance.policy_digest,
+)
+```
+
+This uses existing access. To issue an explicitly approved grant, pass
+`rights=("read",)` and an absolute `expires_at_ms` to `dispatch`. Grants are
+independent of delivery and retain their own expiry and revocation rules.
+If the host loses the response, reconstruct the helper and call
+`await handoff.recover(target)`. The inbox preserves the destination,
+revisions, policy, deadline and operation IDs. A dispatch receipt confirms
+Console admission. WorkGraph separately tracks commitments and results.
+
+To return the original revision or a registered result derived from these
+inputs, use the original inbox and the same managed `FileEgress` outbox.
+
+```python
+reply = await handoff.reply(target, file=result_file, order_id=order_id, caption=caption)
+status = await file_egress.send(reply)
+```
+
+For a direct result without a work order, omit `order_id`. The intended
+agent must own the result and its only source must be the exact single
+input revision. The sender needs current read and delivery rights.
+
+The sender installation, recipient, conversation and thread come from
+the admitted event. One reply key survives restart. FileEgress checks
+authority at delivery and preserves unknown outcomes for reconciliation.
+
+### Testing the file adapters
+
+From the root of a standalone Connect checkout, install its Telegram and
+Slack extras and the Python test dependencies in a test environment.
+
+```sh
+python -m pip install './sdk/python[telegram,slack]' pytest pytest-asyncio
+PYTHONPATH=sdk/python/src python -m pytest -q -rs \
+  sdk/python/tests/test_channel_attachments.py \
+  sdk/python/tests/test_file_ingress.py \
+  sdk/python/tests/test_file_handoff.py \
+  sdk/python/tests/test_file_egress.py
+```
+
+Install a matching Meta SDK with `meerkat_meta.files` to exercise the
+SDK integrations. A standalone run without it skips only those cases,
+including the Telegram transfer tests. A broken installed Files module
+fails collection. In the monorepo, run the same command from `connect/`.
+The tests require the sibling Meta SDK sources and exercise them directly.
+For the live gateway test, follow the invocation in
+`sdk/python/tests/test_files_joint_gateway.py` from the monorepo root.

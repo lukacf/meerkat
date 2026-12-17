@@ -106,6 +106,8 @@ impl Default for CommsConfig {
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum SendError {
+    #[error(transparent)]
+    PeerFile(#[from] meerkat_core::comms::PeerFileRefusal),
     /// The destination [`PeerId`] does not resolve to any trusted-peer
     /// entry. Carries the typed [`PeerId`] so callers can distinguish it
     /// from a display-name mismatch.
@@ -601,6 +603,13 @@ impl Router {
     /// router: the store a send tool reads what a message attaches from.
     pub(crate) fn set_attachment_blob_store(&self, blob_store: Arc<dyn meerkat_core::BlobStore>) {
         *self.attachment_blob_store.write() = Some(blob_store);
+    }
+
+    pub(crate) fn set_peer_file_access(
+        &self,
+        access: Arc<dyn meerkat_core::comms::PeerFileAccess>,
+    ) {
+        self.inbox_sender().set_peer_file_access(access);
     }
 
     /// The blob store a send tool reads what a message attaches from, when
@@ -1104,8 +1113,7 @@ impl Router {
         peer: &TrustEntry,
         envelope: Envelope,
         dest: PeerId,
-        governed_origin: Option<meerkat_core::GovernedSendOrigin>,
-        marks: meerkat_core::comms::PeerMessageMarks,
+        beside: BesideEnvelope,
     ) -> Result<SendOutcome, SendError> {
         let registry = InprocRegistry::global();
         let envelope_id = envelope.id;
@@ -1129,10 +1137,7 @@ impl Router {
                     envelope.kind,
                     self.require_peer_auth,
                     park_bound,
-                    BesideEnvelope {
-                        governed_origin,
-                        marks: marks.clone(),
-                    },
+                    beside,
                 )
                 .await
                 .map_err(|err| map_inproc_send_error(err, dest, envelope_id))?,
@@ -1144,15 +1149,13 @@ impl Router {
                     envelope.kind,
                     self.require_peer_auth,
                     park_bound,
-                    BesideEnvelope {
-                        governed_origin,
-                        marks: marks.clone(),
-                    },
+                    beside,
                 )
                 .await
                 .map_err(|err| map_inproc_send_error(err, dest, envelope_id))?,
         };
         let resolved = match delivery.outcome {
+            crate::inproc::InprocDeliveryOutcome::FileRefused(reason) => return Err(reason.into()),
             crate::inproc::InprocDeliveryOutcome::Resolved(outcome) => outcome,
             // Admitted, never drained inside the bound. Not a success: the
             // receiver may still commit it, so the caller gets the ambiguous
@@ -1360,6 +1363,41 @@ impl Router {
                 (PeerAddr::parse(&endpoint.address)?, endpoint.pubkey)
             }
         };
+        // All marked sends (including native API calls) cross this point.
+        // An older socket receiver can acknowledge text while silently
+        // ignoring marks. Require a live local file host and the in-process
+        // queue until the wire has an explicit pre-dispatch capability.
+        let file_host = if let Some(files) = &extras.marks.files {
+            use meerkat_core::comms::{PeerFileRefusal, check_peer_files, resolve_peer_file};
+            use meerkat_core::types::HandlingMode;
+            check_peer_files(files, extras.marks.attachments.as_ref().map_or(0, Vec::len))?;
+            if !matches!(
+                kind,
+                MessageKind::Message {
+                    handling_mode: Some(HandlingMode::Queue),
+                    ..
+                } | MessageKind::IncarnationFencedMessage {
+                    handling_mode: Some(HandlingMode::Queue),
+                    ..
+                }
+            ) {
+                return Err(PeerFileRefusal::Invalid.into());
+            }
+            if !matches!(addr, PeerAddr::Inproc(_)) || to_pubkey.to_peer_id() != dest {
+                return Err(PeerFileRefusal::Unsupported.into());
+            }
+            let host = self
+                .inbox_sender()
+                .peer_file_access()
+                .ok_or(PeerFileRefusal::Unsupported)?;
+            let sender = self.keypair.public_key().to_peer_id();
+            for file in files {
+                resolve_peer_file(host.as_ref(), &sender, &dest, file).await?;
+            }
+            Some(Arc::downgrade(&host))
+        } else {
+            None
+        };
         let used_declared_endpoint = match &dest_entry {
             ResolvedDest::Declared(endpoint) => Some(endpoint.clone()),
             ResolvedDest::Trusted(_) => None,
@@ -1482,8 +1520,11 @@ impl Router {
                             peer,
                             envelope,
                             dest,
-                            governed_origin,
-                            extras.marks.clone(),
+                            BesideEnvelope {
+                                governed_origin,
+                                marks: extras.marks.clone(),
+                                file_host,
+                            },
                         )
                         .await
                     }
@@ -1527,8 +1568,11 @@ impl Router {
                             peer,
                             envelope,
                             dest,
-                            governed_origin,
-                            extras.marks.clone(),
+                            BesideEnvelope {
+                                governed_origin,
+                                marks: extras.marks.clone(),
+                                file_host,
+                            },
                         )
                         .await
                     }

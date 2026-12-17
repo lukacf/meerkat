@@ -568,3 +568,85 @@ async fn a_blob_this_host_does_not_hold_and_one_it_cannot_read_are_shown_and_log
         assert_eq!(logged, first_logged, "logged alike: {case}");
     }
 }
+
+#[tokio::test]
+async fn the_drain_rechecks_current_rights_and_shows_only_receiver_metadata() {
+    use meerkat_core::artifact::{FileRevision, FileRight};
+    use meerkat_core::comms::{PeerFileAccess, PeerFileMetadata, PeerFileRefusal, PeerId};
+
+    struct Host {
+        revoked: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl PeerFileAccess for Host {
+        async fn stat(
+            &self,
+            peer: &PeerId,
+            file: &FileRevision,
+        ) -> Result<PeerFileMetadata, PeerFileRefusal> {
+            let recipient = *peer == PeerId(uuid::Uuid::from_u128(77));
+            if self.revoked && recipient || file.revision.get() != 4 {
+                return Err(PeerFileRefusal::NotReadable);
+            }
+            Ok(PeerFileMetadata {
+                filename: "private.csv".into(),
+                media_type: "text/csv".into(),
+                size_bytes: 100 << 20,
+                rights: if recipient {
+                    vec![FileRight::Read]
+                } else {
+                    vec![FileRight::Read, FileRight::Reshare]
+                },
+            })
+        }
+    }
+
+    let pin: FileRevision = serde_json::from_value(serde_json::json!({
+        "realm": "team", "artifact_id": "report", "revision": 4
+    }))
+    .unwrap();
+    let marks = PeerMessageMarks::default().with_files(vec![pin.clone()]);
+    let machine = Arc::new(
+        MeerkatMachine::persistent_without_blobs(Arc::new(
+            crate::store::InMemoryRuntimeStore::new(),
+        ))
+        .unwrap(),
+    );
+    for (revoked, auth, shown) in [
+        (false, PeerIngressSenderAuthentication::InProcess, true),
+        (true, PeerIngressSenderAuthentication::InProcess, false),
+        (
+            false,
+            PeerIngressSenderAuthentication::SignatureVerified,
+            false,
+        ),
+    ] {
+        let host: Arc<dyn PeerFileAccess> = Arc::new(Host { revoked });
+        machine.set_peer_file_access(Arc::downgrade(&host));
+        let session = SessionId::new();
+        machine.register_session(session.clone()).await.unwrap();
+        let id = accept_one_marked_message(&machine, &session, auth, marks.clone()).await;
+        let accepted = row(&machine, &session, &id).await;
+        let lines = shown_before_the_message(&accepted);
+        if shown {
+            assert_eq!(lines.len(), 1);
+            let projection: serde_json::Value = serde_json::from_str(
+                lines[0]
+                    .strip_prefix("Peer file (untrusted labels): ")
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                projection,
+                serde_json::json!({
+                    "file":pin, "metadata": {
+                        "filename":"private.csv", "media_type":"text/csv", "size_bytes":104857600, "rights":["read"]
+                    }
+                })
+            );
+        } else {
+            assert_eq!(lines, ["[required peer file unavailable]"]);
+        }
+    }
+}

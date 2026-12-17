@@ -48,6 +48,7 @@ _WAKE_CONTACT_KEYS = (
 from .agent_builder import CallbackDispatcher, SessionAgentBuilder
 from .config.event_log import RETENTION_KEYS as _EVENT_LOG_RETENTION_KEYS
 from .decisions import DecisionAttestation, DecisionPresentation, _refuse_inside_tool_callback
+from .files import FileClient
 from .errors import (
     CAPABILITY_UNAVAILABLE_CODE,
     CompletionCursorUnavailableError,
@@ -302,6 +303,7 @@ from .types import (
 
 from .work_orders import (
     WorkOrderExchange,
+    WorkOrderFileResult,
     WorkOrderFollowedPair,
     WorkOrderOffer,
     WorkOrderOutcome,
@@ -2250,6 +2252,13 @@ class MetaRuntime:
     @property
     def rust_http_base_url(self) -> str | None:
         return self._rust_http_base
+
+    def files(self, *, bearer_token: str, timeout: float = 180.0) -> FileClient:
+        """File transfers on the launch mob using an explicit Console bearer."""
+        base = self.rust_http_base_url
+        if not base:
+            raise NotConnectedError("file transfers require the gateway HTTP base URL")
+        return FileClient(base, bearer_token=bearer_token, timeout=timeout)
 
     @property
     def rust_http_public_base_url(self) -> str | None:
@@ -4727,6 +4736,9 @@ class _MobView(MetaRuntime):
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError(f"a mob view holds no state (tried to set {name!r})")
 
+    def files(self, *, bearer_token: str, timeout: float = 180.0) -> FileClient:
+        raise CapabilityUnavailableError("file transfers require the launch mob")
+
     async def _addressed(self, method: str, params: dict[str, Any] | None) -> dict[str, Any]:
         """``params`` naming this view's mob, unless they name one already."""
         await self._viewed._require_feature(
@@ -6912,6 +6924,7 @@ class MobHandle:
         evidence: Sequence[str | Mapping[str, Any]] | None = None,
         reason: str | Mapping[str, Any] | None = None,
         result: str | None = None,
+        file_result: WorkOrderFileResult | None = None,
         extra: Mapping[str, Any] | None = None,
     ) -> WorkOrderOutcome:
         """Close an accepted order the host holds, exactly once under
@@ -6927,8 +6940,9 @@ class MobHandle:
         the other party, read as the closure's ``result``: Core takes it
         only with the outcome ``completed``, and answers invalid input
         otherwise; it is sent only when given, and one that is empty is
-        refused here. It is part of what the key stands for. The caller
-        must be the order's holder: the acceptor of an accepted order.
+        refused here. A completed order may link a published revision
+        via file_result. Include its evidence id in evidence. The caller
+        must be the holder of the accepted order.
         """
         if not isinstance(outcome, str):
             raise TypeError("outcome must be a string")
@@ -6938,7 +6952,8 @@ class MobHandle:
             order_id,
             expected_version,
             work_order_input_params(
-                outcome=outcome, evidence=evidence, reason=reason, result=result, extra=extra
+                outcome=outcome, evidence=evidence, reason=reason, result=result,
+                file_result=file_result, extra=extra
             ),
         )
 

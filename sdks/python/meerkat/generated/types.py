@@ -6153,6 +6153,7 @@ decisions are cut down to what the other side of the exchange is told
     closure: Optional[dict[str, Any]] = None
     counterpart_order: Optional[str] = None
     decisions: Optional[list[dict[str, Any]]] = None
+    files_unavailable: Optional[bool] = None
     parent: Optional[dict[str, Any]] = None
     superseded_by: Optional[str] = None
     supersedes: Optional[str] = None

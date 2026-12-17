@@ -6,7 +6,7 @@
 import React from "react";
 
 /** The entities a view focuses on request (WorkGraph's items, Routing's routes). */
-export type NavigationFocusKind = "work-item" | "route";
+export type NavigationFocusKind = "work-item" | "work-order" | "route";
 
 /** A request to show one entity. Each request has its own serial, so asking twice focuses twice. */
 export interface NavigationFocusRequest {

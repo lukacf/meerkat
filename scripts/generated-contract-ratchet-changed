@@ -86,6 +86,12 @@ generated_contract_path() {
     sdks/python/meerkat/generated/*|sdks/typescript/src/generated/*|sdks/web/src/generated/*)
       return 0
       ;;
+    crates/meerkat-files/src/*|crates/meerkat-files/examples/emit-file-schemas.rs|crates/meerkat-core/src/artifact.rs)
+      return 0
+      ;;
+    meta/sdk/python/meerkat_meta/_file_contract.py|meta/sdk/typescript/src/file-contract.generated.ts|meta/console/src/lib/file-contract.generated.ts)
+      return 0
+      ;;
     tools/sdk-codegen/*|tools/sdk-codegen/**/*)
       return 0
       ;;

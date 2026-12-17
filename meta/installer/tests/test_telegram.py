@@ -1,6 +1,8 @@
 """Generated Telegram bridge is exercised entirely through a fake transport."""
 import asyncio
 import importlib.util
+import io
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -29,7 +31,8 @@ class FakeTransport:
             return {"url": self.webhook}
         if method == "getUpdates":
             return self.updates
-        return {"message_id": 3}
+        return {"message_id": 3, "chat": {"id": payload["chat_id"]},
+                "message_thread_id": payload.get("message_thread_id")}
 
 
 class FakeAgent:
@@ -159,3 +162,178 @@ async def test_unretryable_error_ends_bridge(tmp_path):
     transport.error = telegram.TelegramError("credential refused")
     with pytest.raises(telegram.TelegramError, match="credential refused"):
         await instance.run(asyncio.Event())
+
+
+def document(update_id=1, size=1024, **kwargs):
+    update = message(update_id, text=None, **kwargs)
+    item = update["message"]
+    del item["text"]
+    item["from"]["id"] = 45
+    item.update(
+        message_id=17,
+        caption="PRIVATE request",
+        document={"file_id": "PRIVATE file", "file_name": "PRIVATE.csv",
+                  "file_size": size, "mime_type": "text/csv"},
+    )
+    return update
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [1024, 100 * 1024 * 1024])
+async def test_document_gets_one_host_notice_in_original_topic(tmp_path, size):
+    # The standalone bridge is text-only at every size and has no upload route.
+    state_path = tmp_path / "telegram.json"
+    state_path.write_text('{"next_offset":8,"first_started_at":100}')
+    agent, transport = FakeAgent(), FakeTransport()
+    instance = telegram.TelegramBridge(agent, state_path, "88:PRIVATE", "-456", transport=transport)
+    update = document(8, size=size, chat=-456)
+    update["message"].update(is_topic_message=True, message_thread_id=12)
+    await instance.handle_update(update)
+    await instance.handle_update(update)
+    restored = telegram.TelegramBridge(agent, state_path, "88:PRIVATE", "-456", transport=transport)
+    await restored.handle_update(update)
+    assert agent.messages == []
+    [(method, payload)] = transport.calls
+    assert method == "sendMessage"
+    assert payload["chat_id"] == -456
+    assert payload["message_thread_id"] == 12
+    assert payload["reply_parameters"] == {"message_id": 17}
+    assert "text messages only" in payload["text"]
+    assert "Please send" in payload["text"]
+    assert "received no attachments or caption" in payload["text"]
+    assert "http" not in payload["text"] and "smaller" not in payload["text"]
+    assert "PRIVATE" not in str(payload) + state_path.read_text()
+    assert state_path.stat().st_mode & 0o777 == 0o600
+    assert restored.next_offset == 9
+    assert restored.attachment_receipts == [{
+        "bot_id": 88, "update_id": 8, "sender_id": 45, "message_id": 17, "chat_id": -456,
+        "message_thread_id": 12,
+        "parts": [{"part_id": "document", "status": "rejected", "reason": "text_only"}],
+        "notice": "sent", "notice_message_id": 3,
+    }]
+
+
+@pytest.mark.asyncio
+async def test_rejection_preserves_admission_and_never_falls_back_to_parent_chat(tmp_path):
+    instance, agent, transport = bridge(tmp_path)
+    for update in (document(1, chat=999), document(2, date=99), document(3, bot=True)):
+        await instance.handle_update(update)
+    assert instance.next_offset == 4
+    assert instance.attachment_receipts == []
+    for index, extra in enumerate((
+        {"is_topic_message": True}, {"message_thread_id": True}, {"message_id": 0},
+        {"direct_messages_topic": {"topic_id": 7}},
+    ), 4):
+        update = document(index)
+        update["message"].update(extra)
+        await instance.handle_update(update)
+        assert instance.attachment_receipts[-1]["notice"] == "refused"
+    assert transport.calls == agent.messages == []
+
+
+@pytest.mark.asyncio
+async def test_one_notice_for_multiple_parts_and_no_duplicate_legacy_renditions(tmp_path):
+    instance, agent, transport = bridge(tmp_path)
+    update = document()
+    update["message"].update(animation={"file_id": "a"}, photo=[{"file_id": "b"}, {"file_id": "c"}],
+                             text="Do not admit partial content")
+    await instance.handle_update(update)
+    assert agent.messages == []
+    assert len(transport.calls) == 1
+    [receipt] = instance.attachment_receipts
+    assert receipt["notice"] == "sent"
+    assert receipt["parts"] == [
+        {"part_id": part, "status": "rejected", "reason": "text_only"}
+        for part in ["photo", "animation"]
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("response", "status"), [
+    (b'{"ok":false,"error_code":400}', "failed"),
+    (403, "failed"),
+    (502, "unknown"),
+    (TimeoutError("PRIVATE"), "unknown"),
+    (b"bad data", "unknown"),
+    (b'{"ok":true,"result":{}}', "unknown"),
+    (b'{"ok":true,"result":{"message_id":12,"chat":{"id":456}}}', "unknown"),
+])
+async def test_failed_and_lost_notice_receipts_are_distinct_and_never_retried(
+        tmp_path, monkeypatch, capsys, response, status):
+    calls = []
+
+    def send(request, timeout):
+        calls.append(request)
+        if isinstance(response, int):
+            raise telegram.urllib.error.HTTPError(request.full_url, response, "PRIVATE", {}, None)
+        if isinstance(response, Exception):
+            raise response
+        return io.BytesIO(response)
+
+    monkeypatch.setattr(telegram.urllib.request, "urlopen", send)
+    path, agent = tmp_path / "telegram.json", FakeAgent()
+    for _ in range(2):
+        instance = telegram.TelegramBridge(agent, path, "88:PRIVATE", "123", clock=lambda: 100)
+        await instance.handle_update(document())
+    assert agent.messages == []
+    assert len(calls) == 1
+    [receipt] = instance.attachment_receipts
+    assert receipt["notice"] == status
+    assert "notice_message_id" not in receipt
+    output = capsys.readouterr().out
+    assert status in output
+    assert "PRIVATE" not in output + path.read_text()
+
+
+@pytest.mark.asyncio
+async def test_crash_during_notice_leaves_atomic_disposition_and_unknown_receipt(tmp_path):
+    instance, agent, transport = bridge(tmp_path)
+
+    async def interrupt(method, payload):
+        state = json.loads(instance.state_path.read_text())
+        assert state["next_offset"] == 2
+        [receipt] = state["attachment_receipts"]
+        assert receipt["notice"] == "unknown"
+        assert receipt["parts"][0]["status"] == "rejected"
+        raise asyncio.CancelledError
+
+    transport.call = interrupt
+    with pytest.raises(asyncio.CancelledError):
+        await instance.handle_update(document())
+    restored, other_agent, other_transport = bridge(tmp_path)
+    await restored.handle_update(document())
+    assert agent.messages == other_agent.messages == other_transport.calls == []
+    assert restored.attachment_receipts[0]["notice"] == "unknown"
+
+
+@pytest.mark.asyncio
+async def test_expired_receipt_history_does_not_reopen_old_updates(tmp_path):
+    instance, agent, transport = bridge(tmp_path)
+    for update_id in range(1, 66):
+        await instance.handle_update(document(update_id))
+    assert len(transport.calls) == 65
+    assert agent.messages == []
+    restored, other_agent, other_transport = bridge(tmp_path)
+    assert len(restored.attachment_receipts) == 64
+    assert restored.attachment_receipts[0]["update_id"] == 2
+    await restored.handle_update(document(1))
+    assert other_agent.messages == other_transport.calls == []
+
+
+@pytest.mark.asyncio
+async def test_no_notice_before_durable_claim(tmp_path, monkeypatch):
+    instance, agent, transport = bridge(tmp_path)
+
+    def fail(directory):
+        raise OSError("Disk unavailable")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(telegram.os, "fsync", fail)
+        with pytest.raises(OSError):
+            await instance.handle_update(document())
+    assert agent.messages == transport.calls == []
+    restored, _, other_transport = bridge(tmp_path)
+    assert restored.next_offset is None
+    assert not restored.attachment_receipts
+    await restored.handle_update(document())
+    assert len(other_transport.calls) == 1

@@ -1793,6 +1793,57 @@ const MACHINE_SPECS = [
       ],
     },
   },
+  {
+    id: "file_upload_lifecycle",
+    title: "FileUploadLifecycleMachine",
+    canonicalFn: "dsl_file_upload_lifecycle_machine",
+    subtitle: "One file upload from reservation through verification, publication and retirement",
+    tlaPath: path.join(repoRoot, "specs", "machines", "file_upload_lifecycle", "model.tla"),
+    contractPath: path.join(repoRoot, "specs", "machines", "file_upload_lifecycle", "contract.md"),
+    catalogPath: path.join(repoRoot, "crates", "meerkat-machine-schema", "src", "catalog", "dsl", "file_upload_lifecycle.rs"),
+    accent: "#4ab5b0",
+    layout: {
+      plate: { width: 1800, height: 990 },
+      sourceColumnWidth: 440,
+      metricWidth: 88,
+      phases: {
+        New: { x: 720, y: 50, w: 360, h: 104, subtitle: "No reservation yet" },
+        Staging: { x: 720, y: 220, w: 360, h: 104, subtitle: "Accept chunks or restart", emphasis: true },
+        Verifying: { x: 720, y: 390, w: 360, h: 104, subtitle: "Freeze bytes and verify integrity", emphasis: true },
+        Committed: { x: 720, y: 560, w: 360, h: 104, subtitle: "The immutable revision is published" },
+        Cancelled: { x: 475, y: 770, w: 270, h: 115, subtitle: "Cancelled or failed verification", sink: true },
+        Expired: { x: 765, y: 770, w: 270, h: 115, subtitle: "The deadline passed", sink: true },
+        Deleted: { x: 1055, y: 770, w: 270, h: 115, subtitle: "The revision was deleted", sink: true },
+      },
+      statePanels: { left: [], right: [] },
+      groups: [
+        {
+          id: "staging",
+          title: "Reserve and stage",
+          note: "A repeated reservation returns the same upload identity in every recorded phase. Only staging accepts new bytes.",
+          x: 40, y: 50, w: 410, columns: 1,
+          anchors: ["New", "Staging"],
+          triggers: ["Reserve", "Append", "Restart"],
+        },
+        {
+          id: "verification",
+          title: "Freeze and publish",
+          note: "A matching retry resumes verification after interruption or returns the original receipt after publication.",
+          x: 1350, y: 50, w: 410, columns: 1,
+          anchors: ["Verifying", "Committed"],
+          triggers: ["Verify", "Publish", "Reject"],
+        },
+        {
+          id: "closure",
+          title: "End access",
+          note: "Late verification cannot publish after cancellation or expiry. Deletion applies only to a committed revision.",
+          x: 40, y: 485, w: 410, columns: 1,
+          anchors: ["Cancelled", "Expired", "Deleted"],
+          triggers: ["Cancel", "Expire", "Delete"],
+        },
+      ],
+    },
+  },
 ];
 
 // Parse the `dsl::dsl_<fn>()` calls inside `canonical_machine_schemas()` in
@@ -2703,7 +2754,9 @@ function renderPosterPlateSvg(poster, dims) {
 
 function renderSvgHeader(poster, canvasWidth) {
   const titleX = 48;
-  const plaqueX = canvasWidth - 520;
+  const columnWidth = poster.layout.sourceColumnWidth ?? 220;
+  const plaqueWidth = 2 * columnWidth + 32;
+  const plaqueX = canvasWidth - plaqueWidth - 48;
   const meta = [
     ["TLA", path.relative(repoRoot, poster.tlaPath)],
     ["contract", path.relative(repoRoot, poster.contractPath)],
@@ -2718,13 +2771,13 @@ function renderSvgHeader(poster, canvasWidth) {
       poster.subtitle,
     )}</text>
     <g transform="translate(${plaqueX}, 26)">
-      <rect x="0" y="0" width="472" height="112" rx="16" fill="${THEME.panel}" stroke="rgba(255,255,255,0.09)" />
+      <rect x="0" y="0" width="${plaqueWidth}" height="112" rx="16" fill="${THEME.panel}" stroke="rgba(255,255,255,0.09)" />
       ${meta
         .map((item, index) => {
-          const x = index % 2 === 0 ? 14 : 238;
+          const x = index % 2 === 0 ? 14 : columnWidth + 18;
           const y = 14 + Math.floor(index / 2) * 40;
           return `
-            <rect x="${x}" y="${y}" width="220" height="28" rx="8" fill="rgba(255,255,255,0.02)" stroke="rgba(255,255,255,0.06)" />
+            <rect x="${x}" y="${y}" width="${columnWidth}" height="28" rx="8" fill="rgba(255,255,255,0.02)" stroke="rgba(255,255,255,0.06)" />
             <text x="${x + 10}" y="${y + 10}" fill="${THEME.faint}" font-size="9" letter-spacing="1.5" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif">${escapeHtml(
               item[0].toUpperCase(),
             )}</text>
@@ -2752,6 +2805,7 @@ function renderSvgHeader(poster, canvasWidth) {
 }
 
 function renderSvgMetricRack(poster, x, y) {
+  const width = poster.layout.metricWidth ?? 54;
   const items = [
     ["PHASES", poster.contract.phases.length],
     ["DOMAINS", poster.groupedTriggers.length],
@@ -2765,9 +2819,9 @@ function renderSvgMetricRack(poster, x, y) {
     ${items
       .map(
         ([label, value], index) => `
-          <rect x="${index * 62}" y="0" width="54" height="28" rx="8" fill="rgba(255,255,255,0.03)" stroke="rgba(255,255,255,0.07)" />
-          <text x="${index * 62 + 8}" y="10" fill="${THEME.faint}" font-size="8" letter-spacing="1.4" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif">${label}</text>
-          <text x="${index * 62 + 8}" y="22" fill="${THEME.ink}" font-size="11" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">${value}</text>`,
+          <rect x="${index * (width + 8)}" y="0" width="${width}" height="28" rx="8" fill="rgba(255,255,255,0.03)" stroke="rgba(255,255,255,0.07)" />
+          <text x="${index * (width + 8) + 8}" y="10" fill="${THEME.faint}" font-size="8" letter-spacing="1.4" font-family="Avenir Next, Helvetica Neue, Arial, sans-serif">${label}</text>
+          <text x="${index * (width + 8) + 8}" y="22" fill="${THEME.ink}" font-size="11" font-weight="600" font-family="ui-monospace, SFMono-Regular, Menlo, monospace">${value}</text>`,
       )
       .join("")}
   </g>`;

@@ -348,6 +348,8 @@ export interface RuntimeCapabilities {
 }
 
 export interface ConsoleExperience {
+  /** Same-origin file service for the authenticated launch team. */
+  files?: { available: boolean; can_manage: boolean; can_send?: boolean };
   /** Native stores currently registered with a shared console. */
   panel_runtimes?: import("@console-core").ConsoleExperience["panel_runtimes"];
   /** Opaque server-owned runtime and principal scope for browser persistence. */

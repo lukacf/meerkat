@@ -635,7 +635,8 @@ ATTACH_FORMS = {
     "gh release create": re.compile(r"""gh["',\s]+release["',\s]+create"""),
     "the upload host": re.compile(r"uploads\.github\.com"),
     "an upload action": re.compile(r"action-gh-release|upload-release-asset|upload-release-action|ncipollo/release-action"),
-    "an upload address of the API": re.compile(r"upload_url|upload_asset"),
+    "an upload address of the API": re.compile(r"upload_url"),
+    "an asset upload method": re.compile(r"upload_asset"),
     "the candidate tool's upload function": re.compile(r"release_asset_upload"),
 }
 ATTACH_ROOTS = ("connect", "scripts", ".github")
@@ -654,6 +655,19 @@ ATTACH_SITES = {
     # does; the upload tool's rows run it through that tool's adapter. No row reaches GitHub.
     "connect/scripts/test_connect_candidate_publication.py": {"the upload host", "the candidate tool's upload function"},
     "connect/scripts/test_release_upload_attach.py": {"the upload host"},
+    # These uses of upload_url belong to channel attachments. PartPolicy and
+    # FileIngress offer a private upload into the original conversation.
+    # Slack supplies its own single-file upload slot. Neither API attaches
+    # release assets. Keep all other forms, including upload_asset, out.
+    "connect/sdk/python/FRONTEND.md": {"an upload address of the API"},
+    "connect/sdk/python/src/meerkat_toolkit/frontend/attachments.py": {"an upload address of the API"},
+    "connect/sdk/python/src/meerkat_toolkit/frontend/file_ingress.py": {"an upload address of the API"},
+    "connect/sdk/python/src/meerkat_toolkit/frontend/file_egress.py": {"an upload address of the API"},
+    "connect/sdk/python/src/meerkat_toolkit/frontend/telegram_adapter.py": {"an upload address of the API"},
+    "connect/sdk/python/tests/test_channel_attachments.py": {"an upload address of the API"},
+    "connect/sdk/python/tests/test_file_ingress.py": {"an upload address of the API"},
+    "connect/sdk/python/tests/test_file_egress.py": {"an upload address of the API"},
+    "connect/sdk/python/tests/test_files_joint_gateway.py": {"an upload address of the API"},
     "scripts/test_connect_release_workflow.py": set(ATTACH_FORMS),
     # Core's release workflow, bound to its own tag, and the checker of that workflow with its fixtures
     # (one fixture puts `gh release create` into a copy of the workflow, which the checker must refuse).

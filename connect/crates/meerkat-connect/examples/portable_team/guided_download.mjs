@@ -49,6 +49,9 @@ try {
     await answer('Build me a studio that makes a new web game every day. Take ideas from GitHub issues and publish the games on itch.io.');
     await page.getByText('What makes a game ready to show you?', { exact: true }).first().waitFor();
     await answer('A new player must finish one round on a phone without instructions.');
+    await page.getByText('How should the studio learn what to improve?', { exact: true }).first().waitFor();
+    await page.getByRole('button', { name: /Compare two private builds/ }).click();
+    await answer('Keep the test private.');
     await page.getByText('When should the daily build be ready?', { exact: true }).first().waitFor();
     await answer('Every day at 9 am in Stockholm.');
     await page.getByText('Who decides when a game goes public?', { exact: true }).first().waitFor();
@@ -128,7 +131,7 @@ try {
     await review.getByText('Sent to the Forge terminal.', { exact: false }).waitFor();
     assert.ok(await open.isDisabled());
     assert.deepEqual(downloads, []);
-    assert.deepEqual(actions.map(path => path.split('/').at(-1)), ['start', ...Array(studio ? 6 : 2).fill('respond'), 'apply', 'import', 'validate', 'local-team']);
+    assert.deepEqual(actions.map(path => path.split('/').at(-1)), ['start', ...Array(studio ? 7 : 2).fill('respond'), 'apply', 'import', 'validate', 'local-team']);
   } else {
     assert.equal(await open.count(), 0);
     const pending = page.waitForEvent('download');
@@ -145,7 +148,7 @@ try {
     // Simulate the operator transferring the reviewed line separately from the download.
     await writeFile(join(output, 'review.txt'), line, { flag: 'wx' });
     assert.deepEqual(downloads, [filename]);
-    assert.deepEqual(actions.map(path => path.split('/').at(-1)), ['start', ...Array(studio ? 6 : 2).fill('respond'), 'apply', 'import', 'validate']);
+    assert.deepEqual(actions.map(path => path.split('/').at(-1)), ['start', ...Array(studio ? 7 : 2).fill('respond'), 'apply', 'import', 'validate']);
   }
   assert.deepEqual(errors, []);
 } catch (error) {

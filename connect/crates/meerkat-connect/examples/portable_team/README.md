@@ -172,7 +172,7 @@ itch.io.
 1. Inspect the team file. In Forge, check **Requested reads** and **Build
    publication requests** separately. For the example file in this
    checkout, the reviewed line is
-   `daily-arcade fb1d7fb067e7813bd850c6410a3b5a0ac8a16dc4cb2219af200128ca8a619835`.
+   `daily-arcade 25b04057f5ad9e792eee26e1e5430578d6a59a1ecf3a748513fd18fa371ffe02`.
    For your own export, use the line from Forge.
 2. Run `portable_team open connect/crates/meerkat-connect/tests/fixtures/portable/studio.json`
    from the workspace root, or substitute the path to your export.
@@ -299,6 +299,62 @@ node --test "$sample/playtest.test.mjs"
 CONNECT_GUIDED_INTERVIEW=1 meta/installer/.venv/bin/python -B \
   "$sample/playtest_acceptance.py" /path/to/portable_team
 ```
+
+## Compare two private games with players
+
+The Daily arcade interview offers a simple way to learn which game
+people want to play again. The operator can return aggregate observations
+and **one selected game's source** to the same workflow for a revision.
+The host starts no service, and Forge can be closed. You need two different
+[private builds](#review-a-game-build-locally) from the same workflow,
+producer step and publication request.
+
+### Run an in-person session
+
+1. On the host, type `/compare` and choose two builds. For example, `2 1`
+   makes the second row game A and the first game B. Keep the displayed
+   paths and SHA-256 fingerprints. Press Enter if you want to leave the
+   prompt and come back later. The picker shows up to 24 matches from the
+   latest 128 Meta audit entries. For an older pair, use
+   `/compare 1 RUN_A RUN_B build` with the number from `/releases`.
+2. Save the blank [Playroom page](playroom.html) with
+   `portable_team playroom playroom.html` in a separate shell. Use a new
+   filename. This file contains neither the games nor any team data.
+3. **Only run code you have independently reviewed and trust.** On a
+   disposable offline device, open the page in a browser and choose the
+   two private HTML files in A, B order. Verify both fingerprints before
+   confirming. Use standalone UTF-8 documents up to 128 KiB. The page
+   restricts the embedded frame, but browser restrictions alone cannot
+   isolate arbitrary code. Use only games suitable for the participants.
+4. Start a visit before handing over the device. The first visit in each
+   pair gets a random version and the second gets the other one. The
+   player can choose **Play again** to reload that game or **Finish visit**
+   to hand back the device. Select **Continue as host** yourself. This is
+   an in-person handoff and provides no identity check.
+5. After each full pair, copy the one-line results or continue testing.
+   Only the first replay per visit counts. The report includes the two
+   fingerprints, visit counts and visits with a replay. No player names
+   or individual histories are needed. Reset, refresh or close the page
+   to discard the in-memory counts. A copy on the clipboard remains.
+
+### Return the observations
+
+Type `/compare` again if needed and select the same files in the same
+order. Paste the results when prompted. Check the counts. Use `revise A`
+or `revise B` to review a follow-up or press Enter to end the comparison.
+The host verifies the run outputs, private files, fingerprints and count
+bounds. The operator vouches for the observations. A valid report can
+still contain invented or biased counts. Visits can include repeat players.
+The test measures replay choices on this device. It cannot establish
+long-term retention or a statistically significant winner.
+
+Read the entire review before typing the fresh `iterate` line. **Every
+step and its model receive the selected source and aggregate report.**
+The new run records these inputs. Check that sharing them is appropriate.
+The producer should revise the selected source in `private_replay.source_html`,
+even if its latest game was different. Both private files must still match
+at submission. Inspect the new run with `/status`. A new version still
+requires its own publication decision. No game is uploaded automatically.
 
 ## Check a team without starting it
 
@@ -1088,6 +1144,23 @@ request shutdown while the first model response is outstanding. To test
 abrupt interruption on Linux, set `CONNECT_DAILY_CRASH=1` instead. This
 kills only the temporary test host and checks member recovery separately
 from workflow cancellation.
+
+### Test private replay comparisons
+
+With the same browser prerequisites as the private playtest, run
+
+```sh
+node --test "$sample/playroom.test.mjs"
+CONNECT_GUIDED_INTERVIEW=1 meta/installer/.venv/bin/python -B \
+  "$sample/replay_acceptance.py" /path/to/portable_team
+```
+
+The scripted browser selects the comparison option in Forge. The host
+saves two separately reviewed builds. Chromium drives four visits using
+only the two known game fixtures. After restart, the operator rejects
+mismatched input, stale confirmation and an edited file. The next run
+receives the earlier source. The test verifies both step inputs and the
+separate decision for the third file.
 
 ### Test busy turns and HTTP reads
 

@@ -11,6 +11,8 @@ use std::{
     sync::Arc,
 };
 
+pub(super) mod replay;
+
 struct Build {
     html: String,
     content: ContentDigest,
@@ -20,6 +22,7 @@ struct Build {
     evidence: release_run::Evidence,
 }
 
+#[derive(Clone)]
 pub(super) struct Test(Arc<Build>);
 
 pub(super) struct Trial {
@@ -292,17 +295,22 @@ fn report(
     }
 }
 
+impl Build {
+    async fn current(&self, runtime: &UnifiedRuntime, inputs: &reload::Inputs<'_>) -> bool {
+        let build = self;
+        build.evidence.current(runtime).await
+            && release::target(inputs, &build.request, &build.content).is_ok_and(|path| {
+                path == build.path && verify(&path, build.html.as_bytes()).is_ok()
+            })
+    }
+}
 impl Trial {
     pub(super) async fn current(
         &self,
         runtime: &UnifiedRuntime,
         inputs: &reload::Inputs<'_>,
     ) -> bool {
-        let build = &self.build;
-        build.evidence.current(runtime).await
-            && release::target(inputs, &build.request, &build.content).is_ok_and(|path| {
-                path == build.path && verify(&path, build.html.as_bytes()).is_ok()
-            })
+        self.build.current(runtime, inputs).await
     }
 
     pub(super) fn input(&self) -> Vec<u8> {

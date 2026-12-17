@@ -551,10 +551,35 @@ async fn main() -> Result<()> {
         .subcommand(<open::Open as clap::Args>::augment_args(
             clap::Command::new("open").about("Open a reviewed Forge team with guided local setup"),
         ))
+        .subcommand(
+            clap::Command::new("playroom")
+                .about("Save a blank offline game comparison page. Includes no team data or games.")
+                .arg(
+                    clap::Arg::new("output")
+                        .required(true)
+                        .value_name("NEW_FILE.html")
+                        .value_parser(clap::value_parser!(PathBuf)),
+                ),
+        )
         .subcommand(clap::Command::new("hosted-reads").about(
             "List bundled read-only MCP endpoint candidates for review, without a team or network",
         ))
         .get_matches();
+    if let Some(args) = matches.subcommand_matches("playroom") {
+        let path = args
+            .get_one::<PathBuf>("output")
+            .ok_or("Missing new HTML file")?;
+        if path.extension().and_then(|s| s.to_str()) != Some("html") {
+            return Err("Choose a new .html file".into());
+        }
+        let mut page = fs::File::create_new(path)?;
+        std::io::Write::write_all(&mut page, include_bytes!("playroom.html"))?;
+        page.sync_all()?;
+        println!(
+            "Saved {path:?}. Open it offline with two trusted private games in a disposable environment."
+        );
+        return Ok(());
+    }
     if matches.subcommand_name() == Some("hosted-reads") {
         println!("{}", serde_json::to_string_pretty(&http::candidates()?)?);
         return Ok(());

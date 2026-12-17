@@ -3,7 +3,9 @@
 use super::{
     Id, daily,
     http::{AccountAction, Accounts},
-    operator, playtest, release, reload,
+    operator, playtest,
+    playtest::replay,
+    release, reload,
 };
 use meerkat_mobkit::{UnifiedRuntime, handle_unified_rpc_json, rpc::IdentityFirstContext};
 use std::{
@@ -17,13 +19,15 @@ use tokio::sync::{mpsc, oneshot};
 const MAX_LINE_BYTES: u64 = 1024 * 1024;
 enum Command {
     Rpc(String),
-    Iterate(String),
+    Iterate(String, Option<replay::Pair>),
     Account { server: Id, action: AccountAction },
 }
 
 enum Request {
     Operator(Command, oneshot::Sender<String>),
     Daily(daily::Action, oneshot::Sender<String>),
+    Recent(oneshot::Sender<Option<replay::Recent>>),
+    Compare(replay::Selection, oneshot::Sender<Option<replay::Pair>>),
     Playtest(release::Candidate, oneshot::Sender<Option<playtest::Test>>),
     Trial(
         playtest::Trial,
@@ -147,6 +151,47 @@ fn exchange(
                         );
                         return Ok(());
                     }
+                    operator::Local::Compare(selection) => {
+                        let selection = match selection {
+                            Some(pick) => pick,
+                            None => {
+                                let (reply, response) = oneshot::channel();
+                                requests
+                                    .blocking_send(Request::Recent(reply))
+                                    .map_err(|_| io::Error::other("Meta stopped"))?;
+                                let Some(menu) = response.blocking_recv().map_err(|_| {
+                                    io::Error::other("Meta stopped during build lookup")
+                                })?
+                                else {
+                                    println!("Private build history is unavailable for this team.");
+                                    return Ok(());
+                                };
+                                let Some(pick) = menu.choose(input)? else {
+                                    return Ok(());
+                                };
+                                pick
+                            }
+                        };
+                        let (reply, response) = oneshot::channel();
+                        requests
+                            .blocking_send(Request::Compare(selection, reply))
+                            .map_err(|_| io::Error::other("Meta stopped"))?;
+                        let Some(pair) = response
+                            .blocking_recv()
+                            .map_err(|_| io::Error::other("Meta stopped during comparison"))?
+                        else {
+                            println!(
+                                "No matching private deliveries. Check both run IDs, the build step and the private files."
+                            );
+                            return Ok(());
+                        };
+                        if let Some((name, params)) = pair.prompt(input)? {
+                            operator::offer_iteration(&reads.flows, name, params, input, |line| {
+                                submit(Command::Iterate(line, Some(pair.clone())))
+                            })?;
+                        }
+                        return Ok(());
+                    }
                     operator::Local::Playtest(candidate) => {
                         let Some(runner) = reads.playtest_runner.as_ref() else {
                             return Ok(());
@@ -186,7 +231,7 @@ fn exchange(
                             name,
                             params,
                             input,
-                            |line| submit(Command::Iterate(line)),
+                            |line| submit(Command::Iterate(line, None)),
                         );
                     }
                     operator::Local::Publish(candidate) => candidate,
@@ -441,6 +486,30 @@ async fn serve_commands(
                     let _ = reply.send(result);
                     return;
                 }
+                Request::Recent(reply) => {
+                    submitted = None;
+                    let recent = match &review {
+                        Some(plan) => Box::pin(replay::Recent::load(runtime, inputs, plan))
+                            .await
+                            .ok(),
+                        None => None,
+                    };
+                    let _ = reply.send(recent);
+                    return;
+                }
+                Request::Compare(selection, reply) => {
+                    submitted = None;
+                    let pair = match &review {
+                        Some(plan) => {
+                            Box::pin(replay::Pair::prepare(runtime, inputs, plan, selection))
+                                .await
+                                .ok()
+                        }
+                        None => None,
+                    };
+                    let _ = reply.send(pair);
+                    return;
+                }
                 Request::Playtest(candidate, reply) => {
                     submitted = None;
                     let test = match &review {
@@ -475,13 +544,18 @@ async fn serve_commands(
                 Request::Decide(..) | Request::Daily(..) | Request::Hold(..) => unreachable!(),
             };
             let response = match command {
-                Command::Iterate(_)
-                    if !runtime.speaks_for_composition() || !inputs.files_unchanged() =>
+                Command::Iterate(_, ref builds)
+                    if !runtime.speaks_for_composition()
+                        || !inputs.files_unchanged()
+                        || match builds {
+                            Some(pair) => !Box::pin(pair.current(runtime, inputs)).await,
+                            None => false,
+                        } =>
                 {
                     let _ = reply.send(String::new());
                     return;
                 }
-                Command::Rpc(line) | Command::Iterate(line) => {
+                Command::Rpc(line) | Command::Iterate(line, _) => {
                     let scope = match &review {
                         Some(review) if !review.publications.is_empty() => {
                             Box::pin(release::capture(runtime, review, &line, &mut submitted)).await

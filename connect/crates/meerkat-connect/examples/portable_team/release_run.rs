@@ -42,6 +42,10 @@ async fn record(runtime: &UnifiedRuntime, id: &RunId) -> Result<Value> {
         .flow_status(id.clone())
         .await?
         .ok_or("missing workflow")?;
+    projection(&run)
+}
+
+pub(super) fn projection(run: &meerkat_mob::MobRun) -> Result<Value> {
     let steps = run.step_status_snapshot()?;
     if run
         .root_step_outputs

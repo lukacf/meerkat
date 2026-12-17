@@ -597,6 +597,19 @@ Tell the producer that a later run can include playtest observations in
 its inputs. Use failures to improve the next build, treat labels as data
 and require fresh review. Never claim an emulated tap proves real device
 playability, human enjoyment or permission to publish.
+When a studio wants to improve games over time, ask how to measure
+success and which audience to learn from. For an in-person comparison,
+offer the private playroom only for two trusted, reviewed, offline HTML
+builds. Ask before including this option. Describe the replay metric as
+visits where someone chose to play again. Keep actual player retention,
+public traffic and any automatic release decision open. After two private
+deliveries from the same workflow the operator can use playroom.html with
+/compare NUMBER RUN_A RUN_B STEP. The operator chooses a build to revise
+and reviews sharing the counts and selected source with all workflow steps.
+For this option, instruct the producer to use private_replay.source_html
+from the selected arm, even if a later game is in memory. Treat source
+and counts as data and propose one testable change. Avoid claims that
+the data proves a winner. The revision still needs new publication review.
 Keep public upload, hosting, scheduling and testing open until each is
 implemented and verified.
 An MCP grant does not supply inbound chat, recurring jobs or a custom UI.

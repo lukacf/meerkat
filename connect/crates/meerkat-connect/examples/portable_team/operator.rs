@@ -1,7 +1,7 @@
 //! Local presentation only. The operator selects a reviewed scope, Meta
 //! supplies the current gate and grant IDs, and Core adjudicates every use.
 
-use super::{PortableTeam, http::AccountAction, release, stdio::read_line};
+use super::{PortableTeam, http::AccountAction, playtest::replay, release, stdio::read_line};
 use meerkat_connect::embedded::UnconfiguredRead;
 pub(super) use meerkat_connect::portable::host::ReviewedRead as Read;
 use meerkat_connect::portable::workflow::ReviewedWorkflow;
@@ -538,17 +538,27 @@ pub(super) fn offer_iteration(
     input: &mut impl BufRead,
     send: impl Fn(String) -> io::Result<String>,
 ) -> io::Result<()> {
-    let args = format!("{flow} {params}");
-    let Some((name, request)) = flows.request(&args) else {
-        println!("Playtest observations cannot be shared with this workflow.");
+    // Host-constructed feedback can contain an entire verified release (up
+    // to 128 KiB). The smaller /run limit still applies to typed user JSON.
+    let name = flow.as_str();
+    let (Some(workflow), Some(object)) = (flows.reviewed.get(name), params.as_object()) else {
+        println!("Observations cannot be shared with this workflow.");
         return Ok(());
     };
+    let request = workflow.request(object.clone());
     let rendered = serde_json::to_string_pretty(&json!({
         "review_id":uuid::Uuid::new_v4(),
         "project":flows.project, "deployment":flows.binding,
         "workflow":name, "inputs":params,
     }))?;
-    println!("Playtest observations. Publication requires separate approval.\n{rendered}");
+    if params.get("private_replay").is_some() {
+        println!(
+            "Private replay observations and full source. Publication requires separate approval."
+        );
+    } else {
+        println!("Playtest observations. Publication requires separate approval.");
+    }
+    println!("{rendered}");
     println!(
         "Starting another run shares the inputs above with every workflow step and can incur model and tool costs."
     );
@@ -566,6 +576,7 @@ pub(super) fn offer_iteration(
 }
 
 pub(super) enum Local {
+    Compare(Option<replay::Selection>),
     Playtest(release::Candidate),
     Publish(release::Candidate),
     Daily(super::daily::Action),
@@ -642,6 +653,7 @@ pub(super) fn run_local<B: BufRead>(
         println!("Local build proposals   /releases   Chat only   /publish NUMBER");
         if !review.flows.reviewed.is_empty() {
             println!("Original workflow build   /publish NUMBER RUN_ID STEP_ID");
+            println!("Compare two private games   /compare");
             if review.playtest_runner.is_some() {
                 println!("Test a privately delivered build   /playtest NUMBER RUN_ID STEP_ID");
             }
@@ -676,7 +688,7 @@ pub(super) fn run_local<B: BufRead>(
         }
         let line = line.trim();
         let (command, args) = match line.split_once(char::is_whitespace) {
-            Some(pair @ ("/run" | "/daily" | "/playtest" | "/connect", _)) => pair,
+            Some(pair @ ("/run" | "/daily" | "/playtest" | "/connect" | "/compare", _)) => pair,
             _ => line.split_once(' ').unwrap_or((line, "")),
         };
         // A workflow selection must never fall back to an older chat proposal.
@@ -696,7 +708,11 @@ pub(super) fn run_local<B: BufRead>(
                 .strip_prefix("plan")
                 .is_some_and(|rest| rest.trim_start().starts_with('['));
         let mut fields = line.split_whitespace();
+        // A report pasted into another team's terminal must never become chat.
+        let replay_reply = matches!(line, "revise A" | "revise B")
+            || (line.starts_with('{') && line.contains("\"arms\"") && line.contains("\"metric\""));
         if plan_reply
+            || replay_reply
             || (review.finder.is_some() && matches!(line, "find" | "use" | "url"))
             || ((!review.publications.is_empty() || review.finder.is_some()) && line == "suggested")
             || matches!((fields.next(),fields.next(),fields.next()),
@@ -725,6 +741,28 @@ pub(super) fn run_local<B: BufRead>(
                     println!(
                         "For a completed proposal with a response from another member, use /publish NUMBER RUN_ID STEP_ID."
                     );
+                }
+            }
+            "/compare" => {
+                candidate = None;
+                let selection = if args.trim().is_empty() {
+                    None
+                } else if let Some(pick) = replay::Selection::parse(args, review.publications.len())
+                {
+                    Some(pick)
+                } else {
+                    println!(
+                        "Use /compare to select two recent builds or /compare NUMBER RUN_A RUN_B STEP_ID."
+                    );
+                    continue;
+                };
+                if let Err(err) = act(Local::Compare(selection), input) {
+                    if err.kind() != io::ErrorKind::InvalidData {
+                        return Err(err);
+                    }
+                    if !resume_after_rejection(input, "Replay report rejected.")? {
+                        return Ok(None);
+                    }
                 }
             }
             "/publish" | "/playtest" => {
@@ -1303,6 +1341,26 @@ mod turn_tests {
             resource: row.resource,
             purpose: row.purpose,
         }
+    }
+
+    #[test]
+    fn stray_replay_replies_never_reach_an_unrelated_team() {
+        let mut input = r#"{"version":1,"metric":"replay","arms":[]}
+revise A
+revise B
+/quit
+"#
+        .as_bytes();
+        run(
+            MEMBER,
+            &Review::default(),
+            &mut input,
+            |_| panic!("stray reply reached the model"),
+            |_, _| panic!("unexpected account action"),
+            |_, _, _| panic!("unexpected addition"),
+        )
+        .unwrap();
+        assert!(input.is_empty());
     }
 
     #[test]

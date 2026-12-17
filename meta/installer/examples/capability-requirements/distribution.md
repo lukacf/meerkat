@@ -58,6 +58,10 @@ For a game studio, you can also
 [play a private build and request a revision](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#play-a-private-build-and-request-a-revision).
 This optional browser test runs JavaScript. Enable it only for trusted
 builds in a disposable environment with a host-selected runner.
+For in-person feedback, [compare two private games with players](../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#compare-two-private-games-with-players).
+The standalone Playroom page records replay choices locally. You can use
+`/compare` to choose a version for revision and review exactly what the
+workflow will receive.
 
 The launcher uses the same saved Guide store as local Forge. Run one
 instance against that store. The standard launcher and packaged releases

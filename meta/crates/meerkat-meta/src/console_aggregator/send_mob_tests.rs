@@ -1112,7 +1112,8 @@ async fn a_start_leaves_the_sends_of_a_mob_whose_events_are_not_registered(log: 
         .as_str();
 
     assert_eq!(
-        counted, 1,
+        counted,
+        Some(1),
         "{log:?}: the start's census counts the default mob's send and no send of the mob \
          whose events are not registered"
     );
@@ -1980,6 +1981,13 @@ struct KeepsTheProvidedForms(InMemoryConsoleLogStore, bool);
 
 #[tokio::test(start_paused = true)]
 async fn a_stalled_list_does_not_hold_either_launch_or_count_as_empty() {
+    let empty = console_over(Arc::new(KeepsTheProvidedForms(
+        InMemoryConsoleLogStore::new(),
+        false,
+    )));
+    assert_eq!(empty.unsettled_send_count().await, Some(0));
+    assert!(empty.reconcile_interrupted_sends().await.completed);
+
     let aggregator = console_over(Arc::new(KeepsTheProvidedForms(
         InMemoryConsoleLogStore::new(),
         true,

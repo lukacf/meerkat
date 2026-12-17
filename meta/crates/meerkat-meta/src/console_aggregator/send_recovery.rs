@@ -22,8 +22,11 @@ use serde::Serialize;
 
 use super::types::{ConsoleFrame, ConsoleInteractionAccepted};
 
-/// Maximum frames in one SQLite recovery window.
+/// Keep the first page compatible with stores that can only return one.
 pub(crate) const SEND_SWEEP_WINDOW: usize = 4096;
+/// A background page shares the connection with timeline reads. Bound
+/// the scan even when the log contains very few unresolved sends.
+pub(crate) const SEND_BACKGROUND_WINDOW: usize = 1024;
 /// Maximum unsettled sends in one page.
 pub(crate) const SEND_SWEEP_LIMIT: usize = 256;
 /// Read budget for one page, including acquiring the first rows.

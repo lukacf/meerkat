@@ -4,23 +4,24 @@ description: "Download and verify the Forge release, open the guide, and install
 icon: "play"
 ---
 
-*Mirrored from Meerkat Meta main at [8e5a74e967a2](https://github.com/lukacf/meerkat/commit/8e5a74e967a29ff1f9938a0ac8f268fa0ce89698) on 2026-12-17; Meta version 0.9.26 at that commit.*
+*Mirrored from Meerkat Meta main at [a54a68bfc9d9](https://github.com/lukacf/meerkat/commit/a54a68bfc9d926d7b9c38f4c253898fbdd9d28f1) on 2026-12-17; Meta version 0.9.26 at that commit.*
 
 This walkthrough installs Forge from its public release, connects a model
 provider, designs a small agent team and installs it on the same computer.
 
-<Note>
-The current release is **Meta Forge 0.3.0**, a developer alpha published as a
-prerelease under the tag
-[`forge-v0.3.0`](https://github.com/lukacf/meerkat-meta/releases/tag/forge-v0.3.0)
-in `lukacf/meerkat-meta`. Download the package for the computer that will run
-Forge and your applications.
-</Note>
+Choose the ZIP for your computer. **Meta installer 0.3.1 is Linux only.**
+On Apple Silicon, use the earlier standalone Forge release. Both are
+developer previews, separate from the Core and Meta releases.
 
-| Package | Supported destination |
-| --- | --- |
-| `meta-forge-0.3.0-linux-x86_64.zip` | Linux x86_64 with exactly glibc 2.39 |
-| `meta-forge-0.3.0-macos-arm64.zip` | Apple Silicon macOS 13.5 or newer |
+| Destination | Download | Application Meta and Toolkit |
+| --- | --- | --- |
+| Linux x86_64 with exactly glibc 2.39 | [Meta installer 0.3.1](https://github.com/lukacf/meerkat/releases/tag/meta-installer-v0.3.1) | 0.9.10 |
+| Apple Silicon macOS 13.5 or newer | [Meta Forge 0.3.0](https://github.com/lukacf/meerkat-meta/releases/tag/forge-v0.3.0) | 0.9.4 |
+
+Both ZIPs run the guide on Core and Meta 0.9.3. The agent teams they
+compile install Meta 0.9.6. The last column above applies to custom
+applications, not to the guide or agent teams. A source checkout is not a
+prepared ZIP and can select different runtimes. See [release packages](/meta/forge/reference#releases).
 
 ## Before you start
 
@@ -40,36 +41,54 @@ Building a custom application (rather than an agent team) has extra
 
 <Steps>
   <Step title="Download and verify the package">
-    Download the package and its `.sha256` companion:
+    Run **one** block in a new download directory. Keep the same terminal
+    open for extraction. Stop if a download fails or the checksum does not
+    report `OK`.
+
+    **Linux x86_64**
 
     ```sh
-    platform=linux-x86_64 # Use macos-arm64 on Apple Silicon macOS.
-    release=https://github.com/lukacf/meerkat-meta/releases/download/forge-v0.3.0
-    curl -fLO "$release/meta-forge-0.3.0-$platform.zip"
-    curl -fLO "$release/meta-forge-0.3.0-$platform.zip.sha256"
+    repo=lukacf/meerkat
+    release=https://github.com/$repo/releases/download/meta-installer-v0.3.1
+    archive=meta-installer-0.3.1-linux-x86_64.zip
+    workflow=meta-installer-release.yml
+    source_sha=c711d90e656ffa4ced48e6071a25eb9828329d8e
+    curl -fLO "$release/$archive" &&
+      curl -fLO "$release/$archive.sha256" &&
+      sha256sum -c "$archive.sha256"
     ```
 
-    On Linux, verify it with `sha256sum -c "meta-forge-0.3.0-$platform.zip.sha256"`;
-    on macOS, use `shasum -a 256 -c "meta-forge-0.3.0-$platform.zip.sha256"`.
-    Continue only when it reports `OK`.
-
-    Each package also has a GitHub build attestation. To check it with the
-    GitHub CLI:
+    **Apple Silicon macOS**
 
     ```sh
-    gh attestation verify "meta-forge-0.3.0-$platform.zip" --repo lukacf/meerkat-meta \
-      --signer-workflow lukacf/meerkat-meta/.github/workflows/forge-release.yml \
-      --source-ref refs/heads/main \
-      --source-digest 174dce50b292e730f9b03603d73d6325743019ad
+    repo=lukacf/meerkat-meta
+    release=https://github.com/$repo/releases/download/forge-v0.3.0
+    archive=meta-forge-0.3.0-macos-arm64.zip
+    workflow=forge-release.yml
+    source_sha=174dce50b292e730f9b03603d73d6325743019ad
+    curl -fLO "$release/$archive" &&
+      curl -fLO "$release/$archive.sha256" &&
+      shasum -a 256 -c "$archive.sha256"
     ```
+
+    To verify the GitHub build attestation, use the GitHub CLI with the
+    values from the same block. Do not continue if verification fails.
+
+    ```sh
+    gh attestation verify "$archive" --repo "$repo" \
+      --signer-workflow "$repo/.github/workflows/$workflow" \
+      --source-ref refs/heads/main --source-digest "$source_sha"
+    ```
+
   </Step>
   <Step title="Unpack it into a folder you will keep">
     The archive has no top-level folder, so extract it into a new one:
 
     ```sh
-    mkdir ~/MetaForge
-    unzip "meta-forge-0.3.0-$platform.zip" -d ~/MetaForge
-    cd ~/MetaForge
+    mkdir ~/MetaForge &&
+      unzip "$archive" -d ~/MetaForge &&
+      cd ~/MetaForge
+
     ```
 
     Keep this folder. Forge saves your setups inside it, in `.studio`. On

@@ -200,6 +200,13 @@ impl BoundDefaultMob {
         (!is_default).then_some(mob_id)
     }
 
+    fn normalize_frame(&self, mut frame: NewConsoleFrame) -> NewConsoleFrame {
+        if self.stored(frame.mob_id.as_ref()).is_none() {
+            frame.mob_id = None;
+        }
+        frame
+    }
+
     /// The mob a removal of one mob's frames names, as the store keeps it.
     /// The default mob's frames are the host's own and are never removed: a
     /// blank id is refused, and so is the id of the default mob the store
@@ -1173,6 +1180,34 @@ impl InMemoryConsoleLogStore {
     }
 }
 
+/// Both stores assign a cursor to the complete input. SQLite normalizes
+/// provenance on disk, but the returned frame retains the full witness.
+fn inserted_frame(frame: NewConsoleFrame, id: String, seq: u64) -> ConsoleFrame {
+    ConsoleFrame {
+        id,
+        cursor: ConsoleCursor::from_seq(seq),
+        dedupe_key: frame.dedupe_key,
+        timestamp_ms: frame.timestamp_ms,
+        runtime_key: frame.runtime_key,
+        identity: frame.identity,
+        mob_id: frame.mob_id,
+        conversation_id: frame.conversation_id,
+        session_id: frame.session_id,
+        kind: frame.kind,
+        status: frame.status,
+        frame_version: 1,
+        updated_at_ms: None,
+        payload: frame.payload,
+        source: frame.source,
+        source_event_id: frame.source_event_id,
+        interaction_id: frame.interaction_id,
+        turn_id: frame.turn_id,
+        run_id: frame.run_id,
+        parent_frame_id: frame.parent_frame_id,
+        caused_by_frame_id: frame.caused_by_frame_id,
+    }
+}
+
 impl InMemoryConsoleLogStore {
     fn insert_frame(
         &self,
@@ -1199,8 +1234,10 @@ impl InMemoryConsoleLogStore {
             });
         }
 
+        let mut frame = self.default_mob.normalize_frame(frame);
         let id = frame
             .id
+            .take()
             .unwrap_or_else(|| stable_frame_id(&frame.dedupe_key));
         // A frame id is one frame's in the whole log too: an append under
         // an id a stored frame holds is refused, and takes no cursor.
@@ -1209,31 +1246,7 @@ impl InMemoryConsoleLogStore {
         }
         let seq = state.next_seq;
         state.next_seq = state.next_seq.saturating_add(1);
-        let frame = ConsoleFrame {
-            id: id.clone(),
-            cursor: ConsoleCursor::from_seq(seq),
-            dedupe_key: frame.dedupe_key,
-            timestamp_ms: frame.timestamp_ms,
-            runtime_key: frame.runtime_key,
-            identity: frame.identity,
-            mob_id: frame
-                .mob_id
-                .filter(|mob_id| self.default_mob.stored(Some(mob_id)).is_some()),
-            conversation_id: frame.conversation_id,
-            session_id: frame.session_id,
-            kind: frame.kind,
-            status: frame.status,
-            frame_version: 1,
-            updated_at_ms: None,
-            payload: frame.payload,
-            source: frame.source,
-            source_event_id: frame.source_event_id,
-            interaction_id: frame.interaction_id,
-            turn_id: frame.turn_id,
-            run_id: frame.run_id,
-            parent_frame_id: frame.parent_frame_id,
-            caused_by_frame_id: frame.caused_by_frame_id,
-        };
+        let frame = inserted_frame(frame, id.clone(), seq);
         state.dedupe_to_seq.insert(frame.dedupe_key.clone(), seq);
         state.id_to_seq.insert(id, seq);
         state
@@ -3062,7 +3075,7 @@ fn commit_sql_send(
     if changed == 0 {
         return Ok(None);
     }
-    let marker = insert_sql_frame(&tx, mob, &marker)?;
+    let marker = insert_sql_frame(&tx, marker)?;
     tx.commit().map_err(into_boxed)?;
     Ok(Some(ConsoleSendCommit {
         frame: updated,
@@ -3070,24 +3083,24 @@ fn commit_sql_send(
     }))
 }
 
-/// Insert and read back a single frame in the caller's transaction.
-/// The normal append and the send marker share provenance normalization.
+/// Insert one frame whose mob is already in stored form. This also
+/// handles a send marker in the input's existing write transaction.
 fn insert_sql_frame(
     tx: &rusqlite::Transaction<'_>,
-    frame_mob: &str,
-    frame: &NewConsoleFrame,
+    mut frame: NewConsoleFrame,
 ) -> ConsoleLogResult<ConsoleFrame> {
     let id = frame
         .id
-        .clone()
+        .take()
         .unwrap_or_else(|| stable_frame_id(&frame.dedupe_key));
-    let mut payload = frame.payload.clone();
+    let mut payload = std::borrow::Cow::Borrowed(&frame.payload);
     let mut update_marker_shares_provenance = false;
     // Update markers share the outer witness. Hydrate the complete nested
     // frame on read, keeping the public store contract unchanged.
     if frame.kind == "frame_updated"
         && frame.source.member_provenance.is_some()
         && let Some(source) = payload
+            .to_mut()
             .get_mut("frame")
             .and_then(|value| value.get_mut("source"))
         && source.get("member_provenance")
@@ -3110,11 +3123,11 @@ fn insert_sql_frame(
         .map(serde_json::to_string)
         .transpose()
         .map_err(into_boxed)?;
-    // The statement without the column stores only a frame of the
-    // default mob, and such a frame is stored the same on a log another
-    // connection moves before the statement runs: the column's default
-    // is the empty mob.
-    let (mob_name, mob_value) = if mob_keyed(tx) {
+    // A named mob requires v4. Omitting the column stores the default
+    // mob in either schema, including if a concurrent writer just moved
+    // the log. No schema check is needed inside the write transaction.
+    let frame_mob = mob_column(frame.mob_id.as_ref().map(meerkat_mob::MobId::as_str));
+    let (mob_name, mob_value) = if frame.mob_id.is_some() {
         (", mob_id", ", ?21")
     } else {
         ("", " WHERE ?21 = ''")
@@ -3175,8 +3188,10 @@ fn insert_sql_frame(
             "a console log without the mob column stores frames of the default mob only",
         ));
     }
-    select_frame_by_dedupe(tx, frame_mob, &frame.dedupe_key)?
-        .ok_or_else(|| boxed_error("inserted console frame was not readable"))
+    // cursor_seq is the INTEGER PRIMARY KEY. Nothing can interleave
+    // another insert on this connection before we take its row ID.
+    let seq = u64::try_from(tx.last_insert_rowid()).map_err(into_boxed)?;
+    Ok(inserted_frame(frame, id, seq))
 }
 
 #[async_trait::async_trait]
@@ -3220,12 +3235,12 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
         // first one moves the log to schema version 4. Until then the log
         // stores frames of the default mob only, in the schema it had. A
         // frame under the default mob's id is a frame of the default mob.
-        let frame_mob = mob_column(self.default_mob.stored(frame.mob_id.as_ref()));
-        if !frame_mob.is_empty() {
+        let frame = self.default_mob.normalize_frame(frame);
+        if frame.mob_id.is_some() {
             ensure_mob_keyed(&mut conn)?;
         }
         let tx = conn.transaction().map_err(into_boxed)?;
-        let inserted = insert_sql_frame(&tx, frame_mob, &frame)?;
+        let inserted = insert_sql_frame(&tx, frame)?;
         tx.commit().map_err(into_boxed)?;
         Ok(AppendOutcome {
             disposition: AppendDisposition::Inserted,
@@ -4448,6 +4463,13 @@ mod tests {
             marker.payload["frame"]["source"]["member_provenance"],
             serde_json::json!(witness)
         );
+        assert_eq!(
+            store
+                .frame_by_dedupe_key("update")
+                .await
+                .expect("hydrate marker"),
+            Some(marker),
+        );
         for (key, source) in [
             ("absent", serde_json::json!({})),
             ("null", serde_json::json!({"member_provenance":null})),
@@ -4457,14 +4479,18 @@ mod tests {
             custom.source.member_provenance = Some(witness.clone());
             custom.payload = serde_json::json!({"frame":{"source":source}});
             let expected = custom.payload.clone();
+            let inserted = store
+                .append_if_absent(custom)
+                .await
+                .expect("custom marker")
+                .frame;
+            assert_eq!(inserted.payload, expected);
             assert_eq!(
                 store
-                    .append_if_absent(custom)
+                    .frame_by_dedupe_key(key)
                     .await
-                    .expect("custom marker")
-                    .frame
-                    .payload,
-                expected,
+                    .expect("read custom marker"),
+                Some(inserted),
                 "hydration must not invent an intentionally absent nested witness"
             );
         }
@@ -7901,11 +7927,24 @@ mod tests {
             })
             .await
             .expect("window");
-        let whole: Vec<ConsoleFrame> = all_frames(store)
+        let mut whole: Vec<ConsoleFrame> = all_frames(store)
             .await
             .into_iter()
             .filter(|frame| frame.identity != "zed")
             .collect();
+        // The two logs run at different times. Check each generated
+        // marker against its transition before comparing the stable data.
+        for change in [&dispatching, &delivered] {
+            let updated = change.as_ref().expect("send advanced");
+            let key = format!("frame-update:{}:{}", updated.id, updated.frame_version);
+            let marker = whole
+                .iter_mut()
+                .find(|f| f.dedupe_key == key)
+                .expect("send marker");
+            assert_eq!(marker.payload["frame"], json!(updated));
+            assert_eq!(Some(marker.timestamp_ms), updated.updated_at_ms);
+            marker.timestamp_ms = 0;
+        }
         let mut answers = json!({
             "dispatching": dispatching,
             "delivered": delivered,
@@ -8217,6 +8256,13 @@ mod tests {
             let moved = log.moved();
             assert!(matches!(appended.disposition, AppendDisposition::Inserted));
             assert_eq!(appended.frame.mob_id, None);
+            assert_eq!(
+                log.store
+                    .frame_by_dedupe_key("launch-2")
+                    .await
+                    .expect("read back"),
+                Some(appended.frame),
+            );
             assert_eq!(
                 member_keyed_frames_of(&log.store, None).await,
                 ["launch-1", "launch-2"],

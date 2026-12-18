@@ -592,17 +592,42 @@ def _verify_setup_registry(root, transition):
         _create_json(completed_path, completion)
 
 
-async def _require_setup_members(runtime):
+def _local_guide_identity_root(state, *, create):
+    """Choose under the project lock, before the gateway creates its stores."""
+    from .runtime_dependencies import _directory
+
+    state = Path(state).absolute()
+    root = state.parent / "guide-identity"
+    if not os.path.lexists(root):
+        if not create:
+            return None
+        _directory(state.parent, private=True)
+        if os.path.lexists(state):
+            _directory(state, private=True)
+            # Older Guide sessions already have per-user keys. Moving them or
+            # selecting a new empty root would change their recorded endpoints.
+            if any(state.iterdir()):
+                return None
+        root.mkdir(mode=0o700)
+    _directory(root, private=True)
+    return root
+
+
+async def _require_setup_members(runtime, *, warm=False):
     """Bootstrap metadata alone does not prove the native actors are active."""
     handle = runtime.mob_handle()
     for identity in _SETUP_IDENTITIES:
         # The SDK stdio method owns durable logical selectors. Generated rt:
         # aliases are not interchangeable with this route's native roster ID.
+        # An active seat can precede materialization. A real wake verifies
+        # the recorded endpoint without sending input or opening a model turn.
+        live = await handle.identity_warm(identity) if warm else None
         owner = await runtime.status(identity)
         member = await handle.member_status(identity)
         if (owner.identity != identity or member.status != "active" or member.error is not None
                 or type(member.current_session_id) is not str or not member.current_session_id.strip()
-                or owner.session_id != member.current_session_id):
+                or owner.session_id != member.current_session_id
+                or warm and (live.identity != identity or live.session_id != owner.session_id)):
             raise RuntimeError("The setup team has an unavailable native member. Preserve its state and inspect the native status.")
 
 
@@ -675,8 +700,9 @@ def native_delivery_failed(frame, accepted, identity="architect:main"):
 
 
 class ArchitectService:
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, *, local_colony_available=None):
         self.root = root
+        self.local_colony_available = local_colony_available
         from .visualizer import VisualizerService
         self.visualizer = VisualizerService(self)
         self.runtime = None
@@ -1432,6 +1458,14 @@ class ArchitectService:
                            .topology_provider(Topology()).session_service(SessionBuilder()).agent_memory(True)
                            .identity_bootstrap_mode(IdentityBootstrapMode.lazy_with_background_warm(concurrency=1))
                            .console_config(console_path).console_auth_required(False).http_listen("127.0.0.1:0"))
+                from .bootstrap import SelectedGuideRuntime
+                warm_members = False
+                if prepared is None and type(selected) is SelectedGuideRuntime:
+                    local = self.local_colony_available is not None and self.local_colony_available()
+                    identity_root = _local_guide_identity_root(state_path, create=local)
+                    if identity_root is not None:
+                        builder.session_identity_config_root(identity_root)
+                    warm_members = local or identity_root is not None
                 if expected_revision is not None:
                     builder.declare_spec_update(expected_revision)
                 self.runtime = (await prepared.build(builder) if prepared is not None else
@@ -1447,7 +1481,13 @@ class ArchitectService:
                         or status.error is not None or not status.complete
                         or not status.ready or status.counts.broken):
                     raise RuntimeError("The setup team did not become ready.")
-                await _require_setup_members(self.runtime)
+                try:
+                    await _require_setup_members(self.runtime, warm=warm_members)
+                except Exception as error:
+                    if not warm_members:
+                        raise
+                    raise ArchitectUnavailable("A local Guide member could not start. Preserve the entire Forge "
+                        "home. For an older Guide, restore the original user account and state directory.") from error
                 selected.recheck()
                 self.startup_phase = "readiness_check"
                 status = await self.runtime.identity_bootstrap_status()

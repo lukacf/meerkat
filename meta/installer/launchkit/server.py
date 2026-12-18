@@ -117,13 +117,17 @@ def setup_home():
     return saved_state_root(APP_ROOT / ".studio")
 
 
+def local_colony_available():
+    return getattr(app.state, "local_team_terminal", None) is not None
+
+
 STUDIO_ROOT = setup_home()
 provider_settings = ProviderSettings(STUDIO_ROOT)
-architect = ArchitectService(STUDIO_ROOT)
+architect = ArchitectService(STUDIO_ROOT, local_colony_available=local_colony_available)
 architect.provider_settings = provider_settings
 projects = ProjectStore(STUDIO_ROOT)
 guide = GuideService(GuideStore(STUDIO_ROOT), architect, organization=load_organization_plugin(),
-                     local_colony_available=lambda: getattr(app.state, "local_team_terminal", None) is not None)
+                     local_colony_available=local_colony_available)
 toolkit_saved_requests = ToolkitSavedRequests(STUDIO_ROOT / 'toolkit-saved-requests')
 
 

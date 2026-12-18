@@ -62,6 +62,13 @@ the file. Forge uses this binding for its own agents and for sample trial
 profiles that match the provider and model. Deployed teams still need their
 own settings. Never put a credential value on the command line.
 
+Keep the entire private Forge home together, including hidden folders. New
+local Guides store their members’ signing identities there. If you used an
+older Guide, restart it under the original operating-system account with
+its original state directory (on Linux, `XDG_STATE_HOME` or the default
+under `HOME`). Changing only `--home` cannot recover missing identities.
+The Guide checks each member before reporting ready.
+
 1. Describe an outcome. Try “Make a private browser game each day.
    Have a second agent check the game before I review it. Run the team
    on this computer.”

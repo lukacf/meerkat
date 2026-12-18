@@ -1157,15 +1157,17 @@ async def test_callback_failure_never_reports_returned(startup, monkeypatch, cal
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("legacy", [False, True])
-async def test_local_guide_keeps_original_identity_location_across_restart(startup, legacy):
+@pytest.mark.parametrize("prior", ["missing", "empty"])
+async def test_local_guide_keeps_original_identity_location_across_restart(startup, prior):
     service, controller = startup
     service.local_colony_available = lambda: True
     directory = module.setup_runtime_root(service.root) / ".mobkit"
-    if legacy:
+    if prior != "missing":
         (directory / "state").mkdir(parents=True, mode=0o700)
         directory.chmod(0o700)
-    for _ in range(2):
+    for attempt in range(2):
+        if attempt:
+            service.local_colony_available = None  # Reopen from an ordinary local launcher.
         runtime = FakeRuntime()
         warmed = []
 
@@ -1179,11 +1181,16 @@ async def test_local_guide_keeps_original_identity_location_across_restart(start
         assert warmed == list(module._SETUP_IDENTITIES)
         (directory / "state").mkdir(mode=0o700, exist_ok=True)
         await service.shutdown()
-    if legacy:
-        assert controller.identity_roots == [] and not (directory / "guide-identity").exists()
-    else:
-        assert controller.identity_roots == [directory / "guide-identity"] * 2
-        assert controller.identity_roots[0].stat().st_mode & 0o077 == 0
+    assert controller.identity_roots == [directory / "guide-identity"] * 2
+    assert controller.identity_roots[0].stat().st_mode & 0o077 == 0
+
+
+def test_local_guide_keeps_per_user_location_for_existing_sessions(tmp_path):
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    (state / "saved").touch()
+    assert module._local_guide_identity_root(state, create=True) is None
+    assert not (tmp_path / "guide-identity").exists()
 
 
 @pytest.mark.asyncio
@@ -1211,4 +1218,4 @@ def test_local_guide_refuses_redirected_identity_directory(tmp_path):
 
     (tmp_path / "guide-identity").symlink_to(tmp_path)
     with pytest.raises(RuntimeDependencyError):
-        module._local_guide_identity_root(tmp_path / "state")
+        module._local_guide_identity_root(tmp_path / "state", create=True)

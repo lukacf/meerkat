@@ -592,18 +592,22 @@ def _verify_setup_registry(root, transition):
         _create_json(completed_path, completion)
 
 
-def _local_guide_identity_root(state):
+def _local_guide_identity_root(state, *, create):
     """Choose under the project lock, before the gateway creates its stores."""
     from .runtime_dependencies import _directory
 
     state = Path(state).absolute()
-    _directory(state.parent, private=True)
     root = state.parent / "guide-identity"
     if not os.path.lexists(root):
+        if not create:
+            return None
+        _directory(state.parent, private=True)
         if os.path.lexists(state):
+            _directory(state, private=True)
             # Older Guide sessions already have per-user keys. Moving them or
             # selecting a new empty root would change their recorded endpoints.
-            return None
+            if any(state.iterdir()):
+                return None
         root.mkdir(mode=0o700)
     _directory(root, private=True)
     return root
@@ -1455,12 +1459,13 @@ class ArchitectService:
                            .identity_bootstrap_mode(IdentityBootstrapMode.lazy_with_background_warm(concurrency=1))
                            .console_config(console_path).console_auth_required(False).http_listen("127.0.0.1:0"))
                 from .bootstrap import SelectedGuideRuntime
-                local = (prepared is None and type(selected) is SelectedGuideRuntime
-                         and self.local_colony_available is not None and self.local_colony_available())
-                if local:
-                    identity_root = _local_guide_identity_root(state_path)
+                warm_members = False
+                if prepared is None and type(selected) is SelectedGuideRuntime:
+                    local = self.local_colony_available is not None and self.local_colony_available()
+                    identity_root = _local_guide_identity_root(state_path, create=local)
                     if identity_root is not None:
                         builder.session_identity_config_root(identity_root)
+                    warm_members = local or identity_root is not None
                 if expected_revision is not None:
                     builder.declare_spec_update(expected_revision)
                 self.runtime = (await prepared.build(builder) if prepared is not None else
@@ -1477,9 +1482,9 @@ class ArchitectService:
                         or not status.ready or status.counts.broken):
                     raise RuntimeError("The setup team did not become ready.")
                 try:
-                    await _require_setup_members(self.runtime, warm=local)
+                    await _require_setup_members(self.runtime, warm=warm_members)
                 except Exception as error:
-                    if not local:
+                    if not warm_members:
                         raise
                     raise ArchitectUnavailable("A local Guide member could not start. Preserve the entire Forge "
                         "home. For an older Guide, restore the original user account and state directory.") from error

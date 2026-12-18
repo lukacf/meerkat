@@ -1,0 +1,177 @@
+# Release the Connect and Forge companion
+
+The release owner publishes this optional bundle on `colony-vVERSION`. It
+pairs the native Connect CLI, colony host, Meta gateway, Python SDK and Forge
+with one Core and Meta release commit. It has its own GitHub release, never
+latest. Leave the assets and inventories of Core, Meta, standalone Connect
+and the Forge installer untouched. Their version numbers and publish commands
+belong to their respective releases. The commands below are for the companion
+only.
+
+[Build and sign](../../../.github/workflows/connect-forge-downloads.yml)
+produces candidates. A green PR, an Actions artifact and a published
+download are three different things. The
+[verifier](../../scripts/verify-colony-release.py) makes no changes to GitHub
+or the checkout. Its JSON records which check passed. The owner decides
+whether to publish, which platforms to include and when to announce them.
+
+## Start the candidate
+
+Use Bash, Python 3.12, Git and a GitHub CLI with attestation support in a
+clean, trusted checkout of the chosen commit at the repository root. Use
+a private working directory outside the repository. Set `VERSION` to the
+Core version without the leading v. Select the official release commit
+with the cut owner. Launch while its main CI runs. If main has already
+advanced, dispatch at an existing paired tag on that commit and set
+`REF` to the exact full tag ref, for example `refs/tags/v$VERSION`.
+
+```bash
+set -euo pipefail
+umask 077
+repo=lukacf/meerkat
+sha=$(git rev-parse HEAD)
+tag="colony-v${VERSION:?}"
+REF=refs/heads/main
+work=$(mktemp -d)
+tool=meta/scripts/verify-colony-release.py
+gh workflow run connect-forge-downloads.yml --repo "$repo" \
+  --ref "${REF#refs/*/}" -f source_sha="$sha"
+```
+
+Record the run ID and attempt of that dispatch in `RUN` and `ATTEMPT`.
+A pull request build cannot sign the files. For a new attempt rerun all
+jobs, including the builds. The workflow's attestation proves where the
+candidate came from. Release requires the private owner checks below.
+
+```bash
+gh run view "${RUN:?}" --attempt "${ATTEMPT:?}" --repo "$repo"
+targets=(linux-x86_64) # Add macos-arm64 here only with its own reviewed scan pins.
+common=(--sha "$sha" --ref "$REF" --run-id "$RUN" --attempt "$ATTEMPT")
+for target in "${targets[@]}"; do
+  dir="$work/$target"
+  gh run download "$RUN" --repo "$repo" --dir "$dir" \
+    --name "connect-forge-$target-$sha-$RUN-$ATTEMPT"
+  python3 -IB "$tool" inspect "$dir" --target "$target" --sha "$sha"
+  python3 -IB "$tool" candidate "$dir" --target "$target" "${common[@]}"
+done
+```
+
+`inspect` works offline. It checks the exact four-file artifact, the
+archive size and digest against its index, and the exact archive and
+index checksum lines. It does not authenticate the bytes. `candidate` also
+uses `gh attestation verify` with the original bundle on each of the three
+public files. Meta's verifier checks the signer workflow and commit, hosted
+runner, source ref, invocation including the attempt and file digest. Keep
+`provenance.jsonl` with the acceptance evidence. Never run an unverified
+candidate.
+
+## Scan the exact public files
+
+Run the following in the private release environment. The required inputs
+are the owner's blocking rules, empty exemptions, withheld member list,
+and both pinned detector builds with their default rules. Set the uppercase
+variables to the private absolute paths for this target. If they differ by
+platform, run the body separately for each. Use the existing
+[scan procedure](../../../connect/release/CONNECT-CANDIDATE.md#scan-the-release-payload-for-private-text)
+to resolve findings. Keep all inputs, reports, receipts and logs private.
+
+The [committed pins](../../../connect/release/upload-receipt-pins.json)
+govern each target. A missing pin blocks that target. Have the owner land
+the correct reviewed pins before selecting the release commit. Never borrow
+another target's pins. Scan the exact three files listed below for each
+target. Each target gets one compact receipt. Receipts expire within 24
+hours. Repeat both scans in new private directories if the receipt expires.
+
+```bash
+select_files() {
+  dir="$work/$1"
+  base="$dir/meerkat-connect-forge-$VERSION-$1"
+  files=("$base.tar.gz" "$base-index.json" "$base.tar.gz.sha256")
+}
+for target in "${targets[@]}"; do
+  select_files "$target"
+  private="$work/owner-$target"
+  mkdir -m 700 "$private"
+  python3 -IB connect/scripts/connect-candidate.py privacy-scan \
+    --rules "${RULES:?}" --exemptions "${EXEMPTIONS:?}" \
+    --non-published-list "${WITHHELD:?}" --output "$private/privacy" "${files[@]}"
+  python3 -IB connect/scripts/connect-candidate.py credential-scan \
+    --gitleaks-pinned "${PINNED:?}" --gitleaks-current "${CURRENT:?}" \
+    --output "$private/credential" "${files[@]}"
+  python3 -IB connect/scripts/release-upload-receipt-write.py \
+    --privacy-report "$private/privacy/report.json" \
+    --credential-report "$private/credential/report.json" \
+    --version "$VERSION" --target "$target" --receipt "$private/receipt.json"
+  python3 -IB connect/scripts/release-upload-receipt-check.py \
+    --target "$target" --receipt "$private/receipt.json" \
+    --release-commit "$sha" --version "$VERSION" "${files[@]}"
+done
+```
+
+## Tag and publish as release owner
+
+Wait for the exact commit's successful main push to `ci.yml`. Record its
+`CI_RUN` and `CI_ATTEMPT`. Confirm both official remote tags peel to the
+selected commit with the cut owner before pushing the companion tag.
+The preflight will check those tags again. Never move an existing tag.
+If the companion tag already exists on that commit, skip creation.
+
+```bash
+git tag -a "$tag" "$sha" -m "Connect and Forge companion for $VERSION"
+git push origin "refs/tags/$tag:refs/tags/$tag"
+```
+
+Prepare a reviewed, public Markdown file at `$NOTES`. Include the full source
+commit, paired release tags, supported targets, CPython 3.12 prerequisite,
+candidate run and attempt, and a link to the
+[verification and startup instructions](colony/README.md) at that commit.
+Describe platform limitations including signing or notarization status.
+Do not promise a platform until its own checks have passed.
+
+The owner runs this preflight immediately before uploading. It checks the
+same bytes and original attestations again, verifies the private receipt,
+requires green CI and candidate attempts, and checks all three remote tags.
+Use the same private directory throughout. If any file changes, stop.
+Keep the public inventory limited to the selected archive, index and
+checksum per target.
+
+```bash
+assets=()
+for target in "${targets[@]}"; do
+  select_files "$target"
+  python3 -IB "$tool" release "$dir" --target "$target" "${common[@]}" \
+    --receipt "$work/owner-$target/receipt.json" \
+    --ci-run-id "${CI_RUN:?}" --ci-attempt "${CI_ATTEMPT:?}" \
+    > "$work/owner-$target/verified.json"
+  assets+=("${files[@]}")
+done
+gh release create "$tag" --repo "$repo" --verify-tag --draft --latest=false \
+  --title "Connect and Forge companion for $VERSION" \
+  --notes-file "${NOTES:?}" "${assets[@]}"
+```
+
+Only the release owner publishes. Read the draft back with authenticated
+access and compare it with the accepted bytes first. Resolve a partial
+upload or existing release with the owner. Never replace an asset.
+
+```bash
+check_downloads() {
+  local dest=$1 file
+  mkdir -m 700 "$dest"
+  gh release download "$tag" --repo "$repo" --dir "$dest"
+  local fetched=("$dest"/*)
+  [[ ${#fetched[@]} == ${#assets[@]} ]]
+  for file in "${assets[@]}"; do
+    cmp "$file" "$dest/${file##*/}"
+  done
+}
+check_downloads "$work/readback"
+gh release edit "$tag" --repo "$repo" --draft=false --latest=false
+check_downloads "$work/published"
+gh release view "$tag" --repo "$repo" --json url,isDraft,tagName,assets
+```
+
+Verify the public link and smoke-test each advertised download as a user
+with [the download guide](colony/README.md). Only then send the verified
+URL to the owner of the paired release notes. Retain the accepted digests,
+source, run and attempt IDs and readback results with the release evidence.

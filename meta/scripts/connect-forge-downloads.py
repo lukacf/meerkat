@@ -1,0 +1,207 @@
+"""Build and unpack-test the native Connect and Forge companion download."""
+
+import argparse
+import gzip
+import hashlib
+from importlib import metadata
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[2]
+FORGE = ROOT / "meta/installer"
+SDK = ROOT / "meta/sdk/python"
+LAUNCHER = FORGE / "release/colony"
+sys.path.insert(0, str(FORGE))
+from launchkit import guide_sdk, source_colony
+from launchkit.cli.commands.host import child_environment
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=ROOT, text=True)
+
+
+def revision():
+    if git("status", "--porcelain", "--untracked-files=normal"):
+        raise ValueError("Build in a clean Git checkout.")
+    return git("rev-parse", "--verify", "HEAD").strip()
+
+
+def version():
+    workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+    sdk = tomllib.loads((SDK / "pyproject.toml").read_text())["project"]["version"]
+    deps = tomllib.loads((FORGE / "pyproject.toml").read_text())["project"]["dependencies"]
+    if (workspace != guide_sdk.declared_core_version() or sdk != workspace
+            or f"meerkat-meta=={sdk}" not in deps):
+        raise ValueError("Core, the Guide, and the Meta Python SDK must share one version.")
+    return workspace
+
+
+def target():
+    if sys.version_info[:2] != (3, 12) or sys.implementation.name != "cpython":
+        raise ValueError("Build with CPython 3.12.")
+    return {("linux", "x86_64"): "linux-x86_64", ("darwin", "arm64"): "macos-arm64"}[
+        sys.platform, platform.machine()]
+
+
+def sha256(path):
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def copy(source, dest, *, executable=False):
+    if source.is_symlink() or not source.is_file() or dest.exists():
+        raise ValueError(f"Unexpected build input or duplicate destination: {source.name}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copyfile(source, dest)
+    dest.chmod(0o700 if executable else 0o600)
+
+
+def tracked(folder, dest, *names):
+    paths = git("ls-files", "-z", "--", *(folder / name for name in names))
+    for name in paths.split("\0"):
+        if name:
+            file = ROOT / name
+            copy(file, dest / file.relative_to(folder))
+
+
+def dependencies(work, bundle, release):
+    """Build the SDK from this commit and install the exact binary dependencies next to it."""
+    source = work / "sdk"
+    tracked(SDK, source, "pyproject.toml", "meerkat_meta")
+    frozen = FORGE / "requirements-standalone.txt"
+    expected = {}
+    for line in frozen.read_text().splitlines():
+        spec = line.partition("#")[0].strip()
+        if not spec:
+            continue
+        if not re.fullmatch(r"[a-z0-9-]+==[a-zA-Z0-9.]+", spec):
+            raise ValueError("Every standalone Python dependency must have an exact version.")
+        name, value = spec.split("==")
+        expected[name] = value
+    expected["meerkat-meta"] = release
+    env = child_environment(os.environ, inherit_provider=False)
+    subprocess.run([sys.executable, "-I", "-m", "venv", work / "venv"], check=True, env=env)
+    pip = [work / "venv/bin/python", "-I", "-m", "pip", "--disable-pip-version-check"]
+    wheels = work / "wheels"
+    subprocess.run([*pip, "wheel", "--no-deps", "--wheel-dir", wheels, source], check=True, env=env)
+    subprocess.run([*pip, "download", "--only-binary=:all:", "-r", frozen, "-d", wheels],
+                   check=True, env=env)
+    libs = bundle / "python"
+    subprocess.run([*pip, "install", "--no-index", "--no-compile", "--only-binary=:all:",
+                    "--find-links", wheels, "--target", libs, "-r", frozen, f"meerkat-meta=={release}"],
+                   check=True, env=env)
+    # Console entry points refer to the temporary build interpreter. Only
+    # libraries and their package metadata belong in the private import tree.
+    if (libs / "bin").exists():
+        shutil.rmtree(libs / "bin")
+    installed = {re.sub(r"[-_.]+", "-", d.name.lower()): d.version
+                 for d in metadata.distributions(path=[str(libs)])}
+    if installed != expected:
+        raise ValueError("Unexpected Python dependency closure.")
+
+
+def stage(work, bundle, binaries, identity):
+    if set(binaries) != set(source_colony.TARGETS):
+        raise ValueError("Missing or extra native tools.")
+    for name, path in binaries.items():
+        copy(path, bundle / "bin" / name, executable=True)
+    tracked(FORGE, bundle, "launchkit", "assets", "web/freeform-animation.mjs", "pyproject.toml",
+            "LICENSE-APACHE", "LICENSE-MIT", "THIRD_PARTY_NOTICES.md", "requirements-standalone.txt")
+    for name in ("README.md", "launch.py", "meta-forge"):
+        copy(LAUNCHER / name, bundle / name, executable=name == "meta-forge")
+    for asset in (FORGE / "web/dist").rglob("*"):
+        if not asset.is_dir() and asset.suffix != ".map":
+            copy(asset, bundle / asset.relative_to(FORGE))
+    dependencies(work, bundle, identity["version"])
+    files = {}
+    executables = {"meta-forge", *(f"bin/{name}" for name in binaries)}
+    for path in sorted(bundle.rglob("*")):
+        if path.is_symlink() or not (path.is_dir() or path.is_file()):
+            raise ValueError("Unexpected file in download.")
+        if path.is_file():
+            name = path.relative_to(bundle).as_posix()
+            path.chmod(0o700 if name in executables else 0o600)
+            if path.suffix in {".pyc", ".pth"} or path.name == "direct_url.json":
+                raise ValueError(f"Unexpected Python build metadata: {name}")
+            files[name] = {"sha256": sha256(path), "size": path.stat().st_size}
+    (bundle / "manifest.json").write_text(json.dumps({**identity, "files": files}, indent=2) + "\n")
+
+
+def pack(bundle, output):
+    def normalize(member):
+        if not (member.isdir() or member.isfile()):
+            raise ValueError("Archive members must be plain files or directories.")
+        member.uid = member.gid = member.mtime = 0
+        member.uname = member.gname = ""
+        member.mode = 0o700 if member.isdir() or member.mode & 0o100 else 0o600
+        return member
+
+    with output.open("xb") as stream:
+        with gzip.GzipFile(filename="", fileobj=stream, mode="wb", mtime=0, compresslevel=3) as gz:
+            with tarfile.open(mode="w|", fileobj=gz) as archive:
+                archive.add(bundle, arcname=bundle.name, filter=normalize)
+
+
+def smoke(archive, directory, prefix):
+    with tarfile.open(archive) as packed:
+        packed.extractall(directory, filter="data")
+    # Launch from outside the extracted bundle, with no Python site packages,
+    # provider configuration, checkout paths or writable state inside it.
+    home = directory / "home"
+    home.mkdir(mode=0o700)
+    subprocess.run([directory / prefix / "meta-forge", "serve", "--colony", "--prepare-only"],
+                   cwd=directory, env={"PYTHON_BIN": sys.executable, "HOME": str(home),
+                                       "PATH": "/usr/bin:/bin"}, check=True, timeout=180)
+
+
+def build(output):
+    commit = revision()
+    identity = {"schema": 1, "commit": commit, "version": version(), "target": target()}
+    prefix = f"meerkat-connect-forge-{identity['version']}-{identity['target']}"
+    if output.exists() and any(output.iterdir()):
+        raise ValueError("Use a new downloads directory.")
+    os.environ.update(CARGO_PROFILE_RELEASE_META_STRIP="symbols", CARGO_INCREMENTAL="0")
+    remaps = [(ROOT, "/src/meerkat"), (Path.home(), "/build")]
+    if os.environ.get("CARGO_TARGET_DIR"):
+        remaps.append((Path(os.environ["CARGO_TARGET_DIR"]), "/target"))
+    os.environ["RUSTFLAGS"] = " ".join(f"--remap-path-prefix={p}={dest}" for p, dest in remaps)
+    web = FORGE / "web"
+    subprocess.run(["npm", "ci", "--silent"], cwd=web, check=True,
+                   env=child_environment(os.environ, inherit_provider=False))
+    binaries = source_colony.build(release=True)
+    with tempfile.TemporaryDirectory(prefix="colony-download-") as temp:
+        work = Path(temp).resolve()
+        bundle = work / prefix
+        stage(work, bundle, binaries, identity)
+        if revision() != commit:
+            raise ValueError("The checkout changed during the build.")
+        archive = work / (prefix + ".tar.gz")
+        pack(bundle, archive)
+        smoke(archive, work / "check", prefix)
+        digest = sha256(archive)
+        index = work / (prefix + "-index.json")
+        index.write_text(json.dumps({**identity, "archive": archive.name, "sha256": digest,
+                                     "size": archive.stat().st_size, "python": "3.12"}, indent=2) + "\n")
+        checksums = work / (archive.name + ".sha256")
+        checksums.write_text(f"{digest}  {archive.name}\n{sha256(index)}  {index.name}\n")
+        output.mkdir(parents=True, exist_ok=True)
+        for item in (archive, index, checksums):
+            shutil.move(item, output / item.name)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=["build"])
+    parser.add_argument("--output", required=True, type=Path)
+    opts = parser.parse_args()
+    os.umask(0o077)
+    build(opts.output.resolve())

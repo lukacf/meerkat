@@ -4,6 +4,8 @@ Use [Forge](#start-a-colony-with-forge) to design and launch a team,
 [Connect](#give-one-agent-a-missing-tool) to find tools for one agent,
 or [the colony host](#run-an-exported-team) to run an existing design.
 You can use each independently. This guide builds the programs locally.
+For a release with a `colony-v` companion, the [prebuilt download](release/colony/README.md)
+includes the same three programs, web interface and Python dependencies.
 
 ## Prepare the checkout
 

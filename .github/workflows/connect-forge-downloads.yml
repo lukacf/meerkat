@@ -1,0 +1,185 @@
+name: Connect and Forge downloads
+
+# A PR can rehearse the native builds before this workflow reaches main.
+# Dispatch on the selected branch with its full commit ID to produce attested
+# candidates. This workflow never creates tags, releases or release assets.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/connect-forge-downloads.yml
+      - meta/scripts/connect-forge-downloads.py
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Full commit ID of the selected branch
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+
+jobs:
+  build:
+    name: Build and smoke test ${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux-x86_64
+            runner: ubuntu-24.04
+            machine: Linux-x86_64
+          - target: macos-arm64
+            runner: macos-15
+            machine: Darwin-arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 330
+    steps:
+      - name: Check the selected revision and native machine
+        shell: bash
+        env:
+          REQUESTED_SHA: ${{ inputs.source_sha }}
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$SOURCE_SHA" == "$REQUESTED_SHA" && "$SOURCE_SHA" == "$GITHUB_WORKFLOW_SHA" ]] || {
+              echo "::error::Dispatch the workflow at the exact requested commit."
+              exit 1
+            }
+          fi
+          [[ "$(uname -s)-$(uname -m)" == "$EXPECTED_MACHINE" ]]
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - name: Prepare Linux build tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y build-essential cmake pkg-config libssl-dev zstd
+      - name: Prepare macOS build tools
+        if: runner.os == 'macOS'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+        run: |
+          xcode-select --print-path
+          brew install pkg-config openssl@3 zstd
+          printf 'OPENSSL_DIR=%s\n' "$(brew --prefix openssl@3)" >> "$GITHUB_ENV"
+      - name: Install the checkout's pinned Rust toolchain
+        run: make install-build-deps
+      - name: Build the native tools, package Forge and test the installation
+        env:
+          CARGO_BUILD_JOBS: '2'
+          CARGO_INCREMENTAL: '0'
+          CMAKE_POLICY_VERSION_MINIMUM: '3.5'
+          RUST_LANE_ID: connect-forge-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          python3 meta/scripts/connect-forge-downloads.py build --output "$RUNNER_TEMP/downloads"
+      - name: Check the exact archive, index and checksum inventory
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os, pathlib, tomllib
+
+          version = tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"]
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "downloads"
+          prefix = f"meerkat-connect-forge-{version}-{os.environ['TARGET']}"
+          archive = root / (prefix + ".tar.gz")
+          index = root / (prefix + "-index.json")
+          checksum = root / (archive.name + ".sha256")
+          expected = {archive, index, checksum}
+          if set(root.iterdir()) != expected or any(
+              f.is_symlink() or not f.is_file() or not f.stat().st_size for f in expected
+          ):
+              raise SystemExit("Expected one native archive, one index and one checksum file")
+          def sha256(path):
+              with path.open("rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
+
+          digest = sha256(archive)
+          if json.loads(index.read_bytes()) != {
+              "schema": 1, "commit": os.environ["SOURCE_SHA"], "version": version,
+              "target": os.environ["TARGET"], "archive": archive.name, "sha256": digest,
+              "size": archive.stat().st_size, "python": "3.12",
+          }:
+              raise SystemExit("Index does not identify the selected revision and archive")
+          if checksum.read_bytes() != f"{digest}  {archive.name}\n{sha256(index)}  {index.name}\n".encode():
+              raise SystemExit("Archive or index checksum mismatch")
+          print(checksum.read_text())
+          PY
+      - name: Retain the tested bytes
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: connect-forge-build-${{ matrix.target }}-${{ env.SOURCE_SHA }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/downloads/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  # No checkout and no execution of candidate code in the signing job. The
+  # attempt number binds both targets to this build. Re-run all jobs together.
+  attest:
+    name: Attest ${{ matrix.target }} candidate
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'lukacf/meerkat'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      matrix:
+        target: [linux-x86_64, macos-arm64]
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: connect-forge-build-${{ matrix.target }}-${{ env.SOURCE_SHA }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/downloads
+      - name: Recompute the checksums without running the candidate
+        working-directory: ${{ runner.temp }}/downloads
+        env:
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s dotglob nullglob
+          files=(*)
+          archives=(meerkat-connect-forge-*-"$TARGET".tar.gz)
+          [[ ${#files[@]} == 3 && ${#archives[@]} == 1 ]]
+          archive=${archives[0]}
+          index=${archive%.tar.gz}-index.json
+          for file in "$archive" "$index" "$archive.sha256"; do
+            [[ -f "$file" && ! -L "$file" && -s "$file" ]]
+          done
+          sha256sum -- "$archive" "$index" | cmp - "$archive.sha256"
+      - name: Attest the archive, index and checksum file
+        id: provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: ${{ runner.temp }}/downloads/*
+      - name: Retain the provenance bundle
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+        run: cp "$BUNDLE" "$RUNNER_TEMP/downloads/provenance.jsonl"
+      - name: Upload the attested download
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: connect-forge-${{ matrix.target }}-${{ env.SOURCE_SHA }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/downloads/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90

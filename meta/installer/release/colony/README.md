@@ -90,6 +90,16 @@ requires those variables and you trust everyone with access to the
 computer. Model calls can incur charges and send prompts and tool results
 to a provider. Keep credentials out of chat, team exports and excerpts.
 
+On Linux, if you already have a native model binding, you can skip browser
+key setup. Set `XDG_CONFIG_HOME` to your existing private credential directory
+and append `--guide-host "$GUIDE_CONFIG" anthropic claude-opus-5-5 global:guide`
+to the launch command. Use your provider, model and realm:binding names.
+Both paths must be absolute. Use a private config file (0600) and private
+directories (0700) owned by you, without links. Restart Forge after changing
+the file. Forge uses this binding for its own agents and for sample trial
+profiles that match the provider and model. Deployed teams still need their
+own settings. Never put a credential value on the command line.
+
 1. Describe a task, for example “Have a researcher read a project update
    and an editor check it against a calendar before drafting a briefing.”
 2. Review the design. Choose **Use this plan**, **Set up this colony** and

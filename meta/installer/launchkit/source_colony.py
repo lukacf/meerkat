@@ -17,6 +17,7 @@ import tempfile
 
 from . import bootstrap, guide_sdk
 from .cli.commands.host import child_environment
+from .colony_guide import add_guide_host, guide_inputs
 from .meta_host_startup import ExactFile, MAX_EXECUTABLE_BYTES
 from .startup_state import saved_state_root
 
@@ -123,7 +124,8 @@ def retain(source, directory):
     return selected
 
 
-def prepare():
+def prepare(guide_host=None):
+    route = guide_inputs(guide_host)
     commit = checkout()
     print("Building the Guide, colony host and Connect CLI from this checkout…", flush=True)
     outputs = build()
@@ -134,7 +136,8 @@ def prepare():
     operator = retain(outputs["meerkat-colony"], directory)
     connect = retain(outputs["meerkat-connect"], directory)
     guide = bootstrap.SelectedGuideRuntime(gateway=gateway, version=guide_sdk.SELECTED_VERSION,
-        core_version=guide_sdk.declared_core_version(), meta_source=commit, core_source=commit, foreground_terminal=True)
+        core_version=guide_sdk.declared_core_version(), meta_source=commit, core_source=commit, foreground_terminal=True,
+        **route)
     return guide, operator, connect
 
 
@@ -144,6 +147,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--port", type=int, default=8787)
+    add_guide_host(parser)
     parser.add_argument("--colony-config", type=Path)
     parser.add_argument("--find-reads")
     search = parser.add_mutually_exclusive_group()
@@ -162,7 +166,7 @@ def main():
     os.umask(0o077)
     os.chdir(FORGE)
     try:
-        guide, operator, connect = prepare()
+        guide, operator, connect = prepare(args.guide_host)
         if args.prepare_only:
             print(f"Prepared Core/Meta {guide.version} from {guide.meta_source}. No team started.")
             for name, pin in (("GATEWAY", guide.gateway), ("COLONY", operator), ("CONNECT", connect)):

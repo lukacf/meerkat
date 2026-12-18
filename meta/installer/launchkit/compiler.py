@@ -390,10 +390,17 @@ def mob_toml(value, *, native_version=None, runtime_target=None, verified_artifa
     registry = model_registry_lines(((item.provider, item.model) for item in spec.agent_classes),
         native_version=native_version or MOBKIT_VERSION, runtime_target=runtime_target,
         verified_artifacts=verified_artifacts, guide_runtime=guide_runtime, public_runtime=public_runtime)
-    return _render_mob_toml(spec, scoped_connect=scoped_connect, registry=registry)
+    # Only the private sample trial runs under the Guide. Exported definitions
+    # and installed applications must never inherit the Guide's binding.
+    trial_route = None
+    if guide_runtime is not None:
+        if runtime_target is not None or public_runtime:
+            raise ValueError("Choose a trial or an application runtime.")
+        trial_route = guide_runtime.model_configuration
+    return _render_mob_toml(spec, scoped_connect=scoped_connect, registry=registry, trial_route=trial_route)
 
 
-def _render_mob_toml(spec, *, scoped_connect, registry, portable=False):
+def _render_mob_toml(spec, *, scoped_connect, registry, portable=False, trial_route=None):
     """Render native profiles after the caller checks its own host contract."""
     profiles = {row["identity"]: row["profile"] for row in _fixed_identities(spec)} if spec.flows else {}
     reusable = {} if portable else application_profiles(spec)
@@ -450,7 +457,11 @@ def _render_mob_toml(spec, *, scoped_connect, registry, portable=False):
                 lines += [f"[skills.{member_skill}]", 'source = "inline"',
                           f"content = {text(member_prompt)}", ""]
             skills = [item.id + "_role", "launch_comms"] + ([member_skill] if member_skill else [])
-            lines += [f"[profiles.{profile}]", f"model = {_json(item.model)}", f"provider = {_json(item.provider)}",
+            model_lines = [f"model = {_json(item.model)}", f"provider = {_json(item.provider)}"]
+            if trial_route and (item.provider, item.model) == (trial_route["provider"], trial_route["model"]):
+                from .guide_runtime import model_profile_lines
+                model_lines = model_profile_lines(item.provider, item.model, trial_route)
+            lines += [f"[profiles.{profile}]", *model_lines,
                       "external_addressable = true", 'runtime_mode = "turn_driven"', 'resume_overrides = ["model", "provider"]',
                       f"skills = {_json(skills)}", f"peer_description = {text(item.description)}", "",
                       f"[profiles.{profile}.tools]", "comms = true"]

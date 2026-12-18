@@ -395,7 +395,6 @@ async def execute(directory, stop, commands=None):
                     await application.stop()
                     raise
             update_receipt(directory, status="starting", detail="Bootstrapping the frozen proposal's actual native identities and peer graph.")
-            os.environ["MOBKIT_IDENTITY_RESTORE_CONCURRENCY"] = "1"
             if stop.is_set():
                 raise asyncio.CancelledError
             runtime = await build()

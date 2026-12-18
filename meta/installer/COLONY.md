@@ -52,6 +52,16 @@ Forge withholds provider keys from the shell by default. If your route
 requires them, review [provider inheritance](examples/capability-requirements/distribution.md#open-on-this-computer)
 before adding `--inherit-provider-env` to the second command.
 
+On Linux, if you already have a native model binding, you can skip browser
+key setup. Set `XDG_CONFIG_HOME` to your existing private credential directory
+and append `--guide-host "$GUIDE_CONFIG" anthropic claude-opus-5-5 global:guide`
+to the launch command. Use your provider, model and realm:binding names.
+Both paths must be absolute. Use a private config file (0600) and private
+directories (0700) owned by you, without links. Restart Forge after changing
+the file. Forge uses this binding for its own agents and for sample trial
+profiles that match the provider and model. Deployed teams still need their
+own settings. Never put a credential value on the command line.
+
 1. Describe an outcome. Try “Make a private browser game each day.
    Have a second agent check the game before I review it. Run the team
    on this computer.”

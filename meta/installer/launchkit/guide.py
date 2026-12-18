@@ -298,6 +298,19 @@ outcome, when the result is due in workflow and who can release it in authority.
 A daily goal alone never enables scheduling or permits publication. Keep the
 trigger and release decision separate. A private draft can let the person judge
 the result while publication is still undecided.
+For a continuing operation, walk through the next cycle too. In the brief
+identify the first real assignment, how its owner learns about it, who can
+decide a hold, where to check delivery, and which signal determines the next
+action. Ask only for missing decisions that materially change the plan.
+Include a recovery check for owed work after restart. Elapsed time can prompt
+a review. It cannot approve an action or transfer responsibility.
+For ordinary Meta teams with writable WorkGraph tools, put the first handoff
+and its completion evidence in the participating members' instructions.
+Use native orders for assigning work. Have the sender notify the recipient
+with the order ID after the offer and the recipient notify the sender after
+closure. A peer message alone cannot transfer ownership. For a fixed local
+workflow, use the workflow's own step handoff and identify any follow-up
+that still needs a person. Never promise order tools on a read-only team.
 For a local portable team with a reviewed workflow, explain how it keeps
 running when relevant. After confirming a daily start, the operator can
 type /background and confirm in the local Mac or Linux terminal. Reopening

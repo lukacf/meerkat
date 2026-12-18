@@ -182,6 +182,11 @@ def exercise(binary, config, model, root, edit, after_inspection, workbook=False
         print("Core recorded the read and the model returned a Microsoft Learn link.")
         if workbook or single_request:
             reply = require(r'^Agent reply +".*https://learn\.microsoft\.com/.*', result)
+            if single_request and builtin_writer:
+                require(r'^Local setup available\. Use /workbook ', result)
+                if re.search(r"^Candidate 2 |^Open access request\.", result, re.M) or writer.output.exists():
+                    raise AssertionError("A setup suggestion published a candidate or caused an early write")
+                print("Agent proposed the built-in writer before the operator supplied a destination.", flush=True)
             writer.exercise(send, reply[0], single_request=single_request)
     print("Session closed after local workbook creation." if workbook or single_request else
           "Session closed. No account or software installation.")

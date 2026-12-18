@@ -28,6 +28,7 @@ Verify the route and record the provider and model with each result.
 | Discover, review and use a public connector | [Microsoft Learn](#use-an-actual-public-service) | Live Exa search and a real documentation read |
 | Find a connector without granting access | [Slack discovery](#start-with-an-empty-catalog) | Live Exa search of public sources only |
 | Request one channel read and deny it | [Slack review](#review-a-slack-channel) | Live research, fictional registration, no login |
+| Propose both tools for a Slack report | [Slack to Excel](#ask-for-a-slack-report) | Local discovery, fictional registration, no login or public search |
 | Request research and a workbook in one task | [Live service to XLSX](#use-an-actual-public-service) | Microsoft Learn and a local Excel writer |
 | Acquire tools and verify their output | [Workbook](#verify-a-workbook) | Local Slack simulation and XLSX writer |
 | Cancel sign-in and deny access | [Account review](#add-a-hosted-read-during-the-conversation) | Fictional service, no OAuth exchange |
@@ -124,7 +125,12 @@ If you add offers later, local discovery requires all search words to
 match a single candidate. On a miss, Connect can suggest individual
 terms from the query that matched local metadata. A suggested term
 contains no candidate ID and grants no access.
-It can submit a proposal with a public HTTPS citation and a raw operation.
+When no candidate matches, `find_connector` can also show what the host
+can set up. With `--node` this includes a built-in Excel writer. With
+`--slack-app` it includes the registered channel history operation.
+The agent can submit a proposal with the supplied public HTTPS citation
+and operation. The operator still chooses settings and reviews access.
+An existing server or tool name suppresses the corresponding setup option.
 External search is off by default. Pick one route for a public task.
 Both can disclose model-selected queries to a third party. Keep private
 work, channel names and credentials out of these sessions.
@@ -146,15 +152,41 @@ python3 -B "$sample/live_discovery.py" /absolute/path/to/meerkat-connect \
   --config "$MODEL_CONFIG" --model "$MODEL"
 ```
 
-The check asks for a way to read Slack channel history without giving
-the agent a URL or operation. It requires a host-recorded proposal, a
+The user asks for a way to read Slack channel history. With Exa enabled
+and no registered app, the host supplies the supported operation name
+and preferred publisher URL as research leads on a local miss. The
+agent still has to research them. The check requires a host-recorded proposal, a
 retrieved Slack documentation link and a matching tool name in the
 search results. It can fail when results or model decisions change.
-At proposal time the terminal distinguishes a name found in a result
+Hosting a reference does not count as search evidence. At proposal
+time the terminal distinguishes a name found in a result
 for the cited source from one seen elsewhere. Later searches leave
 that record unchanged. A match only establishes that text appeared in an
 excerpt. Check the live service schema and read scope independently.
 Neither search nor a proposal installs software or grants access.
+
+### Ask for a Slack report
+
+The following check asks for the numbers from a Slack channel in an
+Excel spreadsheet, with a total. It starts with no configured operations.
+The user mentions Slack and Excel and gives no tool IDs, file paths or
+instructions about tool calls.
+Use a real tool-capable model and Node 22.2+.
+
+```sh
+sample=connect/crates/meerkat-connect/examples/connect_agent
+python3 -B "$sample/live_discovery.py" /absolute/path/to/meerkat-connect \
+  --config "$MODEL_CONFIG" --model "$MODEL" --workbook --review-channel
+```
+
+The agent must propose both setups from one request with public search
+disabled. The test operator reviews a fictional channel and a private
+destination. The agent has to request both candidates. The operator
+denies the writer, checks the Slack request is still open, cancels
+sign-in and denies access. It reads no messages and writes no workbook.
+Omit `--review-channel` to exercise live Exa research without a registered
+app instead. This variant requires a retrieved Slack reference and an
+operation name in search results. It stops after both proposals.
 
 ### Review a Slack channel
 
@@ -195,17 +227,19 @@ Never paste its contents into the terminal arguments or chat.
 
 ```sh
 meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL" \
-  --exa-search --slack-app "$APP_JSON" "$APP_SHA256" "$PRIVATE_FILE"
+  --slack-app "$APP_JSON" "$APP_SHA256" "$PRIVATE_FILE" \
+  --node "$NODE" --continue-after-approval
 ```
 
-1. Ask the agent to research Slack channel history using only public
-   terms and propose the operation with the Slack MCP reference. Use
-   `/list`. Verify the endpoint, operation and input fields independently.
+1. Ask the agent to put the numbers from a recent page of public channel
+   messages in Excel. Use `/list` to see the agent's proposals.
+   Verify the endpoint, operation and input fields independently.
    The shortcut expects `slack_read_channel` and the Slack reference URL.
 2. Type `/slack N` with the suggestion number. Choose the public channel
    by ID and a limit from 1 to 100. Check the account and the exact
-   arguments. Type `accept slack and continue` to close Exa search for
-   this session, publish the offer and allow the next model turn.
+   arguments. Type `accept slack` to close public search for this
+   session and publish the offer. To add the writer, type `/workbook`,
+   supply a private output directory and confirm `offer excel and continue`.
    The provider sees the channel ID and any returned messages. The
    built-in `--web-search` option cannot be used with `--slack-app`.
 3. When the agent requests access, use `/review N` with the candidate
@@ -213,6 +247,10 @@ meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL" \
    Only `login slack` lets the terminal load the private client file
    and start Core's browser flow. Check the account and permissions.
    After account verification, `connect slack` issues the tool grant.
+4. Review the [Excel writer](../workbook/README.md) separately. The agent
+   can request the tools in either order. Only approve the pair if you
+   may share the messages with your model provider and store the results
+   locally. Check the finished `report.xlsx` against the source page.
 
 The user scope covers public channel history. The tool fixes the channel
 and page size for every call during the ten-minute grant. It can read
@@ -227,7 +265,8 @@ below after reviewing both the [public read](live_public_read.py) and the
 The exercise starts with no candidates. With `--single-request` the user
 asks for both the Microsoft Learn search and an Excel workbook up front.
 The operator selects the built-in Microsoft Learn profile and reviews
-the public read, then supplies the local writer with
+the public read. The check requires the agent to propose the local
+writer before the operator supplies a destination with
 `/workbook` and confirms `offer excel and continue`. The agent has to request
 the writer and finish the original task without a second user prompt.
 The profile supplies the endpoint and checks the live definition before

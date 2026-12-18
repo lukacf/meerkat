@@ -31,8 +31,9 @@ archive digest, destination, ten-minute grant and operation. Enter
 prompts. The same agent can now finish the task. Open `$reports/report.xlsx`
 and verify the three rows and total of 160. The file survives `/quit`.
 
-To add the writer during a conversation, start with `--node` and omit
-`--workbook-output`. Type `/workbook` and enter the absolute canonical path
+To let the agent propose the writer during a conversation, start with
+`--node` and omit `--workbook-output`. Ask for a spreadsheet. Check
+`/list` for the setup suggestion. Type `/workbook` and enter the absolute canonical path
 to an existing private directory you own with no `report.xlsx`. Confirm
 `offer excel and continue` to resume the task or `offer excel` to wait for
 the next turn. Offering alone grants no access. Connect builds an inert

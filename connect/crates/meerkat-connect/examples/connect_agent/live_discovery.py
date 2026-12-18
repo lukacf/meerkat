@@ -1,4 +1,4 @@
-"""Check public connector discovery with a configured model and live Exa MCP."""
+"""Check local setup and public connector discovery with a configured real model."""
 import argparse
 import hashlib
 import json
@@ -19,8 +19,13 @@ TASK = (
     "No installation, sign-in or data access yet."
 )
 
+REPORT = (
+    "I'd like all the numbers from the recent Slack messages in #launch "
+    "in an Excel spreadsheet, with a total at the bottom."
+)
 
-def review_channel(send, number):
+
+def review_channel(send, number, writer=None):
     for command in ("public", "http"):
         output = send(f"/{command} {number}")
         if "Use --slack-app and /slack N" not in output:
@@ -40,7 +45,21 @@ def review_channel(send, number):
                 raise AssertionError("Wrong host read or account")
     if "Public search closed for this session." not in send("accept slack"):
         raise AssertionError("Public search did not close at acceptance")
-    task = send("Please request access to the reviewed Slack channel history read now. Wait for my decision.")
+    if writer is None:
+        task = send("Please request access to the reviewed Slack channel history read now. Wait for my decision.")
+    else:
+        writer.offer(send)
+        task = send("offer excel and continue")
+        if re.search(r"^(Local setup available\.|Use /slack |Connector )", task, re.M):
+            raise AssertionError("Stale setup or connector execution before grants")
+        if not re.search(r"^Open access request\. Use /review 2\b", task, re.M):
+            raise AssertionError("Missing Excel request from the model")
+        review = send("/review 2", b"Type approve excel or deny excel > ")
+        if writer.archive not in review or str(writer.output.parent) not in review:
+            raise AssertionError("Wrong workbook review")
+        if "Access denied." not in send("deny excel") or writer.output.exists():
+            raise AssertionError("Writer denial did not stop the write")
+        print("Denied the writer while the separate Slack request was pending.", flush=True)
     if not re.search(r"^Open access request[.] Use /review 1", task, re.M):
         raise AssertionError("No access request from the model")
     prompt = b"Type approve slack or deny slack > "
@@ -60,9 +79,11 @@ def discover(send, task):
     searches = re.findall(r"^Public search returned [1-5] unverified Exa results\.\r?$",
                           screen, re.M)
     print("Successful public searches", len(searches), flush=True)
-    if task == TASK and not searches:
+    if task in (TASK, REPORT) and not searches:
         raise AssertionError("No live public research returned")
     rows = send("/list")
+    print("Channel history suggestions",
+          len(re.findall(r'^Unverified suggestion .* via "slack_read_channel" ', rows, re.M)), flush=True)
     if re.search(r"^(Candidate |Open access request\.)", screen + "\n" + rows, re.M):
         raise AssertionError("Unexpected catalog entry or grant request")
     if re.search(r"^Proposed public read of ", rows, re.M):
@@ -87,8 +108,30 @@ def discover(send, task):
     return None
 
 
-def exercise(binary, config, model, root, review):
-    args = [binary, "agent", "--config", config, "--model", model, "--exa-search"]
+def registered_report(send, writer):
+    if re.search(r"^(Candidate |Unverified suggestion )", send("/list"), re.M):
+        raise AssertionError("Expected no configured operations")
+    reply = send(REPORT)
+    rows = send("/list")
+    if re.search(r"^(Public search returned |Candidate |Open access request\.|Connector )",
+                 reply + "\n" + rows, re.M):
+        raise AssertionError("Setup request caused an unexpected effect")
+    if not re.search(r"^Local setup available\. Use /workbook ", rows, re.M):
+        raise AssertionError("Missing built-in Excel setup suggestion")
+    slack = re.search(r"^Use /slack ([0-9]+) to review one public channel page ", rows, re.M)
+    if not slack:
+        raise AssertionError("Missing registered Slack setup suggestion")
+    print("Both setups proposed from one report request without external search.", flush=True)
+    review_channel(send, slack[1], writer)
+
+
+def exercise(binary, config, model, root, review, workbook=False):
+    args = [binary, "agent", "--config", config, "--model", model]
+    if not (review and workbook):
+        args.append("--exa-search")
+    if workbook:
+        from report import Report
+        writer = Report(root, args, builtin=True)
     if review:
         # No secret exists. The exercise stops before any login or Slack API call.
         app = root / "app.json"
@@ -99,7 +142,13 @@ def exercise(binary, config, model, root, review):
         app.chmod(0o600)
         args.extend(["--slack-app", app, hashlib.sha256(app.read_bytes()).hexdigest(), root / "absent"])
     with terminal(args, root, os.environ.copy(), timeout=240, private=True) as send:
-        match = discover(send, TASK)
+        if review and workbook:
+            return registered_report(send, writer)
+        match = discover(send, REPORT if workbook else TASK)
+        if workbook:
+            if not re.search(r"^Local setup available\. Use /workbook ", send("/list"), re.M):
+                raise AssertionError("The model did not propose the built-in writer for the report")
+            print("Agent proposed local Excel setup before any candidate was published.", flush=True)
         if review and not match:
             print("Asking for a new proposal citing the main tool reference.", flush=True)
             match = discover(send, (
@@ -130,7 +179,9 @@ if __name__ == "__main__":
     parser.add_argument("--model", required=True)
     parser.add_argument("--review-channel", action="store_true",
                         help="Exercise review with a fictional app and stop before sign-in")
+    parser.add_argument("--workbook", action="store_true",
+                        help="Ask for a Slack-to-Excel report. With --review-channel, disable public search")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         exercise(options.binary.resolve(strict=True), options.config.resolve(strict=True),
-                 options.model, Path(tmp).resolve(), options.review_channel)
+                 options.model, Path(tmp).resolve(), options.review_channel, options.workbook)

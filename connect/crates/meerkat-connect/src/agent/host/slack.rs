@@ -20,6 +20,10 @@ pub(super) struct App {
 }
 
 impl App {
+    pub(super) fn setup(&self) -> super::LocalSetup {
+        self.profile.setup()
+    }
+
     pub(super) fn load(files: &[String], uid: u32) -> Result<Arc<Self>> {
         let [path, pin, secret] = files else {
             return Err("Expected Slack app file, SHA-256 and private secret file".into());
@@ -141,6 +145,32 @@ mod tests {
             ],
             dir.metadata().unwrap().uid(),
         )
+    }
+
+    #[test]
+    fn discovery_advertises_only_the_public_slack_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = load(dir.path(), metadata()).unwrap();
+        let info = app.setup();
+        let encoded = serde_json::to_string(&info).unwrap();
+        for value in [
+            "ATEST",
+            "123.456",
+            "TEXAMPLE",
+            "UEXAMPLE",
+            "3118",
+            "CEXAMPLE",
+            dir.path().to_str().unwrap(),
+        ] {
+            assert!(!encoded.contains(value));
+        }
+        let route = app.profile.offer("CEXAMPLE", 20).unwrap();
+        assert_eq!(info.server, route.offer().server);
+        assert_eq!(info.tool, route.offer().tool);
+        assert_eq!(info.operation, route.offer().operation);
+        assert!(info.available(&super::super::Catalog::default()));
+        assert!(!info.available(&super::super::Catalog::new(vec![route.offer().clone()]).unwrap()));
+        assert!(!app.secret_file.exists());
     }
 
     #[test]

@@ -78,6 +78,82 @@ pub struct Proposal {
     pub public_read: Option<PublicReadDraft>,
 }
 
+/// Public metadata for software the host can configure on request.
+/// This has no activation manifest, candidate ID, settings or grant.
+#[derive(Clone, Debug, Serialize)]
+pub struct LocalSetup {
+    /// Show this only as a lead for public research until the host has
+    /// supplied a reviewed registration.
+    pub requires_registration: bool,
+    pub provider: Id,
+    pub source: String,
+    pub operation: Id,
+    pub description: String,
+    pub server: Id,
+    #[serde(skip)]
+    pub tool: String,
+}
+
+impl LocalSetup {
+    pub(super) fn suggest(
+        setups: &[Self],
+        catalog: &super::Catalog,
+        need: &str,
+        response: &mut Value,
+    ) -> bool {
+        let (leads, ready): (Vec<_>, Vec<_>) = setups
+            .iter()
+            .filter(|s| s.matches(catalog, need))
+            .partition(|s| s.requires_registration);
+        if !ready.is_empty() {
+            response["local_setup"] = json!(ready);
+            response["next"] = json!(
+                "The host can configure this integration. This listing provides no live research. If the user requested verification, research first. If suitable, call propose_connector with the exact provider, operation and source, plus a short public need and rationale. Omit bundle and public_read. The host chooses all settings. Wait for a candidate before requesting access."
+            );
+        } else if !leads.is_empty() {
+            response["research_leads"] = json!(leads);
+            response["next"] = json!(
+                "The host needs a registration. These are research leads only. Use public_search to find the cited reference and verify the operation spelling in public results for the same server. Use separate searches for the publisher and raw tool name if needed. Do not include private details. Propose the operation citing the publisher only if corroborated. Explain what setup remains."
+            );
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// Route only plain setup suggestions. Ignore free text and always
+    /// derive settings and installable bytes from the host's own sources.
+    pub fn matches_proposal(&self, proposal: &Proposal) -> bool {
+        proposal.bundle.is_none()
+            && proposal.public_read.is_none()
+            && proposal.source == self.source
+            && proposal.operation == self.operation.as_str()
+            && proposal
+                .provider
+                .eq_ignore_ascii_case(self.provider.as_str())
+    }
+
+    /// Do not propose setup over an occupied server or published tool name.
+    pub fn available(&self, catalog: &super::Catalog) -> bool {
+        !catalog
+            .0
+            .iter()
+            .any(|entry| entry.server == self.server || entry.tool == self.tool)
+    }
+
+    pub(super) fn matches(&self, catalog: &super::Catalog, need: &str) -> bool {
+        let words = format!(
+            "{} {} {} {}",
+            self.provider, self.server, self.operation, self.description
+        )
+        .to_lowercase();
+        self.available(catalog)
+            && need
+                .split_whitespace()
+                .all(|term| words.contains(&term.to_lowercase()))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProposalError {
     /// The host declined the suggestion without recording it.
@@ -91,6 +167,13 @@ pub enum ProposalError {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait ProposalSink: Send + Sync {
+    /// An optional public reference the host needs for this operation.
+    /// Return only host-owned metadata. This lookup must be side-effect free
+    /// and deterministic. A suggestion never supplies a network destination.
+    fn review_reference(&self, _proposal: &Proposal) -> Option<&'static str> {
+        None
+    }
+
     /// Deduplicate by session, run and call ID. Reject conflicting payloads
     /// under the same identity. Complete the handoff before returning.
     async fn submit(
@@ -206,6 +289,7 @@ pub(super) async fn dispatch(
     let run = context.run_id().ok_or_else(denied)?;
     let proposal = parse(call)?;
     let _entered = context.enter_reviewed_effect(call, None)?;
+    let reference = sink.review_reference(&proposal);
     sink.submit(session, run, call.id, proposal)
         .await
         .map_err(|e| match e {
@@ -214,6 +298,13 @@ pub(super) async fn dispatch(
                 "Proposal receipt is uncertain. Check with the host before submitting again.",
             ),
         })?;
+    if let Some(reference) = reference {
+        return Ok(json!({
+            "status":"submitted_for_review",
+            "review_reference":reference,
+            "next":"The host recorded this suggestion but needs a different citation for this operation. Nothing was installed or approved. Check the review_reference against public search results and verify the same provider and operation. Only if supported, submit one corrected proposal citing the retrieved reference. Otherwise tell the user what is missing."
+        }));
+    }
     Ok(json!({
         "status":"submitted_for_review",
         "next":"The host received the suggestion. Nothing was installed or approved. Wait for independent review, then use find_connector to check for a candidate."

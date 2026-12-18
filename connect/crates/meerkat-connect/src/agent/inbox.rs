@@ -75,6 +75,11 @@ impl Inbox {
 
 #[async_trait]
 impl ProposalSink for Inbox {
+    fn review_reference(&self, proposal: &Proposal) -> Option<&'static str> {
+        self.search.as_ref()?;
+        meerkat_connect::provisioning::slack::review_reference(proposal)
+    }
+
     async fn submit(
         &self,
         session: &SessionId,
@@ -171,6 +176,49 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("/public 2")
+        );
+    }
+
+    #[tokio::test]
+    async fn research_can_correct_a_channel_citation_only_with_a_new_submission() {
+        use meerkat_connect::provisioning::slack;
+        let session = SessionId::new();
+        let run = RunId::new();
+        let mut lead = proposal(slack::OPERATION);
+        lead.provider = "Slack".into();
+        let original = lead.clone();
+        let offline = Inbox::new(session.clone(), None);
+        assert!(offline.review_reference(&lead).is_none());
+        let inbox = Inbox::new(session.clone(), Some(Arc::new(Exa::default())));
+        assert!(
+            inbox
+                .review_reference(&proposal("other_operation"))
+                .is_none()
+        );
+        let reference = inbox.review_reference(&lead).unwrap();
+        assert!(!slack::suggestion(&lead));
+        inbox
+            .submit(&session, &run, "a", lead.clone())
+            .await
+            .unwrap();
+        lead.source = reference.into();
+        assert!(slack::suggestion(&lead));
+        assert!(inbox.review_reference(&lead).is_none());
+        assert_eq!(
+            inbox.submit(&session, &run, "a", lead.clone()).await,
+            Err(ProposalError::Refused)
+        );
+        inbox
+            .submit(&session, &run, "b", lead.clone())
+            .await
+            .unwrap();
+        assert_eq!(inbox.proposals().unwrap(), [original, lead]);
+        assert!(
+            inbox
+                .observation(1)
+                .unwrap()
+                .unwrap()
+                .contains("Citation absent")
         );
     }
 

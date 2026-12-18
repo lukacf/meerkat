@@ -161,7 +161,7 @@ impl Catalog {
 
     // On a multi-word miss, suggest only terms from the original query.
     // A partial match never returns an offer or a requestable candidate ID.
-    fn refinements<'a>(&self, need: &'a str) -> Vec<&'a str> {
+    fn refinements<'a>(&self, need: &'a str, extra: impl Fn(&str) -> bool) -> Vec<&'a str> {
         if need.split_whitespace().nth(1).is_none() {
             return Vec::new();
         }
@@ -170,7 +170,9 @@ impl Catalog {
             .split_whitespace()
             .filter(|term| term.chars().count() >= 3)
         {
-            if !terms.contains(&term) && self.0.iter().any(|entry| entry.matches(term)) {
+            if !terms.contains(&term)
+                && (self.0.iter().any(|entry| entry.matches(term)) || extra(term))
+            {
                 terms.push(term);
                 if terms.len() == 4 {
                     break;
@@ -216,6 +218,8 @@ pub struct ConnectorTools {
     search: Option<Arc<dyn meerkat_llm_core::WebSearchExecutor>>,
     #[cfg(feature = "connector-research")]
     proposals: Option<Arc<dyn proposal::ProposalSink>>,
+    #[cfg(feature = "connector-research")]
+    setups: Vec<proposal::LocalSetup>,
 }
 
 #[derive(Deserialize)]
@@ -279,6 +283,8 @@ impl ConnectorTools {
             search: None,
             #[cfg(feature = "connector-research")]
             proposals: None,
+            #[cfg(feature = "connector-research")]
+            setups: Vec::new(),
         })
     }
 
@@ -307,6 +313,34 @@ impl ConnectorTools {
         }
         self.proposals = Some(sink);
         self
+    }
+
+    /// Advertise a host setup option on a local miss. Register the proposal
+    /// sink first. Actual catalog entries always take precedence.
+    #[cfg(feature = "connector-research")]
+    pub fn with_local_setup(mut self, setup: proposal::LocalSetup) -> Result<Self, &'static str> {
+        if self.proposals.is_none()
+            || (setup.requires_registration && self.search.is_none())
+            || self.setups.len() >= 10
+            || !lead::valid(
+                setup.server.as_str(),
+                setup.provider.as_str(),
+                &setup.source,
+                setup.operation.as_str(),
+                &setup.description,
+            )
+            || self.setups.iter().any(|other| {
+                other.server == setup.server
+                    || other.tool == setup.tool
+                    || (other.source == setup.source && other.operation == setup.operation)
+            })
+        {
+            return Err(
+                "Expected distinct local software with public metadata and a proposal host",
+            );
+        }
+        self.setups.push(setup);
+        Ok(self)
     }
 
     async fn find(
@@ -348,7 +382,20 @@ impl ConnectorTools {
         }
         if entries.is_empty() && after.is_none() {
             if !public_search {
-                let terms = catalog.refinements(&need);
+                #[cfg(feature = "connector-research")]
+                if proposal::LocalSetup::suggest(&self.setups, catalog, &need, &mut response) {
+                    return Ok(response);
+                }
+                let terms = catalog.refinements(&need, |_term| {
+                    #[cfg(feature = "connector-research")]
+                    {
+                        self.setups.iter().any(|s| s.matches(catalog, _term))
+                    }
+                    #[cfg(not(feature = "connector-research"))]
+                    {
+                        false
+                    }
+                });
                 if !terms.is_empty() {
                     response["local_terms"] = json!(terms);
                     response["next"] = json!(
@@ -512,12 +559,19 @@ mod tests {
     fn suggested_terms_do_not_turn_a_partial_match_into_a_candidate() {
         let catalog = Catalog::new(vec![entry()]).unwrap();
         assert!(catalog.page("Excel delete", None).unwrap().0.is_empty());
-        assert_eq!(catalog.refinements("Excel delete Excel"), ["Excel"]);
+        assert_eq!(
+            catalog.refinements("Excel delete Excel", |_| false),
+            ["Excel"]
+        );
         assert_eq!(catalog.page("Excel", None).unwrap().0.len(), 1);
-        assert!(catalog.refinements("other").is_empty());
-        assert!(catalog.refinements("unknown service").is_empty());
-        assert!(catalog.refinements("in an").is_empty());
-        assert!(Catalog::default().refinements("Excel workbook").is_empty());
+        assert!(catalog.refinements("other", |_| false).is_empty());
+        assert!(catalog.refinements("unknown service", |_| false).is_empty());
+        assert!(catalog.refinements("in an", |_| false).is_empty());
+        assert!(
+            Catalog::default()
+                .refinements("Excel workbook", |_| false)
+                .is_empty()
+        );
     }
 
     #[test]

@@ -1,7 +1,11 @@
 //! An account-backed Slack channel read for embedding hosts. Core owns
 //! the OAuth client, sign-in and grant. The host owns all operator choices.
 mod identity;
-use super::{ContentDigest, http::HttpOffer, proposal::Proposal};
+use super::{
+    ContentDigest, Id,
+    http::HttpOffer,
+    proposal::{LocalSetup, Proposal},
+};
 use meerkat::{
     HostAuthService, McpOAuthAccountStrategy, McpOAuthClientAuthMethod, McpOAuthClientProfile,
     McpOAuthClientSecret, McpServerIdentity,
@@ -28,6 +32,10 @@ pub const ENDPOINT: &str = "https://mcp.slack.com/mcp";
 const ISSUER: &str = "https://mcp.slack.com";
 pub const OPERATION: &str = "slack_read_channel";
 pub const SCOPE: &str = "channels:history";
+const REFERENCE: &str = "https://docs.slack.dev/ai/slack-mcp-server/";
+const SERVER: &str = "slack";
+const TOOL: &str = "slack_channel_history";
+const DESCRIPTION: &str = "Read a single page of recent public Slack channel messages. This may omit older messages and thread replies.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -51,19 +59,45 @@ fn slack_id(value: &str, prefix: char) -> bool {
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
 }
 
+fn channel_read(proposal: &Proposal) -> bool {
+    proposal.operation == OPERATION && proposal.bundle.is_none() && proposal.public_read.is_none()
+}
+
 /// Classify a citation for operator review. Never selects an app or scope.
 pub fn suggestion(proposal: &Proposal) -> bool {
-    proposal.operation == OPERATION
-        && proposal.bundle.is_none()
-        && proposal.public_read.is_none()
-        && matches!(
-            proposal.source.as_str(),
-            "https://docs.slack.dev/ai/slack-mcp-server"
-                | "https://docs.slack.dev/ai/slack-mcp-server/"
-        )
+    channel_read(proposal)
+        && (proposal.source == REFERENCE || proposal.source == REFERENCE.trim_end_matches('/'))
+}
+
+/// Help the agent correct a citation. This never rewrites a submitted proposal.
+pub fn review_reference(proposal: &Proposal) -> Option<&'static str> {
+    (channel_read(proposal) && !suggestion(proposal)).then_some(REFERENCE)
+}
+
+/// The host understands this operation, but still needs app registration
+/// and independent verification. Never treat the lead as search evidence.
+pub fn research_lead() -> LocalSetup {
+    LocalSetup {
+        requires_registration: true,
+        provider: Id::new("Slack").expect("valid publisher"),
+        source: REFERENCE.into(),
+        operation: Id::new(OPERATION).expect("valid Slack operation"),
+        description: format!("Account sign-in required for channel history. {DESCRIPTION}"),
+        server: Id::new(SERVER).expect("valid Slack server"),
+        tool: TOOL.into(),
+    }
 }
 
 impl SlackApp {
+    /// A registered host can invite a request for channel history before
+    /// choosing a channel. No workspace, account or client data is exposed.
+    pub fn setup(&self) -> LocalSetup {
+        LocalSetup {
+            requires_registration: false,
+            ..research_lead()
+        }
+    }
+
     /// Validate operator-supplied metadata against a separate review pin.
     pub fn reviewed(bytes: &[u8], pin: &ContentDigest) -> Result<Self, SlackError> {
         if bytes.len() > 4096 || ContentDigest::of_bytes(bytes) != *pin {
@@ -115,7 +149,7 @@ impl SlackApp {
     }
 
     fn matches(&self, target: &McpServerIdentity) -> bool {
-        target.server_name() == "slack"
+        target.server_name() == SERVER
             && target.server_url() == ENDPOINT
             && target.expected_account() == Some(self.registration.account.as_str())
     }
@@ -168,13 +202,56 @@ impl SlackApp {
             return Err(SlackError::Channel);
         }
         let bytes = toolkit_package::canonical_json(&json!({
-            "server":"slack", "operation":OPERATION, "tool":"slack_channel_history",
+            "server":SERVER, "operation":OPERATION, "tool":TOOL,
             "url":ENDPOINT, "account":self.registration.account,
             "resource":channel, "purpose":"channel-history",
-            "description":"Read a single page of recent public Slack channel messages. This may omit older messages and thread replies.",
+            "description":DESCRIPTION,
             "public_arguments":{"channel_id":channel,"limit":limit}
-        })).map_err(|_|SlackError::Channel)?;
+        }))
+        .map_err(|_| SlackError::Channel)?;
         HttpOffer::reviewed(&bytes, &ContentDigest::of_bytes(&bytes))
             .map_err(|_| SlackError::Channel)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_registration_yields_only_inert_research_metadata() {
+        let mut response = json!({"candidates": [], "more": false});
+        let setup = research_lead();
+        let catalog = crate::provisioning::Catalog::default();
+        assert!(LocalSetup::suggest(
+            std::slice::from_ref(&setup),
+            &catalog,
+            "Slack",
+            &mut response
+        ));
+        assert_eq!(response["research_leads"][0]["source"], REFERENCE);
+        assert!(response["research_leads"][0].get("id").is_none());
+        for key in [
+            "local_setup",
+            "research",
+            "citations",
+            "account",
+            "credentials",
+        ] {
+            assert!(response.get(key).is_none());
+        }
+        let registered = LocalSetup {
+            requires_registration: false,
+            ..setup
+        };
+        let mut response = json!({"candidates": [], "more": false});
+        assert!(LocalSetup::suggest(
+            &[registered],
+            &catalog,
+            "Slack",
+            &mut response
+        ));
+        assert_eq!(response["local_setup"][0]["operation"], OPERATION);
+        assert!(response.get("research_leads").is_none());
     }
 }

@@ -13,8 +13,10 @@ or [review a release](examples/connect_agent/README.md#prepare-a-suggested-relea
 from the agent's research without writing a recipe. The host uses
 Core's model factory, native decisions, grant checks and live router.
 The [local Excel writer](examples/workbook/README.md) accepts a table from
-any approved source. It can also be offered to an existing conversation
-with `/offer`. The Slack simulation requires no external service account.
+any approved source. With `--node` and `--slack-app` the agent can
+[propose both tools](examples/connect_agent/README.md#ask-for-a-slack-report)
+before you select a destination or channel. Neither public search nor a
+prebuilt recipe is required for those proposals.
 
 Use the [live workbook check](examples/connect_agent/README.md#check-a-real-model)
 to verify the agent can discover both tools and produce the expected cells
@@ -22,7 +24,8 @@ from fresh input on the configured provider. Record which provider and
 model handled the call. Add `--reopen-model "$SECOND_MODEL"` to exercise
 new requests against retained installations after closing the first session.
 The [live discovery check](examples/connect_agent/README.md#start-with-an-empty-catalog)
-separately starts with no recipes or supplied citation. It sends public
+separately starts with no recipes. The host can suggest a public reference
+for the agent to verify. The agent sends public
 searches to Exa through the standalone host's opt-in `--exa-search` route.
 Treat scripted model runs as protocol checks.
 
@@ -200,6 +203,33 @@ This local path supports one explicitly mapped operation per
 self-contained Node MCPB with public arguments and no account. It refuses
 governed attachment. Governed realms must use their native installation and
 attachment controls. Stock realm hosts may need to reopen after installation.
+
+### Make host setup options discoverable
+
+With `connector-research`, register a proposal sink using `with_proposals`.
+Then add public setup metadata with `with_local_setup`. For example,
+use `workbook::setup()?` for a host able to run the embedded writer or
+`SlackApp::setup` on a reviewed registration. Keep the account, secrets,
+channel and destination out of this metadata. A local miss can return
+`local_setup` with a provider, citation, operation, server and description.
+The agent still needs to propose the setup. The host can recognize a
+plain proposal using `LocalSetup::matches_proposal` and check
+`LocalSetup::available` against the latest catalog. Treat every field
+of the proposal as untrusted. Construct the candidate independently.
+Only the resulting candidate has an ID for a Core access request.
+
+When registration is missing, register the public search executor before
+adding a setup with `requires_registration` set. For example, use
+`slack::research_lead()` in place of the registered Slack setup. Matching
+local searches then show `research_leads`. These supply a starting point
+for research and are excluded from the recorded search results. Only an
+explicit public search calls the executor.
+
+A proposal sink can return a host-owned public citation from
+`review_reference` when a suggestion names a known operation but cites
+the wrong source. The original suggestion and its evidence stay intact.
+The agent can check that reference against live public results and send a
+new suggestion. The terminal enables this for Slack when Exa is configured.
 
 ### Offer a local Excel writer
 

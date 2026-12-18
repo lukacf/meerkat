@@ -1,7 +1,7 @@
 //! A local, account-free Excel writer from the sources shipped with Connect.
 //! Building a package neither starts a server nor authorizes writing a report.
 
-use super::{ContentDigest, DeclaredEffect, Id, recipe::Recipe};
+use super::{ContentDigest, DeclaredEffect, Id, proposal::LocalSetup, recipe::Recipe};
 use std::{collections::BTreeMap, os::unix::fs::MetadataExt, path::Path};
 use toolkit_package::{canonical_json, local_artifacts::pack_node_mcpb};
 use url::Url;
@@ -20,6 +20,37 @@ pub enum WorkbookError {
     Output,
     #[error("Invalid built-in workbook package")]
     Package,
+}
+
+/// Discover the built-in operation without a destination, mirror or package.
+pub fn setup() -> Result<LocalSetup, WorkbookError> {
+    let manifest = serde_json::from_slice(MANIFEST).map_err(|_| WorkbookError::Package)?;
+    let tool = serde_json::from_slice(TOOL).map_err(|_| WorkbookError::Package)?;
+    metadata(&manifest, &tool)
+}
+
+fn metadata(
+    manifest: &serde_json::Value,
+    tool: &serde_json::Value,
+) -> Result<LocalSetup, WorkbookError> {
+    let name = |data: &serde_json::Value| {
+        Id::new(data["name"].as_str().ok_or(WorkbookError::Package)?)
+            .map_err(|_| WorkbookError::Package)
+    };
+    let server = name(manifest)?;
+    let operation = name(tool)?;
+    Ok(LocalSetup {
+        requires_registration: false,
+        provider: Id::new("meerkat").map_err(|_| WorkbookError::Package)?,
+        source: SOURCE.into(),
+        description: manifest["description"]
+            .as_str()
+            .ok_or(WorkbookError::Package)?
+            .into(),
+        tool: format!("{server}_{operation}"),
+        server,
+        operation,
+    })
 }
 
 /// Build inert archive bytes and a host-specific recipe. The caller chooses
@@ -71,28 +102,24 @@ pub fn package(output: &Path, mirror: &Path) -> Result<(Recipe, Vec<u8>), Workbo
     let archive_digest = ContentDigest::of_bytes(&archive);
     let archive_url = Url::from_file_path(mirror.join(format!("{archive_digest}.mcpb")))
         .map_err(|_| WorkbookError::Path)?;
-    let operation = Id::new(tool["name"].as_str().ok_or(WorkbookError::Package)?)
-        .map_err(|_| WorkbookError::Package)?;
-    let field = |key: &str| {
-        manifest[key]
-            .as_str()
-            .map(str::to_owned)
-            .ok_or(WorkbookError::Package)
-    };
+    let setup = metadata(&manifest, &tool)?;
     let recipe = Recipe {
-        publisher: Id::new("meerkat").map_err(|_| WorkbookError::Package)?,
-        name: Id::new(field("name")?).map_err(|_| WorkbookError::Package)?,
-        version: field("version")?,
-        description: field("description")?,
+        publisher: setup.provider,
+        name: setup.server,
+        version: manifest["version"]
+            .as_str()
+            .ok_or(WorkbookError::Package)?
+            .into(),
+        description: setup.description,
         license: "MIT OR Apache-2.0".into(),
-        source: SOURCE.into(),
+        source: setup.source,
         archive_url: archive_url.into(),
         archive_digest,
         entrypoint: "server.mjs".into(),
         arguments: vec![output.clone()],
         configuration: BTreeMap::from([("output".to_owned(), output)]),
-        tool: format!("excel_{operation}"),
-        operation,
+        tool: setup.tool,
+        operation: setup.operation,
         schema_digest: ContentDigest::of_bytes(
             &canonical_json(&tool["inputSchema"]).map_err(invalid)?,
         ),
@@ -105,7 +132,55 @@ pub fn package(output: &Path, mirror: &Path) -> Result<(Recipe, Vec<u8>), Workbo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::provisioning::{Catalog, proposal::Proposal};
     use std::os::unix::fs::{PermissionsExt, symlink};
+
+    #[test]
+    fn a_local_suggestion_cannot_supply_an_activation_or_redirect_setup() {
+        let setup = setup().unwrap();
+        let mut proposal = Proposal {
+            need: "A spreadsheet".into(),
+            provider: setup.provider.to_string(),
+            source: setup.source.clone(),
+            operation: setup.operation.to_string(),
+            rationale: "Make a report".into(),
+            public_read: None,
+            bundle: None,
+        };
+        let empty = Catalog::default();
+        assert!(setup.matches(&empty, "Excel workbook"));
+        assert!(setup.matches(&empty, "xlsx"));
+        assert!(!setup.matches(&empty, "excel delete"));
+        assert_eq!(
+            empty.refinements("excel delete", |term| setup.matches(&empty, term)),
+            ["excel"]
+        );
+        assert!(setup.matches_proposal(&proposal));
+        let public = serde_json::to_value(&setup).unwrap();
+        for key in [
+            "tool",
+            "id",
+            "manifest",
+            "arguments",
+            "configuration",
+            "archive_url",
+        ] {
+            assert!(public.get(key).is_none());
+        }
+        proposal.operation = "delete_workbook".into();
+        assert!(!setup.matches_proposal(&proposal));
+        proposal.operation = setup.operation.to_string();
+        proposal.source.push_str("/other");
+        assert!(!setup.matches_proposal(&proposal));
+        proposal.source = setup.source.clone();
+        proposal.public_read = Some(
+            serde_json::from_value(serde_json::json!({
+                "resource":"sheet","purpose":"read","arguments":{"query":"public"}
+            }))
+            .unwrap(),
+        );
+        assert!(!setup.matches_proposal(&proposal));
+    }
 
     #[test]
     fn only_the_recipe_depends_on_the_output_directory() {
@@ -118,6 +193,17 @@ mod tests {
         }
         let (a, bytes) = package(&output, &root).unwrap();
         let (b, second) = package(&root, &root).unwrap();
+        let setup = setup().unwrap();
+        let mut offer = a.documents().unwrap().offer;
+        assert_eq!(setup.server, offer.server);
+        assert_eq!(setup.operation, offer.operation);
+        assert_eq!(setup.tool, offer.tool);
+        assert!(!setup.available(&Catalog::new(vec![offer.clone()]).unwrap()));
+        offer.server = Id::new("other").unwrap();
+        assert!(!setup.available(&Catalog::new(vec![offer.clone()]).unwrap()));
+        offer.server = setup.server.clone();
+        offer.tool = "another_tool".into();
+        assert!(!setup.available(&Catalog::new(vec![offer]).unwrap()));
         assert_eq!(bytes, second);
         assert_eq!(a.archive_digest, ContentDigest::of_bytes(&bytes));
         assert_ne!(

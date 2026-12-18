@@ -95,15 +95,31 @@ impl<'a> Accounts<'a> {
             .unwrap_or_else(|message| message)
     }
 
+    pub(super) async fn phase(
+        &self,
+        server: &Id,
+    ) -> std::result::Result<HostMcpAuthPhase, &'static str> {
+        Ok(self.status(server).await?.phase)
+    }
+
+    pub(super) async fn status(
+        &self,
+        server: &Id,
+    ) -> std::result::Result<meerkat::HostMcpAuthStatus, &'static str> {
+        let binding = self
+            .sources
+            .http_reads()
+            .get(server)
+            .ok_or("Unknown HTTP route.")?;
+        self.auth
+            .mcp_status(binding.read.identity())
+            .await
+            .map_err(|_| "Account status unavailable.")
+    }
+
     pub async fn verify_startup(&self, guided: bool) -> Result<()> {
         for server in self.sources.startup_servers() {
-            let target = self.sources.http_reads()[server].read.identity();
-            let phase = self
-                .auth
-                .mcp_status(target)
-                .await
-                .map_err(|_| "Account status unavailable.")?
-                .phase;
+            let phase = self.phase(server).await?;
             if phase == HostMcpAuthPhase::Authorized {
                 continue;
             }

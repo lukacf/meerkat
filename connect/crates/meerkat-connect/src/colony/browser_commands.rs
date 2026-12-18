@@ -1,0 +1,600 @@
+//! The private operator channel carries selections, never Meta methods, grant
+//! targets, credentials or runnable bindings. The live host builds a review,
+//! then rechecks it at confirmation. A private build additionally requires
+//! the original pending approval that Meta holds for its exact bytes.
+
+mod publication;
+
+use super::{
+    daily,
+    http::{AccountAction, Accounts},
+    operator::{self, Read, Review},
+    reload,
+};
+use meerkat::{
+    CalendarFieldSpec, CreateScheduleRequest, Schedule, ScheduleId, ScheduleRevision, TriggerSpec,
+};
+use meerkat_mobkit::{UnifiedRuntime, handle_unified_rpc_json, rpc::IdentityFirstContext};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+use uuid::Uuid;
+
+type Result<T> = std::result::Result<T, &'static str>;
+const REVIEW_TTL: Duration = Duration::from_secs(300);
+const STALE: &str = "This review has changed or expired. Refresh the controls and review again.";
+const CALENDAR: &str = "The workflow calendar is unavailable.";
+const UNCONFIRMED: &str =
+    "Meta could not confirm the result. Check the current state before retrying.";
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum Request {
+    Controls {},
+    Delivery(publication::Selection),
+    Publish(publication::Selection),
+    Review {
+        operation: Operation,
+        identity: String,
+        tool: String,
+    },
+    Daily {
+        time: String,
+        timezone: String,
+        flow: String,
+        #[serde(default = "empty_params")]
+        params_json: String,
+    },
+    Unschedule {
+        id: ScheduleId,
+    },
+    Confirm {
+        review_id: Uuid,
+    },
+    Cancel {
+        review_id: Uuid,
+    },
+}
+
+fn empty_params() -> String {
+    "{}".to_owned()
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Operation {
+    Grant,
+    Revoke,
+    Respawn,
+    Login,
+    Logout,
+    Account,
+}
+
+pub(super) struct Host<'a> {
+    pub(super) runtime: &'a UnifiedRuntime,
+    pub(super) review: &'a Review,
+    pub(super) inputs: &'a reload::Inputs<'a>,
+    pub(super) accounts: Option<&'a Accounts<'a>>,
+    pub(super) scheduler: Option<&'a daily::Daily>,
+    pub(super) context: &'a IdentityFirstContext,
+}
+
+#[derive(Default)]
+pub(super) struct Commands {
+    pending: Option<Pending>,
+    publication: Option<Box<publication::Holding>>,
+}
+
+struct Pending {
+    id: Uuid,
+    offered: Instant,
+    request: Request,
+    details: Value,
+    // A changed account or pending sign-in must invalidate the decision.
+    // Only its phase crosses the operator channel.
+    account: Option<Box<meerkat::HostMcpAuthStatus>>,
+}
+
+impl Pending {
+    fn validate<'a>(self, plan: Plan<'a>) -> Result<Effect<'a>> {
+        if self.offered.elapsed() >= REVIEW_TTL
+            || plan.details != self.details
+            || plan.account != self.account
+        {
+            return Err(STALE);
+        }
+        Ok(plan.effect)
+    }
+}
+
+struct Plan<'a> {
+    summary: &'static str,
+    details: Value,
+    account: Option<Box<meerkat::HostMcpAuthStatus>>,
+    effect: Effect<'a>,
+}
+
+enum Effect<'a> {
+    Grant(&'a Read),
+    Revoke(&'a Read, String),
+    Respawn(&'a Read, String),
+    Account(&'a super::Id, AccountAction),
+    Create(Box<CreateScheduleRequest>),
+    Remove(ScheduleId, ScheduleRevision),
+}
+
+impl Commands {
+    fn offer(&mut self, request: Request, plan: Plan<'_>) -> Value {
+        let id = Uuid::new_v4();
+        let reply = json!({"review_id":id, "summary":plan.summary, "details":plan.details});
+        self.pending = Some(Pending {
+            id,
+            offered: Instant::now(),
+            request,
+            details: plan.details,
+            account: plan.account,
+        });
+        reply
+    }
+
+    fn take(&mut self, id: Uuid) -> Result<Pending> {
+        self.pending
+            .take()
+            .filter(|p| p.id == id && p.offered.elapsed() < REVIEW_TTL)
+            .ok_or(STALE)
+    }
+
+    pub(super) async fn withdraw(&mut self, runtime: &UnifiedRuntime) -> crate::Result<()> {
+        if let Some(holding) = self.publication.take() {
+            Box::pin(holding.withdraw(runtime)).await?;
+        }
+        Ok(())
+    }
+
+    pub(super) async fn execute(&mut self, request: Request, host: &Host<'_>) -> Result<Value> {
+        match request {
+            Request::Delivery(selection) => {
+                host.check()?;
+                Box::pin(selection.delivery(host)).await
+            }
+            Request::Confirm { review_id } | Request::Cancel { review_id }
+                if self.publication.is_some() =>
+            {
+                let holding = self.publication.take().ok_or(STALE)?;
+                Box::pin(holding.decide(
+                    host,
+                    review_id,
+                    matches!(request, Request::Confirm { .. }),
+                ))
+                .await
+            }
+            Request::Cancel { review_id } => {
+                self.take(review_id)?;
+                Ok(json!({"message":"Review cancelled."}))
+            }
+            Request::Controls {} => {
+                host.check()?;
+                host.controls().await
+            }
+            Request::Confirm { review_id } => {
+                // Consume even on uncertainty, expired grants or interrupted RPC.
+                let pending = self.take(review_id)?;
+                host.check()?;
+                let plan = host.plan(&pending.request).await?;
+                let effect = pending.validate(plan)?;
+                host.check()?;
+                let message = host.apply(effect).await?;
+                Ok(json!({"message":message}))
+            }
+            request => {
+                self.pending = None;
+                self.withdraw(host.runtime)
+                    .await
+                    .map_err(|_| publication::UNCONFIRMED)?;
+                host.check()?;
+                if let Request::Publish(selection) = request {
+                    let (holding, prompt) = Box::pin(selection.hold(host)).await?;
+                    self.publication = Some(holding);
+                    return Ok(prompt);
+                }
+                let plan = host.plan(&request).await?;
+                Ok(self.offer(request, plan))
+            }
+        }
+    }
+}
+
+fn selection<'a>(review: &'a Review, identity: &str, tool: &str) -> Result<&'a Read> {
+    let mut matches = review
+        .available
+        .iter()
+        .filter(|row| row.identity.as_str() == identity && row.name.as_str() == tool);
+    let row = matches.next().ok_or(STALE)?;
+    matches.next().is_none().then_some(row).ok_or(STALE)
+}
+
+fn read_view(review: &Review, row: &Read, list: &Value) -> Value {
+    let mut view = operator::report(row);
+    view["tool"] = json!(row.name);
+    view["server"] = json!(row.mcp_server);
+    if let Some(public) = review.public_reads.get(row.name.as_str()) {
+        view["public_read"] = public.clone();
+    }
+    view["gated"] = json!(operator::gated(row, &list["gate"]));
+    view["running_build"] = json!(list["gate"]["running"].is_object());
+    view["complete"] = json!(operator::complete_listing(list));
+    view["active"] = Value::Array(
+        list["grants"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|g| operator::active_grant(row, g))
+            .map(|g| json!({"grant_id":g["grant_id"], "expires_at_ms":g["expires_at_ms"]}))
+            .collect(),
+    );
+    view
+}
+
+fn schedule_view(review: &Review, row: &Schedule) -> Value {
+    let mut view = json!({
+        "id":row.schedule_id, "revision":row.revision, "flow":row.config.name,
+        "time":null, "timezone":null, "phase":row.phase,
+        "current":daily::current(review, &row.target),
+    });
+    if let TriggerSpec::Calendar(calendar) = &row.trigger
+        && let (CalendarFieldSpec::Values(h), CalendarFieldSpec::Values(m)) =
+            (&calendar.hour, &calendar.minute)
+        && h.len() == 1
+        && m.len() == 1
+    {
+        view["time"] = json!(format!("{:02}:{:02}", h[0], m[0]));
+        view["timezone"] = json!(calendar.timezone);
+    }
+    view
+}
+
+impl<'a> Host<'a> {
+    fn check(&self) -> Result<()> {
+        if !self.runtime.speaks_for_composition()
+            || !self.inputs.files_unchanged()
+            || !self
+                .review
+                .flows
+                .matches_definition(self.runtime.mob_handle().definition())
+        {
+            return Err(STALE);
+        }
+        Ok(())
+    }
+
+    fn calendar(&self) -> Result<&daily::Daily> {
+        self.scheduler
+            .filter(|owner| owner.running())
+            .ok_or(CALENDAR)
+    }
+
+    async fn rpc(&self, method: &'static str, params: Value) -> Result<Value> {
+        let line = json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}).to_string();
+        let reply = Box::pin(handle_unified_rpc_json(
+            self.runtime,
+            &line,
+            Duration::from_secs(60),
+            None,
+            Some(self.context),
+        ))
+        .await;
+        let mut reply: Value = serde_json::from_str(&reply).map_err(|_| UNCONFIRMED)?;
+        if reply["id"] != 1 || !reply["error"].is_null() || !reply["result"].is_object() {
+            return Err(UNCONFIRMED);
+        }
+        Ok(reply["result"].take())
+    }
+
+    async fn grants(&self, row: &Read) -> Result<Value> {
+        self.rpc("meta/tool_grants/list", json!({"identity":row.identity}))
+            .await
+    }
+
+    async fn controls(&self) -> Result<Value> {
+        let mut reads = Vec::new();
+        let mut listings = BTreeMap::new();
+        // Bound these observations across the whole roster. A busy member
+        // must not prevent the operator from reaching Core's calendar.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        for row in &self.review.available {
+            let entry = listings.entry(row.identity.as_str());
+            // An unavailable listing is not evidence of no grants. Preserve
+            // access to the other members and to Core's calendar.
+            let list = match entry {
+                std::collections::btree_map::Entry::Vacant(e) => {
+                    let grants = if tokio::time::Instant::now() < deadline {
+                        tokio::time::timeout_at(deadline, self.grants(row))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                    } else {
+                        None
+                    };
+                    e.insert(grants.unwrap_or(Value::Null))
+                }
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+            };
+            reads.push(read_view(self.review, row, list));
+        }
+        let mut schedules = Vec::new();
+        if self.scheduler.is_some() {
+            let owner = self.calendar()?;
+            for row in owner.list().await.map_err(|_| CALENDAR)? {
+                if daily::workflow(&row.target).is_none() {
+                    continue;
+                }
+                let mut view = schedule_view(self.review, &row);
+                view["next_due_at_utc"] =
+                    json!(owner.next_due(&row.schedule_id).await.ok().flatten());
+                schedules.push(view);
+            }
+        }
+        let (builds, complete) = publication::recent(self).await;
+        Ok(json!({
+            "reads":reads, "workflows":self.review.flows.report(), "schedules":schedules,
+            "publications":self.review.publications, "builds":builds, "builds_complete":complete
+        }))
+    }
+
+    async fn plan(&self, request: &Request) -> Result<Plan<'a>> {
+        let mut plan = match request {
+            Request::Review {
+                operation,
+                identity,
+                tool,
+            } => {
+                let row = selection(self.review, identity, tool)?;
+                self.access(row, *operation).await?
+            }
+            Request::Daily {
+                time,
+                timezone,
+                flow,
+                params_json,
+            } => {
+                let owner = self.calendar()?;
+                let spec = daily_request(self.review, time, timezone, flow, params_json)?;
+                if owner
+                    .list()
+                    .await
+                    .map_err(|_| CALENDAR)?
+                    .iter()
+                    .any(|s| s.config.name == spec.name)
+                {
+                    return Err(
+                        "Remove the existing schedule for this workflow before creating another.",
+                    );
+                }
+                Plan {
+                    summary: "Run this workflow every day. Each step gets all inputs and the full output of its dependencies. Late runs can be skipped and runs can overlap.",
+                    details: json!({"time":time,"timezone":timezone,"flow":flow,"params_json":params_json,"spec":spec}),
+                    account: None,
+                    effect: Effect::Create(Box::new(spec)),
+                }
+            }
+            Request::Unschedule { id } => {
+                let row = self
+                    .calendar()?
+                    .list()
+                    .await
+                    .map_err(|_| CALENDAR)?
+                    .into_iter()
+                    .find(|s| &s.schedule_id == id && daily::workflow(&s.target).is_some())
+                    .ok_or(STALE)?;
+                Plan {
+                    summary: "Stop future runs of this schedule. A run already admitted may still finish.",
+                    details: schedule_view(self.review, &row),
+                    account: None,
+                    effect: Effect::Remove(row.schedule_id, row.revision),
+                }
+            }
+            _ => return Err(STALE),
+        };
+        plan.details["deployment"] = json!(self.review.flows.binding);
+        Ok(plan)
+    }
+
+    async fn access(&self, row: &'a Read, operation: Operation) -> Result<Plan<'a>> {
+        // Login and logout act only on the destination's account. An
+        // unavailable grant list still blocks all member access changes.
+        let list = self.grants(row).await.unwrap_or(Value::Null);
+        let mut view = read_view(self.review, row, &list);
+        let mut account = None;
+        let http = || row.mcp_server.as_ref().ok_or("This read has no account.");
+        let (summary, effect) = match operation {
+            Operation::Grant | Operation::Revoke | Operation::Respawn => {
+                let grant = check_grants(operation, &view)?;
+                match (operation, grant) {
+                    (Operation::Grant, None) => (
+                        "Grant this member ten minutes of access to the selected read.",
+                        Effect::Grant(row),
+                    ),
+                    (Operation::Revoke, Some(id)) => (
+                        "Revoke this direct grant. Other permissions are unchanged.",
+                        Effect::Revoke(row, id),
+                    ),
+                    (Operation::Respawn, Some(_)) => {
+                        http()?;
+                        let status = self
+                            .rpc("meta/member_status", json!({"member_id":row.identity}))
+                            .await?;
+                        let session = operator::idle_session(&status)
+                            .ok_or("Wait until the member is idle.")?;
+                        view["session"] = json!(session);
+                        (
+                            "Rebuild the idle member on its current session. This can interrupt new work.",
+                            Effect::Respawn(row, session.to_owned()),
+                        )
+                    }
+                    _ => return Err(STALE),
+                }
+            }
+            Operation::Login | Operation::Logout | Operation::Account => {
+                let server = http()?;
+                let status = self.accounts.ok_or(STALE)?.status(server).await?;
+                view["account_phase"] = json!(status.phase);
+                account = Some(Box::new(status));
+                let (summary, action) = match operation {
+                    Operation::Login => (
+                        "Sign in through the local browser. Member grants stay unchanged.",
+                        AccountAction::Login,
+                    ),
+                    Operation::Logout => (
+                        "Sign out locally for this server. Member grants and provider permissions stay unchanged.",
+                        AccountAction::Logout,
+                    ),
+                    _ => (
+                        "Check the local sign-in status for this server.",
+                        AccountAction::Status,
+                    ),
+                };
+                (summary, Effect::Account(server, action))
+            }
+        };
+        Ok(Plan {
+            summary,
+            details: json!({"operation":operation,"read":view}),
+            account,
+            effect,
+        })
+    }
+
+    async fn apply(&self, effect: Effect<'_>) -> Result<String> {
+        let message = match effect {
+            Effect::Grant(row) => {
+                let result = self
+                    .rpc("meta/tool_grants/grant", operator::grant_request(row))
+                    .await?;
+                if !operator::active_grant(row, &result["grant"]) {
+                    return Err(UNCONFIRMED);
+                }
+                match result["applies"].as_str() {
+                    Some("now") => "Granted for ten minutes. Ask again in a new turn.",
+                    Some("not_mounted") => {
+                        "Granted for ten minutes, but the member does not have this tool mounted."
+                    }
+                    Some("at_next_build") => {
+                        "Granted for ten minutes. Access takes effect on the next member build."
+                    }
+                    _ => return Err(UNCONFIRMED),
+                }
+            }
+            Effect::Revoke(row, id) => {
+                let result = self
+                    .rpc(
+                        "meta/tool_grants/revoke",
+                        json!({"grant_id":id,"reason":"Operator ended review"}),
+                    )
+                    .await?;
+                let receipt = &result["grant"];
+                if receipt["grant_id"] != id
+                    || receipt["status"] != "revoked"
+                    || !operator::matches_grant(row, receipt)
+                {
+                    return Err(UNCONFIRMED);
+                }
+                "Revoked this direct grant."
+            }
+            Effect::Respawn(row, session) => {
+                let result = self
+                    .rpc("meta/respawn", json!({"identity":row.identity}))
+                    .await?;
+                if result["identity"] != row.identity.as_str()
+                    || result["session_id"] != session
+                    || !result["generation"].is_u64()
+                {
+                    return Err(UNCONFIRMED);
+                }
+                "Rebuilt this member on the same session."
+            }
+            Effect::Account(server, action) => {
+                let owner = self.accounts.ok_or(STALE)?;
+                match action {
+                    AccountAction::Login => {
+                        owner.try_command(server, action).await?;
+                        "Account authorized. Check member grants separately."
+                    }
+                    AccountAction::Logout => owner.try_command(server, action).await?,
+                    AccountAction::Status => match owner.phase(server).await? {
+                        meerkat::HostMcpAuthPhase::Authorized => {
+                            "Account authorized. Check member grants separately."
+                        }
+                        meerkat::HostMcpAuthPhase::ReauthRequired => "Account needs a new sign-in.",
+                        meerkat::HostMcpAuthPhase::AuthorizationRequired => {
+                            "Account sign-in required."
+                        }
+                    },
+                }
+            }
+            Effect::Create(spec) => {
+                self.calendar()?.create(*spec).await.map_err(|_| {
+                    "Schedule unconfirmed. Check the calendar and time zone before retrying."
+                })?.ok_or(STALE)?;
+                "Daily schedule saved."
+            }
+            Effect::Remove(id, revision) => {
+                if !self
+                    .calendar()?
+                    .remove(&id, Some(revision))
+                    .await
+                    .map_err(|_| "Removal unconfirmed. Check the calendar before retrying.")?
+                {
+                    return Err(STALE);
+                }
+                "Schedule removed. An admitted run can still finish."
+            }
+        };
+        Ok(message.to_owned())
+    }
+}
+
+fn check_grants(operation: Operation, view: &Value) -> Result<Option<String>> {
+    if view["complete"] != true {
+        return Err("The grant list is incomplete. Refresh before making changes.");
+    }
+    let active = view["active"].as_array().ok_or(STALE)?;
+    match (operation, active.as_slice()) {
+        (Operation::Grant, []) if view["gated"] == true => Ok(None),
+        (Operation::Revoke | Operation::Respawn, [grant])
+            if matches!(operation, Operation::Revoke) || view["gated"] == true =>
+        {
+            let id = grant["grant_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or(STALE)?;
+            Ok(Some(id.to_owned()))
+        }
+        _ => Err(STALE),
+    }
+}
+
+fn daily_request(
+    review: &Review,
+    time: &str,
+    zone: &str,
+    flow: &str,
+    params: &str,
+) -> Result<CreateScheduleRequest> {
+    let request = review.flows.activation(flow, params).ok_or(
+        "Choose a reviewed workflow and a JSON object of at most 16 KiB with unique keys.",
+    )?;
+    if !zone.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        || zone.split('/').any(str::is_empty)
+    {
+        return Err("Choose a valid time zone.");
+    }
+    daily::schedule(review, time, zone, request)
+        .ok_or("Check the daily time, time zone and workflow inputs.")
+}
+
+#[cfg(test)]
+mod tests;

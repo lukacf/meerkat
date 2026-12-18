@@ -1,7 +1,13 @@
 //! Local process handoff. Only Meta's claim can start a team. A private
-//! Unix socket lets the same operator observe or stop that exact process.
+//! Unix socket lets the same operator control that exact process.
 //! There is no pid file, client-supplied launch command or second calendar.
+mod browser;
+mod running;
+
 use super::{ContentDigest, Result, operator};
+pub(super) use browser::BrowserControl;
+use browser::{BrowserRequest, Event, ListenerMode, StopReply};
+pub(super) use running::run_browser;
 use std::{
     fs,
     io::{self, Write},
@@ -16,7 +22,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
-    sync::OnceCell,
+    sync::{Notify, OnceCell},
     time::{sleep, timeout},
 };
 use uuid::Uuid;
@@ -31,7 +37,7 @@ const READY: &str = "Background team ready.";
 fn directory(state: &Path, team: &ContentDigest, create: bool) -> Result<Option<PathBuf>> {
     let root = state.canonicalize()?;
     let meta = root.metadata()?;
-    if !meta.is_dir() {
+    if !meta.is_dir() || meta.uid() != nix::unistd::Uid::effective().as_raw() {
         return Err("Expected the team state directory".into());
     }
     let key = ContentDigest::of_bytes(&serde_json::to_vec(&(root, team))?);
@@ -51,6 +57,13 @@ fn directory(state: &Path, team: &ContentDigest, create: bool) -> Result<Option<
         return Err("Expected a private local control directory owned by the state owner".into());
     }
     Ok(Some(dir))
+}
+
+fn verify_peer(stream: &UnixStream) -> io::Result<()> {
+    if stream.peer_cred()?.uid() != nix::unistd::Uid::effective().as_raw() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(())
 }
 
 struct Endpoint {
@@ -73,7 +86,8 @@ pub(super) struct Control {
     launch: Uuid,
     instance: Uuid,
     generation: Uuid,
-    confirmation: OnceCell<UnixStream>,
+    confirmation: OnceCell<(UnixStream, StopReply)>,
+    browser_shutdown: Notify,
 }
 
 impl Control {
@@ -106,46 +120,77 @@ impl Control {
             instance: Uuid::new_v4(),
             generation,
             confirmation: OnceCell::new(),
+            browser_shutdown: Notify::new(),
         })
     }
 
-    async fn request(&self, stream: &mut UnixStream, draining: bool) -> io::Result<bool> {
+    async fn request(&self, stream: &mut UnixStream, mode: ListenerMode) -> io::Result<Event> {
+        verify_peer(stream)?;
         // A nil UUID requests status. Stop must name this exact instance.
         let mut buf = [0; 16];
         stream.read_exact(&mut buf).await?;
         let requested = Uuid::from_bytes(buf);
+        if requested == browser::PREFIX {
+            return self.browser_request(stream, mode).await;
+        }
         if requested.is_nil() {
             stream.write_all(self.launch.as_bytes()).await?;
             stream.write_all(self.instance.as_bytes()).await?;
             stream.write_all(self.generation.as_bytes()).await?;
-            stream.write_u8(u8::from(draining)).await?;
+            stream
+                .write_u8(u8::from(mode == ListenerMode::Draining))
+                .await?;
         }
-        Ok(requested == self.instance)
+        if requested == self.instance && mode != ListenerMode::Draining {
+            return Ok(Event::Stop(StopReply::Terminal));
+        }
+        Ok(Event::Handled)
+    }
+
+    async fn receive(&self, mode: ListenerMode) -> Result<Option<BrowserRequest>> {
+        loop {
+            let (mut stream, _) = self.endpoint.listener.accept().await?;
+            // A bad or disconnected client cannot bring down the team.
+            match timeout(SHORT, self.request(&mut stream, mode)).await {
+                Ok(Ok(Event::Dispatch(command))) => {
+                    return Ok(Some(BrowserRequest { command, stream }));
+                }
+                Ok(Ok(Event::Stop(reply))) => {
+                    self.confirmation
+                        .set((stream, reply))
+                        .map_err(|_| "Duplicate stop")?;
+                    return Ok(None);
+                }
+                Ok(Ok(Event::Handled)) | Ok(Err(_)) | Err(_) => {}
+            }
+        }
+    }
+
+    // The runtime owner dispatches commands serially. A stop uses the
+    // existing drain and only gets its confirmation after Meta exits.
+    async fn next(&self) -> Result<Option<BrowserRequest>> {
+        self.receive(ListenerMode::Browser).await
     }
 
     pub(super) async fn wait(&self, draining: bool) -> Result<()> {
-        loop {
-            let (mut stream, _) = self.endpoint.listener.accept().await?;
-            if matches!(
-                timeout(SHORT, self.request(&mut stream, draining)).await,
-                Ok(Ok(true))
-            ) && !draining
-            {
-                self.confirmation
-                    .set(stream)
-                    .map_err(|_| "Duplicate stop")?;
-                return Ok(());
-            }
-        }
+        let mode = if draining {
+            ListenerMode::Draining
+        } else {
+            ListenerMode::Service
+        };
+        self.receive(mode).await?;
+        Ok(())
     }
 
     pub(super) async fn finish(mut self) {
         // Called after the original owner released Meta and the calendar.
         // A disconnected client must not reverse the stop.
         let reply = self.confirmation.take();
+        let instance = self.instance;
         drop(self);
-        if let Some(mut stream) = reply {
-            let _ = timeout(SHORT, stream.write_all(b"stopped")).await;
+        if let Some((mut stream, kind)) = reply {
+            let bytes = kind.receipt(instance);
+            let _ = timeout(SHORT, stream.write_all(&bytes)).await;
         }
     }
 }
@@ -174,7 +219,10 @@ impl Team<'_> {
             return Ok(None);
         };
         match UnixStream::connect(dir.join("host")).await {
-            Ok(stream) => Ok(Some(stream)),
+            Ok(stream) => {
+                verify_peer(&stream)?;
+                Ok(Some(stream))
+            }
             Err(e)
                 if matches!(
                     e.kind(),

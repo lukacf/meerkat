@@ -97,6 +97,83 @@ fn desired_definition(supplied: &MobDefinition) -> MobDefinition {
     desired
 }
 
+/// Read-only assessment of the selected generation. A pinned addition that
+/// did not reach Meta must be reviewed again before any later change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AdditionReview {
+    pub epoch: NonZeroU64,
+    pub retry_last: bool,
+}
+
+impl super::LocalDeployment<'_> {
+    /// Observe a stopped team's stored definition under Meta's exclusive
+    /// generation claim. No definition yet means the initial build is pending.
+    /// This does not approve a change. Recheck the same selection and epoch
+    /// at declaration through [super::Start::Append].
+    pub async fn addition_review(
+        &self,
+        root: &Path,
+        expected: &super::TeamSelection,
+        preview: impl FnOnce() -> Result<std::sync::Arc<dyn meerkat_mcp::McpAuthResolver>>,
+    ) -> Result<Option<AdditionReview>> {
+        let directory = self.directory(root);
+        let store = super::selected_store(&directory)?.ok_or(CONFLICT)?;
+        let selector = super::TeamSelector::new(&store, "local", self.project)?;
+        if &expected.active != self.team.digest
+            || selector.current().await?.as_ref() != Some(expected)
+        {
+            return Err(CONFLICT.into());
+        }
+        let state = directory.join(expected.generation.to_string());
+        match state.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => (),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound && self.additions.is_empty() =>
+            {
+                return Ok(None);
+            }
+            _ => return Err("invalid selected generation directory".into()),
+        }
+        let state = std::fs::canonicalize(state)?;
+        let _claim = super::UnifiedRuntime::builder()
+            .session_identity_config_root(&state)
+            .persistent_state(&state)
+            .continuity_from_state_dir(&state)
+            .await?;
+        let pins = self
+            .additions
+            .iter()
+            .map(|file| file.digest.clone())
+            .collect::<Vec<_>>();
+        verify_pins(&store, expected.generation, &pins).await?;
+        let Some(snapshot) = snapshot(&state.join(EVENT_LOG_DB_FILE_NAME)).await? else {
+            if !pins.is_empty() {
+                return Err("No committed team definition for the stored read additions.".into());
+            }
+            return Ok(None);
+        };
+        let preview = (!self.records.http_reads().is_empty())
+            .then(preview)
+            .transpose()?;
+        let count = pins.len();
+        let current = self.prefix_definition(count, preview.clone())?;
+        let retry_last = snapshot.definition() != &desired_definition(&current);
+        if retry_last {
+            let prior = self.prefix_definition(count.checked_sub(1).ok_or(CONFLICT)?, preview)?;
+            if snapshot.definition() != &desired_definition(&prior) {
+                return Err(CONFLICT.into());
+            }
+        }
+        if selector.current().await?.as_ref() != Some(expected) {
+            return Err(CONFLICT.into());
+        }
+        Ok(Some(AdditionReview {
+            epoch: NonZeroU64::new(snapshot.epoch()).ok_or(CONFLICT)?,
+            retry_last,
+        }))
+    }
+}
+
 // Selection can precede the first Meta build, even with no additions. Resume
 // must neither finish that first build nor retry a pending declaration.
 pub(super) async fn verify_resume(state: &Path, supplied: &MobDefinition) -> Result<()> {
@@ -285,6 +362,96 @@ async fn append(
 mod tests {
     use super::*;
     use toolkit_store::SqliteStore;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn addition_observation_separates_first_launch_from_an_interrupted_declaration()
+    -> Result<()> {
+        use super::super::{LocalDeployment, ReviewedFile, Start};
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let project = "observe-interrupted-service";
+        let data = [
+            include_str!("../../../tests/fixtures/portable/team.json"),
+            include_str!("../../../examples/portable_team/launch-brief.history.json"),
+            include_str!("../../../examples/portable_team/launch-brief.decision.json"),
+        ]
+        .map(|text| text.replace("launch-brief", project));
+        let [design, base, addition] = data.each_ref().map(String::as_bytes);
+        let [team, history, extra] = [design, base, addition].map(ContentDigest::of_bytes);
+        let deployment = |append: bool| {
+            LocalDeployment::new(
+                project,
+                ReviewedFile::new(design, &team).unwrap(),
+                Some(ReviewedFile::new(base, &history).unwrap()),
+                append.then(|| ReviewedFile::new(addition, &extra).unwrap()),
+                |_, _| true,
+            )
+        };
+        let local =
+            Box::pin(deployment(false)?.prepare(root, Start::Open, |_| panic!("snapshot only")))
+                .await?;
+        let selected = local.selection.clone();
+        drop(local);
+        assert_eq!(
+            Box::pin(
+                deployment(false)?.addition_review(root, &selected, || panic!("snapshot only"))
+            )
+            .await?,
+            None
+        );
+        let initial = Box::pin(
+            deployment(false)?.open_reviewed(root, Some(&selected), |_| panic!("snapshot only")),
+        )
+        .await?;
+        let runtime = Box::pin(initial.prepared.builder.build()).await?;
+        assert!(Box::pin(runtime.shutdown()).await.cleanup_completed());
+        drop(runtime);
+        let observed = Box::pin(
+            deployment(false)?.addition_review(root, &selected, || panic!("snapshot only")),
+        )
+        .await?
+        .unwrap();
+        assert!(!observed.retry_last);
+        let store = deployment(false)?.open_selection_store(root)?;
+        pin(&store, selected.generation, std::slice::from_ref(&extra)).await?;
+        assert!(
+            Box::pin(
+                deployment(false)?.addition_review(root, &selected, || panic!("snapshot only"))
+            )
+            .await
+            .is_err()
+        );
+        let interrupted = Box::pin(
+            deployment(true)?.addition_review(root, &selected, || panic!("snapshot only")),
+        )
+        .await?
+        .unwrap();
+        assert!(interrupted.retry_last);
+        assert_eq!(interrupted.epoch, observed.epoch);
+        assert!(
+            Box::pin(
+                deployment(true)?.resume_selected(root, &selected, |_| panic!("snapshot only"))
+            )
+            .await
+            .is_err()
+        );
+        let retry = Start::Append {
+            epoch: interrupted.epoch,
+            expected: Some(&selected),
+        };
+        let applied =
+            Box::pin(deployment(true)?.prepare(root, retry, |_| panic!("snapshot only"))).await?;
+        assert!(applied.update.is_some());
+        drop(applied);
+        let current = Box::pin(
+            deployment(true)?.addition_review(root, &selected, || panic!("snapshot only")),
+        )
+        .await?
+        .unwrap();
+        assert!(!current.retry_last);
+        assert!(current.epoch > observed.epoch);
+        Ok(())
+    }
 
     fn files() -> [ContentDigest; 3] {
         [b"a", b"b", b"c"].map(|bytes| ContentDigest::of_bytes(bytes))

@@ -207,6 +207,26 @@ fn render(
 }
 
 impl Prompt {
+    /// Expose the complete held workflow review as data only. Meta binds its
+    /// pending action to this review (including its random ID) and HTML digest.
+    #[cfg(unix)]
+    pub(super) fn browser(self) -> Result<(uuid::Uuid, serde_json::Value)> {
+        if !self.workflow {
+            return Err("browser delivery requires a workflow proposal".into());
+        }
+        let mut details: serde_json::Value = serde_json::from_str(&self.review)?;
+        if ContentDigest::of_bytes(self.review.as_bytes()) != self.challenge
+            || details["content_sha256"] != ContentDigest::of_bytes(self.body.as_bytes()).as_str()
+            || !details["workflow"].is_object()
+        {
+            return Err("workflow review or build content changed".into());
+        }
+        let id = serde_json::from_value(details["review_id"].clone())?;
+        details["html"] = self.body.into();
+        details["review_sha256"] = serde_json::json!(self.challenge);
+        Ok((id, details))
+    }
+
     pub(super) fn confirm(&self, input: &mut impl BufRead) -> io::Result<bool> {
         if self.workflow {
             println!(
@@ -282,6 +302,42 @@ fn deliver(target: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn browser_prompt_keeps_full_text_and_checks_the_held_digests() {
+        let id = uuid::Uuid::new_v4();
+        let html = "<!doctype html><html><script>untrusted()</script></html>";
+        let review = serde_json::json!({
+            "review_id": id,
+            "content_sha256": ContentDigest::of_bytes(html.as_bytes()),
+            "workflow": {"responses":[{"output":"Do not deliver."}]}
+        })
+        .to_string();
+        let prompt = || Prompt {
+            workflow: true,
+            body: html.into(),
+            challenge: ContentDigest::of_bytes(review.as_bytes()),
+            review: review.clone(),
+        };
+        let (received, details) = prompt().browser().unwrap();
+        assert_eq!(received, id);
+        assert_eq!(details["html"], html);
+        assert_eq!(
+            details["workflow"]["responses"][0]["output"],
+            "Do not deliver."
+        );
+        assert_eq!(details["review_sha256"], prompt().challenge.as_str());
+        let mut changed = prompt();
+        changed.body.push(' ');
+        assert!(changed.browser().is_err());
+        let mut changed = prompt();
+        changed.review.push(' ');
+        assert!(changed.browser().is_err());
+        let mut chat = prompt();
+        chat.workflow = false;
+        assert!(chat.browser().is_err());
+    }
+
     #[test]
     fn delivery_never_replaces_a_prior_result() {
         let temp = tempfile::tempdir().unwrap();

@@ -38,6 +38,17 @@ pub(super) struct Inputs<'a> {
 }
 
 impl Inputs<'_> {
+    pub(super) fn browser(&self) -> bool {
+        #[cfg(unix)]
+        {
+            self.background.is_some() && !self.unattended
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
     // Keep manually located additions on their explicit restart path. Never
     // silently start a combined deployment that needs both modes of recovery.
     pub(super) fn managed(&self) -> bool {

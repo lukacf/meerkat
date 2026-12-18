@@ -59,7 +59,7 @@ impl Review {
     }
 }
 
-fn gated(row: &Read, gate: &Value) -> bool {
+pub(super) fn gated(row: &Read, gate: &Value) -> bool {
     // Require the explicit gate we installed for this destination.
     let (field, expected) = match &row.mcp_server {
         Some(server) => ("mcp_servers", server.as_str()),
@@ -73,21 +73,37 @@ fn gated(row: &Read, gate: &Value) -> bool {
     includes(&gate["next_build"]) && (gate["running"].is_null() || includes(&gate["running"]))
 }
 
-fn matches_grant(row: &Read, grant: &Value) -> bool {
+pub(super) fn matches_grant(row: &Read, grant: &Value) -> bool {
     grant["subject"]["kind"] == "identity"
         && grant["subject"]["identity"] == row.identity.as_str()
         && grant["target"] == target(row)
 }
 
-fn complete_listing(list: &Value) -> bool {
+pub(super) fn complete_listing(list: &Value) -> bool {
     list["grants"].is_array()
         && list
             .get("unreadable")
             .is_none_or(|rows| rows.as_array().is_some_and(Vec::is_empty))
 }
 
-fn active_grant(row: &Read, grant: &Value) -> bool {
+pub(super) fn active_grant(row: &Read, grant: &Value) -> bool {
     matches_grant(row, grant) && grant["status"] == "active"
+}
+
+pub(super) fn grant_request(row: &Read) -> Value {
+    json!({
+        "identity":row.identity, "target":target(row), "duration_ms":600000,
+        "reason": format!("{} on {} for {}",row.operation,row.resource,row.purpose)
+    })
+}
+
+pub(super) fn idle_session(status: &Value) -> Option<&str> {
+    status["current_session_id"].as_str().filter(|id| {
+        !id.is_empty()
+            && status["status"] == "active"
+            && status["progress"]["run_state"] == "idle"
+            && status["progress"]["in_flight_work"] == 0
+    })
 }
 
 // An unfinished line may be only a prefix sent by a disconnected writer.
@@ -144,11 +160,15 @@ impl Workflows {
 
     pub(super) fn request<'a>(&self, args: &'a str) -> Option<(&'a str, Value)> {
         let (name, input) = args.split_once(char::is_whitespace).unwrap_or((args, "{}"));
+        Some((name, self.activation(name, input)?))
+    }
+
+    pub(super) fn activation(&self, name: &str, input: &str) -> Option<Value> {
         let flow = self.reviewed.get(name)?;
         if input.len() > 16 * 1024 {
             return None;
         }
-        Some((name, flow.request_from_json(input).ok()?))
+        flow.request_from_json(input).ok()
     }
 
     fn admitted(&self, name: &str, reply: &Value) -> Option<RunId> {
@@ -402,11 +422,7 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
             return Ok(());
         }
         let status = self.call("meta/member_status", json!({"member_id": row.identity}))?;
-        if status["status"] != "active"
-            || status["progress"]["run_state"] != "idle"
-            || status["progress"]["in_flight_work"] != 0
-            || !status["current_session_id"].is_string()
-        {
+        if idle_session(&status).is_none() {
             println!("Meta did not confirm an idle member session. No rebuild requested.");
             return Ok(());
         }
@@ -472,13 +488,7 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
                 println!("Cancelled.");
                 return Ok(());
             }
-            let result = self.call(
-                "meta/tool_grants/grant",
-                json!({
-                    "identity":row.identity, "target":target(row), "duration_ms":600000,
-                    "reason": format!("{} on {} for {}",row.operation,row.resource,row.purpose)
-                }),
-            )?;
+            let result = self.call("meta/tool_grants/grant", grant_request(row))?;
             if !active_grant(row, &result["grant"]) {
                 return Err(io::Error::other(
                     "Unexpected grant receipt. Check Meta before retrying.",
@@ -1583,6 +1593,7 @@ revise B
         );
         let review = Review {
             finder: Some(super::super::finder::Settings {
+                provider: None,
                 model: "test".into(),
                 search: super::super::finder::Search::Off,
             }),

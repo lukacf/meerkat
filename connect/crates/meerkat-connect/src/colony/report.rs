@@ -3,6 +3,8 @@
 //! No previous value is retained if the file or the clock becomes unavailable.
 
 #[cfg(unix)]
+use crate::unique_json;
+#[cfg(unix)]
 use meerkat_connect::embedded::SnapshotScope;
 #[cfg(unix)]
 use serde_json::Value;
@@ -43,10 +45,6 @@ impl ReportSource for Files {
             .flatten()
     }
 }
-
-#[cfg(unix)]
-#[path = "../../src/unique_json.rs"]
-mod unique_json;
 
 #[cfg(unix)]
 const MAX_BYTES: u64 = 64 * 1024;

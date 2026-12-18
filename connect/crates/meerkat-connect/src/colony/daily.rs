@@ -112,6 +112,17 @@ fn request(review: &Review, params: &str) -> Option<Value> {
 fn parse(review: &Review, args: &str) -> Option<CreateScheduleRequest> {
     let (clock, rest) = args.split_once(' ')?;
     let (zone, flow_args) = rest.trim_start().split_once(' ')?;
+    let (_, req) = review.flows.request(flow_args.trim_start())?;
+    schedule(review, clock, zone, req)
+}
+
+pub(super) fn schedule(
+    review: &Review,
+    clock: &str,
+    zone: &str,
+    req: Value,
+) -> Option<CreateScheduleRequest> {
+    let id = req["flow_id"].as_str()?;
     let (hour, minute) = clock.split_once(':')?;
     if hour.len() != 2
         || minute.len() != 2
@@ -129,7 +140,6 @@ fn parse(review: &Review, args: &str) -> Option<CreateScheduleRequest> {
     }
     let hour = hour.parse::<u32>().ok().filter(|h| *h < 24)?;
     let minute = minute.parse::<u32>().ok().filter(|m| *m < 60)?;
-    let (id, req) = review.flows.request(flow_args.trim_start())?;
     let params = HostRunnableParams::try_from(payload(review, &req)?).ok()?;
     Some(CreateScheduleRequest {
         name: Some(id.to_owned()),
@@ -211,6 +221,19 @@ pub(super) fn prompt(
 
 pub(super) struct Daily(host::Host);
 
+pub(super) fn workflow(target: &TargetBinding) -> Option<&str> {
+    match target {
+        TargetBinding::HostRunnable(binding) if binding.runnable == name() => {
+            Some(binding.params.as_ref()?.get())
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn current(review: &Review, target: &TargetBinding) -> bool {
+    workflow(target).and_then(|p| request(review, p)).is_some()
+}
+
 // Only inspect the live Core owner. Profiles never carry copied triggers
 // or schedule IDs and cannot restore a removed schedule.
 async fn require_current(service: &meerkat::ScheduleService, review: &Review) -> Result<()> {
@@ -219,15 +242,7 @@ async fn require_current(service: &meerkat::ScheduleService, review: &Review) ->
         if row.phase != meerkat::SchedulePhase::Active {
             continue;
         }
-        let valid = match row.target {
-            TargetBinding::HostRunnable(target) if target.runnable == name() => target
-                .params
-                .as_ref()
-                .and_then(|p| request(review, p.get()))
-                .is_some(),
-            _ => false,
-        };
-        if !valid {
+        if !current(review, &row.target) {
             return Err(
                 "A schedule does not match this deployment. Review /schedules before serving."
                     .into(),
@@ -284,6 +299,53 @@ impl Daily {
         self.0.shutdown().await
     }
 
+    pub(super) async fn list(&self) -> Result<Vec<meerkat::Schedule>> {
+        Ok(self.0.service.list().await?)
+    }
+
+    #[cfg(unix)]
+    pub(super) async fn next_due(&self, id: &ScheduleId) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .service
+            .list_occurrences_filtered(id, false)
+            .await?
+            .into_iter()
+            .filter(|row| row.phase == OccurrencePhase::Pending)
+            .map(|row| row.due_at_utc)
+            .min()
+            .map(|time| time.to_rfc3339()))
+    }
+
+    pub(super) async fn create(&self, spec: CreateScheduleRequest) -> Result<Option<ScheduleId>> {
+        if self
+            .list()
+            .await?
+            .iter()
+            .any(|s| s.config.name == spec.name)
+        {
+            return Ok(None);
+        }
+        Ok(Some(self.0.service.create(spec).await?.schedule_id))
+    }
+
+    pub(super) async fn remove(
+        &self,
+        id: &ScheduleId,
+        revision: Option<meerkat::ScheduleRevision>,
+    ) -> Result<bool> {
+        if !self
+            .list()
+            .await?
+            .iter()
+            .any(|s| &s.schedule_id == id && revision.is_none_or(|expected| expected == s.revision))
+        {
+            return Ok(false);
+        }
+        self.0.service.delete(id).await?;
+        Ok(true)
+    }
+
     pub(super) async fn execute(
         &self,
         runtime: &UnifiedRuntime,
@@ -291,33 +353,30 @@ impl Daily {
         action: Action,
     ) -> Result<String> {
         let service = &self.0.service;
-        let live = service.list().await?;
         match action {
             Action::Create(spec) => {
-                if live.iter().any(|s| s.config.name == spec.name) {
+                let Some(id) = self.create(*spec).await? else {
                     return Ok(
                         "Already scheduled. Check /schedules before changing this workflow.".into(),
                     );
-                }
-                let schedule = service.create(*spec).await?;
+                };
                 let handoff = if cfg!(unix) {
                     "Use /background to keep the team running after you close Forge."
                 } else {
                     "Use /service NEW_FILE to run under a supervisor."
                 };
                 Ok(format!(
-                    "Schedule {} saved. Keep this operator open for daily runs. {handoff}",
-                    schedule.schedule_id
+                    "Schedule {id} saved. Keep this operator open for daily runs. {handoff}"
                 ))
             }
             Action::Remove(id) => {
-                if !live.iter().any(|s| s.schedule_id == id) {
+                if !self.remove(&id, None).await? {
                     return Ok("Unknown schedule. Check /schedules.".into());
                 }
-                service.delete(&id).await?;
                 Ok("Removed. An admitted run can still finish.".into())
             }
             Action::List => {
+                let live = self.list().await?;
                 let mut report = String::new();
                 // Bound optional Meta reads across the entire listing. A busy
                 // actor must not prevent access to Core's calendar.

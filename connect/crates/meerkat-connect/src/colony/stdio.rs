@@ -404,6 +404,26 @@ pub(super) async fn serve(
         )?),
         _ => None,
     };
+    #[cfg(unix)]
+    if inputs.browser() {
+        // The unattended service path returned above. Browser commands
+        // share this runtime and the same Core calendar as the terminal.
+        let result = Box::pin(super::background::run_browser(
+            runtime,
+            interactive.ok_or("missing browser review")?,
+            inputs,
+            accounts,
+            scheduler.as_ref(),
+            &context,
+        ))
+        .await;
+        if let Some(owner) = scheduler {
+            tokio::time::timeout(super::background::DRAIN, owner.shutdown())
+                .await
+                .map_err(|_| "Scheduled work still pending. Check schedules after restart.")??;
+        }
+        return result.map(|()| None);
+    }
     let result = Box::pin(serve_commands(
         runtime,
         entry,

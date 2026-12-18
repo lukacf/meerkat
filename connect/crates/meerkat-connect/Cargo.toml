@@ -48,7 +48,7 @@ remote-mcpb = ["public-mcp", "local-live", "connector-research", "dep:reqwest", 
 local-live = ["local-mcpb", "dep:meerkat-runtime", "dep:tokio"]
 connector-research = ["mcp-host", "dep:tokio", "dep:thiserror", "dep:meerkat-llm-core", "dep:url"]
 local-mcpb = ["mcp-host", "toolkit-package/local-artifacts", "dep:cap-std", "dep:thiserror"]
-colony-host = ["meta-host", "connector-research", "dep:reqwest", "dep:clap", "dep:meerkat-runtime", "dep:nix", "dep:tempfile", "dep:tokio"]
+colony-host = ["dep:axum", "dep:futures-util", "dep:uuid", "meta-host", "connector-research", "dep:reqwest", "dep:clap", "dep:meerkat-runtime", "dep:nix", "dep:tempfile", "dep:tokio"]
 meta-host = [
     "public-mcp",
     "dep:meerkat",

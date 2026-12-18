@@ -1,0 +1,192 @@
+use super::*;
+use crate::{Id, PortableTeam};
+
+fn read(member: &str) -> Read {
+    Read {
+        identity: Id::new(member).unwrap(),
+        operation: Id::new("documents.read").unwrap(),
+        resource: Id::new("minutes").unwrap(),
+        purpose: Id::new("check-dates").unwrap(),
+        name: "minutes".into(),
+        mcp_server: Some(Id::new("documents").unwrap()),
+        public_arguments: Default::default(),
+    }
+}
+
+#[test]
+fn only_typed_selections_and_decisions_enter_the_host() {
+    let review =
+        json!({"action":"review","operation":"grant","identity":"research:main","tool":"minutes"});
+    let decision = json!({"action":"confirm","review_id":Uuid::new_v4()});
+    let daily = json!({"action":"daily","flow":"briefing","time":"09:00","timezone":"UTC"});
+    for valid in [&review, &decision, &daily, &json!({"action":"controls"})] {
+        serde_json::from_value::<Request>(valid.clone()).unwrap();
+        for field in [
+            "duration_ms",
+            "method",
+            "role_targets",
+            "grant_id",
+            "target",
+            "params",
+            "approved",
+            "server",
+        ] {
+            let mut invalid = valid.clone();
+            invalid[field] = json!("override");
+            assert!(
+                serde_json::from_value::<Request>(invalid).is_err(),
+                "{field}"
+            );
+        }
+    }
+    for invalid in [
+        json!({"action":"review","operation":"grant","tool":"minutes"}),
+        json!({"action":"review","operation":"rpc","tool":"minutes","identity":"research:main"}),
+        json!({"action":"confirm"}),
+        json!({"action":"grant","tool":"minutes"}),
+        json!({"action":"unschedule","id":"not-an-id"}),
+    ] {
+        assert!(serde_json::from_value::<Request>(invalid).is_err());
+    }
+}
+
+#[test]
+fn access_requires_one_member_scope_and_a_complete_live_grant_list() {
+    let mut review = Review {
+        available: vec![read("research:main"), read("editor:main")],
+        ..Default::default()
+    };
+    let row = selection(&review, "research:main", "minutes").unwrap();
+    assert!(selection(&review, "research:main", "other").is_err());
+    assert!(selection(&review, "missing:main", "minutes").is_err());
+    let gate = json!({"gated":{"mcp_servers":["documents"]}});
+    let mut list = json!({"gate":{"running":gate,"next_build":gate},"grants":[]});
+    let view = |list: &Value| read_view(&review, row, list);
+    assert_eq!(check_grants(Operation::Grant, &view(&list)), Ok(None));
+    list["unreadable"] = json!([{"grant_id":"unreadable"}]);
+    assert!(check_grants(Operation::Grant, &view(&list)).is_err());
+    list["unreadable"] = json!([]);
+    let grant = json!({
+        "subject":{"kind":"identity","identity":"research:main"},
+        "status":"active","grant_id":"live","expires_at_ms":1000,
+        "target":row.target(),"reason":"must not cross the operator channel"
+    });
+    let mut unrelated = grant.clone();
+    unrelated["subject"]["identity"] = json!("editor:main");
+    list["grants"] = json!([grant, unrelated]);
+    let active = view(&list);
+    assert_eq!(
+        active["active"],
+        json!([{"grant_id":"live","expires_at_ms":1000}])
+    );
+    assert!(check_grants(Operation::Grant, &active).is_err());
+    assert_eq!(
+        check_grants(Operation::Revoke, &active),
+        Ok(Some("live".into()))
+    );
+    assert!(check_grants(Operation::Respawn, &active).is_ok());
+    list["gate"]["running"] = json!({"gated":{"tools":["minutes"]}});
+    assert!(check_grants(Operation::Respawn, &view(&list)).is_err());
+    list["grants"] = json!([grant, grant]);
+    assert!(check_grants(Operation::Revoke, &view(&list)).is_err());
+    review.available.push(read("research:main"));
+    assert!(selection(&review, "research:main", "minutes").is_err());
+}
+
+#[test]
+fn approvals_are_single_use_and_bound_to_the_reviewed_receipt() {
+    let row = read("research:main");
+    let plan = |id: &str| Plan {
+        summary: "Revoke",
+        details: json!({"read":{"active":[{"grant_id":id}]}}),
+        account: None,
+        effect: Effect::Revoke(&row, id.to_string()),
+    };
+    let offer = |commands: &mut Commands| {
+        let request = Request::Review {
+            operation: Operation::Revoke,
+            identity: "research:main".into(),
+            tool: "minutes".into(),
+        };
+        serde_json::from_value::<Uuid>(commands.offer(request, plan("first"))["review_id"].clone())
+            .unwrap()
+    };
+    let mut commands = Commands::default();
+    let first = offer(&mut commands);
+    assert!(
+        commands
+            .take(first)
+            .unwrap()
+            .validate(plan("second"))
+            .is_err()
+    );
+    assert!(commands.take(first).is_err());
+    let replaced = offer(&mut commands);
+    let current = offer(&mut commands);
+    assert_ne!(replaced, current);
+    assert!(commands.take(replaced).is_err());
+    assert!(commands.take(current).is_err());
+    let current = offer(&mut commands);
+    commands.pending.as_mut().unwrap().offered -= Duration::from_secs(301);
+    assert!(commands.take(current).is_err());
+    let current = offer(&mut commands);
+    assert!(
+        commands
+            .take(current)
+            .unwrap()
+            .validate(plan("first"))
+            .is_ok()
+    );
+    assert!(commands.take(current).is_err());
+}
+
+#[tokio::test]
+async fn daily_review_round_trips_through_the_destination_calendar() {
+    let team = PortableTeam::parse(
+        "launch-desk",
+        include_bytes!("../../../tests/fixtures/portable/briefing.json"),
+    )
+    .unwrap();
+    let mut review = Review {
+        flows: operator::Workflows::from_team(&team).unwrap(),
+        ..Default::default()
+    };
+    review.flows.binding = "original".into();
+    for (time, zone, flow, params) in [
+        ("25:00", "UTC", "briefing", "{}"),
+        ("09:02", "UTC briefing", "briefing", "{}"),
+        ("09:02", "Europe//Stockholm", "briefing", "{}"),
+        ("09:02", "UTC", "briefing {}", "{}"),
+        ("09:02", "UTC", "briefing", "[]"),
+        ("09:02", "UTC", "briefing", r#"{"nested":{"v":1,"v":2}}"#),
+    ] {
+        assert!(daily_request(&review, time, zone, flow, params).is_err());
+    }
+    let spec = daily_request(
+        &review,
+        "09:02",
+        "Europe/Stockholm",
+        "briefing",
+        r#"{"role_targets":"input only","topic":"updates"}"#,
+    )
+    .unwrap();
+    let params: Value = serde_json::from_str(daily::workflow(&spec.target).unwrap()).unwrap();
+    assert_eq!(
+        params["request"]["role_targets"]["research"],
+        json!(["research:main"])
+    );
+    assert_eq!(params["request"]["params"]["role_targets"], "input only");
+    let dir = tempfile::tempdir().unwrap();
+    let owner = daily::calendar(dir.path(), None).await.unwrap();
+    let row = owner.create(spec).await.unwrap();
+    let view = schedule_view(&review, &row);
+    assert_eq!(view["current"], true);
+    assert_eq!(view["flow"], "briefing");
+    assert_eq!(view["time"], "09:02");
+    assert_eq!(view["timezone"], "Europe/Stockholm");
+    assert_eq!(view["phase"], "active");
+    review.flows.binding = "changed".into();
+    assert_eq!(schedule_view(&review, &row)["current"], false);
+    owner.delete(&row.schedule_id).await.unwrap();
+    assert!(owner.list().await.unwrap().is_empty());
+}

@@ -25,9 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   orders.** Version 0.9.26 rejects an offer with `terms.files` and cannot
   read a saved order containing those references. One such order also
   prevents the older reader from listing a page that contains it.
-  Direct lookups of plain orders remain
-  compatible. Reopen with 0.9.27 or restore a full pre-upgrade backup
-  of the store and configuration and reconcile any later changes.
+  Direct lookups of plain orders remain compatible. Reopen with 0.9.27
+  or restore a full pre-upgrade backup of the store, files and configuration
+  and reconcile any later changes.
 
 - **Back up the realm before upgrading.** Stop writers and take a
   consistent backup of the entire SQLite database or hosted store.
@@ -68,6 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `AnnouncementStore::record_late_read`. Replace
   `BatchEvent::settlement` with the full decision from `BatchState::decide`.
   Submit only when the committed result specifies `AfterCommit::Submit`.
+  `AfterCommit` is non-exhaustive. Include a fallback arm in Rust matches
+  and leave the batch unsubmitted for any unrecognized action.
   The numeric discriminants of `BatchEvent` and `BatchEventTag` changed
   for `NativeCommitted`, `NativeApplied`, `NativeRefused`, `NativeStranded`,
   `Cancel`, `Block`, `Expire`, `ExpireNotCommitted`, `SubmitRefused`,

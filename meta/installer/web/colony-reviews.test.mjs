@@ -1,0 +1,319 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
+import test from "node:test";
+import React, { act } from "react";
+import { loadTestModule } from "./test-support/bundle.mjs";
+import { accessOperations, checkedBuildReview, checkedControls, checkedReview, dailyReview } from "./colony-reviews.mjs";
+
+const { JSDOM } = createRequire(new URL("../../console/package.json", import.meta.url))("jsdom");
+const { ColonyReviews } = await loadTestModule("colony-reviews.jsx");
+const teamSha256 = "d".repeat(64);
+const read = {
+  identity: "analyst:main", tool: "calendar", operation: "events.list", resource: "today",
+  purpose: "briefing", target: { kind: "tool", name: "calendar" }, server: null,
+  active: [], complete: true, gated: true,
+};
+const grant = { grant_id: "direct-1", expires_at_ms: 1811111111111 };
+const controls = {
+  reads: [read], schedules: [],
+  workflows: { briefing: { definition_digest: "a".repeat(64), all_steps_receive_parameters: true,
+    steps: [{ member: read.identity, step: "collect", receives_outputs_from: [] },
+      { member: "editor:main", step: "edit", receives_outputs_from: ["collect"] }] } },
+};
+const review = { review_id: "opaque-host-id", summary: "Review the requested access",
+  details: { deployment: "digest", operation: "grant", read } };
+
+test("only unambiguous grants support access changes, and only server reads support accounts", () => {
+  assert.deepEqual(accessOperations(read), ["grant"]);
+  assert.deepEqual(accessOperations({ ...read, active: [grant] }), ["revoke"]);
+  assert.deepEqual(accessOperations({ ...read, active: [grant], gated: false }), ["revoke"]);
+  assert.deepEqual(accessOperations({ ...read, active: [grant, grant] }), []);
+  assert.deepEqual(accessOperations({ ...read, gated: false }), []);
+  const server = { ...read, server: "events", active: [grant] };
+  assert.deepEqual(accessOperations(server), ["respawn", "revoke", "account", "login", "logout"]);
+  assert.deepEqual(accessOperations({ ...server, complete: false }), ["account", "login", "logout"]);
+  assert.deepEqual(accessOperations({ ...server, gated: false }), ["revoke", "account", "login", "logout"]);
+});
+
+test("incomplete host views and missing review details fail closed", () => {
+  for (const altered of [{ reads: null }, { reads: [{ ...read, active: null }] },
+    { reads: [{ ...read, complete: undefined }] }, { workflows: [] }, { schedules: [{}] }]) {
+    assert.throws(() => checkedControls({ ...controls, ...altered }), /incomplete/);
+  }
+  const command = { action: "review", operation: "grant", identity: read.identity, tool: read.tool };
+  for (const altered of [{ summary: "" }, { review_id: null }, { details: {} }, { details: [] },
+    { details: { ...review.details, operation: "revoke" } },
+    { details: { ...review.details, read: { ...read, identity: "other" } } }]) {
+    assert.throws(() => checkedReview({ ...review, ...altered }, command), /complete review/);
+  }
+});
+
+test("daily activation parameters travel as original text, including duplicate keys for host validation", () => {
+  const fields = { flow: "briefing", time: "08:30", timezone: "UTC" };
+  assert.deepEqual(dailyReview({ ...fields, inputs: "" }), { action: "daily", ...fields });
+  const inputs = '{"item":9007199254740993,"item":4}';
+  assert.deepEqual(dailyReview({ ...fields, inputs }), { action: "daily", ...fields, params_json: inputs });
+  for (const time of ["", "25:00", "9:01", "10:60"]) {
+    assert.equal(dailyReview({ ...fields, inputs, time }), null);
+  }
+});
+
+// Mount the production controls. The boundary here is the parent's typed
+// request function. No model, service, or scheduler runs in these tests.
+async function mount(t, respond, busy = false) {
+  const dom = new JSDOM('<div id="root"></div>', { url: "http://localhost/" });
+  const { window } = dom;
+  const { document } = window;
+  const globals = { window, document, HTMLElement: window.HTMLElement, IS_REACT_ACT_ENVIRONMENT: true };
+  const previous = new Map(Object.keys(globals).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  Object.assign(globalThis, globals);
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(document.querySelector("#root"));
+  t.after(async () => {
+    await act(async () => root.unmount());
+    window.close();
+    for (const [key, descriptor] of previous) {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+      else delete globalThis[key];
+    }
+  });
+  const calls = [];
+  const request = async command => { calls.push(command); return respond(command); };
+  const render = (deploymentId, busy = false) => act(async () => root.render(
+    React.createElement(ColonyReviews, { request, deploymentId, teamSha256, busy })));
+  await render("one", busy);
+  const button = label => [...document.querySelectorAll("button")].find(node => node.textContent === label);
+  async function click(label) {
+    const element = button(label);
+    assert.ok(element && !element.disabled, label);
+    await act(async () => element.click());
+    // Web Crypto hashes the received HTML on a separate worker.
+    if (label === "Review private save") {
+      for (let i = 0; i < 100 && element.disabled && !button("Reject build"); i++) {
+        await act(async () => new Promise(resolve => setTimeout(resolve, 5)));
+      }
+    }
+  }
+  async function edit(selector, value) {
+    const field = document.querySelector(selector);
+    assert.ok(field, selector);
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value").set.call(field, value);
+    await act(async () => field.dispatchEvent(new window.Event(field.tagName === "SELECT" ? "change" : "input",
+      { bubbles: true })));
+  }
+  return { calls, click, edit, button, render, document, text: () => document.body.textContent };
+}
+
+test("an explicit confirmation consumes the host review once and refreshes grants", async t => {
+  let finish;
+  let snapshot = controls;
+  const { calls, button, click, text, render } = await mount(t, command => {
+    if (command.action === "controls") return snapshot;
+    if (command.action === "review") return review;
+    return new Promise(resolve => { finish = resolve; });
+  }, true);
+  assert.deepEqual(calls, []);
+  await render("one");
+  await click("Review 10-minute grant");
+  assert.deepEqual(calls, [{ action: "controls" }, { action: "review", operation: "grant",
+    tool: read.tool, identity: read.identity }]);
+  assert.ok(text().includes(review.summary));
+  assert.ok(text().includes(JSON.stringify(review.details, null, 2)));
+  const confirm = button("Grant access");
+  await act(async () => { confirm.click(); confirm.click(); });
+  assert.deepEqual(calls.slice(2), [{ action: "confirm", review_id: review.review_id }]);
+  assert.ok(!button("Grant access"));
+  snapshot = { ...controls, reads: [{ ...read, active: [grant] }] };
+  await act(async () => finish({ message: "Access granted by the host." }));
+  assert.deepEqual(calls.slice(3), [{ action: "controls" }]);
+  assert.match(text(), /Access granted by the host/);
+  assert.match(text(), /direct-1/);
+  assert.ok(button("Review revocation"));
+});
+
+test("daily schedule and removal use host reviews and show the saved calendar", async t => {
+  const schedule = { id: "saved-id", flow: "briefing", time: "07:45", timezone: "UTC",
+    current: true, phase: "active", next_due_at_utc: "2027-02-05T07:45:00Z" };
+  let snapshot = controls;
+  const { calls, button, click, edit, text } = await mount(t, command => {
+    if (command.action === "controls") return snapshot;
+    if (command.action === "confirm") {
+      snapshot = { ...controls, schedules: [schedule] };
+      return { message: "Saved." };
+    }
+    if (command.action === "cancel") return { message: "Cancelled." };
+    return { review_id: command.action, summary: "Daily run", details:
+      { deployment: "digest", ...schedule, params_json: command.params_json, spec: {} } };
+  });
+  assert.ok(button("Review daily schedule").disabled);
+  assert.match(text(), /Receives collect/);
+  await edit('input[type="time"]', "07:45");
+  await edit("label:last-child select", "UTC");
+  await edit("textarea", '{"id":9007199254740993}');
+  await click("Review daily schedule");
+  assert.deepEqual(calls.slice(1), [{ action: "daily", flow: "briefing", time: "07:45",
+    timezone: "UTC", params_json: '{"id":9007199254740993}' }]);
+  await click("Schedule daily run");
+  assert.deepEqual(calls.slice(2), [{ action: "confirm", review_id: "daily" }, { action: "controls" }]);
+  assert.ok(!button("Review daily schedule"));
+  assert.ok(text().includes(schedule.next_due_at_utc));
+  await click("Review removal");
+  await click("Cancel");
+  assert.deepEqual(calls.slice(4), [{ action: "unschedule", id: schedule.id },
+    { action: "cancel", review_id: "unschedule" }, { action: "controls" }]);
+  assert.ok(button("Review removal"));
+});
+
+test("an uncertain decision never retries or reuses the previous review", async t => {
+  const { calls, click, button, text } = await mount(t, command => {
+    if (command.action === "controls") return controls;
+    if (command.action === "review") return review;
+    throw new Error("Connection ended");
+  });
+  await click("Review 10-minute grant");
+  await click("Grant access");
+  assert.ok(!button("Grant access") && !button("Review 10-minute grant"));
+  assert.match(text(), /Connection ended.*Refresh/);
+  await click("Refresh");
+  assert.deepEqual(calls.map(call => call.action), ["controls", "review", "confirm", "controls"]);
+  assert.ok(!button("Grant access") && button("Review 10-minute grant"));
+});
+
+test("a late review from another deployment cannot be confirmed", async t => {
+  let finish;
+  const { calls, render, click, button, text } = await mount(t, command => command.action === "controls"
+    ? controls : new Promise(resolve => { finish = resolve; }));
+  await click("Review 10-minute grant");
+  await render("two");
+  await act(async () => finish(review));
+  assert.ok(!button("Grant access") && !text().includes(review.summary));
+  assert.deepEqual(calls.map(call => call.action), ["controls", "review", "controls"]);
+});
+
+test("sign-in and member rebuild are independent reviews for the selected member and tool", async t => {
+  const row = { ...read, server: "events", active: [grant] };
+  const { click, calls, text } = await mount(t, command => {
+    if (command.action === "controls") return { ...controls, reads: [row] };
+    if (command.action === "review") return { ...review, review_id: command.operation,
+      details: { ...review.details, operation: command.operation, read: row } };
+    return { message: "Checked." };
+  });
+  for (const [operation, label, decision] of [
+    ["login", "Review sign-in", "Sign in"], ["account", "Review account status", "Check account"],
+    ["respawn", "Review member rebuild", "Rebuild member"], ["revoke", "Review revocation", "Revoke access"],
+    ["logout", "Review sign-out", "Sign out"],
+  ]) {
+    await click(label);
+    assert.deepEqual(calls.at(-1), { action: "review", operation, identity: read.identity, tool: read.tool });
+    assert.match(text(), /events/);
+    await click(decision);
+    assert.deepEqual(calls.slice(-2), [{ action: "confirm", review_id: operation }, { action: "controls" }]);
+  }
+});
+
+test("cancelling a schedule keeps inputs editable without submitting any confirmation", async t => {
+  const { click, calls, edit } = await mount(t, command => {
+    if (command.action === "controls") return controls;
+    if (command.action === "cancel") return { message: "Cancelled." };
+    return { ...review, details: { ...command, deployment: "digest", spec: {} } };
+  });
+  await edit('input[type="time"]', "11:00");
+  await edit("textarea", '{"region":"EU"}');
+  await click("Review daily schedule");
+  await click("Cancel");
+  await edit('input[type="time"]', "11:15");
+  await click("Review daily schedule");
+  assert.deepEqual(calls.at(-1), { ...calls[1], time: "11:15" });
+  assert.ok(calls.every(command => command.action !== "confirm"));
+});
+
+test("a changed selection in the host response never exposes a confirmation", async t => {
+  const { click, calls, button, text } = await mount(t, command => command.action === "controls" ? controls :
+    { ...review, details: { ...review.details, read: { ...read, identity: "different:main" } } });
+  await click("Review 10-minute grant");
+  assert.match(text(), /Nothing was confirmed/);
+  assert.ok(!button("Grant access"));
+  assert.deepEqual(calls.map(call => call.action), ["controls", "review"]);
+});
+
+const html = '<!doctype html><html><script>alert("build")</script><b>☀</b></html>';
+const feedback = '<a href="https://example.com">This needs more testing.</a>';
+const scope = { member: read.identity, resource: "daily", purpose: "briefing" };
+const selection = { ...scope, run_id: "9054f089-a234-4bf2-8ca7-5a188b6ffb90", step: "collect" };
+const build = { ...selection, flow: "briefing", completed_at: "2027-01-01T09:15:00Z",
+  content_sha256: createHash("sha256").update(html).digest("hex") };
+const buildControls = { ...controls, builds: [build], publications: [scope], builds_complete: true };
+const offer = { review_id: "held", summary: "Review this private build.", details: {
+  operation: "build.publish", review_id: "held", request: scope, team_sha256: teamSha256,
+  deployment: "b".repeat(64), content_sha256: build.content_sha256, html, local_file: "/private/build.html",
+  workflow: { flow_id: build.flow, step: build.step, run_id: build.run_id, record_sha256: "c".repeat(64),
+    definition_sha256: controls.workflows.briefing.definition_digest,
+    responses: [{ member: "editor:main", step: "edit", output: feedback }] },
+} };
+
+test("the build review binds the selection, producer, independent responses, team and exact HTML", async () => {
+  const check = details => checkedBuildReview({ ...offer, details }, build, buildControls, teamSha256);
+  const { details } = offer;
+  assert.deepEqual(await check(details), offer);
+  for (const change of [
+    { operation: "other" }, { request: { ...scope, resource: "other" } }, { review_id: "other" },
+    { html: html + " " }, { content_sha256: "a".repeat(64) }, { team_sha256: "c".repeat(64) },
+  ]) await assert.rejects(check({ ...details, ...change }), /does not match/);
+  for (const change of [
+    { run_id: "other" }, { step: "edit" }, { flow_id: "other" }, { definition_sha256: "changed" },
+    { responses: [] }, { responses: [{ member: read.identity, step: "edit", output: "ok" }] },
+  ]) await assert.rejects(check({ ...details, workflow: { ...details.workflow, ...change } }), /does not match/);
+});
+
+test("delivery checks do not approve a build and private save only sends a reviewed ID", async t => {
+  const { calls, click, document, text } = await mount(t, command => {
+    if (command.action === "controls") return buildControls;
+    if (command.action === "delivery") return { message: "Local build absent." };
+    if (command.action === "publish") return offer;
+    return { message: "Delivered locally." };
+  });
+  await click("Check delivery");
+  assert.deepEqual(calls.slice(1), [{ action: "delivery", ...selection }]);
+  assert.match(text(), /Local build absent/);
+  await click("Review private save");
+  assert.deepEqual(calls.slice(2), [{ action: "publish", ...selection }]);
+  assert.ok(text().includes(html) && text().includes(feedback) && text().includes(offer.details.local_file));
+  assert.ok(!document.querySelector("script,iframe,a,b"));
+  await click("Save privately");
+  assert.deepEqual(calls.slice(3), [{ action: "confirm", review_id: "held" }, { action: "controls" }]);
+  assert.match(text(), /Delivered locally/);
+  assert.ok(!text().includes(html));
+});
+
+test("an older build can be checked by run ID and rejected without a write", async t => {
+  const { calls, click, edit, text } = await mount(t, command => {
+    if (command.action === "controls") return { ...buildControls, builds: [], builds_complete: false };
+    if (command.action === "publish") return offer;
+    return { message: "Rejected. No file delivered." };
+  });
+  assert.match(text(), /Some builds could not be listed/);
+  await edit('[aria-label="Private builds"] input', selection.run_id);
+  await click("Review private save");
+  await click("Reject build");
+  assert.deepEqual(calls.slice(1), [{ action: "publish", ...selection },
+    { action: "cancel", review_id: "held" }, { action: "controls" }]);
+  assert.match(text(), /No file delivered/);
+});
+
+test("uncertain private save points to a read-only delivery check and never resubmits", async t => {
+  const { calls, click, text, button } = await mount(t, command => {
+    if (command.action === "controls") return buildControls;
+    if (command.action === "publish") return offer;
+    if (command.action === "delivery") return { message: "Local file unverified." };
+    throw new Error("Decision reply lost.");
+  });
+  await click("Review private save");
+  await click("Save privately");
+  assert.match(text(), /Decision reply lost.*Check delivery/);
+  assert.ok(text().includes(selection.run_id) && !button("Save privately"));
+  await click("Refresh");
+  await click("Check delivery");
+  assert.deepEqual(calls.map(row => row.action), ["controls", "publish", "confirm", "controls", "delivery"]);
+  assert.match(text(), /Local file unverified/);
+});

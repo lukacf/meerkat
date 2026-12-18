@@ -1,0 +1,135 @@
+// Controls are a snapshot from the running destination. Core checks grants
+// and the calendar again when the operator confirms a host review.
+const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const text = value => typeof value === "string" && value.trim() !== "";
+
+function readScope(row) {
+  return [row?.identity, row?.tool, row?.operation, row?.resource, row?.purpose].every(text) &&
+    object(row.target) && (row.server === null || text(row.server)) &&
+    typeof row.complete === "boolean" && typeof row.gated === "boolean" &&
+    Array.isArray(row.active) && row.active.every(grant => text(grant?.grant_id));
+}
+
+function workflow([flow, definition]) {
+  return text(flow) && text(definition?.definition_digest) && definition.all_steps_receive_parameters === true &&
+    Array.isArray(definition.steps) && definition.steps.length && definition.steps.every(step =>
+      text(step?.step) && text(step.member) && Array.isArray(step.receives_outputs_from) &&
+      step.receives_outputs_from.every(text));
+}
+
+function schedule(row) {
+  return text(row?.id) && text(row.phase) && typeof row.current === "boolean" &&
+    [row.flow, row.time, row.timezone, row.next_due_at_utc].every(field => field == null || text(field));
+}
+
+const sha256 = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+const sameScope = (row, other) => row.member === other?.member &&
+  row.resource === other.resource && row.purpose === other.purpose;
+
+function buildHistory(value) {
+  const { publications, builds, builds_complete } = value;
+  if (publications === undefined && builds === undefined && builds_complete === undefined) return true;
+  return Array.isArray(publications) && publications.every(row =>
+    text(row?.member) && text(row.resource) && text(row.purpose)) &&
+    typeof builds_complete === "boolean" && Array.isArray(builds) && builds.every(build =>
+      text(build?.run_id) && text(build.step) && text(build.flow) && text(build.completed_at) &&
+      sha256(build.content_sha256) && Object.hasOwn(value.workflows, build.flow) &&
+      publications.some(scope => sameScope(scope, build)));
+}
+
+export function checkedControls(value) {
+  if (!Array.isArray(value?.reads) || !value.reads.every(readScope) ||
+      !object(value.workflows) || !Object.entries(value.workflows).every(workflow) ||
+      !Array.isArray(value.schedules) || !value.schedules.every(schedule) || !buildHistory(value)) {
+    throw new Error("The host returned incomplete colony information. Refresh to check again.");
+  }
+  return value;
+}
+
+// Never label a host offer with a different operation or selection.
+function matchesSelection(details, command) {
+  if (command.action === "review") {
+    return details.operation === command.operation && readScope(details.read) &&
+      details.read.identity === command.identity && details.read.tool === command.tool;
+  }
+  if (command.action === "daily") {
+    return details.flow === command.flow && details.time === command.time && details.timezone === command.timezone &&
+      details.params_json === (command.params_json ?? "{}") && object(details.spec);
+  }
+  return command.action === "unschedule" && schedule(details) && details.id === command.id;
+}
+
+export function checkedReview(value, command) {
+  if (!text(value?.review_id) || !text(value.summary) || !text(value.details?.deployment) ||
+      !matchesSelection(value.details, command)) {
+    throw new Error("The host did not provide a complete review for this selection. Nothing was confirmed.");
+  }
+  return value;
+}
+
+export function accessOperations({ server, complete, gated, active }) {
+  const operations = [];
+  if (complete && gated && active.length === 0) operations.push("grant");
+  if (complete && active.length === 1) {
+    if (server && gated) operations.push("respawn");
+    operations.push("revoke");
+  }
+  if (server) operations.push("account", "login", "logout");
+  return operations;
+}
+
+export function dailyReview({ flow, time, timezone, inputs }) {
+  if (!flow || !/^([01]\d|2[0-3]):[0-5]\d$/.test(time) || !timezone) return null;
+  const command = { action: "daily", flow, time, timezone };
+  // Pass the original text through so the host can reject duplicate keys
+  // and read numeric values without a lossy JavaScript round trip.
+  if (inputs.trim()) command.params_json = inputs;
+  return command;
+}
+
+// Offer only producer steps named in the reviewed team. A manual run ID
+// selects older history, never an arbitrary writer, filename or HTML body.
+export function publicationOptions({ publications, workflows }) {
+  const options = [];
+  for (const scope of publications) {
+    for (const [flow, { steps }] of Object.entries(workflows)) {
+      for (const { step, member } of steps) {
+        if (member === scope.member && steps.some(next =>
+          next.member !== member && next.receives_outputs_from.includes(step))) {
+          options.push({ ...scope, flow, step });
+        }
+      }
+    }
+  }
+  return options;
+}
+
+export function buildSelection(action, { member, resource, purpose, step, run_id }) {
+  return { action, member, resource, purpose, step, run_id };
+}
+
+export async function checkedBuildReview(value, selection, controls, teamSha256) {
+  const details = value?.details;
+  const source = details?.workflow;
+  const flow = controls.workflows[selection.flow];
+  const invalid = new Error("The host review does not match this workflow build. Refresh before reviewing again.");
+  if (!text(value?.summary) || !text(value.review_id) || details?.review_id !== value.review_id ||
+      details.operation !== "build.publish" || !sameScope(selection, details.request) ||
+      !text(details.deployment) || !sha256(teamSha256) || details.team_sha256 !== teamSha256 ||
+      !text(details.local_file) || !text(details.html) || !sha256(details.content_sha256) ||
+      (selection.content_sha256 && selection.content_sha256 !== details.content_sha256) ||
+      source?.run_id !== selection.run_id || source.step !== selection.step || source.flow_id !== selection.flow ||
+      !flow || source.definition_sha256 !== flow.definition_digest || !sha256(source.record_sha256) ||
+      !flow.steps.some(step => step.step === selection.step && step.member === selection.member)) throw invalid;
+
+  const reviewers = flow.steps.filter(step => step.member !== selection.member &&
+    step.receives_outputs_from.includes(selection.step));
+  if (!reviewers.length || !Array.isArray(source.responses) || source.responses.length !== reviewers.length ||
+      !reviewers.every(({ member, step }) => source.responses.some(reply =>
+        reply?.member === member && reply.step === step && text(reply.output)))) throw invalid;
+
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(details.html));
+  if (Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("") !==
+      details.content_sha256) throw invalid;
+  return value;
+}

@@ -1,0 +1,276 @@
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { providerNames } from "./colony-session.mjs";
+import { PortableTeamReview } from "./capability-requirements.jsx";
+import { ColonyServices } from "./colony-services.jsx";
+import { ColonyReviews } from "./colony-reviews.jsx";
+import { colonyRequest, checkColonyStatus, checkColonyProviders, openColonyConsole } from "./colony-setup.mjs";
+import { ForgeWelcomeOrientation } from "./first-experience.jsx";
+import "./colony-setup.css";
+
+export function LocalColonyReview({ title, sending, onDismiss, children, cancelSetup = false }) {
+  const dialog = useRef(null);
+  useLayoutEffect(() => {
+    const element = dialog.current;
+    element.showModal();
+    return () => element.close();
+  }, []);
+  return <dialog className="local-colony-review" ref={dialog} aria-label="Set up this colony"
+    onCancel={event => { event.stopPropagation(); event.preventDefault(); if (!sending) onDismiss(); }}>
+    <header>
+      <h2>{title}</h2>
+      <button type="button" className="setup-action" disabled={sending} onClick={onDismiss}>
+        {cancelSetup ? "Cancel setup" : "Close review"}
+      </button>
+    </header>
+    {children}
+  </dialog>;
+}
+
+function ProviderKey({ row, save, busy, entered, setEntered }) {
+  const { provider, configured, editable, source } = row;
+  const name = providerNames[provider];
+  const input = useRef(null);
+  const [remove, setRemove] = useState(false);
+  const clear = () => { input.current.value = ""; setEntered(false); };
+  return <section className="portable-workflows">
+    <h4>{name}</h4>
+    <p>{!configured ? "No key detected." : source === "saved" ? "Key saved for this team." : "Key provided by the host."}</p>
+    {editable && (remove ? <>
+      <p>Remove the saved {name} key for this team?</p>
+      <div className="portable-export-actions">
+        <button type="button" className="setup-action" disabled={busy} onClick={() => setRemove(false)}>Keep key</button>
+        <button type="button" className="setup-action" disabled={busy} onClick={() => {
+          setRemove(false);
+          save({ provider, remove: true });
+        }}>Confirm removal</button>
+      </div>
+    </> : <>
+      <label className="field">
+        <span>{name} API key</span>
+        <input type="password" maxLength={4096} ref={input} disabled={busy} autoComplete="off" autoCorrect="off" spellCheck={false}
+          onChange={event => setEntered(!!event.target.value.trim())} />
+      </label>
+      <div className="portable-export-actions">
+        <button type="button" className="setup-action" disabled={busy || !entered} onClick={() => {
+          const api_key = input.current.value;
+          clear();
+          save({ provider, api_key });
+        }}>{source === "saved" ? "Replace key" : "Save key"}</button>
+        {source === "saved" && <button type="button" className="setup-action" disabled={busy}
+          onClick={() => { clear(); setRemove(true); }}>Remove key</button>}
+      </div>
+    </>)}
+  </section>;
+}
+
+function ModelAccess({ view, save, busy, onReview }) {
+  const [dirty, setDirty] = useState({});
+  const unsaved = Object.values(dirty).some(Boolean);
+  return <>
+    <ForgeWelcomeOrientation colony phase="services" />
+    <h3>Model access on this computer</h3>
+    {view.hostConfigured ? <p>The local host supplies the team’s model configuration.</p> : <>
+      <p>These settings are separate from your guide. Forge saves each key in a private file on this
+        computer for this team definition. A saved key still needs to work with your provider.</p>
+      {view.providers.map(row => <ProviderKey key={row.provider} row={row} save={save} busy={busy}
+        entered={dirty[row.provider]} setEntered={entered => setDirty(prev => ({ ...prev, [row.provider]: entered }))} />)}
+      {view.providers.some(row => !row.configured) &&
+        <p>You can continue without adding a key. Some members may be unable to call their models.</p>}
+    </>}
+    {unsaved && <p role="status">Save or clear the entered key to continue.</p>}
+    <button type="button" className="setup-action primary" disabled={busy || unsaved} onClick={onReview}>
+      Review team and services
+    </button>
+  </>;
+}
+
+function DeployReview({ plan, file, status, setup, busy, onDeploy }) {
+  const [authorized, setAuthorized] = useState(false);
+  const hasServices = status.services.required.length > 0 || status.services.optional?.length > 0;
+  const ready = status.services.ready === true && (!hasServices || authorized);
+  return <>
+    <ForgeWelcomeOrientation colony phase={ready ? "deploy" : "services"} />
+    <PortableTeamReview plan={plan} validation={file} localSetup browser />
+    {hasServices
+      ? <ColonyServices services={status.services} request={setup} busy={busy} onReady={setAuthorized} />
+      : <p>This team does not request any service reads.</p>}
+    <section className="colony-decision" aria-label="Startup approval">
+      <h3>Deploy on this computer</h3>
+      <p>Deploy starts this team in the background. It keeps running when you close Forge.
+        Saved schedules can resume and model calls can incur charges.
+        {hasServices && " Members can use approved startup reads from their first turn. Optional reads require a separate grant."}</p>
+      {!ready && <p>Finish reviewing service access to continue.</p>}
+      <button type="button" className="setup-action primary" disabled={!ready || busy} onClick={onDeploy}>
+        Deploy
+      </button>
+    </section>
+  </>;
+}
+
+function RunningColony({ instance, teamSha256, detail, control, busy, onConsole, onStop }) {
+  const [confirmStop, setConfirmStop] = useState(false);
+  return <>
+    <ForgeWelcomeOrientation colony phase="console" />
+    <section className="colony-decision">
+      <h3 role="status">Your colony is running</h3>
+      {typeof detail === "string" && <p role="alert">{detail}</p>}
+      <p>Talk to your team and follow its work in Meta Console. Return to this saved plan in Forge
+        to manage access, schedules or background operation.</p>
+      <button type="button" className="setup-action primary" disabled={busy} onClick={onConsole}>
+        Open in Meta Console
+      </button>
+    </section>
+    <ColonyReviews deploymentId={instance} teamSha256={teamSha256} request={control} busy={busy} />
+    <section className="colony-decision">
+      <h3>Background operation</h3>
+      <p>Closing this window leaves the colony running on this computer.</p>
+      {confirmStop ? <>
+        <p>Stop the running colony? Scheduled work cannot run while it is stopped.</p>
+        <div className="portable-export-actions">
+          <button type="button" className="setup-action" disabled={busy} onClick={() => setConfirmStop(false)}>Keep running</button>
+          <button type="button" className="setup-action" disabled={busy} onClick={onStop}>Confirm stop</button>
+        </div>
+      </> : <button type="button" className="setup-action" disabled={busy} onClick={() => setConfirmStop(true)}>Stop colony</button>}
+    </section>
+  </>;
+}
+
+const messages = {
+  idle: "Ready to review this team.",
+  failed: "The host could not start this colony.",
+  stopped: "This colony is stopped.",
+  unconfirmed: "The host did not confirm shutdown.",
+  unavailable: "The host could not confirm this colony’s status.",
+  starting: "Starting the colony in the background…",
+  stopping: "Stopping the colony…",
+};
+
+// This component lives only for the selected, validated guide revision. Reserve
+// one request at a time, including service edits, operator decisions and polls.
+export function BrowserColonySetup({ guideId, version, plan, review, onDismiss }) {
+  const { file, ownsSelection } = review;
+  const management = !plan;
+  const [status, setStatus] = useState(null);
+  const [providers, setProviders] = useState(null);
+  const [operation, setOperation] = useState(null);
+  const busy = operation !== null;
+  const [error, setError] = useState("");
+  const active = useRef(false), pending = useRef(null);
+  const current = useCallback(() => active.current && ownsSelection(), [ownsSelection]);
+
+  const transact = useCallback(async (body, providerEdit = false) => {
+    if (!current() || pending.current) throw new Error("Check the current team before continuing.");
+    const controller = new AbortController();
+    pending.current = controller;
+    setOperation(body?.action ?? "check");
+    setError("");
+    const send = async (command, modelAccess = false) => {
+      const value = await colonyRequest(guideId, version, file, command, controller.signal, modelAccess);
+      if (!current() || controller.signal.aborted) throw new Error("This review is no longer current.");
+      return value;
+    };
+    try {
+      const value = await send(body, providerEdit);
+      if (providerEdit) {
+        setProviders(checkColonyProviders(value, version, file));
+        return;
+      }
+      if (body?.action === "control") return value;
+      const next = checkColonyStatus(value, version, file);
+      if (!management && body?.action !== "cancel" && ["idle", "failed", "stopped", "unconfirmed"].includes(next.status))
+        setProviders(checkColonyProviders(await send(null, true), version, file));
+      else setProviders(null);
+      setStatus(next);
+      if (body?.action === "setup") {
+        if (next.status !== "review" || body.review_id !== next.review_id)
+          throw new Error("The startup review changed. Check the new review before continuing.");
+        return next.result;
+      }
+      return next;
+    } finally {
+      if (pending.current === controller) {
+        pending.current = null;
+        if (current()) setOperation(null);
+      }
+    }
+  }, [current, guideId, version, file, management]);
+
+  const update = useCallback(async (body, providerEdit = false) => {
+    if (!current() || pending.current) return;
+    try {
+      const next = await transact(body, providerEdit);
+      if (current() && body?.action === "cancel" && next.status === "idle") onDismiss();
+    } catch (failure) {
+      if (!current() || failure.name === "AbortError") return;
+      // A lost response is not a refusal. Only another observation can
+      // restore controls. Never replay startup, stop or operator approval.
+      setStatus(null);
+      setError(providerEdit && failure.status !== 403 ? "The host could not confirm the provider change. Check the saved settings again."
+        : failure.status >= 400 && failure.status < 500 ? failure.message
+        : "Forge could not confirm the host’s response. Check the colony status before trying again.");
+    }
+  }, [current, transact, onDismiss]);
+
+  useEffect(() => {
+    active.current = true;
+    update();
+    return () => {
+      active.current = false;
+      pending.current?.abort();
+      pending.current = null;
+    };
+  }, [update]);
+
+  const content = useRef(null);
+  useLayoutEffect(() => {
+    if (status || error) content.current.closest("dialog").scrollTop = 0;
+  }, [status?.status, error]);
+  const following = status?.status === "starting" || status?.status === "stopping";
+  useEffect(() => {
+    if (!following || busy) return;
+    const timer = setTimeout(() => update(), 1500);
+    return () => clearTimeout(timer);
+  }, [following, busy, update]);
+
+  const reviewId = status?.review_id, instance = status?.instance;
+  const setup = useCallback(command => transact({ action: "setup", review_id: reviewId, command }), [transact, reviewId]);
+  const control = useCallback(command => transact({ action: "control", instance, command }), [transact, instance]);
+  const openConsole = async () => {
+    try {
+      const handoff = await control({ action: "console" });
+      if (current()) openColonyConsole(handoff);
+    } catch (failure) {
+      if (current()) setError(failure.status === 403 ? failure.message
+        : "Forge could not open Meta Console. Check that this colony is still running.");
+    }
+  };
+  const reviewing = status?.status === "review";
+  return <LocalColonyReview title={management ? review.title : plan.project.name} sending={busy} cancelSetup={reviewing}
+    onDismiss={reviewing ? () => update({ action: "cancel", review_id: reviewId }) : onDismiss}>
+    <div className="colony-setup" ref={content}>
+      {error && <div role="alert">
+        <p>{error}</p>
+        <button type="button" className="setup-action" disabled={busy} onClick={() => update()}>Check status</button>
+      </div>}
+      {operation === "plan" && <p role="status">Preparing the host review…</p>}
+      {operation === "deploy" && <p role="status">Sending your deployment approval…</p>}
+      {reviewing ? <DeployReview key={reviewId} plan={plan} file={file} status={status}
+        busy={busy} setup={setup} onDeploy={() => update({ action: "deploy", review_id: reviewId })} />
+        : status?.status === "running"
+          ? <RunningColony key={instance} instance={instance} teamSha256={file.portable_team_sha256} detail={status.detail} control={control} busy={busy}
+            onConsole={openConsole} onStop={() => update({ action: "stop", instance })} />
+          : status ? <>
+            {status.status !== "idle" && <h3 role="status">{messages[status.status]}</h3>}
+            {typeof status.detail === "string" && <p>{status.detail}</p>}
+            {following ? <progress aria-label="Waiting for the host" />
+              : ["unconfirmed", "unavailable"].includes(status.status)
+                ? <button type="button" className="setup-action" disabled={busy} onClick={() => update()}>Check status</button> : null}
+            {!following && status.status !== "unavailable" && (management
+              ? <p>Open the saved setup conversation and choose Connect services, then Review team and services.
+                You can add optional services before deploying the latest plan.</p>
+              : providers && <ModelAccess view={providers} busy={busy} save={edit => update(edit, true)}
+                  onReview={() => update({ action: "plan" })} />)}
+          </> : busy && <p role="status">Checking this team with the local host…</p>}
+    </div>
+  </LocalColonyReview>;
+}

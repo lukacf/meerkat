@@ -118,7 +118,8 @@ def setup_home():
 
 
 def local_colony_available():
-    return getattr(app.state, "local_team_terminal", None) is not None
+    return (getattr(app.state, "local_team_terminal", None) is not None
+            or getattr(app.state, "browser_colony", None) is not None)
 
 
 STUDIO_ROOT = setup_home()
@@ -127,7 +128,8 @@ architect = ArchitectService(STUDIO_ROOT, local_colony_available=local_colony_av
 architect.provider_settings = provider_settings
 projects = ProjectStore(STUDIO_ROOT)
 guide = GuideService(GuideStore(STUDIO_ROOT), architect, organization=load_organization_plugin(),
-                     local_colony_available=local_colony_available)
+                     local_colony_available=local_colony_available,
+                     local_colony_browser=lambda: getattr(app.state, "browser_colony", None) is not None)
 toolkit_saved_requests = ToolkitSavedRequests(STUDIO_ROOT / 'toolkit-saved-requests')
 
 
@@ -492,6 +494,12 @@ async def request_validation_error(request: Request, error: RequestValidationErr
 
 @app.middleware("http")
 async def local_requests(request: Request, call_next):
+    browser = getattr(app.state, "colony_browser", None)
+    if browser is not None:
+        from .colony_browser_session import guard_colony_request
+        denied = guard_colony_request(request)
+        if denied is not None:
+            return denied
     if request.url.path == '/api/provider-setup' or request.url.path.startswith('/api/provider-setup/'):
         # This protected route authenticates the original host context and its
         # exact origin before consuming a bounded private body. A public host
@@ -534,6 +542,11 @@ async def local_requests(request: Request, call_next):
     response = await call_next(request)
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["Referrer-Policy"] = "no-referrer"
+    if browser is not None and response.headers.get("content-type", "").startswith("text/html"):
+        # A one-shot Console handoff verifies the exact Forge Origin on a
+        # cross-port form POST. Never forward the Guide path or parameters.
+        response.headers["Referrer-Policy"] = "strict-origin"
+        response.headers["X-Frame-Options"] = "DENY"
     response.headers["Cache-Control"] = "no-store" if request.url.path.startswith("/api/") or request.url.path == MCP_CALLBACK_PATH else "no-cache"
     return response
 
@@ -1923,7 +1936,8 @@ def blueprint_or_error(value):
 @app.get("/api/workbench")
 async def workbench():
     from .blueprint import starter_blueprint
-    return {**({"local_team_terminal": True} if getattr(app.state, "local_team_terminal", None) is not None else {}),
+    return {**({"local_team_browser": True} if getattr(app.state, "browser_colony", None) is not None else {}),
+            **({"local_team_terminal": True} if getattr(app.state, "local_team_terminal", None) is not None else {}),
             "blueprint": starter_blueprint().model_dump(mode="json"), "capabilities": await capabilities(),
             "architect": architect.status(), "presets": [], "projects": await asyncio.to_thread(projects.list)}
 
@@ -1940,6 +1954,48 @@ async def open_local_team(identity: str, request: Request):
     return await send_to_terminal(request, identity, guide.store)
 
 
+@app.post("/api/colony/session/quit")
+async def quit_local_forge(request: Request):
+    body = await request.body()
+    browser_host(request)
+    if (request.scope.get("query_string") or request.headers.getlist("content-type") != ["application/json"]
+            or not re.fullmatch(rb"[ \r\n\t]*\{[ \r\n\t]*\}[ \r\n\t]*", body)):
+        raise HTTPException(422, "Quit Forge expects an empty JSON object.")
+    app.state.colony_browser.request_quit()
+    return {"quitting": True}
+
+
+@app.get("/api/guide/{identity}/colony")
+@app.post("/api/guide/{identity}/colony")
+async def local_browser_colony(identity: str, request: Request):
+    from .browser_colony import handle
+    return await handle(request, identity, guide.store, browser_host(request), app.state.colony_browser.origin)
+
+
+@app.get("/api/colony/saved-providers")
+@app.post("/api/colony/saved-providers")
+async def saved_colony_providers(request: Request):
+    return await browser_host(request).saved_providers(STUDIO_ROOT, request)
+
+
+@app.get("/api/guide/{identity}/colony/providers")
+@app.post("/api/guide/{identity}/colony/providers")
+async def local_colony_providers(identity: str, request: Request):
+    from .browser_colony import providers
+    return await providers(request, identity, guide.store, browser_host(request))
+
+
+def browser_host(request: Request):
+    from .colony_browser_session import guard_colony_request
+    host = getattr(app.state, "browser_colony", None)
+    if host is None or getattr(app.state, "colony_browser", None) is None:
+        raise HTTPException(404, "No local browser host is running.")
+    # Body reads may suspend. Check that the tab still owns this session.
+    if guard_colony_request(request) is not None:
+        raise HTTPException(403, "Reopen this colony from the installed Forge.")
+    return host
+
+
 @app.post("/api/blueprint/validate")
 async def validate_blueprint(value: dict):
     from .compiler import package_preview
@@ -1950,7 +2006,8 @@ async def validate_blueprint(value: dict):
         # The portable definition and the installer have independent eligibility.
         # Keep the additional bytes in this review, outside the ZIP and Guide.
         terminal = getattr(app.state, "local_team_terminal", None)
-        local = terminal is not None
+        browser = getattr(app.state, "browser_colony", None) is not None
+        local = terminal is not None or browser
         try:
             team = await asyncio.to_thread(export_team, spec)
         except UnsupportedTeam as error:
@@ -1968,6 +2025,9 @@ async def validate_blueprint(value: dict):
             except UnsupportedTeam as error:
                 preview["local_team_unavailable"] = str(error)
             else:
+                if browser:
+                    preview["local_team_browser"] = True
+                    return preview
                 preview["local_team_terminal"] = True
                 if terminal.finder is not None:
                     preview["local_team_finder"] = terminal.finder.search

@@ -1,0 +1,507 @@
+"""Browser selections are bound to saved Guide bytes and one native launch."""
+import asyncio
+from contextlib import contextmanager
+import hashlib
+import json
+from pathlib import Path
+import re
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+from uuid import uuid4
+
+from fastapi import FastAPI, Request
+import httpx
+import pytest
+
+from launchkit import browser_colony
+from launchkit.colony_client import ColonyError
+from launchkit.guide_store import GuideStore
+from launchkit.portable_team import export_team
+
+
+ORIGIN = "http://127.0.0.1:8787"
+EXAMPLE = Path(__file__).resolve().parents[1] / "examples/capability-requirements/team-of-two/briefing.json"
+
+
+@pytest.fixture
+async def api(tmp_path):
+    store = GuideStore(tmp_path)
+    state = store.create({"blueprint": json.loads(EXAMPLE.read_bytes()), "status": "ready"})
+    content = export_team(state["blueprint"])
+    selection = {"version": 1, "sha256": hashlib.sha256(content).hexdigest()}
+
+    exited = Event()
+
+    async def launch(identifier, *, before_launch):
+        await before_launch()
+        return exited
+
+    plan = SimpleNamespace(services={"required": [], "ready": False}, closed=False,
+                           setup=AsyncMock(), deploy=AsyncMock(side_effect=launch), close=AsyncMock())
+    client = SimpleNamespace(plan=AsyncMock(return_value=plan), control=AsyncMock(return_value={"status": "absent"}))
+    app = FastAPI()
+    app.state.browser = browser_colony.BrowserColony(client)
+
+    @app.api_route("/{identity}", methods=["POST", "GET"])
+    async def colony(request: Request, identity: str):
+        return await browser_colony.handle(request, identity, store, app.state.browser, ORIGIN)
+
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as http:
+        async def post(action, **data):
+            return await http.post(state["id"], json={**selection, "action": action, **data})
+
+        async def get():
+            return await http.get(state["id"], params=selection)
+
+        yield SimpleNamespace(store=store, state=state, selection=selection, content=content, client=client,
+                              plan=plan, post=post, get=get, http=http, app=app, exited=exited)
+    await app.state.browser.close()
+
+
+async def test_plan_and_setup_only_show_current_review_and_native_result(api):
+    assert (await api.get()).json() == {**api.selection, "status": "idle"}
+    api.client.plan.assert_not_called()
+    review = (await api.post("plan")).json()
+    assert review == {**api.selection, "status": "review", "review_id": review["review_id"],
+                      "team": api.content.decode(), "services": api.plan.services}
+    assert api.client.plan.await_args.args[0].content == api.content
+    assert (await api.get()).json() == (await api.post("plan")).json() == review
+    api.client.plan.assert_awaited_once()
+
+    async def setup(command):
+        api.plan.services = {"required": [], "ready": True}
+        return {"services": api.plan.services, "result": {"preview": "for this request only"}}
+
+    api.plan.setup.side_effect = setup
+    command = {"action": "prepare", "bindings": [{"kind": "text", "text": "private"}]}
+    assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 409
+    result = await api.post("setup", review_id=review["review_id"], command=command)
+    api.plan.setup.assert_awaited_once_with(command)
+    assert result.json() == {**review, "services": api.plan.services, "result": {"preview": "for this request only"}}
+    assert (await api.get()).json() == {**review, "services": api.plan.services}
+    assert (await api.post("cancel", review_id=review["review_id"])).json()["status"] == "idle"
+    api.plan.close.assert_awaited_once()
+    assert (await api.post("deploy", review_id=review["review_id"])).status_code == 409
+    api.plan.deploy.assert_not_called()
+    assert api.store.get(api.state["id"]) == api.state
+
+
+async def test_finder_confirmation_only_references_the_native_preview(api):
+    review = (await api.post("plan")).json()
+    plan_id = review["review_id"]
+    preview = {"action": "finder_preview", "model": "gpt-6.1-sol", "mode": "web", "need": "public transit"}
+    query = {"action": "finder_query", "review_id": str(uuid4()), "confirm": "find"}
+    for command in ({**preview, "provider": "other"}, {**preview, "mode": True},
+                    {**query, "need": "changed"}, {**query, "mode": "exa"}, {**query, "confirm": True}):
+        assert (await api.post("setup", review_id=plan_id, command=command)).status_code == 422
+    api.plan.setup.assert_not_called()
+    api.plan.setup.return_value = {"services": api.plan.services, "result": {}}
+    for command in (preview, query):
+        assert (await api.post("setup", review_id=plan_id, command=command)).status_code == 200
+        api.plan.setup.assert_awaited_with(command)
+    assert "public transit" not in (await api.get()).text
+    api.plan.deploy.assert_not_called()
+    assert api.store.get(api.state["id"]) == api.state
+
+
+async def test_request_shape_does_not_select_a_process_or_authority(api):
+    for changes in [
+        {"version": True}, {"version": 0}, {"version": "1"}, {"version": 2**63},
+        {"sha256": " "}, {"sha256": False}, {"state_dir": "/tmp"},
+        {"operator": "echo"}, {"command": {}}, {"review_id": str(uuid4())},
+    ]:
+        assert (await api.post("plan", **changes)).status_code == 422
+    for action in ("setup", "deploy", "cancel", "control", "stop", "status", "console", [], None):
+        assert (await api.post(action)).status_code == 422
+    for command in ({"action": "console", "origin": ORIGIN}, {"action": "status"}, {"action": "stop"},
+                    {"action": "controls", "grant": True}, {"action": "prepare", "bindings": []},
+                    {"action": "confirm", "review_id": "x", "instance": "other"}):
+        assert (await api.post("control", instance=str(uuid4()), command=command)).status_code == 422
+    for command in ({"action": "console"}, {"action": "deploy"}, {"action": "prepare", "bindings": {}},
+                    {"action": "registry", "keyword": "a"}, {"action": "discover", "url": "a", "confirm": True}):
+        assert (await api.post("setup", review_id=str(uuid4()), command=command)).status_code == 422
+
+    url = api.state["id"]
+    for query in ("?version=1", "?version=1&version=1&sha256=" + api.selection["sha256"],
+                  "?version=01&sha256=" + api.selection["sha256"], "?token=x"):
+        assert (await api.http.get(url + query)).status_code == 422
+    assert (await api.http.get("invalid")).status_code == 422
+    body = json.dumps({**api.selection, "action": "setup", "review_id": str(uuid4()),
+                       "command": {"action": "prepare", "bindings": [{"kind": "text"}]}})
+    for data in (body.replace('"kind":', '"kind":"duplicate","kind":'),
+                 body.replace('"text"', 'NaN'), " " * 1_000_001):
+        assert (await api.http.post(url, content=data, headers={"Content-Type": "application/json"})).status_code == 422
+    assert (await api.http.post(url, content=body)).status_code == 422
+    api.client.plan.assert_not_called()
+    api.client.control.assert_not_called()
+
+
+async def test_saved_guide_rechecked_before_setup_and_deploy(api):
+    assert (await api.post("plan", sha256="0" * 64)).status_code == 409
+    assert (await api.post("plan", version=2)).status_code == 409
+    api.client.plan.assert_not_called()
+    review_id = (await api.post("plan")).json()["review_id"]
+    api.store.save_operation(api.state["id"], {"status": "running"})
+    assert (await api.post("deploy", review_id=review_id)).status_code == 409
+    api.store.save_operation(api.state["id"], {"status": "completed"})
+    api.store.save(api.state, 1)
+    assert (await api.get()).status_code == 409
+    for version in (1, 2):
+        assert (await api.post("deploy", version=version, review_id=review_id)).status_code == 409
+        assert (await api.post("setup", version=version, review_id=review_id,
+                               command={"action": "prepare", "bindings": []})).status_code == 409
+    api.plan.setup.assert_not_called()
+    api.plan.deploy.assert_not_called()
+
+
+async def _deploy(api):
+    review_id = (await api.post("plan")).json()["review_id"]
+    first, second = await asyncio.gather(*(api.post("deploy", review_id=review_id) for _ in range(2)))
+    assert sorted([first.status_code, second.status_code]) == [200, 409]
+    api.plan.deploy.assert_awaited_once()
+    assert (await api.get()).json() == {**api.selection, "status": "starting"}
+    assert (await api.post("plan")).status_code == 409
+    return {"status": "running", "launch": api.plan.deploy.await_args.args[0], "instance": str(uuid4()),
+            "generation": str(uuid4()), "private": "must not reach browser"}
+
+
+async def test_reattach_after_edit_is_bound_to_launch_and_live_instance(api):
+    host = await _deploy(api)
+    api.store.save({**api.state, "status": "review", "proposal": api.state["blueprint"]}, 1)
+    await api.app.state.browser.close()
+    api.app.state.browser = browser_colony.BrowserColony(api.client)
+    assert (await api.http.get(api.state["id"])).json() == {"deployments": [api.selection]}
+    other = api.store.create({"blueprint": api.state["blueprint"], "status": "ready"})
+    assert (await api.http.get(other["id"])).json() == {"deployments": []}
+    api.client.control.return_value = {**host, "launch": str(uuid4())}
+    assert (await api.get()).json() == {**api.selection, "status": "unavailable"}
+    assert (await api.post("stop", instance=host["instance"])).status_code == 409
+    api.client.control.return_value = host
+    assert (await api.get()).json() == {**api.selection, "status": "running", "instance": host["instance"]}
+    assert (await api.http.post(other["id"], json={**api.selection, "action": "stop",
+                                                   "instance": host["instance"]})).status_code == 409
+    assert (await api.post("plan")).status_code == 409
+    assert (await api.post("control", instance=str(uuid4()), command={"action": "console"})).status_code == 409
+
+    output = {"run_id": str(uuid4()), "step": "edit", "resource": "brief", "member": "editor", "purpose": "share"}
+    for name in ("delivery", "publish"):
+        command = {**output, "action": name, "path": "/private"}
+        assert (await api.post("control", instance=host["instance"], command=command)).status_code == 422
+    for command in ({"action": "delivery", **output}, {"action": "publish", **output},
+                    {"action": "console"}, {"action": "controls"}, {"action": "confirm", "review_id": str(uuid4())},
+                    {"action": "daily", "time": "09:45", "timezone": "Europe/Stockholm", "flow": "briefing",
+                     "params_json": '{"a":1,"a":2}'}):
+        api.client.control.side_effect = [host, {"result": "native"}]
+        response = await api.post("control", instance=host["instance"], command=command)
+        assert response.json() == {"result": "native"}
+        forwarded = {**command, "origin": ORIGIN} if command["action"] == "console" else command
+        api.client.control.assert_awaited_with(api.selection["sha256"], forwarded, host["instance"])
+
+
+async def _after_stop(api):
+    async with asyncio.timeout(2):
+        while (status := (await api.get()).json())["status"] == "stopping":
+            await asyncio.sleep(0)
+        return status
+
+
+async def test_stop_waits_for_native_status_without_holding_browser_request(api):
+    host = await _deploy(api)
+    stop = asyncio.Event()
+    stopped = asyncio.Event()
+
+    async def control(digest, command, instance=None):
+        assert digest == api.selection["sha256"]
+        if command == {"action": "status"}:
+            return {"status": "absent"} if stopped.is_set() else host
+        assert command == {"action": "stop"} and instance == host["instance"]
+        await stop.wait()
+        stopped.set()
+        return {"status": "stopped", "instance": instance}
+
+    api.client.control.side_effect = control
+    response = await asyncio.wait_for(api.post("stop", instance=host["instance"]), 2)
+    assert response.json() == {**api.selection, "status": "stopping"}
+    assert (await api.get()).json()["status"] == "stopping"
+    assert (await api.post("stop", instance=host["instance"])).status_code == 409
+    stop.set()
+    await asyncio.wait_for(stopped.wait(), 2)
+    assert (await _after_stop(api))["status"] == "stopped"
+    await api.app.state.browser.close()
+    api.app.state.browser = browser_colony.BrowserColony(api.client)
+    assert (await api.get()).json()["status"] == "stopped"
+    # A later launch has no receipt, even if an earlier launch stopped cleanly.
+    api.plan.deploy.reset_mock()
+    await _deploy(api)
+    await api.app.state.browser.close()
+    api.app.state.browser = browser_colony.BrowserColony(api.client)
+    assert (await api.get()).json()["status"] == "unconfirmed"
+
+
+async def test_transport_failure_never_exposes_process_details(api):
+    api.client.control.side_effect = ColonyError("unconfirmed")
+    assert (await api.get()).json() == {**api.selection, "status": "unavailable"}
+    api.client.control.side_effect = None
+    api.client.plan.side_effect = OSError("private process details")
+    response = await api.post("plan")
+    assert response.status_code == 409 and "private" not in response.text
+
+
+async def test_native_refusal_cannot_create_a_deployment(api):
+    review = (await api.post("plan")).json()
+    api.plan.deploy.side_effect = ColonyError("Finish setup first.")
+    response = await api.post("deploy", review_id=review["review_id"])
+    assert response.status_code == 409
+    assert (await api.get()).json() == review
+    assert (await api.http.get(api.state["id"])).json() == {"deployments": []}
+
+
+async def test_edit_during_native_approval_prevents_launch(api):
+    review = (await api.post("plan")).json()
+
+    async def launch(identifier, *, before_launch):
+        api.store.save(api.state, 1)
+        await before_launch()
+        pytest.fail("Stale approval must not reach host startup")
+
+    api.plan.deploy.side_effect = launch
+    assert (await api.post("deploy", review_id=review["review_id"])).status_code == 409
+    assert (await api.http.get(api.state["id"])).json() == {"deployments": []}
+
+
+@pytest.fixture
+async def authenticated(api, monkeypatch):
+    from launchkit import colony_browser_session, server
+
+    session = colony_browser_session.ColonyBrowserSession(8787, api.store.root)
+    ticket = None
+
+    async def opener(path):
+        nonlocal ticket
+        ticket = re.search(r"#forge-colony=([A-Za-z0-9_-]{43})", path.read_text())[1]
+        return True
+
+    monkeypatch.setattr(colony_browser_session, "_open_file", opener)
+    monkeypatch.setattr(server.app.state, "colony_browser", session, raising=False)
+    monkeypatch.setattr(server.app.state, "browser_colony", api.app.state.browser, raising=False)
+    monkeypatch.setattr(server, "guide", SimpleNamespace(store=api.store))
+    endpoint = f"/api/guide/{api.state['id']}/colony"
+    try:
+        await session.open_when_ready(SimpleNamespace(started=True))
+        transport = httpx.ASGITransport(app=server.app, client=("127.0.0.1", 1234))
+        async with httpx.AsyncClient(transport=transport, base_url=ORIGIN, headers={"Origin": ORIGIN}) as http:
+            assert (await http.post(endpoint, json={**api.selection, "action": "plan"})).status_code == 403
+            assert (await http.get(endpoint + "/providers", params=api.selection)).status_code == 403
+            exchange = await http.post("/api/colony/session", headers={"X-Forge-Colony": ticket})
+            assert exchange.status_code == 200
+            http.headers["X-Forge-Colony"] = exchange.json()["session"]
+            yield http, endpoint
+    finally:
+        session.close()
+
+
+async def test_authenticated_server_routes_bound_review_to_console(api, authenticated):
+    http, endpoint = authenticated
+    response = await http.post(endpoint, json={**api.selection, "action": "plan"})
+    assert response.headers["cache-control"] == "no-store"
+    review_id = response.json()["review_id"]
+    decision = {**api.selection, "review_id": review_id}
+    api.plan.setup.return_value = {"result": {}}
+    response = await http.post(endpoint, json={**decision, "action": "setup", "command": {"action": "skip"}})
+    assert response.json()["review_id"] == review_id
+    api.plan.setup.assert_awaited_once_with({"action": "skip"})
+    response = await http.post(endpoint, json={**decision, "action": "deploy"})
+    assert response.json()["status"] == "starting"
+    instance = str(uuid4())
+    host = {"status": "running", "instance": instance, "launch": api.plan.deploy.await_args.args[0]}
+    handoff = {"action": "http://127.0.0.1:3000/admit", "ticket": "private"}
+    api.client.control.side_effect = [host, host, handoff]
+    status = await http.get(endpoint, params=api.selection)
+    assert status.json() == {**api.selection, "status": "running", "instance": instance}
+    response = await http.post(endpoint, json={**api.selection, "action": "control", "instance": instance,
+                                               "command": {"action": "console"}})
+    api.client.control.assert_awaited_with(api.selection["sha256"], {"action": "console", "origin": ORIGIN}, instance)
+    assert response.json() == handoff and response.headers["cache-control"] == "no-store"
+
+
+async def test_private_destination_provider_route(api, authenticated):
+    http, endpoint = authenticated
+    url = endpoint + "/providers"
+    row = {"provider": "openai", "configured": True, "editable": True, "source": "saved"}
+    api.client.providers = AsyncMock(return_value={"host_configured": False, "providers": [row]})
+    private = {"host_configured": False, "providers": [{**row, "api_key": "private"}], "secret": "private"}
+    api.client.save_provider = AsyncMock(return_value=private)
+    api.client.remove_provider = AsyncMock(return_value=private)
+    expected = {**api.selection, "host_configured": False, "providers": [row]}
+    assert (await http.get(url)).status_code == 422
+    assert (await http.get(url, params=api.selection)).json() == expected
+    team = api.client.providers.await_args.args[0]
+    assert team.content == api.content
+    body = {**api.selection, "provider": "openai"}
+    save = {**body, "api_key": "private"}
+    for data in ({}, body, {**body, "remove": 1}, {**save, "remove": True}, {**save, "provider": "OTHER"},
+                 {**save, "api_key": 5}, {**save, "api_key": ""}, {**save, "api_key": "x" * 40_000}):
+        response = await http.post(url, json=data)
+        assert response.status_code == 422 and "private" not in response.text
+    assert (await http.post(url, json={**save, "version": 2})).status_code == 409
+    assert (await http.post(url, json={**save, "sha256": "0" * 64})).status_code == 409
+    api.client.save_provider.assert_not_called()
+    response = await http.post(url, json=save)
+    assert response.json() == expected and response.headers["cache-control"] == "no-store"
+    api.client.save_provider.assert_awaited_once_with(team, "openai", "private")
+    assert (await http.post(url, json={**body, "remove": True})).json() == expected
+    api.client.remove_provider.assert_awaited_once_with(team, "openai")
+    assert api.store.get(api.state["id"]) == api.state
+    await api.post("plan")
+    assert (await http.post(url, json=save)).status_code == 409
+    host = await _deploy(api)
+    assert (await http.post(url, json=save)).status_code == 409
+    for status in (host, {**host, "status": "stopping"}, {"status": "unavailable"}):
+        api.client.control.return_value = status
+        assert (await http.post(url, json=save)).status_code == 409
+    api.client.save_provider.assert_awaited_once()
+
+
+async def test_authenticated_provider_changes_are_private_to_the_destination(api, authenticated, monkeypatch):
+    from launchkit.colony_client import ColonyClient
+
+    http, endpoint = authenticated
+    url = endpoint + "/providers"
+    root = api.store.root
+    client = ColonyClient(root, root / "unused", None, colony_env={"HOME": str(root)})
+    monkeypatch.setattr(client, "control", api.client.control)
+    monkeypatch.setattr(api.app.state.browser, "_client", client)
+    current = await http.get(url, params=api.selection)
+    [row] = current.json()["providers"]
+    assert row["editable"] and not row["configured"]
+    body = {**api.selection, "provider": row["provider"]}
+    saved = await http.post(url, json={**body, "api_key": "test-destination-only"})
+    assert saved.json()["providers"] == [{**row, "configured": True, "source": "saved"}]
+    assert "test-destination-only" not in saved.text
+    assert not (root / "provider-settings.json").exists()
+    assert api.store.get(api.state["id"]) == api.state
+    removed = await http.post(url, json={**body, "remove": True})
+    assert removed.json() == current.json()
+
+
+async def test_startup_waits_for_host_and_rechecks_after_early_exit(api):
+    host = await _deploy(api)
+    api.client.control.side_effect = ColonyError("Busy")
+    assert (await api.get()).json()["status"] == "starting"
+    api.exited.set()
+    assert (await api.get()).json()["status"] == "unavailable"
+    api.client.control.side_effect = None
+    assert (await api.get()).json()["status"] == "failed"
+    api.client.control.return_value = host
+    assert (await api.get()).json()["status"] == "running"
+
+
+async def test_deploy_cannot_replace_a_host_that_started_during_review(api):
+    review = (await api.post("plan")).json()
+    api.client.control.return_value = {"status": "running", "launch": str(uuid4()), "instance": str(uuid4())}
+    assert (await api.post("deploy", review_id=review["review_id"])).status_code == 409
+    api.plan.deploy.assert_not_called()
+    assert (await api.http.get(api.state["id"])).json() == {"deployments": []}
+
+
+@pytest.mark.parametrize("reply", [
+    ColonyError("Lost the stop response"), {"status": "stopped"}, {"status": "stopped", "instance": str(uuid4())},
+    {"status": "stopping"}, {"error": "no confirmation"},
+])
+async def test_absent_host_without_exact_stop_receipt_is_unconfirmed_and_recoverable(api, reply):
+    host = await _deploy(api)
+    api.client.control.side_effect = [host, reply]
+    assert (await api.post("stop", instance=host["instance"])).json()["status"] == "stopping"
+    await asyncio.gather(*api.app.state.browser._stopping.values())
+    api.client.control.side_effect = None
+    assert (await api.get()).json()["status"] == "unconfirmed"
+    await api.app.state.browser.close()
+    api.app.state.browser = browser_colony.BrowserColony(api.client)
+    assert (await api.get()).json()["status"] == "unconfirmed"
+    assert (await api.post("plan")).json()["status"] == "review"
+    api.plan.deploy.assert_awaited_once()
+
+
+async def test_failed_stop_allows_retry_only_for_running_instance(api):
+    host = await _deploy(api)
+    api.client.control.return_value = host
+    api.client.control.side_effect = [host, ColonyError("not confirmed")]
+    await api.post("stop", instance=host["instance"])
+    await asyncio.gather(*api.app.state.browser._stopping.values())
+    api.client.control.side_effect = None
+    result = (await api.get()).json()
+    assert result["status"] == "running" and "not confirmed" in result["detail"]
+    assert (await api.post("stop", instance=str(uuid4()))).status_code == 409
+    api.client.control.side_effect = [host, {"status": "stopped", "instance": host["instance"]}]
+    assert (await api.post("stop", instance=host["instance"])).json()["status"] == "stopping"
+    await asyncio.gather(*api.app.state.browser._stopping.values())
+    api.client.control.side_effect = None
+    api.client.control.return_value = {"status": "absent"}
+    assert (await api.get()).json()["status"] == "stopped"
+
+
+async def test_same_version_operation_at_launch_record_fences_deployment(api, monkeypatch):
+    review = (await api.post("plan")).json()
+    database = api.store._database
+
+    @contextmanager
+    def concurrent_operation():
+        GuideStore(api.store.root).save_operation(api.state["id"], {"status": "running"})
+        with database() as db:
+            yield db
+
+    monkeypatch.setattr(api.store, "_database", concurrent_operation)
+    assert (await api.post("deploy", review_id=review["review_id"])).status_code == 409
+    assert (await api.http.get(api.state["id"])).json() == {"deployments": []}
+
+
+async def test_pending_host_command_does_not_hold_up_another_team_or_stop(api):
+    host = await _deploy(api)
+    blueprint = api.state["blueprint"]
+    alternate = {**blueprint, "project": {**blueprint["project"], "slug": "other-desk"}}
+    other = api.store.create({"blueprint": alternate, "status": "ready"})
+    selection = {"version": 1, "sha256": hashlib.sha256(export_team(alternate)).hexdigest()}
+    entered, finish = asyncio.Event(), asyncio.Event()
+
+    async def control(digest, command, instance=None):
+        if command["action"] == "status":
+            return host if digest == api.selection["sha256"] else {"status": "absent"}
+        if command["action"] == "stop":
+            return {"status": "stopped", "instance": instance}
+        entered.set()
+        await finish.wait()
+        return {"result": "done"}
+
+    api.client.control.side_effect = control
+    task = asyncio.create_task(api.post("control", instance=host["instance"],
+                                       command={"action": "confirm", "review_id": str(uuid4())}))
+    try:
+        async with asyncio.timeout(2):
+            await entered.wait()
+            assert (await api.http.get(other["id"], params=selection)).json()["status"] == "idle"
+            assert (await api.post("stop", instance=host["instance"])).json()["status"] == "stopping"
+    finally:
+        finish.set()
+        result = await task
+    assert result.json() == {"result": "done"}
+    await asyncio.gather(*api.app.state.browser._stopping.values())
+
+
+async def test_closing_forge_during_stop_preserves_uncertainty(api):
+    host = await _deploy(api)
+    entered = asyncio.Event()
+
+    async def control(digest, command, instance=None):
+        if command["action"] == "status":
+            return host
+        entered.set()
+        await asyncio.Future()
+
+    api.client.control.side_effect = control
+    assert (await api.post("stop", instance=host["instance"])).json()["status"] == "stopping"
+    await asyncio.wait_for(entered.wait(), 2)
+    await api.app.state.browser.close()
+    api.app.state.browser = browser_colony.BrowserColony(api.client)
+    api.client.control.side_effect = None
+    assert (await api.get()).json()["status"] == "unconfirmed"

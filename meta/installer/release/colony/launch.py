@@ -122,10 +122,13 @@ def private_home(root: Path, requested: Path | None) -> Path:
 
 def arguments(argv):
     parser = argparse.ArgumentParser(prog="meta-forge", allow_abbrev=False,
-        description="Run './meta-forge serve --colony' for the local Guide and team terminal. "
+        description="Run './meta-forge serve --colony' for the local Guide and browser setup. "
                     "For a single agent, run './bin/meerkat-connect agent --help'.")
     parser.add_argument("command", choices=["serve"])
-    parser.add_argument("--colony", action="store_true", required=True, help="open the local colony terminal")
+    parser.add_argument("--colony", action="store_true", required=True, help="open the local colony in your browser")
+    parser.add_argument("--terminal", action="store_true", help="review and run the team in this terminal")
+    parser.add_argument("--install-shortcut", action="store_true",
+                        help="check the download and install Meerkat Forge in your applications menu, then exit")
     parser.add_argument("--prepare-only", action="store_true", help="check the download without starting a team")
     parser.add_argument("--home", type=Path, help="private state folder (default: ~/.local/share/meerkat/forge-colony)")
     parser.add_argument("--port", type=int, default=8787, help="loopback port (default: 8787)")
@@ -135,11 +138,15 @@ def arguments(argv):
     parser.add_argument("--colony-config", type=Path, help="local model configuration for the team")
     parser.add_argument("--inherit-provider-env", action="store_true",
                         help="allow Forge and the colony to inherit provider credentials on this private computer")
-    parser.add_argument("--find-reads", metavar="MODEL", help="offer Connect research after terminal review")
+    parser.add_argument("--find-reads", metavar="MODEL", help="use terminal review and offer Connect research")
     search = parser.add_mutually_exclusive_group()
     search.add_argument("--web-search", action="store_true", help="offer provider search for public queries")
     search.add_argument("--exa-search", action="store_true", help="offer Exa search for public queries")
     args = parser.parse_args(argv)
+    if args.install_shortcut:
+        if args.terminal or args.find_reads is not None or args.inherit_provider_env:
+            parser.error("Install the browser shortcut without terminal review or shell credentials.")
+        args.prepare_only = True
     if not 1 <= args.port <= 65535:
         parser.error("Choose a port from 1 to 65535.")
     if (args.web_search or args.exa_search) and not args.find_reads:
@@ -186,7 +193,9 @@ def run(args):
     for key in ("MOBKIT_LAUNCH_HOME", "MOBKIT_GATEWAY_BIN", "META_RPC_REQUEST",
                 "META_FORGE_APPLICATION_HOST_FACTORY", "PYTHONPATH", "PYTHONHOME"):
         os.environ.pop(key, None)
-    if not args.prepare_only and not all(stream.isatty() for stream in (sys.stdin, sys.stdout, sys.stderr)):
+    browser = not args.terminal and args.find_reads is None
+    streams = (sys.stdin, sys.stdout, sys.stderr)
+    if not browser and not args.prepare_only and not all(stream and stream.isatty() for stream in streams):
         raise ValueError("Use an interactive terminal for local colony review.")
     from launchkit import local_team
     from launchkit.colony_guide import guide_inputs
@@ -203,6 +212,11 @@ def run(args):
     os.environ["META_FORGE_PORT"] = str(args.port)
     configure_saved_state_root(home)
     os.chdir(root)
+    if browser and not args.prepare_only:
+        from launchkit.colony_browser_session import reopen_colony_browser
+        if reopen_colony_browser(home):
+            print("Opened the existing Forge for this home with its original settings.")
+            return
     programs = check_programs(root, manifest)
     commit = manifest["commit"]
     guide = bootstrap.SelectedGuideRuntime(gateway=programs["rpc_gateway"], version=version,
@@ -224,13 +238,20 @@ def run(args):
         subprocess.run(owned_worker.worker_command("-c", probe), cwd=home, check=True,
                        env=child_environment(os.environ, inherit_provider=False), timeout=45)
         verify_bundle(root)
+        if args.install_shortcut:
+            from launchkit.colony_shortcut import install_shortcut
+            command = [sys.executable, "-I", "-B", "-S", str(root / "launch.py"), "serve", "--colony",
+                       "--home", str(home)]
+            path = install_shortcut(args, command, home)
+            print(f"Open Meerkat Forge from your applications. Installed {path}")
+            return
         print(f"Prepared Core/Meta {version} from {commit}. No team started.")
         for label, name in (("GATEWAY", "rpc_gateway"), ("COLONY", "meerkat-colony"), ("CONNECT", "meerkat-connect")):
             print(f"{label}={shlex.quote(str(programs[name].path))}")
         return
     asyncio.run(local_team.serve(programs["meerkat-colony"], args.colony_config, args.port,
                                  find_reads=args.find_reads, web_search=args.web_search, exa_search=args.exa_search,
-                                 colony_env=colony_env))
+                                 colony_env=colony_env, browser_mode=browser))
 
 
 def main():

@@ -1,0 +1,140 @@
+"""Set MEERKAT_TEST_COLONY_HOST to the absolute path of a built meerkat-colony.
+
+Exercise the native planner, detached host, Meta runtime and Core calendar.
+The private test home has no provider keys. No turn or workflow is submitted.
+"""
+import asyncio
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+from uuid import uuid4
+
+import pytest
+
+from launchkit.colony_client import ColonyClient, ColonyError
+from launchkit.local_team import selected_team
+from launchkit.portable_team import export_team
+
+
+EXAMPLE = Path(__file__).resolve().parents[1] / "examples/capability-requirements/team-of-two/briefing.json"
+
+
+def _team():
+    plan = json.loads(EXAMPLE.read_bytes())
+    for member in plan["agent_classes"]:
+        member.update(provider="anthropic", model="claude-opus-5-5")
+    editor = plan["requirements"]["editor:main"]
+    editor["may_request"] = [{**editor.pop("needs")[0], "review": "operator"}]
+    state = {"id": "briefing", "version": 1, "status": "ready", "blueprint": plan}
+    return selected_team(state, state["id"], state["version"], sha256(export_team(plan)).hexdigest())
+
+
+async def _running(client, digest, exited):
+    # A socket may be bound before Meta has admitted the reviewed roster.
+    async with asyncio.timeout(120):
+        while not exited.is_set():
+            try:
+                observed = await client.control(digest, {"action": "status"})
+            except ColonyError:
+                pass
+            else:
+                if observed["status"] == "running":
+                    return observed
+                assert observed["status"] == "absent"
+            await asyncio.sleep(0.25)
+    pytest.fail("The detached colony exited before confirming startup")
+
+
+@pytest.mark.skipif("MEERKAT_TEST_COLONY_HOST" not in os.environ, reason="requires the native colony host")
+async def test_review_deploy_reattach_and_stop_native_colony(tmp_path, monkeypatch):
+    binary = Path(os.environ["MEERKAT_TEST_COLONY_HOST"])
+    assert binary.is_absolute() and binary.is_file() and os.access(binary, os.X_OK)
+    home = tmp_path.resolve()
+    env = {"HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config")}
+    client = ColonyClient(home, binary, None, colony_env=env)
+    team = _team()
+    status = {"action": "status"}
+    assert await client.control(team.digest, status) == {"status": "absent"}
+
+    # Keep the real child handle only for emergency cleanup if control fails.
+    children = []
+    popen = subprocess.Popen
+
+    def remember_child(args, **kwargs):
+        process = popen(args, **kwargs)
+        if args[1] == "browser-host":
+            children.append(process)
+        return process
+
+    plan = await client.plan(team)
+    try:
+        assert [row["resource"] for row in plan.services["required"]] == ["launch-channel"]
+        assert [row["resource"] for row in plan.services["optional"]] == ["release-calendar"]
+        with pytest.raises(ColonyError):
+            await plan.deploy(str(uuid4()))
+
+        prepare = {"action": "prepare", "bindings": [
+            {"kind": "text", "text": "Launch on Friday."}, {"kind": "skip"},
+        ]}
+        first = (await plan.setup(prepare))["result"]
+        approve = {"action": "authorize", "review_id": first["review_id"],
+                   "destination_sha256": first["destination_sha256"], "confirm": team.project}
+        await plan.setup(prepare)
+        with pytest.raises(ColonyError):
+            await plan.setup(approve)
+        assert not plan.services["ready"]
+        current = (await plan.setup(prepare))["result"]
+        assert current["review"]["snapshots"][0]["data"] == {"text": "Launch on Friday."}
+        assert current["destination_sha256"] == first["destination_sha256"]
+        await plan.setup({**approve, "review_id": current["review_id"]})
+        assert plan.services["ready"]
+        assert await client.control(team.digest, status) == {"status": "absent"}
+
+        launch = str(uuid4())
+        with monkeypatch.context() as patch:
+            patch.setattr(subprocess, "Popen", remember_child)
+            exited = await plan.deploy(launch)
+        assert plan.closed and len(children) == 1
+
+        # A new Forge client needs only the private home and the reviewed digest.
+        reopened = ColonyClient(home, binary, None, colony_env=env)
+        running = await _running(reopened, team.digest, exited)
+        assert running["launch"] == launch
+        instance = running["instance"]
+        with pytest.raises(ColonyError):
+            await reopened.control(team.digest, {"action": "stop"}, str(uuid4()))
+        controls = await reopened.control(team.digest, {"action": "controls"}, instance)
+        assert "briefing" in controls["workflows"]
+        assert controls["schedules"] == []
+
+        # Review only. No schedule may activate or run as a side effect.
+        daily = {"action": "daily", "time": "12:00", "timezone": "UTC", "flow": "briefing"}
+        review = await reopened.control(team.digest, daily, instance)
+        assert review["details"]["flow"] == daily["flow"]
+        cancel = {"action": "cancel", "review_id": review["review_id"]}
+        assert "message" in await reopened.control(team.digest, cancel, instance)
+        assert (await reopened.control(team.digest, {"action": "controls"}, instance))["schedules"] == []
+        stopped = await reopened.control(team.digest, {"action": "stop"}, instance)
+        assert stopped == {"status": "stopped", "instance": instance}
+        assert await asyncio.to_thread(exited.wait, 10)
+        assert children[0].returncode == 0
+        assert await reopened.control(team.digest, status) == {"status": "absent"}
+
+        restored = await reopened.plan(team)
+        try:
+            assert restored.services["ready"]
+            assert restored.services["destination_sha256"] == current["destination_sha256"]
+        finally:
+            await restored.close()
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    await asyncio.to_thread(child.wait, 10)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    await asyncio.to_thread(child.wait, 10)
+        await plan.close()

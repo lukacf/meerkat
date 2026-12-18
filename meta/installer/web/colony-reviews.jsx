@@ -1,0 +1,313 @@
+import React, { useEffect, useRef, useState } from "react";
+import { accessOperations, buildSelection, checkedBuildReview, checkedControls, checkedReview, dailyReview,
+  publicationOptions } from "./colony-reviews.mjs";
+
+const actions = {
+  grant: "Review 10-minute grant", revoke: "Review revocation", respawn: "Review member rebuild",
+  account: "Review account status", login: "Review sign-in", logout: "Review sign-out",
+};
+const decisions = {
+  grant: "Grant access", revoke: "Revoke access", respawn: "Rebuild member",
+  account: "Check account", login: "Sign in", logout: "Sign out",
+  daily: "Schedule daily run", unschedule: "Remove schedule", publish: "Save privately",
+};
+
+function ReadAccess({ row, disabled, review }) {
+  const { identity, tool, operation, resource, purpose, server, complete, gated, active } = row;
+  return <li>
+    <strong>{identity}</strong> · {operation} on {resource}
+    <p>Purpose · {purpose}</p>
+    <p>Tool · <code>{tool}</code>{server && <> · Server <code>{server}</code></>}</p>
+    <details>
+      <summary>Exact read scope</summary>
+      <pre>{JSON.stringify({ target: row.target, public_arguments: row.public_arguments,
+        public_read: row.public_read }, null, 2)}</pre>
+    </details>
+    {!complete ? <p role="alert">The grant list is incomplete. Refresh before changing access.</p>
+      : !gated ? <p>The host could not verify the access gate.</p>
+      : !active.length && <p>No active direct grant.</p>}
+    {active.length > 1 && <p>Several grants match. This view cannot select a single grant to revoke.</p>}
+    {active.map(grant => {
+      const expires = Number.isSafeInteger(grant.expires_at_ms) ? new Date(grant.expires_at_ms) : null;
+      return <p key={grant.grant_id}>Active grant · <code>{grant.grant_id}</code>
+        {expires && Number.isFinite(expires.getTime()) && <> · Expires <time dateTime={expires.toISOString()}>
+          {expires.toLocaleString()}</time></>}</p>;
+    })}
+    {server && active.length === 1 && gated && complete &&
+      <p>If access takes effect on the next build, wait until the member is idle before rebuilding.</p>}
+    <div className="portable-export-actions">
+      {accessOperations(row).map(action => <button key={action} type="button" className="setup-action"
+        disabled={disabled} onClick={() => review({ action: "review", operation: action, identity, tool })}>
+        {actions[action]}</button>)}
+    </div>
+  </li>;
+}
+
+function DailySchedule({ workflows, flows, disabled, review }) {
+  const [flow, select] = useState(flows[0]);
+  const [zones] = useState(() => [...new Set([Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+    "UTC", ...(Intl.supportedValuesOf?.("timeZone") ?? [])])]);
+  const [timezone, setTimezone] = useState(zones[0]);
+  const [time, setTime] = useState("");
+  const [inputs, setInputs] = useState("");
+  const command = dailyReview({ flow, time, timezone, inputs });
+  return <>
+    <div className="portable-daily-fields">
+      <label>Workflow<select disabled={disabled} value={flow} onChange={event => {
+        select(event.target.value);
+        setInputs("");
+      }}>
+        {flows.map(id => <option key={id}>{id}</option>)}
+      </select></label>
+      <label>Daily start time<input type="time" disabled={disabled} value={time}
+        onChange={event => setTime(event.target.value)} /></label>
+      <label>Time zone<select disabled={disabled} value={timezone}
+        onChange={event => setTimezone(event.target.value)}>
+        {zones.map(zone => <option key={zone}>{zone}</option>)}
+      </select></label>
+    </div>
+    <p>Every step receives all inputs. A step also receives the full output of its dependencies.</p>
+    <ul>{workflows[flow].steps.map(({ step, member, receives_outputs_from: from }) =>
+      <li key={step}><strong>{step}</strong> · {member}{from.length > 0 && <> · Receives {from.join(", ")}</>}</li>)}</ul>
+    <label className="deployment-use-field">Workflow inputs (optional JSON object, up to 16 KiB)
+      <textarea rows={3} disabled={disabled} autoComplete="off" placeholder="{}" value={inputs} spellCheck={false}
+        onChange={event => setInputs(event.target.value)} />
+    </label>
+    <p>Keep secrets out of workflow inputs. Runs can overlap and incur model costs.
+      The colony must be running at the scheduled time.</p>
+    <button type="button" className="setup-action" disabled={disabled || !command}
+      onClick={() => review(command)}>Review daily schedule</button>
+  </>;
+}
+
+function ScheduleList({ schedules, disabled, review }) {
+  if (!schedules.length) return <p>No schedules saved.</p>;
+  return <ul>{schedules.map(row => <li key={row.id}>
+    <strong>{row.flow || "Unknown workflow"}</strong> · {row.phase}
+    {row.time && row.timezone && <> · Daily at {row.time} ({row.timezone})</>}
+    <p>Schedule ID · <code>{row.id}</code></p>
+    {!row.current ? <p role="alert">This schedule does not match the running colony. Remove it before scheduling again.</p>
+      : row.next_due_at_utc && <p>Next run · <time dateTime={row.next_due_at_utc}>{row.next_due_at_utc}</time></p>}
+    <button type="button" className="setup-action" disabled={disabled}
+      onClick={() => review({ action: "unschedule", id: row.id })}>Review removal</button>
+  </li>)}</ul>;
+}
+
+function BuildActions({ selection, disabled, perform }) {
+  return <div className="portable-export-actions">
+    <button type="button" className="setup-action" disabled={disabled}
+      onClick={() => perform(buildSelection("delivery", selection))}>Check delivery</button>
+    <button type="button" className="setup-action" disabled={disabled}
+      onClick={() => perform(buildSelection("publish", selection), selection)}>Review private save</button>
+  </div>;
+}
+
+function BuildLookup({ choices, disabled, perform }) {
+  const [runId, setRunId] = useState("");
+  const [choice, select] = useState(0);
+  return <details>
+    <summary>Find a build by run ID</summary>
+    <div className="portable-daily-fields">
+      <label>Workflow and producer<select value={choice} disabled={disabled}
+        onChange={event => select(Number(event.target.value))}>
+        {choices.map(({ flow, step, member, resource, purpose }, index) => <option value={index} key={index}>
+          {flow} · {step} · {member} · {resource} for {purpose}
+        </option>)}
+      </select></label>
+      <label>Workflow run ID<input autoComplete="off" spellCheck={false} value={runId} disabled={disabled}
+        onChange={event => setRunId(event.target.value)} /></label>
+    </div>
+    <BuildActions selection={{ ...choices[choice], run_id: runId.trim() }}
+      disabled={disabled || !runId.trim()} perform={perform} />
+  </details>;
+}
+
+function PrivateBuilds({ controls, disabled, perform }) {
+  if (!controls.publications?.length) return null;
+  const choices = publicationOptions(controls);
+  return <section className="portable-workflows" aria-label="Private builds">
+    <h3>Private builds</h3>
+    <p>Review the original HTML and another member’s feedback from a completed workflow.
+      Saving creates a private local file. Each build needs your approval.</p>
+    {!controls.builds_complete && <p role="alert">Some builds could not be listed.
+      {choices.length > 0 && " You can look up a specific run below."}</p>}
+    {controls.builds.length ? <ul>{controls.builds.map(row => <li key={JSON.stringify(buildSelection("publish", row))}>
+      <strong>{row.resource}</strong> for {row.purpose} · {row.member}
+      <p>{row.flow} · {row.step} · <time dateTime={row.completed_at}>{row.completed_at}</time></p>
+      <p>Run ID · <code>{row.run_id}</code></p>
+      <details><summary>Build SHA-256</summary><code>{row.content_sha256}</code></details>
+      <BuildActions selection={row} disabled={disabled} perform={perform} />
+    </li>)}</ul> : <p>No eligible builds listed.</p>}
+    {choices.length > 0 && <BuildLookup key={JSON.stringify(choices)} choices={choices}
+      disabled={disabled} perform={perform} />}
+  </section>;
+}
+
+// These are untrusted member outputs. Keep both the document and every
+// response as React text, without HTML previews, links or Markdown.
+function BuildReview({ details }) {
+  const { html, workflow, request, ...metadata } = details;
+  const { responses, ...record } = workflow;
+  return <>
+    <p><strong>{request.member}</strong> · {request.resource} for {request.purpose}</p>
+    <p>{workflow.flow_id} · {workflow.step} · Run ID <code>{workflow.run_id}</code></p>
+    <p>Private destination · <code>{details.local_file}</code></p>
+    <p>Build SHA-256 · <code>{details.content_sha256}</code></p>
+    {responses.map(reply => <div key={reply.step}>
+      <h4>Response from {reply.member} · {reply.step}</h4>
+      <pre tabIndex={0}>{reply.output}</pre>
+    </div>)}
+    <h4>Complete HTML source</h4>
+    <pre tabIndex={0}>{html}</pre>
+    <details>
+      <summary>Host verification details</summary>
+      <pre tabIndex={0}>{JSON.stringify({ ...metadata, request, workflow: record }, null, 2)}</pre>
+    </details>
+  </>;
+}
+
+function Decision({ pending, disabled, decide }) {
+  const heading = useRef(null);
+  useEffect(() => { heading.current.focus(); }, []);
+  return <section className="portable-workflows" aria-label="Host review">
+    <h4 ref={heading} tabIndex={-1}>{pending.summary}</h4>
+    {pending.details.read && <>
+      <p><strong>{pending.details.read.identity}</strong> · {pending.details.read.operation}
+        {" on "}{pending.details.read.resource} for {pending.details.read.purpose}</p>
+      <p>Tool · <code>{pending.details.read.tool}</code>
+        {pending.details.read.server && <> · Server <code>{pending.details.read.server}</code></>}</p>
+    </>}
+    {pending.details.flow && <p><strong>{pending.details.flow}</strong>
+      {pending.details.time && <> · {pending.details.time} ({pending.details.timezone})</>}</p>}
+    {pending.details.params_json && <><p>Inputs shared with every step</p><pre>{pending.details.params_json}</pre></>}
+    <p>This review expires after five minutes.</p>
+    {pending.operation === "publish" ? <BuildReview details={pending.details} /> : <details open>
+      <summary>Full host review</summary>
+      <pre tabIndex={0}>{JSON.stringify(pending.details, null, 2)}</pre>
+    </details>}
+    <div className="portable-export-actions">
+      <button type="button" className="setup-action" disabled={disabled}
+        onClick={() => decide("cancel")}>{pending.operation === "publish" ? "Reject build" : "Cancel"}</button>
+      <button type="button" className="setup-action primary" disabled={disabled}
+        onClick={() => decide("confirm")}>{decisions[pending.operation]}</button>
+    </div>
+  </section>;
+}
+
+export function ColonyReviews({ deploymentId, teamSha256, request, busy }) {
+  return <RunningControls key={JSON.stringify([deploymentId, teamSha256])}
+    teamSha256={teamSha256} request={request} busy={busy} />;
+}
+
+function RunningControls({ teamSha256, request, busy }) {
+  const [controls, setControls] = useState(null);
+  const [pending, setPending] = useState(null);
+  const [progress, setProgress] = useState("");
+  const [error, setError] = useState("");
+  const [message, setMessage] = useState("");
+  const panel = useRef(null);
+  const feedback = useRef(null);
+  useEffect(() => { feedback.current?.focus(); }, [message, error]);
+  const started = useRef(false);
+  const locked = useRef(false);
+  const disabled = busy || Boolean(progress);
+  const editingDisabled = disabled || Boolean(pending);
+  const flows = controls && Object.keys(controls.workflows).filter(flow =>
+    !controls.schedules.some(row => row.flow === flow));
+
+  async function perform(command, build) {
+    if (busy || locked.current) return;
+    locked.current = true;
+    const { action } = command;
+    const decision = action === "confirm" || action === "cancel";
+    setError("");
+    setMessage("");
+    try {
+      if (action === "delivery") {
+        setProgress("Checking the private file…");
+        const receipt = await request(command);
+        if (typeof receipt?.message !== "string" || !receipt.message.trim()) {
+          throw new Error("The host could not verify this file.");
+        }
+        setMessage(`Run ${command.run_id} · ${command.step} · ${receipt.message}`);
+        return;
+      }
+      if (decision) {
+        // Consume the review before submitting it, even if the reply is lost.
+        setPending(null);
+        if (action === "confirm") setControls(null);
+        setProgress(action === "confirm" && pending.operation === "login"
+          ? "Complete sign-in in your browser. Waiting for the host…" : "Sending your decision…");
+        const result = await request(command);
+        if (!panel.current) return;
+        if (typeof result?.message !== "string" || !result.message.trim()) {
+          throw new Error("The host did not return a receipt.");
+        }
+        setMessage(result.message);
+      } else if (action !== "controls") {
+        setProgress("Preparing the host review…");
+        const offer = await request(command);
+        const review = action === "publish" ? await checkedBuildReview(offer, build, controls, teamSha256)
+          : checkedReview(offer, command);
+        setPending({ ...review, operation: command.operation ?? action });
+        return;
+      }
+      setProgress("Checking colony controls…");
+      setControls(checkedControls(await request({ action: "controls" })));
+    } catch (failure) {
+      const detail = failure?.code === "read_timeout"
+        ? "The colony host took too long to respond." : failure?.message || "The colony host is unavailable.";
+      if (decision || action === "controls") setControls(null);
+      if (action === "confirm" && pending.operation === "publish") {
+        const { run_id, step } = pending.details.workflow;
+        setError(`${detail} Refresh and choose Check delivery for run ${run_id} · ${step} before trying again.`);
+      } else {
+        setError(decision ? detail + " Refresh to check the current state before trying again." : detail);
+      }
+    } finally {
+      setProgress("");
+      locked.current = false;
+    }
+  }
+
+  useEffect(() => {
+    if (busy || started.current) return;
+    started.current = true;
+    perform({ action: "controls" });
+  }, [busy]);
+
+  const heading = controls?.publications?.length ? "Schedules, access and private builds" : "Schedules and access";
+  return <section ref={panel} className="portable-team-review" aria-label={heading}>
+    <div className="requirement-heading">
+      <h3>{heading}</h3>
+      {!pending && <button type="button" disabled={disabled} className="setup-action"
+        onClick={() => perform({ action: "controls" })}>Refresh</button>}
+    </div>
+    {progress && <p role="status">{progress}</p>}
+    {message && <p ref={error ? null : feedback} tabIndex={-1} role="status">{message}</p>}
+    {error && <p ref={feedback} tabIndex={-1} role="alert">{error}</p>}
+    {pending && <Decision pending={pending} disabled={disabled}
+      decide={action => perform({ action, review_id: pending.review_id })} />}
+    {controls && <div hidden={Boolean(pending)}>
+      <section className="portable-workflows" aria-label="Service access">
+        <h3>Service access</h3>
+        {controls.reads.length ? <>
+          <p>Review access for each member. Signing in to a service and granting a read are separate decisions.</p>
+          <ul>{controls.reads.map(row => <ReadAccess key={JSON.stringify([row.identity, row.tool])}
+            row={row} disabled={editingDisabled} review={perform} />)}</ul>
+        </> : <p>No optional reads configured.</p>}
+      </section>
+      <section className="portable-workflows" aria-label="Daily schedules">
+        <h3>Daily schedules</h3>
+        <ScheduleList schedules={controls.schedules} disabled={editingDisabled} review={perform} />
+        {flows.length
+          ? <DailySchedule key={JSON.stringify(flows.map(id => [id, controls.workflows[id].definition_digest]))}
+            workflows={controls.workflows} flows={flows} disabled={editingDisabled} review={perform} />
+          : <p>{Object.keys(controls.workflows).length
+            ? "Remove an existing schedule before changing its time."
+            : "This colony has no workflows to schedule."}</p>}
+      </section>
+      <PrivateBuilds controls={controls} disabled={editingDisabled} perform={perform} />
+    </div>}
+  </section>;
+}

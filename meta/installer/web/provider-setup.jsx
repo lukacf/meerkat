@@ -17,7 +17,7 @@ function hostManagedProvider(item) {
   return item?.source === "environment" || item?.source === "native_host_config";
 }
 
-export function ProviderSetup({ onRuntime, onClose, firstRun = false, idea = "", startingContext = null, guideReady = false }) {
+export function ProviderSetup({ browserColony = false, onRuntime, onClose, firstRun = false, idea = "", startingContext = null, guideReady = false }) {
   const [settings, setSettings] = useState(null);
   const [provider, setProvider] = useState("openai");
   const [apiKey, setApiKey] = useState("");
@@ -273,7 +273,8 @@ export function ProviderSetup({ onRuntime, onClose, firstRun = false, idea = "",
   const effective = settings?.effective_provider;
   const effectiveModel = effective && typeof settings?.effective_model === "string" && settings.effective_model.trim()
     ? settings.effective_model.trim() : null;
-  const displayedModel = provider === effective && effectiveModel ? effectiveModel : MODELS[provider];
+  const currentModel = effectiveModel || (!browserColony && MODELS[effective]);
+  const displayedModel = provider === effective ? currentModel : !browserColony && MODELS[provider];
   const checkingStart = startCheck === "checking";
   const startupDetail = guideStartupDetail(startupObservation);
   const checkStart = pending === "start" || !!startCheck;
@@ -331,6 +332,7 @@ export function ProviderSetup({ onRuntime, onClose, firstRun = false, idea = "",
           : settings.locked_provider
           ? `This saved setup team uses ${LABELS[settings.locked_provider]}.`
           : effective ? `${LABELS[effective]} is currently used by the setup team.`
+            : browserColony ? "Choose a service for the setup team."
             : `${LABELS[provider]} uses ${MODELS[provider]} by default.`}</p>
       </div>
       <select id="setup-guide-provider" value={provider} disabled={!!pending || checkingStart || !!settings.locked_provider || settings.runtime_active}
@@ -389,9 +391,9 @@ export function ProviderSetup({ onRuntime, onClose, firstRun = false, idea = "",
             ? "Configured by this Forge host"
             : hostManagedProvider(settings.providers?.find(item => item.provider === effective))
               ? "Configured by this server" : "Configured in Forge"}</p></div>
-          <span className="setup-provider-configured-label">{effectiveModel || MODELS[effective] ? <>
+          <span className="setup-provider-configured-label">{currentModel ? <>
             <span>{effectiveModel ? "Current model" : "Default model"}</span>
-            <strong>{effectiveModel || MODELS[effective]}</strong>
+            <strong>{currentModel}</strong>
           </> : "Provider configured"}</span>
         </div>;
   return <section className={`setup-provider${firstRun ? " setup-provider-first-run" : ""}`} aria-label="Setup guide provider"

@@ -40,6 +40,12 @@ if [ ! -x "$root/.venv/bin/python" ] || source_needs_setup; then
     exec bash "$root/start.sh" --prepare-only
   ) 1>&2
 fi
+# A source install can also be launched from a desktop without arguments.
+# Standalone application packages keep their own command surface.
+if [ "$#" -eq 0 ] && [ -f "$root/web/package.json" ] &&
+    [ ! -e "$root/standalone-manifest.json" ] && [ ! -L "$root/standalone-manifest.json" ]; then
+  set -- serve --colony
+fi
 # -P and this PYTHONPATH alone: nothing is imported from the caller's working
 # directory or from the caller's PYTHONPATH.
 export PYTHONPATH="$root"

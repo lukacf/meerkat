@@ -1,6 +1,8 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { SavedProviders } from "./saved-providers.jsx";
 import { request } from './state.mjs';
 import { guidePlan } from './evolving-plan-state.mjs';
+import { BrowserColonySetup } from './colony-setup.jsx';
 import { DeploymentPanel } from './deployment-panel.jsx';
 import { deploymentSetups, readDeploymentSummaries, readDeploymentSummary } from './my-deployments.mjs';
 import { SignInRecovery } from './sign-in-recovery.jsx';
@@ -8,17 +10,19 @@ import { isSignInRequired } from './sign-in-recovery.mjs';
 import './my-deployments.css';
 
 export function MyDeployments({ onClose, onOpenSetup, returnFocusRef, signInRequired = false,
-  onCheckSignIn, onSignInRequired, Icon }) {
+  onCheckSignIn, onSignInRequired, Icon, browserColony = false }) {
   const dialog = useRef(null), heading = useRef(null), lifetime = useRef(null);
   const returnTarget = useRef(returnFocusRef);
   returnTarget.current = returnFocusRef;
   const [revision, setRevision] = useState(0), [selected, setSelected] = useState(null);
   const [view, setView] = useState({ loading: true, setups: [], rows: {}, error: '' });
   const [detail, setDetail] = useState(null);
+  const [colony, setColony] = useState(null);
+  const dismissColony = useCallback(() => setColony(null), []);
   const [authFailure, setAuthFailure] = useState(false);
   const authRequired = signInRequired || authFailure;
   // Retire action closures synchronously, before React unmounts their controls.
-  const retire = () => { lifetime.current = null; };
+  const retire = () => { lifetime.current = null; setColony(null); };
   const close = () => { retire(); onClose(); };
   const choose = setup => { retire(); setDetail(null); setSelected(setup); };
   const back = () => { retire(); setSelected(null); setDetail(null); setRevision(value => value + 1); };
@@ -51,7 +55,7 @@ export function MyDeployments({ onClose, onOpenSetup, returnFocusRef, signInRequ
         setView({ loading: true, setups, rows: {}, error: '' });
         await readDeploymentSummaries(setups, request, controller.signal, (setup, entries) => {
           setView(previous => ({ ...previous, rows: { ...previous.rows, [setup.id]: entries } }));
-        });
+        }, browserColony);
         if (!controller.signal.aborted) setView(previous => ({ ...previous, loading: false }));
       } catch (failure) {
         if (!controller.signal.aborted && isSignInRequired(failure)) {
@@ -62,7 +66,7 @@ export function MyDeployments({ onClose, onOpenSetup, returnFocusRef, signInRequ
       }
     })();
     return () => controller.abort();
-  }, [revision, selected?.id, authRequired]);
+  }, [revision, selected?.id, authRequired, browserColony]);
   useEffect(() => {
     if (!selected || authRequired) return;
     const controller = new AbortController(), owner = { id: selected.id };
@@ -72,7 +76,7 @@ export function MyDeployments({ onClose, onOpenSetup, returnFocusRef, signInRequ
       try {
         const [state, entries] = await Promise.all([
           request(`/api/guide/${encodeURIComponent(selected.id)}`, { signal: controller.signal, timeoutMs: 30000 }),
-          readDeploymentSummary(selected, request, controller.signal),
+          readDeploymentSummary(selected, request, controller.signal, browserColony),
         ]);
         if (!current()) return;
         if (state?.id !== owner.id || !Number.isSafeInteger(state.version) || state.version < 0)
@@ -90,8 +94,9 @@ export function MyDeployments({ onClose, onOpenSetup, returnFocusRef, signInRequ
       }
     })();
     return () => { controller.abort(); if (lifetime.current === owner) retire(); };
-  }, [selected?.id, revision, authRequired]);
+  }, [selected?.id, revision, authRequired, browserColony]);
 
+  const hasApplication = detail?.entries?.some(entry => entry.receiptKnown && !entry.colony);
   const shown = view.setups.filter(setup => view.rows[setup.id]?.length);
   return <dialog ref={dialog} className="my-deployments" aria-labelledby="my-deployments-title"
     onCancel={event => { event.preventDefault(); close(); }}>
@@ -118,8 +123,20 @@ export function MyDeployments({ onClose, onOpenSetup, returnFocusRef, signInRequ
         <p>This does not establish whether an installation exists. Refresh the records to try again.</p>
         <ul>{detail.entries.filter(entry => entry.receiptKnown === false).map(entry => <li key={entry.kind}>{entry.label}: status unknown</li>)}</ul>
       </div>}
-      {detail?.entries?.some(entry => entry.receiptKnown) && <p>Use the verified controls below. Stop keeps files and cloud resources. Cloud removal requires a separate data-loss confirmation.</p>}
-      {detail?.state && detail.entries.some(entry => entry.receiptKnown) && <DeploymentPanel key={selected.id} state={detail.state}
+      {detail?.entries?.filter(entry => entry.colony).map(({ kind, label, destination, colony }) =>
+        <article className="my-deployment-card" key={kind}>
+          <h2>{label}</h2>
+          <p><code>{destination}</code></p>
+          <button type="button" className="setup-action" onClick={() => {
+            const ownsSelection = detail.selectionScope.capture(detail.state);
+            if (ownsSelection) setColony({ title: label, version: colony.version,
+              file: { portable_team_sha256: colony.sha256 }, ownsSelection });
+          }}>Manage colony</button>
+        </article>)}
+      {colony && colony.ownsSelection() && <BrowserColonySetup guideId={selected.id}
+        version={colony.version} review={colony} onDismiss={dismissColony} />}
+      {hasApplication && <p>Use the verified controls below. Stop keeps files and cloud resources. Cloud removal requires a separate data-loss confirmation.</p>}
+      {detail?.state && hasApplication && <DeploymentPanel key={selected.id} state={detail.state}
         plan={guidePlan(detail.state) || { project: { name: selected.name } }} build={null}
         designBusy={detail.state.operation?.status === 'running'} pendingManual={false} Icon={Icon}
         selectionScope={detail.selectionScope} managementOnly />}
@@ -129,6 +146,7 @@ export function MyDeployments({ onClose, onOpenSetup, returnFocusRef, signInRequ
         onClick={() => setRevision(value => value + 1)}>Refresh deployments</button>
         {view.loading && <span role="status">Checking recorded deployments...</span>}</div>
       {view.error && <p role="alert">{view.error}</p>}
+      {browserColony && <SavedProviders deployments={shown.map(({ id, name }) => ({ name, entries: view.rows[id] }))} />}
       {!view.loading && !view.error && !shown.length && <div className="my-deployments-empty">
         <h2>No saved deployments</h2><p>Forge has no saved deployments in your workspace. Your saved setups remain available in Your setups. Deployments created through Forge appear here.</p></div>}
       {shown.map(setup => <article className="my-deployment-card" key={setup.id}>

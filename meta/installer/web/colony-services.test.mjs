@@ -1,0 +1,483 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { test } from "node:test";
+import React, { act } from "react";
+import { checkPreview, endpointHost, fixedArguments, prepareReads } from "./colony-services.mjs";
+import { loadTestModule } from "./test-support/bundle.mjs";
+
+const { JSDOM } = createRequire(new URL("../../console/package.json", import.meta.url))("jsdom");
+const { ColonyServices } = await loadTestModule("colony-services.jsx");
+const need = { member: "writer:main", resource: "trail-map", purpose: "update", operation: "map.read" };
+const scope = { ...need, tool: "map", server: "connect-1" };
+const hosted = { identity: { publisher: "example", name: "maps", version: "1" },
+  strategy: "hosted", library_digest: "a".repeat(64) };
+const endpoint = "https://maps.example/mcp", operation = "get_map", definition_sha256 = "b".repeat(64);
+const services = { required: [scope], authorized: false, ready: false, accounts: {}, servers: [],
+  allow_report: true, allow_public: true, hosted: [{ hosted, endpoint }],
+  profiles: [{ endpoint, operation, definition_sha256 }] };
+const preview = { review_id: "single-use", destination_sha256: "c".repeat(64),
+  review: { project: "trails", snapshots: [{ ...need, tool: "map", operator_reviewed: false, data: { text: "Path closed" } }] } };
+
+test("only the chosen bindings travel in host order, with exact public argument types", () => {
+  const args = [{ name: "number", type: "integer", value: "42" },
+    { name: "open", type: "boolean", value: "false" }, { name: "slug", type: "identifier", value: "a/b" }];
+  const account = "subject", confirmed = true;
+  const drafts = [{ kind: "report", path: "/private/report.json", age: "60", text: "unused" },
+    { kind: "hosted", hosted, account, operation, args, confirmed, url: "unused" },
+    { kind: "oauth", account, operation, confirmed, url: endpoint, hosted }];
+  assert.deepEqual(prepareReads({ ...services, required: [scope, scope, scope] }, drafts), {
+    action: "prepare",
+    bindings: [{ kind: "report", path: "/private/report.json", max_age_seconds: 60 },
+      { kind: "hosted", hosted, operation, account, public_arguments: { number: 42, open: false, slug: "a/b" }, confirm: "read" },
+      { kind: "oauth", url: endpoint, operation, account, public_arguments: {}, confirm: "read" }],
+  });
+  for (const draft of [{ ...drafts[0], age: "604801" }, { ...drafts[1], confirmed: false },
+    { ...drafts[2], url: "https://user@example.com" }, { kind: "text", text: " " }])
+    assert.throws(() => prepareReads(services, [draft]), /trail-map/);
+  for (const row of [{ ...args[0], value: "9007199254740992" }, { ...args[0], value: "1.2" },
+    { ...args[1], value: "" }, { ...args[2], value: "free text" }, { ...args[2], name: "number" }])
+    assert.throws(() => fixedArguments([args[0], row]));
+  for (const url of ["http://example.com/", endpoint + "?", endpoint + "#fragment", "https://x/a/../b"])
+    assert.equal(endpointHost(url), "");
+  for (const snapshots of [[], [scope, scope], [{ ...scope, member: "other:main" }]])
+    assert.throws(() => checkPreview({ ...preview, review: { project: "trails", snapshots } }, services), /does not match/);
+});
+
+// Exercise the mounted controls at their host request boundary. No provider,
+// account, file or network is touched.
+async function mount(t, initial = services) {
+  const { window } = new JSDOM("<main></main>", { url: "http://localhost/" });
+  const { document } = window;
+  const globals = { window, document, IS_REACT_ACT_ENVIRONMENT: true };
+  const saved = Object.keys(globals).map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+  Object.assign(globalThis, globals);
+  const { createRoot } = await import("react-dom/client");
+  const root = createRoot(document.querySelector("main"));
+  t.after(async () => {
+    await act(async () => root.unmount());
+    window.close();
+    for (const [name, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  });
+  const calls = [], ready = [];
+  let reply;
+  const request = async command => {
+    calls.push(command);
+    if (reply instanceof Error) throw reply;
+    return reply;
+  };
+  const onReady = value => ready.push(value);
+  const render = value => act(async () => root.render(React.createElement(ColonyServices,
+    { services: value, request, busy: false, onReady })));
+  await render(initial);
+  const button = label => [...document.querySelectorAll("button")].find(node => node.textContent === label);
+  const click = async (label, response) => {
+    reply = response;
+    assert.ok(button(label) && !button(label).matches(":disabled"), label);
+    await act(async () => button(label).click());
+  };
+  const edit = async (label, value, index = 0) => {
+    const field = [...document.querySelectorAll("label")].filter(node => node.firstElementChild.textContent === label)[index];
+    assert.ok(field, label);
+    const input = field.querySelector("input, select");
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), "value").set.call(input, value);
+      input.dispatchEvent(new window.Event(input.tagName === "SELECT" ? "change" : "input", { bubbles: true }));
+    });
+  };
+  return { document, window, ready, render, calls, click, edit, button };
+}
+
+test("a private preview can be edited, requires typed approval, and never enables deploy on its own", async t => {
+  const { edit, click, calls, ready, button, document, render, window } = await mount(t,
+    { ...services, allow_report: false, allow_public: false });
+  assert.doesNotMatch(document.body.textContent, /Public MCP|Local JSON|maps.example/);
+  assert.deepEqual(calls, []);
+  await edit("Source", "text");
+  await edit("One-line excerpt", "Path closed");
+  await click("Review service access", preview);
+  assert.deepEqual(calls, [{ action: "prepare", bindings: [{ kind: "text", text: "Path closed" }] }]);
+  assert.match(document.body.textContent, /Path closed/);
+  const label = "Type trails to approve this service setup";
+  await edit(label, "trails");
+  await click("Edit sources");
+  await click("Review service access", { ...preview, review_id: "another" });
+  assert.ok(button("Approve service setup").disabled);
+  await edit(label, "trails");
+  await click("Approve service setup", new Error("Expired review"));
+  assert.match(document.body.textContent, /Expired review/);
+  assert.ok(!button("Approve service setup"));
+  await click("Review service access", { ...preview, review_id: "latest" });
+  await edit(label, "trails");
+  await click("Approve service setup", { destination_sha256: preview.destination_sha256 });
+  assert.deepEqual(calls.at(-1), { action: "authorize", destination_sha256: preview.destination_sha256,
+    review_id: "latest", confirm: "trails" });
+  assert.ok(!ready.includes(true));
+  await render({ ...services, ready: true, authorized: true, destination_sha256: preview.destination_sha256 });
+  assert.equal(ready.at(-1), true);
+  assert.doesNotMatch(document.body.textContent, /Path closed/);
+  assert.equal(window.localStorage.length + window.sessionStorage.length, 0);
+});
+
+test("registry selection never sends an inspection or grants a read implicitly", async t => {
+  const { edit, click, calls, button, document } = await mount(t);
+  await edit("Source", "public");
+  await edit("Public keyword", "maps");
+  await click("Search public registry for “maps”", { listings: [{ name: "Maps", endpoint, version: "1" }] });
+  await click("Use this address");
+  assert.deepEqual(calls, [{ action: "registry", keyword: "maps", confirm: "search" }]);
+  assert.ok(button("List tools at maps.example").disabled);
+  await edit("Type inspect maps.example to allow this connection", "inspect maps.example");
+  await click("List tools at maps.example", { url: endpoint, operations: [operation] });
+  assert.deepEqual(calls.at(-1), { action: "discover", url: endpoint, confirm: "inspect maps.example" });
+  assert.ok(button("Review tool definition").disabled);
+  await edit("Operation reported by the server", operation);
+  await click("Review tool definition", { url: endpoint, operation, definition_sha256,
+    description: "<img src=x>", input_schema: { type: "object" } });
+  assert.deepEqual(calls.at(-1), { action: "inspect", url: endpoint, operation });
+  assert.equal(document.querySelectorAll("img").length, 0);
+  const check = () => document.querySelector('[type="checkbox"]');
+  await act(async () => check().click());
+  await click("Add argument");
+  assert.equal(check().checked, false);
+  await edit("Name", "trail");
+  await edit("Type", "integer");
+  await edit("Value", "42");
+  await click("Review service access");
+  assert.equal(calls.length, 3);
+  await act(async () => check().click());
+  await click("Review service access", new Error("Host rejected these arguments"));
+  assert.deepEqual(calls.at(-1), { action: "prepare", bindings: [{ kind: "public", url: endpoint, operation,
+    definition_sha256, public_arguments: { trail: 42 }, confirm: "read" }] });
+  assert.match(document.body.textContent, /Host rejected these arguments/);
+  await edit("Public HTTPS MCP endpoint", "https://new.example/");
+  assert.ok(!check());
+  assert.doesNotMatch(document.body.textContent, /Definition SHA-256/);
+});
+
+test("a profile pin mismatch consumes the listing and withholds read confirmation", async t => {
+  const { edit, click, button, document } = await mount(t);
+  await edit("Source", "profile:0");
+  await edit("Type inspect maps.example to allow this connection", "inspect maps.example");
+  await click("List tools at maps.example", { url: endpoint, operations: [operation] });
+  await click("Review tool definition", { url: endpoint, operation, definition_sha256: "e".repeat(64) });
+  assert.match(document.body.textContent, /definition does not match/);
+  assert.ok(!button("Review tool definition"));
+  assert.ok(button("List tools at maps.example").disabled);
+  assert.equal(document.querySelectorAll('[type="checkbox"]').length, 0);
+});
+
+test("recovered accounts need the exact server and a fresh host state before deployment", async t => {
+  const server = "existing";
+  const status = ready => ({ ...services, ready, authorized: true, destination_sha256: preview.destination_sha256,
+    servers: [server], accounts: { existing: ready ? "authorized" : "authorization_required" },
+    account_targets: { existing: { ...need, origin: "https://maps.example" } } });
+  const { edit, click, calls, ready, button, render, document } = await mount(t, status(false));
+  assert.match(document.body.textContent, /maps.example/);
+  const label = "Type existing to sign in or out";
+  assert.ok(button("Sign in").disabled);
+  await edit(label, server);
+  await click("Sign in", { message: "Check browser" });
+  assert.deepEqual(calls.at(-1), { action: "account", command: "login", server, confirm: server });
+  assert.equal(ready.at(-1), false);
+  await render(status(true));
+  assert.equal(ready.at(-1), true);
+  assert.ok(button("Sign out").disabled);
+  await edit(label, server);
+  await click("Sign out", new Error("Connection lost"));
+  assert.equal(ready.at(-1), false);
+  await render(status(false));
+  await click("Check account", {});
+  assert.equal(ready.at(-1), false);
+  assert.deepEqual(calls.map(row => row.command), ["login", "logout", "status"]);
+});
+
+test("mixed sources stay attached to their member when the host returns a different order", async t => {
+  const report = { ...need, member: "researcher:main", tool: "local_report" };
+  const { edit, click, calls, render, document, button } = await mount(t, { ...services, required: [scope, report] });
+  await edit("Source", "report", 1);
+  await edit("Absolute path on the host", "/private/latest.json");
+  await edit("Maximum age in seconds (1–604800)", "3600");
+  await edit("Source", "hosted:0");
+  await edit("Read-only operation on the server", operation);
+  await edit("Verified account subject ID", "subject");
+  await act(async () => document.querySelector('[type="checkbox"]').click());
+  await render({ ...services, required: [report, scope] });
+  await click("Review service access", { ...preview, review: { project: "trails",
+    startup_http_reads: [{ ...scope, hosted, raw_operation: operation, public_arguments: {}, account: "subject" }],
+    startup_reports: [{ ...report, path: "/private/latest.json", max_age_seconds: 3600 }] } });
+  assert.deepEqual(calls, [{ action: "prepare", bindings: [
+    { kind: "report", path: "/private/latest.json", max_age_seconds: 3600 },
+    { kind: "hosted", hosted, operation, account: "subject", public_arguments: {}, confirm: "read" },
+  ] }]);
+  assert.match(document.body.textContent, /researcher:main.*private\/latest.json.*writer:main.*maps.example.*subject/);
+  assert.ok(button("Approve service setup").disabled);
+});
+
+test("optional-only setup requires a deliberate skip and waits for the host", async t => {
+  const view = { ...services, required: [], optional: [scope] };
+  const { document, calls, click, ready, render } = await mount(t, view);
+  assert.doesNotMatch(document.body.textContent, /Required services|Local JSON report/);
+  assert.deepEqual(calls, []);
+  await click("Continue without optional sources", {});
+  assert.deepEqual(calls, [{ action: "skip" }]);
+  assert.equal(ready.at(-1), false);
+  await render({ ...view, authorized: true, ready: true, destination_sha256: null });
+  assert.equal(ready.at(-1), true);
+  assert.match(document.body.textContent, /No optional sources configured/);
+});
+
+test("an interrupted selection cannot skip re-entry or promote an optional source to startup", async t => {
+  const view = { ...services, required: [], optional: [scope], interrupted: true };
+  const { document, calls, click, ready, edit, button } = await mount(t, view);
+  assert.match(document.body.textContent, /Re-enter and approve the same choices/);
+  assert.ok(!button("Continue without optional sources"));
+  assert.ok(button("Review service access").disabled);
+  await edit("Source", "text");
+  await edit("One-line excerpt", "Path closed");
+  await click("Review service access", preview);
+  assert.match(document.body.textContent, /does not match the selected reads/);
+  assert.ok(!button("Approve service setup"));
+  await click("Review service access", { ...preview, review: { project: "trails",
+    snapshots: [{ ...preview.review.snapshots[0], operator_reviewed: true }] } });
+  assert.match(document.body.textContent, /stay off until you grant access separately/);
+  assert.doesNotMatch(document.body.textContent, /Available at startup/);
+  assert.deepEqual(calls.map(row => row.action), ["prepare", "prepare"]);
+  assert.equal(ready.at(-1), false);
+});
+
+test("optional service selections preserve skipped slots and require a later grant", async t => {
+  const extra = { ...scope, resource: "park", tool: "park", server: "connect-2" };
+  const optional = { ...scope, resource: "routes", tool: "routes", server: "connect-3" };
+  const { edit, click, document, calls } = await mount(t, { ...services, optional: [extra, optional] });
+  await edit("Source", "text");
+  await edit("One-line excerpt", "Path closed");
+  await edit("Source", "oauth", 2);
+  await edit("HTTPS MCP endpoint", endpoint);
+  await edit("Read-only operation on the server", operation);
+  await edit("Verified account subject ID", "subject");
+  await act(async () => document.querySelector('[type="checkbox"]').click());
+  await click("Review service access", { ...preview, review: { ...preview.review,
+    http_reads: [{ ...optional, raw_operation: operation, public_arguments: {}, account: "subject", url: endpoint }] } });
+  assert.deepEqual(calls[0].bindings, [{ kind: "text", text: "Path closed" }, { kind: "skip" },
+    { kind: "oauth", operation, account: "subject", url: endpoint, public_arguments: {}, confirm: "read" }]);
+  assert.match(document.body.textContent, /Available at startup.*Path closed.*Optional sources.*grant access separately.*routes.*Left unconfigured.*park/);
+});
+
+const skipped = { ...scope, resource: "routes", tool: "routes", server: "connect-2" };
+const later = { ...scope, resource: "traffic", tool: "traffic", server: "connect-3" };
+const epoch = "9007199254740993";
+const stopped = { ...services, optional: [skipped, later], authorized: true, ready: true,
+  destination_sha256: preview.destination_sha256, additions_sha256: [],
+  addition: { epoch, missing: [skipped, later], pending: false, retry_sha256: null } };
+const update = { review_id: "addition", epoch, destination_sha256: "d".repeat(64),
+  review: { project: "trails", snapshots: [{ ...need, resource: "routes", tool: "routes",
+    operator_reviewed: true, data: { text: "Alternative route" } }] } };
+const pending = { ...stopped, ready: false, addition: { ...stopped.addition, pending: true } };
+
+test("stopped updates select only missing optional reads and bind approval to the exact host revision", async t => {
+  const { edit, click, render, button, ready, calls, document } = await mount(t, stopped);
+  assert.equal(ready.at(-1), true);
+  await click("Add optional services");
+  assert.equal(ready.at(-1), false);
+  assert.ok(button("Review additional services").disabled);
+  assert.doesNotMatch(document.body.textContent, /Required services|trail-map|Local JSON report/);
+  await edit("Source", "text");
+  await edit("One-line excerpt", "Alternative route");
+  await click("Review additional services", update);
+  await render(pending);
+  assert.deepEqual(calls, [{ action: "prepare", bindings: [{ kind: "text", text: "Alternative route" }, { kind: "skip" }] }]);
+  assert.match(document.body.textContent, /stays stopped.*Existing daily schedules cannot run.*grant access separately/);
+  assert.doesNotMatch(document.body.textContent, /Available at startup/);
+  const label = `Type apply ${epoch} to approve this service setup`;
+  for (const value of ["trails", "apply 9007199254740992", "apply " + epoch + " "]) {
+    await edit(label, value);
+    assert.ok(button("Apply additional services").disabled);
+  }
+  await edit(label, "apply " + epoch);
+  await click("Apply additional services", {});
+  assert.deepEqual(calls.at(-1), { action: "authorize", review_id: update.review_id,
+    destination_sha256: update.destination_sha256, confirm: "apply " + epoch });
+  assert.equal(ready.at(-1), false);
+  await render({ ...stopped, additions_sha256: [update.destination_sha256],
+    addition: { ...stopped.addition, epoch: "9007199254740994", missing: [later] } });
+  assert.equal(ready.at(-1), true);
+  assert.match(document.body.textContent, /Approved update SHA-256.*separate grant/);
+  assert.doesNotMatch(document.body.textContent, /Alternative route/);
+  await click("Add optional services");
+  assert.match(document.body.textContent, /traffic/);
+  assert.doesNotMatch(document.body.textContent, /routes/);
+  await click("Discard service update", {});
+  assert.deepEqual(calls.map(row => row.action), ["prepare", "authorize", "skip"]);
+  assert.equal(ready.at(-1), true);
+});
+
+test("a pending update can be discarded after refresh without exposing prior choices or authorizing them", async t => {
+  const { click, calls, ready, render, document } = await mount(t, pending);
+  assert.match(document.body.textContent, /earlier review is pending/);
+  assert.doesNotMatch(document.body.textContent, /Alternative route/);
+  await click("Discard service update", new Error("Reply lost"));
+  assert.equal(ready.at(-1), false);
+  await click("Discard service update", {});
+  await render(stopped);
+  assert.equal(ready.at(-1), true);
+  assert.deepEqual(calls, [{ action: "skip" }, { action: "skip" }]);
+});
+
+test("interrupted additions require exact re-entry and refuse a different revision, digest or scope", async t => {
+  const retry = { ...stopped, ready: false, addition: { ...stopped.addition, retry_sha256: update.destination_sha256 } };
+  const { edit, click, button, document, calls, ready, render } = await mount(t, retry);
+  assert.match(document.body.textContent, /service update was interrupted/);
+  assert.ok(!button("Discard service update"));
+  await edit("Source", "text");
+  await edit("One-line excerpt", "Alternative route");
+  for (const bad of [{ epoch: "9" }, { epoch: null }, { destination_sha256: "e".repeat(64) }, { review: preview.review }]) {
+    await click("Review additional services", { ...update, ...bad });
+    assert.ok(!button("Apply additional services"));
+    assert.equal(ready.at(-1), false);
+  }
+  await click("Review additional services", update);
+  assert.ok(button("Apply additional services"));
+  assert.ok(!button("Discard service update"));
+  await render({ ...retry, addition: { ...retry.addition, epoch: "10" } });
+  assert.ok(!button("Apply additional services"));
+  assert.ok(calls.every(row => row.action === "prepare"));
+});
+
+test("the stopped host may rename a tool but may only offer declared optional scopes", async t => {
+  const { render, button, ready, document } = await mount(t, stopped);
+  for (const missing of [[scope], [skipped, skipped], [{ ...later, purpose: "different" }]]) {
+    await render({ ...stopped, addition: { ...stopped.addition, missing } });
+    assert.equal(ready.at(-1), false);
+    assert.ok(!button("Add optional services"));
+    assert.match(document.body.textContent, /don’t match this team/);
+  }
+  await render({ ...stopped, addition: { ...stopped.addition, missing: [{ ...later, tool: "other_name" }] } });
+  assert.ok(button("Add optional services"));
+});
+
+const finderModel = "team-model";
+const finderServices = { ...services, finder_models: [finderModel], finder_providers: { [finderModel]: "provider" } };
+const needText = "Find public train times for Zurich";
+function finderReview(mode) {
+  return { finder: { mode, need: needText, model: finderModel, provider: "provider", review_id: "once" } };
+}
+
+async function openFinder(ui, mode) {
+  await ui.click("Help me find a service");
+  await ui.edit("Public request", needText);
+  await ui.edit("Finder model", finderModel);
+  await ui.edit("Research method", mode);
+}
+
+test("Finder is optional, starts empty and discloses only operator-selected public data", async t => {
+  const ui = await mount(t);
+  const { button, click, edit, calls, document, render } = ui;
+  assert.ok(!button("Help me find a service"));
+  await render({ ...finderServices, finder_providers: {} });
+  assert.ok(!button("Help me find a service"));
+  await render(finderServices);
+  await edit("Source", "text");
+  await edit("One-line excerpt", "private briefing");
+  await click("Help me find a service");
+  const form = document.querySelector('[aria-label="Connect Finder"]');
+  assert.ok([...form.querySelectorAll("input, select")].every(input => !input.value));
+  assert.ok(button("Review Finder request").disabled);
+  await edit("Finder model", finderModel);
+  await edit("Research method", "keywords");
+  for (const invalid of ["é".repeat(129), " padded ", "hidden\u202e"]) {
+    await edit("Public request", invalid);
+    assert.ok(button("Review Finder request").disabled);
+  }
+  await edit("Public request", needText);
+  assert.deepEqual(calls, []);
+  await click("Review Finder request", finderReview("keywords"));
+  assert.deepEqual(calls, [{ action: "finder_preview", need: needText, mode: "keywords", model: finderModel }]);
+  assert.equal(form.querySelector("pre").textContent, needText);
+  assert.match(form.textContent, /without tools or web search/);
+  assert.match(form.textContent, /Provider charges/);
+  assert.doesNotMatch(form.textContent, /private briefing|trail-map|writer:main/);
+  await click("Cancel request");
+  assert.ok(!button("Send to model"));
+  assert.equal(calls.length, 1);
+  await click("Review Finder request", finderReview("keywords"));
+  await click("Send to model", { keywords: ["trains", "timetable"] });
+  assert.deepEqual(calls.slice(2), [{ action: "finder_query", review_id: "once", confirm: "find" }]);
+  assert.match(form.textContent, /trains/);
+  assert.ok(!button("Send to model"));
+  await click("Review service access", preview);
+  assert.deepEqual(calls.at(-1), { action: "prepare", bindings: [{ kind: "text", text: "private briefing" }] });
+});
+
+test("a Finder preview is bound to the exact public need, model, provider, method and team scopes", async t => {
+  const ui = await mount(t, finderServices);
+  const { click, button, edit, document, calls, render } = ui;
+  await openFinder(ui, "web");
+  const { finder } = finderReview("web");
+  for (const changed of [{ need: "different" }, { model: "other" }, { provider: "other" }, { mode: "exa" }, { review_id: "" }]) {
+    await click("Review Finder request", { finder: { ...finder, ...changed } });
+    assert.ok(!button("Send and allow web search"));
+    assert.match(document.body.textContent, /different Finder request/);
+  }
+  await click("Review Finder request", { finder });
+  assert.match(document.body.textContent, /share your request with a search provider/);
+  assert.ok(button("Send and allow web search"));
+  await edit("Public request", "change");
+  assert.ok(!button("Send and allow web search"));
+  await edit("Public request", needText);
+  await click("Review Finder request", { finder });
+  await edit("Research method", "exa");
+  assert.ok(!button("Send to Exa and model"));
+  await click("Review Finder request", finderReview("exa"));
+  assert.match(document.body.textContent, /Exa for one search.*unverified search excerpts/);
+  await click("Close Finder");
+  await openFinder(ui, "web");
+  assert.ok(!button("Send and allow web search"));
+  await click("Review Finder request", { finder });
+  await render({ ...finderServices, required: [{ ...scope, resource: "different-scope" }] });
+  assert.ok(!button("Send and allow web search"));
+  assert.ok(calls.every(call => call.action === "finder_preview"));
+});
+
+test("Finder does not follow citations, select a service, grant access, or retry a failed request", async t => {
+  const ui = await mount(t, finderServices);
+  const { click, button, document, calls, ready, edit } = ui;
+  await openFinder(ui, "suggest");
+  await click("Review Finder request", finderReview("suggest"));
+  assert.match(document.body.textContent, /existing knowledge/);
+  const lead = { source: endpoint, provider: "Publisher", operation: "get_map", public_arguments: { id: 2 },
+    rationale: '<a href="https://maps.example/">look here</a>' };
+  await click("Send to model", { lead });
+  assert.match(document.body.textContent, /Unverified suggestion/);
+  assert.match(document.body.textContent, /https:\/\/maps.example\/mcp/);
+  assert.ok(!document.querySelector("a"));
+  assert.equal(document.querySelector('[aria-label="writer:main · trail-map"] select').value, "");
+  assert.deepEqual(ready, [false]);
+  await edit("Research method", "exa");
+  assert.doesNotMatch(document.body.textContent, /Unverified suggestion/);
+  await click("Review Finder request", finderReview("exa"));
+  await click("Send to Exa and model", { finder_error: "Try a different search." });
+  assert.match(document.body.textContent, /Try a different search/);
+  assert.ok(!button("Send to Exa and model"));
+  await edit("Research method", "web");
+  await click("Review Finder request", finderReview("web"));
+  await click("Send and allow web search", { lead: { ...lead, source: "http://example.com" } });
+  assert.match(document.body.textContent, /No usable suggestion/);
+  assert.ok(!button("Send and allow web search"));
+  assert.deepEqual(calls.map(call => call.action), Array(3).fill(["finder_preview", "finder_query"]).flat());
+});
+
+test("another setup call retires the host's pending Finder request", async t => {
+  const ui = await mount(t, finderServices);
+  const { click, button, edit, calls } = ui;
+  await openFinder(ui, "suggest");
+  await click("Review Finder request", finderReview("suggest"));
+  assert.ok(button("Send to model"));
+  await edit("Source", "public");
+  await edit("Public keyword", "maps");
+  await click("Search public registry for “maps”", { listings: [] });
+  assert.ok(!button("Send to model"));
+  assert.deepEqual(calls.map(call => call.action), ["finder_preview", "registry"]);
+});

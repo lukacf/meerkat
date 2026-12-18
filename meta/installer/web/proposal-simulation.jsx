@@ -9,7 +9,7 @@ import { applyVisualizationLayout, runVisualizationCode } from './visualization-
 import { composeTopology } from './topology-layout.mjs';
 import { FreeformAnimation, animationFailureDetail } from './freeform-animation.mjs';
 import { animationReviewOwner,createAnimationReview,createAnimationReviewBudget,createAnimationReviewEpoch,animationReviewPresentation } from './animation-review.mjs';
-import { fingerprint } from './state.mjs';
+import { fingerprint, trackedFetch } from './state.mjs';
 import { hasPublishedAnimation, shouldObserveAnimationTail, checkedAnimationFeedback, animationRequestBody,
   pendingAnimationNotice, shouldReattachAnimationPoll, readAnimationPreferenceRequest, saveAnimationPreference,
   saveAnimationCorrectionPreference, animationCorrectionParentMatches,
@@ -342,7 +342,7 @@ export function ProposalSimulation({plan,interfaceFact,designBrief,visualization
   const currentRequestRef=useRef(request);
   currentRequestRef.current=request;
   const consumerRef=useRef(null),intentOwnerRef=useRef(null);
-  if(!consumerRef.current)consumerRef.current=createAnimationConsumer();
+  if(!consumerRef.current)consumerRef.current=createAnimationConsumer({fetcher:trackedFetch});
   const reviewCurrentRef=useRef({setupId,key,streamId,request});
   reviewCurrentRef.current={setupId,key,streamId,request};
   const authored=generated?.streamId===streamId && generated.artifact.contract==='freeform-animation-v3' ? generated.artifact : null;
@@ -615,7 +615,7 @@ export function ProposalSimulation({plan,interfaceFact,designBrief,visualization
       if(!owns(owner))return;
       // Saved-source reviews observe this presentation without spending its
       // automatic correction allowance or changing the selected publication.
-      review=createAnimationReview({owner,animation:simulation,isCurrent:owns,
+      review=createAnimationReview({owner,fetcher:trackedFetch,animation:simulation,isCurrent:owns,
         budget:{claim:reviewOwner=>!generated.adopted && reviewBudgetRef.current.claim(reviewOwner)},
         onStatus:value=>{if(owns(owner))setVisualReview({...value,presentationEpoch});},
         onCorrection:advisory=>{
@@ -755,7 +755,7 @@ export function ProposalSimulation({plan,interfaceFact,designBrief,visualization
     };
     const controller=new AbortController();
     setGeneration('working');setGenerationError(null);setGenerationNotice(repairing?CANVAS_REPAIR_NOTICE:'');
-    const json=async(url,opts={})=>{const response=await fetch(url,{...opts,signal:controller.signal});if(!response.ok){
+    const json=async(url,opts={})=>{const response=await trackedFetch(url,{...opts,signal:controller.signal});if(!response.ok){
       let data;try{data=await response.json();}catch{}
       const stale=isStaleAnimationIntent(response,data);
       if(stale)intentOwner.lease.invalidate();
@@ -930,7 +930,7 @@ export function ProposalSimulation({plan,interfaceFact,designBrief,visualization
     const current=()=>adoptionRef.current===selection && intentOwnerRef.current===owner
       && animationRequestMatches(selection.request,currentRequestRef.current);
     const read=async(url,options={})=>{
-      const response=await fetch(url,{...options,signal:selection.controller.signal});
+      const response=await trackedFetch(url,{...options,signal:selection.controller.signal});
       const value=await response.json();
       if(!response.ok)throw new Error(response.status===404?'No saved animation matches this proposal and view.'
         :'The saved animation could not be selected. Check it again.');

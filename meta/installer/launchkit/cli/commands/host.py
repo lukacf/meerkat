@@ -64,11 +64,15 @@ def register(commands, command_parser):
     serve.add_argument("--colony", action="store_true",
                        help="build the Guide, colony host and Connect CLI in a Meerkat Git checkout "
                             "and offer colony setup in the browser (source only)")
+    serve.add_argument("--terminal", action="store_true",
+                       help="with --colony, review and run the team in this terminal instead of the browser")
+    serve.add_argument("--install-shortcut", action="store_true",
+                       help="with --colony, prepare and install Meerkat Forge in your applications menu, then exit")
     add_guide_host(serve)
     serve.add_argument("--colony-config", metavar="FILE",
                        help="use this local model configuration for the deployed colony only")
     serve.add_argument("--find-reads", metavar="MODEL",
-                       help="with --colony, offer Connect research using this model after terminal review")
+                       help="with --colony, use terminal review and offer Connect research using this model")
     search = serve.add_mutually_exclusive_group()
     search.add_argument("--web-search", action="store_true",
                         help="allow Core web search for a confirmed --find-reads request")
@@ -103,6 +107,10 @@ async def serve_command(context):
     if context.output.mode != "text":
         raise CliError("usage", "serve runs Forge's launcher in this terminal; it has no JSON output.",
                        next=[step("meta-forge serve", "Run it without --json in its own terminal.")])
+    if (args.terminal or args.install_shortcut) and not args.colony:
+        raise CliError("usage", "Use --terminal or --install-shortcut with --colony.")
+    if args.install_shortcut and (args.terminal or args.find_reads is not None or args.inherit_provider_env):
+        raise CliError("usage", "Install the browser shortcut without terminal review or shell credentials.")
     if args.guide_host is not None and not args.colony:
         raise CliError("usage", "Use --guide-host with --colony.")
     if args.colony_config is not None and (not args.colony or not args.colony_config):
@@ -141,6 +149,10 @@ async def serve_command(context):
                 "--port", str(default_port(environment))]
         if args.prepare_only:
             argv.append("--prepare-only")
+        if args.terminal:
+            argv.append("--terminal")
+        if args.install_shortcut:
+            argv.append("--install-shortcut")
         if args.guide_host is not None:
             argv.extend(["--guide-host", *args.guide_host])
         if args.colony_config:

@@ -56,6 +56,10 @@ them.
 
 ### Fixed
 
+- After a governed Console steer returns HTTP 504 with
+  `governed_admission_unresolved`, replaying the same key can immediately
+  check whether the runtime admitted the input. Use the original key to
+  avoid submitting the input twice.
 - A single stalled RPC connection can no longer use the entire process
   budget for ordinary outbound traffic. Replies, notifications and callback
   requests on one connection share a limit of 128 messages and 128 MiB of

@@ -91,6 +91,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- A governed steer waits for its unresolved admission record before
+  returning HTTP 504. The first replay with the same key can then check
+  runtime evidence, even when the original reply was lost. A disconnected
+  caller leaves the writer running. Queued sends still return acceptance
+  before delivery.
 - Open approvals survive audit pruning. At 512 concurrent requests, a
   new request returns a draft with `pending_capacity`. Only the current
   escalation ID can decide. The host can withdraw through a known

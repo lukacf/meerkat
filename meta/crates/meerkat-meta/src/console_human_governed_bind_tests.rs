@@ -1562,6 +1562,35 @@ async fn unresolved_frame(
     .expect("the console dispatch answers")
 }
 
+/// Hold only this fixture's independent writer. Dispatch and writer can
+/// arrive in either order. Release on drop even if an assertion fails.
+struct HeldWriter<'a>(&'a crate::console_aggregator::UnresolvedWriteGate);
+
+impl<'a> HeldWriter<'a> {
+    fn install(aggregator: &'a MetaConsoleAggregator) -> Self {
+        Self(
+            aggregator
+                .unresolved_write_gate()
+                .get_or_init(Default::default),
+        )
+    }
+
+    async fn joined(&self) {
+        tokio::time::timeout(WAIT, async {
+            self.0.entered.notified().await;
+            self.0.waiting.notified().await;
+        })
+        .await
+        .expect("the dispatch waits for the independent write");
+    }
+}
+
+impl Drop for HeldWriter<'_> {
+    fn drop(&mut self) {
+        self.0.release.notify_one();
+    }
+}
+
 /// A governed Console steer whose native admission was real but whose
 /// answer was lost (the bridge answers an internal error after the native
 /// admission accepted the input as new work, as Meta's governed ingress row
@@ -1589,8 +1618,17 @@ async fn an_unresolved_steer_after_a_real_admission_stays_submitted_until_a_repl
     let host = ReviewingHost::new(&fixture, &reviewed(&fixture, "unresolved-steer"));
     let mut sent = request("unresolved-steer", HUMAN);
     sent.handling_mode = Some("steer".to_string());
-    let error = send(&aggregator, &runtime, &host, sent.clone())
+    let writer = HeldWriter::install(&aggregator);
+    let mut first = Box::pin(send(&aggregator, &runtime, &host, sent.clone()));
+    tokio::select! {
+        biased;
+        answer = &mut first => panic!("steer answered while the writer was held: {answer:?}"),
+        () = writer.joined() => {}
+    }
+    drop(writer);
+    let error = tokio::time::timeout(WAIT, first)
         .await
+        .expect("the steer returns once the writer finishes")
         .expect_err("the steer's admission answer was lost");
     let response = super::console_send_error_response(error);
     assert_eq!(response.status(), axum::http::StatusCode::GATEWAY_TIMEOUT);
@@ -1619,6 +1657,10 @@ async fn an_unresolved_steer_after_a_real_admission_stays_submitted_until_a_repl
         unresolved_record(),
         "{input:?}"
     );
+    assert!(
+        !aggregator.send_dispatch_claimed(&input.id),
+        "the first replay after the 504 can read admission immediately"
+    );
     let binds = bind_count(&host);
 
     let replayed = send(&aggregator, &runtime, &host, sent)
@@ -1626,7 +1668,7 @@ async fn an_unresolved_steer_after_a_real_admission_stays_submitted_until_a_repl
         .expect("the replay answers the acceptance");
     assert_eq!(replayed.input_frame_id, input.id);
     assert_eq!(
-        settled(&aggregator, &replayed).await,
+        frame_now(&aggregator, &replayed).await.status,
         ConsoleFrameStatus::Delivered,
         "the replay settles the send from the runtime's evidence"
     );
@@ -1659,6 +1701,7 @@ async fn an_unresolved_send_is_failed_by_an_absent_read_only_in_a_later_process(
     let aggregator = MetaConsoleAggregator::new(Arc::clone(&store));
     aggregator.read_send_admission_from(fixture.machine.clone());
     let host = ReviewingHost::new(&fixture, &reviewed(&fixture, "unresolved-queued"));
+    let writer = HeldWriter::install(&aggregator);
     let accepted = send(
         &aggregator,
         &runtime,
@@ -1667,6 +1710,14 @@ async fn an_unresolved_send_is_failed_by_an_absent_read_only_in_a_later_process(
     )
     .await
     .expect("the queued send is accepted");
+    // The queued send returns its acceptance, but the detached dispatch
+    // owns the frame and waits for the independent write.
+    writer.joined().await;
+    assert!(aggregator.send_dispatch_claimed(&accepted.input_frame_id));
+    let pending = frame_now(&aggregator, &accepted).await;
+    assert_eq!(pending.status, ConsoleFrameStatus::Submitted);
+    assert!(pending.payload.get("delivery_unresolved").is_none());
+    drop(writer);
     let frame = unresolved_frame(&aggregator, &accepted).await;
     assert_eq!(
         native_accepted.load(Ordering::SeqCst),

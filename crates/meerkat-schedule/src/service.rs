@@ -438,6 +438,102 @@ impl LatestOnlyPlanning {
 /// occurrences may have fired.
 const FIRST_SCHEDULE_REVISION: ScheduleRevision = ScheduleRevision(1);
 
+/// A named operation follows the id through concurrent edits. A change
+/// that follows an agent instead depends on the target and the routing
+/// labels observed when the schedule was selected. A decision made on
+/// the whole row must still match it, even for an edit that leaves the
+/// schedule revision unchanged.
+#[derive(Clone, Copy)]
+enum ScheduleSelection<'a> {
+    ById(&'a ScheduleId),
+    ForTarget(&'a Schedule),
+    AsRead(&'a Schedule),
+}
+
+impl<'a> ScheduleSelection<'a> {
+    fn id(self) -> &'a ScheduleId {
+        match self {
+            Self::ById(id) => id,
+            Self::ForTarget(observed) | Self::AsRead(observed) => &observed.schedule_id,
+        }
+    }
+
+    fn check(self, current: &Schedule) -> Result<(), ScheduleStoreError> {
+        let matches = match self {
+            Self::ById(_) => true,
+            Self::ForTarget(observed) => {
+                observed.target == current.target && observed.config.labels == current.config.labels
+            }
+            Self::AsRead(observed) => observed == current,
+        };
+        if !matches {
+            return Err(ScheduleStoreError::Concurrency(format!(
+                "schedule {} no longer matches the selection",
+                current.schedule_id
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// A schedule operation with a precondition on the row read by the
+/// caller. Every attempt rechecks it, including after a lost commit race.
+/// On [`ScheduleStoreError::Concurrency`] the caller can select again.
+#[derive(Clone, Copy)]
+pub struct SelectedSchedule<'a> {
+    service: &'a ScheduleService,
+    selection: ScheduleSelection<'a>,
+}
+
+impl SelectedSchedule<'_> {
+    /// [`ScheduleService::pause_for_target`] with the selection precondition.
+    pub async fn pause_for_target(self) -> Result<(Schedule, bool), ScheduleDomainError> {
+        self.service.pause_for_target_selected(self.selection).await
+    }
+
+    /// [`ScheduleService::resume_for_target`] with the selection precondition.
+    pub async fn resume_for_target(self) -> Result<(Schedule, bool), ScheduleDomainError> {
+        self.service
+            .resume_for_target_selected(self.selection)
+            .await
+    }
+
+    /// [`ScheduleService::delete`] with the selection precondition.
+    pub async fn delete(self) -> Result<Schedule, ScheduleDomainError> {
+        self.service.delete_selected(self.selection).await
+    }
+
+    /// [`ScheduleService::resume`] with the selection precondition.
+    pub async fn resume(self) -> Result<Schedule, ScheduleDomainError> {
+        self.service.resume_selected(self.selection).await
+    }
+
+    /// [`ScheduleService::update`] with the selection precondition.
+    pub async fn update(
+        self,
+        request: UpdateScheduleRequest,
+    ) -> Result<Schedule, ScheduleDomainError> {
+        self.service
+            .update_through(
+                self.selection,
+                request,
+                &crate::ScheduleDefinitionOptions::default(),
+                false,
+            )
+            .await
+    }
+
+    /// [`ScheduleService::update_and_resume`] with the selection precondition.
+    pub async fn update_and_resume(
+        self,
+        request: UpdateScheduleRequest,
+    ) -> Result<Schedule, ScheduleDomainError> {
+        self.service
+            .update_and_resume_selected(self.selection, request)
+            .await
+    }
+}
+
 /// What an attempt of [`ScheduleService::act_on_the_schedule_as_it_is`]
 /// reads from the store before it applies its operation.
 #[derive(Clone, Copy)]
@@ -1383,6 +1479,24 @@ impl ScheduleService {
         self.store.list_schedules(filter).await.map_err(Into::into)
     }
 
+    /// Follow the target and labels the caller selected. A rename or
+    /// planning progress alone does not invalidate this selection.
+    pub fn selected_by_target<'a>(&'a self, observed: &'a Schedule) -> SelectedSchedule<'a> {
+        SelectedSchedule {
+            service: self,
+            selection: ScheduleSelection::ForTarget(observed),
+        }
+    }
+
+    /// Select only the exact row observed by the caller. Use this when
+    /// fields beyond target and labels (e.g. cadence or phase) matter.
+    pub fn as_observed<'a>(&'a self, observed: &'a Schedule) -> SelectedSchedule<'a> {
+        SelectedSchedule {
+            service: self,
+            selection: ScheduleSelection::AsRead(observed),
+        }
+    }
+
     /// Update the schedule. An update whose commit another writer overtook
     /// (the store refuses it as a concurrent write) is applied again from a
     /// new read of the schedule, a small bounded number of times, and the
@@ -1399,7 +1513,7 @@ impl ScheduleService {
         request: UpdateScheduleRequest,
     ) -> Result<Schedule, ScheduleDomainError> {
         self.update_through(
-            schedule_id,
+            ScheduleSelection::ById(schedule_id),
             request,
             &crate::ScheduleDefinitionOptions::default(),
             false,
@@ -1420,8 +1534,13 @@ impl ScheduleService {
         request: UpdateScheduleRequest,
         options: &crate::ScheduleDefinitionOptions,
     ) -> Result<Schedule, ScheduleDomainError> {
-        self.update_through(schedule_id, request, options, false)
-            .await
+        self.update_through(
+            ScheduleSelection::ById(schedule_id),
+            request,
+            options,
+            false,
+        )
+        .await
     }
 
     /// [`Self::update`] as a caller's door asks it: a schedule the host
@@ -1440,7 +1559,7 @@ impl ScheduleService {
         request: UpdateScheduleRequest,
     ) -> Result<Schedule, ScheduleDomainError> {
         self.update_through(
-            schedule_id,
+            ScheduleSelection::ById(schedule_id),
             request,
             &crate::ScheduleDefinitionOptions::default(),
             true,
@@ -1462,17 +1581,18 @@ impl ScheduleService {
         request: UpdateScheduleRequest,
         options: &crate::ScheduleDefinitionOptions,
     ) -> Result<Schedule, ScheduleDomainError> {
-        self.update_through(schedule_id, request, options, true)
+        self.update_through(ScheduleSelection::ById(schedule_id), request, options, true)
             .await
     }
 
     async fn update_through(
         &self,
-        schedule_id: &ScheduleId,
+        selected: ScheduleSelection<'_>,
         request: UpdateScheduleRequest,
         options: &crate::ScheduleDefinitionOptions,
         callers_door: bool,
     ) -> Result<Schedule, ScheduleDomainError> {
+        let schedule_id = selected.id();
         request
             .validate_public_api()
             .map_err(ScheduleDomainError::InvalidSchedule)?;
@@ -1486,7 +1606,7 @@ impl ScheduleService {
         }
         let _planning_guard = self.planning_lock.lock().await;
         self.act_on_the_schedule_as_it_is(
-            schedule_id,
+            selected,
             "update",
             AttemptReads::TheScheduleAndItsPendingOccurrences,
             |read| {
@@ -1571,6 +1691,15 @@ impl ScheduleService {
         schedule_id: &ScheduleId,
         request: UpdateScheduleRequest,
     ) -> Result<Schedule, ScheduleDomainError> {
+        self.update_and_resume_selected(ScheduleSelection::ById(schedule_id), request)
+            .await
+    }
+
+    async fn update_and_resume_selected(
+        &self,
+        selected: ScheduleSelection<'_>,
+        request: UpdateScheduleRequest,
+    ) -> Result<Schedule, ScheduleDomainError> {
         request
             .validate_public_api()
             .map_err(ScheduleDomainError::InvalidSchedule)?;
@@ -1580,7 +1709,7 @@ impl ScheduleService {
         }
         let _planning_guard = self.planning_lock.lock().await;
         self.act_on_the_schedule_as_it_is(
-            schedule_id,
+            selected,
             "update and resume",
             AttemptReads::TheScheduleAndItsPendingOccurrences,
             |read| self.update_and_resume_once(read.schedule, read.pending, request.clone()),
@@ -1647,8 +1776,10 @@ impl ScheduleService {
 
     /// Run an operation that acts on the schedule as it is: a pause, a
     /// resume or a delete, by name or for the schedule's target. Such an
-    /// operation names no revision, so it has no state of the schedule to
-    /// lose. Its commit carries the state the schedule had when the
+    /// operation by id follows edits. A selection made from a prior read
+    /// must still hold on each attempt, before the lifecycle runs. A
+    /// failed selection returns directly to the caller for reselection.
+    /// The commit carries the state the schedule had when the
     /// operation read it, and a store that finds another writer's commit in
     /// between refuses the write ([`ScheduleStoreError::Concurrency`]). The
     /// refusal is then not the caller's answer: `attempt` runs again, from
@@ -1715,7 +1846,7 @@ impl ScheduleService {
     /// repeat of the call would cure.
     async fn act_on_the_schedule_as_it_is<T, Attempt, Running>(
         &self,
-        schedule_id: &ScheduleId,
+        selected: ScheduleSelection<'_>,
         operation: &'static str,
         reads: AttemptReads,
         mut attempt: Attempt,
@@ -1724,7 +1855,7 @@ impl ScheduleService {
         Attempt: FnMut(ReadForAnAttempt) -> Running,
         Running: std::future::Future<Output = Result<T, ScheduleDomainError>>,
     {
-        let mut read = self.read_for_an_attempt(schedule_id, reads).await?;
+        let mut read = self.read_for_an_attempt(selected, reads).await?;
         let mut overtaken = 0usize;
         loop {
             let refusal = match attempt(read.clone()).await {
@@ -1733,7 +1864,7 @@ impl ScheduleService {
                 }
                 answer => return answer,
             };
-            let left_by_others = self.read_for_an_attempt(schedule_id, reads).await?;
+            let left_by_others = self.read_for_an_attempt(selected, reads).await?;
             if left_by_others == read {
                 return Err(ScheduleDomainError::Internal(format!(
                     "the schedule store refused the write of this {operation} although no other writer changed the schedule or its pending occurrences after they were read, so applying it again cannot succeed: {refusal}"
@@ -1744,7 +1875,7 @@ impl ScheduleService {
             }
             overtaken += 1;
             tracing::debug!(
-                schedule_id = %schedule_id,
+                schedule_id = %selected.id(),
                 operation,
                 overtaken,
                 refusal = %refusal,
@@ -1757,10 +1888,14 @@ impl ScheduleService {
     /// Read what an attempt applies its operation to.
     async fn read_for_an_attempt(
         &self,
-        schedule_id: &ScheduleId,
+        selected: ScheduleSelection<'_>,
         reads: AttemptReads,
     ) -> Result<ReadForAnAttempt, ScheduleDomainError> {
+        let schedule_id = selected.id();
         let schedule = self.get(schedule_id).await?;
+        // A changed row can invalidate the selection itself. Return the
+        // precondition failure directly, outside the commit retry loop.
+        selected.check(&schedule)?;
         let pending = match reads {
             AttemptReads::TheSchedule => Vec::new(),
             AttemptReads::TheScheduleAndItsPendingOccurrences => {
@@ -1777,9 +1912,12 @@ impl ScheduleService {
     /// schedule does. Only a refusal of the last time is the answer.
     pub async fn pause(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
-        self.act_on_the_schedule_as_it_is(schedule_id, "pause", AttemptReads::TheSchedule, |read| {
-            self.pause_once(read.schedule)
-        })
+        self.act_on_the_schedule_as_it_is(
+            ScheduleSelection::ById(schedule_id),
+            "pause",
+            AttemptReads::TheSchedule,
+            |read| self.pause_once(read.schedule),
+        )
         .await
     }
 
@@ -1806,9 +1944,17 @@ impl ScheduleService {
     /// a small bounded number of times, for the schedule that writer left.
     /// Only a refusal of the last time is the answer.
     pub async fn resume(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
+        self.resume_selected(ScheduleSelection::ById(schedule_id))
+            .await
+    }
+
+    async fn resume_selected(
+        &self,
+        selected: ScheduleSelection<'_>,
+    ) -> Result<Schedule, ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
         self.act_on_the_schedule_as_it_is(
-            schedule_id,
+            selected,
             "resume",
             AttemptReads::TheScheduleAndItsPendingOccurrences,
             |read| self.resume_once(read.schedule, read.pending),
@@ -1874,9 +2020,17 @@ impl ScheduleService {
         &self,
         schedule_id: &ScheduleId,
     ) -> Result<(Schedule, bool), ScheduleDomainError> {
+        self.pause_for_target_selected(ScheduleSelection::ById(schedule_id))
+            .await
+    }
+
+    async fn pause_for_target_selected(
+        &self,
+        selected: ScheduleSelection<'_>,
+    ) -> Result<(Schedule, bool), ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
         self.act_on_the_schedule_as_it_is(
-            schedule_id,
+            selected,
             "pause for target",
             AttemptReads::TheSchedule,
             |read| self.pause_for_target_once(read.schedule),
@@ -1923,9 +2077,17 @@ impl ScheduleService {
         &self,
         schedule_id: &ScheduleId,
     ) -> Result<(Schedule, bool), ScheduleDomainError> {
+        self.resume_for_target_selected(ScheduleSelection::ById(schedule_id))
+            .await
+    }
+
+    async fn resume_for_target_selected(
+        &self,
+        selected: ScheduleSelection<'_>,
+    ) -> Result<(Schedule, bool), ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
         self.act_on_the_schedule_as_it_is(
-            schedule_id,
+            selected,
             "resume for target",
             AttemptReads::TheScheduleAndItsPendingOccurrences,
             |read| self.resume_for_target_once(read.schedule, read.pending),
@@ -1977,13 +2139,18 @@ impl ScheduleService {
     /// left; a schedule that writer deleted answers as a delete of a
     /// deleted schedule does. Only a refusal of the last time is the answer.
     pub async fn delete(&self, schedule_id: &ScheduleId) -> Result<Schedule, ScheduleDomainError> {
+        self.delete_selected(ScheduleSelection::ById(schedule_id))
+            .await
+    }
+
+    async fn delete_selected(
+        &self,
+        selected: ScheduleSelection<'_>,
+    ) -> Result<Schedule, ScheduleDomainError> {
         let _planning_guard = self.planning_lock.lock().await;
-        self.act_on_the_schedule_as_it_is(
-            schedule_id,
-            "delete",
-            AttemptReads::TheSchedule,
-            |read| self.delete_once(read.schedule),
-        )
+        self.act_on_the_schedule_as_it_is(selected, "delete", AttemptReads::TheSchedule, |read| {
+            self.delete_once(read.schedule)
+        })
         .await
     }
 
@@ -3347,6 +3514,189 @@ mod tests {
         assert!(!changed);
         assert_eq!(deleted.phase, SchedulePhase::Deleted);
         assert_eq!(written(), before);
+    }
+
+    fn changed_member_target() -> TargetBinding {
+        identity_create_request(
+            &MOB_MEMBER_FIXTURE_IDENTITY.replace("watcher", "planner"),
+            plain_prompt_action(),
+        )
+        .target
+    }
+
+    #[tokio::test]
+    async fn a_target_follow_rechecks_selection_but_tolerates_a_rename() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+        let observed = service
+            .create(identity_create_request(
+                MOB_MEMBER_FIXTURE_IDENTITY,
+                plain_prompt_action(),
+            ))
+            .await
+            .expect("schedule");
+        let id = &observed.schedule_id;
+        service
+            .update(
+                id,
+                UpdateScheduleRequest {
+                    name: Some("new name".into()),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("rename");
+        let (paused, changed) = service
+            .selected_by_target(&observed)
+            .pause_for_target()
+            .await
+            .expect("pause");
+        assert!(changed);
+        assert!(paused.paused_for_target());
+        assert_eq!(paused.config.name.as_deref(), Some("new name"));
+        let moved = service
+            .update(
+                id,
+                UpdateScheduleRequest {
+                    target: Some(changed_member_target()),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("move to another member");
+        for attempt in [
+            service
+                .selected_by_target(&observed)
+                .pause_for_target()
+                .await
+                .map(|p| p.0),
+            service
+                .selected_by_target(&paused)
+                .resume_for_target()
+                .await
+                .map(|p| p.0),
+            service.selected_by_target(&paused).delete().await,
+        ] {
+            assert!(matches!(
+                attempt,
+                Err(ScheduleDomainError::Store(ScheduleStoreError::Concurrency(
+                    _
+                )))
+            ));
+        }
+        assert_eq!(service.get(id).await.expect("unchanged"), moved);
+        let ended = service
+            .selected_by_target(&moved)
+            .delete()
+            .await
+            .expect("fresh selection");
+        assert_eq!(ended.phase, SchedulePhase::Deleted);
+    }
+
+    #[tokio::test]
+    async fn selections_check_the_observed_labels_and_state_before_runner_writes() {
+        let service = ScheduleService::new(Arc::new(MemoryScheduleStore::new()));
+        let created = service
+            .create(identity_create_request(
+                MOB_MEMBER_FIXTURE_IDENTITY,
+                plain_prompt_action(),
+            ))
+            .await
+            .expect("schedule");
+        let id = &created.schedule_id;
+        let paused = service.pause(id).await.expect("pause");
+        let by_target = service.selected_by_target(&paused);
+        let as_read = service.as_observed(&paused);
+        let changed = service
+            .update(
+                id,
+                UpdateScheduleRequest {
+                    labels: Some(std::collections::BTreeMap::from([(
+                        "kind".into(),
+                        "other".into(),
+                    )])),
+                    ..UpdateScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("change labels");
+        let request = UpdateScheduleRequest {
+            name: Some("retimed".into()),
+            ..UpdateScheduleRequest::default()
+        };
+        for result in [
+            by_target.delete().await,
+            by_target.resume_for_target().await.map(|p| p.0),
+            as_read.resume().await,
+            as_read.update(request.clone()).await,
+            as_read.update_and_resume(request.clone()).await,
+            as_read.delete().await,
+        ] {
+            assert!(matches!(
+                result,
+                Err(ScheduleDomainError::Store(ScheduleStoreError::Concurrency(
+                    _
+                )))
+            ));
+        }
+        assert_eq!(service.get(id).await.expect("unchanged"), changed);
+        let resumed = service
+            .as_observed(&changed)
+            .update_and_resume(request)
+            .await
+            .expect("fresh selection");
+        assert_eq!(resumed.phase, SchedulePhase::Active);
+        assert_eq!(resumed.config.name.as_deref(), Some("retimed"));
+    }
+
+    #[tokio::test]
+    async fn a_target_move_during_commit_stops_the_automatic_retry() {
+        let store = Arc::new(MemoryScheduleStore::new());
+        let service = &ScheduleService::new(store.clone());
+        let other = &ScheduleService::new(store);
+        let observed = service
+            .create(identity_create_request(
+                MOB_MEMBER_FIXTURE_IDENTITY,
+                plain_prompt_action(),
+            ))
+            .await
+            .expect("schedule");
+        let attempts = AtomicUsize::new(0);
+        // Interleave a second service between the first read and a real
+        // store commit. A retry must check the new target before writing.
+        let result = service
+            .act_on_the_schedule_as_it_is(
+                ScheduleSelection::ForTarget(&observed),
+                "pause for target",
+                AttemptReads::TheSchedule,
+                |read| {
+                    let first = attempts.fetch_add(1, Ordering::SeqCst) == 0;
+                    async move {
+                        if first {
+                            other
+                                .update(
+                                    &read.schedule.schedule_id,
+                                    UpdateScheduleRequest {
+                                        target: Some(changed_member_target()),
+                                        ..UpdateScheduleRequest::default()
+                                    },
+                                )
+                                .await?;
+                        }
+                        service.pause_for_target_once(read.schedule).await
+                    }
+                },
+            )
+            .await;
+        assert!(matches!(
+            result,
+            Err(ScheduleDomainError::Store(ScheduleStoreError::Concurrency(
+                _
+            )))
+        ));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        let current = service.get(&observed.schedule_id).await.expect("schedule");
+        assert_eq!(current.target, changed_member_target());
+        assert_eq!(current.phase, SchedulePhase::Active);
     }
 
     /// A resume for the target plans the schedule's occurrences, as a

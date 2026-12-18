@@ -420,7 +420,7 @@ impl crate::schedule_wiring::EndedMemberSchedules for FirstDeletesFail {
 
     async fn delete(
         &self,
-        schedule_id: &meerkat::ScheduleId,
+        observed: &meerkat::Schedule,
     ) -> Result<(), meerkat::ScheduleDomainError> {
         self.asked.fetch_add(1, Ordering::SeqCst);
         if self
@@ -434,7 +434,11 @@ impl crate::schedule_wiring::EndedMemberSchedules for FirstDeletesFail {
                 "the store refuses the write".to_owned(),
             ));
         }
-        self.service.delete(schedule_id).await.map(|_| ())
+        self.service
+            .as_observed(observed)
+            .delete()
+            .await
+            .map(|_| ())
     }
 }
 

@@ -1287,9 +1287,16 @@ async fn respawn_when_idle(runtime: &MobRuntime, alias: &str) -> TestResult {
         .await
         {
             Ok(_) => return Ok(()),
-            Err(meerkat_mob::MobRespawnError::Mob(
-                meerkat_mob::MobError::LifecycleOperationPending { .. },
-            )) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            Err(error)
+                if matches!(
+                    error.as_ref(),
+                    meerkat_mob::MobRespawnError::Mob(
+                        meerkat_mob::MobError::LifecycleOperationPending { .. },
+                    )
+                ) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
             Err(error) => return Err(error.to_string().into()),
         }
     }

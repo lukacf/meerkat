@@ -1,7 +1,8 @@
-"""Check the live workbook verifier's URL matching without making model calls."""
+"""Check the live workbook verifiers without making model calls."""
+import hashlib
 import unittest
 
-from report import mentions_article
+from report import mentions_article, verify_departures
 
 
 class ArticleMatch(unittest.TestCase):
@@ -18,6 +19,34 @@ class ArticleMatch(unittest.TestCase):
                          'https://example.org/{}', '{};x', '**{}#part**', '{}*rest', '_{}extra_'):
             with self.subTest(template=template):
                 self.assertFalse(mentions_article(template.format(self.article), self.article))
+
+
+class DepartureSnapshot(unittest.TestCase):
+    def setUp(self):
+        heading = "Departures from Bern, Fri 2026-12-18:"
+        self.cells = {"A1": "Time", "B1": "Destination", "C1": "Source", "D1": "Heading"}
+        lines = [heading]
+        for row, city in enumerate(("Zürich", "Basel", "Basel", "Luzern"), 2):
+            line = f"- 22:00 IR to {city} (SBB) · platform 10"
+            self.cells.update({f"A{row}": "22:00", f"B{row}": city,
+                               f"C{row}": line, f"D{row}": heading})
+            lines.append(line)
+        self.digest = hashlib.sha256("\n".join(lines).encode()).hexdigest()
+
+    def test_exact_ties_and_duplicates(self):
+        verify_departures(self.cells, self.digest)
+
+    def test_reordered_complete_rows(self):
+        for col in "ABCD":
+            a, b = col + "2", col + "3"
+            self.cells[a], self.cells[b] = self.cells[b], self.cells[a]
+        with self.assertRaisesRegex(AssertionError, "changed the order"):
+            verify_departures(self.cells, self.digest)
+
+    def test_changed_suffix(self):
+        self.cells["C3"] += "A"
+        with self.assertRaisesRegex(AssertionError, "byte for byte"):
+            verify_departures(self.cells, self.digest)
 
 
 if __name__ == "__main__":

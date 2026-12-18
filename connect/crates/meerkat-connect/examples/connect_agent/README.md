@@ -478,6 +478,9 @@ the digest. The exercise reconstructs the original board from the workbook,
 compares its fingerprint and checks each time and destination. It needs no
 second timetable request. The fingerprint checks fidelity to the returned
 text. It cannot establish whether the timetable itself is accurate.
+The model supplies the cells. Even a successful write can change a line
+or reorder departures with the same time. Either fails verification.
+Run `python3 -B "$sample/check_report.py"` to check these cases offline.
 
 ### Use an actual public service
 

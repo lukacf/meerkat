@@ -1,6 +1,5 @@
 """One real agent discovers an unconfigured Swiss departure board and writes a workbook."""
 import argparse
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,7 +8,7 @@ import tempfile
 
 from agent_terminal import CONNECT, terminal
 from live_public_read import require
-from report import Report, workbook_cells
+from report import Report, verify_departures, workbook_cells
 
 
 # Operator decisions from https://transport.opendata.ch/docs.html and a
@@ -23,32 +22,11 @@ TASK = (
     "Copy the time as HH:MM and destination as printed. In Source copy the whole "
     "original departure line verbatim including its leading dash, and in Heading "
     "repeat the exact original board heading including the date and punctuation. "
-    "Use the live board once and keep that snapshot for the workbook."
+    "Use the live board once and keep that snapshot for the workbook. "
+    "Keep the original row order even for tied times and repeated services. "
+    "Before the single write, compare each source line and heading with the "
+    "tool result, including spacing, accents, punctuation and all suffixes."
 )
-
-
-def verify(path, digest):
-    cells = workbook_cells(path)
-    expected = {f"{col}1": name for col, name in zip("ABCD", ("Time", "Destination", "Source", "Heading"))}
-    heading = cells.get("D2")
-    if not isinstance(heading, str) or not re.fullmatch(r"Departures from Bern, [^\n]+:", heading):
-        raise AssertionError("Missing the original Bern board heading")
-    original = [heading]
-    for row in range(2, 6):
-        source = cells.get(f"C{row}")
-        if not isinstance(source, str):
-            raise AssertionError("Missing a source line")
-        match = re.fullmatch(r"- (\d\d:\d\d) .+? to (.+) \([^()]+\)(?: · .*|, .*|)", source)
-        if not match:
-            raise AssertionError("Expected a board time and destination with carrier")
-        expected.update({f"A{row}": match[1], f"B{row}": match[2],
-                         f"C{row}": source, f"D{row}": heading})
-        original.append(source)
-    if cells != expected:
-        raise AssertionError("Workbook differs from the four printed departures")
-    if hashlib.sha256("\n".join(original).encode()).hexdigest() != digest:
-        raise AssertionError("Workbook did not preserve the Core result byte for byte")
-    print("Verified all four times, destinations and the complete source against Core.", flush=True)
 
 
 def select(send, first):
@@ -164,7 +142,8 @@ def exercise(binary, config, model, root):
             raise AssertionError("Expected a single snapshot across both grants")
         if not providers:
             raise AssertionError("No recorded provider")
-        verify(writer.output, digest)
+        verify_departures(workbook_cells(writer.output), digest)
+        print("Verified all four times, destinations and the complete source against Core.", flush=True)
 
 
 if __name__ == "__main__":

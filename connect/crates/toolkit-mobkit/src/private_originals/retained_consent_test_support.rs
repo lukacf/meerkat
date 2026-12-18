@@ -327,6 +327,9 @@ fn native_failure_kind(error: &IdentityRuntimeError) -> &'static str {
             }
             GovernedInputError::EntryRefused(..) => "GovernedInputError::EntryRefused",
         },
+        IdentityRuntimeError::ImageCapabilityUnavailable => {
+            "IdentityRuntimeError::ImageCapabilityUnavailable"
+        }
         IdentityRuntimeError::ToolArtifactRefused(..) => {
             "IdentityRuntimeError::ToolArtifactRefused"
         }
@@ -441,5 +444,26 @@ fn preparation_failure(stage: &'static str, error: &PrivateOriginalError) {
             PrivateOriginalError::Conflict => "PrivateOriginalError::Conflict",
             PrivateOriginalError::Denied => "PrivateOriginalError::Denied",
         },
+    );
+}
+
+#[test]
+fn image_preflight_unavailability_keeps_its_native_category() {
+    let error = IdentityRuntimeError::ImageCapabilityUnavailable;
+    assert_eq!(
+        PrivateOriginals::synthetic_identity_runtime_error_kind(&error),
+        "ImageCapabilityUnavailable"
+    );
+    assert_eq!(
+        native_failure_kind(&error),
+        "IdentityRuntimeError::ImageCapabilityUnavailable"
+    );
+    assert_eq!(
+        error.structured_data(),
+        Some(serde_json::json!({
+            "kind": "image_capability_unavailable",
+            "submitted": false,
+            "retryable": true,
+        }))
     );
 }

@@ -12417,7 +12417,7 @@ impl SessionBridge for MobSessionBridge {
         if !self.handle.member_unmaterialized(&member_id) {
             return Ok(());
         }
-        self.wake_for_governed_bind(&member_id).await
+        self.wake_for_session_binding(&member_id).await
     }
 
     async fn governed_controller(
@@ -12441,7 +12441,7 @@ impl SessionBridge for MobSessionBridge {
             // session than the one the input is bound for is not retargeted.
             None => {
                 let mid = self.member_id_for_runtime_id(runtime_id).await?;
-                self.wake_for_governed_bind(&mid).await?;
+                self.wake_for_session_binding(&mid).await?;
                 source
                     .live_actor(session_id)
                     .await
@@ -12851,12 +12851,12 @@ impl MobSessionBridge {
         ActorAdmissionDeadline::with_health(self.actor_admission_budget, health)
     }
 
-    /// Core's wake of `member_id` for a governed input: MobMachine's verdict
+    /// Core's wake of `member_id` before checking its session binding: MobMachine's verdict
     /// through `MobHandle::ensure_member_live`, which joins a wake in flight
     /// and runs no turn. Core holding no member, or none bound to a session,
     /// is left to the caller's read after it. A refused wake is typed as the
     /// same delivery's dispatch wake would be.
-    async fn wake_for_governed_bind(
+    async fn wake_for_session_binding(
         &self,
         member_id: &MobAgentIdentity,
     ) -> Result<(), BridgeAdmissionError> {
@@ -12972,6 +12972,18 @@ impl MobSessionBridge {
         // round trip below: the serialized hops must not each cost a budget.
         let deadline = self.admission_deadline();
         if content_input_has_images(content) {
+            // A dormant seat may have no session to inspect yet. Join Core's
+            // wake without submitting a turn. Recheck the actual session
+            // under the same deadline before admitting the image.
+            if self.handle.member_unmaterialized(&mid) {
+                deadline
+                    .bound(
+                        "deliver.wake_for_image",
+                        &mid,
+                        self.wake_for_session_binding(&mid),
+                    )
+                    .await??;
+            }
             deadline
                 .bound(
                     "deliver.model_capabilities",

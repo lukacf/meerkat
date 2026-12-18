@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.27] - 2026-12-18
+
 ### Added
 
 - The Console and the Python and TypeScript SDKs can upload, inspect,
@@ -16,6 +18,97 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   their existing shell or desktop tools. They can register an output
   with its source revision and return it separately. Applications and
   shell permissions remain under host control.
+
+### Breaking
+
+- **Use 0.9.27 on every participant before attaching files to work
+  orders.** Version 0.9.26 rejects an offer with `terms.files` and cannot
+  read a saved order containing those references. One such order also
+  prevents the older reader from listing a page that contains it.
+  Direct lookups of plain orders remain
+  compatible. Reopen with 0.9.27 or restore a full pre-upgrade backup
+  of the store and configuration and reconcile any later changes.
+
+- **Back up the realm before upgrading.** Stop writers and take a
+  consistent backup of the entire SQLite database or hosted store.
+  Meta reads v1 and v2 approval records and writes v3 on the first
+  successful change. Restore the backup to roll back. Upgrade every
+  announcement writer before resuming dispatch.
+- **Upgrade delivery adapters, gateway and clients together.** Return one
+  JSON receipt such as `{"status":"sent"}` from `delivery.send`. Use
+  `failed` for explicit refusal and `unconfirmed` for uncertainty.
+  `sent` means the adapter accepted the dispatch. Missing or ambiguous
+  receipts and legacy gateway results appear as `unconfirmed`. Reconcile
+  them with the adapter before retrying, especially after restart.
+  Python and TypeScript callers should read `status` and `attempts`
+  instead of `delivered`, including when inspecting history.
+- **Rust delivery hosts.** Use `DeliveryStatus` for `DeliveryRecord` and
+  `DeliveryAttempt`. Records now carry `receipt_contract`. Handle
+  `DeliverySendError::DispatchBusy` and `MobRetired`. Check
+  `RuntimeShutdownReport::delivery_settlement` and keep the executor
+  running while calls are outstanding. Only `DeliverySettlement::Drained`
+  allows shutdown to report completed cleanup.
+- **Rust approval stores.** Implement atomic
+  `PersistentMetadataStore::compare_exchange_realm_document` for durable
+  approvals. The private `GatingStateSnapshot.protocol` field rules out
+  struct literals. Obtain the full value from `gating_state_snapshot`
+  and persist it intact. Handle `GatingDecideError::EscalationLimit`,
+  `GatingDecideError::StateNotStored` and `GatingWithdrawError::StateNotStored`.
+  Check the pending ID and audit before retrying an unconfirmed write.
+- **Rust Console and announcement stores.** Custom `ConsoleLogStore`
+  implementations must support conditional send transitions to accept
+  sends. Implement `commit_send_change` for atomic transcript updates
+  and `send_recovery_page` for paged recovery. Handle
+  `ConsoleFrameStatus::Unrecognized` and new `SendTransition` variants
+  `Checked`, `ObserveAdmission`, `ReportRefusal` and `TakeHold`.
+  In `AnnouncementStore`, initialize
+  `Batch.revision` to zero, replace `transition_batch` with `advance_batch`
+  and use `Batch::version()` for conditional updates. Pass the expected
+  `BatchVersion` immediately after the batch ID in
+  `AnnouncementStore::record_late_read`. Replace
+  `BatchEvent::settlement` with the full decision from `BatchState::decide`.
+  Submit only when the committed result specifies `AfterCommit::Submit`.
+  The numeric discriminants of `BatchEvent` and `BatchEventTag` changed
+  for `NativeCommitted`, `NativeApplied`, `NativeRefused`, `NativeStranded`,
+  `Cancel`, `Block`, `Expire`, `ExpireNotCommitted`, `SubmitRefused`,
+  `ExpireUnverified` and `ExpireUnconfirmed`. Use the named tags from
+  `BatchEvent::tag()` and store their snake_case strings.
+  See the [Rust store migration guide](docs/sdks/rust.mdx#announcement-stores).
+- **Rust image sends.** Update exhaustive matches for
+  `ImageCapabilityUnavailable` on `BridgeError`, `BridgeAdmissionError`,
+  `IdentityRuntimeError` and `MobRuntimeError`.
+
+### Deprecated
+
+- `SourceIngestionState::apply` and `ReplaySubscriptionState::apply` now
+  provide previews only. For ingestion, check the replay or backfill result
+  from the event store. For subscriptions, use the snapshot, gap and live
+  events from the subscription.
+
+### Fixed
+
+- Open approvals survive audit pruning. At 512 concurrent requests, a
+  new request returns a draft with `pending_capacity`. Only the current
+  escalation ID can decide. The host can withdraw through a known
+  predecessor. Notification delivery cannot approve an action.
+- Console recovery checks interrupted sends against runtime admission
+  without resubmitting them. If a status is unfamiliar, the Console
+  preserves the message and warns you to inspect the runtime before
+  resending. A delivered input can still have a failed turn.
+- Announcement batches check the delivery ID and digest before settling.
+  Topology recovery checks both endpoints after restart. Member replacement
+  reports partial restoration separately from failed cleanup. Retirement
+  hooks can run again after interruption, so make them safe to repeat.
+- Memory tracks incoming peer evidence in the receiving session. Quoted
+  text cannot change a trust verdict. Peers without a trust declaration
+  may cause more writes to enter quarantine. A first image wakes a dormant
+  recipient without starting a turn so the gateway can check the active
+  session model. If that check is unavailable, the gateway returns
+  `image_capability_unavailable` before submission and allows a retry.
+- Approval pages apply mob and audience restrictions before pagination.
+  Console token listings and authorization now use the same expiry and
+  revocation checks. A waiting action must retain its original grant.
+  Existing token permissions and lifetimes stay in place.
 
 ## [0.9.26] - 2026-12-16
 

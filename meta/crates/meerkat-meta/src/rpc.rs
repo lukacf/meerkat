@@ -19721,25 +19721,32 @@ comms = true
 
         let wired = left
             .wire_bilateral_same_process(&right, "review:left", "review:right")
-            .await
-            .map_err(|error| error.to_string());
+            .await?;
         let after_wire = left
             .bilateral_same_process_state(&right, "review:left", "review:right")
-            .await
-            .map_err(|error| error.to_string());
+            .await?;
         let unwired = left
             .unwire_bilateral_same_process(&right, "review:left", "review:right")
-            .await
-            .map_err(|error| error.to_string());
+            .await?;
         let after_unwire = left
             .bilateral_same_process_state(&right, "review:left", "review:right")
-            .await
-            .map_err(|error| error.to_string());
+            .await?;
         assert_eq!(
-            (wired, after_wire, unwired, after_unwire),
-            (Ok(()), Ok((true, true)), Ok(()), Ok((false, false))),
-            "(wire, state after wire, unwire, state after unwire)"
+            wired.action,
+            crate::topology_control::TopologyAction::Connect
         );
+        assert_eq!(
+            unwired.action,
+            crate::topology_control::TopologyAction::Disconnect
+        );
+        assert_eq!(wired.first_target.identity, "review:left");
+        assert_eq!(wired.second_target.identity, "review:right");
+        assert_eq!(unwired.first_target, wired.first_target);
+        assert_eq!(unwired.second_target, wired.second_target);
+        assert_eq!(unwired.first, wired.first);
+        assert_eq!(unwired.second, wired.second);
+        assert_eq!(after_wire, (true, true));
+        assert_eq!(after_unwire, (false, false));
 
         left.shutdown().await;
         right.shutdown().await;

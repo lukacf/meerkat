@@ -34,7 +34,6 @@ pub(super) fn valid(
         (need, 256),
         (provider, 128),
         (source, 2048),
-        (operation, 128),
         (rationale, 1024),
     ] {
         if text.len() > limit || text.trim().is_empty() || text.chars().any(char::is_control) {
@@ -45,10 +44,7 @@ pub(super) fn valid(
         && provider
             .chars()
             .all(|c| c.is_alphanumeric() || " ._-()".contains(c))
-        && operation.as_bytes()[0].is_ascii_alphanumeric()
-        && operation
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"_.:-".contains(&c))
+        && super::valid_public_operation(operation)
         && citation(source)
 }
 

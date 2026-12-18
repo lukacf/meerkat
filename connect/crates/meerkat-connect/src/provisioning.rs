@@ -29,6 +29,23 @@ pub mod slack;
 #[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
 pub mod workbook;
 
+/// Raw operation names shared by live public discovery and research proposals.
+#[cfg(any(
+    feature = "public-mcp",
+    feature = "meta-host",
+    feature = "connector-research"
+))]
+fn valid_public_operation(name: &str) -> bool {
+    name.len() <= 128
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+}
+
 use crate::embedded::{ConnectorNeed, ReadPlan};
 use async_trait::async_trait;
 use meerkat_core::{

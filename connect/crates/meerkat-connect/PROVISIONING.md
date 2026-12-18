@@ -144,6 +144,13 @@ When a capability is missing, use the following interfaces in
    selecting the endpoint and inspecting the operation. Validate the
    arguments with `PublicInspection::check_arguments` and show the full
    scope for review. See the [public read walkthrough](examples/connect_agent/README.md#use-an-actual-public-service).
+   If the raw operation name is missing, the host can confirm an
+   independently verified account-free HTTPS endpoint and call
+   `PublicInventory::discover`. The transport closes before the host
+   gets the snapshot. Review `operations()` before sharing names with
+   a model. Require one fresh proposal and consume that same snapshot
+   with `select` to get the `PublicInspection`. A name or a citation
+   never establishes the effect or permits a call.
    The remaining steps cover installation of a software bundle.
 4. The host reviews a provider, its release and the access it needs. With
    `remote-mcpb`, keep the unmodified proposal and a host-authored

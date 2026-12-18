@@ -227,7 +227,7 @@ impl HttpOffer {
 mod profile;
 pub use profile::PublicReadProfile;
 mod public;
-pub use public::PublicInspection;
+pub use public::{PublicInspection, PublicInventory};
 
 #[cfg(test)]
 mod tests {

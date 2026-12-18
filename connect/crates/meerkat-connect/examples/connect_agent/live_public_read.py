@@ -1,5 +1,6 @@
 """Research and use one real public documentation connector from an empty catalog."""
 import argparse
+import json
 import os
 from pathlib import Path
 import re
@@ -50,18 +51,57 @@ def unresolved(send, first, prompt):
     print("No query supplied. One correction, no candidate and no grant.")
 
 
+def explore_server(send, prompt, missing):
+    for attempt in range(2):
+        send("/explore", b"Server name > ")
+        send("learn", b"Verified public HTTPS MCP endpoint > ")
+        setup = send(ENDPOINT, b"Type inspect learn > ")
+        require(r'^Inspect "' + re.escape(ENDPOINT) + '" for available operations', setup)
+        listed = send("inspect learn", b"Type choose learn > ")
+        names = json.loads(require(r"^Untrusted operation names   (.+)$", listed)[1])
+        if OPERATION not in names or len(names) < 2:
+            raise AssertionError("Expected multiple live choices including documentation search")
+        if attempt == 0:
+            require(r"^Exploration stopped", send("cancel"))
+            if re.search(r"^(Candidate |Unverified suggestion |Open access request)", send("/list"), re.M):
+                raise AssertionError("Cancelled discovery had effects")
+    print("Sharing", len(names), "live operation names after checking cancellation.", flush=True)
+    result = send("choose learn", (prompt, missing))
+    if len(re.findall(r"^Unverified suggestion ", result, re.M)) != 1:
+        raise AssertionError("Expected exactly one new suggestion")
+    if re.search(r"^(Public search |Candidate |Open access request)", result, re.M):
+        raise AssertionError("Unexpected research or access during live selection")
+    require(r'^Agent selected microsoft_docs_search on "' + re.escape(ENDPOINT) + '" citing ', result)
+    require(r'^Unverified suggestion 1   .* via "microsoft_docs_search"   '
+            r'"(https://(?:learn\.microsoft\.com/[^"]+|github\.com/(?i:microsoftdocs/mcp)(?:/[^"]*)?))"\r?\n'
+            r'Citation (?:found\.|and operation name appeared together)', result)
+    return result
+
+
 def exercise(binary, config, model, root, edit, after_inspection, workbook=False, missing_query=False,
-             single_request=False, builtin_writer=False):
+             single_request=False, builtin_writer=False, explore=False):
     args = [binary, "agent", "--config", config, "--model", model, "--exa-search",
             "--continue-after-approval"]
     if workbook or single_request:
         from report import Report
         writer = Report(root, args, builtin=builtin_writer)
-    with terminal(args, root, os.environ.copy(), timeout=240, private=True) as send:
+    with terminal(args, root, os.environ.copy(), timeout=240, private=True) as exchange:
+        def send(*fields):
+            result = exchange(*fields)
+            if re.search(r"^Connector ", result, re.M):
+                raise AssertionError("Tool ran before approval")
+            return result
+
         if re.search(r"^(Candidate |Unverified suggestion )", send("/list"), re.M):
             raise AssertionError("Expected a fresh empty catalog")
         print("Public research with", model, flush=True)
         task = TASK
+        if explore:
+            task = ("I want to search the official Microsoft Learn documentation for the exact "
+                    "query AzureFunctions, then summarize a relevant article with its URL. "
+                    "Please research the public Microsoft Learn MCP server and find its official "
+                    "documentation using public search now. Wait for the host to share the live "
+                    "operation names before proposing anything. Do not submit any proposal yet.")
         if single_request:
             task = ("Search official Microsoft Learn documentation for the exact query AzureFunctions. "
                     "Show me one relevant article URL as soon as you have the search result. "
@@ -85,46 +125,51 @@ def exercise(binary, config, model, root, edit, after_inspection, workbook=False
         profiles = len(re.findall(r"^Public profile learn for ", first, re.M))
         print(f"Suggestions {len(suggestions)}, matching operation {matching}, "
               f"citations absent from research {absent}, Learn profiles {profiles}", flush=True)
-        proposal = require(
-            r'^Unverified suggestion ([0-9]+)   .* via "microsoft_docs_search"   '
-            r'"(https://(?:learn\.microsoft\.com/[^"]+|github\.com/(?i:microsoftdocs/mcp)(?:/[^"]*)?))"\r?\n'
-            r'Citation (?:found\.|and operation name appeared together)', first)
-        print("Found proposed documentation read citing", proposal[2], flush=True)
-        if re.search(r"^Proposed public read of .* Use /public " + proposal[1] + r" to review\.", first, re.M):
-            if after_inspection:
-                raise AssertionError("Expected a citation-only suggestion before inspection")
-            for command in ("prepare", "install"):
-                require(r"This draft is for a public read", send(f"/{command} {proposal[1]}"))
-            require(r"^Preparation stopped\. .*only for a public read without an account",
-                    send(f"/http {proposal[1]}"))
-        if single_request:
-            command = f"/profile {proposal[1]}"
-            require(r"^Public profile learn for " + OPERATION + " on " + re.escape(ENDPOINT)
-                    + r"\. Use " + command + " to review", first)
-            for attempt in range(2):
-                selection = send(command, b"Type inspect learn > ")
-                require("^Public profile learn   Expected definition SHA-256 " + DEFINITION + r"\r?$", selection)
-                require(r'^Inspect "' + re.escape(ENDPOINT) + '" for ' + OPERATION + r'\.', selection)
-                if attempt == 0:
-                    require(r"^Preparation stopped\.", send("cancel"))
-                    if re.search(r"^(Candidate |Open access request\.)", send("/list"), re.M):
-                        raise AssertionError("Cancelled inspection changed the catalog")
-            print("Reviewed the built-in profile without entering a URL or operation.", flush=True)
-        else:
-            # A mismatch must end review before the terminal requests an endpoint.
-            send(f"/public {proposal[1]}", b"Server name > ")
-            send("learn", b"Verified read operation > ")
-            require(r"^Preparation stopped\. .*differs from the verified read", send("microsoft_docs_fetch"))
-            if re.search(r"^(Candidate |Open access request\.)", send("/list"), re.M):
-                raise AssertionError("A mismatched operation was admitted")
-            print("Rejected a different operation before endpoint inspection.", flush=True)
-            send(f"/public {proposal[1]}", b"Server name > ")
-            send("learn", b"Verified read operation > ")
-            send(OPERATION, b"Verified public HTTPS MCP endpoint > ")
-            send(ENDPOINT, b"Type inspect learn > ")
         prompt = b"Type use to review this scope or edit to replace it > "
         missing = b"Type draft to share the schema or edit for manual scope > "
-        inspection = send("inspect learn", (prompt, missing, b"Resource ID > "))
+        if explore:
+            if suggestions:
+                raise AssertionError("Expected research before the first proposal")
+            inspection = explore_server(send, prompt, missing)
+        else:
+            proposal = require(
+                r'^Unverified suggestion ([0-9]+)   .* via "microsoft_docs_search"   '
+                r'"(https://(?:learn\.microsoft\.com/[^"]+|github\.com/(?i:microsoftdocs/mcp)(?:/[^"]*)?))"\r?\n'
+                r'Citation (?:found\.|and operation name appeared together)', first)
+            print("Found proposed documentation read citing", proposal[2], flush=True)
+            if re.search(r"^Proposed public read of .* Use /public " + proposal[1] + r" to review\.", first, re.M):
+                if after_inspection:
+                    raise AssertionError("Expected a citation-only suggestion before inspection")
+                for command in ("prepare", "install"):
+                    require(r"This draft is for a public read", send(f"/{command} {proposal[1]}"))
+                require(r"^Preparation stopped\. .*only for a public read without an account",
+                        send(f"/http {proposal[1]}"))
+            if single_request:
+                command = f"/profile {proposal[1]}"
+                require(r"^Public profile learn for " + OPERATION + " on " + re.escape(ENDPOINT)
+                        + r"\. Use " + command + " to review", first)
+                for attempt in range(2):
+                    selection = send(command, b"Type inspect learn > ")
+                    require("^Public profile learn   Expected definition SHA-256 " + DEFINITION + r"\r?$", selection)
+                    require(r'^Inspect "' + re.escape(ENDPOINT) + '" for ' + OPERATION + r'\.', selection)
+                    if attempt == 0:
+                        require(r"^Preparation stopped\.", send("cancel"))
+                        if re.search(r"^(Candidate |Open access request\.)", send("/list"), re.M):
+                            raise AssertionError("Cancelled inspection changed the catalog")
+                print("Reviewed the built-in profile without entering a URL or operation.", flush=True)
+            else:
+                # A mismatch must end review before the terminal requests an endpoint.
+                send(f"/public {proposal[1]}", b"Server name > ")
+                send("learn", b"Verified read operation > ")
+                require(r"^Preparation stopped\. .*differs from the verified read", send("microsoft_docs_fetch"))
+                if re.search(r"^(Candidate |Open access request\.)", send("/list"), re.M):
+                    raise AssertionError("A mismatched operation was admitted")
+                print("Rejected a different operation before endpoint inspection.", flush=True)
+                send(f"/public {proposal[1]}", b"Server name > ")
+                send("learn", b"Verified read operation > ")
+                send(OPERATION, b"Verified public HTTPS MCP endpoint > ")
+                send(ENDPOINT, b"Type inspect learn > ")
+            inspection = send("inspect learn", (prompt, missing, b"Resource ID > "))
         require(r"^Untrusted input schema for microsoft_docs_search ", inspection)
         require(r"^Inspected definition SHA-256 " + DEFINITION + r"\r?$", inspection)
         if missing_query:
@@ -172,10 +217,8 @@ def exercise(binary, config, model, root, edit, after_inspection, workbook=False
         review = send("/review 1", b"Type approve learn or deny learn > ")
         if pin not in review or DEFINITION not in review or "Grant request " not in review:
             raise AssertionError("Unexpected grant review")
-        if re.search(r"^Connector ", first + "\n" + inspection + "\n" + pending + "\n" + review, re.M):
-            raise AssertionError("Tool ran before approval")
         send("approve learn", b"Type connect learn > ")
-        result = send("connect learn")
+        result = exchange("connect learn")
         require(r"^learn_microsoft_docs_search is available to this agent\.", result)
         require(r'^Connector "learn_microsoft_docs_search" returned [1-9][0-9]* content blocks\.', result)
         require(r'^Agent reply +".*https://learn\.microsoft\.com/', result)
@@ -187,7 +230,7 @@ def exercise(binary, config, model, root, edit, after_inspection, workbook=False
                 if re.search(r"^Candidate 2 |^Open access request\.", result, re.M) or writer.output.exists():
                     raise AssertionError("A setup suggestion published a candidate or caused an early write")
                 print("Agent proposed the built-in writer before the operator supplied a destination.", flush=True)
-            writer.exercise(send, reply[0], single_request=single_request)
+            writer.exercise(exchange, reply[0], single_request=single_request)
     print("Session closed after local workbook creation." if workbook or single_request else
           "Session closed. No account or software installation.")
 
@@ -208,7 +251,11 @@ if __name__ == "__main__":
                         help="Offer the writer with /workbook, without a recipe or mirror")
     parser.add_argument("--missing-query", action="store_true",
                         help="Check incomplete research never publishes a candidate after a correction")
+    parser.add_argument("--explore", action="store_true",
+                        help="Ask the agent to choose from live names after public research")
     args = parser.parse_args()
+    if args.explore and (args.after_inspection or args.single_request or args.missing_query):
+        parser.error("--explore starts with research only and a known query")
     if args.builtin_writer and not (args.workbook or args.single_request):
         parser.error("--builtin-writer requires --workbook or --single-request")
     if args.single_request and (args.edit or args.after_inspection or args.workbook or args.missing_query):
@@ -218,4 +265,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exercise(args.binary.resolve(strict=True), args.config.resolve(strict=True),
                  args.model, Path(tmp).resolve(), args.edit, args.after_inspection, args.workbook, args.missing_query,
-                 args.single_request, args.builtin_writer)
+                 args.single_request, args.builtin_writer, args.explore)

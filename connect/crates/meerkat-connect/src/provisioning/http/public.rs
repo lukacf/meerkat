@@ -4,6 +4,112 @@ use super::*;
 use meerkat_core::{McpAccountDeclaration, ToolDef};
 use meerkat_mcp::McpConnection;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+fn public_config(server: &Id, url: &str) -> Result<McpServerConfig, HttpOfferError> {
+    endpoint(url)?;
+    if !url.starts_with("https://") {
+        return Err(HttpOfferError::Endpoint);
+    }
+    let mut config = McpServerConfig::streamable_http(server.to_string(), url, Default::default());
+    config.account = Some(McpAccountDeclaration::NoAccount);
+    Ok(config)
+}
+
+async fn connect(config: &McpServerConfig) -> Result<McpConnection, HttpOfferError> {
+    tokio::time::timeout(Duration::from_secs(10), McpConnection::connect(config))
+        .await
+        .map_err(|_| HttpOfferError::Inspection)?
+        .map_err(|_| HttpOfferError::Inspection)
+}
+
+async fn list(connection: &McpConnection, server: &Id) -> Result<Vec<ToolDef>, HttpOfferError> {
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        connection.list_tools(server.as_str()),
+    )
+    .await
+    .map_err(|_| HttpOfferError::Inspection)?
+    .map_err(|_| HttpOfferError::Inspection)
+}
+
+/// A single public listing. Only raw operation names are exposed before selection.
+/// This snapshot holds no connection, account, or grant.
+pub struct PublicInventory {
+    server: Id,
+    url: String,
+    operations: Vec<String>,
+    tools: Vec<ToolDef>,
+}
+
+impl PublicInventory {
+    const MAX_OPERATIONS: usize = 128;
+    const MAX_NAMES_BYTES: usize = 8 * 1024;
+
+    /// Only contact a public HTTPS endpoint the host independently verified
+    /// and confirmed for account-free discovery.
+    pub async fn discover(server: Id, url: String) -> Result<Self, HttpOfferError> {
+        // Core refuses an empty access ceiling. Keep this unregistered transport
+        // local to listing and close it even on a timeout or protocol error.
+        let config = public_config(&server, &url)?;
+        let connection = connect(&config).await?;
+        let listed = list(&connection, &server).await;
+        connection
+            .close()
+            .await
+            .map_err(|_| HttpOfferError::Inspection)?;
+        Self::from_tools(server, url, listed?)
+    }
+
+    fn from_tools(
+        server: Id,
+        url: String,
+        mut tools: Vec<ToolDef>,
+    ) -> Result<Self, HttpOfferError> {
+        // Check uniqueness before dropping app-only and hidden definitions.
+        let mut seen = BTreeSet::new();
+        if tools.iter().any(|tool| !seen.insert(tool.name.as_str())) {
+            return Err(HttpOfferError::Operation);
+        }
+        tools.retain(|tool| tool.audience.allows_model());
+        if tools.is_empty() || tools.len() > Self::MAX_OPERATIONS {
+            return Err(HttpOfferError::Operation);
+        }
+        let mut operations = Vec::with_capacity(tools.len());
+        for tool in &tools {
+            // Match the public read lead's identifier grammar. No free text,
+            // paths, URLs or provider descriptions in the names offered.
+            let name = tool.name.as_str();
+            if !super::super::valid_public_operation(name) {
+                return Err(HttpOfferError::Operation);
+            }
+            operations.push(name.to_owned());
+        }
+        if serde_json::to_vec(&operations)
+            .map_err(|_| HttpOfferError::Operation)?
+            .len()
+            > Self::MAX_NAMES_BYTES
+        {
+            return Err(HttpOfferError::Operation);
+        }
+        Ok(Self {
+            server,
+            url,
+            operations,
+            tools,
+        })
+    }
+
+    /// Untrusted names for proposing one candidate. They establish no read scope.
+    pub fn operations(&self) -> &[String] {
+        &self.operations
+    }
+
+    /// Inspect one exact operation from the same listing without reconnecting.
+    pub fn select(self, operation: Id) -> Result<PublicInspection, HttpOfferError> {
+        PublicInspection::select(self.server, self.url, operation, &self.tools)
+    }
+}
 
 pub struct PublicInspection {
     server: Id,
@@ -50,28 +156,11 @@ impl PublicInspection {
         url: String,
         operation: Id,
     ) -> Result<(Self, McpConnection), HttpOfferError> {
-        endpoint(&url)?;
-        if !url.starts_with("https://") {
-            return Err(HttpOfferError::Endpoint);
-        }
-        let mut config =
-            McpServerConfig::streamable_http(server.to_string(), &url, Default::default());
-        config.account = Some(McpAccountDeclaration::NoAccount);
+        let mut config = public_config(&server, &url)?;
         config.access = Some(McpServerAccess::allowing([operation.as_str()]));
-        let connection =
-            tokio::time::timeout(Duration::from_secs(10), McpConnection::connect(&config))
-                .await
-                .map_err(|_| HttpOfferError::Inspection)?
-                .map_err(|_| HttpOfferError::Inspection)?;
-        let tools = tokio::time::timeout(
-            Duration::from_secs(15),
-            connection.list_tools(server.as_str()),
-        )
-        .await;
-        let selected = tools
-            .ok()
-            .and_then(Result::ok)
-            .ok_or(HttpOfferError::Inspection)
+        let connection = connect(&config).await?;
+        let selected = list(&connection, &server)
+            .await
             .and_then(|tools| Self::select(server, url, operation, &tools));
         match selected {
             Ok(inspection) => Ok((inspection, connection)),
@@ -234,6 +323,119 @@ mod tests {
             "Public docs".into(),
             serde_json::from_value(args).unwrap(),
         )
+    }
+
+    fn inventory(tools: Vec<ToolDef>) -> Result<PublicInventory, HttpOfferError> {
+        PublicInventory::from_tools(
+            Id::new("docs").unwrap(),
+            "https://example.org/mcp".into(),
+            tools,
+        )
+    }
+
+    fn named(name: impl Into<String>) -> ToolDef {
+        let name: String = name.into();
+        ToolDef::new(name, "Untrusted provider text", json!({"type":"object"}))
+    }
+
+    #[test]
+    fn discovery_requires_account_free_canonical_https() {
+        let server = Id::new("docs").unwrap();
+        for url in [
+            "http://127.0.0.1:8711/mcp",
+            "https://example.org/mcp?secret",
+            "https://user@example.org/mcp",
+        ] {
+            assert!(matches!(
+                public_config(&server, url),
+                Err(HttpOfferError::Endpoint)
+            ));
+        }
+        let config = public_config(&server, "https://example.org/mcp").unwrap();
+        assert_eq!(config.account, Some(McpAccountDeclaration::NoAccount));
+        assert!(config.validate_access().is_ok());
+        assert!(config.tool_names.is_empty());
+        assert!(config.connector.is_none());
+    }
+
+    #[test]
+    fn inventory_exposes_only_model_names_and_inspects_the_original_selection() {
+        let tools = vec![
+            named("app").with_audience(ToolAudience::App),
+            named("hidden").with_audience(ToolAudience::Hidden),
+            named("fetch").with_audience(ToolAudience::ModelAndApp),
+            tool(),
+        ];
+        for name in ["app", "hidden", "absent", "Search"] {
+            assert!(matches!(
+                inventory(tools.clone())
+                    .unwrap()
+                    .select(Id::new(name).unwrap()),
+                Err(HttpOfferError::Operation)
+            ));
+        }
+        let snapshot = inventory(tools).unwrap();
+        assert_eq!(snapshot.operations(), &["fetch", "search"]);
+        let inspection = snapshot.select(Id::new("search").unwrap()).unwrap();
+        assert_eq!(
+            inspection.definition_digest(),
+            &definition_digest(&tool()).unwrap()
+        );
+        assert_eq!(inspection.provider_description(), "Search documents");
+        assert_eq!(inspection.input_schema(), &tool().input_schema);
+    }
+
+    #[test]
+    fn inventory_rejects_ambiguous_empty_and_invalid_names() {
+        assert!(inventory(vec![]).is_err());
+        assert!(inventory(vec![tool().with_audience(ToolAudience::App)]).is_err());
+        for audience in [ToolAudience::Model, ToolAudience::Hidden, ToolAudience::App] {
+            let duplicate = tool().with_audience(audience);
+            assert!(inventory(vec![duplicate.clone(), tool()]).is_err());
+            assert!(inventory(vec![tool(), duplicate]).is_err());
+        }
+        for name in [
+            "",
+            "bad name",
+            "search\nother",
+            "https://example.org",
+            "a@b",
+            "_search",
+        ] {
+            assert!(inventory(vec![tool(), named(name)]).is_err());
+        }
+        assert!(inventory(vec![named("a".repeat(129))]).is_err());
+    }
+
+    #[test]
+    fn inventory_refuses_excess_names_or_bytes_without_truncating() {
+        let count = PublicInventory::MAX_OPERATIONS;
+        let short = |i| named(format!("read_{i}"));
+        assert!(inventory((0..count).map(short).collect()).is_ok());
+        assert!(inventory((0..=count).map(short).collect()).is_err());
+        let long = (0..count)
+            .map(|i| named(format!("read_{i:0100}")))
+            .collect();
+        assert!(inventory(long).is_err());
+    }
+
+    #[test]
+    fn inventory_selection_checks_the_chosen_schema() {
+        let mut invalid = named("invalid");
+        invalid.input_schema["type"] = json!("not-a-type");
+        let tools = vec![tool(), invalid];
+        assert!(
+            inventory(tools.clone())
+                .unwrap()
+                .select(Id::new("search").unwrap())
+                .is_ok()
+        );
+        assert!(matches!(
+            inventory(tools)
+                .unwrap()
+                .select(Id::new("invalid").unwrap()),
+            Err(HttpOfferError::Operation)
+        ));
     }
 
     #[test]

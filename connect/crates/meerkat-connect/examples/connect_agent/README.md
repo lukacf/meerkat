@@ -361,6 +361,13 @@ and allows one correction. The check expects both turns to leave the
 request unresolved. It fails if the model invents a usable query. The
 operator cancels at manual entry and checks that no offer or grant exists.
 
+Add `--explore` on its own to start with research only. The agent waits
+for a live list of operations before making its first proposal. The check
+supplies the verified Microsoft Learn address, cancels sharing once, then
+asks the agent to choose among the live names. It checks for a single
+documentation search proposal with a publisher citation in the research
+results. No operation name is entered at the terminal.
+
 Before sharing the schema or publishing the candidate the exercise checks
 the inspected definition against an independent pin. A change requires
 fresh review. Success requires a nonempty tool result recorded by Core
@@ -371,7 +378,19 @@ To do the same by hand, start `meerkat-connect agent` with `--config`,
 `--model`, `--exa-search` and `--continue-after-approval`. Use a public
 task, ask the agent for a proposal and check the service independently.
 
-1. When the terminal offers `/profile N`, enter it to review the built-in
+1. If you know the public server but need help choosing an operation,
+   enter `/explore`. This works even before the agent submits a proposal.
+   Choose a public server name and enter the independently verified HTTPS
+   endpoint. Type `inspect NAME` to list the tools without signing in.
+   Connect closes the connection and displays the untrusted names.
+   Type `choose NAME` only if the names are suitable for sharing. The
+   agent gets the server name and live operation names in a new turn
+   with its existing tools. The names remain in session history.
+   Model charges may apply. Check its citation,
+   the selected operation and the displayed definition from that listing.
+   The host cannot infer a read-only effect from the operation name.
+
+   When the terminal offers `/profile N`, enter it to review the built-in
    address, operation and definition digest. This works for Microsoft
    Learn search with a matching documentation reference or repository
    citation. Check the address and type `inspect learn` to list tools.

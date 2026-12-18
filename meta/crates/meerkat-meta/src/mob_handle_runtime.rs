@@ -330,7 +330,7 @@ pub(crate) struct MemberReplacement {
 impl MemberReplacement {
     fn from_core(
         outcome: Result<meerkat_mob::MemberRespawnReceipt, meerkat_mob::MobRespawnError>,
-    ) -> Result<Self, meerkat_mob::MobRespawnError> {
+    ) -> Result<Self, Box<meerkat_mob::MobRespawnError>> {
         match outcome {
             Ok(receipt) => Ok(Self {
                 receipt,
@@ -343,7 +343,7 @@ impl MemberReplacement {
                 receipt,
                 isolated: Some(failed_peer_ids),
             }),
-            Err(error) => Err(error),
+            Err(error) => Err(Box::new(error)),
         }
     }
 
@@ -366,7 +366,7 @@ pub(crate) async fn respawn_runtime_member(
     overrides: Option<&ImplicitDelegateRetirementOverrides>,
     handle: &MobHandle,
     member: &meerkat_mob::AgentIdentity,
-) -> Result<MemberReplacement, meerkat_mob::MobRespawnError> {
+) -> Result<MemberReplacement, Box<meerkat_mob::MobRespawnError>> {
     respawn_carrying_idle_retire_opt_in(
         overrides,
         handle,
@@ -30098,8 +30098,12 @@ image_generation = true
                 identity: meerkat_mob::AgentIdentity::from("review"),
                 reason: reason.to_string(),
             };
-            assert!(matches!(MemberReplacement::from_core(Err(error)),
-                Err(meerkat_mob::MobRespawnError::SpawnAfterRetire {reason: detail,..}) if detail == reason));
+            let failure =
+                MemberReplacement::from_core(Err(error)).expect_err("no replacement receipt");
+            assert!(matches!(
+                *failure,
+                meerkat_mob::MobRespawnError::SpawnAfterRetire { reason: detail, .. } if detail == reason
+            ));
         }
     }
 

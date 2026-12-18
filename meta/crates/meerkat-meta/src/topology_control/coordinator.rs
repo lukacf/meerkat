@@ -1259,19 +1259,7 @@ impl SameProcessTopologyCoordinator {
                 &authority_revisions_before,
                 Some(detail.clone()),
             );
-            if !keep_pending {
-                let coordinator = self.inner.state.read().await.clone();
-                self.commit_terminal_receipt(
-                    coordinator,
-                    states_before,
-                    receipt.clone(),
-                    fingerprint,
-                    Some(scoped_key),
-                    first,
-                    second,
-                )
-                .await?;
-            } else {
+            if keep_pending {
                 let mut retryable = self.inner.state.read().await.clone();
                 if let Some(pending) = retryable.pending.as_mut() {
                     pending.recovery_attempts = pending.recovery_attempts.saturating_add(1);
@@ -1290,6 +1278,18 @@ impl SameProcessTopologyCoordinator {
                 }
                 self.persist(&retryable)?;
                 *self.inner.state.write().await = retryable;
+            } else {
+                let coordinator = self.inner.state.read().await.clone();
+                self.commit_terminal_receipt(
+                    coordinator,
+                    states_before,
+                    receipt.clone(),
+                    fingerprint,
+                    Some(scoped_key),
+                    first,
+                    second,
+                )
+                .await?;
             }
             return Err(TopologyControlError::ApplyFailed {
                 message: detail,

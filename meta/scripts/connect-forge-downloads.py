@@ -118,9 +118,12 @@ def stage(work, bundle, binaries, identity):
             "LICENSE-APACHE", "LICENSE-MIT", "THIRD_PARTY_NOTICES.md", "requirements-standalone.txt")
     for name in ("README.md", "launch.py", "meta-forge"):
         copy(LAUNCHER / name, bundle / name, executable=name == "meta-forge")
-    for asset in (FORGE / "web/dist").rglob("*"):
-        if not asset.is_dir() and asset.suffix != ".map":
-            copy(asset, bundle / asset.relative_to(FORGE))
+    # Only ship the entry points overwritten by web/build.mjs and its
+    # freshly recreated font folder. Ignore stale output in reused checkouts.
+    dist = FORGE / "web/dist"
+    assets = [dist / name for name in ("index.html", "app.js", "app.css", "assets/meerkat-transparent.png")]
+    for asset in [*assets, *sorted((dist / "fonts").glob("*.woff2"))]:
+        copy(asset, bundle / asset.relative_to(FORGE))
     dependencies(work, bundle, identity["version"])
     files = {}
     executables = {"meta-forge", *(f"bin/{name}" for name in binaries)}

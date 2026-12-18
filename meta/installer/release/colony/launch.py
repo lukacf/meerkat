@@ -205,11 +205,19 @@ def run(args):
     bootstrap.configure_selected_guide_runtime(guide)
 
     # Import the server only after selecting its runtime, credentials and state.
-    from launchkit import server
+    from launchkit import owned_worker, server
+    owned_worker.select_worker_import_roots(root)
     from meerkat_meta import Meta
     if not callable(Meta.builder) or not server.forge_release() or server.STUDIO_ROOT != home:
         raise ValueError("The bundled Forge server was unable to initialize.")
     if args.prepare_only:
+        # The sample trial, implementation and deployment run in fresh
+        # interpreters. Check their complete imports without starting work.
+        probe = ("from launchkit import rehearsal_worker, implementation_worker, deployment_worker; "
+                 "from meerkat_meta import Meta")
+        subprocess.run(owned_worker.worker_command("-c", probe), cwd=home, check=True,
+                       env=child_environment(os.environ, inherit_provider=False), timeout=45)
+        verify_bundle(root)
         print(f"Prepared Core/Meta {version} from {commit}. No team started.")
         for label, name in (("GATEWAY", "rpc_gateway"), ("COLONY", "meerkat-colony"), ("CONNECT", "meerkat-connect")):
             print(f"{label}={shlex.quote(str(programs[name].path))}")

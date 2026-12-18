@@ -12,12 +12,11 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
-import sys
 import uuid
 
 from .blueprint import Blueprint
 from .deployment_deadlines import WORKER_STOP_TIMEOUT, PROCESS_FORCE_REAP_TIMEOUT
-from .owned_worker import spawn_owned_worker, stop_owned_worker
+from .owned_worker import spawn_owned_worker, stop_owned_worker, worker_command
 from .protected_worker import is_protected_worker, selected_worker
 from .architect import ArchitectUnavailable
 from .compiler import resolved_blueprint
@@ -938,8 +937,8 @@ class RehearsalService:
                     runtime_digest = capture_worker_runtime(directory)
                     log = resources.enter_context((directory / "worker.log").open("w"))
                     os.chmod(directory / "worker.log", 0o600)
-                    process, cancelled = await spawn_owned_worker(sys.executable, "-m",
-                        "launchkit.rehearsal_worker", str(directory), "--owned-stdin",
+                    process, cancelled = await spawn_owned_worker(
+                        *worker_command("-m", "launchkit.rehearsal_worker"), str(directory), "--owned-stdin",
                         "--agent-runtime-sha256", runtime_digest, cwd=source,
                         env=worker_environment(directory, spec), stdin=asyncio.subprocess.PIPE,
                         stdout=log, stderr=log)

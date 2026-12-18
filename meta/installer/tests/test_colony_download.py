@@ -253,3 +253,31 @@ def test_prepare_refuses_mismatched_release_or_bad_research_before_creating_stat
     monkeypatch.setattr(launcher, "private_home", lambda *args: pytest.fail("unexpected state creation"))
     with pytest.raises(ValueError, match=message):
         launcher.run(launcher.arguments(flags))
+
+
+@pytest.mark.parametrize("option", ["-m", "-c"])
+def test_download_workers_resolve_only_bundled_dependencies_and_keep_tree_clean(tmp_path, monkeypatch, option):
+    from launchkit import owned_worker
+
+    root = tmp_path / "Forge's download"
+    libs = root / "python"
+    libs.mkdir(parents=True)
+    (libs / "worker_dependency.py").write_text("value = 42\n")
+    (tmp_path / "worker_dependency.py").write_text("raise AssertionError('caller library')\n")
+    probe = (
+        "import sys, worker_dependency; "
+        "assert sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode; "
+        "assert worker_dependency.value == 42; "
+        "assert sys.argv[1:] == ['first argument', '--owned-stdin']"
+    )
+    (root / "worker_probe.py").write_text(probe)
+    entry = "worker_probe" if option == "-m" else probe
+    monkeypatch.setattr(owned_worker, "_worker_import_roots", ())
+    args = (option, entry, "first argument", "--owned-stdin")
+    assert owned_worker.worker_command(*args) == [sys.executable, *args]
+    owned_worker.select_worker_import_roots(root)
+    with pytest.raises(RuntimeError):
+        owned_worker.select_worker_import_roots(tmp_path)
+    subprocess.run(owned_worker.worker_command(*args), cwd=tmp_path, check=True,
+                   env={"PYTHONPATH": str(tmp_path)}, timeout=15)
+    assert not list(root.rglob("__pycache__"))

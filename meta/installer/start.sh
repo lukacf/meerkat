@@ -134,7 +134,7 @@ if [ -e standalone-manifest.json ] || [ -L standalone-manifest.json ]; then
   fi
 else
   # A source build of Forge runs this checkout's Meta SDK. Check the pin
-  # before creating .venv, which the CLI uses to detect a prepared checkout.
+  # before creating .venv.
   source_sdk="$("$PYTHON_BIN" - <<'PY'
 from pathlib import Path
 import tomllib
@@ -169,6 +169,9 @@ if [ "$retained_venv" = false ]; then
     exit 1
   fi
   require_venv_python new
+fi
+if [ -z "$standalone_sdk_wheel" ]; then
+  rm -f .venv/.forge-source-ready
 fi
 echo "Preparing Forge dependencies..."
 if ! .venv/bin/python -m pip --version >/dev/null 2>&1; then
@@ -218,6 +221,7 @@ if [ -z "$standalone_sdk_wheel" ]; then
     npm --prefix web ci --silent
   fi
   npm --prefix web run build --silent
+  touch .venv/.forge-source-ready
 fi
 
 if [ "$standalone_runtime" = meta-toolkit ]; then

@@ -2508,9 +2508,9 @@ fn ci_runs_the_runtime_authority_bypass_audit_on_every_rust_change() {
     assert_eq!(
         audit.get("if").and_then(serde_json::Value::as_str),
         Some(
-            "${{ needs.changes.outputs.rust_changed == 'true' || needs.changes.outputs.governance_gates == 'true' }}"
+            "${{ matrix.part != 'drift' && (needs.changes.outputs.rust_changed == 'true' || needs.changes.outputs.governance_gates == 'true') }}"
         ),
-        "the audit runs on every Rust change and on every governance change"
+        "the audit runs once on every Rust or governance change, never in the drift-only leg"
     );
     let ci = std::fs::read_to_string(&ci_yml).expect("read ci.yml");
     assert!(

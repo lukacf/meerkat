@@ -53,7 +53,16 @@ const jobs = new Map();
   }
   if (key) jobs.set(key, block.join("\n"));
 }
-const nameOf = (key) => /^ {4}name: (.+)$/m.exec(jobs.get(key) ?? "")?.[1];
+function nameOf(key) {
+  const name = /^ {4}name: (.+)$/m.exec(jobs.get(key) ?? "")?.[1];
+  if (key !== "ratchets") return name;
+  // Evidence records pushes only. The gate consistency test evaluates the
+  // matrix and this suffix for every event and flag combination: only PRs
+  // can have two legs; a push always has one `all` leg with no suffix.
+  const suffix = "${{ matrix.part == 'contracts' && ' (contracts)' || matrix.part == 'drift' && ' (drift)' || '' }}";
+  assert.ok(name?.endsWith(suffix), "the ratchets job adds a suffix only to split legs");
+  return name.slice(0, -suffix.length);
+}
 
 // Each planned lane: the jobs that run its rows render the template's name
 // and read the planner's matrix of that lane.

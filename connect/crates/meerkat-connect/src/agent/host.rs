@@ -242,7 +242,10 @@ impl<'a> Session<'a> {
             if proposal.bundle.is_some() {
                 eprintln!("Use /prepare {} to inspect the proposed bundle.", i + 1);
             } else {
-                eprintln!("For a verified hosted read use /http {}.", i + 1);
+                eprintln!(
+                    "For a verified hosted read use /http {0} with sign-in or /public {0} without an account.",
+                    i + 1
+                );
             }
         }
         for (i, item) in self.candidates.iter().enumerate() {
@@ -391,25 +394,25 @@ impl<'a> Session<'a> {
                     .map_err(|err| format!("Connector attachment failed for {name}. Check the reviewed tool and schema before retrying. {err}"))?;
             }
             Candidate::Http(route) => {
-                if let Err(error) = self.accounts.sign_in(route.read(), terminal).await {
+                if let Some(read) = route.selected_read()
+                    && let Err(error) = self.accounts.sign_in(read, terminal).await
+                {
                     eprintln!(
                         "Sign-in stopped. No grant decision made. {:?}",
                         error.to_string()
                     );
                     return Ok(());
                 }
-                eprintln!(
-                    "Account confirmed. Connecting allows this agent to issue the exact reviewed read."
-                );
+                eprintln!("Connecting allows this agent to issue the exact reviewed read.");
                 if terminal.ask(&format!("Type connect {name}")).await? != format!("connect {name}")
                 {
                     eprintln!(
-                        "Connection cancelled. The account remains signed in. No grant decision made."
+                        "Connection cancelled. No grant decision made. Any existing sign-in remains."
                     );
                     return Ok(());
                 }
-                if self.accounts.status(route.read()).await?
-                    != meerkat::HostMcpAuthPhase::Authorized
+                if let Some(read) = route.selected_read()
+                    && self.accounts.status(read).await? != meerkat::HostMcpAuthPhase::Authorized
                 {
                     return Err("Account authorization changed before attachment".into());
                 }
@@ -456,11 +459,11 @@ impl<'a> Session<'a> {
             };
             match (words.clone().next(), number(), words.nth(2)) {
                 (Some("/quit"), _, _) => return Ok(()),
-                (Some(command @ ("/http" | "/prepare")), Some(index), None) => {
-                    let result = if command == "/http" {
-                        self.add_http(index, terminal).await
-                    } else {
-                        self.prepare(index, terminal).await
+                (Some(command @ ("/http" | "/public" | "/prepare")), Some(index), None) => {
+                    let result = match command {
+                        "/public" => self.add_http(index, remote::Mode::Public, terminal).await,
+                        "/http" => self.add_http(index, remote::Mode::Account, terminal).await,
+                        _ => self.prepare(index, terminal).await,
                     };
                     match result {
                         Ok(prepare::AfterAcceptance::Wait) => (),
@@ -499,7 +502,7 @@ impl<'a> Session<'a> {
                     self.save_library();
                 }
                 (Some(word), _, _) if word.starts_with('/') => eprintln!(
-                    "Type a task. /list shows suggestions and candidates. /http N prepares a hosted read from a suggestion. /account N checks an HTTP candidate. /logout N signs out and ends this session. /prepare N drafts a selection from a bundle lead. /install N stages a reviewed suggestion. /review opens the first matching request. /review N selects a specific candidate. /quit ends the session."
+                    "Type a task. /list shows suggestions and candidates. /public N inspects an account-free service for a suggested read. /http N prepares a read with sign-in. /account N checks an HTTP candidate. /logout N signs out and ends this session. /prepare N drafts a selection from a bundle lead. /install N stages a reviewed suggestion. /review opens the first matching request. /review N selects a specific candidate. /quit ends the session."
                 ),
                 (None, _, _) => continue,
                 _ => self.turn(line, terminal).await?,
@@ -510,13 +513,56 @@ impl<'a> Session<'a> {
     async fn turn(&mut self, line: String, terminal: &Terminal) -> Result<()> {
         self.agent
             .set_runtime_execution_kind(Some(RuntimeExecutionKind::ContentTurn));
+        let start = self.agent.session().messages().len();
         let reply = tokio::select! {
             biased;
             _=terminal.interrupted()=>return Err("Terminal interrupted".into()),
             response=self.agent.run(line.into())=>response.map_err(|error| turn_failure(&error))?,
         };
+        // Report only the tool and outcome from paired Core messages. Keep
+        // inputs, service data and diagnostics out of the operator receipt.
+        if let Some(messages) = self.agent.session().messages().get(start..) {
+            self.report_results(messages);
+        }
         eprintln!("Agent reply   {:?}", reply.text);
         self.list()
+    }
+
+    fn report_results(&self, messages: &[meerkat_core::Message]) {
+        use meerkat_core::Message;
+        let mut calls = std::collections::BTreeMap::new();
+        for message in messages {
+            match message {
+                Message::BlockAssistant(assistant) => {
+                    for call in assistant.tool_calls() {
+                        calls.insert(call.id, call.name);
+                    }
+                }
+                Message::ToolResults { results, .. } => {
+                    for result in results {
+                        if let Some(name) = calls.remove(result.tool_use_id.as_str())
+                            && self
+                                .candidates
+                                .iter()
+                                .any(|entry| entry.offer().tool == name)
+                        {
+                            let status = if result.is_error {
+                                "failed"
+                            } else if !result.settlement_failures.is_empty() {
+                                "unsettled"
+                            } else {
+                                "returned"
+                            };
+                            eprintln!(
+                                "Connector {name:?} {status} {} content blocks.",
+                                result.content.len()
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     async fn close(&self) -> Result<()> {

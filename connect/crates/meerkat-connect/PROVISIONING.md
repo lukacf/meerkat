@@ -179,6 +179,26 @@ self-contained Node MCPB with public arguments and no account. It refuses
 governed attachment. Governed realms must use their native installation and
 attachment controls. Stock realm hosts may need to reopen after installation.
 
+## Discover and attach a public read
+
+The [live public read](examples/connect_agent/README.md#use-an-actual-public-service)
+exercises one continuous session from research through the first call.
+For your own standalone host, use `HttpRoutes::build` as below. Given
+an independently verified public endpoint and operation, call
+`http::PublicInspection::inspect`. Display the provider description, tool
+audience and input schema for review. Once you confirm the read-only
+scope, call `reviewed_read` with a unique published name, resource,
+purpose, public description and fixed arguments. This checks the arguments
+and pins the definition in the offer. Register it before publication.
+
+After a matching request and operator approval, execute the Core grant
+and call `routes.attach` between turns. The dedicated router permits OAuth
+lookups only for explicitly selected accounts. Public reads have no
+account. They cannot be opened through the account descriptor or passed
+to an account-based team host. If attachment is unconfirmed, stop and
+shut down the router before allowing another turn. A server can change
+behavior without changing its tool definition. Verify the service itself.
+
 ## Give the same agent an account-backed read
 
 Enable `agent-host` to combine local installations and HTTP reads in one

@@ -72,14 +72,23 @@ impl Candidate {
                 }
             }
             Self::Http(route) => {
-                let scope = route.read().request();
+                let scope = route.request();
+                if let Some(account) = route.account() {
+                    eprintln!("Account {account:?} on {:?}", route.url());
+                } else {
+                    eprintln!(
+                        "No account on {:?}. Inspected tool definition SHA-256 {}",
+                        route.url(),
+                        route
+                            .definition_digest()
+                            .ok_or("Missing public definition")?
+                    );
+                }
                 eprintln!(
-                    "Account {:?} on {:?}\nRead only {} for {} with exactly {:?}",
-                    route.account(),
-                    route.url(),
+                    "Read only {} for {} with exactly {:?}",
                     scope.access.resource,
                     scope.purpose,
-                    route.read().public_arguments().as_map()
+                    route.public_arguments().as_map()
                 );
             }
         }

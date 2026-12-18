@@ -1,6 +1,8 @@
 //! Dedicated call context for one standalone agent with local bundles and
 //! reviewed HTTP reads. The router and its policy are created together.
 
+mod selected;
+
 use super::{
     http::HttpOffer,
     live::{self, AttachError, LiveSession},
@@ -56,7 +58,7 @@ impl HttpRoutes {
     /// Never replace another host's existing call policy or share this session.
     pub async fn build(
         root: &Path,
-        build: AgentBuildConfig,
+        mut build: AgentBuildConfig,
         config: &Config,
     ) -> Result<(DynAgent, Self), &'static str> {
         let RuntimeBuildMode::SessionOwned(bindings) = &build.runtime_build_mode else {
@@ -64,7 +66,6 @@ impl HttpRoutes {
         };
         if !build.mcp_servers.is_empty()
             || !config.tools.mcp_servers.is_empty()
-            || build.mcp_auth_resolver.is_none()
             || !build
                 .grant_gated_tools
                 .as_ref()
@@ -73,6 +74,11 @@ impl HttpRoutes {
             return Err("Expected a fresh agent with an OAuth resolver and gated MCP servers");
         }
         let id = bindings.session_id().clone();
+        let resolver = build
+            .mcp_auth_resolver
+            .take()
+            .ok_or("Expected a standalone OAuth resolver")?;
+        build.mcp_auth_resolver = Some(Arc::new(selected::SelectedOnly(resolver)));
         let policy = Arc::new(Policy::default());
         let custody = Arc::new(Router::default());
         let agent = AgentFactory::new(root)
@@ -116,9 +122,10 @@ impl HttpRoutes {
                 .is_some_and(|registered| Arc::ptr_eq(&registered, route))
     }
 
-    /// The operator must have signed in to the reviewed account and authorized
-    /// this connection independently. As for [live::attach], serialize with
-    /// turns and stop on an uncertain result.
+    /// The operator authorizes connection independently. For a selected
+    /// account, confirm sign-in first. Public reads connect without sign-in
+    /// and must match the inspected definition. As for [live::attach],
+    /// serialize with turns and stop on an uncertain result.
     pub async fn attach(
         &self,
         session: LiveSession<'_, impl Fn() -> Option<meerkat_core::ToolCatalogView>>,

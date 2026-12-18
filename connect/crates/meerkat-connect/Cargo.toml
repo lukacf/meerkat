@@ -43,7 +43,7 @@ agent-cli = [
     "agent-host", "dep:clap", "dep:meerkat-models", "dep:meerkat-store",
     "dep:nix", "meerkat-runtime/sqlite-store",
 ]
-remote-mcpb = ["local-live", "connector-research", "dep:reqwest", "dep:tempfile", "dep:sha2"]
+remote-mcpb = ["dep:jsonschema", "local-live", "connector-research", "dep:reqwest", "dep:tempfile", "dep:sha2"]
 local-live = ["local-mcpb", "dep:meerkat-runtime", "dep:tokio"]
 connector-research = ["mcp-host", "dep:meerkat-llm-core", "dep:url"]
 local-mcpb = ["mcp-host", "toolkit-package/local-artifacts", "dep:cap-std", "dep:thiserror"]
@@ -92,6 +92,7 @@ setup = [
 ]
 
 [dependencies]
+jsonschema = { workspace = true, optional = true }
 cap-std = { version = "4.0.3", optional = true }
 url = { workspace = true, optional = true }
 toolkit-store = { path = "../toolkit-store", optional = true }

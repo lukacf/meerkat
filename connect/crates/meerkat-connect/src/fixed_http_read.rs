@@ -1,4 +1,4 @@
-//! Connect a reviewed, account-bound HTTP operation with exact public arguments.
+//! Connect a reviewed HTTP operation with exact public arguments.
 //!
 //! Use this only for a dedicated server whose operator has verified the
 //! operation is read-only and the server and fixed arguments together
@@ -105,12 +105,48 @@ impl FixedHttpRead {
         purpose: Id,
         duration: Duration,
     ) -> Result<Self, RegistrationError> {
+        let McpTransportConfig::Http(http) = &server.transport else {
+            return Err(RegistrationError::InvalidScope);
+        };
+        if http.oauth_account.is_none() || server.account.is_some() {
+            return Err(RegistrationError::InvalidScope);
+        }
+        Self::checked(server, access, purpose, duration)
+    }
+
+    /// Only the standalone host's inspected public route uses this constructor.
+    /// Do not infer a public read from a missing OAuth account.
+    #[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn public(
+        server: McpServerConfig,
+        access: ServiceAccess,
+        purpose: Id,
+        duration: Duration,
+    ) -> Result<Self, RegistrationError> {
+        let McpTransportConfig::Http(http) = &server.transport else {
+            return Err(RegistrationError::InvalidScope);
+        };
+        if server.account != Some(meerkat_core::McpAccountDeclaration::NoAccount)
+            || http.oauth_account.is_some()
+            || http.oauth_account_selection.is_some()
+        {
+            return Err(RegistrationError::InvalidScope);
+        }
+        Self::checked(server, access, purpose, duration)
+    }
+
+    fn checked(
+        server: McpServerConfig,
+        access: ServiceAccess,
+        purpose: Id,
+        duration: Duration,
+    ) -> Result<Self, RegistrationError> {
         let invalid = || RegistrationError::InvalidScope;
         server.validate_access().map_err(|_| invalid())?;
         let McpTransportConfig::Http(http) = &server.transport else {
             return Err(invalid());
         };
-        if http.oauth_account.is_none() || !http.headers.is_empty() || server.connector.is_some() {
+        if !http.headers.is_empty() || server.connector.is_some() {
             return Err(invalid());
         }
         let identity = McpServerIdentity::from_config(&server).map_err(|_| invalid())?;

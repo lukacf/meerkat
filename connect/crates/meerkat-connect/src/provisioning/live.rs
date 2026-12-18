@@ -279,12 +279,17 @@ pub(super) async fn attach_reviewed(
     if !published.next().is_some_and(|entry| {
         entry.currently_callable()
             && entry.tool.name.as_str() == offer.tool
-            && match schema {
-                Some(schema) => toolkit_package::canonical_json(&entry.tool.input_schema)
-                    .is_ok_and(|bytes| toolkit_package::ContentDigest::of_bytes(&bytes) == *schema),
-                None => {
-                    router.tool_mutation_class(&offer.tool)
-                        == meerkat_core::ToolMutationClass::ReadOnly
+            && schema.is_none_or(|digest| {
+                toolkit_package::canonical_json(&entry.tool.input_schema)
+                    .is_ok_and(|bytes| toolkit_package::ContentDigest::of_bytes(&bytes) == *digest)
+            })
+            && match source {
+                Source::Bundle(_, _) => true,
+                #[cfg(feature = "agent-host")]
+                Source::Http(route) => {
+                    route.matches_definition(&entry.tool)
+                        && router.tool_mutation_class(&offer.tool)
+                            == meerkat_core::ToolMutationClass::ReadOnly
                 }
             }
     }) || published.next().is_some()

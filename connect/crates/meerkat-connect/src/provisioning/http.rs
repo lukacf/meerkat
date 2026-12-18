@@ -1,4 +1,4 @@
-//! Offer an independently reviewed, account-bound HTTP read to one agent.
+//! Offer an independently reviewed HTTP read to one agent.
 //! The host reviews the service, its account, resource and effect. Core owns
 //! sign-in, session grants and transport. A catalog entry grants no access.
 
@@ -11,17 +11,17 @@ use meerkat_core::{
     McpServerConfig,
     mcp_config::{McpServerAccess, McpTransportConfig},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{sync::Arc, time::Duration};
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Descriptor {
     server: Id,
     operation: Id,
     tool: String,
     url: String,
-    account: String,
+    account: Option<String>,
     resource: Id,
     purpose: Id,
     public_arguments: PublicReadArguments,
@@ -32,6 +32,12 @@ struct Descriptor {
 pub enum HttpOfferError {
     #[error("Expected a reviewed HTTP read of at most 64 KiB matching the host's SHA-256")]
     Pin,
+    #[error("Could not enumerate the reviewed public server and close the inspection connection")]
+    Inspection,
+    #[error("Expected one matching public operation and a bounded input schema")]
+    Operation,
+    #[error("Fixed arguments do not match the inspected input schema")]
+    Arguments,
     #[error("Expected a strict HTTP read object with one operation and explicit public arguments")]
     Document,
     #[error(
@@ -66,6 +72,7 @@ fn endpoint(value: &str) -> Result<(), HttpOfferError> {
 pub struct HttpOffer {
     offer: Connector,
     read: Arc<FixedHttpRead>,
+    definition: Option<ContentDigest>,
 }
 
 impl HttpOffer {
@@ -87,6 +94,17 @@ impl HttpOffer {
         }
         let input: Descriptor =
             serde_json::from_value(object).map_err(|_| HttpOfferError::Document)?;
+        if input.account.is_none() {
+            return Err(HttpOfferError::Read);
+        }
+        Self::from_descriptor(input, expected.clone(), None)
+    }
+
+    fn from_descriptor(
+        input: Descriptor,
+        manifest: ContentDigest,
+        definition: Option<ContentDigest>,
+    ) -> Result<Self, HttpOfferError> {
         endpoint(&input.url)?;
         if input.description.trim().is_empty() {
             return Err(HttpOfferError::Read);
@@ -94,7 +112,7 @@ impl HttpOffer {
         let arguments =
             serde_json::to_string(&input.public_arguments).map_err(|_| HttpOfferError::Document)?;
         let offer = Connector {
-            manifest: expected.clone(),
+            manifest,
             server: input.server,
             operation: input.operation,
             tool: input.tool,
@@ -115,12 +133,20 @@ impl HttpOffer {
         let McpTransportConfig::Http(http) = &mut server.transport else {
             return Err(HttpOfferError::Read);
         };
-        http.oauth_account = Some(input.account);
+        http.oauth_account = input.account;
+        let reviewed = match (&definition, &http.oauth_account) {
+            (Some(_), None) => {
+                server.account = Some(meerkat_core::McpAccountDeclaration::NoAccount);
+                FixedHttpRead::public
+            }
+            (None, Some(_)) => FixedHttpRead::reviewed,
+            _ => return Err(HttpOfferError::Read),
+        };
         server.access = Some(McpServerAccess::allowing([offer.operation.as_str()]));
         server
             .tool_names
             .insert(offer.operation.to_string(), offer.tool.clone());
-        let read = FixedHttpRead::reviewed(
+        let read = reviewed(
             server,
             ServiceAccess {
                 operation: offer.operation.clone(),
@@ -134,6 +160,7 @@ impl HttpOffer {
         Ok(Self {
             offer,
             read: Arc::new(read),
+            definition,
         })
     }
 
@@ -141,21 +168,47 @@ impl HttpOffer {
         &self.offer
     }
 
-    pub fn read(&self) -> &Arc<FixedHttpRead> {
+    pub(super) fn read(&self) -> &FixedHttpRead {
         &self.read
+    }
+
+    /// Account-free routes are usable only through the dedicated router.
+    pub fn selected_read(&self) -> Option<&FixedHttpRead> {
+        self.account().map(|_| self.read.as_ref())
+    }
+
+    pub fn request(&self) -> crate::embedded::McpRead {
+        self.read.request()
+    }
+
+    pub fn public_arguments(&self) -> &PublicReadArguments {
+        self.read.public_arguments()
     }
 
     pub fn url(&self) -> &str {
         self.read.identity().server_url()
     }
 
-    pub fn account(&self) -> &str {
-        self.read
-            .identity()
-            .expected_account()
-            .expect("reviewed HTTP reads select a known subject")
+    pub fn account(&self) -> Option<&str> {
+        self.read.identity().expected_account()
+    }
+
+    /// Public reads must still have this definition when attached.
+    pub(super) fn matches_definition(&self, tool: &meerkat_core::ToolDef) -> bool {
+        self.definition.as_ref().is_none_or(|expected| {
+            public::definition_digest(tool)
+                .as_ref()
+                .is_ok_and(|digest| digest == expected)
+        })
+    }
+
+    pub fn definition_digest(&self) -> Option<&ContentDigest> {
+        self.definition.as_ref()
     }
 }
+
+mod public;
+pub use public::PublicInspection;
 
 #[cfg(test)]
 mod tests {
@@ -183,7 +236,7 @@ mod tests {
         let offer = route.offer();
         let request = route.read().request();
         assert_eq!(route.url(), "https://service.example.org/mcp");
-        assert_eq!(route.account(), "private-subject");
+        assert_eq!(route.account(), Some("private-subject"));
         assert_eq!(request.target(), offer.target());
         assert_eq!(request.duration, Duration::from_secs(600));
         assert_eq!(offer.duration_ms, 600_000);
@@ -201,7 +254,7 @@ mod tests {
         );
         assert!(offer.description.contains(r#"{"channel":"launch"}"#));
         for public in [offer.reason(), serde_json::to_string(offer).unwrap()] {
-            assert!(!public.contains(route.url()) && !public.contains(route.account()));
+            assert!(!public.contains(route.url()) && !public.contains(route.account().unwrap()));
         }
         for (key, replacement) in [
             ("url", json!("https://other.example.org/mcp")),

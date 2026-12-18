@@ -6,7 +6,7 @@ use super::{
 };
 use meerkat_connect::{
     fixed_http_read::PublicReadArguments,
-    provisioning::{ContentDigest, Id},
+    provisioning::{ContentDigest, Id, http::PublicInspection},
 };
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -46,10 +46,21 @@ async fn selectors(terminal: &Terminal) -> Result<PublicReadArguments> {
     Ok(serde_json::from_value(Value::Object(fields))?)
 }
 
+pub(super) enum Mode {
+    Account,
+    Public,
+}
+
+enum Service {
+    Account { url: String, subject: String },
+    Public(Box<PublicInspection>),
+}
+
 impl Session<'_> {
     pub(super) async fn add_http(
         &mut self,
         index: usize,
+        mode: Mode,
         terminal: &Terminal,
     ) -> Result<AfterAcceptance> {
         let proposals = self.inbox.proposals()?;
@@ -69,28 +80,73 @@ impl Session<'_> {
             "Check the provider, endpoint, operation and read-only effect independently. Never enter credentials. The model receives the server name, operation, description and arguments."
         );
         let server = Id::new(terminal.ask("Server name").await?)?;
+        if self
+            .candidates
+            .iter()
+            .any(|entry| entry.offer().server == server)
+        {
+            return Err("Choose an unused server name".into());
+        }
         let operation = Id::new(terminal.ask("Verified read operation").await?)?;
         if operation.as_str() != proposal.operation {
             return Err("The requested operation differs from the verified read".into());
         }
-        let url = terminal.ask("Verified HTTP MCP endpoint").await?;
-        let account = terminal.ask("Expected account subject").await?;
+        let service = match mode {
+            Mode::Account => Service::Account {
+                url: terminal.ask("Verified HTTP MCP endpoint").await?,
+                subject: terminal.ask("Expected account subject").await?,
+            },
+            Mode::Public => {
+                let url = terminal.ask("Verified public HTTPS MCP endpoint").await?;
+                eprintln!(
+                    "Inspect {url:?} for {operation}. This sends an MCP handshake and lists tools without an account."
+                );
+                if terminal.ask(&format!("Type inspect {server}")).await?
+                    != format!("inspect {server}")
+                {
+                    return Err("Cancelled".into());
+                }
+                let inspection =
+                    PublicInspection::inspect(server.clone(), url, operation.clone()).await?;
+                eprintln!(
+                    "Untrusted provider description   {:?} for {:?}",
+                    inspection.provider_description(),
+                    inspection.audience()
+                );
+                eprintln!(
+                    "Untrusted input schema for {operation}   {:?}",
+                    inspection.input_schema().to_string()
+                );
+                eprintln!(
+                    "Confirm the operation is read-only and the fixed arguments define its entire scope."
+                );
+                Service::Public(Box::new(inspection))
+            }
+        };
         let resource = Id::new(terminal.ask("Resource ID").await?)?;
         let purpose = Id::new(terminal.ask("Purpose ID").await?)?;
         let description = terminal.ask("Public read description").await?;
         let arguments = selectors(terminal).await?;
         let tool = prepare::published_name(&server, operation.as_str());
-        let bytes = toolkit_package::canonical_json(&json!({
-            "server":server,"operation":operation,"tool":tool,"url":url,"account":account,
-            "resource":resource,"purpose":purpose,"description":description,
-            "public_arguments":arguments
-        }))?;
-        let pin = ContentDigest::of_bytes(&bytes);
-        let candidate = Candidate::Http(Arc::new(HttpOffer::reviewed(&bytes, &pin)?));
+        let route = match service {
+            Service::Public(inspection) => {
+                inspection.reviewed_read(tool, resource, purpose, description, arguments)?
+            }
+            Service::Account { url, subject } => {
+                let bytes = toolkit_package::canonical_json(&json!({
+                    "server":server,"operation":operation,"tool":tool,"url":url,"account":subject,
+                    "resource":resource,"purpose":purpose,"description":description,
+                    "public_arguments":arguments
+                }))?;
+                HttpOffer::reviewed(&bytes, &ContentDigest::of_bytes(&bytes))?
+            }
+        };
+        let candidate = Candidate::Http(Arc::new(route));
         let next = offers(&self.candidates, Some(&candidate))?;
         candidate.describe()?;
         eprintln!(
-            "Review SHA-256 {pin}. Accepting publishes this candidate to the agent. It does not sign in, connect or approve access."
+            "Review SHA-256 {}. Accepting publishes the offer only. A separate grant is required.",
+            candidate.offer().manifest
         );
         let action = prepare::acceptance(terminal, &server).await?;
         self.publish(candidate, next)?;
@@ -113,9 +169,13 @@ impl Session<'_> {
             eprintln!("Select an HTTP candidate from /list.");
             return Ok(false);
         };
+        let Some(read) = route.selected_read() else {
+            eprintln!("This public read uses no account.");
+            return Ok(false);
+        };
         let name = &route.offer().server;
         if !logout {
-            match self.accounts.status(route.read()).await {
+            match self.accounts.status(read).await {
                 Ok(phase) => eprintln!(
                     "{name} account status   {phase:?}. Access requires a separate grant."
                 ),
@@ -130,7 +190,7 @@ impl Session<'_> {
             eprintln!("Sign-out cancelled.");
             return Ok(false);
         }
-        self.accounts.logout(route.read()).await?;
+        self.accounts.logout(read).await?;
         eprintln!("Signed out locally. Closing session.");
         Ok(true)
     }

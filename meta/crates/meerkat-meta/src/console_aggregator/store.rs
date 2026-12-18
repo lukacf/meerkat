@@ -200,6 +200,13 @@ impl BoundDefaultMob {
         (!is_default).then_some(mob_id)
     }
 
+    fn normalize_frame(&self, mut frame: NewConsoleFrame) -> NewConsoleFrame {
+        if self.stored(frame.mob_id.as_ref()).is_none() {
+            frame.mob_id = None;
+        }
+        frame
+    }
+
     /// The mob a removal of one mob's frames names, as the store keeps it.
     /// The default mob's frames are the host's own and are never removed: a
     /// blank id is refused, and so is the id of the default mob the store
@@ -291,6 +298,25 @@ fn timeline_page_sql(
     sql
 }
 
+/// Start at the last cursor examined. The fixed offset is always
+/// measured from there, including when the previous window was empty.
+const SEND_PAGE_FLOOR: &str = "SELECT cursor_seq FROM console_frames
+     WHERE {mob} = ?1 AND cursor_seq < ?2
+     ORDER BY cursor_seq DESC LIMIT 1 OFFSET ?3";
+
+/// Include unknown states for repair. Limit the work by both the
+/// cursor range and the count of decoded inputs.
+const SEND_RECOVERY_PAGE: &str = "SELECT cursor_seq, id, dedupe_key, timestamp_ms, runtime_key, identity,
+                    conversation_id, session_id, kind, status, frame_version, updated_at_ms, payload_json,
+                    source_kind, source_cursor, source_event_id, interaction_id,
+                    parent_frame_id, caused_by_frame_id, turn_id, run_id, COALESCE(member_provenance_json,
+                    (SELECT payload_json FROM console_member_provenance WHERE id = member_provenance_id)), member_provenance_id, update_marker_shares_provenance, {mob}
+             FROM console_frames
+             WHERE {mob} = ?1 AND cursor_seq >= ?2 AND cursor_seq < ?3
+               AND kind = 'user_input' AND source_kind = 'send'
+               AND status NOT IN ('delivered', 'delivery_failed', 'completed')
+             ORDER BY cursor_seq DESC LIMIT ?4";
+
 /// The frames of one member (`?1` its identity, `?2` its mob) at or below a
 /// cursor (`?3`), counted: the member's index answers it without reading a
 /// frame (`idx_console_frames_mob_identity_cursor` on a log with the mob
@@ -328,6 +354,15 @@ fn latest_activity_sql() -> String {
            AND kind NOT GLOB '{MEMORY_EVENT_KIND_PREFIX}*'
          ORDER BY cursor_seq DESC LIMIT 1"
     )
+}
+
+/// The updated input and, on transactional logs, the exact timeline
+/// marker recorded beside it. A host that implements the older scoped
+/// transition API leaves the marker to the aggregator.
+#[derive(Debug)]
+pub struct ConsoleSendCommit {
+    pub frame: ConsoleFrame,
+    pub marker: Option<ConsoleFrame>,
 }
 
 /// Storage retains complete frames, including private member provenance, across
@@ -416,11 +451,29 @@ pub trait ConsoleLogStore: Send + Sync {
         self.transition_send_frame(frame_id, transition, note).await
     }
 
-    /// Whether this store implements [`Self::transition_send_frame`] and
-    /// [`Self::take_send_frame_hold`]: a governed Console send moves through
-    /// both, so a Console whose store answers `false` refuses every governed
-    /// send before anything is reserved. By default `false`; a store that
-    /// implements both answers `true`, and a wrapper forwards all three.
+    /// Apply one send command. Built-in stores commit the versioned input,
+    /// any required failure evidence and the timeline marker together.
+    /// A custom log can adopt this method to close the separate append
+    /// window of the legacy API. Its marker must describe this revision.
+    async fn commit_send_change(
+        &self,
+        mob_id: Option<&meerkat_mob::MobId>,
+        frame_id: &str,
+        transition: SendTransition,
+        note: Option<(&'static str, serde_json::Value)>,
+    ) -> ConsoleLogResult<Option<ConsoleSendCommit>> {
+        Ok(self
+            .transition_send_frame_of_mob(mob_id, frame_id, transition, note)
+            .await?
+            .map(|frame| ConsoleSendCommit {
+                frame,
+                marker: None,
+            }))
+    }
+
+    /// Whether this store supports conditional send transitions and
+    /// holds. A Console over a store that lacks these operations refuses
+    /// a new send before reserving anything.
     fn supports_send_transitions(&self) -> bool {
         false
     }
@@ -614,6 +667,27 @@ pub trait ConsoleLogStore: Send + Sync {
             return Err(refusal);
         }
         self.unsettled_send_frames(window, limit).await
+    }
+
+    /// Continue a reconciliation pass backwards from an exclusive sequence.
+    /// Each page reads at most one frame window and returns the next
+    /// ceiling when older input remains. Stores predating this capability
+    /// can only supply their original first page.
+    async fn send_recovery_page(
+        &self,
+        mob: Option<&meerkat_mob::MobId>,
+        before: Option<u64>,
+        window: usize,
+        limit: usize,
+    ) -> ConsoleLogResult<(Vec<ConsoleFrame>, Option<u64>)> {
+        if before.is_some() {
+            return Ok((Vec::new(), None));
+        }
+        let mut frames = self
+            .unsettled_send_frames_of_mob(mob, window, limit)
+            .await?;
+        frames.reverse();
+        Ok((frames, None))
     }
 
     /// The newest activity time of each named identity, in milliseconds since
@@ -880,6 +954,9 @@ struct InMemoryState {
     next_seq: u64,
     prefix_revision: uuid::Uuid,
     frames: BTreeMap<u64, ConsoleFrame>,
+    // Per-mob work index. Appending ordinary transcript frames and
+    // evicting those rows cost nothing here.
+    unfinished: HashMap<String, BTreeSet<u64>>,
     dedupe_to_seq: HashMap<String, u64>,
     id_to_seq: HashMap<String, u64>,
     identity_to_seqs: HashMap<String, BTreeSet<u64>>,
@@ -888,6 +965,15 @@ struct InMemoryState {
 }
 
 impl InMemoryState {
+    fn finish_send(&mut self, mob: &str, seq: u64) {
+        if let Some(index) = self.unfinished.get_mut(mob) {
+            index.remove(&seq);
+            if index.is_empty() {
+                self.unfinished.remove(mob);
+            }
+        }
+    }
+
     /// The frame `frame_id` of the mob this store keeps as `mob` (none for
     /// the default mob), to change: a frame of another mob under the id is
     /// not found.
@@ -906,6 +992,7 @@ impl InMemoryConsoleLogStore {
                 next_seq: 1,
                 prefix_revision: uuid::Uuid::new_v4(),
                 frames: BTreeMap::new(),
+                unfinished: HashMap::new(),
                 dedupe_to_seq: HashMap::new(),
                 id_to_seq: HashMap::new(),
                 identity_to_seqs: HashMap::new(),
@@ -1093,26 +1180,40 @@ impl InMemoryConsoleLogStore {
     }
 }
 
-#[async_trait::async_trait]
-impl ConsoleLogStore for InMemoryConsoleLogStore {
-    fn send_dedupe_durability(&self) -> ConsoleSendDedupeDurability {
-        ConsoleSendDedupeDurability::ProcessLifetime
+/// Both stores assign a cursor to the complete input. SQLite normalizes
+/// provenance on disk, but the returned frame retains the full witness.
+fn inserted_frame(frame: NewConsoleFrame, id: String, seq: u64) -> ConsoleFrame {
+    ConsoleFrame {
+        id,
+        cursor: ConsoleCursor::from_seq(seq),
+        dedupe_key: frame.dedupe_key,
+        timestamp_ms: frame.timestamp_ms,
+        runtime_key: frame.runtime_key,
+        identity: frame.identity,
+        mob_id: frame.mob_id,
+        conversation_id: frame.conversation_id,
+        session_id: frame.session_id,
+        kind: frame.kind,
+        status: frame.status,
+        frame_version: 1,
+        updated_at_ms: None,
+        payload: frame.payload,
+        source: frame.source,
+        source_event_id: frame.source_event_id,
+        interaction_id: frame.interaction_id,
+        turn_id: frame.turn_id,
+        run_id: frame.run_id,
+        parent_frame_id: frame.parent_frame_id,
+        caused_by_frame_id: frame.caused_by_frame_id,
     }
+}
 
-    fn supports_send_transitions(&self) -> bool {
-        true
-    }
-
-    fn bind_default_mob(&self, default_mob: &DefaultMob) -> ConsoleLogResult<()> {
-        self.default_mob.bind(default_mob)
-    }
-
-    async fn append_if_absent(&self, frame: NewConsoleFrame) -> ConsoleLogResult<AppendOutcome> {
-        refuse_a_blank_frame_mob(&frame)?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| boxed_error("console log lock poisoned"))?;
+impl InMemoryConsoleLogStore {
+    fn insert_frame(
+        &self,
+        state: &mut InMemoryState,
+        frame: NewConsoleFrame,
+    ) -> ConsoleLogResult<AppendOutcome> {
         if let Some(seq) = state.dedupe_to_seq.get(&frame.dedupe_key).copied()
             && let Some(existing) = state.frames.get(&seq)
         {
@@ -1133,8 +1234,10 @@ impl ConsoleLogStore for InMemoryConsoleLogStore {
             });
         }
 
+        let mut frame = self.default_mob.normalize_frame(frame);
         let id = frame
             .id
+            .take()
             .unwrap_or_else(|| stable_frame_id(&frame.dedupe_key));
         // A frame id is one frame's in the whole log too: an append under
         // an id a stored frame holds is refused, and takes no cursor.
@@ -1143,31 +1246,7 @@ impl ConsoleLogStore for InMemoryConsoleLogStore {
         }
         let seq = state.next_seq;
         state.next_seq = state.next_seq.saturating_add(1);
-        let frame = ConsoleFrame {
-            id: id.clone(),
-            cursor: ConsoleCursor::from_seq(seq),
-            dedupe_key: frame.dedupe_key,
-            timestamp_ms: frame.timestamp_ms,
-            runtime_key: frame.runtime_key,
-            identity: frame.identity,
-            mob_id: frame
-                .mob_id
-                .filter(|mob_id| self.default_mob.stored(Some(mob_id)).is_some()),
-            conversation_id: frame.conversation_id,
-            session_id: frame.session_id,
-            kind: frame.kind,
-            status: frame.status,
-            frame_version: 1,
-            updated_at_ms: None,
-            payload: frame.payload,
-            source: frame.source,
-            source_event_id: frame.source_event_id,
-            interaction_id: frame.interaction_id,
-            turn_id: frame.turn_id,
-            run_id: frame.run_id,
-            parent_frame_id: frame.parent_frame_id,
-            caused_by_frame_id: frame.caused_by_frame_id,
-        };
+        let frame = inserted_frame(frame, id.clone(), seq);
         state.dedupe_to_seq.insert(frame.dedupe_key.clone(), seq);
         state.id_to_seq.insert(id, seq);
         state
@@ -1182,11 +1261,43 @@ impl ConsoleLogStore for InMemoryConsoleLogStore {
                 .or_default()
                 .insert(seq);
         }
+        if is_unsettled_send_frame(&frame) {
+            let mob = mob_column(frame.mob_id.as_ref().map(meerkat_mob::MobId::as_str));
+            state
+                .unfinished
+                .entry(mob.to_owned())
+                .or_default()
+                .insert(seq);
+        }
         state.frames.insert(seq, frame.clone());
         Ok(AppendOutcome {
             disposition: AppendDisposition::Inserted,
             frame,
         })
+    }
+}
+
+#[async_trait::async_trait]
+impl ConsoleLogStore for InMemoryConsoleLogStore {
+    fn send_dedupe_durability(&self) -> ConsoleSendDedupeDurability {
+        ConsoleSendDedupeDurability::ProcessLifetime
+    }
+
+    fn supports_send_transitions(&self) -> bool {
+        true
+    }
+
+    fn bind_default_mob(&self, default_mob: &DefaultMob) -> ConsoleLogResult<()> {
+        self.default_mob.bind(default_mob)
+    }
+
+    async fn append_if_absent(&self, frame: NewConsoleFrame) -> ConsoleLogResult<AppendOutcome> {
+        refuse_a_blank_frame_mob(&frame)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| boxed_error("console log lock poisoned"))?;
+        self.insert_frame(&mut state, frame)
     }
 
     async fn update_frame_status(
@@ -1212,6 +1323,9 @@ impl ConsoleLogStore for InMemoryConsoleLogStore {
         let Some(frame) = state.frame_of_mob_mut(mob, frame_id) else {
             return Ok(None);
         };
+        if is_send_input(frame) {
+            return Ok(None);
+        }
         frame.status = status;
         frame.frame_version = frame.frame_version.saturating_add(1);
         frame.updated_at_ms = Some(current_time_ms());
@@ -1235,24 +1349,45 @@ impl ConsoleLogStore for InMemoryConsoleLogStore {
         transition: SendTransition,
         note: Option<(&'static str, serde_json::Value)>,
     ) -> ConsoleLogResult<Option<ConsoleFrame>> {
+        Ok(self
+            .commit_send_change(mob_id, frame_id, transition, note)
+            .await?
+            .map(|change| change.frame))
+    }
+
+    async fn commit_send_change(
+        &self,
+        mob_id: Option<&meerkat_mob::MobId>,
+        frame_id: &str,
+        transition: SendTransition,
+        note: Option<(&'static str, serde_json::Value)>,
+    ) -> ConsoleLogResult<Option<ConsoleSendCommit>> {
         let mob = self.default_mob.stored(mob_id);
         let mut state = self
             .state
             .lock()
             .map_err(|_| boxed_error("console log lock poisoned"))?;
-        let Some(frame) = state.frame_of_mob_mut(mob, frame_id) else {
+        let Some(frame) = state.frame_of_mob_mut(mob, frame_id).cloned() else {
             return Ok(None);
         };
-        let Some(status) = send_frame_transition(frame.status, transition) else {
+        let Some((frame, marker)) = transition.prepare_change(frame, note)? else {
             return Ok(None);
         };
-        if let Some((field, value)) = note {
-            set_payload_field(&mut frame.payload, field, Some(value))?;
+        // Work on a private copy. Creating the marker is the last
+        // fallible operation, and the same lock protects both rows.
+        let seq = cursor_seq(&frame.cursor)?;
+        let inserted = self.insert_frame(&mut state, marker)?;
+        if inserted.disposition != AppendDisposition::Inserted {
+            return Err(boxed_error("a marker already owns this send revision"));
         }
-        frame.status = status;
-        frame.frame_version = frame.frame_version.saturating_add(1);
-        frame.updated_at_ms = Some(current_time_ms());
-        Ok(Some(frame.clone()))
+        if !is_unsettled_send_frame(&frame) {
+            state.finish_send(mob_column(mob), seq);
+        }
+        state.frames.insert(seq, frame.clone());
+        Ok(Some(ConsoleSendCommit {
+            frame,
+            marker: Some(inserted.frame),
+        }))
     }
 
     async fn take_send_frame_hold(&self, frame_id: &str) -> ConsoleLogResult<Option<ConsoleFrame>> {
@@ -1264,21 +1399,8 @@ impl ConsoleLogStore for InMemoryConsoleLogStore {
         mob_id: Option<&meerkat_mob::MobId>,
         frame_id: &str,
     ) -> ConsoleLogResult<Option<ConsoleFrame>> {
-        let mob = self.default_mob.stored(mob_id);
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| boxed_error("console log lock poisoned"))?;
-        let Some(frame) = state.frame_of_mob_mut(mob, frame_id) else {
-            return Ok(None);
-        };
-        if frame.payload.get("delivery_hold").is_none() {
-            return Ok(None);
-        }
-        set_payload_field(&mut frame.payload, "delivery_hold", None)?;
-        frame.frame_version = frame.frame_version.saturating_add(1);
-        frame.updated_at_ms = Some(current_time_ms());
-        Ok(Some(frame.clone()))
+        self.transition_send_frame_of_mob(mob_id, frame_id, SendTransition::TakeHold, None)
+            .await
     }
 
     async fn query_frames(
@@ -1398,6 +1520,35 @@ impl ConsoleLogStore for InMemoryConsoleLogStore {
             .take(limit)
             .cloned()
             .collect())
+    }
+
+    async fn send_recovery_page(
+        &self,
+        mob_id: Option<&meerkat_mob::MobId>,
+        before: Option<u64>,
+        window: usize,
+        limit: usize,
+    ) -> ConsoleLogResult<(Vec<ConsoleFrame>, Option<u64>)> {
+        if window == 0 || limit == 0 {
+            return Ok((Vec::new(), None));
+        }
+        let mob = self.default_mob.stored(mob_id);
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| boxed_error("console log lock poisoned"))?;
+        let Some(index) = state.unfinished.get(mob_column(mob)) else {
+            return Ok((Vec::new(), None));
+        };
+        let mut remaining = index.range(..before.unwrap_or(u64::MAX)).rev();
+        let page: Vec<_> = remaining
+            .by_ref()
+            .take(window.min(limit))
+            .filter_map(|seq| state.frames.get(seq))
+            .cloned()
+            .collect();
+        let next = remaining.next().and_then(|_| page.last()?.cursor.seq());
+        Ok((page, next))
     }
 
     async fn latest_activity_times(
@@ -1705,6 +1856,12 @@ fn remove_in_memory_frame(state: &mut InMemoryState, seq: u64) {
     let Some(frame) = state.frames.remove(&seq) else {
         return;
     };
+    if is_unsettled_send_frame(&frame) {
+        state.finish_send(
+            mob_column(frame.mob_id.as_ref().map(meerkat_mob::MobId::as_str)),
+            seq,
+        );
+    }
     state.dedupe_to_seq.remove(&frame.dedupe_key);
     state.id_to_seq.remove(&frame.id);
     if let Some(seqs) = state.identity_to_seqs.get_mut(&frame.identity) {
@@ -2873,6 +3030,170 @@ impl SqliteConsoleLogStore {
     }
 }
 
+/// The send row, its settlement evidence and its projection have one
+/// commit point. A marker conflict rolls back the conditional write.
+fn commit_sql_send(
+    connection: &mut Connection,
+    mob: &str,
+    frame_id: &str,
+    transition: SendTransition,
+    note: Option<(&'static str, serde_json::Value)>,
+) -> ConsoleLogResult<Option<ConsoleSendCommit>> {
+    let tx = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(into_boxed)?;
+    let Some(frame) = select_frame_by_id(&tx, mob, frame_id)? else {
+        return Ok(None);
+    };
+    let status = frame.status.as_str();
+    let revision = frame.frame_version;
+    let Some((updated, marker)) = transition.prepare_change(frame, note)? else {
+        return Ok(None);
+    };
+    let next_json = serde_json::to_string(&updated.payload).map_err(into_boxed)?;
+    let changed = with_member_sql(
+        &tx,
+        "UPDATE console_frames
+            SET status = ?1, payload_json = ?2, frame_version = frame_version + 1, updated_at_ms = ?3
+          WHERE id = ?4 AND status = ?5 AND frame_version = ?6 AND +{mob} = ?7",
+        |sql| {
+            tx.execute(
+                sql,
+                params![
+                    updated.status.as_str(),
+                    next_json,
+                    updated.updated_at_ms,
+                    frame_id,
+                    status,
+                    revision,
+                    mob
+                ],
+            )
+        },
+    )
+    .map_err(into_boxed)?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    let marker = insert_sql_frame(&tx, marker)?;
+    tx.commit().map_err(into_boxed)?;
+    Ok(Some(ConsoleSendCommit {
+        frame: updated,
+        marker: Some(marker),
+    }))
+}
+
+/// Insert one frame whose mob is already in stored form. This also
+/// handles a send marker in the input's existing write transaction.
+fn insert_sql_frame(
+    tx: &rusqlite::Transaction<'_>,
+    mut frame: NewConsoleFrame,
+) -> ConsoleLogResult<ConsoleFrame> {
+    let id = frame
+        .id
+        .take()
+        .unwrap_or_else(|| stable_frame_id(&frame.dedupe_key));
+    let mut payload = std::borrow::Cow::Borrowed(&frame.payload);
+    let mut update_marker_shares_provenance = false;
+    // Update markers share the outer witness. Hydrate the complete nested
+    // frame on read, keeping the public store contract unchanged.
+    if frame.kind == "frame_updated"
+        && frame.source.member_provenance.is_some()
+        && let Some(source) = payload
+            .to_mut()
+            .get_mut("frame")
+            .and_then(|value| value.get_mut("source"))
+        && source.get("member_provenance")
+            == frame
+                .source
+                .member_provenance
+                .as_ref()
+                .and_then(|provenance| serde_json::to_value(provenance).ok())
+                .as_ref()
+        && let Some(source) = source.as_object_mut()
+    {
+        source.remove("member_provenance");
+        update_marker_shares_provenance = true;
+    }
+    let payload_json = serde_json::to_string(&payload).map_err(into_boxed)?;
+    let member_provenance_json = frame
+        .source
+        .member_provenance
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(into_boxed)?;
+    // A named mob requires v4. Omitting the column stores the default
+    // mob in either schema, including if a concurrent writer just moved
+    // the log. No schema check is needed inside the write transaction.
+    let frame_mob = mob_column(frame.mob_id.as_ref().map(meerkat_mob::MobId::as_str));
+    let (mob_name, mob_value) = if frame.mob_id.is_some() {
+        (", mob_id", ", ?21")
+    } else {
+        ("", " WHERE ?21 = ''")
+    };
+    let member_provenance_id = if let Some(provenance) = member_provenance_json {
+        tx.execute(
+            "INSERT OR IGNORE INTO console_member_provenance(payload_json) VALUES (?1)",
+            params![provenance],
+        )
+        .map_err(into_boxed)?;
+        Some(
+            tx.query_row(
+                "SELECT id FROM console_member_provenance WHERE payload_json = ?1",
+                params![provenance],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(into_boxed)?,
+        )
+    } else {
+        None
+    };
+    let inserted = tx.execute(
+            &format!(
+                "INSERT INTO console_frames (
+                id, dedupe_key, timestamp_ms, runtime_key, identity,
+                conversation_id, session_id, kind, status, frame_version, updated_at_ms, payload_json,
+                source_kind, source_cursor, source_event_id, interaction_id,
+                parent_frame_id, caused_by_frame_id, turn_id, run_id, member_provenance_id, update_marker_shares_provenance{mob_name}
+            ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, NULL, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20{mob_value}"
+            ),
+            params![
+                id,
+                frame.dedupe_key,
+                frame.timestamp_ms as i64,
+                frame.runtime_key,
+                frame.identity,
+                frame.conversation_id,
+                frame.session_id,
+                frame.kind,
+                frame.status.as_str(),
+                payload_json,
+                frame.source.kind.as_str(),
+                frame.source.source_cursor,
+                frame.source_event_id,
+                frame.interaction_id,
+                frame.parent_frame_id,
+                frame.caused_by_frame_id,
+                frame.turn_id,
+                frame.run_id,
+                member_provenance_id,
+                update_marker_shares_provenance,
+                frame_mob,
+            ],
+        )
+        .map_err(into_boxed)?;
+    if inserted != 1 {
+        return Err(boxed_error(
+            "a console log without the mob column stores frames of the default mob only",
+        ));
+    }
+    // cursor_seq is the INTEGER PRIMARY KEY. Nothing can interleave
+    // another insert on this connection before we take its row ID.
+    let seq = u64::try_from(tx.last_insert_rowid()).map_err(into_boxed)?;
+    Ok(inserted_frame(frame, id, seq))
+}
+
 #[async_trait::async_trait]
 impl ConsoleLogStore for SqliteConsoleLogStore {
     fn send_dedupe_durability(&self) -> ConsoleSendDedupeDurability {
@@ -2910,116 +3231,17 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
             });
         }
 
-        let id = frame
-            .id
-            .clone()
-            .unwrap_or_else(|| stable_frame_id(&frame.dedupe_key));
-        let mut payload = frame.payload.clone();
-        let mut update_marker_shares_provenance = false;
-        // Update markers share the outer witness. Hydrate the complete nested
-        // frame on read, keeping the public store contract unchanged.
-        if frame.kind == "frame_updated"
-            && frame.source.member_provenance.is_some()
-            && let Some(source) = payload
-                .get_mut("frame")
-                .and_then(|value| value.get_mut("source"))
-            && source.get("member_provenance")
-                == frame
-                    .source
-                    .member_provenance
-                    .as_ref()
-                    .and_then(|provenance| serde_json::to_value(provenance).ok())
-                    .as_ref()
-            && let Some(source) = source.as_object_mut()
-        {
-            source.remove("member_provenance");
-            update_marker_shares_provenance = true;
-        }
-        let payload_json = serde_json::to_string(&payload).map_err(into_boxed)?;
-        let member_provenance_json = frame
-            .source
-            .member_provenance
-            .as_ref()
-            .map(serde_json::to_string)
-            .transpose()
-            .map_err(into_boxed)?;
         // A frame of a member of another mob needs the mob column: the
         // first one moves the log to schema version 4. Until then the log
         // stores frames of the default mob only, in the schema it had. A
         // frame under the default mob's id is a frame of the default mob.
-        let frame_mob = mob_column(self.default_mob.stored(frame.mob_id.as_ref()));
-        if !frame_mob.is_empty() {
+        let frame = self.default_mob.normalize_frame(frame);
+        if frame.mob_id.is_some() {
             ensure_mob_keyed(&mut conn)?;
         }
-        // The statement without the column stores only a frame of the
-        // default mob, and such a frame is stored the same on a log another
-        // connection moves before the statement runs: the column's default
-        // is the empty mob.
-        let (mob_name, mob_value) = if mob_keyed(&conn) {
-            (", mob_id", ", ?21")
-        } else {
-            ("", " WHERE ?21 = ''")
-        };
         let tx = conn.transaction().map_err(into_boxed)?;
-        let member_provenance_id = if let Some(provenance) = member_provenance_json {
-            tx.execute(
-                "INSERT OR IGNORE INTO console_member_provenance(payload_json) VALUES (?1)",
-                params![provenance],
-            )
-            .map_err(into_boxed)?;
-            Some(
-                tx.query_row(
-                    "SELECT id FROM console_member_provenance WHERE payload_json = ?1",
-                    params![provenance],
-                    |row| row.get::<_, i64>(0),
-                )
-                .map_err(into_boxed)?,
-            )
-        } else {
-            None
-        };
-        let inserted = tx.execute(
-            &format!(
-                "INSERT INTO console_frames (
-                id, dedupe_key, timestamp_ms, runtime_key, identity,
-                conversation_id, session_id, kind, status, frame_version, updated_at_ms, payload_json,
-                source_kind, source_cursor, source_event_id, interaction_id,
-                parent_frame_id, caused_by_frame_id, turn_id, run_id, member_provenance_id, update_marker_shares_provenance{mob_name}
-            ) SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, NULL, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20{mob_value}"
-            ),
-            params![
-                id,
-                frame.dedupe_key,
-                frame.timestamp_ms as i64,
-                frame.runtime_key,
-                frame.identity,
-                frame.conversation_id,
-                frame.session_id,
-                frame.kind,
-                frame.status.as_str(),
-                payload_json,
-                frame.source.kind.as_str(),
-                frame.source.source_cursor,
-                frame.source_event_id,
-                frame.interaction_id,
-                frame.parent_frame_id,
-                frame.caused_by_frame_id,
-                frame.turn_id,
-                frame.run_id,
-                member_provenance_id,
-                update_marker_shares_provenance,
-                frame_mob,
-            ],
-        )
-        .map_err(into_boxed)?;
-        if inserted != 1 {
-            return Err(boxed_error(
-                "a console log without the mob column stores frames of the default mob only",
-            ));
-        }
+        let inserted = insert_sql_frame(&tx, frame)?;
         tx.commit().map_err(into_boxed)?;
-        let inserted = select_frame_by_dedupe(&conn, frame_mob, &frame.dedupe_key)?
-            .ok_or_else(|| boxed_error("inserted console frame was not readable"))?;
         Ok(AppendOutcome {
             disposition: AppendDisposition::Inserted,
             frame: inserted,
@@ -3048,17 +3270,15 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
             .lock()
             .map_err(|_| boxed_error("console log lock poisoned"))?;
         refuse_a_later_version(&conn)?;
-        with_member_sql(
+        let changed = with_member_sql(
             &conn,
-            "UPDATE console_frames SET status = ?1, frame_version = frame_version + 1, updated_at_ms = ?2 WHERE id = ?3 AND +{mob} = ?4",
-            |sql| {
-                conn.execute(
-                    sql,
-                    params![status.as_str(), current_time_ms() as i64, frame_id, mob],
-                )
-            },
-        )
-        .map_err(into_boxed)?;
+            "UPDATE console_frames SET status = ?1, frame_version = frame_version + 1, updated_at_ms = ?2
+             WHERE id = ?3 AND +{mob} = ?4 AND NOT (kind = 'user_input' AND source_kind = 'send')",
+            |sql| conn.execute(sql,params![status.as_str(),current_time_ms() as i64,frame_id,mob]),
+        ).map_err(into_boxed)?;
+        if changed == 0 {
+            return Ok(None);
+        }
         select_frame_by_id(&conn, mob, frame_id)
     }
 
@@ -3079,62 +3299,33 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
         transition: SendTransition,
         note: Option<(&'static str, serde_json::Value)>,
     ) -> ConsoleLogResult<Option<ConsoleFrame>> {
-        let mob = mob_column(self.default_mob.stored(mob_id));
-        let _fence = self.operation_fence()?;
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| boxed_error("console log lock poisoned"))?;
-        refuse_a_later_version(&conn)?;
-        let Some((payload_json, status)) = with_member_sql(
-            &conn,
-            "SELECT payload_json, status FROM console_frames WHERE id = ?1 AND +{mob} = ?2",
-            |sql| {
-                conn.query_row(sql, params![frame_id, mob], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .optional()
-            },
-        )
-        .map_err(into_boxed)?
-        else {
-            return Ok(None);
-        };
-        let Some(next) = send_frame_transition(ConsoleFrameStatus::from_str(&status), transition)
-        else {
-            return Ok(None);
-        };
-        let mut payload: serde_json::Value =
-            serde_json::from_str(&payload_json).map_err(into_boxed)?;
-        if let Some((field, value)) = note {
-            set_payload_field(&mut payload, field, Some(value))?;
-        }
-        let next_json = serde_json::to_string(&payload).map_err(into_boxed)?;
-        // A compare-and-set on the state read above: a writer on another
-        // connection that moved the send first leaves nothing to apply.
-        let changed = with_member_sql(
-            &conn,
-            "UPDATE console_frames SET status = ?1, payload_json = ?2, frame_version = frame_version + 1, updated_at_ms = ?3 WHERE id = ?4 AND status = ?5 AND payload_json = ?6 AND +{mob} = ?7",
-            |sql| {
-                conn.execute(
-                    sql,
-                    params![
-                        next.as_str(),
-                        next_json,
-                        current_time_ms() as i64,
-                        frame_id,
-                        status,
-                        payload_json,
-                        mob
-                    ],
-                )
-            },
-        )
-        .map_err(into_boxed)?;
-        if changed == 0 {
-            return Ok(None);
-        }
-        select_frame_by_id(&conn, mob, frame_id)
+        Ok(self
+            .commit_send_change(mob_id, frame_id, transition, note)
+            .await?
+            .map(|change| change.frame))
+    }
+
+    async fn commit_send_change(
+        &self,
+        mob_id: Option<&meerkat_mob::MobId>,
+        frame_id: &str,
+        transition: SendTransition,
+        note: Option<(&'static str, serde_json::Value)>,
+    ) -> ConsoleLogResult<Option<ConsoleSendCommit>> {
+        let mob = mob_column(self.default_mob.stored(mob_id)).to_owned();
+        let frame_id = frame_id.to_owned();
+        let connection = Arc::clone(&self.conn);
+        let db_path = self.db_path.clone();
+        on_a_blocking_thread(move |caller| {
+            let _fence = Self::fence_of(&db_path)?;
+            let mut connection = connection
+                .lock()
+                .map_err(|_| boxed_error("console log lock poisoned"))?;
+            caller.still_waits()?;
+            refuse_a_later_version(&connection)?;
+            commit_sql_send(&mut connection, &mob, &frame_id, transition, note)
+        })
+        .await
     }
 
     async fn take_send_frame_hold(&self, frame_id: &str) -> ConsoleLogResult<Option<ConsoleFrame>> {
@@ -3146,56 +3337,8 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
         mob_id: Option<&meerkat_mob::MobId>,
         frame_id: &str,
     ) -> ConsoleLogResult<Option<ConsoleFrame>> {
-        let mob = mob_column(self.default_mob.stored(mob_id));
-        let _fence = self.operation_fence()?;
-        let conn = self
-            .conn
-            .lock()
-            .map_err(|_| boxed_error("console log lock poisoned"))?;
-        refuse_a_later_version(&conn)?;
-        let Some(held_json) = with_member_sql(
-            &conn,
-            "SELECT payload_json FROM console_frames WHERE id = ?1 AND +{mob} = ?2",
-            |sql| {
-                conn.query_row(sql, params![frame_id, mob], |row| row.get::<_, String>(0))
-                    .optional()
-            },
-        )
-        .map_err(into_boxed)?
-        else {
-            return Ok(None);
-        };
-        let mut payload: serde_json::Value =
-            serde_json::from_str(&held_json).map_err(into_boxed)?;
-        if payload.get("delivery_hold").is_none() {
-            return Ok(None);
-        }
-        set_payload_field(&mut payload, "delivery_hold", None)?;
-        let taken_json = serde_json::to_string(&payload).map_err(into_boxed)?;
-        // The compare-and-set: the row changes only while it still holds the
-        // payload read above, its hold included. A writer on another
-        // connection that took or changed it first leaves nothing to take.
-        let changed = with_member_sql(
-            &conn,
-            "UPDATE console_frames SET payload_json = ?1, frame_version = frame_version + 1, updated_at_ms = ?2 WHERE id = ?3 AND payload_json = ?4 AND +{mob} = ?5",
-            |sql| {
-                conn.execute(
-                    sql,
-                    params![
-                        taken_json,
-                        current_time_ms() as i64,
-                        frame_id,
-                        held_json,
-                        mob
-                    ],
-                )
-            },
-        )
-        .map_err(into_boxed)?;
-        if changed == 0 {
-            return Ok(None);
-        }
-        select_frame_by_id(&conn, mob, frame_id)
+        self.transition_send_frame_of_mob(mob_id, frame_id, SendTransition::TakeHold, None)
+            .await
     }
 
     async fn query_frames(
@@ -3348,12 +3491,61 @@ impl ConsoleLogStore for SqliteConsoleLogStore {
              WHERE cursor_seq >= COALESCE((SELECT cursor_seq FROM console_frames WHERE {mob} = ?3
                                            ORDER BY cursor_seq DESC LIMIT 1 OFFSET ?1), 0)
                AND kind = 'user_input' AND source_kind = 'send'
-               AND status IN ('accepted', 'dispatching', 'submitted', 'redacted')
+               AND status NOT IN ('delivered', 'delivery_failed', 'completed')
                AND {mob} = ?3
              ORDER BY cursor_seq ASC LIMIT ?2",
             params![window_offset, limit, mob],
         )?;
         Ok(frames.into_iter().filter(is_unsettled_send_frame).collect())
+    }
+
+    async fn send_recovery_page(
+        &self,
+        mob_id: Option<&meerkat_mob::MobId>,
+        before: Option<u64>,
+        window: usize,
+        limit: usize,
+    ) -> ConsoleLogResult<(Vec<ConsoleFrame>, Option<u64>)> {
+        if window == 0 || limit == 0 {
+            return Ok((Vec::new(), None));
+        }
+        // Version 3 uses the primary cursor and version 4 the existing
+        // (mob_id,cursor_seq) index. Send rows are permanent under the
+        // retention contract. Do not change a released schema in place.
+        let mob = mob_column(self.default_mob.stored(mob_id)).to_owned();
+        let ceiling = before
+            .and_then(|v| i64::try_from(v).ok())
+            .unwrap_or(i64::MAX);
+        let offset = i64::try_from(window - 1).unwrap_or(i64::MAX);
+        let sql_limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let conn = Arc::clone(&self.conn);
+        let db_path = self.db_path.clone();
+        on_a_blocking_thread(move |caller| {
+            let _fence = Self::fence_of(&db_path)?;
+            let conn = conn
+                .lock()
+                .map_err(|_| boxed_error("console log lock poisoned"))?;
+            caller.still_waits()?;
+            refuse_a_later_version(&conn)?;
+            let floor: Option<u64> = with_member_sql(&conn, SEND_PAGE_FLOOR, |sql| {
+                conn.prepare_cached(sql)?
+                    .query_row(params![mob, ceiling, offset], |row| row.get(0))
+                    .optional()
+            })
+            .map_err(into_boxed)?;
+            let frames = query_sql_frames(
+                &conn,
+                SEND_RECOVERY_PAGE,
+                params![mob, floor.unwrap_or(0), ceiling, sql_limit],
+            )?;
+            let before = if frames.len() >= limit {
+                frames.last().and_then(|frame| frame.cursor.seq())
+            } else {
+                floor
+            };
+            Ok((frames, before))
+        })
+        .await
     }
 
     async fn latest_activity_times(
@@ -3734,7 +3926,9 @@ fn query_sql_frames<P: rusqlite::Params + Clone>(
     params: P,
 ) -> ConsoleLogResult<Vec<ConsoleFrame>> {
     with_member_sql(conn, sql, |sql| {
-        let mut statement = conn.prepare(sql)?;
+        // The cache key is the rendered SQL, so a mob-keyed page cannot
+        // reuse the old schema's statement. Keep the per-read schema check.
+        let mut statement = conn.prepare_cached(sql)?;
         statement.query_map(params.clone(), row_to_frame)?.collect()
     })
     .map_err(into_boxed)
@@ -3943,16 +4137,20 @@ fn cursor_seq_i64(cursor: &ConsoleCursor) -> ConsoleLogResult<i64> {
     i64::try_from(seq).map_err(|_| boxed_error(format!("console cursor out of range: {cursor}")))
 }
 
-/// A `user_input` frame of a console send whose delivery has not settled.
+fn is_send_input(frame: &ConsoleFrame) -> bool {
+    frame.kind == "user_input" && frame.source.kind == ConsoleFrameSourceKind::Send
+}
+
+/// Unrecognized input is visible to reconciliation, and cannot advance.
 fn is_unsettled_send_frame(frame: &ConsoleFrame) -> bool {
-    frame.kind == "user_input"
-        && frame.source.kind == ConsoleFrameSourceKind::Send
+    is_send_input(frame)
         && matches!(
             frame.status,
             ConsoleFrameStatus::Accepted
                 | ConsoleFrameStatus::Dispatching
                 | ConsoleFrameStatus::Submitted
                 | ConsoleFrameStatus::Redacted
+                | ConsoleFrameStatus::Unrecognized
         )
 }
 
@@ -3980,17 +4178,146 @@ fn to_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// The status a send frame moves to under `transition` from the status it
-/// records, as the send machine answers; `None` when the machine refuses
-/// it from that state, or the frame is no send's.
+impl SendTransition {
+    /// Plan a change against this exact, stored input and produce the timeline
+    /// marker for its next revision. No I/O. A refused command, stale revision,
+    /// non-send or unfamiliar status returns `None`.
+    ///
+    /// A custom [`ConsoleLogStore::commit_send_change`] should read the
+    /// requested mob's frame, call this method, then compare its previous ID,
+    /// mob, status and version and store **both** results in one transaction.
+    /// Only publish or dispatch after that transaction commits. A host
+    /// wrapping a stock store can simply forward the whole operation.
+    pub fn prepare_change(
+        self,
+        mut frame: ConsoleFrame,
+        note: Option<(&'static str, serde_json::Value)>,
+    ) -> ConsoleLogResult<Option<(ConsoleFrame, NewConsoleFrame)>> {
+        if !is_send_input(&frame) {
+            return Ok(None);
+        }
+        let Some(status) = send_frame_transition(
+            frame.status,
+            frame.frame_version,
+            self,
+            &mut frame.payload,
+            note,
+        )?
+        else {
+            return Ok(None);
+        };
+        frame.status = status;
+        // The owner rejects revisions at or beyond the storage limit.
+        frame.frame_version += 1;
+        frame.updated_at_ms = Some(current_time_ms());
+        let marker = super::frame_update_marker(&frame);
+        Ok(Some((frame, marker)))
+    }
+}
+
+/// Store exactly the revision and payload the generated owner authorized.
+/// Failure evidence is part of the same row change. A projected failure
+/// message may still need repair after an interrupted append.
 fn send_frame_transition(
     status: ConsoleFrameStatus,
+    revision: u64,
     transition: SendTransition,
-) -> Option<ConsoleFrameStatus> {
-    let (next, _effects) = SendState::from_send_frame_status(status)?
-        .apply(transition)
-        .ok()?;
-    next.frame_status()
+    payload: &mut serde_json::Value,
+    note: Option<(&'static str, serde_json::Value)>,
+) -> ConsoleLogResult<Option<ConsoleFrameStatus>> {
+    use super::send_machine::SendPlan;
+    let Some(state) = SendState::from_send_frame_status(status) else {
+        return Ok(None);
+    };
+    let Ok((next, plan)) = state.plan(revision, transition) else {
+        return Ok(None);
+    };
+    match plan {
+        SendPlan::RecordAndDispatch => match note {
+            None => {}
+            Some(("attempt", attempt)) if attempt.is_u64() => {
+                set_payload_field(payload, "attempt", Some(attempt))?;
+            }
+            _ => return Err(boxed_error("invalid dispatch evidence")),
+        },
+        SendPlan::RecordBinding => {
+            let Some((super::send_recovery::BOUND_SESSION_FIELD, bound)) = note else {
+                return Err(boxed_error(
+                    "a submitted send must record its bound session",
+                ));
+            };
+            if bound
+                .as_str()
+                .is_none_or(|id| meerkat_core::SessionId::parse(id).is_err())
+            {
+                return Err(boxed_error("invalid bound session for a submitted send"));
+            }
+            set_payload_field(
+                payload,
+                super::send_recovery::BOUND_SESSION_FIELD,
+                Some(bound),
+            )?;
+        }
+        SendPlan::RecordHold => {
+            let Some(("delivery_hold", hold)) = note else {
+                return Err(boxed_error("a held send must record its hold"));
+            };
+            if !hold.is_object() {
+                return Err(boxed_error("invalid delivery hold"));
+            }
+            set_payload_field(payload, "delivery_hold", Some(hold))?;
+        }
+        SendPlan::RecordUnresolved => {
+            let Some(("delivery_unresolved", evidence)) = note else {
+                return Err(boxed_error("an unresolved submission needs evidence"));
+            };
+            if evidence.get("reason").and_then(serde_json::Value::as_str)
+                != Some("admission_unresolved")
+                || evidence
+                    .get("retryable")
+                    .and_then(serde_json::Value::as_bool)
+                    != Some(false)
+            {
+                return Err(boxed_error("invalid unresolved submission evidence"));
+            }
+            set_payload_field(payload, "delivery_unresolved", Some(evidence))?;
+        }
+        SendPlan::RecordAndEmit | SendPlan::TakeHold | SendPlan::ResumeDispatch
+            if note.is_some() =>
+        {
+            return Err(boxed_error("unexpected send evidence"));
+        }
+        SendPlan::RecordAndEmit => {}
+        SendPlan::ResumeDispatch => {
+            if payload.get("delivery_hold").is_none()
+                && payload
+                    .get(super::GOVERNED_SEND_FIELD)
+                    .and_then(serde_json::Value::as_bool)
+                    != Some(true)
+            {
+                return Ok(None);
+            }
+            set_payload_field(payload, "delivery_hold", None)?;
+        }
+        SendPlan::RecordFailure => {
+            let evidence = match note {
+                Some(("delivery_failure", value)) if value.is_object() => value,
+                None => serde_json::json!({"reason":"dispatch_refused"}),
+                _ => return Err(boxed_error("invalid send failure evidence")),
+            };
+            set_payload_field(payload, "delivery_failure", Some(evidence))?;
+        }
+        SendPlan::TakeHold => {
+            if payload.get("delivery_hold").is_none() {
+                return Ok(None);
+            }
+            set_payload_field(payload, "delivery_hold", None)?;
+        }
+        SendPlan::AppendAndEmit | SendPlan::DispatchAgain | SendPlan::AwaitEvidence => {
+            return Ok(None);
+        }
+    }
+    Ok(next.frame_status())
 }
 
 /// Record (`Some`) or clear (`None`) a send frame's payload `field`.
@@ -4136,6 +4463,13 @@ mod tests {
             marker.payload["frame"]["source"]["member_provenance"],
             serde_json::json!(witness)
         );
+        assert_eq!(
+            store
+                .frame_by_dedupe_key("update")
+                .await
+                .expect("hydrate marker"),
+            Some(marker),
+        );
         for (key, source) in [
             ("absent", serde_json::json!({})),
             ("null", serde_json::json!({"member_provenance":null})),
@@ -4145,14 +4479,18 @@ mod tests {
             custom.source.member_provenance = Some(witness.clone());
             custom.payload = serde_json::json!({"frame":{"source":source}});
             let expected = custom.payload.clone();
+            let inserted = store
+                .append_if_absent(custom)
+                .await
+                .expect("custom marker")
+                .frame;
+            assert_eq!(inserted.payload, expected);
             assert_eq!(
                 store
-                    .append_if_absent(custom)
+                    .frame_by_dedupe_key(key)
                     .await
-                    .expect("custom marker")
-                    .frame
-                    .payload,
-                expected,
+                    .expect("read custom marker"),
+                Some(inserted),
                 "hydration must not invent an intentionally absent nested witness"
             );
         }
@@ -5250,6 +5588,448 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_send_and_its_marker_survive_together_or_neither_moves() {
+        use super::super::state::CheckedCommand;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("log.sqlite3");
+        let sqlite = SqliteConsoleLogStore::open(&path).expect("open");
+        let memory = InMemoryConsoleLogStore::new();
+        let stores: [&dyn ConsoleLogStore; 2] = [&sqlite, &memory];
+        let mut last = None;
+        for store in stores {
+            let before = store
+                .append_if_absent(send_frame("conflict", ConsoleFrameStatus::Accepted))
+                .await
+                .expect("input")
+                .frame;
+            let bad_key = format!("frame-update:{}:{}", before.id, before.frame_version + 1);
+            store
+                .append_if_absent(sample_frame(&bad_key, "identity:a"))
+                .await
+                .expect("occupy marker key");
+            let refuse =
+                |revision| SendTransition::checked(revision, CheckedCommand::ReportRefusal);
+            let note = || Some(("delivery_failure", json!({"reason":"test refusal"})));
+            assert!(
+                store
+                    .commit_send_change(None, &before.id, refuse(before.frame_version), note())
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                store.frame_by_dedupe_key("conflict").await.expect("read"),
+                Some(before)
+            );
+            let send = store
+                .append_if_absent(send_frame("committed", ConsoleFrameStatus::Accepted))
+                .await
+                .expect("input")
+                .frame;
+            let sent = store
+                .commit_send_change(None, &send.id, refuse(send.frame_version), note())
+                .await
+                .expect("commit")
+                .expect("changed");
+            assert_eq!(sent.frame.status, ConsoleFrameStatus::DeliveryFailed);
+            assert_eq!(
+                sent.frame.payload["delivery_failure"]["reason"],
+                "test refusal"
+            );
+            let marker = sent.marker.expect("transactional marker");
+            assert_eq!(marker.payload["frame"], json!(sent.frame));
+            assert_eq!(
+                store
+                    .frame_by_dedupe_key(&marker.dedupe_key)
+                    .await
+                    .expect("marker"),
+                Some(marker.clone())
+            );
+            let (open, _) = store
+                .send_recovery_page(None, None, 20, 20)
+                .await
+                .expect("unsettled");
+            assert_eq!(open.len(), 1);
+            assert_eq!(open[0].dedupe_key, "conflict");
+            last = Some(marker.dedupe_key);
+        }
+        drop(sqlite);
+        let log = SqliteConsoleLogStore::open(&path).expect("reopen");
+        let marker = log
+            .frame_by_dedupe_key(&last.expect("marker"))
+            .await
+            .expect("lookup")
+            .expect("retained");
+        let changed = log
+            .frame_by_dedupe_key("committed")
+            .await
+            .expect("lookup")
+            .expect("input");
+        assert_eq!(marker.payload["frame"], json!(changed));
+        assert_eq!(
+            log.frame_by_dedupe_key("conflict")
+                .await
+                .expect("lookup")
+                .expect("unchanged")
+                .status,
+            ConsoleFrameStatus::Accepted
+        );
+    }
+
+    #[tokio::test]
+    async fn a_later_status_is_readable_for_repair_and_never_success() {
+        let scratch = tempfile::tempdir().expect("scratch");
+        let path = scratch.path().join("log.sqlite3");
+        let frame = {
+            let store = SqliteConsoleLogStore::open(&path).expect("log");
+            store
+                .append_if_absent(send_frame("future", ConsoleFrameStatus::Accepted))
+                .await
+                .expect("accepted")
+                .frame
+        };
+        {
+            let db = Connection::open(&path).expect("offline fixture");
+            db.execute(
+                "UPDATE console_frames SET status='future_state' WHERE id=?1",
+                params![frame.id],
+            )
+            .expect("future status");
+        }
+        {
+            let store = SqliteConsoleLogStore::open(&path).expect("compatible schema");
+            let found = store
+                .frame_by_dedupe_key("future")
+                .await
+                .expect("read")
+                .expect("retained");
+            assert_eq!(found.status, ConsoleFrameStatus::Unrecognized);
+            let (page, _) = store
+                .send_recovery_page(None, None, 20, 10)
+                .await
+                .expect("census");
+            assert_eq!(page, [found]);
+            assert!(
+                store
+                    .transition_send_frame(&frame.id, SendTransition::ObserveAdmission, None)
+                    .await
+                    .expect("check")
+                    .is_none()
+            );
+            assert!(
+                store
+                    .update_frame_status(&frame.id, ConsoleFrameStatus::Delivered)
+                    .await
+                    .expect("no shortcut")
+                    .is_none()
+            );
+        }
+        let db = Connection::open(&path).expect("reopen");
+        let status: String = db
+            .query_row(
+                "SELECT status FROM console_frames WHERE id=?1",
+                params![frame.id],
+                |row| row.get(0),
+            )
+            .expect("intact row");
+        assert_eq!(status, "future_state");
+    }
+
+    #[tokio::test]
+    async fn resumed_dispatch_takes_the_hold_and_revision_together() {
+        use super::super::state::CheckedCommand;
+        let dir = tempfile::tempdir().expect("temp");
+        let sqlite =
+            SqliteConsoleLogStore::open(dir.path().join("replay.sqlite3")).expect("sqlite");
+        let memory = InMemoryConsoleLogStore::new();
+        let stores: [&dyn ConsoleLogStore; 2] = [&sqlite, &memory];
+        for store in stores {
+            let initial = store
+                .append_if_absent(send_frame("resume", ConsoleFrameStatus::Accepted))
+                .await
+                .unwrap()
+                .frame;
+            let id = &initial.id;
+            store
+                .transition_send_frame(id, SendTransition::StartDispatch, None)
+                .await
+                .unwrap()
+                .unwrap();
+            let held = store
+                .transition_send_frame(
+                    id,
+                    SendTransition::MarkHeld,
+                    Some(("delivery_hold", json!({"reason":"budget"}))),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let take = SendTransition::checked(
+                held.frame_version,
+                CheckedCommand::Resume {
+                    pre_submission: true,
+                },
+            );
+            let next = store
+                .transition_send_frame(id, take, None)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(next.payload.get("delivery_hold").is_none());
+            assert_eq!(next.status, ConsoleFrameStatus::Dispatching);
+            assert_eq!(next.frame_version, held.frame_version + 1);
+            assert!(
+                store
+                    .transition_send_frame(id, take, None)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stale_dispatch_cannot_settle_a_new_dispatch_after_a_hold() {
+        use super::super::state::CheckedCommand;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sqlite =
+            SqliteConsoleLogStore::open(dir.path().join("console.sqlite3")).expect("sqlite store");
+        let memory = InMemoryConsoleLogStore::new();
+        let stores: [&dyn ConsoleLogStore; 2] = [&sqlite, &memory];
+        for store in stores {
+            let input = store
+                .append_if_absent(send_frame("retry", ConsoleFrameStatus::Accepted))
+                .await
+                .expect("append")
+                .frame;
+            let id = &input.id;
+            let first = store
+                .transition_send_frame(id, SendTransition::StartDispatch, None)
+                .await
+                .expect("start")
+                .expect("started");
+            let _ = store
+                .transition_send_frame(
+                    id,
+                    SendTransition::MarkHeld,
+                    Some(("delivery_hold", json!({"retryable":true}))),
+                )
+                .await
+                .expect("hold")
+                .expect("held");
+            let taken = store
+                .take_send_frame_hold(id)
+                .await
+                .expect("take")
+                .expect("first take");
+            assert!(
+                store
+                    .take_send_frame_hold(id)
+                    .await
+                    .expect("take")
+                    .is_none()
+            );
+            let next = store
+                .transition_send_frame(
+                    id,
+                    SendTransition::checked(taken.frame_version, CheckedCommand::Start),
+                    None,
+                )
+                .await
+                .expect("retry")
+                .expect("dispatching");
+            assert_eq!(first.status, next.status);
+            assert!(
+                store
+                    .transition_send_frame(
+                        id,
+                        SendTransition::checked(first.frame_version, CheckedCommand::Delivered),
+                        None
+                    )
+                    .await
+                    .expect("stale")
+                    .is_none()
+            );
+            let failure = json!({"reason":"adapter declined","data":{"code":42}});
+            let failed = store
+                .transition_send_frame(
+                    id,
+                    SendTransition::checked(next.frame_version, CheckedCommand::Failed),
+                    Some(("delivery_failure", failure.clone())),
+                )
+                .await
+                .expect("failed")
+                .expect("written");
+            assert_eq!(failed.status, ConsoleFrameStatus::DeliveryFailed);
+            assert_eq!(failed.payload["delivery_failure"], failure);
+            // No subsequent projection append is needed to read the reason.
+            assert_eq!(
+                store.frame_by_dedupe_key("retry").await.expect("read"),
+                Some(failed)
+            );
+            assert!(
+                store
+                    .transition_send_frame(id, SendTransition::ObserveAdmission, None)
+                    .await
+                    .expect("terminal")
+                    .is_none()
+            );
+            assert!(
+                store
+                    .update_frame_status(id, ConsoleFrameStatus::Delivered)
+                    .await
+                    .expect("no direct writes")
+                    .is_none()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_send_cannot_lose_its_binding_or_rewrite_its_sender_through_an_effect() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sqlite =
+            SqliteConsoleLogStore::open(dir.path().join("console.sqlite3")).expect("sqlite");
+        let memory = InMemoryConsoleLogStore::new();
+        let stores: [&dyn ConsoleLogStore; 2] = [&sqlite, &memory];
+        for store in stores {
+            let frame = store
+                .append_if_absent(send_frame("protected", ConsoleFrameStatus::Dispatching))
+                .await
+                .expect("append")
+                .frame;
+            for (command, note) in [
+                (SendTransition::MarkSubmitted, None),
+                (
+                    SendTransition::MarkSubmitted,
+                    Some(("bound_session_id", json!("invalid"))),
+                ),
+                (
+                    SendTransition::MarkHeld,
+                    Some(("delivery_unresolved", json!({"retryable":true}))),
+                ),
+                (
+                    SendTransition::MarkDelivered,
+                    Some(("sender", json!("new"))),
+                ),
+                (
+                    SendTransition::MarkDeliveryFailed,
+                    Some(("delivery_hold", json!({}))),
+                ),
+            ] {
+                assert!(
+                    store
+                        .commit_send_change(None, &frame.id, command, note)
+                        .await
+                        .is_err()
+                );
+                assert_eq!(
+                    store
+                        .frame_by_dedupe_key("protected")
+                        .await
+                        .expect("read")
+                        .as_ref(),
+                    Some(&frame)
+                );
+            }
+            let id = meerkat_core::SessionId::new();
+            let commit = store
+                .commit_send_change(
+                    None,
+                    &frame.id,
+                    SendTransition::MarkSubmitted,
+                    Some(("bound_session_id", json!(id.to_string()))),
+                )
+                .await
+                .expect("write")
+                .expect("submitted");
+            assert_eq!(commit.frame.status, ConsoleFrameStatus::Submitted);
+            assert_eq!(commit.frame.frame_version, frame.frame_version + 1);
+            assert_eq!(commit.frame.payload["bound_session_id"], id.to_string());
+            assert!(commit.marker.is_some());
+        }
+    }
+
+    #[test]
+    fn both_recovery_queries_seek_the_page_by_cursor_on_each_released_schema() {
+        for (keyed, access) in [
+            (false, "INTEGER PRIMARY KEY"),
+            (true, "idx_console_frames_mob_cursor"),
+        ] {
+            let mut conn = Connection::open_in_memory().expect("sqlite");
+            let tx = conn.transaction().expect("transaction");
+            if keyed {
+                initialize_v4_console_schema(&tx).expect("version 4");
+            } else {
+                initialize_v3_console_schema(&tx).expect("version 3");
+            }
+            tx.commit().expect("commit");
+            let plan_of = |query: &str, arguments: &[&dyn rusqlite::ToSql]| {
+                conn.prepare(&format!(
+                    "EXPLAIN QUERY PLAN {}",
+                    render_member_sql(query, keyed)
+                ))
+                .expect("prepare")
+                .query_map(arguments, |row| row.get::<_, String>(3))
+                .expect("explain")
+                .collect::<Result<Vec<_>, _>>()
+                .expect("plan")
+            };
+            for plan in [
+                plan_of(SEND_PAGE_FLOOR, &[&"", &100_000_i64, &4095_i64]),
+                plan_of(
+                    SEND_RECOVERY_PAGE,
+                    &[&"", &95_904_i64, &100_000_i64, &256_i64],
+                ),
+            ] {
+                assert!(plan.iter().any(|line|line.contains("SEARCH console_frames") && line.contains(access)),
+                    "recovery must seek by cursor on {access}: {plan:?}");
+                assert!(
+                    !plan.iter().any(|line| line.contains("TEMP B-TREE")),
+                    "recovery must use index order: {plan:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn recovery_pages_cover_old_and_dense_send_windows_without_duplicates() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sqlite =
+            SqliteConsoleLogStore::open(dir.path().join("console.sqlite3")).expect("sqlite store");
+        let memory = InMemoryConsoleLogStore::new();
+        let stores: [&dyn ConsoleLogStore; 2] = [&sqlite, &memory];
+        for store in stores {
+            let mut expected = BTreeSet::new();
+            for n in 0..40 {
+                let key = format!("send-{n}");
+                let frame = if n < 4 || n > 19 {
+                    expected.insert(key.clone());
+                    send_frame(&key, ConsoleFrameStatus::Submitted)
+                } else {
+                    sample_frame(&key, "identity:a")
+                };
+                store.append_if_absent(frame).await.expect("append");
+            }
+            let mut before = None;
+            let mut seen = BTreeSet::new();
+            loop {
+                let (page, next) = store
+                    .send_recovery_page(None, before, 7, 3)
+                    .await
+                    .expect("scan");
+                assert!(page.len() <= 3);
+                for frame in page {
+                    assert!(seen.insert(frame.dedupe_key));
+                }
+                if next.is_none() {
+                    break;
+                }
+                assert!(before.is_none() || next < before);
+                before = next;
+            }
+            assert_eq!(seen, expected);
+        }
+    }
+    #[tokio::test]
     async fn unsettled_send_frames_are_bounded_and_exclude_settled_and_other_frames() {
         let dir = tempfile::tempdir().expect("tempdir");
         let sqlite =
@@ -5298,9 +6078,10 @@ mod tests {
                 .expect("lookup")
                 .expect("present");
             store
-                .update_frame_status(&settled.id, ConsoleFrameStatus::Delivered)
+                .transition_send_frame(&settled.id, SendTransition::ObserveAdmission, None)
                 .await
-                .expect("settle");
+                .expect("settle")
+                .expect("the owner records admission");
             assert_eq!(
                 keys(store.unsettled_send_frames(100, 100).await.expect("after")),
                 ["send-accepted", "send-dispatching", "send-redacted"]
@@ -7146,11 +7927,24 @@ mod tests {
             })
             .await
             .expect("window");
-        let whole: Vec<ConsoleFrame> = all_frames(store)
+        let mut whole: Vec<ConsoleFrame> = all_frames(store)
             .await
             .into_iter()
             .filter(|frame| frame.identity != "zed")
             .collect();
+        // The two logs run at different times. Check each generated
+        // marker against its transition before comparing the stable data.
+        for change in [&dispatching, &delivered] {
+            let updated = change.as_ref().expect("send advanced");
+            let key = format!("frame-update:{}:{}", updated.id, updated.frame_version);
+            let marker = whole
+                .iter_mut()
+                .find(|f| f.dedupe_key == key)
+                .expect("send marker");
+            assert_eq!(marker.payload["frame"], json!(updated));
+            assert_eq!(Some(marker.timestamp_ms), updated.updated_at_ms);
+            marker.timestamp_ms = 0;
+        }
         let mut answers = json!({
             "dispatching": dispatching,
             "delivered": delivered,
@@ -7254,6 +8048,40 @@ mod tests {
                 Some(if moved { 4 } else { 3 })
             );
             moved
+        }
+    }
+
+    #[tokio::test]
+    async fn cached_send_windows_stay_with_their_mob_when_another_writer_moves_the_log() {
+        for check in 0.. {
+            let log = MemberKeyedMovingLog::open().await;
+            let send = send_frame("launch-send", ConsoleFrameStatus::Submitted);
+            let stored = log.store.append_if_absent(send).await.expect("send").frame;
+            // Prime both statements on v3. A single-frame window makes
+            // the floor as sensitive to the other mob as the result set.
+            let read = || log.store.send_recovery_page(None, None, 1, 2);
+            let expected = read().await.expect("prime the cache");
+            assert_eq!(expected.1, stored.cursor.seq());
+            assert_eq!(expected.0, [stored]);
+
+            let second = meerkat_mob::MobId::from("second");
+            let mut other = send_frame("other-send", ConsoleFrameStatus::Submitted);
+            other.mob_id = Some(second.clone());
+            log.moves_after_check(check, other);
+            let page = read().await.expect("read during move");
+            let moved = log.moved();
+            assert_eq!(page, expected, "move after check {check}");
+            if !moved {
+                assert!(check >= 2, "both the floor and row query check the log");
+                break;
+            }
+            let (hosted, _) = log
+                .store
+                .send_recovery_page(Some(&second), None, 1, 2)
+                .await
+                .expect("hosted page");
+            assert_eq!(hosted.len(), 1);
+            assert_eq!(hosted[0].dedupe_key, "other-send");
         }
     }
 
@@ -7428,6 +8256,13 @@ mod tests {
             let moved = log.moved();
             assert!(matches!(appended.disposition, AppendDisposition::Inserted));
             assert_eq!(appended.frame.mob_id, None);
+            assert_eq!(
+                log.store
+                    .frame_by_dedupe_key("launch-2")
+                    .await
+                    .expect("read back"),
+                Some(appended.frame),
+            );
             assert_eq!(
                 member_keyed_frames_of(&log.store, None).await,
                 ["launch-1", "launch-2"],

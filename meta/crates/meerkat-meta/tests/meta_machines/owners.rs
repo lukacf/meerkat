@@ -25,6 +25,11 @@ const BRIDGES: &[Bridge] = &[
         machines: &["ApprovalChainMachine", "ApprovalNoticeMachine"],
         consumers: &[("admit", 2), ("notice_step", 1), ("change", 1)],
     },
+    Bridge {
+        path: "console_aggregator/state.rs",
+        machines: &["ConsoleSendMachine"],
+        consumers: &[("step", 1)],
+    },
 ];
 
 #[derive(Default)]

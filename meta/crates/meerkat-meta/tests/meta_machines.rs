@@ -11,6 +11,8 @@ mod calls;
 mod notice;
 #[path = "meta_machines/owners.rs"]
 mod owners;
+#[path = "../src/console_aggregator/send_machine.rs"]
+mod send;
 
 use meerkat_machine_codegen::{
     machine_exclusivity_transition_names, render_machine_ci_cfg,
@@ -242,10 +244,13 @@ fn verify(schema: &MachineSchema) -> String {
 fn current_machine_artifacts() {
     let mut chain = approval::ApprovalChainMachineState::schema();
     approval_domains(&mut chain);
+    let mut send = send::ConsoleSendMachineState::schema();
+    send_domains(&mut send);
     let fingerprints = [
         call_schema(),
         chain,
         notice::ApprovalNoticeMachineState::schema(),
+        send,
     ]
     .iter()
     .map(verify)
@@ -388,6 +393,136 @@ fn a_quantified_action_is_credited_to_its_own_disjunct() {
     );
     assert!(hits.contains("Checked_Fires"));
     assert!(!hits.contains("Checked_Other"));
+}
+
+fn send_domains(schema: &mut MachineSchema) {
+    use meerkat_machine_schema::identity::{FieldId, InputVariantId};
+    use meerkat_machine_schema::{InputFieldDomain, InputFieldDomainKind};
+    for kind in [
+        "Reserve",
+        "Begin",
+        "Resume",
+        "ClearHold",
+        "Bound",
+        "Accept",
+        "Refuse",
+        "Hold",
+        "Ambiguous",
+        "NativeAdmission",
+        "AbsentKeyed",
+        "AbsentAfterSubmit",
+        "RefuseBeforeEntry",
+    ] {
+        schema.input_field_domains.push(InputFieldDomain {
+            input: InputVariantId::parse(kind).unwrap(),
+            field: FieldId::parse("expected_revision").unwrap(),
+            domain: InputFieldDomainKind::StateField(FieldId::parse("revision").unwrap()),
+        });
+    }
+}
+#[test]
+fn stale_send_cannot_submit_or_replace_native_evidence() {
+    use send::*;
+    let mut send = ConsoleSendMachineAuthority::new();
+    assert_eq!(
+        send.apply(SendInput::Reserve {
+            expected_revision: 0
+        })
+        .unwrap()
+        .into_effects(),
+        [SendPlan::AppendAndEmit]
+    );
+    send.apply(SendInput::Begin {
+        expected_revision: 1,
+    })
+    .unwrap();
+    assert!(
+        send.apply(SendInput::Hold {
+            expected_revision: 1
+        })
+        .is_err()
+    );
+    send.apply(SendInput::Bound {
+        expected_revision: 2,
+    })
+    .unwrap();
+    let mut restored =
+        ConsoleSendMachineAuthority::recover_from_state(send.state().clone()).unwrap();
+    assert_eq!(
+        restored
+            .apply(SendInput::AbsentAfterSubmit {
+                expected_revision: 3,
+                unresolved_here: true
+            })
+            .unwrap()
+            .into_effects(),
+        [SendPlan::AwaitEvidence]
+    );
+    assert!(
+        restored
+            .apply(SendInput::RefuseBeforeEntry {
+                expected_revision: 3
+            })
+            .is_err()
+    );
+    let revision = restored.state().revision;
+    restored
+        .apply(SendInput::NativeAdmission {
+            expected_revision: revision,
+        })
+        .unwrap();
+    assert_eq!(restored.state().send_phase, SendState::Delivered);
+    assert!(
+        restored
+            .apply(SendInput::Refuse {
+                expected_revision: revision + 1
+            })
+            .is_err()
+    );
+}
+
+#[test]
+fn resume_needs_a_live_version_and_proof_of_no_submission() {
+    use send::*;
+    let mut m = ConsoleSendMachineAuthority::new();
+    m.apply(SendInput::Reserve {
+        expected_revision: 0,
+    })
+    .unwrap();
+    m.apply(SendInput::Begin {
+        expected_revision: 1,
+    })
+    .unwrap();
+    m.apply(SendInput::Hold {
+        expected_revision: 2,
+    })
+    .unwrap();
+    let held = m.state().clone();
+    let resume = |rev, allowed| SendInput::Resume {
+        expected_revision: rev,
+        pre_submission: allowed,
+    };
+    assert!(m.apply(resume(3, false)).is_err());
+    assert!(m.apply(resume(1, true)).is_err());
+    assert_eq!(m.state(), &held);
+    assert_eq!(
+        m.apply(resume(3, true)).unwrap().into_effects(),
+        [SendPlan::ResumeDispatch]
+    );
+    assert!(m.apply(resume(3, true)).is_err());
+    let mut after_crash =
+        ConsoleSendMachineAuthority::recover_from_state(m.state().clone()).unwrap();
+    after_crash
+        .apply(SendInput::ClearHold {
+            expected_revision: 4,
+        })
+        .unwrap();
+    after_crash
+        .apply(SendInput::Bound {
+            expected_revision: 5,
+        })
+        .unwrap();
+    assert!(after_crash.apply(resume(6, true)).is_err());
 }
 
 #[test]

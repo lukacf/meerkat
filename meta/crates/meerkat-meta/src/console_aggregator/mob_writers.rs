@@ -64,7 +64,7 @@ struct Gate {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Sweep {
     /// The registration's sweep is owed: it has not run, or a run did not
-    /// complete (a list that failed, the deadline, the limit, a send whose
+    /// complete (a list that failed, the deadline, a send whose
     /// dispatch another owner held, evidence that was not read, a send that
     /// could not be settled, the registration's end).
     Due,

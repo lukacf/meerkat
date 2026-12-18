@@ -1895,12 +1895,27 @@ function hasDeliveryRecord(frame: ConsoleFrame, field: string): boolean {
 /// answered unresolved records `delivery_unresolved` on its
 /// still-submitted input frame: its input may have run, and the runtime's
 /// evidence settles it. Neither is a reason to send it again unchecked.
-function renderUserDeliveryFailureEntry(frame: ConsoleFrame, entryId: string): ConversationTimelineEntry | null {
+export function userDeliveryStatusEntry(frame: ConsoleFrame, entryId: string): ConversationTimelineEntry | null {
   if (frame.event !== "user_input") return null;
-  const failed = frame.status === "delivery_failed";
-  const held = frame.status === "accepted" && hasDeliveryRecord(frame, "delivery_hold");
-  const unresolved = frame.status === "submitted" && hasDeliveryRecord(frame, "delivery_unresolved");
-  if (!failed && !held && !unresolved) return null;
+  let text: string;
+  switch (frame.status) {
+    case "delivery_failed":
+      text = "Message delivery failed.";
+      break;
+    case "unrecognized":
+      text = "The gateway can’t read this message’s delivery status. Check the runtime before sending it again.";
+      break;
+    case "submitted":
+      if (!hasDeliveryRecord(frame, "delivery_unresolved")) return null;
+      text = "Message may have run. Check before sending it again.";
+      break;
+    case "accepted":
+      if (!hasDeliveryRecord(frame, "delivery_hold")) return null;
+      text = "Message held: nothing was delivered yet. Check before sending it again.";
+      break;
+    default:
+      return null;
+  }
   return {
     kind: "message",
     id: `${entryId}:delivery-status`,
@@ -1908,11 +1923,7 @@ function renderUserDeliveryFailureEntry(frame: ConsoleFrame, entryId: string): C
     variant: "meta",
     createdAt: isoFromTimestampMs(frame.timestampMs),
     ...(frame.interactionId ? { interactionId: frame.interactionId } : {}),
-    text: failed
-      ? "Message delivery failed."
-      : unresolved
-        ? "Message may have run. Check before sending it again."
-        : "Message held: nothing was delivered yet. Check before sending it again.",
+    text,
     runtimeEvent: runtimeEventFromFrame(frame.event, {
       status: frame.status,
       input_frame_id: frame.id,
@@ -4115,7 +4126,7 @@ export function mapFramesToTimelineEntries(
           entries.push(userEntry);
         }
       }
-      const failureEntry = renderUserDeliveryFailureEntry(frame, entryId);
+      const failureEntry = userDeliveryStatusEntry(frame, entryId);
       if (failureEntry) entries.push(failureEntry);
       continue;
     }

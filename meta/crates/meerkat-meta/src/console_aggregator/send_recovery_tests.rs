@@ -559,12 +559,27 @@ async fn a_hold_is_recorded_only_on_a_send_dispatching_before_its_submission() {
         drop(claim);
         if let Some(status) = status {
             aggregator
-                .inner
-                .store
-                .update_frame_status(&accepted.input_frame_id, status)
+                .mark_interaction_dispatching(&accepted.input_frame_id)
                 .await
-                .expect("the status is written")
-                .expect("the frame");
+                .expect("dispatch");
+            let settle = match status {
+                ConsoleFrameStatus::Delivered => Some(SendTransition::MarkDelivered),
+                ConsoleFrameStatus::DeliveryFailed => Some(SendTransition::MarkDeliveryFailed),
+                _ => None,
+            };
+            if let Some(step) = settle {
+                aggregator
+                    .inner
+                    .store
+                    .transition_send_frame(&accepted.input_frame_id, step, None)
+                    .await
+                    .expect("settlement")
+                    .expect("the send");
+            }
+            assert_eq!(
+                status_of(&aggregator, &accepted.input_frame_id).await,
+                status
+            );
         }
         let before = frame_of(&aggregator, &accepted.input_frame_id).await;
         let marked = aggregator
@@ -757,7 +772,14 @@ async fn a_submitted_send_records_no_hold_and_moves_once() {
                 let frame_id = accepted.input_frame_id.clone();
                 tokio::spawn(async move {
                     store
-                        .transition_send_frame(&frame_id, SendTransition::MarkSubmitted, None)
+                        .transition_send_frame(
+                            &frame_id,
+                            SendTransition::MarkSubmitted,
+                            Some((
+                                "bound_session_id",
+                                serde_json::json!(meerkat_core::SessionId::new().to_string()),
+                            )),
+                        )
                         .await
                 })
             })
@@ -856,5 +878,40 @@ async fn a_submitted_send_is_settled_from_the_session_its_bind_bound() {
     assert!(
         !reads.is_empty() && reads.iter().all(|read| *read == bound),
         "only the bound session is read: {reads:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_slow_read_uses_only_the_remaining_page_budget_and_resumes_before_it() {
+    let aggregator = MetaConsoleAggregator::in_memory();
+    let mut frames = Vec::new();
+    for n in 0..7 {
+        let (accepted, claim) =
+            fresh(reserve(&aggregator, &format!("budget-{n}"), "hello", &human("u1")).await);
+        drop(claim);
+        frames.push(accepted.input_frame_id);
+    }
+    let admitted: Vec<_> = frames.iter().map(|id| (id.as_str(), "input")).collect();
+    admit_slowly(&aggregator, Duration::from_millis(1800), &admitted);
+    let start = tokio::time::Instant::now();
+    let (page, next) = aggregator.reconcile_send_page(None, None, None).await;
+    assert_eq!(start.elapsed(), send_recovery::SEND_SWEEP_DEADLINE);
+    assert_eq!(
+        (page.examined, page.delivered, page.completed),
+        (6, 5, false)
+    );
+    // The timed-out sixth read stays available to interactive recovery.
+    // Progress resumes with the seventh, even on a one-window store.
+    assert!(next.is_some());
+    admit(&aggregator, &admitted);
+    let (page, next) = aggregator.reconcile_send_page(None, None, next).await;
+    assert_eq!((page.examined, page.delivered, next), (1, 1, None));
+    assert_eq!(
+        status_of(&aggregator, &frames[0]).await,
+        ConsoleFrameStatus::Delivered
+    );
+    assert_eq!(
+        status_of(&aggregator, &frames[1]).await,
+        ConsoleFrameStatus::Accepted
     );
 }

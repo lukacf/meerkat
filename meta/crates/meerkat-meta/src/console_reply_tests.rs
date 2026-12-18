@@ -705,6 +705,22 @@ impl CountingConsoleLog {
 
 #[async_trait::async_trait]
 impl ConsoleLogStore for CountingConsoleLog {
+    fn supports_send_transitions(&self) -> bool {
+        self.inner.supports_send_transitions()
+    }
+
+    async fn commit_send_change(
+        &self,
+        mob_id: Option<&meerkat_mob::MobId>,
+        frame_id: &str,
+        transition: crate::console_aggregator::SendTransition,
+        note: Option<(&'static str, serde_json::Value)>,
+    ) -> ConsoleLogResult<Option<crate::console_aggregator::ConsoleSendCommit>> {
+        self.inner
+            .commit_send_change(mob_id, frame_id, transition, note)
+            .await
+    }
+
     async fn append_if_absent(&self, frame: NewConsoleFrame) -> ConsoleLogResult<AppendOutcome> {
         self.inner.append_if_absent(frame).await
     }

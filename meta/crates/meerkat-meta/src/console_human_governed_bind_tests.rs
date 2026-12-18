@@ -2719,3 +2719,107 @@ async fn a_governed_send_through_a_store_without_send_states_is_refused_before_i
     );
     assert_eq!(bind_count(&host), 0, "the host's binder was never asked");
 }
+
+/// Exercise the binder installed by the real Console send door. The mob
+/// registration and the sender's identity runtime serve different parts of
+/// this test. The log must be updated under the registration the door used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resumed_governed_send_submits_under_the_mob_that_owns_its_hold() {
+    use crate::console_aggregator::{
+        AllowAllConsoleVisibilityPolicy, ConsoleLogStore, ConsoleTimelineWindowQuery,
+        SqliteConsoleLogStore, tests::build_empty_runtime,
+    };
+    use crate::member_key::DefaultMob;
+    let fixture = Arc::new(Fixture::new().await);
+    let (runtime, _identity) = governed_identity_runtime(&fixture).await;
+    let host = ReviewingHost::new(&fixture, &reviewed(&fixture, "resume-elsewhere"));
+    let dir = tempfile::tempdir().expect("temporary state");
+    let store = Arc::new(SqliteConsoleLogStore::open(dir.path().join("console.sqlite3")).unwrap());
+    let launch = DefaultMob::new(meerkat_mob::MobId::from("launch"));
+    store.bind_default_mob(&launch).unwrap();
+    let aggregator = MetaConsoleAggregator::new(store.clone());
+    aggregator.tell_default_mob(launch);
+    let other = meerkat_mob::MobId::from(format!("other-{}", uuid::Uuid::new_v4()));
+    let registered = build_empty_runtime(other.as_str()).await;
+    let registration = aggregator
+        .register_mob_console_events(
+            &other,
+            registered.mob_runtime().clone(),
+            registered.console_events(),
+            Arc::new(AllowAllConsoleVisibilityPolicy),
+        )
+        .unwrap();
+    let governance = super::ConsoleSendGovernance {
+        ingress: Some(host.clone()),
+        human: Some(super::console_human_input_tests::current_console_human()),
+        served_mob: super::ServedMob {
+            stored: Some(other.clone()),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let send = || {
+        super::console_send_governed_with_identity_first_fallback(
+            &aggregator,
+            runtime.clone(),
+            None,
+            request("resume-elsewhere", HUMAN),
+            &governance,
+        )
+    };
+    let rows = |mob_id| {
+        store.query_windowed_frames_of_mob(ConsoleTimelineWindowQuery {
+            mob_id,
+            limit: 100,
+            ..Default::default()
+        })
+    };
+    let wait = async |status: ConsoleFrameStatus| {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if let Some(frame) = rows(Some(other.clone()))
+                    .await
+                    .unwrap()
+                    .frames
+                    .into_iter()
+                    .find(|frame| {
+                        frame.kind == "user_input"
+                            && frame.status == status
+                            && !aggregator.send_dispatch_claimed(&frame.id)
+                    })
+                {
+                    return frame;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the governed send reached its expected status")
+    };
+    host.hold(HOLD_BUDGET);
+    let first = send()
+        .await
+        .map_err(super::CheckedConsoleSendError::into_send_error)
+        .unwrap();
+    let held = wait(ConsoleFrameStatus::Accepted).await;
+    assert_eq!(held.id, first.input_frame_id);
+    assert!(held.payload.get("delivery_hold").is_some());
+    host.release();
+    let resumed = send()
+        .await
+        .map_err(super::CheckedConsoleSendError::into_send_error)
+        .unwrap();
+    assert_eq!(resumed.input_frame_id, first.input_frame_id);
+    let delivered = wait(ConsoleFrameStatus::Delivered).await;
+    assert_eq!(delivered.id, held.id);
+    assert_eq!(delivered.mob_id.as_ref(), Some(&other));
+    assert_eq!(
+        delivered.payload["bound_session_id"],
+        fixture.session_id.to_string()
+    );
+    assert!(delivered.payload.get("delivery_hold").is_none());
+    assert!(rows(None).await.unwrap().frames.is_empty());
+    assert_eq!(host.admitted.lock().unwrap().len(), 1);
+    aggregator.end_mob_console_events(&other, registration);
+    registered.shutdown().await;
+}

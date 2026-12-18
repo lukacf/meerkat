@@ -2292,6 +2292,8 @@ if run_part audits-au; then
   TLC_WORKERS="${tlc_workers}" "${work_order_lifecycle_audit}" "${WORK_ORDER_LIFECYCLE_AUDIT_MAX_STEPS:-5}" --part 1/3
 fi
 if run_part audits-ao; then
+  echo "running WorkGraph manual hold recovery and conditional progress TLC audit"
+  "${workspace_root}/specs/machines/work_graph_lifecycle/manual_hold_audit.sh"
   echo "running bounded work order lifecycle witness part 2 of 3 TLC audit"
   TLC_WORKERS="${tlc_workers}" "${work_order_lifecycle_audit}" "${WORK_ORDER_LIFECYCLE_AUDIT_MAX_STEPS:-5}" --part 2/3
 fi

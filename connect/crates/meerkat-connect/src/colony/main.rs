@@ -560,6 +560,7 @@ async fn serve(
             Default::default()
         };
         Some(Arc::new(operator::Review {
+            roster: operator::Roster::reviewed(&team, destination)?,
             daily_draft: inputs.options.daily_draft.clone(),
             playtest_runner: inputs.options.playtest_runner.clone(),
             managed,

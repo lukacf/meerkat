@@ -13,6 +13,9 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
 
+mod handover;
+pub(super) use handover::Roster;
+
 fn target(row: &Read) -> Value {
     json!(row.target())
 }
@@ -74,6 +77,13 @@ fn matches_grant(row: &Read, grant: &Value) -> bool {
     grant["subject"]["kind"] == "identity"
         && grant["subject"]["identity"] == row.identity.as_str()
         && grant["target"] == target(row)
+}
+
+fn complete_listing(list: &Value) -> bool {
+    list["grants"].is_array()
+        && list
+            .get("unreadable")
+            .is_none_or(|rows| rows.as_array().is_some_and(Vec::is_empty))
 }
 
 fn active_grant(row: &Read, grant: &Value) -> bool {
@@ -399,7 +409,14 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
             .as_array()
             .ok_or_else(|| io::Error::other("Missing grant list"))?;
         let current: Vec<_> = grants.iter().filter(|g| active_grant(row, g)).collect();
-        println!("  Active direct grants   {}", current.len());
+        if complete_listing(&list) {
+            println!("  Active direct grants   {}", current.len());
+        } else {
+            println!(
+                "  Grant list incomplete. Readable active direct grants   {}",
+                current.len()
+            );
+        }
         for grant in &current {
             // Countdown for display only. Meta reports the actual status.
             let now = std::time::SystemTime::now()
@@ -487,13 +504,14 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
 }
 
 const HELP: &str = "Write a message to the entrypoint or use /ask MEMBER MESSAGE.
-Commands   /members   /wait MEMBER TICKET   /reads   /grant NUMBER   /revoke NUMBER   /help   /quit
+Commands   /handover   /members   /wait MEMBER TICKET   /reads   /grant NUMBER   /revoke NUMBER   /help   /quit
 Workflows   /flows   /run FLOW_ID [JSON_OBJECT]   /status RUN_ID [STEP_ID]
 Missing reads   /prepare-read NEW_FILE   /add-read SHA256 FILE
 HTTP reads   /account NUMBER   /login NUMBER   /logout NUMBER   /respawn NUMBER";
 
 #[derive(Default)]
 pub(super) struct Review {
+    pub roster: Roster,
     pub flows: Workflows,
     pub finder: Option<super::finder::Settings>,
     pub managed: bool,
@@ -937,6 +955,15 @@ pub(super) fn run_local<B: BufRead>(
                 }
             },
             "/status" => client.flow_status(review, args.trim()),
+            "/handover" if args.is_empty() => {
+                client.handover(review);
+                if !review.flows.reviewed.is_empty() {
+                    println!(
+                        "Core calendar. Use /status RUN_ID to check a workflow and /unschedule ID to stop future starts."
+                    );
+                    act(Local::Daily(super::daily::Action::List), input)?;
+                }
+            }
             "/members" => {
                 for member in client.members()? {
                     println!("{member:?}");

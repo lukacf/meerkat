@@ -202,6 +202,23 @@ def verify_finder_usage(output, args):
         raise AssertionError("Missing or unexpected Finder usage for this turn")
 
 
+def handover(send, state):
+    output = send("/handover", "operator > ")
+    binding = require(r"^Project launch-brief   Deployment ([0-9a-f]{64})$", output).group(1)
+    require(r"^Member researcher:main   Reviewed profile researcher$", output)
+    source = require(r"^  Tool inventory   (live|recorded|no build recorded)   [0-9]+ tools$", output).group(1)
+    if state == "missing":
+        require(r"^  Needs setup 1   documents\.read on azure-docs for weekly-summary$", output)
+    elif state == "required":
+        require(r"^  Required read azure_docs   visible$", output)
+    else:
+        require(r"^  Optional read 1   azure_docs   Active direct grants " + str(state) + "$", output)
+    if any(text in output for text in ("Agent ", ENDPOINT, "AzureFunctions", "DurableFunctions")):
+        raise AssertionError("Unexpected member response or service data in handover")
+    print("Handover observed", source, "inventory and read state", state, flush=True)
+    return binding
+
+
 def member_request(send):
     answer = send(REQUEST, "operator > ")
     require(r"^Member suggested a public lookup\. Use /connect 1 to review it\. Nothing has been sent\.$", answer)
@@ -365,6 +382,7 @@ def exercise(args, root):
             require("Team ready", send(review, "operator > "))
             require("/connect 1", send("/reads", "operator > "))
             if args.member_request:
+                previous = handover(send, "missing")
                 phrase = member_request(send)
             initial = send("/connect 1")
             if phrase:
@@ -438,9 +456,15 @@ def exercise(args, root):
             require("Type the exact project slug", approval)
             send("launch-brief", "operator > ")
             print("Approved one pinned startup read for researcher:main.", flush=True)
+        if args.member_request:
+            deployed = handover(send, 1)
+            if previous == deployed:
+                raise AssertionError("Read addition did not change the deployment binding")
         result = send(CONTINUE if args.member_request else QUESTION, "operator > ")
         require(r'^Agent "researcher:main"  ".*https://learn\.microsoft\.com/', result)
         print("Member returned a Microsoft Learn link.", flush=True)
+        if args.discover and not args.optional:
+            handover(send, "required")
         if args.optional:
             require("Revoked grant", send("/revoke 1", "operator > "))
     receipts = verify_receipt(root, result, team, phrase=phrase)
@@ -449,6 +473,8 @@ def exercise(args, root):
         require("Team ready. Entrypoint researcher:main", send(review, "operator > "))
         print("Reopened the reviewed team without Finder or a new connector approval.")
         if args.optional:
+            if args.member_request and handover(send, 0) != deployed:
+                raise AssertionError("The reviewed deployment changed across restart")
             listing = send("/reads", "operator > ")
             require("Active direct grants   0", listing)
             require(DEFINITION, listing)

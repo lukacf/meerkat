@@ -1438,6 +1438,42 @@ with the digest you retained. A changed file requires a new review. Add
 loads the file through its regular gateway parser. Use a provider and
 model you have access to. Sending a message can incur provider charges.
 
+### Hand over a running colony
+
+In the private operator terminal, type `/handover` to see which deployment
+is running and what still needs checking. It combines the reviewed team
+and destination with observations from Meta and Core. The observations
+can change between requests.
+
+* Compare the project and deployment digest across restarts. The digest
+  covers the reviewed team, destination and additions. It does not cover
+  the executable or the host's model settings.
+* Check that Meta lists the reviewed members. Each entry names the
+  reviewed profile. A **live** inventory belongs to the active session.
+  **Recorded** means Meta returned an earlier tool record for this session.
+  **No build recorded** means that session has no recorded tool list yet.
+  When the identity or session cannot be matched, the inventory stays
+  **unverified**. The command does not wake a dormant member or send a turn.
+  The host stops starting new member checks after ten seconds. An RPC in
+  progress can finish later.
+* Check required tool visibility, optional reads needing setup and active
+  direct grants. An incomplete grant list or unconfirmed gate leaves access
+  unverified. Use `/reads` for details. Core can settle expirations and
+  record audit events while listing grants.
+* For a team with reviewed workflows, check the Core calendar for the
+  next wake or an unfinished delivery. Use `/status RUN_ID STEP_ID` to
+  inspect an actual handoff. Use `/unschedule ID` to stop future starts.
+  Removing a schedule leaves work already admitted in progress.
+
+Before leaving a team unattended, run one bounded job. Check the actual
+model and tool receipts, who received the output and what happened at
+the destination. Test a refusal and reopen the same deployment. For a
+recurring job, check the next wake and who will act on its result. The
+[scheduled studio check](#check-a-scheduled-studio-with-real-models)
+shows how to verify a handoff and reject a delivery after restart. A
+visible tool or completed run alone cannot establish that the intended
+outcome reached the recipient.
+
 ### Talk to the team and review access
 
 Add `--interactive` to use the same host without writing JSON-RPC. For the

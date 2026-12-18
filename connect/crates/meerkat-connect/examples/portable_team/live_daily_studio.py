@@ -68,6 +68,16 @@ def exercise(args):
         require("Type open " + re.escape(project), send())
         require("Team ready", send("open " + project, "operator > "))
 
+    def handover(send):
+        report = send("/handover", "operator > ")
+        for member in rows:
+            require("^Member " + re.escape(member["identity"]) + "   Reviewed profile "
+                    + re.escape(member["profile"]) + "$", report)
+        require("^Schedule " + re.escape(schedule) + " ", report)
+        binding = require("^Project " + re.escape(project)
+                          + r"   Deployment ([0-9a-f]{64})$", report).group(1)
+        return report, binding
+
     def remove_schedule(send):
         require("Type remove " + re.escape(schedule), send("/unschedule " + schedule))
         require("Removed", send("remove " + schedule, "operator > "))
@@ -83,6 +93,9 @@ def exercise(args):
         print("Scheduled", schedule, flow, f"{due:%H:%M} UTC", flush=True)
         print("If cleanup is unconfirmed, inspect this schedule before reusing the state.", flush=True)
         try:
+            before, binding = handover(send)
+            require(f"^Next {due:%Y-%m-%d %H:%M:%S} UTC$", before)
+            print("Verified both members and the next wake before the first delivery.", flush=True)
             run = wait_for_run(send, schedule, flow, due)
         except Exception:
             remove_schedule(send)
@@ -90,10 +103,15 @@ def exercise(args):
         print("Completed", run, flush=True)
     with host(command, root) as send:
         open_team(send)
-        listing = send("/schedules", "operator > ")
-        # Remove future work before evaluating variable member output.
-        # The completed run should still be reviewable from Meta.
-        remove_schedule(send)
+        try:
+            listing, restarted = handover(send)
+        finally:
+            # The completed run should still be reviewable after removing future work.
+            remove_schedule(send)
+        if restarted != binding:
+            raise ValueError("Deployment changed across restart")
+        require("^Run " + re.escape(run) + " completed for ", listing)
+        print("Verified the same deployment and completed scheduled run after restart.", flush=True)
         hint = f"Review the original build with /publish 1 {run} {build}"
         require("^" + re.escape(hint) + "$", listing)
         require("^" + re.escape(hint) + "$", send("/status " + run, "operator > "))

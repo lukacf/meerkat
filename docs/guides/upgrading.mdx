@@ -55,6 +55,40 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 - `rkat storage doctor` reports no new problems.
 - An SDK `connect()` succeeds.
 
+## Preparing for 0.9.28 (unreleased)
+
+### WorkGraph shared stores
+
+**Upgrade every reader of the shared store before the first unblock.**
+Older readers cannot decode the new `unblocked` event. Existing claims need
+no migration. Upgrading alone does not lift a manual block.
+
+1. **Check access.** Unblocking requires the same management access as
+   blocking. If you use an explicit tool allowlist, grant `workgraph_unblock`
+   separately to the callers who need it. The Console MCP tool is
+   `meta_unblock_work`.
+2. **Check what already happened.** Read the original item and its evidence
+   with `workgraph_get`. Verify external results, such as whether a deployment
+   succeeded, before repeating any action. Once the reason for the block has
+   cleared, use [workgraph_unblock](/reference/workgraph-reference#unblocking-an-item)
+   with the item’s ID and current revision as `expected_revision`. In the
+   Console choose **Unblock**. The Meta RPC method is `meta/workgraph/unblock`.
+3. **Check readiness, then claim separately.** The item returns to `open`
+   without an owner. Dependencies, child outcomes and time limits still apply.
+   If the turn was bound to the item through an attention projection, start a
+   fresh turn. Check `workgraph_ready` and claim only if the item appears,
+   using its latest revision. If another write wins, reload the item.
+
+A new claim does not revive an accepted order whose original claim ended,
+even for the same worker. Check the order’s standing and obtain a new order
+if the work requires one.
+
+**Rust hosts:** Update `WorkClaim` literals and exhaustive patterns for
+`claim_revision: Option<u64>`, the item revision when the claim began.
+Handle `WorkGraphEventKind::Unblocked` and `WorkGraphHostedToolContract::Unblock`
+in exhaustive matches. If you use the lifecycle schema or generated kernel,
+see the [additional variants](https://github.com/lukacf/meerkat/blob/3d059d51531975d218d619ca54cc06c4e27120be/CHANGELOG.md#L56-L59).
+
 ## Upgrading to 0.9.27
 
 **Stop all writers and back up the store, files and configuration together.**

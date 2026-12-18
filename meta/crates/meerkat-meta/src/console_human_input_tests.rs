@@ -349,20 +349,6 @@ comms = true
     ) {
         self.wait_status(accepted, ConsoleFrameStatus::Delivered)
             .await;
-        self.run_human_turn(accepted, content, mode, injected_context, requester)
-            .await;
-    }
-
-    /// Start or join the exact Core turn without projecting its admission
-    /// into the Console. The delivery identity makes this safe on replay.
-    async fn run_human_turn(
-        &self,
-        accepted: &ConsoleInteractionAccepted,
-        content: &str,
-        mode: HandlingMode,
-        injected_context: Vec<ContentInput>,
-        requester: Option<&meerkat_core::PrincipalRef>,
-    ) {
         let handle = self.unified.mob_handle();
         let member = handle
             .get_member(&crate::member_comms_id::mob_member_id(&accepted.identity))
@@ -1156,37 +1142,17 @@ async fn console_human_timeout_replay_preserves_failed_receipt_without_reprepari
 
 #[tokio::test(flavor = "multi_thread")]
 async fn console_human_lost_admission_observation_does_not_reexecute_committed_work() {
-    use crate::console_aggregator::{ConsoleSendScope, ScopedReservation};
-
     let h = Harness::new(WAIT).await;
     let request = h.request("lost-response", HUMAN);
-    // Keep dispatch ownership while Core runs the turn. Lose the answer
-    // before the Console can observe admission, as a timeout would.
-    let ScopedReservation::Fresh(accepted, Some(claim)) = h
-        .aggregator
-        .reserve_identity_first_interaction_scoped(
-            request.clone(),
-            Some(&h.session_id.to_string()),
-            &ConsoleSendScope::Anonymous,
-            None,
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("the first send must own the dispatch");
-    };
-    h.run_human_turn(&accepted, HUMAN, HandlingMode::Queue, Vec::new(), None)
-        .await;
+    let accepted = h.send(request.clone()).await.unwrap();
+    h.finish_human(&accepted, HUMAN).await;
     let calls = h.client.requests.lock().unwrap().len();
-    assert!(calls > 0);
-    h.wait_status(&accepted, ConsoleFrameStatus::Accepted).await;
+    // The runtime really committed. Only the console's observation is lost;
+    // mark its existing receipt failed as the timeout path does.
     h.aggregator
         .mark_interaction_delivery_failed(&accepted.input_frame_id)
         .await
         .unwrap();
-    drop(claim);
-    h.wait_status(&accepted, ConsoleFrameStatus::DeliveryFailed)
-        .await;
     let replay = h.send(request).await.unwrap_err();
     assert_eq!(
         super::console_send_error_data(&replay).unwrap()["kind"],

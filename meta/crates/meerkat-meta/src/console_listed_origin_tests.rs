@@ -250,32 +250,25 @@ fn assert_remote_reach_refused(answer: &Answer, what: &str) {
     assert_readable_by_the_listed_page(headers, what);
 }
 
-/// A listed origin cannot use the issuing gateway's token or file routes.
+/// A listed gateway can never obtain a personal token through the browser.
 #[tokio::test]
-async fn local_token_and_file_routes_refuse_a_listed_origin_preflight() {
+async fn personal_token_management_refuses_a_listed_origin_preflight() {
     let router = listing_router(Some(&access_control(true)));
-    for path in [
-        "/console/mcp/token",
-        "/console/files/v1/list",
-        "/console/files/v1/chunks/upload/1/0",
-    ] {
-        let req = bare(
-            request("OPTIONS", path, Some(LISTED), None)
-                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
-                .header(
-                    header::ACCESS_CONTROL_REQUEST_HEADERS,
-                    "content-type,x-meerkat-console",
-                ),
-        );
-        let (status, headers, _) = answer(&router, req).await;
-        assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED, "{path}");
-        assert!(
-            headers
-                .iter()
-                .all(|(name, _)| !name.starts_with("access-control-")),
-            "{path}"
-        );
-    }
+    let req = bare(
+        request("OPTIONS", "/console/mcp/token", Some(LISTED), None)
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+            .header(
+                header::ACCESS_CONTROL_REQUEST_HEADERS,
+                "content-type,x-meerkat-console",
+            ),
+    );
+    let (status, headers, _) = answer(&router, req).await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+    assert!(
+        headers
+            .iter()
+            .all(|(name, _)| !name.starts_with("access-control-"))
+    );
 }
 
 /// Every shared route of the Console answers the preflight of a listed origin:
@@ -617,7 +610,7 @@ async fn the_experience_carries_the_gateways_the_host_lists() {
 /// mounts, in its order, each path parameter written as the rows write it,
 /// and the place of the layer that answers listed origins, which holds the
 /// routes mounted before it and none mounted after. Empty when the list is
-/// the router's and only the Files router and credential route follow the layer.
+/// the router's and only the credential route follows the layer.
 fn door_findings(source: &str) -> Vec<String> {
     let Some(start) = source.find("fn console_json_router_with_state(") else {
         return vec!["no function builds the console's router".to_string()];
@@ -665,29 +658,25 @@ fn door_findings(source: &str) -> Vec<String> {
             "the router mounts {mounted:?}, the rows list {listed:?}"
         ));
     }
-    // The Files router is local to this Console, just like token issuance.
-    // The addressing guards check both routes and their handlers.
-    let files = ".merge(files::routes())";
     let layered = matches!(
         (
             last_shared,
             body.find("answering_listed_origins("),
-            body.find(files),
             body.find(".with_state("),
         ),
-        (Some(last_route), Some(layer), Some(at_files), Some(state)) if last_route < layer &&
-            layer < at_files && at_files < state &&
+        (Some(last_route), Some(layer), Some(state)) if last_route < layer &&
             matches!(local.as_slice(), [(at, "POST")] if layer < *at && *at < state)
     );
     if !layered {
         findings.push(
-            "the layer that answers listed origins is not applied after shared routes and \
-             before the local Files and token routes take their state"
+            "the layer that answers listed origins is not applied after the last shared route and \
+             before the router takes its state"
                 .to_string(),
         );
     }
-    // Remove only the one accounted-for merge. A duplicate still fails.
-    let body = body.replacen(files, "", 1);
+    // This reading follows `.route(` alone. A route that reaches the router
+    // another way would stand outside the rows' list unseen, so each such
+    // way is a finding.
     for joined in [
         ".merge(",
         ".nest(",
@@ -726,7 +715,6 @@ fn router_source(routes: &[(&str, &str)], layer_before: Option<usize>) -> String
     if layer_before == Some(routes.len()) {
         source.push_str(layer);
     }
-    source.push_str("    let router = router.merge(files::routes());\n");
     source.push_str(
         "    let router = router.route(\"/console/mcp/token\", post(mcp_tokens::manage));\n",
     );
@@ -739,7 +727,8 @@ fn router_source(routes: &[(&str, &str)], layer_before: Option<usize>) -> String
 /// the listed routes, in the listed order, and applies the layer that
 /// answers listed origins after the last of them. A route mounted later
 /// joins the list, and with it every row above, or fails this row. So does
-/// any other router merged or nested into this one, a route service or a fallback.
+/// a router merged or nested into this one, a route service and a fallback:
+/// the reading follows `.route(` alone and fails on every other way in.
 #[test]
 fn the_rows_doors_are_the_routes_the_consoles_router_mounts_under_the_layer() {
     assert_eq!(
@@ -769,16 +758,6 @@ fn the_door_guard_finds_a_route_outside_the_list_or_the_layer() {
         "    let router = router.route(\"/console/mcp/token\", post(mcp_tokens::manage));\n    let router = answering_listed_origins(",
     );
     assert!(!door_findings(&listed_personal).is_empty());
-    let source = router_source(&DOORS, Some(DOORS.len()));
-    let files = "    let router = router.merge(files::routes());\n";
-    let missing = source.replace(files, "");
-    assert!(!door_findings(&missing).is_empty());
-    let before = missing.replace(
-        "    let router = answering_listed_origins(",
-        &format!("{files}    let router = answering_listed_origins("),
-    );
-    assert!(!door_findings(&before).is_empty());
-    assert!(!door_findings(&source.replace(files, &files.repeat(2))).is_empty());
     let mut one_more = DOORS.to_vec();
     one_more.push(("GET", "/console/later"));
     let findings = door_findings(&router_source(&one_more, Some(one_more.len())));
@@ -795,8 +774,8 @@ fn the_door_guard_finds_a_route_outside_the_list_or_the_layer() {
     assert_eq!(
         door_findings(&router_source(&DOORS, Some(DOORS.len() - 1))),
         [
-            "the layer that answers listed origins is not applied after shared routes and \
-          before the local Files and token routes take their state"
+            "the layer that answers listed origins is not applied after the last shared route and \
+          before the router takes its state"
         ],
         "the last route is mounted after the layer"
     );

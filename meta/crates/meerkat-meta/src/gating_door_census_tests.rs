@@ -1,5 +1,5 @@
-//! Each production call site that reads a gating entry, question set or
-//! alert from its owner.
+//! Census of the gating doors: every production call site that reads a
+//! gating entry or a question set out of its owner.
 //!
 //! A gating entry and a question set are their asking member's. A door that
 //! shows or decides one for a Console caller asks the one rule
@@ -14,25 +14,17 @@ use std::collections::BTreeMap;
 
 use super::{crate_production_sources, production};
 
-/// Include direct ledger reads, durable decision lookups and the internal
-/// consumers of retained rows. A binding can outlive the audit entry.
+/// The reads of the gating owner and of the decision store's question sets.
 const READERS: &[&str] = &[
     "list_gating_pending",
     "gating_audit_entries",
     "gating_audit_after",
-    "retained_gating_audit",
-    "gating_binding",
-    "gating_pending_binding",
-    "gating_commit_rows",
-    "promotion_hops",
     "gating_state_snapshot",
     "gating_request_standing",
     "decide_gating_action_attested",
     "subscribe_gating_changes",
     "open_question_sets",
-    "named_approval",
-    "open_alerts",
-    "alert_askers",
+    "held_question_set",
     "question_set_asker",
     "question_set_askers",
 ];
@@ -43,9 +35,7 @@ const OWNERS: &[&str] = &["runtime.rs", "runtime/gating.rs"];
 /// The Console's deciding functions: a Console door calls one of them.
 const DECIDERS: &[&str] = &[
     "gating_origin_visible(",
-    "gating_origin_visible_in(",
     "gating_origin_shown_when_applied(",
-    "gating_origin_shown_when_applied_in(",
     "gating_audit_entry_visible(",
     "approval_notification_shown(",
 ];
@@ -76,11 +66,7 @@ struct Door {
 const DOORS: &[Door] = &[
     Door {
         file: "ask_user.rs",
-        reads: &[
-            ("open_question_sets", 1),
-            ("open_alerts", 1),
-            ("alert_askers", 1),
-        ],
+        reads: &[("open_question_sets", 1)],
         decided_by: DecidedBy::NoCaller,
     },
     Door {
@@ -90,7 +76,7 @@ const DOORS: &[Door] = &[
     },
     Door {
         file: "gating_persistence.rs",
-        reads: &[("gating_commit_rows", 1)],
+        reads: &[("gating_state_snapshot", 1)],
         decided_by: DecidedBy::NoCaller,
     },
     Door {
@@ -98,32 +84,16 @@ const DOORS: &[Door] = &[
         reads: &[
             ("decide_gating_action_attested", 1),
             ("gating_audit_after", 3),
-            ("gating_audit_entries", 4),
-            ("retained_gating_audit", 1),
-            ("gating_binding", 3),
-            ("gating_pending_binding", 1),
+            ("gating_audit_entries", 7),
             ("list_gating_pending", 3),
-            ("named_approval", 1),
             ("subscribe_gating_changes", 1),
         ],
         decided_by: DecidedBy::TheOneRule,
     },
     Door {
-        file: "http_console/alerts.rs",
-        reads: &[("open_alerts", 1)],
-        decided_by: DecidedBy::TheOneRule,
-    },
-    Door {
         file: "http_console/question_sets.rs",
-        reads: &[("open_question_sets", 1)],
+        reads: &[("held_question_set", 1), ("open_question_sets", 1)],
         decided_by: DecidedBy::TheOneRule,
-    },
-    // The steward follows the promotion through escalation and consumes
-    // its terminal proof. It exposes no approval to a caller.
-    Door {
-        file: "memory/steward.rs",
-        reads: &[("promotion_hops", 2)],
-        decided_by: DecidedBy::NoCaller,
     },
     Door {
         file: "rpc.rs",
@@ -131,18 +101,12 @@ const DOORS: &[Door] = &[
             ("gating_audit_after", 2),
             ("gating_audit_entries", 2),
             ("list_gating_pending", 2),
-            ("named_approval", 1),
         ],
         decided_by: DecidedBy::TheHost,
     },
     Door {
-        file: "rpc/alert_methods.rs",
-        reads: &[("open_alerts", 1)],
-        decided_by: DecidedBy::TheHost,
-    },
-    Door {
         file: "rpc/question_set_methods.rs",
-        reads: &[("open_question_sets", 1)],
+        reads: &[("held_question_set", 1), ("open_question_sets", 1)],
         decided_by: DecidedBy::TheHost,
     },
     // The gateway's start reads how the owner stands on the gates its

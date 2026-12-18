@@ -43,6 +43,8 @@ them.
   quota checks and range reads. Access follows the current grants for the
   requested revision and its sources.
 - Local peers can send references to revisions both agents can read.
+  The receiver checks access again before showing file metadata.
+  Sending a reference grants no additional rights.
   Work orders can pin inputs, grant temporary access on acceptance and
   require a registered result linked to those inputs. Text-only orders
   and messages keep their existing wire format.

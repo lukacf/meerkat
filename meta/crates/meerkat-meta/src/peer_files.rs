@@ -125,7 +125,7 @@ pub(crate) mod tests {
         }
         let view = resolve_peer_file(lookup.as_ref(), &peers[0], &peers[1], revision)
             .await
-            .map_err(|refusal| refusal.code())?;
+            .map_err(PeerFileRefusal::code)?;
         assert_eq!(view.filename, "sample.bin");
         assert_eq!(view.rights, [FileRight::Read]);
         assert_eq!(

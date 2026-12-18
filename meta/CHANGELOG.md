@@ -17,7 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   context or check out a file in a host-mapped private directory for
   their existing shell or desktop tools. They can register an output
   with its source revision and return it separately. Applications and
-  shell permissions remain under host control.
+  shell permissions remain under host control. Revocation prevents
+  future access through Meerkat. Copies already delivered to a workspace
+  or external recipient remain there.
 
 ### Breaking
 

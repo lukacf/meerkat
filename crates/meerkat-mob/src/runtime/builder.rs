@@ -7091,9 +7091,15 @@ async fn seed_mob_authority_sync_from_flow_runs(
         // `active_node_count` mismatch. The authority-validating run-store
         // wrapper above has already replayed and verified every terminal
         // aggregate against its exact persisted MobMachine input log.
-        super::recovery::reconcile_run_state(&mut run).map_err(|error| {
-            MobError::Internal(format!("cannot resume flow run '{}': {error}", run.run_id))
-        })?;
+        let lost_custody = flow_run_replayed_active_admission(&run)
+            && !deferred_remote_intent_runs.contains(&run.run_id);
+        if lost_custody {
+            super::recovery::settle_interrupted_step(&mut run, run_store.as_ref()).await?;
+        } else {
+            super::recovery::reconcile_run_state(&mut run).map_err(|error| {
+                MobError::Internal(format!("cannot resume flow run '{}': {error}", run.run_id))
+            })?;
+        }
         if run.flow_authority_inputs.is_empty() {
             continue;
         }
@@ -7103,9 +7109,7 @@ async fn seed_mob_authority_sync_from_flow_runs(
             &run.flow_authority_inputs,
             &format!("resume_flow_run_{}", run.run_id),
         )?;
-        if flow_run_replayed_active_admission(&run)
-            && !deferred_remote_intent_runs.contains(&run.run_id)
-        {
+        if lost_custody {
             converge_recovered_active_flow_run(
                 authority,
                 run_store.clone(),

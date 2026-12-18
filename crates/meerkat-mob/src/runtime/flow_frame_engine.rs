@@ -2407,7 +2407,7 @@ fn machine_ready_frame_registration_candidates(
         .collect()
 }
 
-fn machine_frame_has_ready_nodes(
+pub(super) fn machine_frame_has_ready_nodes(
     machine_state: &mob_dsl::MobMachineState,
     frame_id: &FrameId,
 ) -> bool {
@@ -2419,7 +2419,7 @@ fn machine_frame_has_ready_nodes(
         && machine_state.frame_phase.get(&frame_key) == Some(&mob_dsl::FrameStatus::Running)
 }
 
-fn machine_run_ready_frame_registered(
+pub(super) fn machine_run_ready_frame_registered(
     machine_state: &mob_dsl::MobMachineState,
     run_id: &RunId,
     frame_id: &FrameId,

@@ -27,11 +27,43 @@ tools, and mobpack deployment all route through the mob system.
 | An app or service orchestrating members directly | host APIs: JSON-RPC `mob/*`, public MCP `meerkat_mob_*`, Python `Mob`, TypeScript `Mob` |
 | A browser-deployed team | Web SDK `@rkat/web` with `MeerkatRuntime.createMob`, or `rkat mob web build` from a mobpack |
 | A repeatable workflow across members | mob flows |
+| Run a reviewed Forge design on another computer | [Hand off a Forge team](#hand-off-a-forge-team) with `meerkat-colony` |
 | A signed, portable team definition | mobpack |
 
 `rkat run` keeps its sessions in memory, so the members of a team an agent
 creates there end with that run's process. A team that must outlive the
 process belongs on a host that keeps sessions.
+
+## Hand off a Forge team
+
+Use `meerkat-colony` to run a reviewed team JSON file on a private computer.
+Forge can be closed. The export describes the team, not the destination’s
+model credentials or permission to read its data.
+
+**Choose an installation.** This handoff is available from source after
+0.9.27. For the [source setup](https://github.com/lukacf/meerkat/blob/8560d0d624b1e0c52c9ec95f6ef635070b695762/meta/installer/COLONY.md),
+use a clean Git checkout of commit `8560d0d624` on Linux or macOS, not a source
+ZIP. Skip the release-tag clone command and start at `make install-build-deps`.
+To run an existing export, build the standalone commands without starting Forge.
+For a prebuilt installation, use the [Connect and Forge bundle](https://github.com/lukacf/meerkat/blob/8560d0d624b1e0c52c9ec95f6ef635070b695762/meta/installer/release/colony/README.md)
+only if [Releases](https://github.com/lukacf/meerkat/releases) lists a separate
+`colony-v` release for your platform. The [standalone Forge ZIPs](/meta/forge/quickstart)
+are a different distribution.
+
+1. **Review the export.** Check the roster, prompts, models, workflow transfers
+   and requested tools. Save the JSON and keep the **Project and SHA-256**
+   line separately so the destination operator can verify the exact file.
+2. **Open it on the destination.** Configure the team’s models locally. Follow
+   [Open a team from Forge](https://github.com/lukacf/meerkat/blob/8560d0d624b1e0c52c9ec95f6ef635070b695762/connect/crates/meerkat-connect/examples/portable_team/README.md#open-a-team-from-forge)
+   to open the file and enter the review line. For each required read, supply
+   only the excerpt or route the member needs. Check the member, resource and
+   scope before approving the team. Read results may reach the model and stay
+   in history.
+3. **Review later requests separately.** A member asking for a missing read
+   does not gain access. Inspect `/reads`, finish outstanding turns and
+   [review the proposed change](https://github.com/lukacf/meerkat/blob/8560d0d624b1e0c52c9ec95f6ef635070b695762/connect/crates/meerkat-connect/examples/portable_team/README.md#add-a-read-after-the-team-asks-for-it).
+   Applying it restarts the team. Check `/reads` again because row numbers can
+   change. Grant the member access separately before testing the read.
 
 ## Mental Model
 

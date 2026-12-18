@@ -1754,8 +1754,7 @@ async def test_a_change_that_stops_or_restores_an_agent_says_what_became_of_its_
         incomplete=True,
     )
 
-    # A replay of the request states none: it is the first answer without
-    # the schedules, so a retry is compared agent by agent, not whole.
+    # A superseded request can return an outcome without a new schedule report.
     transport._results[method] = done(agent)
     replay = await getattr(identities, change)(
         "scout", expected_spec_digest=DIGEST, request_id="req-1"

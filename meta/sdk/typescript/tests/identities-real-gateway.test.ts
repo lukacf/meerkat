@@ -941,8 +941,7 @@ describe("identity family on a real gateway", () => {
     },
   );
 
-  // No schedule targets the agent here, so each first answer says that none
-  // was followed; a replay states nothing of them.
+  // No schedule targets this agent. Each attempt reports zero.
   it(
     "a change that stops or restores an agent says what became of its schedules",
     { skip },
@@ -971,7 +970,7 @@ describe("identity family on a real gateway", () => {
           assert.ok(replay.outcome === "done", JSON.stringify(replay));
           assert.equal(replay.operationId, first.operationId);
           assert.deepEqual(replay.agents.map((agent) => agent.name), ["editor"]);
-          assert.equal(replay.agents[0].schedules, null, change);
+          assert.deepEqual(replay.agents[0].schedules, noneFollowed, change);
           const read = await identities.operation({ requestId: `${change}-editor` });
           assert.ok(read.outcome === "done", JSON.stringify(read));
           assert.equal(read.agents[0].schedules, null, change);

@@ -92635,17 +92635,6 @@ function agentOutcomeOf(value) {
     ...schedules ? { schedules } : {}
   };
 }
-function keepFirstSchedules(first, again) {
-  if (!("agents" in first) || !("agents" in again)) return again;
-  let kept = false;
-  const agents = again.agents.map((agent) => {
-    const said = first.agents.find((known) => known.name === agent.name)?.schedules;
-    if (agent.schedules || !said) return agent;
-    kept = true;
-    return { ...agent, schedules: { ...said, askedAgain: true } };
-  });
-  return kept ? { ...again, agents } : again;
-}
 function parseIdentityOutcome(value) {
   const raw = rawOf2(value);
   const operationId = textOf7(raw?.operation_id) ?? "";
@@ -92955,11 +92944,7 @@ function schedulesWords(followed) {
   const sentence3 = schedulesSentence(followed, done);
   if (sentence3) lines.push(sentence3);
   if (followed.incomplete) {
-    if (followed.askedAgain) {
-      lines.push("Not every schedule could be changed at first. The team was asked again to follow the rest.");
-    } else {
-      lines.push(sentence3 ? "Not every schedule could be changed. Try again to follow the rest." : "Its schedules could not be changed. Try again to follow them.");
-    }
+    lines.push(sentence3 ? "Not every schedule could be changed. Try again to follow the rest." : "Its schedules could not be changed. Try again to follow them.");
   }
   return lines;
 }
@@ -92977,7 +92962,7 @@ function plannedSchedulesWords(planned) {
   }
 }
 function schedulesOweRetry(outcome) {
-  return "agents" in outcome && outcome.agents.some((agent) => agent.schedules?.incomplete === true && !agent.schedules.askedAgain);
+  return "agents" in outcome && outcome.agents.some((agent) => agent.schedules?.incomplete === true);
 }
 var ROSTER_LISTING_SUPERSEDED_NOTE = "The host's configuration lists an agent of this name too. That entry is not applied: this agent runs from its own record, and a change made here changes that record.";
 function outcomeWords2(change, outcome, name2) {
@@ -93041,7 +93026,7 @@ function outcomeWords2(change, outcome, name2) {
   lines.push(...schedulesWords(agent?.schedules));
   const instructions = instructionOutcomeWords(agent?.instructions);
   if (instructions) lines.push(instructions);
-  return { tone: "ok", title, lines };
+  return { tone: schedulesOweRetry(outcome) ? "warn" : "ok", title, lines };
 }
 var REFUSAL_SENTENCES2 = {
   profile_unknown: "This team has no such profile. Pick one of the team's profiles.",
@@ -94802,7 +94787,6 @@ function IdentityResultNotice({
 }
 function useChangeSender(api, change, name2) {
   const slot = import_react107.default.useRef(null);
-  const first = import_react107.default.useRef(null);
   const [busy, setBusy] = import_react107.default.useState(false);
   const [result, setResult] = import_react107.default.useState(null);
   const alive = import_react107.default.useRef(true);
@@ -94816,14 +94800,7 @@ function useChangeSender(api, change, name2) {
     slot.current = requestIdFor(slot.current, change, request, api.mintRequestId);
     const requestId2 = slot.current.requestId;
     setBusy(true);
-    let answer = await api.change(change, request, requestId2, name2);
-    if (answer.kind === "outcome") {
-      if (first.current?.requestId === requestId2) {
-        answer = { kind: "outcome", outcome: keepFirstSchedules(first.current.outcome, answer.outcome) };
-      } else {
-        first.current = { requestId: requestId2, outcome: answer.outcome };
-      }
-    }
+    const answer = await api.change(change, request, requestId2, name2);
     if (alive.current) {
       setBusy(false);
       setResult(answer);
@@ -95680,9 +95657,12 @@ function AgentChangeConfirm({
   const busy = reading || sender2.busy;
   const open = keepsForm(sender2.result);
   const { rootRef, cancelRef, onKeyDown } = useConfirmDialog(onClose, busy);
-  import_react107.default.useEffect(() => {
-    if (!open) cancelRef.current?.focus({ preventScroll: true });
-  }, [open, cancelRef]);
+  import_react107.default.useLayoutEffect(() => {
+    const root4 = rootRef.current;
+    if (!open && root4 && !root4.contains(root4.ownerDocument.activeElement)) {
+      cancelRef.current?.focus({ preventScroll: true });
+    }
+  }, [open, busy, sender2.result, rootRef, cancelRef]);
   return /* @__PURE__ */ (0, import_jsx_runtime134.jsxs)(
     "div",
     {
@@ -123876,7 +123856,7 @@ function useAlerts(input) {
 // src/lib/console-bundle.ts
 var APP_SCRIPT_VERSION = /\/console-app\.js\?(?:[^#]*&)?v=([0-9A-Za-z._-]+)/;
 function builtBeside() {
-  const named = true ? "3fe2cf796e5d".trim() : "";
+  const named = true ? "a6c82e171b98".trim() : "";
   return named || void 0;
 }
 function loadedByThePage(page2) {

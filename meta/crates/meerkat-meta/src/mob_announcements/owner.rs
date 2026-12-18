@@ -4040,7 +4040,7 @@ impl AnnouncementService {
         match committed.after {
             AfterCommit::AuditAdmission => {
                 self.audit_delivered_across_revocation(&committed.batch, now)
-                    .await
+                    .await;
             }
             AfterCommit::Observe => {}
             AfterCommit::Submit => {

@@ -38,7 +38,7 @@ enum Request {
     Decide(bool, oneshot::Sender<String>),
     Find(
         super::finder::ConfirmedNeed,
-        oneshot::Sender<super::Result<meerkat_connect::provisioning::lead::ReadLead>>,
+        oneshot::Sender<super::Result<super::finder::Found>>,
     ),
     Cache(Vec<u8>, oneshot::Sender<super::Result<std::path::PathBuf>>),
     Preview(Vec<u8>, oneshot::Sender<Result<reload::Preview, String>>),

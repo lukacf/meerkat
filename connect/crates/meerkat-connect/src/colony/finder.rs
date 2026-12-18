@@ -1,11 +1,16 @@
 //! A host opt-in for one public question, independent of the selected team.
 //! This stage has no route to the team, catalog, accounts or activation.
 use super::{Result, draft::ask};
-use meerkat_connect::provisioning::lead::ReadLead;
+use meerkat_connect::provisioning::{
+    Id,
+    http::{PublicInspection, PublicInventory},
+    lead::ReadLead,
+};
 use meerkat_core::Config;
 use std::io::BufRead;
 
 mod agent;
+pub(super) use agent::check_host;
 
 #[derive(Clone, Copy)]
 pub(super) struct Finder<'a> {
@@ -42,22 +47,53 @@ pub(super) struct Settings {
     pub search: Search,
 }
 
+pub(super) struct Found {
+    pub lead: ReadLead,
+    pub inspection: Option<Box<PublicInspection>>,
+}
+
 // Only the terminal confirmation below constructs this request. Keep the
 // approved model and search route bound to it across the stdio channel.
 pub(super) struct ConfirmedNeed {
+    inventory: Option<Box<PublicInventory>>,
     need: String,
     settings: Settings,
+    approved_search: Search,
+}
+
+fn approve_search(settings: &Settings, listed: bool, answer: &str) -> Result<Search> {
+    match answer {
+        "find" => Ok(settings.search),
+        "list-only" if listed && settings.search != Search::Off => Ok(Search::Off),
+        _ => Err("Search cancelled".into()),
+    }
 }
 
 impl Finder<'_> {
-    pub(super) async fn query(&self, request: ConfirmedNeed) -> Result<ReadLead> {
+    pub(super) async fn query(&self, request: ConfirmedNeed) -> Result<Found> {
         if &request.settings != self.settings {
             return Err("Finder settings changed. Confirm the request again.".into());
         }
-        Ok(Box::pin(agent::suggest(self.config, self.settings, &request.need)).await?)
+        let effective = Settings {
+            search: request.approved_search,
+            ..request.settings
+        };
+        let lead = Box::pin(agent::suggest(
+            self.config,
+            &effective,
+            &request.need,
+            request.inventory.as_deref(),
+        ))
+        .await?;
+        let inspection = if let Some(inventory) = request.inventory {
+            Some(Box::new(inventory.select(Id::new(&lead.operation)?)?))
+        } else {
+            None
+        };
+        Ok(Found { lead, inspection })
     }
 
-    pub(super) fn find(&self, input: &mut impl BufRead) -> Result<Option<ReadLead>> {
+    pub(super) fn find(&self, input: &mut impl BufRead) -> Result<Option<Found>> {
         let request = confirm(self.settings, None, input)?;
         // The local operator holds the stdin lock while collecting a draft.
         let result = tokio::task::block_in_place(|| {
@@ -87,7 +123,17 @@ pub(super) fn confirm(
             "Untrusted member suggestion   {text:?}\nType suggested to select it, or enter your own description."
         );
     }
+    eprintln!(
+        "Type /explore to choose from the operations of a public MCP server before asking Finder."
+    );
     let mut need = ask(input, "What should a hosted MCP service read")?;
+    let inventory = if need == "/explore" {
+        let listing = super::draft::explore(input)?;
+        need = ask(input, "Public need for this server")?;
+        Some(Box::new(listing))
+    } else {
+        None
+    };
     if need == "suggested" {
         need = suggestion
             .ok_or("No current suggestion for this member and read")?
@@ -99,6 +145,11 @@ pub(super) fn confirm(
         "Send {need:?} to model {:?}. This can incur provider charges.",
         settings.model
     );
+    if inventory.is_some() {
+        eprintln!(
+            "Share endpoint and listed names with Finder. No schemas, descriptions or account data will be sent."
+        );
+    }
     match settings.search {
         Search::Core => eprintln!(
             "Web search is enabled. The search provider may also receive this information."
@@ -108,10 +159,19 @@ pub(super) fn confirm(
         ),
         Search::Off => eprintln!("Web search is off. The model may have outdated information."),
     }
-    if ask(input, "Type find to ask Connect or press Enter to cancel")? != "find" {
-        return Err("Search cancelled".into());
+    if inventory.is_some() && settings.search != Search::Off {
+        eprintln!(
+            "Type list-only instead to send the need, endpoint and names to the model without web search for this request."
+        );
+    }
+    let answer = ask(input, "Type find to ask Connect or press Enter to cancel")?;
+    let approved_search = approve_search(settings, inventory.is_some(), &answer)?;
+    if approved_search != settings.search {
+        eprintln!("Finder will use the listing with web search off.");
     }
     Ok(ConfirmedNeed {
+        approved_search,
+        inventory,
         need,
         settings: settings.clone(),
     })
@@ -129,9 +189,7 @@ pub(super) fn describe(lead: &ReadLead) -> Result<()> {
         lead.operation,
         serde_json::to_string(&lead.public_arguments)?
     );
-    eprintln!(
-        "The host has not followed the citation. Choose an independently verified endpoint. Press Enter to cancel."
-    );
+    eprintln!("The host has not followed the citation. Press Enter to cancel.");
     Ok(())
 }
 
@@ -143,6 +201,27 @@ mod tests {
         assert!(model_id("provider/model-1.2").is_ok());
         for bad in ["", "-a", "a b", "a\nb", "a\u{202e}", &"a".repeat(257)] {
             assert!(model_id(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn list_only_requires_an_inventory_and_never_changes_host_defaults() {
+        for search in [Search::Core, Search::Exa, Search::Off] {
+            let settings = Settings {
+                model: "provider/model".into(),
+                search,
+            };
+            assert!(approve_search(&settings, false, "list-only").is_err());
+            assert!(approve_search(&settings, true, "yes").is_err());
+            let choice = approve_search(&settings, true, "list-only");
+            if search == Search::Off {
+                assert!(choice.is_err());
+            } else {
+                assert!(choice.unwrap() == Search::Off);
+            }
+            for listed in [true, false] {
+                assert!(approve_search(&settings, listed, "find").unwrap() == search);
+            }
         }
     }
 

@@ -10,7 +10,7 @@ use meerkat_connect::{
     hosted_read::HostedSuggestions,
     provisioning::{
         Id,
-        http::{PublicInspection, PublicReadProfile},
+        http::{PublicInspection, PublicInventory, PublicReadProfile},
         lead::ReadLead,
     },
 };
@@ -139,6 +139,60 @@ fn drive<F: std::future::Future>(request: F) -> Result<F::Output> {
     })
 }
 
+/// Discover on the operator side. Retain the exact closed listing through
+/// model selection, never reconnect based on a model response.
+pub(super) fn explore(input: &mut impl BufRead) -> Result<PublicInventory> {
+    eprintln!(
+        "Choose an independently verified account-free public HTTPS server. Do not include secrets."
+    );
+    loop {
+        let source = ask(input, "Public MCP URL or registry")?;
+        let url = if source == "registry" {
+            let Some(url) = registry::lookup(input, None)? else {
+                continue;
+            };
+            url
+        } else {
+            source
+        };
+        confirm_listing(input, &url)?;
+        match drive(PublicInventory::discover(Id::new("public-read")?, url))? {
+            Ok(listing) => {
+                eprintln!(
+                    "Untrusted operation names   {}",
+                    serde_json::to_string(listing.operations())?
+                );
+                return Ok(listing);
+            }
+            Err(error) => eprintln!(
+                "Listing stopped. {error}. Choose an endpoint again or press Enter to cancel."
+            ),
+        }
+    }
+}
+
+fn confirm_listing(input: &mut impl BufRead, url: &str) -> Result<()> {
+    if url.len() > 2048 || !meerkat_connect::provisioning::lead::citation(url) {
+        return Err(
+            "Expected a canonical public HTTPS endpoint without credentials or query".into(),
+        );
+    }
+    let parsed = url::Url::parse(url)?;
+    let domain = parsed.domain().ok_or("Expected a public domain")?;
+    eprintln!(
+        "List public operations at {url:?}. This sends an MCP handshake and lists tools without an account. It does not call a tool."
+    );
+    let confirmation = format!("inspect {domain}");
+    if ask(
+        input,
+        &format!("Type {confirmation} to contact this endpoint or press Enter to cancel"),
+    )? != confirmation
+    {
+        return Err("Inspection cancelled".into());
+    }
+    Ok(())
+}
+
 fn inspect_public(
     input: &mut impl BufRead,
     server: &str,
@@ -174,6 +228,11 @@ fn inspect_public(
             None => PublicInspection::inspect(server, url.to_owned(), operation).await,
         }
     })??;
+    show_inspection(&inspection);
+    Ok(inspection)
+}
+
+fn show_inspection(inspection: &PublicInspection) {
     eprintln!(
         "Untrusted provider description   {:?}\nAudience   {:?}\nUntrusted input schema   {:?}\nDefinition SHA-256   {}",
         inspection.provider_description(),
@@ -184,7 +243,6 @@ fn inspect_public(
     eprintln!(
         "Verify that the operation is read-only and the fixed arguments limit the entire scope."
     );
-    Ok(inspection)
 }
 
 fn http_route(
@@ -258,6 +316,16 @@ fn http_route(
     } else {
         None
     };
+    finish_route(input, row, lead, operation, inspection)
+}
+
+fn finish_route(
+    input: &mut impl BufRead,
+    mut row: Value,
+    lead: Option<ReadLead>,
+    operation: String,
+    inspection: Option<PublicInspection>,
+) -> Result<Value> {
     let arguments: PublicReadArguments = if let Some(lead) = lead {
         if inspection.is_some() {
             eprintln!(
@@ -551,6 +619,22 @@ mod tests {
     const MIXED: &[u8] = include_bytes!("../../tests/fixtures/portable/team.json");
 
     #[test]
+    fn exploration_rejects_unreviewed_destinations_before_connecting() {
+        for row in [
+            "https://example.org/mcp\ninspect\n",
+            "https://example.org/mcp\ninspect other.org\n",
+            "https://example.org/mcp\ninspect example.org",
+            "https://example.org/mcp?query=x\n",
+            "https://private@example.org/mcp\n",
+            "http://127.0.0.1:1234/mcp\n",
+            "https://127.0.0.1/mcp\n",
+            "registry\nexample\nno\n",
+        ] {
+            assert!(explore(&mut row.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
     fn startup_uses_only_required_scopes_and_keeps_the_excerpt_out_of_the_description() {
         let team = PortableTeam::parse("launch-brief", MIXED).unwrap();
         let mut input = "launch_history\r\nFriday at 10 a.m.\r\nnext\n".as_bytes();
@@ -717,7 +801,15 @@ mod tests {
         assert!(choose_source(&mut "profile\n".as_bytes(), false, true, Some(&lead)).is_err());
         lead.operation = "microsoft_docs_search".into();
         let mut input = "profile\ncancel\nnext\n".as_bytes();
-        let error = found(&mut input, lead, json!({})).unwrap_err();
+        let error = found(
+            &mut input,
+            super::super::finder::Found {
+                lead,
+                inspection: None,
+            },
+            json!({}),
+        )
+        .unwrap_err();
         assert_eq!(error.to_string(), "Inspection cancelled");
         assert_eq!(input, b"next\n");
     }
@@ -760,12 +852,15 @@ mod tests {
 
     #[test]
     fn finder_does_not_supply_the_public_endpoint_or_change_the_verified_operation() {
-        let lead = || ReadLead {
-            provider: "Docs".into(),
-            source: "https://example.invalid/docs".into(),
-            operation: "search".into(),
-            rationale: "Look up documentation".into(),
-            public_arguments: Default::default(),
+        let lead = || super::super::finder::Found {
+            inspection: None,
+            lead: ReadLead {
+                provider: "Docs".into(),
+                source: "https://example.invalid/docs".into(),
+                operation: "search".into(),
+                rationale: "Look up documentation".into(),
+                public_arguments: Default::default(),
+            },
         };
         for url in [
             "http://example.invalid/mcp",

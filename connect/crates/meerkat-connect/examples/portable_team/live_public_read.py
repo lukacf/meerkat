@@ -22,6 +22,9 @@ OPERATION = "microsoft_docs_search"
 DEFINITION = "3a459423980a2de9e2ab05f526450ac53d56a3516cc0747f37f4bc9a16af325a"
 NEED = ("Microsoft Learn MCP server official documentation search tool name "
         "to search Microsoft Learn for AzureFunctions using a query string")
+EXPLORE_NEED = ("Search Microsoft Learn documentation using AzureFunctions as the exact "
+                "query string. Cite the official Microsoft Learn MCP server documentation.")
+ARGUMENTS = '{"query":"AzureFunctions"}'
 QUESTION = ("Use the azure_docs tool now to check the latest documentation. Give me "
             "the title and exact https://learn.microsoft.com/ link of the first "
             "article in this result. If the tool fails, say so without guessing.")
@@ -146,7 +149,8 @@ def approve_addition(send, approval):
     if (route["url"] != ENDPOINT or route["raw_operation"] != OPERATION
             or route["public_definition_sha256"] != DEFINITION
             or route["public_arguments"] != {"query": "AzureFunctions"}
-            or read["identity"] != "researcher:main" or read["resource"] != "azure-docs"):
+            or read["identity"] != "researcher:main" or read["resource"] != "azure-docs"
+            or read["operation"] != "documents.read" or read["purpose"] != "weekly-summary"):
         raise AssertionError("Unexpected optional read")
     digest = hashlib.sha256(approval[start:end].encode()).hexdigest()
     require("Type connect " + digest, approval)
@@ -160,10 +164,11 @@ def approve_addition(send, approval):
     print("Verified separate grant for the reviewed public read.", flush=True)
 
 
-def select_registry_lead(send, found):
-    require(r"^Type registry to look up a public server in the MCP Registry\.$", found)
+def select_registry_lead(send, *, explore=False):
     query = send("registry")
     require("Public registry keyword", query)
+    if explore and "Suggested keyword from the unverified provider name" in query:
+        raise AssertionError("Unexpected provider suggestion before Finder")
     proposed = re.search(r'^Suggested keyword from the unverified provider name   "microsoft-learn"\.', query, re.M)
     review = send("/suggested" if proposed else "microsoft-learn")
     print("Registry keyword from", "Finder provider name" if proposed else "operator", flush=True)
@@ -177,12 +182,65 @@ def select_registry_lead(send, found):
                    + r' version "[^"\r\n]+" at ' + endpoint + '$', send("search"))
     selected = send(lead.group(1))
     require(r'^Selected ' + server + ' at ' + endpoint + '$', selected)
+    print("Selected Microsoft Learn from the public MCP Registry.", flush=True)
+    return selected
+
+
+def inspect_registry_lead(send, found):
+    require(r"^Type registry to look up a public server in the MCP Registry\.$", found)
+    selected = select_registry_lead(send)
     require("Type the independently verified read-only operation", selected)
     inspection = send(OPERATION)
-    require(r'^Inspect ' + endpoint + ' for ' + OPERATION + r'\.', inspection)
+    require(r'^Inspect "' + re.escape(ENDPOINT) + '" for ' + OPERATION + r'\.', inspection)
     require(r"^Matching profile\. Expected definition SHA-256 " + DEFINITION + "$", inspection)
     require(r"Type inspect learn\.microsoft\.com", inspection)
-    print("Selected Microsoft Learn from the public MCP Registry.", flush=True)
+
+
+def review_suggestion(send, found, args):
+    inspect = "inspect"
+    if args.registry:
+        inspect_registry_lead(send, found)
+        inspect = "inspect learn.microsoft.com"
+    elif args.profile:
+        require(r"^Type profile to review " + OPERATION + " on " + re.escape(ENDPOINT)
+                + r"\. Expected definition SHA-256 " + DEFINITION + "$", found)
+        selection = send("profile")
+        require(r'^Inspect "' + re.escape(ENDPOINT) + '" for ' + OPERATION + r'\.', selection)
+        require("Type inspect", selection)
+        print("Selected the reviewed profile without entering a URL or operation.", flush=True)
+    else:
+        send("public")
+        send(ENDPOINT)
+        require("Type inspect", send(OPERATION))
+    require("^Definition SHA-256   " + DEFINITION + "$", send(inspect))
+    return send(ARGUMENTS)
+
+
+def explore_server(send, registry):
+    require("Public MCP URL or registry", send("/explore"))
+    inspection = select_registry_lead(send, explore=True) if registry else send(ENDPOINT)
+    require(r'^List public operations at "' + re.escape(ENDPOINT) + r'"\.', inspection)
+    require(r"Type inspect learn\.microsoft\.com\b", inspection)
+    listing = send("inspect learn.microsoft.com")
+    names = json.loads(require(r'^Untrusted operation names   (\[.*\])$', listing).group(1))
+    if (not all(isinstance(name, str) for name in names)
+            or OPERATION not in names or len(set(names)) != len(names)):
+        raise AssertionError("Expected unique operation names including the reviewed read")
+    require("Public need for this server", listing)
+    disclosure = send(EXPLORE_NEED)
+    require(r"Share endpoint and listed names with Finder\.", disclosure)
+    return disclosure
+
+
+def review_exploration(send, found):
+    require(r'^Selected "' + re.escape(OPERATION) + '" at "' + re.escape(ENDPOINT) + r'"\.$', found)
+    require("^Definition SHA-256   " + DEFINITION + "$", found)
+    require("Type read to confirm this operation", found)
+    suggestion = send("read")
+    if re.findall(r"^Suggested public arguments   (.*)$", suggestion, re.M) != [ARGUMENTS]:
+        raise AssertionError("Expected only the reviewed AzureFunctions query")
+    require("Type use", suggestion)
+    return send("use")
 
 
 def exercise(args, root):
@@ -193,40 +251,60 @@ def exercise(args, root):
     command.extend(["--review-local", "launch-brief", digest])
     review = "open launch-brief"
     print("Forge member", args.provider, args.model, "and Finder via host model routing", flush=True)
-    with host([*command, "--find-reads", args.model, "--exa-search"], root) as send:
+    search = [] if args.no_search else ["--exa-search"]
+    with host([*command, "--find-reads", args.model, *search], root) as send:
         require("Type open launch-brief", send())
         if args.optional:
             require("Team ready", send(review, "operator > "))
             require("/connect 1", send("/reads", "operator > "))
-            send("/connect 1")
+            initial = send("/connect 1")
         else:
             require("Unique tool name", send(review))
-            send("/find")
-        require("send this public description to Exa", send(NEED))
-        found = send("find")
-        if "Finder stopped." in found:
-            raise RuntimeError("Finder stopped before proposing a read. Check model and search availability.")
-        require(r'Citation (?:and operation name appeared together|found\.)', found)
-        require(r'^Operation "microsoft_docs_search"$', found)
+            initial = send("/find")
+        require("What should a hosted MCP service read", initial)
+        disclosure = explore_server(send, args.registry) if args.explore else send(NEED)
+        if args.no_search:
+            require(r"^Web search is off\.", disclosure)
+            print("Selection from the live server listing with web search disabled.", flush=True)
+        else:
+            require("send this public description to Exa", disclosure)
+        require("Type find", disclosure)
+        if args.list_only:
+            require("Type list-only", disclosure)
+            found = send("list-only")
+            require(r"^Finder will use the listing with web search off\.", found)
+            print("Web search disabled for this selection on an Exa-enabled host.", flush=True)
+        else:
+            found = send("find")
+        # Report only known stages. Never echo provider messages or transcripts.
+        if re.search(r'^(Finder stopped|Addition declined)\.', found, re.M):
+            for marker, stage in (
+                ("Public connector research", "public research unavailable or declined"),
+                ("Could not start the finder", "model setup failed"),
+                ("Finder turn failed", "model turn failed"),
+                ("No usable read suggestion", "model declined or returned an unusable read"),
+                ("Finder timed out", "timeout"),
+                ("Expected one matching public operation", "operation outside the listing or invalid schema"),
+                ("The public tool definition changed", "profile digest mismatch"),
+            ):
+                if marker in found:
+                    raise RuntimeError("Finder stopped during selection, " + stage)
+            raise RuntimeError("Finder stopped before proposing a read")
+        if re.search(r"^Citation absent from this session", found, re.M):
+            raise AssertionError("Proposed citation missing from the public search results")
+        if args.no_search or args.list_only:
+            if re.search(r'^Citation (?:and |found\.|absent )', found, re.M):
+                raise AssertionError("Unexpected search evidence with web search disabled")
+        else:
+            require(r'^Citation (?:and operation name appeared together in an unverified Exa result\.'
+                    r'|found\. Operation name absent from its Exa excerpts\.)', found)
+        require(rf'^Operation "{OPERATION}"$', found)
         require(r'^Citation "https://(?:learn\.microsoft\.com/[^"]+|github\.com/(?i:microsoftdocs/mcp)(?:/[^"]*)?)"$', found)
         print("Finder suggested the reviewed operation with a Microsoft citation.", flush=True)
-        inspect = "inspect"
-        if args.registry:
-            select_registry_lead(send, found)
-            inspect = "inspect learn.microsoft.com"
-        elif args.profile:
-            require(r"^Type profile to review " + OPERATION + " on " + re.escape(ENDPOINT)
-                    + r"\. Expected definition SHA-256 " + DEFINITION + "$", found)
-            selection = send("profile")
-            require(r'^Inspect "' + re.escape(ENDPOINT) + '" for ' + OPERATION + r'\.', selection)
-            require("Type inspect", selection)
-            print("Selected the reviewed profile without entering a URL or operation.", flush=True)
+        if args.explore:
+            approval = review_exploration(send, found)
         else:
-            send("public")
-            send(ENDPOINT)
-            require("Type inspect", send(OPERATION))
-        require("^Definition SHA-256   " + DEFINITION + "$", send(inspect))
-        approval = send('{"query":"AzureFunctions"}')
+            approval = review_suggestion(send, found, args)
         if args.optional:
             approve_addition(send, approval)
         else:
@@ -275,7 +353,19 @@ if __name__ == "__main__":
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--profile", action="store_true", help="Select the built-in Microsoft Learn profile")
     source.add_argument("--registry", action="store_true", help="Find Microsoft Learn in the public MCP Registry")
+    parser.add_argument("--explore", action="store_true",
+                        help="List operations before asking Finder. Works with --registry and excludes --profile.")
+    search = parser.add_mutually_exclusive_group()
+    search.add_argument("--no-search", action="store_true",
+                        help="Test --explore without Exa. Still uses a real model and live MCP tools.")
+    search.add_argument("--list-only", action="store_true",
+                        help="Test --explore with web search disabled for one request on an Exa-enabled host.")
     parser.add_argument("--provider", default="anthropic")
     parser.add_argument("--model", required=True)
+    args = parser.parse_args()
+    if (args.no_search or args.list_only) and not args.explore:
+        parser.error("--no-search and --list-only require --explore")
+    if args.explore and args.profile:
+        parser.error("--explore cannot be used with --profile")
     with TemporaryDirectory() as work:
-        exercise(parser.parse_args(), Path(work).resolve())
+        exercise(args, Path(work).resolve())

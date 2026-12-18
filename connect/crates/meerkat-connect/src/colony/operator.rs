@@ -730,7 +730,20 @@ pub(super) fn run_local<B: BufRead>(
             || (line.starts_with('{') && line.contains("\"arms\"") && line.contains("\"metric\""));
         if plan_reply
             || replay_reply
-            || (review.finder.is_some() && matches!(line, "find" | "use" | "url"))
+            || (review.finder.is_some()
+                && (matches!(
+                    line,
+                    "find"
+                        | "list-only"
+                        | "use"
+                        | "url"
+                        | "read"
+                        | "registry"
+                        | "search"
+                        | "inspect"
+                ) || line
+                    .strip_prefix("inspect ")
+                    .is_some_and(|host| !host.contains(char::is_whitespace))))
             || ((!review.publications.is_empty() || review.finder.is_some()) && line == "suggested")
             || matches!((fields.next(),fields.next(),fields.next()),
                 (Some("playtest" | "iterate" | "publish" | "daily" | "connect" | "service" | "background" | "stop"), Some(digest), None)
@@ -1450,14 +1463,14 @@ revise B
         let hints = RefCell::new(Vec::new());
         let turns = std::cell::Cell::new(0);
         let input = format!(
-            "Check\n/connect 2\n/connect 1\nfind\nuse\nurl\nsuggested\nconnect {}\nAgain\n/connect 1\n/quit\n",
+            "Check\n/connect 2\n/connect 1\nfind\nlist-only\nuse\nurl\nsuggested\nregistry\nsearch\ninspect example.org\nread\nconnect {}\ninspect the reports\n/connect 1\n/quit\n",
             "a".repeat(64)
         );
         run_local(MEMBER, &review,&mut input.as_bytes(),|line| {
             let req:Value = serde_json::from_str(&line)?;
             let result = match req["method"].as_str().unwrap() {
                 "meta/send" => {
-                    assert!(matches!(req["params"]["content"].as_str(),Some("Check"|"Again")));
+                    assert!(matches!(req["params"]["content"].as_str(),Some("Check"|"inspect the reports")));
                     json!({"turn":{"ticket":TICKET}})
                 }
                 "meta/wait_for_turn" => {

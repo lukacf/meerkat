@@ -100,6 +100,11 @@ impl PublicInventory {
         })
     }
 
+    /// Exact endpoint the host selected for this closed listing.
+    pub fn endpoint(&self) -> &str {
+        &self.url
+    }
+
     /// Untrusted names for proposing one candidate. They establish no read scope.
     pub fn operations(&self) -> &[String] {
         &self.operations
@@ -107,7 +112,12 @@ impl PublicInventory {
 
     /// Inspect one exact operation from the same listing without reconnecting.
     pub fn select(self, operation: Id) -> Result<PublicInspection, HttpOfferError> {
-        PublicInspection::select(self.server, self.url, operation, &self.tools)
+        let profile = PublicReadProfile::for_endpoint(&self.url, operation.as_str());
+        let inspection = PublicInspection::select(self.server, self.url, operation, &self.tools)?;
+        if let Some(profile) = profile {
+            profile.check(inspection.definition_digest())?;
+        }
+        Ok(inspection)
     }
 }
 
@@ -140,6 +150,11 @@ pub(super) fn definition_digest(tool: &ToolDef) -> Result<ContentDigest, HttpOff
 }
 
 impl PublicInspection {
+    /// Preserve the host's selection through review without a second URL input.
+    pub fn endpoint(&self) -> &str {
+        &self.url
+    }
+
     /// Contact a host-verified public HTTPS endpoint without an auth resolver.
     /// Check publisher and endpoint independently before calling this function.
     pub async fn inspect(server: Id, url: String, operation: Id) -> Result<Self, HttpOfferError> {
@@ -336,6 +351,26 @@ mod tests {
     fn named(name: impl Into<String>) -> ToolDef {
         let name: String = name.into();
         ToolDef::new(name, "Untrusted provider text", json!({"type":"object"}))
+    }
+
+    #[test]
+    fn selecting_from_a_listing_keeps_the_endpoint_and_enforces_profile_pins() {
+        let operation = "microsoft_docs_search";
+        let listed = inventory(vec![named(operation)]).unwrap();
+        let url = listed.endpoint().to_owned();
+        let chosen = listed.select(Id::new(operation).unwrap()).unwrap();
+        assert_eq!(chosen.endpoint(), url);
+
+        let listed = PublicInventory::from_tools(
+            Id::new("docs").unwrap(),
+            "https://learn.microsoft.com/api/mcp".into(),
+            vec![named(operation)],
+        )
+        .unwrap();
+        assert!(matches!(
+            listed.select(Id::new(operation).unwrap()),
+            Err(HttpOfferError::ProfileChanged)
+        ));
     }
 
     #[test]

@@ -108,10 +108,30 @@ fn manual(
 
 pub(in super::super) fn found(
     input: &mut impl BufRead,
-    lead: meerkat_connect::provisioning::lead::ReadLead,
-    row: Value,
+    found: super::super::finder::Found,
+    mut row: Value,
 ) -> Result<Value> {
+    let super::super::finder::Found { lead, inspection } = found;
     super::super::finder::describe(&lead)?;
+    if let Some(inspection) = inspection {
+        eprintln!(
+            "Selected {:?} at {:?}.",
+            lead.operation,
+            inspection.endpoint()
+        );
+        super::show_inspection(&inspection);
+        if ask(
+            input,
+            "Type read to confirm this operation is read-only or press Enter to cancel",
+        )? != "read"
+        {
+            return Err("Read selection cancelled".into());
+        }
+        row["url"] = json!(inspection.endpoint());
+        let operation = lead.operation.clone();
+        return super::finish_route(input, row, Some(lead), operation, Some(*inspection));
+    }
+    eprintln!("Choose an independently verified endpoint.");
     // Finder is only available to standalone hosts without confinement.
     let source = choose_source(input, false, true, Some(&lead))?;
     http_route(input, source, row, Some(lead))

@@ -165,9 +165,7 @@ pub(super) fn connect(
     args: &str,
     suggested: Option<&str>,
     input: &mut impl BufRead,
-    find: impl FnOnce(
-        super::finder::ConfirmedNeed,
-    ) -> Result<meerkat_connect::provisioning::lead::ReadLead>,
+    find: impl FnOnce(super::finder::ConfirmedNeed) -> Result<super::finder::Found>,
     preview: impl FnOnce(Vec<u8>) -> Result<Preview>,
     cache: impl FnOnce(Vec<u8>) -> Result<PathBuf>,
 ) -> Result<Option<Change>> {

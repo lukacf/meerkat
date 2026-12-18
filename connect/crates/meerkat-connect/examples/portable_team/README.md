@@ -266,8 +266,8 @@ first. Use the absolute path of the trusted colony host. Set `MODEL_CONFIG`
 to your standalone Meerkat configuration and `MODEL` to an available
 Claude model. Forge compiles a one-member blueprint for the selected
 provider (default `--provider anthropic`). Finder uses the host's routing
-for the same model ID. The model provider, Exa and Microsoft Learn
-receive public data. Model calls can incur charges.
+for the same model ID. The model provider and Microsoft Learn receive
+public data, as does Exa when search is enabled. Model calls can incur charges.
 
 ```sh
 sample=connect/crates/meerkat-connect/examples/portable_team
@@ -278,6 +278,13 @@ meta/installer/.venv/bin/python -B "$sample/live_public_read.py" /absolute/path/
 Choose one of these discovery paths for a startup read or add `--optional`
 for a running team.
 
+* `--explore` asks Finder to select from a [live tool listing](#choose-a-read-from-the-servers-tool-list)
+  using a task that omits the operation name. It checks the selected
+  operation, endpoint, definition and proposed query before acceptance.
+  Add `--registry` to choose the server from the directory first.
+  Use `--no-search` to start the host without web search or `--list-only`
+  to turn it off for one request on a host configured with Exa. Both
+  paths still use a live MCP service and the selected model.
 * With no extra flag, the exercise enters a known Microsoft Learn URL.
 * `--profile` selects the built-in endpoint and operation.
 * `--registry` exercises [public directory lookup](#look-up-a-hosted-server).
@@ -337,6 +344,40 @@ This read-only check expects one successful fixed read, a citation to
 the first article, the exact brief in the dependent step and a reviewer
 reply. A peer message attempt fails the check even if the workflow
 completed. The check cannot assess the quality of either answer.
+
+## Choose a read from the server's tool list
+
+If you know which service to use but not its MCP tool names, start
+`/find` for a required read or `/connect N` for an optional one. Both
+require [Finder](#find-a-missing-startup-read). At the public description
+prompt, type `/explore`. This works with public HTTPS services that need
+no account.
+
+1. Enter a verified MCP URL or type `registry` to
+   [select a directory result](#look-up-a-hosted-server) using steps
+   1–3 below. Never include secrets. Check the exact address and
+   publisher. Confirm `inspect HOST` to contact that address and list
+   operations. The host closes the connection without calling a tool.
+2. Check the displayed names and enter your public need. For example,
+   “Search Microsoft Learn documentation using AzureFunctions as the
+   exact query string.” Confirm `find` to share that description, the
+   endpoint and operation names with Finder. The host keeps descriptions
+   and schemas local during selection. With `--exa-search`, Exa gets
+   only the public description with search instructions. With
+   `--web-search`, the model can include any shared details in queries.
+   To skip web search for this request, type `list-only` in place of
+   `find` when offered. Finder still receives the public description,
+   endpoint and names. Verify its citation yourself.
+3. Finder proposes one read from that listing. Check the citation,
+   selected operation and original definition. A missing operation or
+   changed built-in definition stops the selection. Confirm `read` only
+   if the operation is read-only and appropriate. Type `use` to accept
+   the fixed public arguments or enter corrected JSON. The host checks
+   the arguments against the selected schema.
+4. Check the final member, purpose and destination before authorizing
+   startup or a deployment update. Adding an optional read still
+   requires a separate grant. Reopening the team uses the saved scope
+   without running discovery again.
 
 ## Look up a hosted server
 
@@ -402,7 +443,8 @@ and you want search, choose one option at launch.
   cannot establish that a search occurred.
 
 1. Review the team. At the tool name prompt for a missing required read,
-   type `/find`. Describe the public service and the data you need in
+   type `/find`. Type `/explore` to [start from a live listing](#choose-a-read-from-the-servers-tool-list)
+   or describe the public service and the data you need in
    up to 256 bytes. For example, “Find a hosted MCP service for looking
    up a public holiday in Sweden on 2027-01-01.” Keep private selectors,
    project details, URLs with secrets and account data out of the question.
@@ -953,7 +995,8 @@ apply as at startup. Forge can be closed throughout.
    for example `/connect 1`. Check the member, operation, resource and
    purpose. The latest member reply can supply a proposed public search
    phrase for that one scope. It cannot initiate a search.
-2. Enter your own public description or type `suggested` to select the
+2. Type `/explore` to [select from a live listing](#choose-a-read-from-the-servers-tool-list),
+   enter your own public description or type `suggested` to select the
    member's wording. Check it for private details. Only `find` sends
    the displayed question to a fresh finder session. If setup stops and
    the terminal asks for `/resume-chat`, it discards input until you

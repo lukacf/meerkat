@@ -202,6 +202,11 @@ impl Open {
             startup: Default::default(),
         };
         let config = super::load_config(&mut options)?;
+        // Reject an incompatible Finder before terminal discovery can
+        // contact a directory or list a public server's operations.
+        if options.finder.is_some() {
+            super::finder::check_host(&config)?;
+        }
         if !team.plan.requirements()?.any(|row| !row.operator_reviewed) {
             if self.destination_sha256.is_some() {
                 return Err("no startup file expected for this team".into());

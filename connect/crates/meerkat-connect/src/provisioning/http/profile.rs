@@ -72,7 +72,7 @@ impl PublicReadProfile {
         Ok(inspection)
     }
 
-    fn check(self, actual: &ContentDigest) -> Result<(), HttpOfferError> {
+    pub(super) fn check(self, actual: &ContentDigest) -> Result<(), HttpOfferError> {
         if actual.as_str() != self.definition {
             return Err(HttpOfferError::ProfileChanged);
         }

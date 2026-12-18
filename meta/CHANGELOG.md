@@ -96,7 +96,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 - Console recovery checks interrupted sends against runtime admission
   without resubmitting them. If a status is unfamiliar, the Console
   preserves the message and warns you to inspect the runtime before
-  resending. A delivered input can still have a failed turn.
+  resending. If delivery finishes while recovery is checking admission,
+  recovery returns the recorded receipt. A delivered input can still
+  have a failed turn.
 - Announcement batches check the delivery ID and digest before settling.
   Topology recovery checks both endpoints after restart. Member replacement
   reports partial restoration separately from failed cleanup. Retirement

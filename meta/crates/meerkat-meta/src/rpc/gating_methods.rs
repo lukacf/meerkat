@@ -475,6 +475,14 @@ fn gating_decision_names() -> String {
         .join(", ")
 }
 
+pub(crate) fn gating_commit_unconfirmed_error() -> JsonRpcError {
+    JsonRpcError {
+        code: -32603,
+        message: "Approval state could not be confirmed. Refresh before retrying.".to_owned(),
+        data: Some(serde_json::json!({"kind":"gating_commit_unconfirmed"})),
+    }
+}
+
 #[cfg(test)]
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 mod tests {
@@ -513,13 +521,5 @@ mod tests {
             parse_gating_decision(" ").map_err(|error| error.message()),
             Err("decision must be one of: approve, reject, escalate".to_string())
         );
-    }
-}
-
-pub(crate) fn gating_commit_unconfirmed_error() -> JsonRpcError {
-    JsonRpcError {
-        code: -32603,
-        message: "Approval state could not be confirmed. Refresh before retrying.".to_owned(),
-        data: Some(serde_json::json!({"kind":"gating_commit_unconfirmed"})),
     }
 }

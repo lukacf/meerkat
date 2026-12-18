@@ -5186,7 +5186,27 @@ impl MetaConsoleAggregator {
             && matches!(native, NativeSendObservation::Admitted { .. })
             && let Some(claim) = self.inner.send_dispatch_claims.claim(&frame.id)
         {
-            accepted = self.settle_admitted_send(&frame, &claim).await?;
+            // The dispatcher can finish while we await the native read and
+            // release its claim before we acquire ours. A stale observation
+            // must neither overwrite its receipt nor turn it into an error.
+            let settled = match try_apply_owned_send(
+                &self.inner,
+                &frame,
+                &claim,
+                CheckedCommand::Admitted,
+                None,
+            )
+            .await?
+            {
+                Some(updated) => updated,
+                None => {
+                    let Some(current) = self.concurrent_send_receipt(&frame).await? else {
+                        return Ok(None);
+                    };
+                    current
+                }
+            };
+            accepted = accepted_from_frame(&settled);
         } else if frame.status == ConsoleFrameStatus::Submitted
             && native == NativeSendObservation::Absent
             && let Some(claim) = self.inner.send_dispatch_claims.claim(&frame.id)
@@ -5194,6 +5214,45 @@ impl MetaConsoleAggregator {
             accepted = self.settle_absent_submission(&frame, &claim).await?;
         }
         Ok(Some(ConsoleSendRecovery { accepted, native }))
+    }
+
+    /// Read back only a newer, settled revision of the same visible input.
+    /// A refused write alone says nothing about delivery.
+    async fn concurrent_send_receipt(
+        &self,
+        frame: &ConsoleFrame,
+    ) -> Result<Option<ConsoleFrame>, ConsoleSendError> {
+        let Some(current) = self
+            .inner
+            .store
+            .frame_by_dedupe_key_of_mob(frame.mob_id.as_ref(), &frame.dedupe_key)
+            .await
+            .map_err(ConsoleSendError::Log)?
+        else {
+            return Ok(None);
+        };
+        if current.id != frame.id
+            || current.mob_id != frame.mob_id
+            || current.dedupe_key != frame.dedupe_key
+            || current.runtime_key != frame.runtime_key
+            || current.identity != frame.identity
+            || current.interaction_id != frame.interaction_id
+            || current.session_id != frame.session_id
+            || current.conversation_id != frame.conversation_id
+            || !self
+                .timeline_frame_visible_for_query(&current, Some(current.identity.as_str()))
+                .await
+        {
+            return Ok(None);
+        }
+        if current.frame_version <= frame.frame_version
+            || SendState::from_send_frame_status(current.status).is_none_or(SendState::is_unsettled)
+        {
+            return Err(ConsoleSendError::State(
+                "send revision changed or transition refused",
+            ));
+        }
+        Ok(Some(current))
     }
 
     /// Settle, from native admission evidence, the console sends a previous
@@ -13700,6 +13759,22 @@ async fn apply_owned_send(
     command: CheckedCommand,
     note: Option<(&'static str, Value)>,
 ) -> Result<ConsoleFrame, ConsoleSendError> {
+    try_apply_owned_send(inner, frame, claim, command, note)
+        .await?
+        .ok_or(ConsoleSendError::State(
+            "send revision changed or transition refused",
+        ))
+}
+
+/// Only a refused conditional write returns None. Storage errors and a
+/// mismatched claim always propagate, even during read-only recovery.
+async fn try_apply_owned_send(
+    inner: &AggregatorInner,
+    frame: &ConsoleFrame,
+    claim: &SendDispatchClaim,
+    command: CheckedCommand,
+    note: Option<(&'static str, Value)>,
+) -> Result<Option<ConsoleFrame>, ConsoleSendError> {
     if claim.frame_id() != frame.id {
         return Err(ConsoleSendError::State(
             "send claim does not match the input",
@@ -13716,12 +13791,11 @@ async fn apply_owned_send(
         .await
         .map_err(ConsoleSendError::Log)?
     else {
-        return Err(ConsoleSendError::State(
-            "send revision changed or transition refused",
-        ));
+        return Ok(None);
     };
     emit_frame_updated(inner, updated)
         .await
+        .map(Some)
         .map_err(ConsoleSendError::Log)
 }
 

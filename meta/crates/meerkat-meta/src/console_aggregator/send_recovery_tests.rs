@@ -103,6 +103,7 @@ fn admit(aggregator: &MetaConsoleAggregator, admitted: &[(&str, &str)]) {
 struct SlowEvidenceReader {
     evidence: EvidenceReader,
     delay: std::time::Duration,
+    reading: tokio::sync::Notify,
 }
 
 #[async_trait::async_trait]
@@ -112,6 +113,7 @@ impl SendAdmissionReader for SlowEvidenceReader {
         session_id: &meerkat_core::types::SessionId,
         idempotency_key: &str,
     ) -> Result<Option<AdmittedInput>, String> {
+        self.reading.notify_one();
         tokio::time::sleep(self.delay).await;
         self.evidence
             .admitted_input(session_id, idempotency_key)
@@ -134,17 +136,19 @@ fn admit_slowly(
     aggregator: &MetaConsoleAggregator,
     delay: std::time::Duration,
     admitted: &[(&str, &str)],
-) {
-    *aggregator.inner.send_admission_override.lock().unwrap() =
-        Some(Arc::new(SlowEvidenceReader {
-            evidence: EvidenceReader {
-                admitted: admitted
-                    .iter()
-                    .map(|(key, input)| ((*key).to_string(), (*input).to_string()))
-                    .collect(),
-            },
-            delay,
-        }));
+) -> Arc<SlowEvidenceReader> {
+    let reader = Arc::new(SlowEvidenceReader {
+        evidence: EvidenceReader {
+            admitted: admitted
+                .iter()
+                .map(|(key, input)| ((*key).to_string(), (*input).to_string()))
+                .collect(),
+        },
+        delay,
+        reading: tokio::sync::Notify::new(),
+    });
+    aggregator.read_send_admission_from(reader.clone());
+    reader
 }
 
 async fn status_of(aggregator: &MetaConsoleAggregator, frame_id: &str) -> ConsoleFrameStatus {
@@ -361,6 +365,76 @@ async fn recovery_never_settles_a_send_with_a_live_dispatch_owner() {
     ));
     assert_eq!(recovered.accepted.status, ConsoleFrameStatus::Accepted);
     drop(claim);
+}
+
+// Recovery has read the dispatching revision. Its evidence arrives after the
+// dispatcher has settled that frame and released its claim. A new claim
+// cannot authorize a second settlement against the old revision.
+async fn dispatch_settles_during_recovery(expected: ConsoleFrameStatus) {
+    let aggregator = MetaConsoleAggregator::in_memory();
+    let scope = human("u1");
+    let (accepted, claim) = fresh(reserve(&aggregator, "k1", "hello", &scope).await);
+    let id = accepted.input_frame_id.as_str();
+    aggregator
+        .mark_interaction_dispatching(id)
+        .await
+        .expect("dispatch");
+    let dispatching = frame_of(&aggregator, id).await;
+    assert_eq!(dispatching.status, ConsoleFrameStatus::Dispatching);
+    let mut updates = aggregator.subscribe();
+    let reader = admit_slowly(&aggregator, Duration::from_secs(1), &[(id, "input-1")]);
+    let identities = ["agent".to_string()];
+    let recovery = aggregator.recover_send(&identities, "console", "k1", &scope);
+    tokio::pin!(recovery);
+    tokio::select! {
+        () = reader.reading.notified() => {}
+        early = &mut recovery => panic!("recovery skipped the admission read: {early:?}"),
+    }
+
+    // Leave the pinned recovery unpolled until the live owner is gone.
+    assert!(aggregator.send_dispatch_claimed(id));
+    match expected {
+        ConsoleFrameStatus::Delivered => aggregator.mark_interaction_delivered(id).await,
+        ConsoleFrameStatus::DeliveryFailed => aggregator.mark_interaction_delivery_failed(id).await,
+        _ => panic!("expected a terminal send status"),
+    }
+    .expect("the dispatcher settles its own frame");
+    drop(claim);
+    let settled = frame_of(&aggregator, id).await;
+    assert_eq!(settled.status, expected);
+    assert_eq!(settled.frame_version, dispatching.frame_version + 1);
+
+    let recovered = recovery.await.expect("recover").expect("own send");
+    assert_eq!(recovered.accepted, accepted_from_frame(&settled));
+    assert_eq!(
+        recovered.native,
+        NativeSendObservation::Admitted {
+            input_id: "input-1".to_string(),
+            phase: Some("queued".to_string()),
+        }
+    );
+    assert_eq!(frame_of(&aggregator, id).await, settled);
+    assert!(!aggregator.send_dispatch_claimed(id));
+    let ConsoleTimelineEvent::ConsoleFrame { frame } = updates.try_recv().expect("settlement")
+    else {
+        panic!("expected a frame update");
+    };
+    assert_eq!(frame.kind, "frame_updated");
+    assert_eq!(frame.payload["frame"], json!(settled));
+    assert!(matches!(
+        updates.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_returns_the_delivery_recorded_during_its_admission_read() {
+    dispatch_settles_during_recovery(ConsoleFrameStatus::Delivered).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn recovery_keeps_the_failure_recorded_during_its_admission_read() {
+    dispatch_settles_during_recovery(ConsoleFrameStatus::DeliveryFailed).await;
 }
 
 #[tokio::test]

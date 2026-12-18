@@ -767,6 +767,50 @@ impl StickyModelFallbackActivationProof {
     }
 }
 
+/// A call id correlates an entire round's refusals, effects, and results.
+/// A malformed batch is refused as a whole, before any id-keyed operation.
+/// Provider-supplied ids and arguments stay out of diagnostics.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+enum ToolBatchIdentityError {
+    #[error("assistant tool call has an empty id")]
+    Missing,
+    #[error("assistant tool calls have duplicate ids")]
+    Duplicate,
+    #[error("tool argument refusal does not identify a call in this response")]
+    UnmatchedRefusal,
+    #[error("multiple argument refusals identify the same call")]
+    DuplicateRefusal,
+}
+
+fn validate_tool_batch_identity(
+    blocks: &[AssistantBlock],
+    refusals: &[crate::RefusedToolArguments],
+) -> Result<(), ToolBatchIdentityError> {
+    let mut ids = BTreeSet::new();
+    for block in blocks {
+        let AssistantBlock::ToolUse { id, .. } = block else {
+            continue;
+        };
+        if id.trim().is_empty() {
+            return Err(ToolBatchIdentityError::Missing);
+        }
+        if !ids.insert(id.as_str()) {
+            return Err(ToolBatchIdentityError::Duplicate);
+        }
+    }
+    let mut refused = BTreeSet::new();
+    for refusal in refusals {
+        let id = refusal.tool_use_id();
+        if !ids.contains(id) {
+            return Err(ToolBatchIdentityError::UnmatchedRefusal);
+        }
+        if !refused.insert(id) {
+            return Err(ToolBatchIdentityError::DuplicateRefusal);
+        }
+    }
+    Ok(())
+}
+
 /// Settle the tool-use blocks of an assistant message whose arguments are
 /// refused where they enter the session: the blocks of a fresh response, and
 /// the staged blocks of a round its run resumes.

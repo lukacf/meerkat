@@ -2233,6 +2233,106 @@ fn staged_tail(
     (session, cursor)
 }
 
+#[tokio::test]
+async fn ambiguous_tool_ids_fail_before_any_dispatch_or_round_checkpoint() {
+    for calls in [
+        vec![
+            ("private-id", "probe", "{}"),
+            ("private-id", "probe2", "{}"),
+        ],
+        vec![("private-id", "probe", "{}"), ("private-id", "probe", "{}")],
+        vec![(" ", "probe", "{}")],
+    ] {
+        let client = ScriptedClient::new(vec![Step::Tools(calls)]);
+        let tools = RecordingTools::new(RecordingTools::probes(), None);
+        let commits = RecordingCheckpointer::new();
+        let mut agent = build_agent(
+            fresh_session(),
+            &client,
+            &tools,
+            Some(Arc::clone(&commits)),
+            true,
+            None,
+        )
+        .await;
+        let error = agent
+            .run("start".into())
+            .await
+            .expect_err("malformed batch");
+        assert!(
+            matches!(
+                error,
+                AgentError::TerminalFailure {
+                    outcome: crate::TurnTerminalOutcome::Failed,
+                    cause_kind: crate::TurnTerminalCauseKind::LlmFailure,
+                    ..
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(!error.to_string().contains("private-id"));
+        assert!(tools.dispatched().is_empty());
+        assert_eq!(client.calls(), 1);
+        assert!(
+            commits
+                .commits()
+                .iter()
+                .all(|(session, _)| cursor_of(session).is_none())
+        );
+        assert!(tool_results(agent.session()).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_staged_duplicate_call_id_never_reenters_dispatch() {
+    let run_id = RunId::new();
+    let (mut tail, mut cursor) = staged_tail(&run_id, Vec::new());
+    let RunResumePoint::ToolsPending { assistant_message } = &mut cursor.resume_point else {
+        panic!("fixture has a staged assistant");
+    };
+    assistant_message
+        .blocks
+        .push(tool_use("call-1", "probe2", "{}"));
+    tail.set_run_cursor(&cursor).unwrap();
+    let client = ScriptedClient::new(vec![Step::Answer("done")]);
+    let tools = RecordingTools::new(RecordingTools::probes(), None);
+    let mut agent = build_agent(
+        tail.clone(),
+        &client,
+        &tools,
+        Some(RecordingCheckpointer::new()),
+        false,
+        None,
+    )
+    .await;
+    let error = agent
+        .resume_run(cursor, receipt(&tail, &run_id, 1), None, None, Vec::new())
+        .await
+        .expect_err("invalid staged batch");
+    assert!(error.to_string().contains("duplicate ids"), "{error}");
+    assert!(tools.dispatched().is_empty());
+    assert_eq!(client.calls(), 0);
+}
+
+#[test]
+fn argument_refusals_must_be_a_unique_subset_of_the_batch() {
+    use super::{ToolBatchIdentityError, validate_tool_batch_identity};
+    let blocks = [tool_use("one", "probe", "{}")];
+    let refusal = |id| crate::RefusedToolArguments::not_json(id, &serde_json::Value::Null);
+    assert_eq!(
+        validate_tool_batch_identity(&blocks, &[refusal("other")]),
+        Err(ToolBatchIdentityError::UnmatchedRefusal)
+    );
+    assert_eq!(
+        validate_tool_batch_identity(&blocks, &[refusal("one"), refusal("one")]),
+        Err(ToolBatchIdentityError::DuplicateRefusal)
+    );
+    assert_eq!(
+        validate_tool_batch_identity(&blocks, &[refusal("one")]),
+        Ok(())
+    );
+}
+
 /// A resumed run's dispatched inputs must be the inputs its cursor binds,
 /// and the receipt it continues from must be its own run's.
 #[tokio::test]

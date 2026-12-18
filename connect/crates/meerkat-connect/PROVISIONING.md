@@ -234,6 +234,30 @@ For colony use see [team HTTP reads](README.md#let-a-team-request-a-reviewed-htt
 The local exercises do not establish live Slack sign-in or production Excel
 service support.
 
+### Embed Slack account review
+
+On Linux and macOS, `agent-host` includes
+[`provisioning::slack::SlackApp`](src/provisioning/slack.rs). A host
+can use the same profile without the terminal or Forge. See the
+[Slack walkthrough](examples/connect_agent/README.md#review-a-slack-channel)
+for the registration format and limits.
+
+* Verify the operator's metadata with `SlackApp::reviewed` and its independent
+  digest. Wrap the app in an `Arc`. Compose `app.account_strategy(ordinary)`
+  into the session's `HostAuthService` with `with_mcp_account_strategy`
+  before constructing its MCP resolver. The ordinary strategy handles
+  unrelated issuers.
+* Use `app.offer(channel, limit)` for the operator's selection. End public
+  research before publishing the offer. The terminal calls `Exa::finish`
+  between turns. Review and register the offer as above.
+* After login confirmation call `app.install` on that same auth service
+  with the selected read's identity and a closure supplying a
+  `McpOAuthClientSecret`. Core owns the client profile and browser flow.
+  The strategy checks the user via [Slack's auth.test](https://docs.slack.dev/reference/methods/auth.test/),
+  including the app ID when reported. Core checks the observed workspace
+  and user against the expected account. Continue with the separate
+  native grant and attachment only after successful verification.
+
 ## When a colony needs tools
 
 An individual agent can use Connect without Forge. A Forge destination can

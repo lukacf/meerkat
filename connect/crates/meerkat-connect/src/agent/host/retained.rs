@@ -152,7 +152,7 @@ impl Entry {
     }
 }
 
-fn read_private(path: &Path, uid: u32, limit: usize) -> Result<Vec<u8>> {
+pub(super) fn read_private(path: &Path, uid: u32, limit: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let input = OpenOptions::new()
         .read(true)

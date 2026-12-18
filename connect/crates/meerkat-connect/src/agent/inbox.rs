@@ -30,6 +30,12 @@ impl Inbox {
         }
     }
 
+    pub(super) fn finish_search(&self) {
+        if let Some(search) = &self.search {
+            search.finish();
+        }
+    }
+
     pub(super) fn observation(&self, index: usize) -> super::Result<Option<String>> {
         let entries = self
             .entries

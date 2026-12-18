@@ -37,6 +37,12 @@ impl Exa {
         }
     }
 
+    /// End public discovery between turns. Existing citations remain available
+    /// for review. This does not cancel a request already in flight.
+    pub fn finish(&self) {
+        self.attempts.store(LIMIT, Ordering::Relaxed);
+    }
+
     // A literal match is useful to the reviewer but never verifies the tool.
     pub fn observation(&self, source: &str, operation: &str) -> Result<String, &'static str> {
         let excerpts = self
@@ -256,7 +262,8 @@ mod tests {
     #[tokio::test]
     async fn search_budget_is_per_session_and_cannot_wrap() {
         let search = Exa::default();
-        search.attempts.store(LIMIT, Ordering::Relaxed);
+        search.finish();
+        search.finish();
         let result = crate::provisioning::research::research(&search, "calendar").await;
         assert!(result.is_err());
         assert_eq!(search.attempts.load(Ordering::Relaxed), LIMIT);

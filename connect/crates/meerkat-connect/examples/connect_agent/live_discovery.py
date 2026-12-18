@@ -1,5 +1,7 @@
 """Check public connector discovery with a configured model and live Exa MCP."""
 import argparse
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -18,39 +20,106 @@ TASK = (
 )
 
 
-def exercise(binary, config, model, root):
+def review_channel(send, number):
+    for command in ("public", "http"):
+        output = send(f"/{command} {number}")
+        if "Use --slack-app and /slack N" not in output:
+            raise AssertionError("Unexpected account route")
+    for limit in ("101", "20"):
+        send(f"/slack {number}", b"Public channel ID > ")
+        send("CEXAMPLE", b"Maximum messages (1 to 100) > ")
+        if limit == "101":
+            if "Choose a public Slack channel ID" not in send(limit):
+                raise AssertionError("Invalid limit was not refused")
+            if re.search(r"^Candidate ", send("/list"), re.M):
+                raise AssertionError("Invalid selection was published")
+        else:
+            review = send(limit, b"Type accept slack > ")
+            if not all(part in review for part in ('Account "TEXAMPLE:UEXAMPLE" on "https://mcp.slack.com/mcp"',
+                    'Read only CEXAMPLE for channel-history', '"channel_id": String("CEXAMPLE")', '"limit": Number(20)')):
+                raise AssertionError("Wrong host read or account")
+    if "Public search closed for this session." not in send("accept slack"):
+        raise AssertionError("Public search did not close at acceptance")
+    task = send("Please request access to the reviewed Slack channel history read now. Wait for my decision.")
+    if not re.search(r"^Open access request[.] Use /review 1", task, re.M):
+        raise AssertionError("No access request from the model")
+    prompt = b"Type approve slack or deny slack > "
+    send("/review 1", prompt)
+    send("approve slack", b"Type login slack > ")
+    if "No grant decision made" not in send("cancel"):
+        raise AssertionError("Login cancellation did not stop the review")
+    send("/review 1", prompt)
+    if "Access denied." not in send("deny slack") or "Open access request" in send("/list"):
+        raise AssertionError("Denial did not close the request")
+    print("Checked one fixed page, cancelled sign-in and denied the request.", flush=True)
+
+
+def discover(send, task):
+    screen = send(task)
+    # Rust quotes the entire model reply on one line. Only count host rows.
+    searches = re.findall(r"^Public search returned [1-5] unverified Exa results\.\r?$",
+                          screen, re.M)
+    print("Successful public searches", len(searches), flush=True)
+    if task == TASK and not searches:
+        raise AssertionError("No live public research returned")
+    rows = send("/list")
+    if re.search(r"^(Candidate |Open access request\.)", screen + "\n" + rows, re.M):
+        raise AssertionError("Unexpected catalog entry or grant request")
+    if re.search(r"^Proposed public read of ", rows, re.M):
+        raise AssertionError("The agent proposed an account-free read for a Slack channel")
+    # Requiring a publisher URL from actual results distinguishes this
+    # exercise from an answer based on memory. Check the suggested
+    # spelling, without treating any search snippet as a service schema.
+    matches = re.finditer(
+        r'^Unverified suggestion [0-9]+   .* via "slack_read_channel"   '
+        r'"(https://docs\.slack\.dev/ai/slack-mcp-server/?)"\r?\n'
+        r'(Citation found\. Operation name absent from its Exa excerpts\.'
+        r'|Citation and operation name appeared together in an unverified Exa result\.)',
+        rows, re.M)
+    for match in matches:
+        if "absent" not in match[2] or "Name seen elsewhere in an unverified result" in rows[match.end():].split("\n")[0]:
+            return match
+    suggestions = re.findall(r"^Unverified suggestion .+$", rows, re.M)
+    print("No complete proposal. Suggestions", len(suggestions),
+          "matching operation", sum(' via "slack_read_channel" ' in row for row in suggestions),
+          "matching citation", sum(bool(re.search(r'"https://docs\.slack\.dev/ai/slack-mcp-server/?"\r?$', row))
+                                   for row in suggestions), flush=True)
+    return None
+
+
+def exercise(binary, config, model, root, review):
     args = [binary, "agent", "--config", config, "--model", model, "--exa-search"]
+    if review:
+        # No secret exists. The exercise stops before any login or Slack API call.
+        app = root / "app.json"
+        app.write_text(json.dumps({
+            "app_id": "AEXAMPLE", "client_id": "123.456",
+            "account": "TEXAMPLE:UEXAMPLE", "callback_port": 3118,
+        }))
+        app.chmod(0o600)
+        args.extend(["--slack-app", app, hashlib.sha256(app.read_bytes()).hexdigest(), root / "absent"])
     with terminal(args, root, os.environ.copy(), timeout=240, private=True) as send:
-        screen = send(TASK)
-        # Rust quotes the entire model reply on one line. Only count host rows.
-        searches = re.findall(r"^Public search returned [1-5] unverified Exa results\.\r?$",
-                              screen, re.M)
-        print("Successful public searches", len(searches), flush=True)
-        if not searches:
-            raise AssertionError("No live public research returned")
-        rows = send("/list")
-        if re.search(r"^(Candidate |Open access request\.)", screen + "\n" + rows, re.M):
-            raise AssertionError("Unexpected catalog entry or grant request")
-        if re.search(r"^Proposed public read of ", rows, re.M):
-            raise AssertionError("The agent proposed an account-free read for a Slack channel")
-        # Requiring a publisher URL from actual results distinguishes this
-        # exercise from an answer based on memory. Check the suggested
-        # spelling, without treating any search snippet as a service schema.
-        match = re.search(
-            r'^Unverified suggestion [0-9]+   .* via "slack_read_channel"   '
-            r'"(https://docs\.slack\.dev/ai/slack-mcp-server/?)"\r?\n'
-            r'(Citation found\. Operation name absent from its Exa excerpts\.'
-            r'|Citation and operation name appeared together in an unverified Exa result\.)',
-            rows, re.M)
+        match = discover(send, TASK)
+        if review and not match:
+            print("Asking for a new proposal citing the main tool reference.", flush=True)
+            match = discover(send, (
+                "Please check the main Slack MCP server tool reference on Slack's "
+                "developer site, using public search as needed. I need a new proposal "
+                "citing that reference, with the exact operation for channel history "
+                "from a listing of that same server. Check a connector marketplace "
+                "such as Claude's for its tool list. If unverified, say what is missing. "
+                "Do not install, sign in or access data."
+            ))
         if not match:
             raise AssertionError("No matching suggestion with a retrieved Slack citation. "
                                  "Inspect a fresh interactive run for changed sources or tools.")
         print("Unverified proposal for slack_read_channel citing", match[1])
         print(match[2])
         if "absent" in match[2]:
-            if "Name seen elsewhere in an unverified result" not in rows[match.end():].split("\n")[0]:
-                raise AssertionError("Operation spelling absent from all search excerpts")
             print("Name also seen in a separate result. Independent verification still required.")
+        if review:
+            number = match[0].split()[2]
+            review_channel(send, number)
     print("Session closed without software, access or sign-in.")
 
 
@@ -59,7 +128,9 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--config", required=True, type=Path)
     parser.add_argument("--model", required=True)
+    parser.add_argument("--review-channel", action="store_true",
+                        help="Exercise review with a fictional app and stop before sign-in")
     options = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         exercise(options.binary.resolve(strict=True), options.config.resolve(strict=True),
-                 options.model, Path(tmp))
+                 options.model, Path(tmp).resolve(), options.review_channel)

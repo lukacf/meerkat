@@ -1,0 +1,180 @@
+//! An account-backed Slack channel read for embedding hosts. Core owns
+//! the OAuth client, sign-in and grant. The host owns all operator choices.
+mod identity;
+use super::{ContentDigest, http::HttpOffer, proposal::Proposal};
+use meerkat::{
+    HostAuthService, McpOAuthAccountStrategy, McpOAuthClientAuthMethod, McpOAuthClientProfile,
+    McpOAuthClientSecret, McpServerIdentity,
+};
+use serde::Deserialize;
+use serde_json::json;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug, thiserror::Error)]
+pub enum SlackError {
+    #[error("Expected a valid Slack app registration matching the review digest")]
+    Registration,
+    #[error("Choose a public Slack channel ID and a limit from 1 to 100")]
+    Channel,
+    #[error("The registered Slack app does not match this account or client")]
+    Mismatch,
+    #[error("The host did not supply the registered client secret")]
+    Secret,
+    #[error("Core could not confirm the registered Slack client profile")]
+    Profile,
+}
+
+pub const ENDPOINT: &str = "https://mcp.slack.com/mcp";
+const ISSUER: &str = "https://mcp.slack.com";
+pub const OPERATION: &str = "slack_read_channel";
+pub const SCOPE: &str = "channels:history";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Registration {
+    app_id: String,
+    client_id: String,
+    account: String,
+    callback_port: u16,
+}
+
+/// Non-secret, host-reviewed app registration for one workspace user.
+pub struct SlackApp {
+    registration: Registration,
+}
+
+fn slack_id(value: &str, prefix: char) -> bool {
+    (2..=64).contains(&value.len())
+        && value.starts_with(prefix)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+}
+
+/// Classify a citation for operator review. Never selects an app or scope.
+pub fn suggestion(proposal: &Proposal) -> bool {
+    proposal.operation == OPERATION
+        && proposal.bundle.is_none()
+        && proposal.public_read.is_none()
+        && matches!(
+            proposal.source.as_str(),
+            "https://docs.slack.dev/ai/slack-mcp-server"
+                | "https://docs.slack.dev/ai/slack-mcp-server/"
+        )
+}
+
+impl SlackApp {
+    /// Validate operator-supplied metadata against a separate review pin.
+    pub fn reviewed(bytes: &[u8], pin: &ContentDigest) -> Result<Self, SlackError> {
+        if bytes.len() > 4096 || ContentDigest::of_bytes(bytes) != *pin {
+            return Err(SlackError::Registration);
+        }
+        let invalid = SlackError::Registration;
+        let value = toolkit_package::strict_mcpb_json(bytes).map_err(|_| invalid)?;
+        if !value.is_object() {
+            return Err(invalid);
+        }
+        let registration: Registration = serde_json::from_value(value).map_err(|_| invalid)?;
+        let (team, user) = registration.account.split_once(':').ok_or(invalid)?;
+        if !slack_id(&registration.app_id, 'A')
+            || !slack_id(team, 'T')
+            || !(slack_id(user, 'U') || slack_id(user, 'W'))
+            || matches!(registration.callback_port, 0 | 80)
+            || !(1..=128).contains(&registration.client_id.len())
+            || !registration
+                .client_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return Err(invalid);
+        }
+        Ok(Self { registration })
+    }
+
+    pub fn app_id(&self) -> &str {
+        &self.registration.app_id
+    }
+    pub fn account(&self) -> &str {
+        &self.registration.account
+    }
+    pub fn redirect(&self) -> String {
+        format!(
+            "http://127.0.0.1:{}{}",
+            self.registration.callback_port,
+            meerkat::MCP_OAUTH_CALLBACK_PATH
+        )
+    }
+
+    /// Compose with the host's account strategy for unrelated issuers.
+    /// Use the result on the same HostAuthService as the MCP resolver.
+    pub fn account_strategy(
+        self: &Arc<Self>,
+        ordinary: Arc<dyn McpOAuthAccountStrategy>,
+    ) -> Arc<dyn McpOAuthAccountStrategy> {
+        Arc::new(identity::Strategy::new(self.clone(), ordinary))
+    }
+
+    fn matches(&self, target: &McpServerIdentity) -> bool {
+        target.server_name() == "slack"
+            && target.server_url() == ENDPOINT
+            && target.expected_account() == Some(self.registration.account.as_str())
+    }
+
+    /// Called only after the operator confirms browser login. Core owns the
+    /// realm slot, profile, authorization attempt and credential lifecycle.
+    pub async fn install(
+        &self,
+        auth: &HostAuthService,
+        target: &McpServerIdentity,
+        secret: impl FnOnce() -> Option<McpOAuthClientSecret>,
+    ) -> Result<(), SlackError> {
+        if !self.matches(target) {
+            return Err(SlackError::Mismatch);
+        }
+        if let Some(installed) = auth
+            .mcp_client_profile(target)
+            .await
+            .map_err(|_| SlackError::Profile)?
+        {
+            if installed.client_id != self.registration.client_id
+                || installed.issuer != ISSUER
+                || installed.redirect_uri != self.redirect()
+                || installed.resource.as_deref() != Some(ISSUER)
+                || installed.auth_method != McpOAuthClientAuthMethod::ClientSecretPost
+                || installed.scopes != Some([SCOPE.to_owned()].into())
+            {
+                return Err(SlackError::Mismatch);
+            }
+            return Ok(());
+        }
+        let profile = McpOAuthClientProfile::new(
+            ISSUER,
+            &self.registration.client_id,
+            self.redirect(),
+            McpOAuthClientAuthMethod::ClientSecretPost,
+            secret().ok_or(SlackError::Secret)?,
+        )
+        .with_resource(ISSUER)
+        .with_scopes([SCOPE]);
+        auth.mcp_install_client_profile(target, profile)
+            .await
+            .map_err(|_| SlackError::Profile)?;
+        Ok(())
+    }
+
+    /// Construct a candidate for review, with no grant or network effect.
+    pub fn offer(&self, channel: &str, limit: u32) -> Result<HttpOffer, SlackError> {
+        if !slack_id(channel, 'C') || !(1..=100).contains(&limit) {
+            return Err(SlackError::Channel);
+        }
+        let bytes = toolkit_package::canonical_json(&json!({
+            "server":"slack", "operation":OPERATION, "tool":"slack_channel_history",
+            "url":ENDPOINT, "account":self.registration.account,
+            "resource":channel, "purpose":"channel-history",
+            "description":"Read a single page of recent public Slack channel messages. This may omit older messages and thread replies.",
+            "public_arguments":{"channel_id":channel,"limit":limit}
+        })).map_err(|_|SlackError::Channel)?;
+        HttpOffer::reviewed(&bytes, &ContentDigest::of_bytes(&bytes))
+            .map_err(|_| SlackError::Channel)
+    }
+}

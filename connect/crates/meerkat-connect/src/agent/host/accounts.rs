@@ -13,6 +13,7 @@ use std::{sync::Arc, time::Duration};
 
 pub(super) struct Accounts {
     auth: HostAuthService,
+    pub(super) slack: Option<Arc<super::slack::App>>,
     confinement: HostConfinement,
 }
 
@@ -26,7 +27,17 @@ impl Accounts {
             .map_err(|_| "Cannot open the session's account store")?;
         let auth = HostAuthService::new(store, machine.provider_auth_runtime_authority())
             .with_mcp_realm(RealmId::parse("connect")?);
-        Ok(Self { auth, confinement })
+        Ok(Self {
+            auth,
+            confinement,
+            slack: None,
+        })
+    }
+
+    pub(super) fn with_slack(mut self, app: Arc<super::slack::App>) -> Self {
+        self.auth = app.bind(self.auth);
+        self.slack = Some(app);
+        self
     }
 
     pub(super) fn resolver(&self) -> Result<Arc<dyn McpAuthResolver>> {
@@ -74,6 +85,10 @@ impl Accounts {
         terminal
             .confirm(&format!("login {}", read.server().name))
             .await?;
+        if read.identity().server_url() == super::slack::ENDPOINT {
+            let app = self.slack.as_ref().ok_or("Slack requires --slack-app")?;
+            app.install(&self.auth, read.identity()).await?;
+        }
         let guard = self.confinement.launch_guard();
         self.browser_login(read, terminal.interrupted(), move |url| {
             meerkat::open_system_browser_guarded(&url, guard.as_deref())

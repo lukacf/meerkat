@@ -24,6 +24,8 @@ pub mod proposal;
 pub mod recipe;
 #[cfg(feature = "connector-research")]
 pub mod research;
+#[cfg(all(feature = "agent-host", any(target_os = "linux", target_os = "macos")))]
+pub mod slack;
 
 use crate::embedded::{ConnectorNeed, ReadPlan};
 use async_trait::async_trait;

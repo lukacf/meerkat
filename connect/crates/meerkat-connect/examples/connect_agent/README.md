@@ -27,6 +27,7 @@ Verify the route and record the provider and model with each result.
 | --- | --- | --- |
 | Discover, review and use a public connector | [Microsoft Learn](#use-an-actual-public-service) | Live Exa search and a real documentation read |
 | Find a connector without granting access | [Slack discovery](#start-with-an-empty-catalog) | Live Exa search of public sources only |
+| Request one channel read and deny it | [Slack review](#review-a-slack-channel) | Live research, fictional registration, no login |
 | Acquire tools and verify their output | [Workbook](#verify-a-workbook) | Local Slack simulation and XLSX writer |
 | Cancel sign-in and deny access | [Account review](#add-a-hosted-read-during-the-conversation) | Fictional service, no OAuth exchange |
 
@@ -145,6 +146,69 @@ for the cited source from one seen elsewhere. Later searches leave
 that record unchanged. A match only establishes that text appeared in an
 excerpt. Check the live service schema and read scope independently.
 Neither search nor a proposal installs software or grants access.
+
+### Review a Slack channel
+
+Run this check to follow discovery through a real model's request for
+access. If the initial research lacks a matching proposal, the operator
+asks once for a proposal citing the main tool reference. Both attempts
+require the same evidence. The check rejects an invalid limit, accepts a read
+of 20 messages for a fictional channel, cancels login and denies the
+request. It supplies fictional app metadata and no client secret.
+Only the model provider and the public search service are live. This
+leaves Slack sign-in, the live tool schema and message retrieval untested.
+
+```sh
+python3 -B "$sample/live_discovery.py" /absolute/path/to/meerkat-connect \
+  --config "$MODEL_CONFIG" --model "$MODEL" --review-channel
+```
+
+For an operator trial, first check [Slack's MCP client requirements](https://docs.slack.dev/ai/slack-mcp-server/connect-to-harnesses/)
+and [tool reference](https://docs.slack.dev/ai/slack-mcp-server/).
+Use an eligible registered Slack app and verify its callback, workspace
+and intended user. The example below expects the registered redirect
+`http://127.0.0.1:3118/mcp/oauth/callback`. Confirm the service accepts
+the callback and the single user scope `channels:history` before proceeding.
+Connect does not create the app.
+
+Save the reviewed registration as a private JSON file. Replace all sample
+values. The account combines the workspace and member IDs.
+
+```json
+{"app_id":"AEXAMPLE","client_id":"123.456","account":"TEXAMPLE:UEXAMPLE","callback_port":3118}
+```
+
+Keep the app's client secret on one line in a separate private file.
+Both files must be regular files owned by you with no other links or
+group or public permissions. Use mode 0600. Supply the SHA-256 of the
+exact reviewed JSON and an absolute path to the private client file.
+Never paste its contents into the terminal arguments or chat.
+
+```sh
+meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL" \
+  --exa-search --slack-app "$APP_JSON" "$APP_SHA256" "$PRIVATE_FILE"
+```
+
+1. Ask the agent to research Slack channel history using only public
+   terms and propose the operation with the Slack MCP reference. Use
+   `/list`. Verify the endpoint, operation and input fields independently.
+   The shortcut expects `slack_read_channel` and the Slack reference URL.
+2. Type `/slack N` with the suggestion number. Choose the public channel
+   by ID and a limit from 1 to 100. Check the account and the exact
+   arguments. Type `accept slack and continue` to close Exa search for
+   this session, publish the offer and allow the next model turn.
+   The provider sees the channel ID and any returned messages. The
+   built-in `--web-search` option cannot be used with `--slack-app`.
+3. When the agent requests access, use `/review N` with the candidate
+   number. Type `deny slack` to refuse or `approve slack` to proceed.
+   Only `login slack` lets the terminal load the private client file
+   and start Core's browser flow. Check the account and permissions.
+   After account verification, `connect slack` issues the tool grant.
+
+The user scope covers public channel history. The tool fixes the channel
+and page size for every call during the ten-minute grant. It can read
+the latest page repeatedly. It cannot page back or follow threads.
+Do not use a single page as evidence of a complete channel export.
 
 ### Use an actual public service
 
@@ -285,9 +349,9 @@ account verification. This sample describes a fictional service.
 }
 ```
 
-The service must work with Core's browser OAuth flow, dynamic client
-registration and account identification. The terminal has no form for
-preregistered client details. Use HTTPS without credentials, query or
+The generic HTTP route requires Core's browser OAuth flow, dynamic client
+registration and account identification. For a registered Slack client,
+use the [Slack route](#review-a-slack-channel). Use HTTPS without credentials, query or
 fragment. Local fixtures can use HTTP on `127.0.0.1` with an explicit port.
 
 ### Prepare a suggested release

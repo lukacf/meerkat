@@ -165,6 +165,9 @@ impl Session<'_> {
     ) -> Result<AfterAcceptance> {
         let proposals = self.inbox.proposals()?;
         let proposal = proposals.get(index).ok_or("Unknown suggestion")?;
+        if super::slack::suggestion(proposal) {
+            return Err("Use --slack-app and /slack N for this Slack channel read".into());
+        }
         if proposal.public_read.is_some() && matches!(mode, Mode::Account) {
             return Err("This draft is only for a public read without an account".into());
         }
@@ -195,12 +198,21 @@ impl Session<'_> {
             return Err("The requested operation differs from the verified read".into());
         }
         let service = match mode {
-            Mode::Account => Service::Account {
-                url: terminal.ask("Verified HTTP MCP endpoint").await?,
-                subject: terminal.ask("Expected account subject").await?,
-            },
+            Mode::Account => {
+                let url = terminal.ask("Verified HTTP MCP endpoint").await?;
+                if url == super::slack::ENDPOINT {
+                    return Err("Use --slack-app and /slack N for Slack".into());
+                }
+                Service::Account {
+                    url,
+                    subject: terminal.ask("Expected account subject").await?,
+                }
+            }
             Mode::Public => {
                 let url = terminal.ask("Verified public HTTPS MCP endpoint").await?;
+                if url == super::slack::ENDPOINT {
+                    return Err("Slack requires an account".into());
+                }
                 eprintln!(
                     "Inspect {url:?} for {operation}. This sends an MCP handshake and lists tools without an account."
                 );

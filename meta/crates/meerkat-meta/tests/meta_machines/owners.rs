@@ -30,6 +30,21 @@ const BRIDGES: &[Bridge] = &[
         machines: &["ConsoleSendMachine"],
         consumers: &[("step", 1)],
     },
+    Bridge {
+        path: "mob_announcements/decision.rs",
+        machines: &["AnnouncementBatchMachine"],
+        consumers: &[("step", 1)],
+    },
+    Bridge {
+        path: "topology_control/transaction.rs",
+        machines: &["TopologyTransactionMachine"],
+        consumers: &[("apply", 1)],
+    },
+    Bridge {
+        path: "identity_first/runtime/lifecycle_projection.rs",
+        machines: &["LifecycleAttemptMachine"],
+        consumers: &[("step", 1)],
+    },
 ];
 
 #[derive(Default)]

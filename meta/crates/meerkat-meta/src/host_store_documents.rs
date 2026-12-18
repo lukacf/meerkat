@@ -79,6 +79,7 @@ const LIFECYCLE_PREFIX: &str = "lifecycle/";
 const EFFECT_PREFIX: &str = "effect/";
 const FAILURE_PREFIX: &str = "failure/";
 const HARVEST_FAILURE_PREFIX: &str = "harvest-failure/";
+const SCOPE_FAILURE_PREFIX: &str = "scope-failure/";
 
 /// The key prefix of the realm documents
 /// ([`PersistentMetadataStore::realm_document`]): the document's key follows.
@@ -188,7 +189,14 @@ fn lifecycle_failure_key_of(
             "{}{generation}/{identity}",
             lifecycle_harvest_failure_prefix(mob_id)
         ),
-        _ => format!(
+        LifecycleEffectKind::SessionScopeDrop => format!(
+            "{}{generation}/{identity}",
+            lifecycle_scope_failure_prefix(mob_id)
+        ),
+        LifecycleEffectKind::AfterCreate
+        | LifecycleEffectKind::RetirementHook
+        | LifecycleEffectKind::ExitInterview
+        | LifecycleEffectKind::Distillation => format!(
             "{}{generation}/{}/{identity}",
             lifecycle_failure_prefix(mob_id),
             effect.as_str()
@@ -196,8 +204,13 @@ fn lifecycle_failure_key_of(
     }
 }
 
-/// The prefix of every lifecycle effect failure of `mob_id` but its
-/// compaction harvests'.
+/// Earlier readers decode only their known kinds. Never put a new
+/// effect kind in a prefix those readers scan.
+fn lifecycle_scope_failure_prefix(mob_id: &str) -> String {
+    format!("{SCOPE_FAILURE_PREFIX}{}:{mob_id}", mob_id.len())
+}
+
+/// Failures understood by the original projection.
 fn lifecycle_failure_prefix(mob_id: &str) -> String {
     format!("{FAILURE_PREFIX}{}:{mob_id}", mob_id.len())
 }
@@ -1169,6 +1182,7 @@ impl PersistentMetadataStore for SpiMetadataStore {
             lifecycle_effect_prefix(mob_id),
             lifecycle_failure_prefix(mob_id),
             lifecycle_harvest_failure_prefix(mob_id),
+            lifecycle_scope_failure_prefix(mob_id),
         ] {
             keys.extend(self.documents.keys_with_prefix(&prefix));
         }
@@ -1247,7 +1261,7 @@ impl SpiMetadataStore {
     /// Every lifecycle effect failure of `mob_id`, each with its document
     /// key, in the order
     /// [`PersistentMetadataStore::lifecycle_effect_failures`] reads them:
-    /// the documents under both failure prefixes.
+    /// the documents under every failure prefix.
     async fn lifecycle_effect_failures_of(
         &self,
         mob_id: &str,
@@ -1256,6 +1270,7 @@ impl SpiMetadataStore {
         let keys = [
             lifecycle_failure_prefix(mob_id),
             lifecycle_harvest_failure_prefix(mob_id),
+            lifecycle_scope_failure_prefix(mob_id),
         ]
         .iter()
         .flat_map(|prefix| self.documents.keys_with_prefix(prefix))

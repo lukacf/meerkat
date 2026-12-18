@@ -3548,6 +3548,17 @@ async fn lifecycle_projection_records_round_trip_through_the_realm_documents() {
         "the harvest failed",
         1_700_000_000_003,
     );
+    let scope_failure = LifecycleEffectFailure::new(
+        mob_id.clone(),
+        "incarnation-1",
+        40,
+        ALICE,
+        3,
+        LifecycleEffectKind::SessionScopeDrop,
+        3,
+        "scope unavailable",
+        1_700_000_000_004,
+    );
     {
         let provider = fixture.open(&fixture.process()).await.expect("open");
         let store = SpiMetadataStore::new(provider.realm.documents().clone());
@@ -3578,6 +3589,10 @@ async fn lifecycle_projection_records_round_trip_through_the_realm_documents() {
             .record_lifecycle_effect_failure(&harvest_failure)
             .await
             .expect("record the harvest's failure");
+        store
+            .record_lifecycle_effect_failure(&scope_failure)
+            .await
+            .expect("record scope failure");
     }
 
     fixture.lapse();
@@ -3639,8 +3654,8 @@ async fn lifecycle_projection_records_round_trip_through_the_realm_documents() {
             .lifecycle_effect_failures(&mob_id, 0, usize::MAX)
             .await
             .expect("list the failures"),
-        vec![failure.clone(), harvest_failure],
-        "the listing holds the harvest's failure beside the exit interview's"
+        vec![failure.clone(), harvest_failure, scope_failure.clone()],
+        "all three obligations survived a host change"
     );
     store
         .clear_lifecycle_effect_failure(&mob_id, 3, LifecycleEffectKind::CompactionHarvest, ALICE)
@@ -3651,7 +3666,7 @@ async fn lifecycle_projection_records_round_trip_through_the_realm_documents() {
             .lifecycle_effect_failures(&mob_id, 0, usize::MAX)
             .await
             .expect("list the failures"),
-        vec![failure],
+        vec![failure, scope_failure],
         "clearing the harvest's failure keeps the others"
     );
     assert_eq!(

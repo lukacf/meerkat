@@ -481,6 +481,13 @@ admits within the wait go ahead and the rest end `budget_busy`, since the
 budget runs one at a time: space the retirements out. Raising
 `runs_per_hour` helps only once a burst has spent the hour's runs.
 
+A delete also records a failure if the retired session's memory scope
+could not be dropped. Look for `lifecycle_effect_failed` with effect
+`session_scope_drop`. The projection makes up to three attempts, allowing
+30 seconds per attempt with a one-second pause after a failure. Inspect
+the scope in the memory store before assuming its rows were removed.
+The failure leaves the Core retirement intact.
+
 What a stopped gateway still owed when the next one starts runs in the
 background after init answers; `meta/status` (`lifecycle_projection.owed_events`)
 counts the journal events left. One identity's side effects keep the

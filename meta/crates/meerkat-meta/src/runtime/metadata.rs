@@ -770,11 +770,13 @@ pub enum LifecycleEffectKind {
     /// the step's settle answered, then a fallback read of the session's
     /// memory. Its record is removed once the fallback harvested them.
     CompactionHarvest,
+    /// Reclaiming an abandoned session's semantic-memory rows.
+    SessionScopeDrop,
 }
 
 impl LifecycleEffectKind {
     /// The side effect's wire name: `after_create`, `retirement_hook`,
-    /// `exit_interview`, `distillation` or `compaction_harvest`.
+    /// `exit_interview`, `distillation`, `compaction_harvest` or `session_scope_drop`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::AfterCreate => "after_create",
@@ -782,6 +784,7 @@ impl LifecycleEffectKind {
             Self::ExitInterview => "exit_interview",
             Self::Distillation => "distillation",
             Self::CompactionHarvest => "compaction_harvest",
+            Self::SessionScopeDrop => "session_scope_drop",
         }
     }
 }
@@ -839,11 +842,10 @@ impl LifecycleEffectFailureCause {
 /// after it and removes the record once it harvested the discards. Kept in
 /// the same placements as [`IdentityToolRecord`] (key
 /// `lifecycle_failure/<generation>/<effect>/<identity>`, a compaction
-/// harvest's `lifecycle_harvest_failure/<generation>/<identity>`; host
-/// store documents `failure/...` and `harvest-failure/...`): a compaction
-/// harvest's key is its own, apart from the retirement's distillation, and
-/// apart from the prefix the other failures share, which a build without
-/// that kind reads.
+/// harvest's `lifecycle_harvest_failure/<generation>/<identity>`, a scope
+/// drop's `lifecycle_scope_failure/<generation>/<identity>`, host store
+/// documents under `failure/`, `harvest-failure/` and `scope-failure/`).
+/// Each new kind has a prefix separate from those older builds decode.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[non_exhaustive]
 pub struct LifecycleEffectFailure {
@@ -985,6 +987,8 @@ const LIFECYCLE_FAILURE_KEY_PREFIX: &str = "lifecycle_failure/";
 /// without [`LifecycleEffectKind::CompactionHarvest`] reads and decodes
 /// strictly, so such a build never reads one.
 const LIFECYCLE_HARVEST_FAILURE_KEY_PREFIX: &str = "lifecycle_harvest_failure/";
+/// Keep scope failures outside both ranges decoded by earlier readers.
+const LIFECYCLE_SCOPE_FAILURE_KEY_PREFIX: &str = "lifecycle_scope_failure/";
 
 /// The key of the lifecycle effect intent `key` names: the generation and
 /// the slot first, so the key is unambiguous whatever the identity holds
@@ -1020,7 +1024,13 @@ fn lifecycle_failure_key_of(
         LifecycleEffectKind::CompactionHarvest => {
             format!("{LIFECYCLE_HARVEST_FAILURE_KEY_PREFIX}{generation}/{identity}")
         }
-        _ => format!(
+        LifecycleEffectKind::SessionScopeDrop => {
+            format!("{LIFECYCLE_SCOPE_FAILURE_KEY_PREFIX}{generation}/{identity}")
+        }
+        LifecycleEffectKind::AfterCreate
+        | LifecycleEffectKind::RetirementHook
+        | LifecycleEffectKind::ExitInterview
+        | LifecycleEffectKind::Distillation => format!(
             "{LIFECYCLE_FAILURE_KEY_PREFIX}{generation}/{}/{identity}",
             effect.as_str()
         ),
@@ -2603,7 +2613,7 @@ impl PersistentMetadataStore for SqliteMetadataStore {
 impl SqliteMetadataStore {
     /// Every lifecycle effect failure of `mob_id`, in the order
     /// [`PersistentMetadataStore::lifecycle_effect_failures`] reads them:
-    /// the rows under both failure prefixes.
+    /// the rows under every failure prefix.
     fn lifecycle_effect_failures_of(
         &self,
         mob_id: &str,
@@ -2612,6 +2622,7 @@ impl SqliteMetadataStore {
         for prefix in [
             LIFECYCLE_FAILURE_KEY_PREFIX,
             LIFECYCLE_HARVEST_FAILURE_KEY_PREFIX,
+            LIFECYCLE_SCOPE_FAILURE_KEY_PREFIX,
         ] {
             for value in self.identity_record_rows(mob_id, prefix)? {
                 failures.push(decode_identity_record::<LifecycleEffectFailure>(
@@ -3789,6 +3800,60 @@ mod tests {
                 "lifecycle_failure/2/distillation/personal:alice".to_string(),
                 "lifecycle_harvest_failure/2/personal:alice".to_string(),
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn scope_failure_survives_reopen_without_entering_older_readers_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("metadata.sqlite");
+        let failure = LifecycleEffectFailure::new(
+            "mob-a",
+            "incarnation-a",
+            3,
+            "personal:alice",
+            7,
+            LifecycleEffectKind::SessionScopeDrop,
+            3,
+            "unavailable",
+            1234,
+        );
+        {
+            let store = SqliteMetadataStore::open(&path).unwrap();
+            store
+                .record_lifecycle_effect_failure(&failure)
+                .await
+                .unwrap();
+            for prefix in ["lifecycle_failure/", "lifecycle_harvest_failure/"] {
+                assert!(
+                    store
+                        .identity_record_rows("mob-a", prefix)
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+        let store = SqliteMetadataStore::open(&path).unwrap();
+        assert_eq!(
+            store
+                .lifecycle_effect_failures("mob-a", 0, 10)
+                .await
+                .unwrap(),
+            [failure]
+        );
+        assert_eq!(
+            store
+                .prune_lifecycle_effect_failures("mob-a", 0)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(
+            store
+                .lifecycle_effect_failures("mob-a", 0, 10)
+                .await
+                .unwrap()
+                .is_empty()
         );
     }
 

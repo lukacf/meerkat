@@ -240,6 +240,8 @@
 //! (`lifecycle_projection_off`), and the runtime's status and health read it
 //! off.
 
+mod attempt_machine;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -370,30 +372,24 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, String>>,
 {
-    let allowed = limits.attempts.max(1);
-    let mut attempts = 0;
-    loop {
-        attempts += 1;
-        let failure = match tokio::time::timeout(limits.deadline, attempt()).await {
-            Ok(Ok(answer)) => {
-                return Bounded {
-                    attempts,
-                    outcome: Ok(answer),
-                };
+    let result = bounded_admitted(
+        limits,
+        tokio::time::Instant::now(),
+        move |_| {
+            let run = attempt();
+            async move { run.await.map_err(DistillerRunError::Failed) }
+        },
+        |_| std::future::ready(Err(Unadmitted::Stopped)),
+    )
+    .await;
+    Bounded {
+        attempts: result.attempts,
+        outcome: result.outcome.map_err(|reason| match reason {
+            Unanswered::Failed(error) => error,
+            Unanswered::Busy { .. } | Unanswered::Stopped => {
+                "invalid lifecycle effect transition".to_owned()
             }
-            Ok(Err(error)) => error,
-            Err(_) => format!(
-                "timed out: no answer within {} ms",
-                limits.deadline.as_millis()
-            ),
-        };
-        if attempts >= allowed {
-            return Bounded {
-                attempts,
-                outcome: Err(failure),
-            };
-        }
-        tokio::time::sleep(limits.pause).await;
+        }),
     }
 }
 
@@ -448,43 +444,61 @@ where
     W: FnMut(Duration) -> WFut,
     WFut: Future<Output = Result<Option<BudgetPermit>, Unadmitted>>,
 {
-    let allowed = limits.attempts.max(1);
-    let mut attempts = 0;
+    use attempt_machine::{
+        AttemptEffect as Effect, AttemptInput as Input, LifecycleAttemptMachineAuthority,
+        LifecycleAttemptMachineMutator,
+    };
+
+    // This owner is scoped to a single owed journal effect. All dispatch,
+    // terminal and retry decisions come from it. A rejected transition
+    // interrupts the projection instead of advancing a journal cursor.
+    fn step(owner: &mut LifecycleAttemptMachineAuthority, event: Input) -> Option<Effect> {
+        let [effect] = <[_; 1]>::try_from(owner.apply(event).ok()?.into_effects()).ok()?;
+        Some(effect)
+    }
+    let mut owner = LifecycleAttemptMachineAuthority::new();
     let mut reserved = None;
-    // The error of the last attempt that was made and failed.
     let mut failed = None;
-    loop {
+    let mut action = step(
+        &mut owner,
+        Input::Start {
+            budget: u64::from(limits.attempts.max(1)),
+        },
+    );
+    let outcome = loop {
+        match action {
+            Some(Effect::TryRun) => {}
+            Some(Effect::RetryAfterPause) => tokio::time::sleep(limits.pause).await,
+            _ => break None,
+        }
         let failure = match tokio::time::timeout(limits.deadline, attempt(reserved.take())).await {
             Ok(Ok(answer)) => {
-                return Bounded {
-                    attempts: attempts + 1,
-                    outcome: Ok(answer),
-                };
+                break (step(&mut owner, Input::Answer) == Some(Effect::Accept))
+                    .then_some(Ok(answer));
             }
             Ok(Err(DistillerRunError::Busy(denied))) => {
+                if step(&mut owner, Input::Denied) != Some(Effect::WaitForBudget) {
+                    break None;
+                }
                 let wait = wait_until.saturating_duration_since(tokio::time::Instant::now());
-                let admitted = if wait.is_zero() {
+                let admission = if wait.is_zero() {
                     Err(Unadmitted::Busy(denied))
                 } else {
                     admits(wait).await
                 };
-                match admitted {
-                    // The wait took the run for the next attempt.
+                match admission {
                     Ok(taken) => {
                         reserved = taken;
+                        action = step(&mut owner, Input::Admitted);
                         continue;
                     }
                     Err(Unadmitted::Busy(denied)) => {
-                        return Bounded {
-                            attempts,
-                            outcome: Err(Unanswered::Busy { denied, failed }),
-                        };
+                        break (step(&mut owner, Input::WaitElapsed) == Some(Effect::RecordBusy))
+                            .then_some(Err(Unanswered::Busy { denied, failed }));
                     }
                     Err(Unadmitted::Stopped) => {
-                        return Bounded {
-                            attempts,
-                            outcome: Err(Unanswered::Stopped),
-                        };
+                        break (step(&mut owner, Input::Stop) == Some(Effect::LeaveForReplay))
+                            .then_some(Err(Unanswered::Stopped));
                     }
                 }
             }
@@ -494,15 +508,19 @@ where
                 limits.deadline.as_millis()
             ),
         };
-        attempts += 1;
-        if attempts >= allowed {
-            return Bounded {
-                attempts,
-                outcome: Err(Unanswered::Failed(failure)),
-            };
+        action = step(&mut owner, Input::Fail);
+        if action == Some(Effect::RecordFailure) {
+            break Some(Err(Unanswered::Failed(failure)));
         }
         failed = Some(failure);
-        tokio::time::sleep(limits.pause).await;
+    };
+    Bounded {
+        // Start accepts only the u32 limit above. The schema caps attempts.
+        attempts: u32::try_from(owner.state().attempts).unwrap_or(u32::MAX),
+        outcome: outcome.unwrap_or_else(|| {
+            tracing::error!("lifecycle effect owner rejected the attempt evidence");
+            Err(Unanswered::Stopped)
+        }),
     }
 }
 
@@ -1271,77 +1289,59 @@ struct Retirement {
     hook_role: Option<meerkat_mob::ProfileName>,
 }
 
-/// The memory side effects a retirement owes beside its hook, by its cause.
-#[derive(Default)]
-struct RetirementMemory {
-    /// Mark the retired session's reset boundary: what is distilled of it
-    /// lands quarantined, pending the steward's review.
-    reset_boundary: bool,
-    /// Bind the retired generation to its session for the distiller's
-    /// evidence.
-    generation_mark: bool,
-    /// Harvest the compactions the retired session's memory holds before
-    /// the session is distilled or its scope dropped: the batch the step
-    /// settled and handed over, or else a read of that memory, where Core's
-    /// rotation onto a fresh session published what the session still owed
-    /// as it ended it (when its own settle of the session succeeded).
-    harvest_compaction: bool,
-    /// Distill the retired session, with this cause.
-    distill: Option<DistillCause>,
-    /// Drop the retired session's semantic-memory scope: the identity never
-    /// resumes it.
-    drop_scope: bool,
-    /// Queue the identity's exit interview, with this cause.
-    exit_interview: Option<&'static str>,
+/// The settled compactions of a session must be harvested before
+/// distillation or deletion. The two operations are mutually exclusive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SessionEnd {
+    Retain,
+    Reset,
+    Rotate,
+    Retire,
+    Delete,
 }
 
-impl RetirementMemory {
-    /// The memory side effects a retirement of `cause` owes. Each retirement
-    /// that distills the session it ends, or drops its scope, harvests the
-    /// compactions that session holds first.
-    fn of(cause: RetiredIdentityCause) -> Self {
-        match cause {
-            RetiredIdentityCause::Unlisted => Self {
-                harvest_compaction: true,
-                distill: Some(DistillCause::Retire),
-                exit_interview: Some("retire"),
-                ..Self::default()
-            },
-            // The marks come first: no distillate over the retired session
-            // lands before its reset boundary.
-            RetiredIdentityCause::Reset => Self {
-                reset_boundary: true,
-                generation_mark: true,
-                harvest_compaction: true,
-                distill: Some(DistillCause::Reset),
-                ..Self::default()
-            },
-            // The identity goes on, on a fresh session: what the session it
-            // left holds is distilled as a retirement's, with no reset
-            // boundary, since nobody asked for a clean slate.
-            RetiredIdentityCause::RoleMove | RetiredIdentityCause::Rotated => Self {
-                generation_mark: true,
-                harvest_compaction: true,
-                distill: Some(DistillCause::Retire),
-                ..Self::default()
-            },
-            // The delete distilled the session before Core was asked; the
-            // compactions it holds are harvested before its scope is dropped.
-            RetiredIdentityCause::Delete => Self {
-                harvest_compaction: true,
-                drop_scope: true,
-                exit_interview: Some("delete"),
-                ..Self::default()
-            },
-            // Releases are not journaled.
-            RetiredIdentityCause::Retire | RetiredIdentityCause::Scoped => Self::default(),
+impl SessionEnd {
+    fn distill(self) -> Option<DistillCause> {
+        match self {
+            Self::Reset => Some(DistillCause::Reset),
+            Self::Retire | Self::Rotate => Some(DistillCause::Retire),
+            Self::Retain | Self::Delete => None,
         }
     }
 }
 
-/// The cause a retirement a Meta verb recorded its intent for ends its
-/// incarnation with: the verb's. A replacement on the same session owes
-/// nothing.
+/// Core has already determined who retired. Given that fact and the
+/// journal's hook entitlement, determine everything this projection owes.
+struct RetirementPlan<'a> {
+    session: SessionEnd,
+    exit_interview: Option<&'static str>,
+    hook_role: Option<&'a meerkat_mob::ProfileName>,
+}
+
+impl<'a> RetirementPlan<'a> {
+    fn for_cause(
+        cause: RetiredIdentityCause,
+        hook_role: Option<&'a meerkat_mob::ProfileName>,
+    ) -> Self {
+        let (session, exit_interview) = match cause {
+            RetiredIdentityCause::Unlisted => (SessionEnd::Retire, Some("retire")),
+            RetiredIdentityCause::Reset => (SessionEnd::Reset, None),
+            RetiredIdentityCause::RoleMove | RetiredIdentityCause::Rotated => {
+                (SessionEnd::Rotate, None)
+            }
+            RetiredIdentityCause::Delete => (SessionEnd::Delete, Some("delete")),
+            RetiredIdentityCause::Retire | RetiredIdentityCause::Scoped => {
+                (SessionEnd::Retain, None)
+            }
+        };
+        Self {
+            session,
+            exit_interview,
+            hook_role,
+        }
+    }
+}
+
 fn intent_cause(verb: LifecycleEffectVerb) -> Option<RetiredIdentityCause> {
     match verb {
         LifecycleEffectVerb::Unlisted => Some(RetiredIdentityCause::Unlisted),
@@ -4470,13 +4470,13 @@ impl IdentityRuntime {
         // interview is queued once. When neither is known (a bridge whose
         // journal records carry no time), the time the side effects run.
         let retired_at_ms = retirement.retired_at_ms.unwrap_or_else(unix_ms_now);
-        let owes = RetirementMemory::of(retirement.cause);
+        let owes = RetirementPlan::for_cause(retirement.cause, retirement.hook_role.as_ref());
         if let Some(memory) = memory.as_ref() {
             if let Some(session_key) = session_key.as_deref() {
-                if owes.reset_boundary {
+                if owes.session == SessionEnd::Reset {
                     memory.note_reset_boundary(session_key);
                 }
-                if owes.generation_mark {
+                if matches!(owes.session, SessionEnd::Rotate | SessionEnd::Reset) {
                     memory.note_session_generation(identity, session_key, retirement.generation);
                 }
                 // The compactions the session it ended holds: the batch the
@@ -4488,7 +4488,7 @@ impl IdentityRuntime {
                     .lifecycle_projection
                     .take_owed_compaction(identity, retirement.generation)
                     .or_else(|| {
-                        owes.harvest_compaction.then_some(OwedCompaction::Fallback {
+                        (owes.session != SessionEnd::Retain).then_some(OwedCompaction::Fallback {
                             failed: None,
                             published: None,
                         })
@@ -4505,7 +4505,7 @@ impl IdentityRuntime {
                     )
                     .await?;
                 }
-                if let Some(cause) = owes.distill {
+                if let Some(cause) = owes.session.distill() {
                     // Attempted once, once the realm's background budget
                     // admits it.
                     let distilled = bounded_admitted(
@@ -4572,22 +4572,24 @@ impl IdentityRuntime {
                         }
                     }
                 }
-                if owes.drop_scope {
-                    let dropped = bounded(limits, move || async move {
-                        memory
-                            .drop_orphaned_session_scope(session_key, DistillCause::Delete)
-                            .await;
-                        Ok::<_, String>(())
+                if owes.session == SessionEnd::Delete {
+                    let dropped = bounded(limits, move || {
+                        memory.try_drop_retired_scope(session_key, DistillCause::Delete)
                     })
                     .await;
                     if let Err(error) = dropped.outcome {
-                        tracing::warn!(
-                            %identity,
-                            session_key,
-                            %error,
-                            "the retired session's semantic-memory scope was not dropped; its \
-                             rows stay"
-                        );
+                        let failed = FailedEffect {
+                            identity,
+                            member: &retirement.member,
+                            generation: retirement.generation,
+                            session: retirement.session.as_ref(),
+                            effect: LifecycleEffectKind::SessionScopeDrop,
+                            attempts: dropped.attempts,
+                            error,
+                            cause: LifecycleEffectFailureCause::Failed,
+                        };
+                        self.record_lifecycle_effect_failure(owed, &failed).await?;
+                        self.report_lifecycle_effect_failure(&failed);
                     }
                 }
             }
@@ -4618,7 +4620,7 @@ impl IdentityRuntime {
         }
         // An incarnation Core had retired before the step that owes its
         // memory side effects owes no hook.
-        let Some(role) = retirement.hook_role else {
+        let Some(role) = owes.hook_role.cloned() else {
             return Ok(());
         };
         let Some(observer) = self.retired_member_observer() else {
@@ -5047,34 +5049,31 @@ mod tests {
             Verb::Unlisted,
             RetirementOwes::IdentitysMember(Cause::Rotated)
         ));
-        assert!(RetirementMemory::of(Cause::Reset).reset_boundary);
-        assert!(!RetirementMemory::of(Cause::RoleMove).reset_boundary);
-        assert!(!RetirementMemory::of(Cause::Rotated).reset_boundary);
     }
 
-    /// The harvest of the compactions a retired session holds is planned
-    /// from the retirement's cause alone, as every other memory side effect
-    /// is: each retirement that distills the session it ends, or drops its
-    /// scope, harvests them first; a release owes none.
     #[test]
-    fn each_retirement_that_distills_or_drops_its_session_harvests_its_compactions() {
+    fn a_retirement_has_one_plan_for_its_session_interview_and_hook() {
         use RetiredIdentityCause as Cause;
-        for (cause, harvests) in [
-            (Cause::Unlisted, true),
-            (Cause::Reset, true),
-            (Cause::RoleMove, true),
-            (Cause::Rotated, true),
-            (Cause::Delete, true),
-            (Cause::Retire, false),
-            (Cause::Scoped, false),
+        let role = meerkat_mob::ProfileName::from("review");
+        for (cause, session, interview) in [
+            (Cause::Unlisted, SessionEnd::Retire, Some("retire")),
+            (Cause::Reset, SessionEnd::Reset, None),
+            (Cause::RoleMove, SessionEnd::Rotate, None),
+            (Cause::Rotated, SessionEnd::Rotate, None),
+            (Cause::Delete, SessionEnd::Delete, Some("delete")),
+            (Cause::Retire, SessionEnd::Retain, None),
+            (Cause::Scoped, SessionEnd::Retain, None),
         ] {
-            let owes = RetirementMemory::of(cause);
-            assert_eq!(owes.harvest_compaction, harvests, "{cause:?}");
-            assert_eq!(
-                owes.harvest_compaction,
-                owes.distill.is_some() || owes.drop_scope,
-                "{cause:?}: the harvest goes with a distillation or a scope drop"
-            );
+            for hook in [None, Some(&role)] {
+                let plan = RetirementPlan::for_cause(cause, hook);
+                assert_eq!(plan.hook_role, hook);
+                assert_eq!(plan.session, session);
+                assert_eq!(plan.exit_interview, interview);
+                assert_eq!(
+                    plan.session != SessionEnd::Retain,
+                    plan.session.distill().is_some() || session == SessionEnd::Delete
+                );
+            }
         }
     }
 

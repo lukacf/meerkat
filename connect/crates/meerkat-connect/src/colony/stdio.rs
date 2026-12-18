@@ -30,6 +30,7 @@ enum Request {
     Profile(oneshot::Sender<Option<super::service::Profile>>),
     Recent(oneshot::Sender<Option<replay::Recent>>),
     Compare(replay::Selection, oneshot::Sender<Option<replay::Pair>>),
+    Delivery(release::Candidate, oneshot::Sender<Option<String>>),
     Playtest(release::Candidate, oneshot::Sender<Option<playtest::Test>>),
     Trial(
         playtest::Trial,
@@ -232,6 +233,22 @@ fn exchange(
                                 submit(Command::Iterate(line, Some(pair.clone())))
                             })?;
                         }
+                        return Ok(());
+                    }
+                    operator::Local::Delivery(candidate) => {
+                        let (reply, response) = oneshot::channel();
+                        requests
+                            .blocking_send(Request::Delivery(candidate, reply))
+                            .map_err(|_| io::Error::other("Meta stopped"))?;
+                        let status = response
+                            .blocking_recv()
+                            .map_err(|_| io::Error::other("Meta stopped during delivery check"))?;
+                        println!("{}", status.as_deref().unwrap_or(
+                            "Delivery unverified. Check the workflow, reviewed inputs and destination."
+                        ));
+                        println!(
+                            "File contents alone cannot establish who saved a build or which approval applied."
+                        );
                         return Ok(());
                     }
                     operator::Local::Playtest(candidate) => {
@@ -570,6 +587,19 @@ async fn serve_commands(
                         None => None,
                     };
                     let _ = reply.send(pair);
+                    return;
+                }
+                Request::Delivery(candidate, reply) => {
+                    submitted = None;
+                    let status = match &review {
+                        Some(plan) => {
+                            Box::pin(playtest::delivery(runtime, inputs, plan, candidate))
+                                .await
+                                .ok()
+                        }
+                        None => None,
+                    };
+                    let _ = reply.send(status);
                     return;
                 }
                 Request::Playtest(candidate, reply) => {

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import select
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -59,7 +60,7 @@ def team_file(root, provider, model, optional):
 
 
 @contextlib.contextmanager
-def host(command, root):
+def host(command, root, *, kill_on_exit=False):
     with subprocess.Popen(command, cwd=root, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, bufsize=0) as child:
         def send(text=None, prompt=" > "):
@@ -78,6 +79,11 @@ def host(command, root):
             return data.decode()
         try:
             yield send
+            if kill_on_exit:
+                child.kill()
+                if child.wait(timeout=30) != -signal.SIGKILL:
+                    raise RuntimeError("Expected to interrupt the foreground host with SIGKILL")
+                return
             child.stdin.write(b"/quit\n")
             if child.wait(timeout=30):
                 raise RuntimeError("Colony did not close cleanly")

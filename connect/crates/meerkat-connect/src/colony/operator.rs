@@ -632,6 +632,7 @@ pub(super) enum Local {
     Warm(String),
     Service(std::path::PathBuf),
     Compare(Option<replay::Selection>),
+    Delivery(release::Candidate),
     Playtest(release::Candidate),
     Publish(release::Candidate),
     Daily(super::daily::Action),
@@ -710,6 +711,7 @@ pub(super) fn run_local<B: BufRead>(
         println!("Local build proposals   /releases   Chat only   /publish NUMBER");
         if !review.flows.reviewed.is_empty() {
             println!("Original workflow build   /publish NUMBER RUN_ID STEP_ID");
+            println!("Check local bytes only   /delivery NUMBER RUN_ID STEP_ID");
             println!("Compare two private games   /compare");
             if review.playtest_runner.is_some() {
                 println!("Test a privately delivered build   /playtest NUMBER RUN_ID STEP_ID");
@@ -749,7 +751,9 @@ pub(super) fn run_local<B: BufRead>(
         }
         let line = line.trim();
         let (command, args) = match line.split_once(char::is_whitespace) {
-            Some(pair @ ("/run" | "/daily" | "/playtest" | "/connect" | "/compare", _)) => pair,
+            Some(
+                pair @ ("/run" | "/daily" | "/playtest" | "/delivery" | "/connect" | "/compare", _),
+            ) => pair,
             _ => line.split_once(' ').unwrap_or((line, "")),
         };
         // A workflow selection must never fall back to an older chat proposal.
@@ -818,7 +822,7 @@ pub(super) fn run_local<B: BufRead>(
                     println!("This team cannot propose builds.");
                 } else if !review.flows.reviewed.is_empty() {
                     println!(
-                        "For a completed proposal with a response from another member, use /publish NUMBER RUN_ID STEP_ID."
+                        "For a completed proposal with a response from another member, use /publish NUMBER RUN_ID STEP_ID. Check the local file with /delivery NUMBER RUN_ID STEP_ID."
                     );
                 }
             }
@@ -867,7 +871,11 @@ pub(super) fn run_local<B: BufRead>(
                     }
                 }
             }
-            "/publish" | "/playtest" => {
+            "/publish" | "/playtest" | "/delivery" => {
+                let inspect = command == "/delivery";
+                if inspect {
+                    candidate = None;
+                }
                 let test = command == "/playtest";
                 if test {
                     candidate = None;
@@ -899,7 +907,9 @@ pub(super) fn run_local<B: BufRead>(
                             step: step.to_owned(),
                         },
                     };
-                    if test {
+                    if inspect {
+                        act(Local::Delivery(selected), input)?;
+                    } else if test {
                         if let Err(err) = act(Local::Playtest(selected), input) {
                             if err.kind() != io::ErrorKind::InvalidData {
                                 return Err(err);
@@ -911,6 +921,10 @@ pub(super) fn run_local<B: BufRead>(
                     } else {
                         act(Local::Publish(selected), input)?;
                     }
+                    continue;
+                }
+                if inspect {
+                    println!("Use /delivery NUMBER RUN_ID STEP_ID with a completed build.");
                     continue;
                 }
                 if test {
@@ -1364,6 +1378,46 @@ mod workflow_tests {
         )
         .unwrap();
         assert_eq!(input, b"tail\n");
+    }
+
+    #[test]
+    fn delivery_only_inspects_a_complete_workflow_selection() {
+        use super::super::Id;
+        let id = RunId::new();
+        let script = format!(
+            "/delivery 1\n/delivery 0 {id} build\n/delivery 1 bad build\n/delivery 1 {id} build extra\n/delivery\t1 {id} build\n/quit\n"
+        );
+        let checked = std::cell::Cell::new(false);
+        run_local(
+            "producer:main",
+            &Review {
+                publications: vec![meerkat_connect::portable::publication::PublicationRequest {
+                    member: Id::new("producer:main").unwrap(),
+                    resource: Id::new("studio").unwrap(),
+                    purpose: Id::new("release").unwrap(),
+                }],
+                ..Default::default()
+            },
+            &mut script.as_bytes(),
+            |_| panic!("unexpected RPC"),
+            |_, _| panic!("unexpected account change"),
+            |_, _, _, _| panic!("unexpected addition"),
+            |action, _| {
+                let Local::Delivery(release::Candidate {
+                    index: 0,
+                    selection: release::Selection::Run { id: selected, step },
+                }) = action
+                else {
+                    panic!("expected only a delivery check")
+                };
+                assert_eq!(selected, id);
+                assert_eq!(step, "build");
+                assert!(!checked.replace(true));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(checked.get());
     }
 
     #[test]

@@ -39,12 +39,14 @@ struct Document<'a> {
     steps: &'a [Step],
 }
 
-pub(super) async fn prepare(
+// Read the completed workflow and derive the only local path for this
+// proposal. Neither the terminal nor a member can provide a file name.
+async fn proposal(
     runtime: &UnifiedRuntime,
     inputs: &reload::Inputs<'_>,
     review: &operator::Review,
     candidate: release::Candidate,
-) -> Result<Test> {
+) -> Result<Build> {
     if !runtime.speaks_for_composition() || !inputs.files_unchanged() {
         return Err("team or reviewed inputs changed".into());
     }
@@ -59,20 +61,61 @@ pub(super) async fn prepare(
         Box::pin(release_run::read(runtime, review, request, id, step)).await?;
     let content = ContentDigest::of_bytes(html.as_bytes());
     let path = release::target(inputs, request, &content)?;
-    verify(&path, html.as_bytes())?;
-    Ok(Test(Arc::new(Build {
+    Ok(Build {
         html,
         content,
         path,
         request: request.clone(),
         workflow,
         evidence,
-    })))
+    })
+}
+
+pub(super) async fn prepare(
+    runtime: &UnifiedRuntime,
+    inputs: &reload::Inputs<'_>,
+    review: &operator::Review,
+    candidate: release::Candidate,
+) -> Result<Test> {
+    let build = Box::pin(proposal(runtime, inputs, review, candidate)).await?;
+    verify(&build.path, build.html.as_bytes())?;
+    Ok(Test(Arc::new(build)))
+}
+
+pub(super) async fn delivery(
+    runtime: &UnifiedRuntime,
+    inputs: &reload::Inputs<'_>,
+    review: &operator::Review,
+    candidate: release::Candidate,
+) -> Result<String> {
+    let build = Box::pin(proposal(runtime, inputs, review, candidate)).await?;
+    let state = match observe(&build.path, build.html.as_bytes()) {
+        Ok(Presence::Exact) => "exact match",
+        Ok(Presence::Absent) => "absent",
+        Err(_) => "unverified. Inspect the private destination before retrying.",
+    };
+    if !build.evidence.current(runtime).await || !inputs.files_unchanged() {
+        return Err("workflow or reviewed inputs changed".into());
+    }
+    Ok(format!("Local build {}   {state}", build.content))
+}
+
+#[derive(Debug, PartialEq)]
+enum Presence {
+    Absent,
+    Exact,
+}
+
+fn verify(path: &Path, html: &[u8]) -> io::Result<()> {
+    match observe(path, html)? {
+        Presence::Exact => Ok(()),
+        Presence::Absent => Err(io::ErrorKind::NotFound.into()),
+    }
 }
 
 // As in release::deliver, the operator owns the canonical state tree.
 #[cfg(unix)]
-fn verify(path: &Path, html: &[u8]) -> io::Result<()> {
+fn observe(path: &Path, html: &[u8]) -> io::Result<Presence> {
     use std::{
         fs::OpenOptions,
         io::Read,
@@ -87,12 +130,20 @@ fn verify(path: &Path, html: &[u8]) -> io::Result<()> {
         .symlink_metadata()?
         .uid();
     for dir in [releases, scope] {
-        let meta = dir.symlink_metadata()?;
+        let meta = match dir.symlink_metadata() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Presence::Absent),
+            result => result?,
+        };
         if !meta.is_dir() || meta.uid() != owner || meta.mode() & 0o077 != 0 {
             return Err(invalid());
         }
     }
-    let meta = path.symlink_metadata()?;
+    // Only a missing directory entry proves absence. Once seen, a
+    // disappearing file is an inconclusive observation.
+    let meta = match path.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Presence::Absent),
+        result => result?,
+    };
     if !meta.is_file() || path.canonicalize()? != path || html.len() > 128 * 1024 {
         return Err(invalid());
     }
@@ -115,11 +166,11 @@ fn verify(path: &Path, html: &[u8]) -> io::Result<()> {
     if bytes != html {
         return Err(invalid());
     }
-    Ok(())
+    Ok(Presence::Exact)
 }
 
 #[cfg(not(unix))]
-fn verify(_: &Path, _: &[u8]) -> io::Result<()> {
+fn observe(_: &Path, _: &[u8]) -> io::Result<Presence> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
@@ -455,8 +506,13 @@ mod tests {
             .create(&scope)
             .unwrap();
         let target = scope.join("draft.html");
-        let check = || verify(&target, b"build").is_ok();
-        assert!(!check());
+        assert_eq!(observe(&target, b"build").unwrap(), Presence::Absent);
+        assert!(verify(&target, b"build").is_err());
+        let check = || {
+            let result = observe(&target, b"build");
+            assert_ne!(result.as_ref().ok(), Some(&Presence::Absent));
+            result.is_ok()
+        };
         fs::write(&target, b"build").unwrap();
         fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
         assert!(check());

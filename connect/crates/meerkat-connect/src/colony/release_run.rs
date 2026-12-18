@@ -134,8 +134,8 @@ pub(super) fn proposal<'a>(
     ))
 }
 
-/// Produce hints only. A selection always goes through read again and
-/// requires the operator's decision on the complete, freshly loaded record.
+/// Produce hints only. Each command reads the record again. Only a
+/// publication can ask for a decision or deliver a file.
 pub(super) fn review_commands(
     review: &Review,
     id: &RunId,
@@ -160,10 +160,10 @@ pub(super) fn review_commands(
             if request.member.as_str() == source.member
                 && proposal(review, request, id, &source.step, run).is_some()
             {
+                let selection = format!("{} {id} {}", index + 1, source.step);
+                commands.push(format!("Check the local file with /delivery {selection}"));
                 commands.push(format!(
-                    "Review the original build with /publish {} {id} {}",
-                    index + 1,
-                    source.step
+                    "Review the original build with /publish {selection}"
                 ));
             }
         }
@@ -236,9 +236,10 @@ mod tests {
     #[test]
     fn review_commands_require_the_exact_completed_run_and_producer_step() {
         let (review, id, mut run) = fixture();
-        let expected = vec![format!(
-            "Review the original build with /publish 1 {id} build"
-        )];
+        let expected = vec![
+            format!("Check the local file with /delivery 1 {id} build"),
+            format!("Review the original build with /publish 1 {id} build"),
+        ];
         assert_eq!(review_commands(&review, &id, &run, None), expected);
         assert_eq!(review_commands(&review, &id, &run, Some("build")), expected);
         assert!(review_commands(&review, &id, &run, Some("review")).is_empty());

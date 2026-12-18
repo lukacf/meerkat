@@ -11009,17 +11009,6 @@ where
         // ends the run, so the next provider turn always mints a fresh id and
         // an id is never on two committed rows.
         *ctx.reserved_assistant_message = None;
-        // Tool calls whose arguments are refused where they enter the
-        // session: the ones reported with the response, and every call whose
-        // arguments use a key the JSON layer reserves for itself. From here
-        // on each is a call with an empty argument object, and its round
-        // answers it with a tool error in place of dispatching it.
-        let mut result = result;
-        let refused_arguments = result.settle_refused_tool_arguments().map_err(|error| {
-            AgentError::InternalError(format!(
-                "failed to settle refused tool-call arguments: {error}"
-            ))
-        })?;
         let response_controller = if *ctx.controller_feedback {
             self.tool_dispatch_context
                 .work_authorization()
@@ -11272,7 +11261,7 @@ where
         // The provider's own account of a refusal or filter travels with the
         // failure as tagged evidence; nothing here reads it.
         let stop_detail = result.stop_detail().cloned().map(Box::new);
-        let (blocks, stop_reason, _raw_usage) = result.into_parts();
+        let stop_reason = result.stop_reason();
         // Stop reasons that refuse the whole response. It has already
         // streamed, but none of it is committed and none of its tool calls
         // run: a refusal or content filter can cut a tool call mid-input, and
@@ -11294,7 +11283,23 @@ where
                     }
                 })
             }
-            _ => None,
+            // Keep the usage above. An ambiguous call cannot be admitted,
+            // checkpointed, announced to hooks or answered by id.
+            _ => super::validate_tool_batch_identity(
+                result.blocks(),
+                result.refused_tool_arguments(),
+            )
+            .err()
+            .map(|error| {
+                AgentError::llm(
+                    response_provider.as_str(),
+                    LlmFailureReason::ProviderError(crate::error::LlmProviderError::non_retryable(
+                        crate::error::LlmProviderErrorKind::StreamParseError,
+                        serde_json::Value::Null,
+                    )),
+                    error.to_string(),
+                )
+            }),
         };
         if let Some(error) = refused_response {
             if in_extraction {
@@ -11319,6 +11324,18 @@ where
                 .await?;
             return Err(error);
         }
+        // Tool calls whose arguments are refused where they enter the
+        // session: the ones reported with the response, and every call whose
+        // arguments use a key the JSON layer reserves for itself. From here
+        // on each is a call with an empty argument object, and its round
+        // answers it with a tool error in place of dispatching it.
+        let mut result = result;
+        let refused_arguments = result.settle_refused_tool_arguments().map_err(|error| {
+            AgentError::InternalError(format!(
+                "failed to settle refused tool-call arguments: {error}"
+            ))
+        })?;
+        let (blocks, _, _) = result.into_parts();
         let assistant_msg = self.stamp_assistant_message_identity(
             BlockAssistantMessage::new(blocks, stop_reason),
             ctx.run_id,

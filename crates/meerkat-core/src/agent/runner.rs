@@ -3705,6 +3705,14 @@ where
     /// bound to the run, and the cursor is their record. Staging none (a
     /// direct resume) leaves the cursor's.
     fn check_resumed_run_inputs(&self, cursor: &crate::SessionRunCursor) -> Result<(), AgentError> {
+        // A staged batch enters the same id-keyed dispatch path as a
+        // live response. Check it before run admission, even on a direct
+        // resume with no staged input ids.
+        if let crate::RunResumePoint::ToolsPending { assistant_message } = &cursor.resume_point {
+            super::validate_tool_batch_identity(&assistant_message.blocks, &[]).map_err(
+                |error| AgentError::InternalError(format!("invalid staged tool batch: {error}")),
+            )?;
+        }
         if self.run_start_input_ids.is_empty() {
             return Ok(());
         }

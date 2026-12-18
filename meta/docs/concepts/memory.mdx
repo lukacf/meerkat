@@ -419,10 +419,39 @@ A memory tool that can be poisoned by prompt injection is worse than no memory t
 - **Session-sticky taint**: once a session ingests untrusted tool content, every LLM-authored `remember` or `update` from that session lands `quarantined` — stored, auditable, but never injected or recalled until review; a `forget` is applied at once. Taint clears only at a fresh-context boundary (reset, fresh spawn); compaction and an identity's respawn (`meta/respawn`) do not clear it. Taint is held in the gateway's memory and is not always restored after a restart: see Known limitations in Meta's changelog.
 - **Write posture** (`agent_memory.llm_writes`): `"observed"` (default) quarantines only tainted-session writes; `"quarantined"` is the stricter policy and quarantines *every* LLM-authored write pending review.
 
+Incoming peer content uses the sender's declaration carried with the
+message. The observer and the dispatch check use the same policy.
+
+| Evidence at ingestion | Effect on the receiving session |
+| --- | --- |
+| Canonical sender and explicit clean declaration | Keep the existing trust state |
+| Tainted declaration | Quarantine subsequent model-authored writes |
+| No declaration, or no canonical sender | Quarantine with the reason for the missing evidence |
+
+This applies to incoming messages, requests, responses and other incoming
+communication notices. Quoting a message in a prompt, changing a display
+name or rotating the sender's session does not change the evidence.
+Outgoing and internal blocks do not count as incoming content. A legacy
+communication notice without typed blocks is treated as unattributed.
+This can increase the review queue for senders that omit trust evidence.
+
+When Core identifies the receiving session, a delayed peer message, tool
+result or provider search event stays with that session. It cannot mark a
+replacement session as tainted. A copied notice consumed by another
+session is checked there too. Events without a session identifier use
+the member's current binding. Until a binding is available the tracker
+quarantines writes by that member.
+
+The in-process tracker keeps live sessions separate from its history of
+up to 4,096 tainted sessions and 4,096 reset boundaries. When Core removes
+an identity from the roster, the matching session moves into that history.
+Replaying the removal leaves a replacement session alone. Releasing a
+member that can wake on the same session preserves its live evidence.
+
 The bundled `rpc_gateway` with its SQLite agent-memory stack and
 `UnifiedRuntime`'s full-stack `persistent_agent_memory_stack` composition fill
-the `DispatchTaintSlot` and decorate member LLM clients. Recognized untrusted
-tool results are marked before the LLM request that consumes them; typed
+the `DispatchTaintSlot` and decorate member LLM clients. Incoming peer notices and recognized untrusted
+tool results are checked before the LLM request that consumes them. Typed
 provider-native server-tool blocks are marked before the model response returns
 for tool dispatch. These paths do not wait for the asynchronous observer before
 a derived LLM memory write reaches the shared tracker-backed store gate. The

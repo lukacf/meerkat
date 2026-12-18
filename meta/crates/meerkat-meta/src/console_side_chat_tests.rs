@@ -1279,24 +1279,35 @@ async fn event_attributes(
 /// Respawn `alias`, retried while the runtime still settles its last turn.
 async fn respawn_when_idle(runtime: &MobRuntime, alias: &str) -> TestResult {
     for _ in 0..50 {
-        match runtime
-            .handle()
-            .respawn(AgentIdentity::from(alias), None)
-            .await
+        match crate::mob_handle_runtime::respawn_runtime_member(
+            None,
+            &runtime.handle(),
+            &AgentIdentity::from(alias),
+        )
+        .await
         {
             Ok(_) => return Ok(()),
-            Err(meerkat_mob::MobRespawnError::Mob(
-                meerkat_mob::MobError::LifecycleOperationPending { .. },
-            )) => tokio::time::sleep(std::time::Duration::from_millis(100)).await,
+            Err(error)
+                if matches!(
+                    error.as_ref(),
+                    meerkat_mob::MobRespawnError::Mob(
+                        meerkat_mob::MobError::LifecycleOperationPending { .. },
+                    )
+                ) =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
             Err(error) => return Err(error.to_string().into()),
         }
     }
-    runtime
-        .handle()
-        .respawn(AgentIdentity::from(alias), None)
-        .await
-        .map(|_| ())
-        .map_err(|error| error.to_string().into())
+    crate::mob_handle_runtime::respawn_runtime_member(
+        None,
+        &runtime.handle(),
+        &AgentIdentity::from(alias),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| error.to_string().into())
 }
 
 /// A side chat is decided along its source on every surface, from the
@@ -2202,35 +2213,31 @@ async fn the_definition_reconcile_and_topology_leave_every_exempt_member_out() -
     Ok(())
 }
 
-/// A respawn's archive-cleanup fallback seats the member again from its
-/// roster entry before the respawn, exemption from the definition's wiring
-/// rules included: an exempt member comes back exempt.
-#[test]
-fn a_respawn_fallback_seats_an_exempt_member_exempt_again() {
+/// The replacement is Core's successor. Meta never reconstructs a member
+/// from role and labels after a partial cleanup.
+#[tokio::test]
+async fn exempt_member_keeps_definition_wiring_through_core_respawn() -> TestResult {
+    let (_dir, runtime) = persistent_console_runtime("exempt-respawn", "", "").await?;
+    let id = AgentIdentity::from("exempt");
     let labels = BTreeMap::from([("team".to_string(), "review".to_string())]);
-    let exempt = crate::mob_handle_runtime::archive_cleanup_respawn_spec(
-        AgentIdentity::from("alpha-side"),
-        &meerkat_mob::ProfileName::from("worker"),
-        &labels,
-        meerkat_mob::DefinitionWiring::Exempt,
-    );
+    runtime
+        .handle()
+        .spawn_spec(
+            SpawnMemberSpec::new("worker", id.clone())
+                .with_labels(labels.clone())
+                .with_definition_wiring(meerkat_mob::DefinitionWiring::Exempt),
+        )
+        .await?;
+    let before = runtime.handle().get_member(&id).await?.ok_or("spawned")?;
+    respawn_when_idle(&runtime, id.as_str()).await?;
+    let after = runtime.handle().get_member(&id).await?.ok_or("replaced")?;
+    assert_ne!(before.agent_runtime_id, after.agent_runtime_id);
     assert_eq!(
-        exempt.definition_wiring,
+        after.definition_wiring,
         meerkat_mob::DefinitionWiring::Exempt
     );
-    assert_eq!(exempt.labels, Some(labels));
-    assert_eq!(exempt.role_name, meerkat_mob::ProfileName::from("worker"));
-    let bound = crate::mob_handle_runtime::archive_cleanup_respawn_spec(
-        AgentIdentity::from("beta"),
-        &meerkat_mob::ProfileName::from("worker"),
-        &BTreeMap::new(),
-        meerkat_mob::DefinitionWiring::Applies,
-    );
-    assert_eq!(
-        bound.definition_wiring,
-        meerkat_mob::DefinitionWiring::Applies
-    );
-    assert_eq!(bound.labels, None);
+    assert_eq!(after.labels.get("team"), labels.get("team"));
+    Ok(())
 }
 
 /// A Console with no local runtime decides a send to a side chat as its
@@ -3285,4 +3292,24 @@ async fn reset_all_acts_on_a_member_whose_roster_labels_name_a_mob() -> TestResu
         "neither is taken for another mob's member: {answer:#?}"
     );
     Ok(())
+}
+
+#[test]
+fn an_unreadable_image_capability_keeps_its_refusal_on_console_and_rpc() {
+    let error = || {
+        identity_runtime_error_to_console_send_error(
+            "lead",
+            crate::identity_first::IdentityRuntimeError::ImageCapabilityUnavailable,
+        )
+    };
+    let response = console_send_error_response(error());
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let rpc = console_send_json_rpc_error(error());
+    assert_eq!(rpc.code, -32000);
+    assert_eq!(
+        rpc.data,
+        Some(json!({
+            "kind":"image_capability_unavailable", "retryable":true, "submitted":false
+        }))
+    );
 }

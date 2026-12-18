@@ -4617,6 +4617,13 @@ impl IdentityRuntime {
                     self.report_lifecycle_effect_failure(&failed);
                 }
             }
+            // Only an unlisting removes the identity. A scoped release or
+            // an explicit retire still owns its session on the next wake.
+            if owes.session == SessionEnd::Retire
+                && let Some(key) = session_key.as_deref()
+            {
+                memory.unlist_session(identity, key);
+            }
         }
         // An incarnation Core had retired before the step that owes its
         // memory side effects owes no hook.

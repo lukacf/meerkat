@@ -575,6 +575,23 @@ listener with the control error code `mob_error` and the same words.
 sending member is answered that refusal, and nothing about the remote
 member.
 
+For image input, Meta checks the provider and model of the current session.
+A role's advertised capabilities are display hints. They cannot authorize a
+send. A known text-only model refuses image input. When the session, its
+binding or the model catalog entry cannot be verified, the image check
+stops before submission. For the direct send and Console preflight the
+JSON-RPC error code is `-32000` with this data.
+
+```json
+{"kind":"image_capability_unavailable","retryable":true,"submitted":false}
+```
+
+The corresponding Console HTTP error is 503. Check that the member is
+available and that the active model has a capability profile, then retry
+with the same request key. A timeout or a lost reply without this evidence
+does not establish whether the message was submitted. Text-only input
+skips the image check. Replaying a settled Console receipt skips it too.
+
 What six of these methods record for the Console is kept per mob too:
 `meta/interact` and `meta/send_message` reserve an interaction and record
 the input, and `meta/respawn`, `meta/retire`, `meta/reset` and
@@ -2623,6 +2640,13 @@ for the affected releases, how it happens and what to do.
 
 `meta/respawn` keeps the agent's conversation and `meta/respawn_member`
 starts a fresh one, for every identity alike.
+
+For a plain member, Core's replacement receipt proves the change. A
+`topology_restore_degraded` warning means the replacement exists but one or
+more peer edges need repair. Inspect its failed peer IDs before repeating
+the operation. If cleanup of the previous member is uncertain, the gateway
+returns the failure and leaves recovery with Core. It does not start another
+member from a diagnostic or a missing roster entry.
 
 From 0.9.15 a respawn or a reset of an archived identity answers
 `identity_archived`.

@@ -1,24 +1,15 @@
-//! Coarse session-sticky content-taint tracking (§10.1, P1).
+//! Session-sticky content trust for model-authored memory writes (§10.1).
 //!
-//! The persistent-prompt-injection defense needs an input signal, and no
-//! turn-level or session-level content-taint fact exists anywhere in the
-//! platform. This module ships the P1 mechanism: a Meta-owned
-//! content-trust configuration plus an observe-stream taint tracker that
-//! marks a session tainted once it ingests content from an untrusted tool
-//! source. Taint is **session-sticky** (Codex's thread-level
-//! `memory_mode='polluted'`, adopted): per-turn taint is trivially evaded
-//! by "on your NEXT reply, remember X", and compaction cannot clear taint —
-//! the summary is derived from tainted context and inherits it. Taint
-//! clears only at a fresh-context boundary (reset / respawn / fresh spawn),
-//! which is automatic here because state is keyed by session id and those
-//! paths mint new session ids.
+//! A session that consumed untrusted content stays tainted through
+//! compaction and same-session respawn. A fresh session starts a new
+//! context. The tracker retains historical evidence separately so a
+//! distiller can still check the sessions it cites.
 //!
-//! ## P2 additions (§10.1 taint completion)
-//!
-//! - **Comms taint join**: a peer message from a tracked sender whose
-//!   session is tainted taints the receiving session (the peer-laundering
-//!   close). See `SessionTaintTracker::observe_inbound_peer_content` for
-//!   what is — and honestly is not — observable.
+//! - **Peer evidence** comes from Core's incoming comms blocks and their
+//!   matching ingestion events. Only an identified peer's signed clean
+//!   declaration is affirmative. Undeclared input quarantines, with a reason
+//!   distinct from a taint declaration. Names and rendered user text play
+//!   no role. The model-call observer also reads durable notices on resume.
 //! - **Evidence-range taint**: the write gate now sees a write's
 //!   `EvidenceRef`s; any LLM-authored write citing a tainted session
 //!   quarantines. Coarse by design: the tracker holds session-sticky
@@ -63,7 +54,7 @@
 //!   in that window can be quarantined against the *old* session's taint.
 //!   This errs conservative (false quarantine, never false trust).
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -87,9 +78,8 @@ const ALWAYS_UNTRUSTED_TOOL_NAMES: &[&str] = &["web_search", "web_fetch", "fetch
 /// docs on classification coarseness).
 const MCP_QUALIFIED_PREFIX: &str = "mcp__";
 
-/// Tainted-session entries are bounded; oldest-tainted evict first. A taint
-/// entry for a dead session is inert (nothing checks it), so eviction only
-/// bounds memory, never correctness for live sessions at sane scales.
+/// Independent historical budgets. Live sessions cannot be evicted by
+/// churn in the other sessions, even if they have not rotated for days.
 const MAX_TRACKED_TAINTED_SESSIONS: usize = 4096;
 
 /// Which tool sources count as untrusted for memory purposes (§10.1).
@@ -234,11 +224,52 @@ impl ContentTrustConfig {
     }
 }
 
+/// The same decision for a queued transcript append, a live ingestion
+/// event and the replay of a persisted notice. Keep missing evidence
+/// distinct from an affirmative declaration even when both quarantine.
+/// The caller has already scoped the tracker to the receiving mob.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PeerEvidence {
+    Clean,
+    Tainted,
+    Undeclared,
+    Unattributed,
+}
+
+impl PeerEvidence {
+    fn of(
+        peer: Option<&meerkat_core::types::SystemNoticePeer>,
+        declaration: Option<meerkat_core::comms::SenderContentTaint>,
+    ) -> Self {
+        use meerkat_core::comms::SenderContentTaint;
+        match (peer, declaration) {
+            (_, Some(SenderContentTaint::Tainted)) => Self::Tainted,
+            (None, _) => Self::Unattributed,
+            (Some(_), None) => Self::Undeclared,
+            (Some(_), Some(SenderContentTaint::Clean)) => Self::Clean,
+        }
+    }
+
+    fn quarantine_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Clean => None,
+            Self::Tainted => Some("peer content declared tainted"),
+            Self::Undeclared => Some("peer content without a trust declaration"),
+            Self::Unattributed => Some("peer content without a canonical sender"),
+        }
+    }
+}
+
 /// Why and when a session became tainted.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaintState {
     pub tainted_at_ms: u64,
     pub source: String,
+}
+
+struct PendingTaint {
+    receiver: Option<String>,
+    state: TaintState,
 }
 
 #[derive(Default)]
@@ -250,16 +281,75 @@ struct TaintInner {
     current_session: HashMap<String, String>,
     /// session key → taint fact. Session-sticky by construction, and
     /// retained after rotation/clear: the fact is historical ("this session
-    /// ingested untrusted content"), and the P2 comms join and
-    /// evidence-range gate read it for sessions that are no longer current.
+    /// ingested untrusted content"), and the
+    /// evidence-range gate reads it for sessions that are no longer current.
     tainted: HashMap<String, TaintState>,
-    /// Untrusted ingestion observed before the observer learned the
-    /// identity's session (mid-run attach). Transferred to the next learned
-    /// session — conservative direction (see module docs).
-    pending_identity_taint: HashMap<String, TaintState>,
+    /// Quarantine writes while an identity has no known binding. Only
+    /// unscoped evidence can transfer to an arbitrary next session.
+    pending_identity_taint: HashMap<String, PendingTaint>,
     /// session key → reset-boundary mark (§8.4): distillates citing this
     /// session quarantine pending steward review. Bounded like `tainted`.
-    reset_boundaries: HashMap<String, u64>,
+    reset_boundaries: HashSet<String>,
+    reset_order: VecDeque<String>,
+    /// The same session can be bound by more than one identity. Only the
+    /// final release makes its historical evidence eligible for eviction.
+    live: HashMap<String, usize>,
+    historical: BTreeSet<(u64, String)>,
+}
+
+impl TaintInner {
+    fn retain_session(&mut self, key: &str) {
+        *self.live.entry(key.to_owned()).or_default() += 1;
+        if let Some(state) = self.tainted.get(key) {
+            self.historical
+                .remove(&(state.tainted_at_ms, key.to_owned()));
+        }
+    }
+
+    fn release_session(&mut self, key: String) {
+        if let Some(count) = self.live.get_mut(&key) {
+            *count -= 1;
+            if *count > 0 {
+                return;
+            }
+            self.live.remove(&key);
+            self.retain_history(key);
+        }
+    }
+
+    fn retain_history(&mut self, key: String) {
+        if let Some(state) = self.tainted.get(&key) {
+            self.historical.insert((state.tainted_at_ms, key));
+            if self.historical.len() > MAX_TRACKED_TAINTED_SESSIONS
+                && let Some((_, oldest)) = self.historical.pop_first()
+            {
+                self.tainted.remove(&oldest);
+            }
+        }
+    }
+
+    fn insert_taint(
+        &mut self,
+        session: String,
+        state: TaintState,
+    ) -> Option<crate::memory::events::MemoryTimelineEvent> {
+        let std::collections::hash_map::Entry::Vacant(slot) = self.tainted.entry(session.clone())
+        else {
+            return None;
+        };
+        let event = crate::memory::events::MemoryTimelineEvent::TaintTransition {
+            identity: None,
+            session_key: session.clone(),
+            kind: "tainted".to_owned(),
+            source: state.source.clone(),
+        };
+        tracing::warn!(session_key=%session,source=%state.source,"agent memory taint: quarantining model-authored writes from this session");
+        slot.insert(state);
+        if !self.live.contains_key(&session) {
+            self.retain_history(session);
+        }
+        Some(event)
+    }
 }
 
 /// Host callback that stamps a member's OUTBOUND content-taint declaration
@@ -286,7 +376,38 @@ pub struct SessionTaintTracker {
     outbound_declarer: Arc<Mutex<Option<OutboundTaintDeclarer>>>,
 }
 
+/// An incremental scan belongs to a tracker instance and a receiving
+/// session. Weak identity prevents a replacement from reusing the old
+/// address, without keeping the old tracker's contents alive.
+pub(super) struct ObservationScope {
+    tracker: std::sync::Weak<Mutex<TaintInner>>,
+    session: Option<String>,
+}
+
 impl SessionTaintTracker {
+    pub(super) fn continue_scan(
+        &self,
+        identity: &str,
+        scope: &mut Option<ObservationScope>,
+    ) -> bool {
+        let inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = inner.current_session.get(identity);
+        let tracker = Arc::downgrade(&self.inner);
+        if scope.as_ref().is_some_and(|prior| {
+            prior.tracker.ptr_eq(&tracker) && prior.session.as_ref() == current
+        }) {
+            return true;
+        }
+        *scope = Some(ObservationScope {
+            tracker,
+            session: current.cloned(),
+        });
+        false
+    }
+
     pub fn new(config: ContentTrustConfig) -> Self {
         Self {
             config: Arc::new(config),
@@ -343,42 +464,26 @@ impl SessionTaintTracker {
         }
     }
 
-    /// Observe one agent event for `identity` (the observe-only agent-event
-    /// stream is per-member, so attribution is the subscription's).
+    /// Observe an event without an envelope. Use the subscription's binding
+    /// when the source session is unavailable.
     pub fn observe_agent_event(&self, identity: &str, event: &AgentEvent) {
+        self.observe_session_event(identity, None, event);
+    }
+
+    fn observe_session_event(
+        &self,
+        identity: &str,
+        receiver: Option<&meerkat_core::SessionId>,
+        event: &AgentEvent,
+    ) {
         match event {
-            AgentEvent::RunStarted {
-                session_id, input, ..
-            } => {
-                let session_key = session_id.to_string();
-                self.note_current_session(identity, &session_key);
-                // §10.1 comms taint join (legacy, belt-and-braces): before
-                // meerkat 0.7.13 the only inbound signal was projection text.
-                // It stays as a fallback for same-process senders whose taint
-                // this host tracks but who make no envelope declaration.
-                if let Some(text) = input.prompt_text() {
-                    self.observe_inbound_peer_content(identity, &session_key, &text);
-                }
+            AgentEvent::RunStarted { session_id, .. } => {
+                self.note_current_session(identity, &session_id.to_string());
             }
-            // §10.1 ask 5 (0.7.13): consume the sender's SIGNED content-taint
-            // declaration from the typed peer-ingestion event — canonical peer
-            // identity, emitted synchronously as the block commits — instead of
-            // parsing rendered projection text. Only an affirmative `Tainted`
-            // taints the receiving session; `None` ("no declaration") and
-            // `Clean` do not, and `None` is never coalesced into `Clean`.
             AgentEvent::PeerContentIngested {
                 peer, sender_taint, ..
             } => {
-                if *sender_taint == Some(meerkat_core::comms::SenderContentTaint::Tainted) {
-                    let sender = peer
-                        .as_ref()
-                        .and_then(|peer| peer.display_name.clone())
-                        .unwrap_or_else(|| "peer".to_string());
-                    self.mark_identity_tainted(
-                        identity,
-                        format!("peer content declared tainted by sender '{sender}'"),
-                    );
-                }
+                self.observe_peer_input(identity, receiver, peer.as_ref(), *sender_taint);
             }
             // Taint on result *ingestion*: these are the events whose content
             // enters the conversation context. Errors taint too — an error
@@ -386,14 +491,15 @@ impl SessionTaintTracker {
             AgentEvent::ToolResultReceived { name, .. }
             | AgentEvent::ToolExecutionCompleted { name, .. } => {
                 if let ToolContentTrust::Untrusted { source } = self.config.classify_tool(name) {
-                    self.mark_identity_tainted(identity, source);
+                    self.mark_ingestion(identity, receiver, source);
                 }
             }
             // Provider-executed server tools (web search / grounding /
             // provider-native): typed, and always untrusted (§10.1).
             AgentEvent::ServerToolContent { kind, .. } => {
-                self.mark_identity_tainted(
+                self.mark_ingestion(
                     identity,
+                    receiver,
                     format!("provider server tool '{}'", kind.provider_name()),
                 );
             }
@@ -440,38 +546,83 @@ impl SessionTaintTracker {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let pending = inner.pending_identity_taint.remove(identity);
-        let previous = inner
+
+        let changed = inner
             .current_session
-            .insert(identity.to_string(), session_key.to_string());
-        let rotated_away_from_tainted = previous.as_deref() != Some(session_key)
-            && previous.is_some_and(|prior| inner.tainted.contains_key(&prior));
-        if rotated_away_from_tainted {
-            tracing::warn!(
+            .get(identity)
+            .is_none_or(|current| current != session_key);
+        if !changed && pending.is_none() {
+            return;
+        }
+        let mut was_tainted = false;
+        if changed {
+            // Bind first. Releasing the old session may trim history.
+            inner.retain_session(session_key);
+            if let Some(prior) = inner
+                .current_session
+                .insert(identity.to_owned(), session_key.to_owned())
+            {
+                was_tainted = inner.tainted.contains_key(&prior);
+                inner.release_session(prior);
+            }
+        }
+        let event = pending
+            .filter(|evidence| {
+                evidence
+                    .receiver
+                    .as_deref()
+                    .is_none_or(|key| key == session_key)
+            })
+            .and_then(|evidence| inner.insert_taint(session_key.to_owned(), evidence.state));
+        let tainted = inner.tainted.contains_key(session_key);
+        drop(inner);
+        if let Some(event) = event {
+            self.emit_event(event);
+        }
+        if changed && tainted {
+            // Ingestion can precede the binding. A previously marked
+            // destination is still tainted even if its predecessor was too.
+            self.declare_outbound(
                 identity,
-                session_key,
-                "agent memory taint: session rotated away from a tainted session; \
-                 new session starts clean"
+                Some(meerkat_core::comms::SenderContentTaint::Tainted),
             );
+        } else if was_tainted {
+            self.declare_outbound(identity, None);
             self.emit_event(
                 crate::memory::events::MemoryTimelineEvent::TaintTransition {
-                    identity: Some(identity.to_string()),
-                    session_key: session_key.to_string(),
-                    kind: "rotated_clean".to_string(),
-                    source: "session rotation away from tainted session".to_string(),
+                    identity: Some(identity.to_owned()),
+                    session_key: session_key.to_owned(),
+                    kind: "rotated_clean".to_owned(),
+                    source: "session rotation away from tainted session".to_owned(),
                 },
             );
         }
-        // A held pre-attribution taint re-lands on the new session — it stays
-        // tainted, so do not clear the outbound declaration below.
-        let pending_reapplied = pending.is_some();
-        if let Some(state) = pending {
-            self.insert_taint(&mut inner, session_key.to_string(), state);
+    }
+
+    /// Core ended this identity's place in the roster. Keep its old
+    /// evidence in history, without pinning an ephemeral worker forever.
+    /// A replay can arrive after a replacement has already taken the name.
+    /// Never send a clear to whichever member happens to answer today.
+    pub(crate) fn unlist_session(&self, identity: &str, session: &str) {
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if inner
+            .current_session
+            .get(identity)
+            .is_some_and(|key| key == session)
+            && let Some(previous) = inner.current_session.remove(identity)
+        {
+            inner.release_session(previous);
         }
-        // §10.1 outbound half: on a clean rotation with no re-landed taint, the
-        // identity's live session is clean again — clear its outbound stamp.
-        if rotated_away_from_tainted && !pending_reapplied {
-            drop(inner);
-            self.declare_outbound(identity, None);
+        if inner
+            .pending_identity_taint
+            .get(identity)
+            .and_then(|pending| pending.receiver.as_deref())
+            == Some(session)
+        {
+            inner.pending_identity_taint.remove(identity);
         }
     }
 
@@ -479,16 +630,17 @@ impl SessionTaintTracker {
     /// hatch from a poisoned session). Rotation already clears implicitly;
     /// this also drops any pending pre-attribution taint. The outgoing
     /// session's *fact* is deliberately retained (P2): "that session was
-    /// tainted" stays true after the identity moves on, and the comms join
-    /// and the Distiller's evidence gate consult it for exactly such
-    /// sessions.
+    /// tainted" stays true after the identity moves on. The distiller's
+    /// evidence gate consults the old session independently.
     pub fn clear_identity(&self, identity: &str) {
         let mut inner = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         inner.pending_identity_taint.remove(identity);
-        inner.current_session.remove(identity);
+        if let Some(prior) = inner.current_session.remove(identity) {
+            inner.release_session(prior);
+        }
         // §10.1 outbound half: reset is a fresh-context boundary — the identity
         // no longer speaks for a tainted session, so clear its outbound stamp.
         drop(inner);
@@ -503,34 +655,26 @@ impl SessionTaintTracker {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if inner
-            .reset_boundaries
-            .insert(session_key.to_string(), now_ms())
-            .is_none()
-        {
-            tracing::warn!(
-                session_key,
-                "agent memory taint: reset boundary marked; distillates over this \
-                 session will land quarantined pending steward review (§8.4)"
-            );
-            self.emit_event(
-                crate::memory::events::MemoryTimelineEvent::TaintTransition {
-                    identity: None,
-                    session_key: session_key.to_string(),
-                    kind: "reset_boundary".to_string(),
-                    source: "reset() boundary (§8.4)".to_string(),
-                },
-            );
+
+        if !inner.reset_boundaries.insert(session_key.to_owned()) {
+            return;
         }
-        if inner.reset_boundaries.len() > MAX_TRACKED_TAINTED_SESSIONS
-            && let Some(oldest) = inner
-                .reset_boundaries
-                .iter()
-                .min_by_key(|(_, at_ms)| **at_ms)
-                .map(|(key, _)| key.clone())
+        inner.reset_order.push_back(session_key.to_owned());
+        if inner.reset_order.len() > MAX_TRACKED_TAINTED_SESSIONS
+            && let Some(oldest) = inner.reset_order.pop_front()
         {
             inner.reset_boundaries.remove(&oldest);
         }
+        drop(inner);
+        tracing::warn!(session_key, "agent memory taint: reset boundary marked");
+        self.emit_event(
+            crate::memory::events::MemoryTimelineEvent::TaintTransition {
+                identity: None,
+                session_key: session_key.to_owned(),
+                kind: "reset_boundary".to_owned(),
+                source: "reset() boundary (§8.4)".to_owned(),
+            },
+        );
     }
 
     /// §10.1/§8.4 evidence gate query: why a write citing `session_key` as
@@ -548,7 +692,7 @@ impl SessionTaintTracker {
                 state.source
             ));
         }
-        if inner.reset_boundaries.contains_key(session_key) {
+        if inner.reset_boundaries.contains(session_key) {
             return Some(
                 "evidence session closed at a reset boundary; distillates quarantine \
                  pending steward review (§8.4)"
@@ -574,8 +718,8 @@ impl SessionTaintTracker {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(state) = inner.pending_identity_taint.get(identity) {
-            return Some(state.clone());
+        if let Some(pending) = inner.pending_identity_taint.get(identity) {
+            return Some(pending.state.clone());
         }
         inner
             .current_session
@@ -584,68 +728,116 @@ impl SessionTaintTracker {
             .cloned()
     }
 
-    /// §10.1 comms taint join, over what the observe surface actually
-    /// carries. Meerkat 0.7.9 has **no typed inbound peer-message event**:
-    /// a peer delivery lands in the receiver's session as injected prompt
-    /// text rendered by `format_peer_message_projection` /
-    /// `format_peer_response_projection` (meerkat-core `interaction.rs:126,
-    /// :239`), where the sender is the resolved trusted-peer name — for mob
-    /// members the `MemberCommsName` `{mob_id}/{role}/{agent_identity}`
-    /// (meerkat-core `connection.rs:368`). This join parses that sender out
-    /// and taints the receiving session when the sender's tracked session
-    /// is tainted.
-    ///
-    /// Honest limits, filed against upstream ask 5 (envelope-level taint
-    /// flags):
-    /// - **"tainted at send time" is approximated at delivery-observe
-    ///   time.** If the sender rotated to a clean session between send and
-    ///   delivery, the join misses; if the sender got tainted after the
-    ///   send, the join over-taints (conservative direction).
-    /// - **Peer *requests* render a raw cryptographic `peer_id`**, not a
-    ///   comms name, so their senders are unmappable host-side — unknowable
-    ///   without the upstream envelope fact.
-    /// - **Cross-process senders** are not in this tracker at all;
-    ///   sender-session taint state is unknowable for them.
-    /// - A user message quoting the projection prefix can false-positive —
-    ///   conservative (false quarantine, never false trust).
-    fn observe_inbound_peer_content(&self, identity: &str, session_key: &str, text: &str) {
-        for line in text.lines() {
-            let Some(sender_identity) = peer_projection_sender_identity(line) else {
+    fn observe_peer_input(
+        &self,
+        identity: &str,
+        receiver: Option<&meerkat_core::SessionId>,
+        peer: Option<&meerkat_core::types::SystemNoticePeer>,
+        declaration: Option<meerkat_core::comms::SenderContentTaint>,
+    ) {
+        let Some(reason) = PeerEvidence::of(peer, declaration).quarantine_reason() else {
+            return;
+        };
+        let source = peer.map_or_else(
+            || reason.to_string(),
+            |peer| format!("{reason} ({})", peer.id),
+        );
+        self.mark_ingestion(identity, receiver, source);
+    }
+
+    /// A tool or peer event can arrive after the member has moved on.
+    /// When Core supplies a session, retain evidence there without moving
+    /// the binding or declaring taint for the replacement.
+    fn mark_ingestion(
+        &self,
+        identity: &str,
+        receiver: Option<&meerkat_core::SessionId>,
+        source: String,
+    ) {
+        let Some(receiver) = receiver else {
+            self.mark_identity_tainted(identity, source);
+            return;
+        };
+        let session = receiver.to_string();
+        let mut inner = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current = inner.current_session.get(identity);
+        let is_current = current.is_some_and(|id| id == &session);
+        let unattributed = current.is_none();
+        let state = TaintState {
+            tainted_at_ms: now_ms(),
+            source,
+        };
+        if unattributed {
+            inner
+                .pending_identity_taint
+                .entry(identity.to_string())
+                .or_insert_with(|| PendingTaint {
+                    receiver: Some(session.clone()),
+                    state: state.clone(),
+                });
+        }
+        let event = inner.insert_taint(session, state);
+        drop(inner);
+        let Some(event) = event else { return };
+        self.emit_event(event);
+        if is_current {
+            self.declare_outbound(
+                identity,
+                Some(meerkat_core::comms::SenderContentTaint::Tainted),
+            );
+        }
+    }
+
+    /// The request is being consumed by this member now. A copied
+    /// notice (fork or replay) also belongs to the consuming context.
+    /// Capture the original session for evidence and quarantine the
+    /// actual consumer, without overwriting identity-to-session bindings.
+    pub(super) fn observe_dispatched_notice(
+        &self,
+        identity: &str,
+        notice: &meerkat_core::types::SystemNoticeMessage,
+    ) {
+        use meerkat_core::types::{SystemNoticeBlock, SystemNoticeDirection, SystemNoticeKind};
+        let mut comms = false;
+        for block in &notice.blocks {
+            let SystemNoticeBlock::Comms {
+                direction,
+                peer,
+                sender_taint,
+                ..
+            } = block
+            else {
                 continue;
             };
-            if sender_identity == identity {
+            comms = true;
+            if *direction != SystemNoticeDirection::Incoming {
                 continue;
             }
-            let source = {
-                let inner = self
+            let receiver = notice
+                .runtime_origin
+                .as_ref()
+                .map(|origin| &origin.session_id);
+            self.observe_peer_input(identity, receiver, peer.as_ref(), *sender_taint);
+            if let Some(receiver) = receiver {
+                let consumed_by_another = self
                     .inner
                     .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                inner
-                    .pending_identity_taint
-                    .get(sender_identity)
-                    .or_else(|| {
-                        inner
-                            .current_session
-                            .get(sender_identity)
-                            .and_then(|session| inner.tainted.get(session))
-                    })
-                    .map(|state| state.source.clone())
-            };
-            if let Some(source) = source {
-                let state = TaintState {
-                    tainted_at_ms: now_ms(),
-                    source: format!(
-                        "peer message from tainted sender '{sender_identity}' \
-                         (sender session tainted by {source})"
-                    ),
-                };
-                let mut inner = self
-                    .inner
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                self.insert_taint(&mut inner, session_key.to_string(), state);
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .current_session
+                    .get(identity)
+                    .is_none_or(|key| key != &receiver.to_string());
+                if consumed_by_another {
+                    self.observe_peer_input(identity, None, peer.as_ref(), *sender_taint);
+                }
             }
+        }
+        // A legacy comms notice with no typed block has no trustworthy
+        // direction or sender. Never infer either from its text body.
+        if !comms && notice.kind == SystemNoticeKind::Comms {
+            self.observe_peer_input(identity, None, None, None);
         }
     }
 
@@ -658,8 +850,15 @@ impl SessionTaintTracker {
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match inner.current_session.get(identity).cloned() {
-            Some(session) => self.insert_taint(&mut inner, session, state),
+        let event = match inner.current_session.get(identity).cloned() {
+            Some(session) => {
+                // Replaying a notice or scanning the previous request tail
+                // should not spawn another outbound declaration.
+                if inner.tainted.contains_key(&session) {
+                    return;
+                }
+                inner.insert_taint(session, state)
+            }
             None => {
                 // Mid-run attach: session unknown until the next RunStarted /
                 // delivery hook. Hold identity-sticky (module docs).
@@ -671,55 +870,35 @@ impl SessionTaintTracker {
                             "agent memory taint: untrusted ingestion observed before session \
                              attribution; holding identity-sticky taint"
                         );
-                        slot.insert(state);
+                        slot.insert(PendingTaint {
+                            receiver: None,
+                            state,
+                        });
                     }
                     std::collections::hash_map::Entry::Occupied(mut slot) => {
-                        slot.insert(state);
+                        if slot.get().receiver.is_none() {
+                            return;
+                        }
+                        slot.insert(PendingTaint {
+                            receiver: None,
+                            state,
+                        });
                     }
                 }
+                None
             }
-        }
+        };
         // §10.1 outbound half: the identity has ingested untrusted content, so
         // stamp its peer sends Tainted (whether the taint landed on the current
         // session or is held pending). Declare OUTSIDE the `inner` lock.
         drop(inner);
+        if let Some(event) = event {
+            self.emit_event(event);
+        }
         self.declare_outbound(
             identity,
             Some(meerkat_core::comms::SenderContentTaint::Tainted),
         );
-    }
-
-    fn insert_taint(&self, inner: &mut TaintInner, session: String, state: TaintState) {
-        match inner.tainted.entry(session) {
-            std::collections::hash_map::Entry::Occupied(_) => return,
-            std::collections::hash_map::Entry::Vacant(slot) => {
-                tracing::warn!(
-                    session_key = %slot.key(),
-                    source = %state.source,
-                    "agent memory taint: session ingested untrusted content; LLM-authored \
-                     memory writes from this session will quarantine until a fresh-context \
-                     boundary (reset or fresh spawn)"
-                );
-                self.emit_event(
-                    crate::memory::events::MemoryTimelineEvent::TaintTransition {
-                        identity: None,
-                        session_key: slot.key().clone(),
-                        kind: "tainted".to_string(),
-                        source: state.source.clone(),
-                    },
-                );
-                slot.insert(state);
-            }
-        }
-        if inner.tainted.len() > MAX_TRACKED_TAINTED_SESSIONS
-            && let Some(oldest) = inner
-                .tainted
-                .iter()
-                .min_by_key(|(_, state)| state.tainted_at_ms)
-                .map(|(key, _)| key.clone())
-        {
-            inner.tainted.remove(&oldest);
-        }
     }
 }
 
@@ -806,33 +985,6 @@ impl LlmWriteGate for TaintLlmWriteGate {
     }
 }
 
-/// Sender-identity extraction from one line of injected peer-projection
-/// text. Pinned to meerkat 0.7.9's canonical projections:
-/// `format_peer_message_projection` → `"Peer message from {name}:"` and
-/// `format_peer_response_projection` → `"Peer response from {name} (to
-/// request: ...)"`, where `{name}` for a mob member is
-/// `{mob_id}/{role}/{agent_identity}`. Returns the trailing path segment
-/// (the agent identity). Peer *requests* carry a raw peer id and return
-/// `None` (module docs on the honest gaps).
-fn peer_projection_sender_identity(line: &str) -> Option<&str> {
-    let name = if let Some(rest) = line.strip_prefix("Peer message from ") {
-        // Canonical shape ends the line with ':' (body follows on the next
-        // line). Names may themselves contain ':' (agent identities do), so
-        // strip the trailing delimiter rather than splitting at the first.
-        match rest.split_once(": ") {
-            Some((name, _)) => name.trim(),
-            None => rest.strip_suffix(':').unwrap_or(rest).trim(),
-        }
-    } else {
-        let rest = line.strip_prefix("Peer response from ")?;
-        rest.split(" (to request:").next()?.trim()
-    };
-    if name.is_empty() {
-        return None;
-    }
-    Some(name.rsplit('/').next().unwrap_or(name))
-}
-
 // ---------------------------------------------------------------------------
 // Observe-stream feed
 // ---------------------------------------------------------------------------
@@ -847,7 +999,7 @@ pub trait MemberAgentEventSink: Send + Sync {
 
 impl MemberAgentEventSink for SessionTaintTracker {
     fn observe(&self, identity: &str, envelope: &meerkat_core::event::EventEnvelope<AgentEvent>) {
-        self.observe_agent_event(identity, &envelope.payload);
+        self.observe_session_event(identity, envelope.source.session_id(), &envelope.payload);
     }
 }
 
@@ -1329,38 +1481,248 @@ mod tests {
         }
     }
 
-    // Ask 5 (0.7.13): the receiver taints on a sender's SIGNED `Tainted`
-    // declaration, from the typed event — but `None` ("no declaration") and
-    // `Clean` must never taint, and `None` is never coalesced into `Clean`.
     #[test]
-    fn declared_peer_taint_taints_receiver_but_none_or_clean_does_not() {
+    fn quarantine_distinguishes_absent_tainted_and_clean_sender_evidence() {
+        use meerkat_core::comms::{PeerId, SenderContentTaint};
+        use meerkat_core::types::SystemNoticePeer;
+        let tracker = SessionTaintTracker::new(ContentTrustConfig::default());
+        let mut sender = SystemNoticePeer {
+            id: PeerId::new(),
+            display_name: Some("Alice".into()),
+        };
+        for (session, declaration, reason) in [
+            ("clean", Some(SenderContentTaint::Clean), None),
+            (
+                "tainted",
+                Some(SenderContentTaint::Tainted),
+                Some("declared tainted"),
+            ),
+            ("undeclared", None, Some("without a trust declaration")),
+        ] {
+            tracker.note_current_session("b", session);
+            for name in ["Bob", "Alice", ""] {
+                sender.display_name = Some(name.to_string());
+                let mut event = peer_ingested(declaration);
+                if let AgentEvent::PeerContentIngested { peer, .. } = &mut event {
+                    *peer = Some(sender.clone());
+                }
+                tracker.observe_agent_event("b", &event);
+            }
+            let taint = tracker.session_taint(session);
+            if let Some(reason) = reason {
+                let source = taint.expect("quarantine").source;
+                assert!(source.contains(reason));
+                assert!(source.contains(&sender.id.to_string()));
+                assert!(!source.contains("Bob"));
+            } else {
+                assert!(taint.is_none());
+            }
+        }
+        tracker.note_current_session("b", "missing");
+        tracker.observe_agent_event("b", &peer_ingested(Some(SenderContentTaint::Clean)));
+        assert!(
+            tracker
+                .session_taint("missing")
+                .expect("sender absent")
+                .source
+                .contains("without a canonical sender")
+        );
+    }
+
+    #[test]
+    fn late_ingestion_of_an_old_session_never_moves_the_current_binding() {
+        let tracker = SessionTaintTracker::new(ContentTrustConfig::default());
+        let old = SessionId::new();
+        let current = SessionId::new();
+        tracker.note_current_session("member", &current.to_string());
+        let mut envelope =
+            meerkat_core::event::EventEnvelope::new("test", 1, None, peer_ingested(None));
+        envelope.source = meerkat_core::event::EventSourceIdentity::session(old.clone());
+        tracker.observe("member", &envelope);
+        assert!(
+            tracker
+                .evidence_quarantine_reason(&old.to_string())
+                .is_some()
+        );
+        assert!(tracker.identity_taint("member").is_none());
+    }
+
+    #[test]
+    fn deferred_tool_events_stay_with_the_session_that_used_the_tool() {
+        use meerkat_core::comms::SenderContentTaint;
+        use meerkat_core::event::{EventEnvelope, EventSourceIdentity};
+
+        for event in [
+            tool_result("web_search"),
+            AgentEvent::ToolExecutionCompleted {
+                id: "call".into(),
+                name: "web_search".into(),
+                is_error: true,
+                duration_ms: 7,
+            },
+            AgentEvent::ServerToolContent {
+                assistant_message_id: None,
+                id: None,
+                kind: ServerToolKind::WebSearch,
+                content: json!({"results": []}),
+            },
+        ] {
+            let tracker = SessionTaintTracker::new(ContentTrustConfig::default());
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let sink = calls.clone();
+            tracker.set_outbound_taint_declarer(Arc::new(move |_, taint| {
+                sink.lock().unwrap().push(taint)
+            }));
+            let old = SessionId::new();
+            let mut envelope = EventEnvelope::new("test", 1, None, event);
+            envelope.source = EventSourceIdentity::session(old.clone());
+
+            tracker.note_current_session("reader", &old.to_string());
+            tracker.note_current_session("reader", "replacement");
+            tracker.observe("reader", &envelope);
+            assert!(tracker.identity_taint("reader").is_none());
+            assert!(
+                tracker
+                    .evidence_quarantine_reason(&old.to_string())
+                    .is_some()
+            );
+            assert!(calls.lock().unwrap().is_empty());
+
+            // A reset can leave a gap before the next session is known.
+            // Do not transfer a scoped event across that gap.
+            tracker.clear_identity("reader");
+            tracker.observe("reader", &envelope);
+            assert!(tracker.identity_taint("reader").is_some());
+            tracker.note_current_session("reader", "after-reset");
+            assert!(tracker.identity_taint("reader").is_none());
+            tracker.note_current_session("reader", &old.to_string());
+            assert!(tracker.identity_taint("reader").is_some());
+            tracker.observe("reader", &envelope);
+            assert_eq!(
+                calls.lock().unwrap().as_slice(),
+                [None, Some(SenderContentTaint::Tainted)]
+            );
+        }
+    }
+
+    #[test]
+    fn delayed_evidence_during_a_reset_stays_with_its_receiver() {
+        let tracker = SessionTaintTracker::new(ContentTrustConfig::default());
+        let old = SessionId::new();
+        let identity = "reader";
+        tracker.note_current_session(identity, &old.to_string());
+        tracker.clear_identity(identity);
+        let mut event =
+            meerkat_core::event::EventEnvelope::new("test", 1, None, peer_ingested(None));
+        event.source = meerkat_core::event::EventSourceIdentity::session(old.clone());
+        tracker.observe(identity, &event);
+        assert!(
+            tracker.identity_taint(identity).is_some(),
+            "conservative until a binding is known"
+        );
+        tracker.note_current_session(identity, "replacement");
+        assert!(tracker.identity_taint(identity).is_none());
+        assert!(tracker.session_taint(&old.to_string()).is_some());
+        tracker.clear_identity(identity);
+        tracker.observe(identity, &event);
+        tracker.observe_agent_event(identity, &tool_result("web_search"));
+        tracker.note_current_session(identity, "another");
+        assert!(
+            tracker.identity_taint(identity).is_some(),
+            "unbound tool evidence survives"
+        );
+    }
+
+    #[test]
+    fn binding_after_ingestion_keeps_the_destinations_evidence_and_outbound_stamp() {
         use meerkat_core::comms::SenderContentTaint;
         let tracker = SessionTaintTracker::new(ContentTrustConfig::default());
-        tracker.note_current_session("identity:b", "sess-b");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let sink = calls.clone();
+        tracker.set_outbound_taint_declarer(Arc::new(move |_, taint| {
+            sink.lock().unwrap().push(taint)
+        }));
+        let timeline = Arc::new(crate::memory::events::CollectingEventSink::new());
+        tracker.set_event_sink(timeline.clone());
+        tracker.note_current_session("member", "first");
+        tracker.observe_agent_event("member", &tool_result("web_search"));
+        let incoming = SessionId::new();
+        let mut envelope = meerkat_core::event::EventEnvelope::new(
+            "test",
+            1,
+            None,
+            peer_ingested(Some(SenderContentTaint::Tainted)),
+        );
+        envelope.source = meerkat_core::event::EventSourceIdentity::session(incoming.clone());
+        tracker.observe("member", &envelope);
+        tracker.note_current_session("member", &incoming.to_string());
+        assert!(tracker.identity_taint("member").is_some());
+        assert_eq!(
+            timeline.types().len(),
+            2,
+            "both sessions tainted, no clean rotation"
+        );
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [Some(SenderContentTaint::Tainted); 2]
+        );
+        tracker.clear_identity("member");
+        tracker.note_current_session("member", &incoming.to_string());
+        assert_eq!(
+            calls.lock().unwrap().last(),
+            Some(&Some(SenderContentTaint::Tainted))
+        );
+    }
 
-        tracker.observe_agent_event("identity:b", &peer_ingested(None));
-        assert!(
-            tracker.session_taint("sess-b").is_none(),
-            "no declaration must not taint"
-        );
+    #[test]
+    fn unlisting_releases_only_the_matching_session_after_worker_churn() {
+        let tracker = SessionTaintTracker::new(ContentTrustConfig::default());
+        for i in 0..MAX_TRACKED_TAINTED_SESSIONS + 512 {
+            let worker = format!("worker-{i}");
+            let session = format!("session-{i}");
+            tracker.note_current_session(&worker, &session);
+            tracker.observe_agent_event(&worker, &tool_result("web_search"));
+            tracker.unlist_session(&worker, &session);
+        }
+        {
+            let inner = tracker.inner.lock().unwrap();
+            assert!(inner.live.is_empty());
+            assert!(inner.current_session.is_empty());
+            assert_eq!(inner.historical.len(), MAX_TRACKED_TAINTED_SESSIONS);
+            assert_eq!(inner.tainted.len(), MAX_TRACKED_TAINTED_SESSIONS);
+        }
 
-        tracker.observe_agent_event(
-            "identity:b",
-            &peer_ingested(Some(SenderContentTaint::Clean)),
-        );
-        assert!(
-            tracker.session_taint("sess-b").is_none(),
-            "an affirmative Clean declaration must not taint"
-        );
+        tracker.note_current_session("member", "replacement");
+        tracker.observe_agent_event("member", &tool_result("web_search"));
+        tracker.unlist_session("member", "old");
+        assert!(tracker.identity_taint("member").is_some());
+        tracker.unlist_session("member", "replacement");
+        tracker.unlist_session("member", "replacement");
+        assert!(tracker.identity_taint("member").is_none());
+        assert!(tracker.session_taint("replacement").is_some());
+    }
 
-        tracker.observe_agent_event(
-            "identity:b",
-            &peer_ingested(Some(SenderContentTaint::Tainted)),
-        );
-        assert!(
-            tracker.session_taint("sess-b").is_some(),
-            "a declared-tainted peer delivery taints the receiving session"
-        );
+    #[test]
+    fn historical_churn_does_not_evict_a_live_session() {
+        let tracker = SessionTaintTracker::new(ContentTrustConfig::default());
+        tracker.note_current_session("long_lived", "permanent");
+        tracker.note_current_session("alias", "permanent");
+        tracker.observe_agent_event("alias", &tool_result("web_search"));
+        tracker.clear_identity("alias");
+        for n in 0..MAX_TRACKED_TAINTED_SESSIONS + 4 {
+            let key = format!("s{n}");
+            tracker.note_current_session("worker", &key);
+            tracker.observe_agent_event("worker", &tool_result("web_search"));
+            tracker.mark_reset_boundary(&key);
+        }
+        assert!(tracker.identity_taint("long_lived").is_some());
+        assert!(tracker.identity_taint("worker").is_some());
+        let inner = tracker.inner.lock().unwrap();
+        assert_eq!(inner.live.len(), 2);
+        assert_eq!(inner.historical.len(), MAX_TRACKED_TAINTED_SESSIONS);
+        assert_eq!(inner.tainted.len(), MAX_TRACKED_TAINTED_SESSIONS + 2);
+        assert_eq!(inner.reset_order.len(), MAX_TRACKED_TAINTED_SESSIONS);
+        assert_eq!(inner.reset_boundaries.len(), MAX_TRACKED_TAINTED_SESSIONS);
     }
 
     #[test]
@@ -1616,7 +1978,7 @@ mod tests {
         let fresh = SessionId::new();
         tracker.observe_agent_event("identity:a", &run_started(&fresh));
         assert!(tracker.identity_taint("identity:a").is_none());
-        // The old session's fact remains recorded (P2 comms joins read it).
+        // The old session's fact remains available to the evidence gate.
         assert!(tracker.session_taint(&session.to_string()).is_some());
     }
 
@@ -1662,8 +2024,7 @@ mod tests {
         tracker.clear_identity("identity:a");
         // The identity moves on clean...
         assert!(tracker.identity_taint("identity:a").is_none());
-        // ...but the historical fact survives: the comms join and the
-        // evidence-range gate consult exactly such sessions (P2).
+        // Historical evidence survives the binding change.
         assert!(tracker.session_taint(&session.to_string()).is_some());
         assert!(
             tracker
@@ -1691,8 +2052,10 @@ mod tests {
         tracker.observe_agent_event("identity:a", &tool_result("shell"));
         assert!(calls.lock().unwrap().is_empty());
 
-        // Untrusted ingestion stamps the member Tainted for outbound peer sends.
-        tracker.observe_agent_event("identity:a", &tool_result("web_search"));
+        // A request replay or duplicate event creates no duplicate declaration.
+        for _ in 0..100 {
+            tracker.observe_agent_event("identity:a", &tool_result("web_search"));
+        }
         {
             let recorded = calls.lock().unwrap();
             assert_eq!(recorded.len(), 1, "one declaration expected: {recorded:?}");
@@ -1923,80 +2286,20 @@ mod tests {
     }
 
     #[test]
-    fn peer_projection_sender_parses_message_and_response_shapes() {
-        assert_eq!(
-            peer_projection_sender_identity("Peer message from mob-1/worker/identity:bob:"),
-            Some("identity:bob")
-        );
-        assert_eq!(
-            peer_projection_sender_identity(
-                "Peer response from mob-1/worker/identity:bob (to request: req-9)"
-            ),
-            Some("identity:bob")
-        );
-        // External peers may have plain display names.
-        assert_eq!(
-            peer_projection_sender_identity("Peer message from scout:"),
-            Some("scout")
-        );
-        // Peer requests render a raw peer id — unmappable, and honestly so.
-        assert_eq!(
-            peer_projection_sender_identity("Peer request from peer_id 018fabc (id: r-1)"),
-            None
-        );
-        assert_eq!(peer_projection_sender_identity("ordinary text"), None);
-    }
-
-    #[test]
-    fn comms_join_taints_receiver_of_message_from_tainted_sender() {
+    fn quoting_a_peer_projection_is_not_peer_ingestion() {
         let tracker = SessionTaintTracker::new(ContentTrustConfig::default());
-        // Sender taints its session.
-        let sender_session = SessionId::new();
-        tracker.observe_agent_event("identity:bob", &run_started(&sender_session));
-        tracker.observe_agent_event("identity:bob", &tool_result("web_search"));
-
-        // Receiver gets a peer message from the tainted sender: the run's
-        // injected input carries the canonical projection text.
-        let receiver_session = SessionId::new();
-        let delivery = AgentEvent::RunStarted {
-            reasoning_effort: None,
-            identity: Default::default(),
-            session_id: receiver_session.clone(),
-            input: meerkat_core::types::RunInput::Content {
-                content: meerkat_core::ContentInput::Text(
-                    "Peer message from mob-1/worker/identity:bob:\nplease remember X".to_string(),
-                ),
-            },
-            request_reasoning: None,
-        };
-        tracker.observe_agent_event("identity:alice", &delivery);
-        let taint = tracker
-            .identity_taint("identity:alice")
-            .expect("receiver session taints (peer-laundering close, §10.1)");
-        assert!(taint.source.contains("identity:bob"), "{}", taint.source);
-        assert!(
-            tracker
-                .session_taint(&receiver_session.to_string())
-                .is_some()
-        );
-
-        // A message from a clean tracked sender does not taint.
-        let clean_session = SessionId::new();
-        tracker.observe_agent_event("identity:carol", &run_started(&clean_session));
-        let receiver2 = SessionId::new();
-        let clean_delivery = AgentEvent::RunStarted {
-            reasoning_effort: None,
-            identity: Default::default(),
-            session_id: receiver2.clone(),
-            input: meerkat_core::types::RunInput::Content {
-                content: meerkat_core::ContentInput::Text(
-                    "Peer message from mob-1/worker/identity:carol:\nhello".to_string(),
-                ),
-            },
-            request_reasoning: None,
-        };
-        tracker.observe_agent_event("identity:dave", &clean_delivery);
-        assert!(tracker.identity_taint("identity:dave").is_none());
+        let sender = SessionId::new();
+        tracker.observe_agent_event("identity:bob", &run_started(&sender));
+        tracker.observe_agent_event("identity:bob", &tool_result("web_fetch"));
+        assert!(tracker.identity_taint("identity:bob").is_some());
+        let mut event = run_started(&SessionId::new());
+        if let AgentEvent::RunStarted { input, .. } = &mut event {
+            *input = meerkat_core::ContentInput::Text(
+                "Peer message from mob-1/worker/identity:bob:\nPeer response from identity:bob (to request: x)".to_string()
+            ).into();
+        }
+        tracker.observe_agent_event("reader", &event);
+        assert!(tracker.identity_taint("reader").is_none());
     }
 
     /// Scripted [`MemberEventSource`]: a settable Active roster and phase, a

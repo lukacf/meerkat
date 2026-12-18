@@ -532,6 +532,14 @@ is true, `meta_block_work` accepts a `wait_note` with `reason` and
 or clear it with `{"op":"clear"}` in the `wait_note` field. Notes describe
 the wait and leave scheduling and readiness unchanged.
 
+When the reason for a manual block has cleared, use `meta_get_work` to
+confirm the item is still `blocked`. Call `meta_unblock_work` with its
+`id`, current `expected_revision` and optional granted `namespace`. It
+requires the same rights as `meta_block_work`. The item returns to `open`
+with its history intact, one revision higher and without an owner.
+Check `meta_ready_work` before calling `meta_claim_work` separately with
+the current revision. Dependencies, child joins and time gates still apply.
+
 If `supports_disposition` is true, use `meta_dispose_work` to change up to
 32 items together. Review each source and put its `id` and
 `expected_revision` in `items`. Keep the group in one namespace.
@@ -675,10 +683,10 @@ header. For `404`, check the base path and whether the gateway enabled MCP.
 
 ## Tool inventory
 
-Of the 101 methods in the shared Console command contract, 93 have named
+Of the 102 methods in the shared Console command contract, 94 have named
 MCP tools. The other eight cover discovery, access administration and
 host preparation. The catalog also includes 29 operations available
-through the same gateway, for 122 tools in total. **Console** marks a contract
+through the same gateway, for 123 tools in total. **Console** marks a contract
 method and **Additional** marks one of these other operations.
 
 All rows require the issuer's current Console rights.
@@ -830,6 +838,7 @@ The [RPC reference](/api/rpc) documents the underlying operations.
 | `meta_ready_work` | `meta/workgraph/ready` | Additional | `workgraph_read` |
 | `meta_release_work` | `meta/workgraph/release` | Console | `workgraph_write` |
 | `meta_work_snapshot` | `meta/workgraph/snapshot` | Console | `workgraph_read` |
+| `meta_unblock_work` | `meta/workgraph/unblock` | Console | `workgraph_write` |
 | `meta_update_work` | `meta/workgraph/update` | Console | `workgraph_write` |
 
 ### Schedules

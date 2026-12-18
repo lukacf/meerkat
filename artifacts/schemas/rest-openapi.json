@@ -31174,6 +31174,7 @@
           "claimed",
           "released",
           "blocked",
+          "unblocked",
           "closed",
           "linked",
           "evidence_added",
@@ -31471,6 +31472,14 @@
             "anyOf": [
               {
                 "properties": {
+                  "claim_revision": {
+                    "format": "uint64",
+                    "minimum": 0,
+                    "type": [
+                      "integer",
+                      "null"
+                    ]
+                  },
                   "claimed_at": {
                     "format": "date-time",
                     "type": "string"

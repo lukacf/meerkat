@@ -197,9 +197,8 @@ pub struct WorkGraphToolSurface {
     /// The same tools without the wait, offered while no host has a timer
     /// installed for the service's store.
     tool_defs_without_wait: Arc<[Arc<ToolDef>]>,
-    /// The same tools without any hosted tool, offered over a store that
-    /// keeps no waits a host can serve.
-    tool_defs_without_hosted: Arc<[Arc<ToolDef>]>,
+    /// The same tools without either wait tool, for stores that keep no waits.
+    tool_defs_without_wait_tools: Arc<[Arc<ToolDef>]>,
     attention_projection: Option<AttentionContextProjection>,
     /// Whether this surface offers the work order tools. Set only by
     /// [`Self::with_order_tools`]; a surface without it neither lists nor
@@ -221,7 +220,7 @@ impl WorkGraphToolSurface {
         Self {
             service,
             tool_defs_without_wait: without_wait(&tool_defs),
-            tool_defs_without_hosted: without_hosted(&tool_defs),
+            tool_defs_without_wait_tools: without_wait_tools(&tool_defs),
             tool_defs,
             attention_projection: None,
             order_tools: false,
@@ -239,7 +238,7 @@ impl WorkGraphToolSurface {
         Self {
             service,
             tool_defs_without_wait: without_wait(&tool_defs),
-            tool_defs_without_hosted: without_hosted(&tool_defs),
+            tool_defs_without_wait_tools: without_wait_tools(&tool_defs),
             tool_defs,
             attention_projection: Some(projection),
             order_tools: false,
@@ -308,7 +307,7 @@ impl WorkGraphToolSurface {
     }
 
     /// Add `tools` after the tools this surface has, in every list it offers
-    /// from: the whole list and the two that leave hosted tools out. The
+    /// from: the whole list and the two that leave wait tools out. The
     /// order and register tools are served whether or not a host serves the
     /// store's waits, so each of the three lists holds them.
     fn add_tool_defs(&mut self, tools: Vec<Value>) {
@@ -321,7 +320,7 @@ impl WorkGraphToolSurface {
             .collect::<Vec<_>>()
             .into();
         self.tool_defs_without_wait = without_wait(&self.tool_defs);
-        self.tool_defs_without_hosted = without_hosted(&self.tool_defs);
+        self.tool_defs_without_wait_tools = without_wait_tools(&self.tool_defs);
     }
 
     /// Whether this surface offers the work order tools.
@@ -384,7 +383,7 @@ impl WorkGraphToolSurface {
     /// which of the lists is offered is read from the store's timer slot
     /// each time the list is asked for: every tool while a host has a timer
     /// installed, every tool but the wait while the store keeps waits and
-    /// no timer is installed (the status read stays), and no hosted tool
+    /// no timer is installed (the status read stays), and neither wait tool
     /// over a store that keeps no waits.
     fn offered_tool_defs(&self) -> &Arc<[Arc<ToolDef>]> {
         if WorkGraphHostedToolContract::Wait.is_offered(&self.service) {
@@ -392,7 +391,7 @@ impl WorkGraphToolSurface {
         } else if WorkGraphHostedToolContract::WaitStatus.is_offered(&self.service) {
             &self.tool_defs_without_wait
         } else {
-            &self.tool_defs_without_hosted
+            &self.tool_defs_without_wait_tools
         }
     }
 
@@ -806,11 +805,16 @@ fn without_wait(tool_defs: &Arc<[Arc<ToolDef>]>) -> Arc<[Arc<ToolDef>]> {
         .into()
 }
 
-/// `tool_defs` without any hosted tool, sharing every other definition.
-fn without_hosted(tool_defs: &Arc<[Arc<ToolDef>]>) -> Arc<[Arc<ToolDef>]> {
+/// Stores without waits still offer the hosted item writes.
+fn without_wait_tools(tool_defs: &Arc<[Arc<ToolDef>]>) -> Arc<[Arc<ToolDef>]> {
     tool_defs
         .iter()
-        .filter(|tool| WorkGraphHostedToolContract::from_name(tool.name.as_str()).is_none())
+        .filter(|tool| {
+            !matches!(
+                WorkGraphHostedToolContract::from_name(tool.name.as_str()),
+                Some(WorkGraphHostedToolContract::Wait | WorkGraphHostedToolContract::WaitStatus)
+            )
+        })
         .cloned()
         .collect::<Vec<_>>()
         .into()
@@ -877,6 +881,7 @@ fn allowed_tools_for_projection(projection: &AttentionContextProjection) -> BTre
     }
     if authority.can_block {
         allowed.insert("workgraph_block");
+        allowed.insert("workgraph_unblock");
     }
     if authority.can_create {
         allowed.insert("workgraph_create");
@@ -928,6 +933,7 @@ fn validate_attention_scoped_call(
             | "workgraph_update"
             | "workgraph_policy_escalate"
             | "workgraph_block"
+            | "workgraph_unblock"
             | "workgraph_close"
             | "workgraph_add_evidence"
     ) {
@@ -1175,7 +1181,7 @@ mod tests {
             );
         }
 
-        // Pursue: get + release + update + block + add_evidence, plus close iff
+        // Pursue: get + release + update + block/unblock + add_evidence, plus close iff
         // close-if-policy-allows was delegated.
         assert_eq!(
             allow_set_for(Pursue, AddEvidence).await,
@@ -1185,6 +1191,7 @@ mod tests {
                 "workgraph_update",
                 "workgraph_policy_escalate",
                 "workgraph_block",
+                "workgraph_unblock",
                 "workgraph_add_evidence",
             ]),
             "Pursue without close authority"
@@ -1197,6 +1204,7 @@ mod tests {
                 "workgraph_update",
                 "workgraph_policy_escalate",
                 "workgraph_block",
+                "workgraph_unblock",
                 "workgraph_add_evidence",
                 "workgraph_close",
             ]),
@@ -1399,6 +1407,8 @@ mod tests {
             ),
             ("workgraph_update", json!({ "title": "a renamed item" })),
             ("workgraph_release", json!({})),
+            ("workgraph_block", json!({})),
+            ("workgraph_unblock", json!({})),
             ("workgraph_block", json!({})),
         ];
         let mut answered = surface_text(
@@ -1962,6 +1972,22 @@ mod tests {
         .await;
         assert_eq!(blocked["receipt"]["status"], "blocked");
         assert!(blocked["receipt"].get("seq").is_none(), "{blocked}");
+        assert!(
+            unreadable
+                .tools()
+                .iter()
+                .any(|tool| tool.name == "workgraph_unblock"),
+            "manual blocks can be lifted even on a store without waits"
+        );
+        let (opened, _) = surface_call(
+            &unreadable,
+            "workgraph_unblock",
+            json!({ "id": id, "expected_revision": blocked["receipt"]["revision"] }),
+        )
+        .await;
+        assert_eq!(opened["receipt"]["changed"]["kind"], "unblocked");
+        assert_eq!(opened["receipt"]["status"], "open");
+        assert!(opened["receipt"].get("seq").is_none(), "{opened}");
 
         let readable =
             WorkGraphToolSurface::new(WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new())));
@@ -3195,6 +3221,60 @@ mod tests {
         .await;
         assert_eq!(whole["links_total"], 2, "{whole}");
         assert!(whole.to_string().contains("AN OUTSIDE TITLE"));
+    }
+
+    #[tokio::test]
+    async fn a_pursuing_session_can_unblock_only_its_current_item() {
+        let service = WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new()));
+        let goal = scoped_goal(
+            &service,
+            "A goal under a manual hold",
+            "019e63c2-0000-7000-8000-000000000051",
+            WorkAttentionMode::Pursue,
+            WorkCompletionPolicy::SelfAttest,
+            AttentionDelegatedAuthority::AddEvidence,
+        )
+        .await;
+        let before = scoped_surface(&service, &goal.attention.binding_id).await;
+        let (blocked, _) = surface_call(
+            &before,
+            "workgraph_block",
+            json!({ "id": goal.item.id, "expected_revision": goal.item.revision }),
+        )
+        .await;
+        let current = scoped_surface(&service, &goal.attention.binding_id).await;
+        let outside = service
+            .create(
+                serde_json::from_value(json!({ "title": "outside", "status": "blocked" })).unwrap(),
+            )
+            .await
+            .unwrap();
+        let own =
+            json!({ "id": goal.item.id, "expected_revision": blocked["receipt"]["revision"] });
+        for (surface, args) in [
+            (&before, own.clone()),
+            (
+                &current,
+                json!({ "id": outside.id, "expected_revision": outside.revision }),
+            ),
+        ] {
+            let raw = serde_json::value::RawValue::from_string(args.to_string()).unwrap();
+            surface
+                .dispatch(ToolCallView {
+                    id: "scoped-unblock",
+                    name: "workgraph_unblock",
+                    args: &raw,
+                })
+                .await
+                .expect_err("unblock requires the current projection and its own item");
+        }
+        let (opened, _) = surface_call(&current, "workgraph_unblock", own).await;
+        assert_eq!(opened["receipt"]["status"], "open");
+        assert_eq!(opened["receipt"]["changed"]["kind"], "unblocked");
+        assert_eq!(
+            service.get(None, None, outside.id.clone()).await.unwrap(),
+            outside
+        );
     }
 
     /// THE SCOPED CLOSE ANSWERS WHAT EVERY CLOSE ANSWERS. A session that may

@@ -22,7 +22,7 @@ describe("coordination tool classification", () => {
   it("uses registered names, never fragments, arguments or near matches", () => {
     for (const name of [
       "send_message", "reply_to_peer", "send_status", "delegate", "mob_member_inbox", "identity_list",
-      "workgraph_claim", "workgraph_order_offer", "workgraph_register_answer",
+      "workgraph_claim", "workgraph_unblock", "workgraph_order_offer", "workgraph_register_answer",
     ]) expect(classifyCoordinationTool(name)).toBe("coordination");
     for (const name of ["council", "mob_run_flow"]) expect(classifyCoordinationTool(name)).toBe("mixed");
     for (const name of ["shell", "view_image", "task_get"]) expect(classifyCoordinationTool(name)).toBe("other");

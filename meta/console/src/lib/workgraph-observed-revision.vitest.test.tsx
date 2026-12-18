@@ -21,11 +21,13 @@ const CAPTURED_AT = "2026-11-06T09:00:00Z";
 /** The work graph as the gateway holds it: `item-seen` at revision 4 as
  * listed (another person moved it to 9 since), `item-unseen` listed without
  * its revision. */
-function gateway(group = false) {
+function gateway(group = false, unblock = false) {
   const commands: Array<{ command: string; params: Record<string, unknown> }> = [];
   const items = [
     { id: "item-seen", title: "Review the plan", status: "open", revision: 4 },
     { id: "item-unseen", title: "Write the report", status: "open" },
+    { id: "held", title: "Read the report", status: "blocked", namespace: "work", revision: 7 },
+    { id: "held-unseen", title: "Review costs", status: "blocked", namespace: "work" },
   ];
   const executeCommand = vi.fn(async (input: ConsoleCommandRequest) => {
     const params = input.params ?? {};
@@ -73,6 +75,7 @@ function gateway(group = false) {
         CONSOLE_RPC_METHODS.workgraphRelease,
         CONSOLE_RPC_METHODS.workgraphClose,
         ...(group ? [CONSOLE_RPC_METHODS.workgraphDispose] : []),
+        ...(unblock ? [CONSOLE_RPC_METHODS.workgraphUnblock] : []),
       ],
     }) as never,
     queryTimeline: async () => ({ frames: [], available: true }),
@@ -119,10 +122,26 @@ describe("a WorkGraph action", () => {
       action: "cancel", reason: "Duplicate review", items: [{ id: "item-seen", expected_revision: 4 }] }]);
   });
 
+  it("unblocks only the selected revision and namespace, without claiming or closing", async () => {
+    const { transport, commands } = gateway(false, true);
+    render(<ConsoleApp baseUrl="" storageNamespace={NAMESPACE} transport={transport} />);
+    fireEvent.click(await screen.findByTestId("workgraph-panel-action:held:unblock"));
+    const writes = () => commands.filter(c => c.command === CONSOLE_COMMAND_NAMES.workgraphUnblock);
+    await waitFor(() => expect(writes().map(c => c.params)).toEqual([
+      { id: "held", namespace: "work", expected_revision: 7 },
+    ]));
+    fireEvent.click(await screen.findByTestId("workgraph-panel-action:held-unseen:unblock"));
+    await screen.findByTestId("console-action-error");
+    expect(writes()).toHaveLength(1);
+    expect(commands.some(c => c.command === CONSOLE_COMMAND_NAMES.workgraphClaim
+      || c.command === CONSOLE_COMMAND_NAMES.workgraphClose)).toBe(false);
+  });
+
   it("sends the revision its row showed, and none for a row that showed none", async () => {
     const { transport, commands } = gateway();
     render(<ConsoleApp baseUrl="" storageNamespace={NAMESPACE} transport={transport} />);
     await screen.findByTestId("workgraph-panel-action:item-seen:claim");
+    expect(screen.queryByTestId("workgraph-panel-action:held:unblock")).toBeNull();
 
     // The row showed revision 4: the claim names 4, read at no click.
     fireEvent.click(screen.getByTestId("workgraph-panel-action:item-seen:claim"));

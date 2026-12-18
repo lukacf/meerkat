@@ -6684,6 +6684,7 @@ class WorkItemClaim:
     owner: WorkItemOwner
     expiry_observed_at: Optional[str] = None
     lease_expires_at: Optional[str] = None
+    claim_revision: Optional[int] = None
 
     @classmethod
     def from_wire(cls, value: Any) -> "WorkItemClaim":
@@ -6692,6 +6693,7 @@ class WorkItemClaim:
         """
         data = _expect_wire_object(value, 'WorkItemClaim')
         return cls(
+            claim_revision=(_expect_wire_int(data['claim_revision'], 'WorkItemClaim.claim_revision') if data.get('claim_revision') is not None else None),
             claimed_at=_expect_wire_str(_require_wire_field(data, 'claimed_at', 'WorkItemClaim'), 'WorkItemClaim.claimed_at'),
             expiry_observed_at=(_expect_wire_str(data['expiry_observed_at'], 'WorkItemClaim.expiry_observed_at') if data.get('expiry_observed_at') is not None else None),
             lease_expires_at=(_expect_wire_str(data['lease_expires_at'], 'WorkItemClaim.lease_expires_at') if data.get('lease_expires_at') is not None else None),
@@ -10268,7 +10270,7 @@ WorkEvidenceKind = Literal['host_confirmation', 'principal_confirmation', 'super
 WorkExchangeId = str
 
 # WorkGraph RPC helper wire type for WorkGraphEventKind.
-WorkGraphEventKind = Literal['created', 'updated', 'readiness_observed', 'claimed', 'released', 'blocked', 'closed', 'linked', 'evidence_added', 'attention_created', 'attention_updated', 'execution_bound', 'execution_transitioned']
+WorkGraphEventKind = Literal['created', 'updated', 'readiness_observed', 'claimed', 'released', 'blocked', 'unblocked', 'closed', 'linked', 'evidence_added', 'attention_created', 'attention_updated', 'execution_bound', 'execution_transitioned']
 
 # A work order refusal as a caller may see it: `code` is the stable error
 # code string and the fields beside it are that refusal's own.
@@ -12788,7 +12790,7 @@ def parse_work_edge_kind(value: Any) -> "WorkEdgeKind":
 
 def parse_work_graph_event_kind(value: Any) -> "WorkGraphEventKind":
     """Fail-closed wire parser for WorkGraphEventKind (K21)."""
-    return _expect_wire_enum(value, ('created', 'updated', 'readiness_observed', 'claimed', 'released', 'blocked', 'closed', 'linked', 'evidence_added', 'attention_created', 'attention_updated', 'execution_bound', 'execution_transitioned',), 'WorkGraphEventKind')
+    return _expect_wire_enum(value, ('created', 'updated', 'readiness_observed', 'claimed', 'released', 'blocked', 'unblocked', 'closed', 'linked', 'evidence_added', 'attention_created', 'attention_updated', 'execution_bound', 'execution_transitioned',), 'WorkGraphEventKind')
 
 
 def parse_attention_continuity_view(value: Any) -> "AttentionContinuityView":

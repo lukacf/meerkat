@@ -3529,6 +3529,18 @@ fn base_tools_list() -> Vec<Value> {
         .collect()
 }
 
+// Wait and wait_status require the host agent's identity. Unblock, like
+// block, is available to direct MCP callers. Keep the hosted subset shared
+// by discovery, lifecycle classification and dispatch.
+const MCP_WORKGRAPH_HOSTED: &[meerkat::WorkGraphHostedToolContract] =
+    &[meerkat::WorkGraphHostedToolContract::Unblock];
+
+fn mcp_workgraph_tools_list() -> Vec<Value> {
+    let mut tools = meerkat::unscoped_workgraph_tools_list();
+    tools.extend(MCP_WORKGRAPH_HOSTED.iter().map(|tool| tool.definition()));
+    tools
+}
+
 /// Feature-owned lifecycle declarations for contributed tool surfaces.
 ///
 /// Each contributed surface composed into [`tools_list`] (schedule,
@@ -3551,7 +3563,7 @@ fn contributed_tool_lifecycles() -> Vec<(Vec<String>, RequestLifecycle)> {
             RequestLifecycle::LongRunningObservation,
         ),
         (
-            advertised_names(meerkat::unscoped_workgraph_tools_list()),
+            advertised_names(mcp_workgraph_tools_list()),
             RequestLifecycle::LongRunningObservation,
         ),
     ];
@@ -3662,7 +3674,7 @@ impl MeerkatMcpState {
 pub fn tools_list() -> Vec<Value> {
     let mut tools = base_tools_list();
     tools.extend(meerkat::schedule_tools_list());
-    tools.extend(meerkat::unscoped_workgraph_tools_list());
+    tools.extend(mcp_workgraph_tools_list());
 
     #[cfg(feature = "mob")]
     tools.extend(mob_host_tools_list());
@@ -3865,13 +3877,13 @@ pub async fn handle_tools_call_with_notifier(
                 .map_err(map_schedule_tool_error)
                 .and_then(|payload| wrap_tool_payload(payload).map_err(ToolCallError::internal))
         }
-        // A hosted WorkGraph tool (the wait, and the read of how waits
-        // stand) is a tool of this host's own agents. It is not on the
-        // server's list, and a caller of the server that names it reaches no
-        // tool: only an agent's own call opens a wait or reads its own.
-        name if meerkat::workgraph_hosted_tool_names().contains(&name) => Err(
-            ToolCallError::method_not_found(format!("Unknown tool: {tool_name}")),
-        ),
+        name if meerkat::WorkGraphHostedToolContract::from_name(name)
+            .is_some_and(|tool| !MCP_WORKGRAPH_HOSTED.contains(&tool)) =>
+        {
+            Err(ToolCallError::method_not_found(format!(
+                "Unknown tool: {tool_name}"
+            )))
+        }
         name if name.starts_with("workgraph_") => {
             meerkat::answer_unscoped_workgraph_tools_call(&state.workgraph_service, name, arguments)
                 .await
@@ -17830,7 +17842,7 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
     fn test_tools_list_schema() {
         let tools = tools_list();
         let schedule_tool_count = meerkat::schedule_tools_list().len();
-        let workgraph_tool_count = meerkat::unscoped_workgraph_tools_list().len();
+        let workgraph_tool_count = mcp_workgraph_tools_list().len();
         #[cfg(all(feature = "comms", feature = "mob"))]
         assert_eq!(
             tools.len(),
@@ -17901,6 +17913,7 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
             "meerkat_schedule_occurrences"
         );
         assert_eq!(find_tool("workgraph_create")["name"], "workgraph_create");
+        assert_eq!(find_tool("workgraph_unblock")["name"], "workgraph_unblock");
         assert_eq!(find_tool("workgraph_ready")["name"], "workgraph_ready");
         assert!(
             run_tool["inputSchema"]["properties"]
@@ -21032,6 +21045,20 @@ requirement = { baseline = "command_runtime_v1", read = { kind = "paths", paths 
         );
         assert_eq!(rows["rows"][0]["id"], id);
         assert_eq!(rows["rows"][0]["evidence_count"], 1);
+
+        let blocked = call(
+            "workgraph_block",
+            json!({ "id": id, "expected_revision": read["item"]["revision"] }),
+        )
+        .await;
+        let reopened = call(
+            "workgraph_unblock",
+            json!({ "id": id, "expected_revision": blocked["item"]["revision"], "answer": "receipt" }),
+        )
+        .await;
+        assert_eq!(reopened["receipt"]["id"], id);
+        assert_eq!(reopened["receipt"]["status"], "open");
+        assert_eq!(reopened["receipt"]["changed"]["kind"], "unblocked");
 
         // Schedule.
         let created = call(

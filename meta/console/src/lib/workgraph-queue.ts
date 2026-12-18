@@ -3,6 +3,8 @@ import type { WorkGraphPanelData } from "../panels/WorkGraphPanel";
 import { isWorkGraphTerminal, workGraphItemOwner, workGraphStatusWord } from "./workgraph-layout";
 import { formatWorkGraphTimestamp } from "./workgraph-time";
 
+const MANUAL_BLOCK = "Manually blocked. Use Unblock to return to open. Prerequisites and time limits still apply.";
+
 export const QUEUE_SCOPES = {
   current: "Current", ready: "Ready", queued: "Queued", active: "Executing", held: "Held claims", waiting: "Waiting",
   stale: "Stale", indefinite: "No expiry", backlog: "Backlog", release: "Release", history: "History",
@@ -104,7 +106,7 @@ function projectedState(op: WorkGraphOperational | undefined, item: WorkGraphWir
   const reasons = new Set<string>();
   for (const wait of op.waiting_on ?? []) {
     switch (wait?.kind) {
-      case "blocked": reasons.add("Marked blocked. Review the blocker before resuming."); break;
+      case "blocked": reasons.add(MANUAL_BLOCK); break;
       case "child_join": reasons.add("Review required child outcomes."); break;
       case "unresolved_blocker": {
         const blocker = wait.item_id && items.get(wait.item_id);
@@ -158,8 +160,8 @@ function disposition(item: WorkGraphWireItem, lease: Lease, dependency: string |
   }
   const unknown = { state: "Unknown", reason: "Check this item in a fresh snapshot." };
   if (status !== "open" && status !== "in_progress" && status !== "blocked") return unknown;
+  if (status === "blocked") return { state: "Waiting", reason: dependency ? `${MANUAL_BLOCK} · ${dependency}` : MANUAL_BLOCK };
   if (dependency) return { state: "Waiting", reason: dependency };
-  if (status === "blocked") return { state: "Waiting", reason: "Marked blocked. No unresolved prerequisite is visible." };
   const gates = [item.due_at, item.not_before, item.snoozed_until].filter(v => v !== undefined).map(time);
   if (gates.some(t => !Number.isFinite(t))) return unknown;
   const earliest = Math.max(...gates);

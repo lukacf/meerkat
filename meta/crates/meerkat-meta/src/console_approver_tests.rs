@@ -4392,6 +4392,22 @@ async fn scoped_mcp_workgraph_pages_and_live_rules() {
     )
     .await
     .unwrap();
+    let parked = tool_answer(
+        &console.app,
+        bearer,
+        "meta_block_work",
+        json!({"id":second["item"]["id"],"expected_revision":second["item"]["revision"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(parked["item"]["status"], "blocked");
+    let unblock = json!({"id":parked["item"]["id"],"expected_revision":parked["item"]["revision"]});
+    let reopened = tool_answer(&console.app, bearer, "meta_unblock_work", unblock.clone())
+        .await
+        .unwrap();
+    assert_eq!(reopened["item"]["id"], second["item"]["id"]);
+    assert_eq!(reopened["item"]["status"], "open");
+    assert!(reopened["item"]["claim"].is_null());
     tool_answer(
         &console.app,
         bearer,
@@ -4429,6 +4445,10 @@ async fn scoped_mcp_workgraph_pages_and_live_rules() {
         .unwrap();
     let release = json!({"id":id,"expected_revision":claimed["item"]["revision"]});
     let denied = tool_answer(&console.app, bearer, "meta_release_work", release)
+        .await
+        .unwrap_err();
+    assert_eq!(denied["code"], -32030);
+    let denied = tool_answer(&console.app, bearer, "meta_unblock_work", unblock)
         .await
         .unwrap_err();
     assert_eq!(denied["code"], -32030);

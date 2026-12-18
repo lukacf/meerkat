@@ -31,6 +31,37 @@ function op(id: string, extra: WorkGraphWireItem["operational"] = {}): WorkGraph
 }
 
 describe("operational queue", () => {
+  it("separates a manual block from prerequisite waits and only reclaims a server-ready expired lease", () => {
+    const rows = [
+      item("paused", { status: "blocked", operational: op("paused", { state: "waiting",
+        waiting_on: [{ kind: "blocked" }, { kind: "unresolved_blocker", item_id: "prior" }] }) }),
+      item("prior", { status: "in_progress", claim: claim("agent", at(29)),
+        operational: op("prior", { state: "ready", ready: true, claim: "expired" }) }),
+      item("deferred", { status: "in_progress", claim: claim("agent", at(29)), snoozed_until: at(35) }),
+      item("open-wait", { snoozed_until: at(35) }),
+    ];
+    const onClaim = vi.fn(), onUnblock = vi.fn();
+    const panel = (canManage: boolean, readyItemIds: string[] | null) => <WorkGraphPanel
+      data={data(rows, { readyItemIds })} canManage={canManage} onClaim={onClaim} onUnblock={onUnblock} onRefresh={vi.fn()} />;
+    const page = render(panel(true, ["prior"]));
+    fireEvent.click(page.getByTestId("workgraph-view-toggle:queue"));
+    expect(page.getByTestId("workgraph-queue-item:paused").textContent).toMatch(/Manually blocked.*Needs prior/);
+    fireEvent.click(page.getByTestId("workgraph-panel-action:paused:unblock"));
+    expect(onUnblock).toHaveBeenCalledWith({ itemId: "paused", namespace: "team", revision: 3 });
+    expect(onClaim).not.toHaveBeenCalled();
+    fireEvent.click(page.getByTestId("workgraph-panel-action:prior:claim"));
+    expect(onClaim).toHaveBeenCalledWith({ itemId: "prior", namespace: "team", revision: 3 });
+    fireEvent.click(page.getByTestId("workgraph-view-toggle:tree"));
+    expect(page.getByTestId("workgraph-panel-action:prior:claim").textContent).toBe("Reclaim");
+    expect(page.queryByTestId("workgraph-panel-action:deferred:claim")).toBeNull();
+    expect(page.queryByTestId("workgraph-panel-action:open-wait:claim")).toBeNull();
+    page.rerender(panel(true, null));
+    expect(page.queryByTestId("workgraph-panel-action:prior:claim")).toBeNull();
+    page.rerender(panel(false, ["prior"]));
+    expect(page.queryByTestId("workgraph-panel-action:paused:unblock")).toBeNull();
+    expect(page.queryByTestId("workgraph-panel-action:prior:claim")).toBeNull();
+  });
+
   it("compares leases with the capture time and never treats an assignment, heartbeat or receipt as activity", () => {
     const cases = [
       item("unknown", { status: "in_progress", owner: party("a") }),

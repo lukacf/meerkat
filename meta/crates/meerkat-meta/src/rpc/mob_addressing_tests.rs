@@ -908,6 +908,7 @@ const ADDRESSED_METHODS: &[(&str, bool, bool, UnknownMob)] = &[
     ),
     ("meta/workgraph/release", true, true, UnknownMob::Foreign),
     ("meta/workgraph/snapshot", true, true, UnknownMob::Foreign),
+    ("meta/workgraph/unblock", true, true, UnknownMob::Foreign),
     ("meta/workgraph/update", true, true, UnknownMob::Foreign),
     (
         "mob/adopt_member_identity_declaration",
@@ -2088,6 +2089,7 @@ const CONSOLE_METHODS_THAT_SERVE_ONE_MOB: &[&str] = &[
     "meta/workgraph/ready",
     "meta/workgraph/release",
     "meta/workgraph/snapshot",
+    "meta/workgraph/unblock",
     "meta/workgraph/update",
     "mob/adopt_member_identity_declaration",
     "mob/apply_member_tool_declaration",

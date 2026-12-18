@@ -132,10 +132,11 @@ function QueueList({ rows, scope, control, history, editor }: {
 
 /** A scope is a lens on this snapshot. No selection, activity, goal or
  * mutation handler from the other views is needed to inspect a row. */
-export function WorkGraphQueue({ data, scope, onScope, onReadActivity, disposition, onRefresh, observer, updateWait }: {
+export function WorkGraphQueue({ data, scope, onScope, onReadActivity, disposition, onRefresh, observer, updateWait, recovery }: {
   data: WorkGraphPanelData;
   observer?: string;
   updateWait?: UpdateWait;
+  recovery?: (row: QueueRow) => React.ReactNode;
   scope: QueueScope;
   onScope: (scope: QueueScope) => void;
   onReadActivity?: () => void;
@@ -153,9 +154,11 @@ export function WorkGraphQueue({ data, scope, onScope, onReadActivity, dispositi
   const keys = new Set(held.map(row => row.originalHolder?.key));
   const history = groupHistory(result.rows, data.supportsDisposition === true ? observer : undefined,
     data.capturedAt, data.unreadableItemIds);
-  const editor = updateWait && ((row: QueueRow) =>
-    <WorkGraphWait key={JSON.stringify([observer, row.item.realm_id, row.item.namespace, row.id, row.item.revision])}
-      row={row} update={updateWait} refresh={onRefresh} busy={!!data.refreshing || !!data.readingMore} />);
+  const editor = (row: QueueRow) => <>
+    {recovery?.(row)}
+    {updateWait ? <WorkGraphWait key={JSON.stringify([observer, row.item.realm_id, row.item.namespace, row.id, row.item.revision])}
+      row={row} update={updateWait} refresh={onRefresh} busy={!!data.refreshing || !!data.readingMore} /> : null}
+  </>;
   const list = (control?: GroupControls) =>
     <QueueList key={scope} rows={result.rows} scope={scope} control={control} history={history.byItem} editor={editor} />;
   return (

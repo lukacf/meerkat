@@ -35,6 +35,29 @@ them.
 
 ## [Unreleased]
 
+### Fixed
+
+- Workers can lift a manual WorkGraph hold with `workgraph_unblock` at the
+  current revision, then claim the same item when ready. Evidence, wait
+  notes, timing, dependencies and completion policy survive recovery.
+- A new claim by the same owner no longer revives an accepted order after
+  the original claim ended. Existing claims are read without migration.
+- New links that form a cycle across a mix of `parent` and `blocks` edges
+  are rejected. Existing links are preserved.
+
+### Breaking
+
+- Upgrade WorkGraph event readers before the first unblock. Older readers
+  cannot decode the new `unblocked` event. In exhaustive matches, handle
+  `WorkGraphEventKind::Unblocked` and `WorkGraphHostedToolContract::Unblock`.
+  Explicit tool allowlists must grant the new operation separately.
+- `WorkClaim` gains `claim_revision: Option<u64>`, the item revision at
+  which the claim started. Update struct literals and exhaustive patterns.
+- The lifecycle schema adds `WorkGraphLifecycleInput::Unblock` and
+  `WorkGraphLifecycleEffect::Unblocked`. The generated WorkGraph kernel adds
+  `Input::Unblock`, `InputKind::Unblock`, `Effect::Unblocked`,
+  `EffectKind::Unblocked` and `TransitionId::UnblockBlocked`.
+
 ## [0.9.27] - 2026-12-18
 
 ### Added

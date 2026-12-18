@@ -2219,6 +2219,22 @@ the initial view depends on the item count, links and pane width.
   open, unclaimed work. **Release** selects unfinished work labelled
   `release` or `release:<name>`. **History** shows terminal items.
 
+#### Resume unfinished work
+
+A manual block can keep an item in **Waiting** even with no visible
+prerequisites. When the reason for the stop has cleared, choose **Unblock**
+on the original item. This action appears for operators who can manage work
+on gateways that support it. It returns the item to **Open** without an
+owner, preserving the history, wait note, evidence and dependencies.
+Check **Ready** again before choosing **Claim**. A future start time,
+snooze or unfinished prerequisite can still delay work.
+
+If a lease has expired and the gateway confirms the item is ready at the
+displayed revision, choose **Reclaim** to take the work. A **Stale** label
+alone is insufficient. For a current claim, use **Release** when you want
+to hand the work back. If the revision changed, refresh and review the
+current holder and status before acting.
+
 #### Review several items together
 
 Where the signed-in operator can manage work, open **Group actions**.

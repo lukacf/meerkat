@@ -1335,6 +1335,11 @@ fn calls_that_name(
             json!({ "id": id, "expected_revision": revision }),
         ),
         (
+            "unblock",
+            "meta/workgraph/unblock",
+            json!({ "id": id, "expected_revision": revision }),
+        ),
+        (
             "evidence/add",
             "meta/workgraph/evidence/add",
             json!({

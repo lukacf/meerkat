@@ -4123,6 +4123,312 @@ async fn the_host_s_sever_of_an_order_no_exchange_carries_answers_as_no_order() 
     }
 }
 
+async fn assignment_to_bob(graph: &SeverGraph) -> (WorkOrderRead, WorkItem) {
+    let holder = graph.as_principal("bob");
+    let offered = committed(
+        graph
+            .as_principal("alice")
+            .offer_order(
+                OfferWorkOrderRequest::assign(
+                    WorkOrderDesignation::local(principal("bob")),
+                    ProposedWorkItem::new("check the figures"),
+                ),
+                key("offer"),
+            )
+            .await
+            .expect("offer assignment"),
+    );
+    let accepted = committed(
+        holder
+            .order_input(
+                acceptance_of(&read(&holder, &offered.order_id).await),
+                key("accept"),
+            )
+            .await
+            .expect("accept assignment"),
+    );
+    let order = read(&holder, &offered.order_id).await;
+    assert_eq!(order.standing, WorkOrderStanding::Current);
+    let item = accepted.item.expect("accepted assignment made an item");
+    let held = graph
+        .unbound()
+        .get(None, None, item.item_id)
+        .await
+        .expect("item");
+    assert_eq!(held.revision, item.revision_after);
+    (order, held)
+}
+
+async fn bob_claims(service: &WorkGraphService, open: WorkItem) -> WorkItem {
+    assert!(open.claim.is_none());
+    service
+        .claim(ClaimWorkItemRequest {
+            id: open.id,
+            realm_id: None,
+            namespace: None,
+            expected_revision: open.revision,
+            owner: WorkOwner::new(principal("bob")),
+            lease_seconds: None,
+            lease_expires_at: None,
+        })
+        .await
+        .expect("same principal claims again")
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ClaimGap {
+    BlockAndUnblock,
+    Release,
+}
+
+impl ClaimGap {
+    async fn reclaim(self, graph: &SeverGraph, held: WorkItem) -> WorkItem {
+        let service = graph.unbound();
+        let open = match self {
+            Self::BlockAndUnblock => {
+                let blocked = service
+                    .block(None, None, held.id, held.revision)
+                    .await
+                    .expect("block");
+                service
+                    .unblock(None, None, blocked.id, blocked.revision)
+                    .await
+                    .expect("unblock")
+            }
+            Self::Release => service
+                .release(ReleaseWorkItemRequest {
+                    id: held.id,
+                    realm_id: None,
+                    namespace: None,
+                    expected_revision: held.revision,
+                })
+                .await
+                .expect("release"),
+        };
+        bob_claims(&service, open).await
+    }
+}
+
+/// A parent order is checked twice. Both an offer made on the old claim
+/// and a new offer naming that order must fail once the claim changes.
+#[tokio::test]
+async fn a_fresh_claim_cannot_delegate_under_the_old_parent_order() {
+    use crate::order::WorkOrderParent;
+
+    for gap in [ClaimGap::BlockAndUnblock, ClaimGap::Release] {
+        for graph in SeverGraph::both(RowFacts::default) {
+            let holder = graph.as_principal("bob");
+            let child_holder = graph.as_principal("carol");
+            let (order, held) = assignment_to_bob(&graph).await;
+            // An ordinary revision change within the original claim is fine.
+            let parent = graph
+                .unbound()
+                .add_evidence(crate::AddEvidenceRequest {
+                    id: held.id.clone(),
+                    realm_id: None,
+                    namespace: None,
+                    expected_revision: held.revision,
+                    evidence: crate::WorkEvidenceRef::new("report", "ev-1"),
+                })
+                .await
+                .expect("add evidence to parent");
+            let child = || {
+                OfferWorkOrderRequest::assign(
+                    WorkOrderDesignation::local(principal("carol")),
+                    ProposedWorkItem::new("review the figures"),
+                )
+                .with_parent(WorkOrderParent::new(held.id.clone()).with_order(order.id.clone()))
+            };
+            let pending = committed(
+                holder
+                    .offer_order(child(), key("child"))
+                    .await
+                    .expect("offer under the original claim"),
+            );
+            let accept = acceptance_of(&read(&child_holder, &pending.order_id).await);
+            let fresh = gap.reclaim(&graph, parent).await;
+            let before = graph.ledger().await;
+            let denied = WorkOrderRefusal::ParentNotHeld {
+                item_id: held.id.clone(),
+            };
+            assert_eq!(
+                refusal(holder.offer_order(child(), key("another-child")).await),
+                denied,
+                "{} {gap:?}: offer",
+                graph.on
+            );
+            assert_eq!(
+                refusal(child_holder.order_input(accept, key("accept-child")).await),
+                denied,
+                "{} {gap:?}: acceptance",
+                graph.on
+            );
+            assert_eq!(graph.ledger().await, before);
+            assert_eq!(
+                graph
+                    .unbound()
+                    .get(None, None, held.id)
+                    .await
+                    .expect("parent item"),
+                fresh
+            );
+        }
+    }
+}
+
+/// The same principal may transfer its fresh claim. That does not count
+/// as handing on the assignment that lost its claim.
+#[tokio::test]
+async fn a_fresh_claim_transfers_the_item_and_lapses_the_old_order() {
+    use crate::order::WorkOrderLapseCause;
+
+    for gap in [ClaimGap::BlockAndUnblock, ClaimGap::Release] {
+        for graph in SeverGraph::both(RowFacts::default) {
+            let (old, held) = assignment_to_bob(&graph).await;
+            let fresh = gap.reclaim(&graph, held).await;
+            let offered = committed(
+                graph
+                    .as_principal("bob")
+                    .offer_order(offer_to(&principal("carol"), &fresh), key("transfer"))
+                    .await
+                    .expect("offer fresh claim"),
+            );
+            let next = graph.as_principal("carol");
+            let pending = read(&next, &offered.order_id).await;
+            committed(
+                next.order_input(acceptance_of(&pending), key("accept-transfer"))
+                    .await
+                    .expect("accept transfer"),
+            );
+            let orders = graph.stored_orders().await;
+            let ended = orders
+                .iter()
+                .find(|entry| entry.id == old.id)
+                .expect("old order");
+            assert_eq!(ended.state, WorkOrderState::Lapsed, "{} {gap:?}", graph.on);
+            assert!(ended.closure.is_none());
+            assert_eq!(
+                ended
+                    .decision(WorkOrderStep::Closure)
+                    .expect("lapse")
+                    .lapse_cause,
+                Some(WorkOrderLapseCause::HolderClaimEnded)
+            );
+            let successor = read(&next, &offered.order_id).await;
+            assert_eq!(successor.holder(), Some(principal_actor("carol").party()));
+            assert_eq!(successor.standing, WorkOrderStanding::Current);
+            assert_eq!(successor.subject.item_id(), Some(&fresh.id));
+            assert_eq!(
+                graph.ledger().await,
+                [
+                    (WorkOrderEventKind::Offered, old.id.clone()),
+                    (WorkOrderEventKind::Accepted, old.id.clone()),
+                    (WorkOrderEventKind::Offered, offered.order_id.clone()),
+                    (WorkOrderEventKind::Lapsed, old.id),
+                    (WorkOrderEventKind::Accepted, offered.order_id),
+                ]
+            );
+        }
+    }
+}
+
+/// A fresh claim by the original holder must not revive its old assignment.
+/// Exercise both a lapse recorded while blocked and a hold lifted before
+/// either party made an order input. Reading an order records nothing.
+#[tokio::test]
+async fn a_fresh_claim_after_unblock_cannot_revive_an_accepted_order() {
+    use crate::order::{WorkOrderCloseOutcome, WorkOrderLapseCause};
+
+    for close_while_blocked in [true, false] {
+        for graph in SeverGraph::both(RowFacts::default) {
+            let service = graph.unbound();
+            let holder = graph.as_principal("bob");
+            let (accepted, item) = assignment_to_bob(&graph).await;
+            let id = &accepted.id;
+            let close = |version| {
+                WorkOrderInputRequest::new(
+                    id.clone(),
+                    version,
+                    WorkOrderInput::close(WorkOrderCloseOutcome::Cancelled, Vec::new()),
+                )
+            };
+            let lapsed = WorkOrderRefusal::OrderStateMismatch {
+                order_id: id.clone(),
+                state: WorkOrderState::Lapsed,
+                version: accepted.version + 1,
+                holder: None,
+            };
+            let blocked = service
+                .block(None, None, item.id, item.revision)
+                .await
+                .expect("block the accepted item");
+            if close_while_blocked {
+                assert_eq!(
+                    refusal(
+                        holder
+                            .order_input(
+                                close(read(&holder, id).await.version),
+                                key("while-blocked")
+                            )
+                            .await
+                    ),
+                    lapsed
+                );
+            }
+            let open = service
+                .unblock(None, None, blocked.id, blocked.revision)
+                .await
+                .expect("lift the block");
+            let fresh = bob_claims(&service, open).await;
+            let old = read(&holder, id).await;
+            assert!(
+                old.state == WorkOrderState::Lapsed
+                    || (old.state == WorkOrderState::Accepted
+                        && old.standing == WorkOrderStanding::HolderLapsedUnobserved),
+                "{} after close_while_blocked={close_while_blocked}: {:?}, {:?}",
+                graph.on,
+                old.state,
+                old.standing
+            );
+            // Use the latest order version so a stale-version refusal
+            // cannot stand in for the loss of the old holder's authority.
+            assert_eq!(
+                refusal(
+                    holder
+                        .order_input(close(old.version), key("after-reclaim"))
+                        .await
+                ),
+                lapsed
+            );
+            assert_eq!(
+                service
+                    .get(None, None, fresh.id.clone())
+                    .await
+                    .expect("item"),
+                fresh
+            );
+            let orders = graph.stored_orders().await;
+            let order = orders.iter().find(|order| &order.id == id).expect("order");
+            assert_eq!(order.state, WorkOrderState::Lapsed);
+            assert_eq!(
+                order
+                    .decision(WorkOrderStep::Closure)
+                    .expect("lapse")
+                    .lapse_cause,
+                Some(WorkOrderLapseCause::HolderClaimEnded)
+            );
+            assert_eq!(
+                graph.ledger().await,
+                [
+                    (WorkOrderEventKind::Offered, id.clone()),
+                    (WorkOrderEventKind::Accepted, id.clone()),
+                    (WorkOrderEventKind::Lapsed, id.clone()),
+                ]
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn accepting_an_assignment_notifies_the_item_observer_once_and_only_on_commit() {
     use crate::{WorkGraphCommitNotice, WorkGraphCommitObserver, WorkGraphCommitOrigin};

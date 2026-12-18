@@ -6595,6 +6595,16 @@ class MobHandle:
         raw = await self._runtime._rpc("meta/workgraph/block", params)
         return WorkGraphItem.written(raw)
 
+    async def workgraph_unblock(
+        self, id: str, expected_revision: int, *, namespace: str | None = None
+    ) -> WorkGraphItem:
+        """Reopen a blocked WorkGraph item at the expected revision."""
+        params: dict[str, Any] = {"id": id, "expected_revision": expected_revision}
+        if namespace is not None:
+            params["namespace"] = namespace
+        raw = await self._runtime._rpc("meta/workgraph/unblock", params)
+        return WorkGraphItem.written(raw)
+
     async def workgraph_link(
         self, kind: str, from_id: str, to_id: str, **kwargs: Any
     ) -> WorkGraphEdge:

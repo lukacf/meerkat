@@ -8137,6 +8137,10 @@ const WORKGRAPH_REQUESTS: &[(&str, &str)] = &[
         r#"{"id":"ITEM","expected_revision":987654}"#,
     ),
     (
+        "meta/workgraph/unblock",
+        r#"{"id":"ITEM","expected_revision":987654}"#,
+    ),
+    (
         "meta/workgraph/update",
         r#"{"id":"ITEM","expected_revision":987654,"title":"renamed"}"#,
     ),
@@ -9185,12 +9189,13 @@ async fn a_mob_of_undecided_creation_is_listed_for_the_launch_mob_alone() {
 /// the family beside the two that create, which the row gives each graph
 /// its items with, and the confirmation, which only a signed-in person
 /// makes.
-const WORKGRAPH_CHANGES: [&str; 15] = [
+const WORKGRAPH_CHANGES: [&str; 16] = [
     "meta/workgraph/update",
     "meta/workgraph/evidence/add",
     "meta/workgraph/claim",
     "meta/workgraph/release",
     "meta/workgraph/block",
+    "meta/workgraph/unblock",
     "meta/workgraph/link",
     "meta/workgraph/attention/pause",
     "meta/workgraph/attention/resume",
@@ -9205,15 +9210,16 @@ const WORKGRAPH_CHANGES: [&str; 15] = [
 ];
 
 /// The changes of [`WORKGRAPH_CHANGES`] that are answered a result in the
-/// row below, in the order it asks them: the same fourteen for each of its
+/// row below, in the order it asks them: the same fifteen for each of its
 /// two mobs. The one other change is refused there, for each mob alike
 /// ([`WORKGRAPH_CHANGE_REFUSED`]).
-const WORKGRAPH_CHANGES_THAT_LAND: [&str; 14] = [
+const WORKGRAPH_CHANGES_THAT_LAND: [&str; 15] = [
     "meta/workgraph/update",
     "meta/workgraph/evidence/add",
     "meta/workgraph/claim",
     "meta/workgraph/release",
     "meta/workgraph/block",
+    "meta/workgraph/unblock",
     "meta/workgraph/link",
     "meta/workgraph/attention/pause",
     "meta/workgraph/attention/resume",
@@ -9376,7 +9382,10 @@ async fn a_workgraph_change_lands_in_the_graph_of_the_mob_its_request_names_and_
                     "expected_revision": item_now,
                     "evidence": {"kind": "note", "id": "door-rows"},
                 }),
-                "meta/workgraph/claim" | "meta/workgraph/release" | "meta/workgraph/block" => {
+                "meta/workgraph/claim"
+                | "meta/workgraph/release"
+                | "meta/workgraph/block"
+                | "meta/workgraph/unblock" => {
                     json!({"id": item_id, "expected_revision": item_now})
                 }
                 "meta/workgraph/link" => {

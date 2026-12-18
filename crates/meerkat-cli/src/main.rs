@@ -12736,6 +12736,7 @@ fn work_event_kind_label(kind: meerkat::WorkGraphEventKind) -> &'static str {
         meerkat::WorkGraphEventKind::Claimed => "claimed",
         meerkat::WorkGraphEventKind::Released => "released",
         meerkat::WorkGraphEventKind::Blocked => "blocked",
+        meerkat::WorkGraphEventKind::Unblocked => "unblocked",
         meerkat::WorkGraphEventKind::Closed => "closed",
         meerkat::WorkGraphEventKind::Linked => "linked",
         meerkat::WorkGraphEventKind::EvidenceAdded => "evidence_added",

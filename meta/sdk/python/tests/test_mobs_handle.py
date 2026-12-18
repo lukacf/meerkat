@@ -168,7 +168,7 @@ WIRE_METHODS = frozenset(
     meta/workgraph/orders/withdraw
     meta/workgraph/policy/escalate
     meta/workgraph/ready meta/workgraph/release meta/workgraph/snapshot
-    meta/workgraph/update
+    meta/workgraph/unblock meta/workgraph/update
     """.split()
 )
 
@@ -686,7 +686,7 @@ async def test_every_wire_method_leaves_through_the_one_seam(
 
     assert by_multipart == MULTIPART_ALWAYS | MULTIPART_WITH_ATTACHMENTS
     assert through_seam == (WIRE_METHODS | IDENTITY_FIRST_WIRE_METHODS) - MULTIPART_ALWAYS
-    assert len(WIRE_METHODS) == 183
+    assert len(WIRE_METHODS) == 184
     assert len(IDENTITY_FIRST_WIRE_METHODS) == 30
     assert not WIRE_METHODS & IDENTITY_FIRST_WIRE_METHODS
 

@@ -450,6 +450,7 @@ PYTHON_DATACLASS_LATER_FIELDS: dict[str, list[str]] = {
         "condition",
         "successor",
     ],
+    "WorkItemClaim": ["claim_revision"],
 }
 
 PUBLIC_RPC_CATALOG_OBJECT_TYPES = [

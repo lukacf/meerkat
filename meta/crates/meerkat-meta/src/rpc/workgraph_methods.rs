@@ -90,6 +90,7 @@ pub(crate) const WORKGRAPH_MUTATE_METHODS: &[&str] = &[
     "meta/workgraph/release",
     "meta/workgraph/close",
     "meta/workgraph/block",
+    "meta/workgraph/unblock",
     "meta/workgraph/link",
     "meta/workgraph/evidence/add",
     "meta/workgraph/policy/escalate",
@@ -1943,6 +1944,34 @@ async fn workgraph_write_answer(
             }
             let item = service
                 .block(
+                    None,
+                    request.namespace,
+                    request.id,
+                    request.expected_revision,
+                )
+                .await
+                .map_err(workgraph_error_to_rpc)?;
+            Ok(item_answer(service, item).await)
+        }
+        "meta/workgraph/unblock" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct UnblockParams {
+                id: WorkItemId,
+                expected_revision: u64,
+                namespace: Option<WorkNamespace>,
+            }
+            let request: UnblockParams = parse_request(object)?;
+            refuse_withheld_item(
+                console_view(&surface),
+                service,
+                admission,
+                request.namespace.clone(),
+                &request.id,
+            )
+            .await?;
+            let item = service
+                .unblock(
                     None,
                     request.namespace,
                     request.id,

@@ -2539,6 +2539,25 @@ async def test_workgraph_rpc_names_and_params():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("options", [{}, {"namespace": "planning"}])
+async def test_workgraph_unblock_sends_only_revision_and_item_scope(options):
+    handle, calls = make_mock_mob_handle({
+        "meta/workgraph/unblock": {"item": _wg_item(status="open", revision=3)},
+    })
+    item = await handle.workgraph_unblock("item-1", 2, **options)
+    assert calls == [("meta/workgraph/unblock", {"id": "item-1", "expected_revision": 2, **options})]
+    assert (item.id, item.status, item.revision) == ("item-1", "open", 3)
+
+
+@pytest.mark.asyncio
+async def test_workgraph_unblock_rejects_wait_note_before_sending():
+    handle, calls = make_mock_mob_handle()
+    with pytest.raises(TypeError, match="wait_note"):
+        await handle.workgraph_unblock("item-1", 2, wait_note="pending review")
+    assert calls == []
+
+
+@pytest.mark.asyncio
 async def test_workgraph_read_methods_omit_filter_when_no_kwargs():
     """Filter-style reads must send `{}` (server default filter), matching
     the mobpack_list/list_runs precedent, not None."""

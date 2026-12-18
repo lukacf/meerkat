@@ -4,6 +4,12 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+### Added
+
+- Use `MobHandle.workgraph_unblock` to reopen a manually blocked item
+  at its expected revision. Check `workgraph_ready` before claiming it.
+  Dependencies and time limits still apply.
+
 ## 0.9.27
 
 ### Added

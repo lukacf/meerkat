@@ -3314,6 +3314,40 @@
           ],
           "mob_scope": "one_mob"
         },
+        "meta/workgraph/unblock": {
+          "policy_error_refs": [
+            "#/surfaces/rpc/policy_errors/read_only",
+            "#/surfaces/rpc/policy_errors/access_denied"
+          ],
+          "request": {
+            "required_fields": [
+              "id",
+              "expected_revision"
+            ],
+            "optional_fields": [
+              "namespace"
+            ],
+            "note": "Return a manually blocked item to open without claiming it. Prerequisites, child joins and time constraints still apply. Check readiness in the next snapshot."
+          },
+          "success": {
+            "required_fields": [
+              "item"
+            ]
+          },
+          "errors": [
+            {
+              "codes": [
+                -32030,
+                -32041,
+                -32042,
+                -32602,
+                -32000,
+                -32601
+              ]
+            }
+          ],
+          "mob_scope": "one_mob"
+        },
         "meta/workgraph/close": {
           "policy_error_refs": [
             "#/surfaces/rpc/policy_errors/read_only",

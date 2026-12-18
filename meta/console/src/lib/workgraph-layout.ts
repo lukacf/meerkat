@@ -1676,6 +1676,8 @@ export function workGraphEventSentence(
       return `${subject} was released`;
     case "blocked":
       return `${subject} became blocked`;
+    case "unblocked":
+      return `${subject} was unblocked`;
     case "closed":
       if (item?.status === "completed") return `${subject} was completed`;
       if (item?.status === "failed") return `${subject} failed`;

@@ -580,6 +580,11 @@ impl WorkOwner {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct WorkClaim {
     pub owner: WorkOwner,
+    /// Revision emitted by the claim transition. Keeps a later claim by
+    /// the same owner distinct, even within one clock tick. Older stores
+    /// have no such witness until the next claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_revision: Option<u64>,
     pub claimed_at: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lease_expires_at: Option<DateTime<Utc>>,
@@ -1469,6 +1474,7 @@ impl schemars::JsonSchema for WorkItem {
                                         "display_name": { "type": ["string", "null"] }
                                     }
                                 },
+                                "claim_revision": { "type": ["integer", "null"], "format": "uint64", "minimum": 0 },
                                 "claimed_at": { "type": "string", "format": "date-time" },
                                 "lease_expires_at": { "type": ["string", "null"], "format": "date-time" },
                                 "expiry_observed_at": { "type": ["string", "null"], "format": "date-time" }
@@ -1621,6 +1627,7 @@ pub enum WorkGraphEventKind {
     Claimed,
     Released,
     Blocked,
+    Unblocked,
     Closed,
     Linked,
     EvidenceAdded,

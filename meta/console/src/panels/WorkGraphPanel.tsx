@@ -1018,6 +1018,7 @@ export function WorkGraphPanel({
   onKeepItem,
   onReadActivity,
   onClaim,
+  onUnblock,
   onClose,
   onRelease,
   canRelease,
@@ -1425,6 +1426,18 @@ export function WorkGraphPanel({
 
   const handlers: WorkGraphActionHandlers = {
     onClaim,
+    onUnblock,
+    // Older snapshots estimate readiness locally. Only offer to replace
+    // a claim when the server judged the item ready at this revision.
+    canClaim: item => {
+      if (model.readySource !== "server") return item.status === "open";
+      const entry = item.id && model.items.get(item.id);
+      if (!entry || !entry.ready || entry.item.revision !== item.revision) return false;
+      const op = item.operational;
+      if (op && (op.revision !== item.revision || !op.ready || op.state !== "ready")) return false;
+      return item.status === "open" || ((!op || op.claim === "expired")
+        && Date.parse(item.claim?.lease_expires_at ?? "") <= Date.parse(data.capturedAt ?? ""));
+    },
     onClose,
     onRelease,
     canRelease,
@@ -1588,6 +1601,10 @@ export function WorkGraphPanel({
     );
   } else if (queue) {
     content = <WorkGraphQueue data={data} observer={observer} scope={queueScope} onScope={setQueueScope} onReadActivity={readActivity}
+      recovery={canManage ? row => workGraphItemActions(row.item, row.id, canManage, {
+        onUnblock, canClaim: handlers.canClaim,
+        onClaim: row.state === "Ready" && row.lease === "expired" ? onClaim : undefined,
+      }) : undefined}
       updateWait={canManage && observer && data.supportsWaitNote === true ? updateWait : undefined}
       onRefresh={onRefresh} disposition={canManage && data.supportsDisposition === true ? disposition : undefined} />;
   } else if (nothingShown && finishedPending) {

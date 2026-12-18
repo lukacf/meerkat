@@ -25,6 +25,8 @@ import {
   Session,
   DeferredSession,
   liveWebrtcMediaConstraints,
+  parseWorkGraphEventsResponse,
+  parseWorkGraphFeedPage,
   parseWorkItem,
   parseWorkItemView,
 } from "../dist/index.js";
@@ -2024,6 +2026,24 @@ describe("WorkGraph parsers", () => {
     assert.deepEqual(item.completion_policy, { kind: "host_confirmed" });
   });
 
+  it("keeps a claim revision distinct from the item revision and accepts older claims", () => {
+    const withRevision = (claim_revision) => ({
+      ...claimedItem, claim: { ...claimedItem.claim, claim_revision },
+    });
+    for (const decode of [parseWorkItem, parseWorkItemView]) {
+      assert.equal(decode(claimedItem).claim.claim_revision, undefined);
+      const item = decode(withRevision(2));
+      assert.equal(item.claim.claim_revision, 2);
+      assert.equal(item.revision, 4);
+      for (const invalid of [true, 2 ** 53]) {
+        assert.throws(
+          () => decode(withRevision(invalid)),
+          (error) => error instanceof MeerkatError && error.code === "INVALID_RESPONSE",
+        );
+      }
+    }
+  });
+
   it("accepts the largest lossless integer and rejects the first unsafe integer", () => {
     const item = parseWorkItem({
       ...claimedItem,
@@ -2145,6 +2165,25 @@ describe("WorkGraph parsers", () => {
       clientFor({ events: 42 }).listWorkGraphEvents({ realm_id: "example" }),
       invalidResponse,
     );
+  });
+
+  it("decodes unblocked in events and records and rejects unknown event kinds", () => {
+    const event = { at: timestamp, realm_id: "example", namespace: "default", item_id: "item-1" };
+    const events = [
+      { ...event, seq: 7, kind: "blocked" },
+      { ...event, seq: 8, kind: "unblocked" },
+    ];
+    for (const decode of [parseWorkGraphEventsResponse, parseWorkGraphFeedPage]) {
+      const page = decode({ events });
+      assert.deepEqual(
+        page.events.map(({ seq, kind }) => [seq, kind]),
+        [[7, "blocked"], [8, "unblocked"]],
+      );
+      assert.throws(
+        () => decode({ events: [{ ...event, kind: "unknown_kind" }] }),
+        (error) => error instanceof MeerkatError && error.code === "INVALID_RESPONSE",
+      );
+    }
   });
 
   it("reads WorkGraph events as recorded, beside the released event read", async () => {

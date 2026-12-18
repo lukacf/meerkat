@@ -83,6 +83,15 @@ def require(pattern, output):
     return match
 
 
+def first_article(item):
+    data = json.loads(item["content"])
+    if data.get("trust") != "untrusted":
+        return None
+    # The bounded response can end in the middle of a later hit.
+    match = re.search(r'"contentUrl"\s*:\s*"(https://learn\.microsoft\.com/[^"]+)"', data["text"])
+    return match.group(1) if match else None
+
+
 def verify_receipt(root, result, expected=None):
     # Read only after clean shutdown. This private acceptance check observes
     # Core's transcript. Runtime authorization never depends on this query.
@@ -107,13 +116,8 @@ def verify_receipt(root, result, expected=None):
                 if (session, strand, item["tool_use_id"]) not in calls or item["is_error"] is not False:
                     continue
                 successes.add((session, strand, item["tool_use_id"]))
-                data = json.loads(item["content"])
-                if data.get("trust") != "untrusted":
-                    continue
-                # The bounded response can end in the middle of a later hit.
-                urls = re.findall(r'"contentUrl"\s*:\s*"(https://learn\.microsoft\.com/[^"]+)"',
-                                  data["text"])
-                if urls and urls[0] in result:
+                url = first_article(item)
+                if url and url in result:
                     matched = True
     if not matched:
         raise AssertionError("No matching successful tool execution in the member session")

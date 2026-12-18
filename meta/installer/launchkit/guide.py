@@ -989,9 +989,30 @@ def _revisit_question(group, fact):
 
 
 LOCAL_COLONY_GUIDANCE = """
-This Forge has a local colony terminal. Offer this computer as a possible
-destination for a running team. Confirm the person's intent and preserve
-everything they asked for, including needs beyond this destination.
+This Forge has a local colony terminal with Connect. Read the complete
+read_design_reference (topic all) before proposing a design. Include
+both message and question in every publish_guide_edit call. When the person wants
+a team running on this computer, offer that route first. A missing read tool
+is a reason to use Connect. Do not switch to a ZIP installer on that basis.
+For local reads, plan who needs which information and when. Confirm the
+source, resource and scope in familiar terms. Connect handles discovery,
+exact MCP names, fixed arguments, endpoint and access review at the
+destination. Avoid duplicating that discovery in the design conversation.
+A fixed read can use a public HTTPS service without an account, a signed-in
+service, a private report or a saved excerpt. Explain limits if the user
+needs arbitrary queries or writes. Preserve those requirements and ask
+before changing scope. Keep the brief's full service inventory.
+For example, when a researcher needs a public documentation search before
+startup, put this in the Blueprint, using the actual member and resource:
+"requirements":{"researcher:main":{"needs":[{"role":"service_connector",
+"operation":"documents.read","effect":"read","resource":"official-docs",
+"purpose":"evidence"}]}}
+Give a reviewer who only checks the resulting brief no direct read.
+For handoffs use depends_on. The runtime passes each step's final reply
+to dependent steps. Do not instruct members to message or wait for one
+another. Assign the reviewed result to the final step.
+Use the Local colony export check from validation to explain whether
+the plan fits. A valid package alone says nothing about this handoff.
 If they choose the local colony, use a mac or linux target, fixed members
 with at least one instance per class and api_key model authentication.
 Give each profile tools {"read_only":true} with native memory only. The
@@ -1428,6 +1449,7 @@ class GuideService:
                 context["package_availability"] = copy.deepcopy(state["package_availability"])
             instructions = GUIDE_PROMPT
             if self.local_colony_available is not None and self.local_colony_available():
+                context["local_colony_terminal"] = True
                 instructions += LOCAL_COLONY_GUIDANCE
             prompt = (instructions + "\n\nRead the complete current guided_setup via inspect_blueprint with include_schema:false before substantive guidance or publication. "
                       "It contains the full brief, original evidence, selected option meanings, manual intent, "

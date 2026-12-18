@@ -128,7 +128,7 @@ def test_portable_handoffs_are_only_the_listed_dependencies(change):
         export_team(plan)
 
 
-def test_portable_briefing_only_adds_the_native_flow(tmp_path):
+def test_portable_briefing_adds_native_flow_and_automatic_handoff(tmp_path):
     plan = briefing_plan()
     path = tmp_path / "briefing.json"
     path.write_text(json.dumps(plan))
@@ -139,6 +139,14 @@ def test_portable_briefing_only_adds_the_native_flow(tmp_path):
     baseline = json.loads(export_team(json.loads((EXAMPLE.parent / "team-of-two/blueprint.json").read_bytes())))
     definition = tomllib.loads(team.pop("definition_toml"))
     flows = definition.pop("flows")
+    for role in ("research_role", "editor_role"):
+        content = definition["skills"][role]["content"]
+        start, marker, end = content.partition(" During a workflow,")
+        assert marker and "passes that reply to dependent steps automatically" in end
+        assert "Do not send messages, wait for peers" in end
+        _, marker, remainder = end.partition("outcome of later steps.")
+        assert marker
+        definition["skills"][role]["content"] = start + remainder
     assert definition == tomllib.loads(baseline.pop("definition_toml"))
     assert team == baseline
     assert not compiler.package_availability(plan)["available"]

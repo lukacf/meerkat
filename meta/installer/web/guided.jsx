@@ -2005,7 +2005,8 @@ export function GuidedSetup({
         if (!file || !canReviewPortableTeam(plan)) throw new Error("Forge could not verify portable team JSON for this plan. Use fixed members, service reads or operator-reviewed build.publish requests, and plain workflow prompts without double braces.");
         if (scope === "local" && result.local_team_terminal !== true)
           throw new Error("Local setup is unavailable for this team. Review the saved team under manual exports.");
-        setTeamReview({ file, ownsSelection, localTerminal: result.local_team_terminal === true, localSetup: scope === "local" });
+        setTeamReview({ file, ownsSelection, localTerminal: result.local_team_terminal === true,
+          localSetup: scope === "local", localFinder: scope === "local" ? result.local_team_finder : undefined });
         return;
       }
       if (toolsOnly) {
@@ -2325,7 +2326,8 @@ export function GuidedSetup({
   const setupColony = acceptedTeam && toolsPlan && config?.local_team_terminal === true
     ? () => inspectPackage(false, "local", state) : null;
   const reviewedTeam = reviewableTeam && teamReview?.ownsSelection() && (
-    <PortableTeamReview plan={toolsPlan} validation={teamReview.file} localSetup={teamReview.localSetup}>
+    <PortableTeamReview plan={toolsPlan} validation={teamReview.file} localSetup={teamReview.localSetup}
+      localFinder={teamReview.localFinder}>
       {canOpenLocalTeam && toolsPlan.flows?.length > 0 &&
         <LocalTeamDaily flows={toolsPlan.flows} daily={dailyStart} onChange={setDailyStart}
           error={dailyError} locked={terminalLocked} />}

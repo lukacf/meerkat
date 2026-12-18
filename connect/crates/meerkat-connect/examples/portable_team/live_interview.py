@@ -13,16 +13,24 @@ PROMPT = (
 )
 
 
+BRIEFING = (
+    "I want a small team that helps a developer learn Azure Functions. When I ask, a researcher "
+    "should look up current official Microsoft Learn articles and a reviewer should check the "
+    "brief for unsupported claims. I'd like to run them on this Linux computer. Help me set "
+    "this up, including the missing documentation search tool."
+)
+
+
 def data(response):
     return response.raise_for_status().json()
 
 
-def begin(client):
+def begin(client, prompt):
     state = data(client.post("/api/guide/start", json={}))
     identity = UUID(state["id"])
     print("New interview", identity, flush=True)
     path = f"/api/guide/{identity}"
-    data(client.post(path + "/respond", json={"version": state["version"], "text": PROMPT}))
+    data(client.post(path + "/respond", json={"version": state["version"], "text": prompt}))
     deadline = time.monotonic() + 300
     while time.monotonic() < deadline:
         current = data(client.get(path))
@@ -61,7 +69,10 @@ def main():
     parser.add_argument("--port", type=int, required=True)
     parser.add_argument("--model", required=True, help="Expected configured Guide model")
     parser.add_argument("--inspect", type=UUID, help="Check an existing interview without sending a turn")
+    parser.add_argument("--briefing", action="store_true", help="Start a Microsoft Learn briefing interview")
     args = parser.parse_args()
+    if args.briefing and args.inspect:
+        parser.error("Choose a new briefing or inspect an existing interview.")
     origin = f"http://127.0.0.1:{args.port}"
     with httpx.Client(base_url=origin, headers={"Origin": origin}, trust_env=False, timeout=330) as client:
         route = data(client.get("/api/architect/status"))
@@ -73,7 +84,7 @@ def main():
                 raise SystemExit("Start the Forge Guide and wait until it is ready.")
             if not data(client.get("/api/workbench")).get("local_team_terminal"):
                 raise SystemExit("Start a local Forge with --colony for this exercise.")
-        verify(client, args.inspect or begin(client))
+        verify(client, args.inspect or begin(client, BRIEFING if args.briefing else PROMPT))
 
 
 if __name__ == "__main__":

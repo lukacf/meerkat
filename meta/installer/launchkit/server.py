@@ -1945,7 +1945,8 @@ async def validate_blueprint(value: dict):
         preview = await asyncio.to_thread(package_preview, spec)
         # The portable definition and the installer have independent eligibility.
         # Keep the additional bytes in this review, outside the ZIP and Guide.
-        local = getattr(app.state, "local_team_terminal", None) is not None
+        terminal = getattr(app.state, "local_team_terminal", None)
+        local = terminal is not None
         try:
             team = await asyncio.to_thread(export_team, spec)
         except UnsupportedTeam as error:
@@ -1957,11 +1958,15 @@ async def validate_blueprint(value: dict):
         preview["portable_team"] = team.decode("utf-8")
         preview["portable_team_sha256"] = hashlib.sha256(team).hexdigest()
         if local:
-            from .local_team import MAX_TEAM_BYTES
-            if len(team) <= MAX_TEAM_BYTES:
-                preview["local_team_terminal"] = True
+            from .local_team import check_size
+            try:
+                check_size(team)
+            except UnsupportedTeam as error:
+                preview["local_team_unavailable"] = str(error)
             else:
-                preview["local_team_unavailable"] = "This team exceeds the terminal review limit. Use the file handoff."
+                preview["local_team_terminal"] = True
+                if terminal.finder is not None:
+                    preview["local_team_finder"] = terminal.finder.search
         return preview
     except ValueError as error:
         raise HTTPException(422, str(error)) from None

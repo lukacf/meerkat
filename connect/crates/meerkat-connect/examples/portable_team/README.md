@@ -224,6 +224,39 @@ inspect the discrepancy before changing any expectation. During interactive
 startup a failed Finder query leaves the setup open. Enter a local tool,
 use `/http` or explicitly confirm another search with `/find`.
 
+### Check a live handoff from a Guide interview
+
+Use a fresh Linux test home with a configured Guide and
+[Finder enabled](#find-a-missing-startup-read). Run the
+[real interview check](#verify-the-guide-with-a-real-model) with
+`--briefing` to ask for a local researcher and reviewer. This sends the
+opening request to the Guide. Continue in Forge. Ask for one fixed
+Microsoft Learn search for `AzureFunctions` and a two-step workflow.
+Only the researcher should have the required read. The reviewer should
+check the quoted evidence in the brief. Verify those choices and the
+models before accepting the plan.
+
+Choose **Set up this colony** and follow the terminal review. Use
+`/find` for the researcher's read. Independently confirm the public
+endpoint, `microsoft_docs_search` and the fixed argument
+`{"query":"AzureFunctions"}` before approving. Note the local tool name.
+Use `/flows` to find the workflow ID, then run it once, for example
+`/run learning-brief {"topic":"C# and .NET programming model in Azure Functions, one supported fact and one evidence gap, with the first Learn article URL"}`.
+Read both outputs with `/status RUN_ID STEP_ID`. Check that the reviewer
+actually challenges the evidence. Use `/quit` before any other turns.
+
+Use the single runtime database under the private team directory printed
+at startup. Keep the database private. From the workspace root run
+
+```sh
+python3 -B "$sample/live_briefing.py" /absolute/path/to/runtime.sqlite --tool microsoft_learn
+```
+
+This read-only check expects one successful fixed read, a citation to
+the first article, the exact brief in the dependent step and a reviewer
+reply. A peer message attempt fails the check even if the workflow
+completed. The check cannot assess the quality of either answer.
+
 ## Find a missing startup read
 
 A new team might need to read a release calendar before anyone has
@@ -337,7 +370,7 @@ itch.io.
 1. Inspect the team file. In Forge, check **Requested reads** and **Build
    publication requests** separately. For the example file in this
    checkout, the reviewed line is
-   `daily-arcade 25b04057f5ad9e792eee26e1e5430578d6a59a1ecf3a748513fd18fa371ffe02`.
+   `daily-arcade b236190364f3379ccdc1054f5ed9180415406452d93ead72b5836cdea31efc0a`.
    For your own export, use the line from Forge.
 2. Run `meerkat-colony open connect/crates/meerkat-connect/tests/fixtures/portable/studio.json`
    from the workspace root, or substitute the path to your export.
@@ -568,7 +601,7 @@ run_launch_desk() {
   ./scripts/repo-cargo run --locked -p meerkat-connect --no-default-features \
     --features colony-host --bin meerkat-colony -- \
     --project launch-desk --team "$connect/tests/fixtures/portable/briefing.json" \
-    --approved-sha256 92d36f6226506f200ebbed74eeb52d8dccf66c5ca3a8a164c2edc07ce8e0d050 \
+    --approved-sha256 548a5d75f58baa0f6450be91b6549df0d43414595dbfe96416e58bf9fef9c987 \
     "$@"
 }
 source_file=$sample/paired.snapshots.json

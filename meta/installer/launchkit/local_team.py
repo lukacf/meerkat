@@ -19,10 +19,29 @@ from fastapi import HTTPException, Request
 
 from .blueprint import ID, parse_blueprint_json
 from .meta_host_startup import ExactFile
-from .portable_team import export_team
+from .portable_team import UnsupportedTeam, export_team
 from .projects import DraftConflict
 
 MAX_TEAM_BYTES = 1 << 20
+
+
+def check_size(content: bytes):
+    if len(content) > MAX_TEAM_BYTES:
+        raise UnsupportedTeam("This team exceeds the terminal review limit. Use the file handoff.")
+
+
+def preview_check(plan) -> dict:
+    """A compiler observation for the Guide. No provider or service readiness is inferred."""
+    label = "Local colony export"
+    try:
+        check_size(export_team(plan))
+    except UnsupportedTeam as error:
+        return {"label": label, "status": "unavailable", "detail": str(error)}
+    except ValueError:
+        return {"label": label, "status": "unavailable",
+                "detail": "Check the member requirements for the local handoff."}
+    return {"label": label, "status": "available",
+            "detail": "The team fits terminal review. Model settings and service reads still need destination checks."}
 
 
 @dataclass(frozen=True)
@@ -58,13 +77,42 @@ class SelectedTeam:
     daily: DailyDraft | None = None
 
 
+@dataclass(frozen=True)
+class Finder:
+    """Host choice shared by the terminal command and its browser preview."""
+
+    model: str
+    search: str
+
+    def __post_init__(self):
+        if not valid_model_id(self.model) or self.search not in ("model", "core", "exa"):
+            raise ValueError("Choose one Finder model and search mode.")
+
+    @classmethod
+    def selected(cls, model: str | None, web_search: bool, exa_search: bool) -> Finder | None:
+        if web_search and exa_search or (web_search or exa_search) and model is None:
+            raise ValueError("Search requires a Finder model and one search route.")
+        if model is None:
+            return None
+        return cls(model, "exa" if exa_search else "core" if web_search else "model")
+
+    def arguments(self) -> list[str]:
+        extra = {"model": [], "core": ["--web-search"], "exa": ["--exa-search"]}
+        return ["--find-reads", self.model, *extra[self.search]]
+
+
 class Terminal:
     """One foreground operator. A selection conveys no approval."""
 
-    def __init__(self):
+    def __init__(self, finder: Finder | None = None):
+        self._finder = finder
         self._lock = Lock()
         self._selection = Future()
         self._pending: SelectedTeam | None = None
+
+    @property
+    def finder(self) -> Finder | None:
+        return self._finder
 
     @property
     def pending(self) -> SelectedTeam | None:
@@ -107,8 +155,10 @@ def _select(store, terminal: Terminal, identity: str, version: int, digest: str,
                     or (state.get("operation") or {}).get("status") == "running"):
                 raise DraftConflict("Apply your design and review the current team again.")
             content = export_team(state["blueprint"])
-            if len(content) > MAX_TEAM_BYTES:
-                raise DraftConflict("This team exceeds the terminal review limit. Use the file handoff.")
+            try:
+                check_size(content)
+            except UnsupportedTeam as error:
+                raise DraftConflict(str(error)) from None
             if hashlib.sha256(content).hexdigest() != digest:
                 raise DraftConflict("This review no longer matches the saved team.")
             project = state["blueprint"]["project"]["slug"]
@@ -199,8 +249,7 @@ async def _stop_operator(process: asyncio.subprocess.Process):
 
 
 async def operate(terminal: Terminal, root: Path, operator: Path | ExactFile, config: Path | None,
-                  read_catalog: tuple[Path, str] | None = None, playtest_runner: Path | None = None,
-                  find_reads: str | None = None, web_search: bool = False, exa_search: bool = False):
+                  read_catalog: tuple[Path, str] | None = None, playtest_runner: Path | None = None):
     """Only the local process owner supplies the executable, settings and terminal."""
     while True:
         team = await terminal.take()
@@ -218,12 +267,8 @@ async def operate(terminal: Terminal, root: Path, operator: Path | ExactFile, co
                 args.extend(["--read-catalog", *read_catalog])
             if playtest_runner is not None:
                 args.extend(["--playtest-runner", playtest_runner])
-            if find_reads is not None:
-                args.extend(["--find-reads", find_reads])
-                if web_search:
-                    args.append("--web-search")
-                if exa_search:
-                    args.append("--exa-search")
+            if terminal.finder is not None:
+                args.extend(terminal.finder.arguments())
             if team.daily is not None:
                 args.extend(["--review-daily", team.daily.time, team.daily.timezone, team.daily.flow])
             print(f"Forge setup {team.identity} · revision {team.version}\nTeam file {str(path)!r}", flush=True)
@@ -251,13 +296,12 @@ async def serve(operator: Path | ExactFile, config: Path | None, port: int, read
     import uvicorn
     from .server import STUDIO_ROOT, app
 
-    terminal = Terminal()
+    terminal = Terminal(Finder.selected(find_reads, web_search, exa_search))
     app.state.local_team_terminal = terminal
     http = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, proxy_headers=False,
                                          access_log=False, log_level="warning", timeout_graceful_shutdown=20))
     print(f"Open http://127.0.0.1:{port} and review a saved team. Leave this terminal open.", flush=True)
-    worker = asyncio.create_task(operate(terminal, STUDIO_ROOT, operator, config, read_catalog, playtest_runner,
-                                         find_reads, web_search, exa_search))
+    worker = asyncio.create_task(operate(terminal, STUDIO_ROOT, operator, config, read_catalog, playtest_runner))
     # A failed receiver must never leave the browser offering a dead terminal.
     def receiver_stopped(_):
         http.should_exit = True

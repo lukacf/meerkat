@@ -127,7 +127,34 @@ function WorkflowSharing({ plan, localSetup }) {
   </section>;
 }
 
-export function PortableTeamReview({ plan, validation, localSetup = false, children }) {
+function PublicReadReview() {
+  return <p>If the terminal offers <code>public</code>, no sign-in is needed. Verify the HTTPS endpoint
+    and read-only operation, then review the tool definition and fixed arguments before approving.</p>;
+}
+
+const finderDisclosure = new Map([
+  ["model", "Only the model receives them. Web search is off."],
+  ["core", "The model receives them and may use the provider’s web search."],
+  ["exa", "Connect sends them to Exa for one search, then sends the terms and excerpts to the model."],
+]);
+
+function LocalReadSetup({ needs, optional, finder }) {
+  const disclosure = finderDisclosure.get(finder);
+  return <>
+    {needs && <p>For each required read, {disclosure
+      ? <>type <code>/find</code> in the terminal for suggestions.</>
+      : <>enter a tool name for a fixed excerpt or <code>/http</code> for a live service.</>}
+      {" "}Once approved, members can read from their first turn. Their models can see the results.</p>}
+    {optional && <p>After startup, use <code>/reads</code> to list optional reads. {disclosure
+      ? <>Type <code>/connect N</code> with the number shown for a missing read.</>
+      : <>Use <code>/prepare-read NEW_FILE</code> to set up a missing read.</>}
+      {" "}Optional reads stay off until you grant access separately.</p>}
+    {disclosure && <p>Confirm only public terms in the terminal. {disclosure}</p>}
+    <PublicReadReview />
+  </>;
+}
+
+export function PortableTeamReview({ plan, validation, localSetup = false, localFinder, children }) {
   const team = React.useMemo(() => JSON.parse(validation.portable_team), [validation.portable_team]);
   const { project } = team.requirements;
   const publications = team.schema_version === 2
@@ -148,9 +175,7 @@ export function PortableTeamReview({ plan, validation, localSetup = false, child
             {member.labels?.role && <p>{member.labels.role}</p>}
           </li>)}
         </ul>
-        {needs && <p>Connect will ask you in the terminal to set up the required reads.
-          Once approved, members can use them from their first turn. Their models can see the results.</p>}
-        {optional && <p>Optional reads stay off until you approve them separately.</p>}
+        {(needs || optional) && <LocalReadSetup needs={needs} optional={optional} finder={localFinder} />}
       </> : <>
         <div className="subheading">
           <h2>{publications.length ? "Read-only team with publication requests" : "Read-only team definition"}</h2>
@@ -169,8 +194,8 @@ export function PortableTeamReview({ plan, validation, localSetup = false, child
               These tools are available from the first turn without a separate operator grant.
               In the Connect example host, run <code>--check --draft-startup NEW_FILE</code>.
               For each read, enter a tool name and a fixed excerpt, or type <code>/http</code> to
-              choose a live service. Review the destination file and sign in on that host with
-              <code> --startup-login SERVER</code> for each live service. The model can see the
+              choose a live service. Review the destination file. For services that require an account,
+              sign in on that host with <code>--startup-login SERVER</code>. The model can see the
               data its member reads. Fixed excerpts never refresh.</p>
           )}
           {optional && (
@@ -185,6 +210,7 @@ export function PortableTeamReview({ plan, validation, localSetup = false, child
                 Check <code>/reads</code> again before granting access separately.</p>
             </>
           )}
+          {(needs || optional) && <PublicReadReview />}
         </details>
       )}
       <details>

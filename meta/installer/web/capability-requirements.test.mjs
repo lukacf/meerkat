@@ -15,6 +15,7 @@ const { EvolvingPlan } = await loadTestModule("evolving-plan.jsx", {
   nodePaths: [fileURLToPath(new URL("node_modules", import.meta.url))],
   alias: { "@console-core": fileURLToPath(new URL("../../packages/console-core/src", import.meta.url)) },
 });
+const { PortableTeamReview } = await loadTestModule("capability-requirements.jsx", { loader: { ".css": "empty" } });
 
 function plan() {
   const value = structuredClone(example);
@@ -23,6 +24,42 @@ function plan() {
     advanced: { port: 4110 }, topology: { entrypoint: "lead:main", mode: "hub", edges: [] },
     agent_classes: [{ ...agent, id: "lead", name: "Lead" }, agent] };
 }
+
+test("local review describes the confirmed public request and only offers commands for declared reads", () => {
+  const bp = plan();
+  const member = "researcher:main", reads = bp.requirements[member];
+  const render = (localFinder, localSetup = true) => {
+    const portable_team = JSON.stringify({ schema_version: 1, entrypoint: member, roster: [{ identity: member }],
+      requirements: { project: bp.project.slug, ...reads } });
+    return renderToStaticMarkup(React.createElement(PortableTeamReview, {
+      plan: bp, validation: { portable_team }, localSetup, localFinder,
+    }));
+  };
+  for (const [finder, disclosure] of [
+    ["model", /Only the model receives them. Web search is off/],
+    ["core", /may use the provider’s web search/],
+    ["exa", /Exa for one search.*terms and excerpts to the model/],
+  ]) {
+    const html = render(finder);
+    assert.match(html, /\/find.*\/reads.*\/connect N.*grant access separately/);
+    assert.match(html, /Confirm only public terms/);
+    assert.match(html, disclosure);
+    assert.match(html, /no sign-in is needed.*HTTPS endpoint.*read-only operation.*tool definition.*fixed arguments/);
+  }
+  for (const finder of [undefined, "unknown", ["model"]]) {
+    const html = render(finder);
+    assert.match(html, /fixed excerpt.*\/http.*\/reads.*\/prepare-read NEW_FILE/);
+    assert.doesNotMatch(html, /\/find|\/connect N|Confirm only public terms/);
+  }
+  const destination = render("exa", false);
+  assert.match(destination, /services that require an account.*--startup-login SERVER.*no sign-in is needed/);
+  assert.doesNotMatch(destination, /for each live service|\/find|\/connect N|Exa for one search/);
+  reads.needs = [];
+  assert.match(render("core"), /\/reads.*\/connect N/);
+  assert.doesNotMatch(render("core"), /\/find/);
+  reads.may_request = [];
+  assert.doesNotMatch(render("core"), /\/find|\/reads|\/connect N|Confirm only public terms|HTTPS endpoint/);
+});
 
 test("the visible design separates prerequisites from later requests without implying access", t => {
   const beforeMedia = globalThis.matchMedia;

@@ -430,6 +430,11 @@ def _render_mob_toml(spec, *, scoped_connect, registry, portable=False):
             if scoped_connect else "Use your connected peers when useful.")
         if portable:
             collaboration = "Respect the read-only tool policy."
+            if spec.flows:
+                collaboration += (
+                    " During a workflow, complete only your own step. Return its result as your final reply. "
+                    "The runtime passes that reply to dependent steps automatically. "
+                    "Do not send messages, wait for peers or claim to know the outcome of later steps.")
         prompt = f"You are {item.name}. {item.description}\nTeam: {spec.project.name}\n\n{item.instructions}\n\n{collaboration} Report evidence and uncertainty accurately."
         lines += [f"[skills.{item.id}_role]", 'source = "inline"', f"content = {text(prompt)}", ""]
         # Reusable roles are not additional identities. The native roster is

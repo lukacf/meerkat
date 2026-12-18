@@ -1,5 +1,6 @@
 """The local terminal receives a single accepted, compiler-owned team."""
 import asyncio
+import copy
 from contextlib import contextmanager
 import hashlib
 import json
@@ -81,6 +82,59 @@ async def test_default_server_does_not_offer_a_terminal(client, accepted):
     assert preview.status_code == 200 and "local_team_terminal" not in preview.json()
     response = await client.post(endpoint(accepted), json=selection(accepted))
     assert response.status_code == 404
+
+
+@pytest.mark.parametrize("mode, flags", [
+    (None, []), ("model", []), ("core", ["--web-search"]), ("exa", ["--exa-search"]),
+])
+async def test_finder_preview_matches_terminal_without_changing_team(client, accepted, monkeypatch, mode, flags):
+    model = "private-model-alias" if mode else None
+    finder = local_team.Finder.selected(model, mode == "core", mode == "exa")
+    terminal = local_team.Terminal(finder)
+    monkeypatch.setattr(server.app.state, "local_team_terminal", terminal, raising=False)
+    response = await client.post("/api/blueprint/validate", json=accepted["blueprint"])
+    assert response.status_code == 200
+    preview = response.json()
+    if mode:
+        assert preview["local_team_finder"] == mode
+        assert model not in response.text
+        assert terminal.finder.arguments() == ["--find-reads", model, *flags]
+    else:
+        assert "local_team_finder" not in preview
+    assert preview["portable_team"].encode() == export_team(accepted["blueprint"])
+    assert terminal.pending is None
+
+
+@pytest.mark.parametrize("selection", [(None, True, False), (None, False, True),
+                                       ("a", True, True), ("", False, False)])
+def test_finder_rejects_inconsistent_launch_choices(selection):
+    with pytest.raises(ValueError):
+        local_team.Finder.selected(*selection)
+
+
+async def test_guide_checks_the_same_export_as_local_review(accepted, tmp_path, monkeypatch):
+    from launchkit.architect import ArchitectService
+
+    architect = ArchitectService(tmp_path)
+    request = {"blueprint": accepted["blueprint"]}
+    baseline = await architect.validate(request)
+    assert baseline["valid"]
+    architect.guide_context = {"local_colony_terminal": True}
+    local = await architect.validate(request)
+    assert local["checks"][:-1] == baseline["checks"]
+    assert local["checks"][-1]["label"] == "Local colony export"
+    assert local["checks"][-1]["status"] == "available"
+    incompatible = copy.deepcopy(request)
+    incompatible["blueprint"]["agent_classes"][0]["tools"]["schedule"] = True
+    checked = await architect.validate(incompatible)
+    assert checked["valid"]
+    assert checked["checks"][-1]["status"] == "unavailable"
+    assert "native memory and declared service reads" in checked["checks"][-1]["detail"]
+    monkeypatch.setattr(local_team, "MAX_TEAM_BYTES", 1)
+    oversized = await architect.validate(request)
+    assert oversized["valid"]
+    assert oversized["checks"][-1]["status"] == "unavailable"
+    assert "terminal review limit" in oversized["checks"][-1]["detail"]
 
 
 async def test_terminal_gets_exact_reviewed_bytes_before_admission_ends(client, terminal, accepted, monkeypatch):

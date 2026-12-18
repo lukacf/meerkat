@@ -49,6 +49,8 @@ async function manualExportRecovery(kind, scenario = null) {
   const portable = kind === 'portable';
   const unsupportedColony = scenario === 'terminal-unsupported';
   const plainColony = scenario === 'terminal-plain' || unsupportedColony;
+  const localFinder = scenario === 'terminal-finder';
+  const localSetup = plainColony || localFinder;
   const terminal = scenario?.startsWith('terminal');
   const offers = [];
   const checkedApplication = kind === 'checked-application' || portable;
@@ -93,8 +95,8 @@ async function manualExportRecovery(kind, scenario = null) {
   }
   const need = { role: 'service_connector', operation: 'issues.read', effect: 'read', resource: 'studio-ideas', purpose: 'game-design' };
   if (scenario) selectedPlan.requirements = { 'lead:main': { needs: [need] } };
-  if (plainColony) {
-    delete selectedPlan.requirements;
+  if (localSetup) {
+    if (plainColony) delete selectedPlan.requirements;
     delete a.package_availability;
     if (unsupportedColony) selectedPlan.agent_classes[0].tools.read_only = false;
   }
@@ -143,6 +145,7 @@ async function manualExportRecovery(kind, scenario = null) {
     delete validation.portable_team_sha256;
     validation.local_team_unavailable = 'Every member without a build.publish request must declare read_only.';
   } else if (terminal || serviceHold) validation.local_team_terminal = true;
+  if (localFinder || scenario === 'terminal-daily') validation.local_team_finder = 'exa';
   if (scenario === 'valid') validation.local_team_terminal = 'true';
   const finalContent = checkedApplication ? 'exact checked Workshop A package' : 'exact Workshop A native package';
   const noteA = '  Ask about the next workshop step.\nKeep my exact context \u00e5\u{1f9ed}.  ';
@@ -153,7 +156,7 @@ async function manualExportRecovery(kind, scenario = null) {
   const storage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value),
     removeItem: key => values.delete(key), key: index => [...values.keys()][index] ?? null, get length() { return values.size; } };
   const dom = new JSDOM('<div id="root"></div>', { url: 'http://offline.test/', pretendToBeVisual: true });
-  if (plainColony) {
+  if (localSetup) {
     // JSDOM has no modal dialog methods. Chromium covers the native modal.
     dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
     dom.window.HTMLDialogElement.prototype.close = function () { this.open = false; };
@@ -219,7 +222,7 @@ async function manualExportRecovery(kind, scenario = null) {
       else {
         for (const owner of [a, b]) {
           const base = `/api/guide/${owner.id}`;
-          if (url === `${base}/implementation`) result = serviceHold || plainColony ? null : build(owner);
+          if (url === `${base}/implementation`) result = serviceHold || localSetup ? null : build(owner);
           else if (url.startsWith(`${base}/implementation/timeline?`)) result = { build_id: build(owner).build_id, frames: [], next_cursor: null, has_more: false };
           else if (url.startsWith(`${base}/timeline?`)) result = { available: true, frames: [], bindings: [], next_cursor: null, latest_cursor: null, exhausted: true };
           else if (url === `${base}/gcp-deployment`) result = null;
@@ -272,9 +275,9 @@ async function manualExportRecovery(kind, scenario = null) {
     const { createRoot } = require('react-dom/client');
     root = createRoot(document.getElementById('root'));
     await act(async () => { root.render(React.createElement(GuidedSetup, { active: true, bp: null, Icon: () => null,
-      onBlueprint() {}, onSave() {}, config: { local_team_terminal: plainColony, architect: { available: true, status: 'ready' } } })); await settle(); });
+      onBlueprint() {}, onSave() {}, config: { local_team_terminal: localSetup, architect: { available: true, status: 'ready' } } })); await settle(); });
     await act(settle);
-    if (plainColony) {
+    if (localSetup) {
       const button = named('Set up this colony');
       assert.equal(button.disabled, false);
       await click(button);
@@ -293,6 +296,19 @@ async function manualExportRecovery(kind, scenario = null) {
       assert.ok(named('Open on this computer'));
       assert.equal(offers.length, 0);
       assert.equal(downloads.length, 0);
+      if (localFinder) {
+        const review = document.querySelector('dialog');
+        assert.match(review.textContent, /\/find.*Exa for one search/);
+        assert.doesNotMatch(review.textContent, /\/connect N/);
+        assert.equal(review.querySelector('pre').textContent, validation.portable_team);
+        await click(named('Open on this computer'));
+        assert.equal(offers.length, 1);
+        assert.deepEqual(JSON.parse(offers[0].options.body), { version: a.version, sha256: validation.portable_team_sha256 });
+        await act(async () => {
+          offers[0].resolve({ status: 202, json: async () => ({ status: 'sent_to_terminal' }) });
+          await settle();
+        });
+      }
       return;
     }
     if (scenario) {
@@ -330,6 +346,7 @@ async function manualExportRecovery(kind, scenario = null) {
           const open = action('Open on this computer');
           assert.ok(open && !open.disabled && action('Save team JSON'));
           assert.match(preview().textContent, /terminal for review/);
+          assert.doesNotMatch(preview().textContent, /\/find|Exa for one search/);
           const toggle = () => preview().querySelector('.portable-team-daily input[type="checkbox"]');
           const fields = () => preview().querySelector('.portable-daily-fields');
           if (scenario === 'terminal-no-flow') assert.ok(!toggle());
@@ -555,6 +572,7 @@ test('manual checked-application export recovers a held ZIP body without losing 
 for (const [scenario, outcome] of [
   ['terminal-unsupported', 'shows the compiler reason when a local team cannot run'],
   ['terminal-plain', 'offers local setup even without a missing tool or a pending package'],
+  ['terminal-finder', 'displays the validated local finder without forwarding it to the terminal'],
   ['terminal', 'sends one explicit saved version and digest to the terminal, with retry after refusal'],
   ['terminal-daily', 'sends an optional daily workflow start for terminal review without changing the file'],
   ['terminal-no-flow', 'offers no daily start for a team without workflows'],

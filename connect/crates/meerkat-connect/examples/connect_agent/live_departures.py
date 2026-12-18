@@ -23,8 +23,6 @@ TASK = (
     "Copy the time as HH:MM and destination as printed. In Source copy the whole "
     "original departure line verbatim including its leading dash, and in Heading "
     "repeat the exact original board heading including the date and punctuation. "
-    "Look for a public Swiss transport service in the MCP registry. "
-    "Wait for the host to inspect it before choosing its operation. "
     "Use the live board once and keep that snapshot for the workbook."
 )
 

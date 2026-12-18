@@ -5746,14 +5746,14 @@ mod tests {
             let initial = store
                 .append_if_absent(send_frame("resume", ConsoleFrameStatus::Accepted))
                 .await
-                .unwrap()
+                .expect("append accepted send")
                 .frame;
             let id = &initial.id;
             store
                 .transition_send_frame(id, SendTransition::StartDispatch, None)
                 .await
-                .unwrap()
-                .unwrap();
+                .expect("start dispatch")
+                .expect("accepted send can start dispatch");
             let held = store
                 .transition_send_frame(
                     id,
@@ -5761,8 +5761,8 @@ mod tests {
                     Some(("delivery_hold", json!({"reason":"budget"}))),
                 )
                 .await
-                .unwrap()
-                .unwrap();
+                .expect("apply budget hold")
+                .expect("dispatching send can be held");
             let take = SendTransition::checked(
                 held.frame_version,
                 CheckedCommand::Resume {
@@ -5772,8 +5772,8 @@ mod tests {
             let next = store
                 .transition_send_frame(id, take, None)
                 .await
-                .unwrap()
-                .unwrap();
+                .expect("resume dispatch")
+                .expect("current revision can consume the hold");
             assert!(next.payload.get("delivery_hold").is_none());
             assert_eq!(next.status, ConsoleFrameStatus::Dispatching);
             assert_eq!(next.frame_version, held.frame_version + 1);
@@ -5781,7 +5781,7 @@ mod tests {
                 store
                     .transition_send_frame(id, take, None)
                     .await
-                    .unwrap()
+                    .expect("retry resume at the stale revision")
                     .is_none()
             );
         }
@@ -6001,11 +6001,11 @@ mod tests {
             let mut expected = BTreeSet::new();
             for n in 0..40 {
                 let key = format!("send-{n}");
-                let frame = if n < 4 || n > 19 {
+                let frame = if (4..=19).contains(&n) {
+                    sample_frame(&key, "identity:a")
+                } else {
                     expected.insert(key.clone());
                     send_frame(&key, ConsoleFrameStatus::Submitted)
-                } else {
-                    sample_frame(&key, "identity:a")
                 };
                 store.append_if_absent(frame).await.expect("append");
             }

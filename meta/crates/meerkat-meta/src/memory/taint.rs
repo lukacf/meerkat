@@ -1571,7 +1571,7 @@ mod tests {
             let calls = Arc::new(Mutex::new(Vec::new()));
             let sink = calls.clone();
             tracker.set_outbound_taint_declarer(Arc::new(move |_, taint| {
-                sink.lock().unwrap().push(taint)
+                sink.lock().unwrap().push(taint);
             }));
             let old = SessionId::new();
             let mut envelope = EventEnvelope::new("test", 1, None, event);
@@ -1640,7 +1640,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let sink = calls.clone();
         tracker.set_outbound_taint_declarer(Arc::new(move |_, taint| {
-            sink.lock().unwrap().push(taint)
+            sink.lock().unwrap().push(taint);
         }));
         let timeline = Arc::new(crate::memory::events::CollectingEventSink::new());
         tracker.set_event_sink(timeline.clone());

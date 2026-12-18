@@ -13,7 +13,7 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 
-from live_workflow import verified_members
+from live_workflow import reply, verified_members
 
 
 # Operator decisions, independent of the model and search results.
@@ -28,6 +28,11 @@ ARGUMENTS = '{"query":"AzureFunctions"}'
 QUESTION = ("Use the azure_docs tool now to check the latest documentation. Give me "
             "the title and exact https://learn.microsoft.com/ link of the first "
             "article in this result. If the tool fails, say so without guessing.")
+REQUEST = ("For the weekly summary, give me the title and exact link of the first article "
+           "in a live Microsoft Learn documentation search for DurableFunctions. "
+           "Use the current results only. If you lack access, tell me what you need.")
+CONTINUE = "Access is ready. Please finish the original request now."
+SCOPE = "Please find documents.read on azure-docs for weekly-summary (researcher:main)."
 
 
 def team_file(root, provider, model, optional):
@@ -97,10 +102,31 @@ def first_article(item):
     return match.group(1) if match else None
 
 
-def verify_receipt(root, result, team, expected=None):
+def verify_continuity(history, phrase, successes):
+    turns = [(seq, item["content"]) for seq, item in history if item["role"] == "user"]
+    if [content for _, content in turns] != [REQUEST, CONTINUE]:
+        raise AssertionError("Expected the member's original request and just one continuation")
+    start, resume = (seq for seq, _ in turns)
+    # Meta refreshes the system instructions after the reviewed deployment
+    # changes. The member's final reply still belongs to the preceding turn.
+    before = [item for seq, item in history if start < seq < resume and item["role"] != "system"]
+    if not before or before[-1]["role"] != "block_assistant":
+        raise AssertionError("Missing the original member reply")
+    lines = [line for line in reply(before[-1]).splitlines() if line]
+    if lines[-2:] != ["Public search " + phrase, SCOPE]:
+        raise AssertionError("Finder did not receive the saved member suggestion")
+    if len(successes) != 1 or successes[0][2] <= resume:
+        raise AssertionError("Expected a single successful read after the continuation")
+    if history[-1][0] <= successes[0][2] or history[-1][1]["role"] != "block_assistant":
+        raise AssertionError("Missing the resumed member's answer after the read")
+    print("Verified the original request, setup suggestion and resumed read in one member session.", flush=True)
+
+
+def verify_receipt(root, result, team, expected=None, *, phrase=None):
     # Read only after clean shutdown. This private acceptance check observes
     # Core's transcript. Runtime authorization never depends on this query.
     database, = (root / "state").rglob("runtime.sqlite")
+    history = []
     calls = set()
     successes = []
     matched = False
@@ -112,6 +138,8 @@ def verify_receipt(root, result, team, expected=None):
                 "SELECT seq, message_json FROM session_strand_messages "
                 "WHERE session_id = ? AND strand = ? ORDER BY seq", (session, strand)):
             message = json.loads(raw)
+            if phrase:
+                history.append((seq, message))
             if message["role"] == "block_assistant":
                 for block in message["blocks"]:
                     if block["block_type"] == "tool_use":
@@ -131,6 +159,8 @@ def verify_receipt(root, result, team, expected=None):
                     matched = True
     if not matched:
         raise AssertionError("No matching successful tool execution in the member session")
+    if phrase:
+        verify_continuity(history, phrase, successes)
     if expected is not None:
         previous_reads, previous_tokens = expected
         if successes != previous_reads:
@@ -172,9 +202,26 @@ def verify_finder_usage(output, args):
         raise AssertionError("Missing or unexpected Finder usage for this turn")
 
 
+def member_request(send):
+    answer = send(REQUEST, "operator > ")
+    require(r"^Member suggested a public lookup\. Use /connect 1 to review it\. Nothing has been sent\.$", answer)
+    text = json.loads(require(r'^Agent "researcher:main"  (".*")$', answer).group(1))
+    phrase, scope = [line for line in text.splitlines() if line][-2:]
+    term = phrase.removeprefix("Public search ")
+    reviewed_terms = {"microsoft", "learn", "docs", "documentation", "search", "mcp",
+                      "connector", "server", "public", "official", "read", "azure", "for",
+                      "service", "api", "tool", "hosted"}
+    if (scope != SCOPE or term == phrase or not re.fullmatch(r"[a-zA-Z ]{2,256}", term)
+            or "microsoft learn" not in term.lower()
+            or not set(term.lower().split()).issubset(reviewed_terms)):
+        raise AssertionError("Expected public Microsoft Learn terms for the original member scope")
+    print("Member requested public discovery for its missing read.", flush=True)
+    return term
+
+
 def discover_server(send, args, need):
     require("Public need for registry discovery", send("/discover"))
-    consent = send(need)
+    consent = send("suggested" if args.member_request else need)
     model = re.escape(json.dumps(args.model, ensure_ascii=False))
     require("^Send " + re.escape(json.dumps(need)) + " to model " + model + r"\.", consent)
     require("without tools or web search", consent)
@@ -246,12 +293,12 @@ def review_suggestion(send, found, args):
     return send(ARGUMENTS)
 
 
-def explore_server(send, args):
+def explore_server(send, args, phrase):
     need = ("Find the Microsoft Learn documentation search operation. I will provide "
             "the search term later. Cite the official Microsoft Learn MCP server documentation."
             if args.defer else EXPLORE_NEED)
     if args.discover:
-        inspection = discover_server(send, args, need)
+        inspection = discover_server(send, args, phrase or need)
     else:
         require("Public MCP URL or registry", send("/explore"))
         inspection = select_registry_lead(send, explore=True) if args.registry else send(ENDPOINT)
@@ -313,15 +360,20 @@ def exercise(args, root):
     search = [] if args.no_search else ["--exa-search"]
     with host([*command, "--find-reads", args.model, *search], root) as send:
         require("Type open launch-brief", send())
+        phrase = None
         if args.optional:
             require("Team ready", send(review, "operator > "))
             require("/connect 1", send("/reads", "operator > "))
+            if args.member_request:
+                phrase = member_request(send)
             initial = send("/connect 1")
+            if phrase:
+                require("^Untrusted member suggestion   " + re.escape(json.dumps(phrase)) + "$", initial)
         else:
             require("Unique tool name", send(review))
             initial = send("/find")
         require("What should a hosted MCP service read", initial)
-        disclosure = explore_server(send, args) if args.explore else send(NEED)
+        disclosure = explore_server(send, args, phrase) if args.explore else send(NEED)
         if args.no_search:
             require(r"^Web search is off\.", disclosure)
             print("Selection from the live server listing with web search disabled.", flush=True)
@@ -386,12 +438,12 @@ def exercise(args, root):
             require("Type the exact project slug", approval)
             send("launch-brief", "operator > ")
             print("Approved one pinned startup read for researcher:main.", flush=True)
-        result = send(QUESTION, "operator > ")
+        result = send(CONTINUE if args.member_request else QUESTION, "operator > ")
         require(r'^Agent "researcher:main"  ".*https://learn\.microsoft\.com/', result)
         print("Member returned a Microsoft Learn link.", flush=True)
         if args.optional:
             require("Revoked grant", send("/revoke 1", "operator > "))
-    receipts = verify_receipt(root, result, team)
+    receipts = verify_receipt(root, result, team, phrase=phrase)
     with host(command, root) as send:
         send()
         require("Team ready. Entrypoint researcher:main", send(review, "operator > "))
@@ -416,6 +468,9 @@ if __name__ == "__main__":
     source.add_argument("--registry", action="store_true", help="Find Microsoft Learn in the public MCP Registry")
     parser.add_argument("--explore", action="store_true",
                         help="List operations before asking Finder. Works with --registry and excludes --profile.")
+    parser.add_argument("--member-request", action="store_true",
+                        help="Start with a member identifying its missing tool. Implies --discover "
+                             "--optional --draft --defer and defaults to --no-search.")
     parser.add_argument("--discover", action="store_true",
                         help="Ask Finder for registry keywords. Implies --explore --registry and requires "
                              "--list-only or --no-search.")
@@ -431,6 +486,9 @@ if __name__ == "__main__":
     parser.add_argument("--provider", default="anthropic")
     parser.add_argument("--model", required=True)
     args = parser.parse_args()
+    if args.member_request:
+        args.optional = args.discover = args.draft = args.defer = True
+        args.no_search = not args.list_only
     if args.discover:
         if not (args.no_search or args.list_only):
             parser.error("--discover requires --no-search or --list-only")

@@ -357,7 +357,7 @@ impl PortableTeam {
                     .get_mut(row.identity.as_str())
                     .ok_or(HostError::UnresolvedGate)?;
                 instructions.push(format!(
-                    "Optional read of {} on {} for {}. This needs destination setup. If needed, explain why. If the operator supports public lookup, you may propose one search. Put Public search followed by a space and up to 256 bytes of public service terms on its own line. Omit private data, selectors, project names and account details. End a setup suggestion with this exact line.\n{}",
+                    "Optional read of {} on {} for {}. This needs destination setup. If needed, explain why. To help the operator discover a connector for a public service, finish with the following two plain lines. Replace <service> with only the public product name and kind of read (up to 256 bytes). This searches for a connector, not for the requested content. Omit the user's search terms, selectors, project names, account details and private data. If the service is private or unknown, omit the Public search line. Do not add formatting or text after the final line.\nPublic search <service> MCP connector\n{}",
                     row.operation, row.resource, row.purpose, find_line(row)
                 ));
             }

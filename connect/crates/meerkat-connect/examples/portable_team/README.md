@@ -278,6 +278,14 @@ meta/installer/.venv/bin/python -B "$sample/live_public_read.py" /absolute/path/
 Choose one of these discovery paths for a startup read or add `--optional`
 for a running team.
 
+* `--member-request` asks the researcher for the first live Microsoft
+  Learn result before its optional read is set up. It checks the member's
+  suggested service terms against a small public vocabulary and selects
+  `suggested` during `/discover`. The operator supplies the fixed document
+  query separately. After setup and a grant, the researcher receives only
+  a request to continue. The check requires both turns and the successful
+  read in the same Core session, then verifies revocation across restart.
+  Add `--list-only` to check this with an Exa-enabled host.
 * `--discover --no-search` starts with the need and asks Finder for
   public directory keywords. It selects only a reviewed Microsoft Learn
   keyword from the suggestions, checks the registry entry and inspects the

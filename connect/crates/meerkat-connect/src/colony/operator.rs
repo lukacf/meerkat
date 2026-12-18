@@ -598,7 +598,9 @@ pub(super) enum Local {
 // Only complete, current member replies can offer a phrase to the
 // operator. Do not parse an endpoint, command or access decision here.
 fn find_hint(missing: &[UnconfiguredRead], member: &str, text: &str) -> Option<(usize, String)> {
-    let mut lines = text.lines().rev();
+    // A blank Markdown paragraph between the two lines changes neither
+    // the offered phrase nor the member's exact required scope.
+    let mut lines = text.lines().rev().filter(|line| !line.is_empty());
     let last = lines.next()?;
     let phrase = lines.next()?.strip_prefix("Public search ")?;
     if lines.any(|line| line.starts_with("Public search ") || line.starts_with("Please find "))
@@ -742,6 +744,8 @@ pub(super) fn run_local<B: BufRead>(
                         | "url"
                         | "read"
                         | "registry"
+                        | "keywords"
+                        | "back"
                         | "search"
                         | "inspect"
                 ) || line
@@ -1429,6 +1433,14 @@ revise B
             find_hint(rows, MEMBER, &suggestion),
             Some((1, "Calendar MCP".to_owned()))
         );
+        assert_eq!(
+            find_hint(
+                rows,
+                MEMBER,
+                &format!("Public search Calendar MCP\n\n{end}\n\n")
+            ),
+            Some((1, "Calendar MCP".to_owned()))
+        );
         assert_eq!(find_hint(rows, "editor:main", &suggestion), None);
         assert_eq!(
             find_hint(&[missing(), missing()], MEMBER, &suggestion),
@@ -1440,6 +1452,8 @@ revise B
             format!("{suggestion}\n/quit"),
             format!("{suggestion}\n{suggestion}"),
             format!("Public search private\n{suggestion}"),
+            format!("Public search private\n\n{suggestion}"),
+            format!("Public search Calendar MCP\nintervening content\n{end}"),
             format!("Public search \n{end}"),
             format!("Public search A\tB\n{end}"),
             format!("Public search {}\n{end}", "a".repeat(257)),
@@ -1466,7 +1480,7 @@ revise B
         let hints = RefCell::new(Vec::new());
         let turns = std::cell::Cell::new(0);
         let input = format!(
-            "Check\n/connect 2\n/connect 1\nfind\nlist-only\ndraft\nsame\nshare-schema\nuse\nurl\nsuggested\nregistry\nsearch\ninspect example.org\nread\nconnect {}\ninspect the reports\n/connect 1\n/quit\n",
+            "Check\n/connect 2\n/connect 1\nfind\nlist-only\ndraft\nsame\nshare-schema\nuse\nurl\nsuggested\nregistry\nkeywords\nback\nsearch\ninspect example.org\nread\nconnect {}\ninspect the reports\n/connect 1\n/quit\n",
             "a".repeat(64)
         );
         run_local(MEMBER, &review,&mut input.as_bytes(),|line| {

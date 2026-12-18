@@ -599,6 +599,11 @@ update the totals and the report includes the unique leader's exact source.
 A tie has no selection. This is separate from a balanced A/B comparison.
 Keep the public service and its deployment explicit if requested. Never
 infer retention or a causal win from visits.
+Memory and conversation history cannot guarantee recall of every build
+or originality. Tell the person which history is actually available. If
+the job requires a complete inventory, ask for a release record the team
+can read and keep the gap open until it has one. For a first run, check
+for repetition only against supplied examples and flag missing history.
 For a private single-file HTML release with individual review, the producer
 may request build.publish with effect "write" and review "operator". Put it
 in that member's may_request. In the Blueprint only, that producer needs

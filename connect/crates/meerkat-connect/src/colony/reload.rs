@@ -165,7 +165,7 @@ pub(super) fn connect(
     args: &str,
     suggested: Option<&str>,
     input: &mut impl BufRead,
-    mut find: impl FnMut(super::finder::ConfirmedNeed) -> Result<super::finder::Found>,
+    mut find: impl FnMut(super::finder::ConfirmedNeed) -> Result<super::finder::Answer>,
     preview: impl FnOnce(Vec<u8>) -> Result<Preview>,
     cache: impl FnOnce(Vec<u8>) -> Result<PathBuf>,
 ) -> Result<Option<Change>> {

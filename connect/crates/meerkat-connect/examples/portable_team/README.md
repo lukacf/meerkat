@@ -278,6 +278,14 @@ meta/installer/.venv/bin/python -B "$sample/live_public_read.py" /absolute/path/
 Choose one of these discovery paths for a startup read or add `--optional`
 for a running team.
 
+* `--discover --no-search` starts with the need and asks Finder for
+  public directory keywords. It selects only a reviewed Microsoft Learn
+  keyword from the suggestions, checks the registry entry and inspects the
+  server. For a running member, try
+  `--discover --list-only --draft --defer --optional`. This also checks
+  that an Exa-enabled host can do the whole lookup without a web search.
+  Both variants check the provider, model and positive token usage
+  from Core for each Finder step.
 * `--explore` asks Finder to select from a [live tool listing](#choose-a-read-from-the-servers-tool-list)
   using a task that omits the operation name. It checks the selected
   operation, endpoint, definition and proposed query before acceptance.
@@ -349,6 +357,31 @@ This read-only check expects one successful fixed read, a citation to
 the first article, the exact brief in the dependent step and a reviewer
 reply. A peer message attempt fails the check even if the workflow
 completed. The check cannot assess the quality of either answer.
+
+## Find a service from a public need
+
+Start `/find` for a required read during setup or `/connect N` for a
+[running member](#find-a-read-for-a-running-member) with a missing optional
+read. Both require [Finder](#find-a-missing-startup-read).
+
+1. Type `/discover` when asked what a hosted service should read. Describe
+   the need in public terms. For example, “Search Microsoft Learn documentation
+   for AzureFunctions.” If the member proposed a suitable public description,
+   type `suggested` to use it. Check for private details before continuing.
+2. Check the displayed need and model. Type `keywords` to ask that model
+   for up to three registry terms. This first turn costs model tokens and
+   has no tools or web search. It sends nothing to the registry.
+3. Choose a keyword number, then check the exact term and type `search`
+   to send it to the public MCP Registry. Review the publisher and full
+   address independently. Select a listing number and confirm
+   `inspect HOST` to list the server's operations without an account.
+   Type `back` at the listing prompt to select a different source.
+4. The host shows the original need again. Review the endpoint and
+   operation names, then continue from step 2 of
+   [operation selection](#choose-a-read-from-the-servers-tool-list).
+   You do not need to retype the need. Use `list-only` when offered to
+   keep web search off. The keyword turn grants no access. The host
+   still requires a separate read review and the team's usual authorization.
 
 ## Choose a read from the server's tool list
 
@@ -1013,7 +1046,8 @@ apply as at startup. Forge can be closed throughout.
    for example `/connect 1`. Check the member, operation, resource and
    purpose. The latest member reply can supply a proposed public search
    phrase for that one scope. It cannot initiate a search.
-2. Type `/explore` to [select from a live listing](#choose-a-read-from-the-servers-tool-list),
+2. Type `/discover` to [start with the member's need](#find-a-service-from-a-public-need),
+   `/explore` to [select from a live listing](#choose-a-read-from-the-servers-tool-list),
    enter your own public description or type `suggested` to select the
    member's wording. Check it for private details. Confirm `find` or
    `list-only` to send the displayed question to a fresh Finder session. If setup stops and

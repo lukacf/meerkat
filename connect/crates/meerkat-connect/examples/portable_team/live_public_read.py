@@ -164,6 +164,32 @@ def approve_addition(send, approval, query):
     print("Verified separate grant for the reviewed public read.", flush=True)
 
 
+def verify_finder_usage(output, args):
+    model = re.escape(json.dumps(args.model, ensure_ascii=False))
+    usage = re.findall(r"^Finder usage   (.*)$", output, re.M)
+    expected = re.escape(args.provider) + " " + model + r" [1-9][0-9]* output tokens\."
+    if not usage or not all(re.fullmatch(expected, row) for row in usage):
+        raise AssertionError("Missing or unexpected Finder usage for this turn")
+
+
+def discover_server(send, args, need):
+    require("Public need for registry discovery", send("/discover"))
+    consent = send(need)
+    model = re.escape(json.dumps(args.model, ensure_ascii=False))
+    require("^Send " + re.escape(json.dumps(need)) + " to model " + model + r"\.", consent)
+    require("without tools or web search", consent)
+    require("Type keywords", consent)
+    suggestions = send("keywords")
+    verify_finder_usage(suggestions, args)
+    require("Keyword number or press Enter to cancel", suggestions)
+    for keyword in ("microsoft-learn", "microsoft-learn-mcp"):
+        match = re.search(r'^Suggested keyword ([1-9][0-9]*)   "' + keyword + '"$', suggestions, re.M)
+        if match:
+            print("Verified Finder usage and selected a suggested registry keyword.", flush=True)
+            return search_registry(send, keyword, send(match.group(1)))
+    raise AssertionError("Finder did not suggest a reviewed Microsoft Learn keyword")
+
+
 def select_registry_lead(send, *, explore=False):
     query = send("registry")
     require("Public registry keyword", query)
@@ -172,7 +198,11 @@ def select_registry_lead(send, *, explore=False):
     proposed = re.search(r'^Suggested keyword from the unverified provider name   "microsoft-learn"\.', query, re.M)
     review = send("/suggested" if proposed else "microsoft-learn")
     print("Registry keyword from", "Finder provider name" if proposed else "operator", flush=True)
-    require(r'^Send "microsoft-learn" to the public MCP Registry\.$', review)
+    return search_registry(send, "microsoft-learn", review)
+
+
+def search_registry(send, keyword, review):
+    require(r'^Send "' + keyword + r'" to the public MCP Registry\.$', review)
     require("Type search", review)
     # Registry ordering and versions can change. Check the publisher name
     # and exact endpoint before selecting the displayed number.
@@ -216,9 +246,15 @@ def review_suggestion(send, found, args):
     return send(ARGUMENTS)
 
 
-def explore_server(send, registry, defer):
-    require("Public MCP URL or registry", send("/explore"))
-    inspection = select_registry_lead(send, explore=True) if registry else send(ENDPOINT)
+def explore_server(send, args):
+    need = ("Find the Microsoft Learn documentation search operation. I will provide "
+            "the search term later. Cite the official Microsoft Learn MCP server documentation."
+            if args.defer else EXPLORE_NEED)
+    if args.discover:
+        inspection = discover_server(send, args, need)
+    else:
+        require("Public MCP URL or registry", send("/explore"))
+        inspection = select_registry_lead(send, explore=True) if args.registry else send(ENDPOINT)
     require(r'^List public operations at "' + re.escape(ENDPOINT) + r'"\.', inspection)
     require(r"Type inspect learn\.microsoft\.com\b", inspection)
     listing = send("inspect learn.microsoft.com")
@@ -226,11 +262,11 @@ def explore_server(send, registry, defer):
     if (not all(isinstance(name, str) for name in names)
             or OPERATION not in names or len(set(names)) != len(names)):
         raise AssertionError("Expected unique operation names including the reviewed read")
-    require("Public need for this server", listing)
-    need = ("Find the Microsoft Learn documentation search operation. I will provide "
-            "the search term later. Cite the official Microsoft Learn MCP server documentation."
-            if defer else EXPLORE_NEED)
-    disclosure = send(need)
+    if args.discover:
+        disclosure = listing
+    else:
+        require("Public need for this server", listing)
+        disclosure = send(need)
     require(r"Share endpoint and listed names with Finder\.", disclosure)
     return disclosure
 
@@ -254,6 +290,7 @@ def review_exploration(send, found, args, query):
         require("Web search is off", consent)
         require("Type share-schema", consent)
         revised = send("share-schema")
+        verify_finder_usage(revised, args)
         require("^Schema-checked draft for " + re.escape(json.dumps(OPERATION)) + "   "
                 + re.escape(expected) + "$", revised)
         require("Type read to confirm this operation", revised)
@@ -284,7 +321,7 @@ def exercise(args, root):
             require("Unique tool name", send(review))
             initial = send("/find")
         require("What should a hosted MCP service read", initial)
-        disclosure = explore_server(send, args.registry, args.defer) if args.explore else send(NEED)
+        disclosure = explore_server(send, args) if args.explore else send(NEED)
         if args.no_search:
             require(r"^Web search is off\.", disclosure)
             print("Selection from the live server listing with web search disabled.", flush=True)
@@ -320,6 +357,7 @@ def exercise(args, root):
         else:
             require(r'^Citation (?:and operation name appeared together in an unverified Exa result\.'
                     r'|found\. Operation name absent from its Exa excerpts\.)', found)
+        verify_finder_usage(found, args)
         require(rf'^Operation "{OPERATION}"$', found)
         require(r'^Citation "https://(?:learn\.microsoft\.com/[^"]+|github\.com/(?i:microsoftdocs/mcp)(?:/[^"]*)?)"$', found)
         print("Finder suggested the reviewed operation with a Microsoft citation.", flush=True)
@@ -378,6 +416,9 @@ if __name__ == "__main__":
     source.add_argument("--registry", action="store_true", help="Find Microsoft Learn in the public MCP Registry")
     parser.add_argument("--explore", action="store_true",
                         help="List operations before asking Finder. Works with --registry and excludes --profile.")
+    parser.add_argument("--discover", action="store_true",
+                        help="Ask Finder for registry keywords. Implies --explore --registry and requires "
+                             "--list-only or --no-search.")
     parser.add_argument("--draft", action="store_true",
                         help="Ask a fresh model turn to revise the query from the selected live schema.")
     parser.add_argument("--defer", action="store_true",
@@ -390,6 +431,10 @@ if __name__ == "__main__":
     parser.add_argument("--provider", default="anthropic")
     parser.add_argument("--model", required=True)
     args = parser.parse_args()
+    if args.discover:
+        if not (args.no_search or args.list_only):
+            parser.error("--discover requires --no-search or --list-only")
+        args.explore = args.registry = True
     if (args.no_search or args.list_only) and not args.explore:
         parser.error("--no-search and --list-only require --explore")
     if args.defer and not args.draft:

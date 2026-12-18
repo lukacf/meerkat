@@ -155,18 +155,38 @@ pub(super) fn explore(input: &mut impl BufRead) -> Result<PublicInventory> {
         } else {
             source
         };
-        confirm_listing(input, &url)?;
-        match drive(PublicInventory::discover(Id::new("public-read")?, url))? {
-            Ok(listing) => {
-                eprintln!(
-                    "Untrusted operation names   {}",
-                    serde_json::to_string(listing.operations())?
-                );
-                return Ok(listing);
-            }
-            Err(error) => eprintln!(
+        if let Some(listing) = list_operations(input, url)? {
+            return Ok(listing);
+        }
+    }
+}
+
+pub(super) fn discover(input: &mut impl BufRead, terms: &[String]) -> Result<PublicInventory> {
+    if let Some(url) = registry::discover(input, terms)?
+        && let Some(listing) = list_operations(input, url)?
+    {
+        return Ok(listing);
+    }
+    // A miss or "back" leaves the operator in the ordinary source picker.
+    // A cancellation at any prompt propagates without consuming further input.
+    explore(input)
+}
+
+fn list_operations(input: &mut impl BufRead, url: String) -> Result<Option<PublicInventory>> {
+    confirm_listing(input, &url)?;
+    match drive(PublicInventory::discover(Id::new("public-read")?, url))? {
+        Ok(listing) => {
+            eprintln!(
+                "Untrusted operation names   {}",
+                serde_json::to_string(listing.operations())?
+            );
+            Ok(Some(listing))
+        }
+        Err(error) => {
+            eprintln!(
                 "Listing stopped. {error}. Choose an endpoint again or press Enter to cancel."
-            ),
+            );
+            Ok(None)
         }
     }
 }

@@ -46,6 +46,9 @@ and keep the same conversation. On Unix, a member can suggest a public
 lookup for one of its missing reads. With `open --find-reads MODEL`, use
 [`/connect N`](crates/meerkat-connect/examples/portable_team/README.md#find-a-read-for-a-running-member)
 to review the question, find a hosted service and configure the read.
+If you have only a description of the need, use
+[`/discover`](crates/meerkat-connect/examples/portable_team/README.md#find-a-service-from-a-public-need)
+to have Finder suggest registry keywords before you choose a server.
 The host restores approved routes on restart without calling the finder.
 For manual setup, `/prepare-read`
 guides you through setup and `/add-read` accepts an already reviewed file.

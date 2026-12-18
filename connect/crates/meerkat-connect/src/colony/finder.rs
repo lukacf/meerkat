@@ -66,7 +66,22 @@ impl ConfirmedNeed {
     }
 }
 
+pub(super) enum Answer {
+    Keywords(Vec<String>),
+    Read(Box<Found>),
+}
+
+impl Answer {
+    fn into_read(self) -> Result<Found> {
+        match self {
+            Self::Read(found) => Ok(*found),
+            Self::Keywords(_) => Err("Expected a read suggestion".into()),
+        }
+    }
+}
+
 enum Task {
+    Keywords,
     Select {
         inventory: Option<Box<PublicInventory>>,
         approved_search: Search,
@@ -83,11 +98,20 @@ fn approve_search(settings: &Settings, listed: bool, answer: &str) -> Result<Sea
 }
 
 impl Finder<'_> {
-    pub(super) async fn query(&self, request: ConfirmedNeed) -> Result<Found> {
+    pub(super) async fn query(&self, request: ConfirmedNeed) -> Result<Answer> {
         if &request.settings != self.settings {
             return Err("Finder settings changed. Confirm the request again.".into());
         }
         let (inventory, approved_search) = match request.task {
+            Task::Keywords => {
+                let terms = Box::pin(agent::keywords(
+                    self.config,
+                    &self.settings.model,
+                    &request.need,
+                ))
+                .await?;
+                return Ok(Answer::Keywords(terms));
+            }
             Task::Select {
                 inventory,
                 approved_search,
@@ -112,7 +136,7 @@ impl Finder<'_> {
                     );
                 }
                 found.lead.public_arguments = args;
-                return Ok(*found);
+                return Ok(Answer::Read(found));
             }
         };
         let effective = Settings {
@@ -131,7 +155,7 @@ impl Finder<'_> {
         } else {
             None
         };
-        Ok(Found { lead, inspection })
+        Ok(Answer::Read(Box::new(Found { lead, inspection })))
     }
 
     pub(super) fn find(&self, input: &mut impl BufRead) -> Result<Option<Found>> {
@@ -172,8 +196,13 @@ pub(super) fn confirm(
     eprintln!(
         "Type /explore to choose from the operations of a public MCP server before asking Finder."
     );
+    eprintln!("Type /discover to have Finder suggest public registry keywords from the need.");
     let mut need = ask(input, "What should a hosted MCP service read")?;
-    let inventory = if need == "/explore" {
+    let discover = need == "/discover";
+    let inventory = if discover {
+        need = ask(input, "Public need for registry discovery")?;
+        None
+    } else if need == "/explore" {
         let listing = super::draft::explore(input)?;
         need = ask(input, "Public need for this server")?;
         Some(Box::new(listing))
@@ -191,6 +220,32 @@ pub(super) fn confirm(
         "Send {need:?} to model {:?}. This can incur provider charges.",
         settings.model
     );
+    if discover {
+        eprintln!(
+            "Finder will suggest up to three keywords without tools or web search. No directory query until you approve a keyword."
+        );
+        if ask(
+            input,
+            "Type keywords to request suggestions or press Enter to cancel",
+        )? != "keywords"
+        {
+            return Err("Keyword suggestions cancelled".into());
+        }
+        return Ok(ConfirmedNeed {
+            need,
+            settings: settings.clone(),
+            task: Task::Keywords,
+        });
+    }
+    confirm_selection(input, settings, need, inventory)
+}
+
+fn confirm_selection(
+    input: &mut impl BufRead,
+    settings: &Settings,
+    need: String,
+    inventory: Option<Box<PublicInventory>>,
+) -> Result<ConfirmedNeed> {
     if inventory.is_some() {
         eprintln!(
             "Share endpoint and listed names with Finder. This selection sends no schemas, descriptions or account data."
@@ -231,9 +286,22 @@ pub(super) fn review(
     input: &mut impl BufRead,
     settings: &Settings,
     original: String,
-    found: Found,
-    run: impl FnOnce(ConfirmedNeed) -> Result<Found>,
+    answer: Answer,
+    mut run: impl FnMut(ConfirmedNeed) -> Result<Answer>,
 ) -> Result<Found> {
+    let found = match answer {
+        Answer::Read(found) => *found,
+        Answer::Keywords(terms) => {
+            let inventory = super::draft::discover(input, &terms)?;
+            eprintln!(
+                "Send {original:?} to model {:?} for operation selection. Model charges apply.",
+                settings.model
+            );
+            let request =
+                confirm_selection(input, settings, original.clone(), Some(Box::new(inventory)))?;
+            run(request)?.into_read()?
+        }
+    };
     let Some(inspection) = &found.inspection else {
         return Ok(found);
     };
@@ -266,7 +334,8 @@ pub(super) fn review(
                 need,
                 settings: settings.clone(),
                 task: Task::Arguments(Box::new(found)),
-            })?;
+            })?
+            .into_read()?;
             eprintln!(
                 "Schema-checked draft for {:?}   {}",
                 revised.lead.operation,
@@ -335,6 +404,40 @@ mod tests {
         for bad in ["", "-a", "a b", "a\nb", "a\u{202e}", &"a".repeat(257)] {
             assert!(model_id(bad).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn keyword_request_does_not_consent_to_search_or_follow_a_changed_route() {
+        let settings = Settings {
+            model: "provider/model".into(),
+            search: Search::Exa,
+        };
+        for row in [
+            "/discover\nsuggested\nkeywords\n",
+            "/discover\ncalendar\nfind\n",
+            "/discover\ncalendar\nsearch\n",
+            "/discover\ncalendar\nkeywords",
+            "/discover\ncalendar\n\n",
+            &format!("/discover\n{}\nkeywords\n", "x".repeat(257)),
+        ] {
+            assert!(confirm(&settings, None, &mut row.as_bytes()).is_err());
+        }
+        let mut input = "/discover\nsuggested\nkeywords\nnext\n".as_bytes();
+        let request = confirm(&settings, Some("public calendar"), &mut input).unwrap();
+        assert_eq!(input, b"next\n");
+        assert!(matches!(request.task, Task::Keywords));
+        assert_eq!(request.description(), "public calendar");
+        let changed = Settings {
+            model: "different".into(),
+            ..settings
+        };
+        let finder = Finder {
+            settings: &changed,
+            config: &Config::default(),
+        };
+        assert!(
+            matches!(finder.query(request).await, Err(e) if e.to_string().contains("settings changed"))
+        );
     }
 
     #[test]

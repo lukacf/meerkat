@@ -34,6 +34,10 @@ fn confirm(input: &mut impl BufRead, provider: Option<&str>) -> Result<String> {
     } else {
         term
     };
+    confirm_term(input, term)
+}
+
+fn confirm_term(input: &mut impl BufRead, term: String) -> Result<String> {
     if !valid_keyword(&term) {
         return Err(
             "Enter a short public keyword without spaces, slashes or query parameters".into(),
@@ -84,8 +88,27 @@ fn choose(input: &mut impl BufRead, leads: &[Listing]) -> Result<Option<String>>
 
 pub(super) fn lookup(input: &mut impl BufRead, provider: Option<&str>) -> Result<Option<String>> {
     let keyword = confirm(input, provider)?;
+    search(input, &keyword)
+}
+
+fn keyword(input: &mut impl BufRead, terms: &[String]) -> Result<String> {
+    eprintln!("Unverified suggestions. Check for private details before sending a keyword.");
+    for (index, term) in terms.iter().enumerate() {
+        eprintln!("Suggested keyword {}   {term:?}", index + 1);
+    }
+    let number = ask(input, "Keyword number or press Enter to cancel")?;
+    let term = select(terms, &number)?;
+    confirm_term(input, term.to_owned())
+}
+
+pub(super) fn discover(input: &mut impl BufRead, terms: &[String]) -> Result<Option<String>> {
+    let keyword = keyword(input, terms)?;
+    search(input, &keyword)
+}
+
+fn search(input: &mut impl BufRead, keyword: &str) -> Result<Option<String>> {
     let registry = Registry::default();
-    match drive(registry.lookup(&keyword))? {
+    match drive(registry.lookup(keyword))? {
         Ok(listings) => choose(input, &listings),
         Err(reason) => {
             eprintln!("Directory lookup stopped. {reason}.");
@@ -130,6 +153,27 @@ mod tests {
         ] {
             assert!(confirm(&mut row.as_bytes(), None).is_err());
         }
+    }
+
+    #[test]
+    fn suggested_keyword_needs_both_a_displayed_number_and_search_confirmation() {
+        let terms = ["docs".to_owned(), "reference".to_owned()];
+        for row in [
+            "0\nsearch\n",
+            "3\nsearch\n",
+            "docs\nsearch\n",
+            "2\n",
+            "2\nsearch",
+            "2\nkeywords\n",
+            "1\ninspect docs\n",
+            "1\n\n",
+        ] {
+            assert!(keyword(&mut row.as_bytes(), &terms).is_err());
+        }
+        let mut responses = "2\nsearch\nnext\n".as_bytes();
+        assert_eq!(keyword(&mut responses, &terms).unwrap(), "reference");
+        assert_eq!(responses, b"next\n");
+        assert!(keyword(&mut "1\nsearch\n".as_bytes(), &["private/path".into()]).is_err());
     }
 
     #[test]

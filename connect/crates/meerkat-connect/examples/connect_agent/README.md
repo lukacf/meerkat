@@ -146,6 +146,10 @@ work, channel names and credentials out of these sessions.
   It sends the model's search terms and research instructions. The model
   receives selected, untrusted excerpts from up to five results per search.
   Connect never follows an Exa citation.
+* `--publisher-example slack` with `--exa-search` also fetches one
+  [pinned Slack example](#check-the-operation-name-against-a-publisher-example)
+  from `raw.githubusercontent.com` at startup, even before the first task.
+  Leave it off to avoid that request.
 * `--registry-search` enables [directory lookups](#discover-a-hosted-server)
   on a catalog miss. Accepting a Slack setup closes both the Registry
   and Exa for future searches in the session.
@@ -170,6 +174,41 @@ for the cited source from one seen elsewhere. Later searches leave
 that record unchanged. A match only establishes that text appeared in an
 excerpt. Check the live service schema and read scope independently.
 Neither search nor a proposal installs software or grants access.
+
+### Check the operation name against a publisher example
+
+[Slack's overview](https://docs.slack.dev/ai/slack-mcp-server/) describes
+channel history. A search excerpt can omit the tool name.
+[Slack's channel summary example](https://github.com/slackapi/slack-skills-plugin/blob/ba9805e6b53251962d43f265184abd57c9752f21/commands/summarize-channel.md#L8)
+uses `slack_read_channel`.
+
+With `--publisher-example slack`, the host checks the example against a
+reviewed SHA-256 digest and the literal operation name. It refuses to
+start on failure. The URL is fixed in Connect. No query, registration or
+conversation goes to GitHub. Connect discards the fetched document. If
+Exa returns the overview, the agent gets a separate reference with the
+name, source and digest. A matching proposal records the same evidence
+beside the search observation in `/list`. Searches after submission
+cannot change the record. Check the live tool schema, permissions and
+account independently. A matching example grants no access.
+
+Use this live check to start with a plain report request. It requires
+both the overview from search and the exact pinned reference in the
+same suggestion, followed by its Slack review action. It uses a
+fictional app, declines the write and stops before Slack sign-in.
+
+```sh
+sample=connect/crates/meerkat-connect/examples/connect_agent
+python3 -B "$sample/live_discovery.py" /absolute/path/to/meerkat-connect \
+  --config "$MODEL_CONFIG" --model "$MODEL" --workbook --register-during-review \
+  --publisher-example
+```
+
+Embedded hosts can check their own reviewed Markdown bytes using
+`PublisherExample::checked` and pass the result to
+`Exa::with_publisher_example`. Supply the reviewed overview URL, raw
+operation, example source and digest from host configuration. Never
+take these values from a suggestion or a search result.
 
 ### Ask for a Slack report
 

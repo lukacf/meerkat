@@ -3,6 +3,7 @@
 //! citation, imports a package, selects a provider or creates a grant.
 
 pub mod exa;
+pub mod publisher;
 #[cfg(any(feature = "remote-mcpb", feature = "colony-host"))]
 pub mod registry;
 

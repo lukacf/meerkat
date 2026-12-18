@@ -79,6 +79,10 @@ pub(crate) struct Options {
     /// Model-selected queries leave this machine. Use only with public tasks.
     #[arg(long, conflicts_with = "web_search")]
     exa_search: bool,
+    /// Fetch a pinned public example at startup to corroborate a tool name.
+    /// Slack contacts raw.githubusercontent.com independently of search.
+    #[arg(long, requires = "exa_search", value_parser = ["slack"])]
+    publisher_example: Option<String>,
     /// Allow eight public keyword queries to the MCP Registry. Public tasks only.
     #[arg(long)]
     registry_search: bool,
@@ -147,11 +151,19 @@ impl<'a> Session<'a> {
     async fn start(options: &'a Options, root: &'a Path) -> Result<Self> {
         let config = config(&options.config)?;
         let grants = Grants::open(root, &config).await?;
-        let search = options.exa_search.then(|| {
-            Arc::new(exa::Exa::with_receipt(|count| {
+        let search = if options.exa_search {
+            let mut executor = exa::Exa::with_receipt(|count| {
                 eprintln!("Public search returned {count} unverified Exa results.")
-            }))
-        });
+            });
+            if options.publisher_example.as_deref() == Some("slack") {
+                use meerkat_connect::provisioning::slack::{OPERATION, publisher_example};
+                executor = executor.with_publisher_example(publisher_example().await?);
+                eprintln!("Checked publisher example for {OPERATION} against its review digest.");
+            }
+            Some(Arc::new(executor))
+        } else {
+            None
+        };
         let registry = options.registry_search.then(|| {
             Arc::new(Registry::with_receipt(|| {
                 eprintln!("Registry search started.")

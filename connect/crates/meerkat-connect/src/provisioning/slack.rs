@@ -1,5 +1,7 @@
 //! An account-backed Slack channel read for embedding hosts. Core owns
 //! the OAuth client, sign-in and grant. The host owns all operator choices.
+mod example;
+pub use example::publisher_example;
 mod identity;
 use super::{
     ContentDigest, Id,

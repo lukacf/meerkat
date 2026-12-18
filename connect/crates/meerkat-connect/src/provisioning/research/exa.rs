@@ -1,6 +1,7 @@
 //! An explicit host choice. No account, model credentials, arbitrary
 //! server selection or additional MCP tools. The default authorized executor
 //! refuses delegated inference rather than silently dropping authorization.
+use super::publisher::PublisherExample;
 use crate::provisioning::lead::citation;
 use async_trait::async_trait;
 use meerkat_core::{
@@ -23,6 +24,7 @@ const LIMIT: usize = 8;
 
 #[derive(Default)]
 pub struct Exa {
+    example: Option<PublisherExample>,
     attempts: AtomicUsize,
     receipt: Option<fn(usize)>,
     excerpts: Mutex<Vec<WebSearchEvidence>>,
@@ -35,6 +37,13 @@ impl Exa {
             receipt: Some(receipt),
             ..Self::default()
         }
+    }
+
+    /// Show this independent host receipt alongside matching overview
+    /// citations. Neither the model nor the search can supply the example.
+    pub fn with_publisher_example(mut self, example: PublisherExample) -> Self {
+        self.example = Some(example);
+        self
     }
 
     /// End public discovery between turns. Existing citations remain available
@@ -51,6 +60,7 @@ impl Exa {
             .map_err(|_| "Search evidence unavailable")?;
         let mut seen = false;
         let mut other = None;
+        let mut together = false;
         for result in excerpts.iter() {
             let Some(url) = result.url.as_deref() else {
                 continue;
@@ -67,20 +77,32 @@ impl Exa {
                 })
             {
                 if url == source {
-                    return Ok("Citation and operation name appeared together in an unverified Exa result.".into());
+                    together = true;
+                    break;
                 }
                 other.get_or_insert(url);
             }
         }
-        let mut message = String::from(if seen {
+        let mut message = String::from(if together {
+            "Citation and operation name appeared together in an unverified Exa result."
+        } else if seen {
             "Citation found. Operation name absent from its Exa excerpts."
         } else {
             "Citation absent from this session's Exa results."
         });
-        if let Some(url) = other {
+        if let Some(url) = other.filter(|_| !together) {
             message.push_str(&format!(
                 " Name seen elsewhere in an unverified result from {url:?}"
             ));
+        }
+        if seen
+            && let Some(receipt) = self
+                .example
+                .as_ref()
+                .and_then(|e| e.receipt(source, operation))
+        {
+            message.push('\n');
+            message.push_str(&receipt);
         }
         Ok(message)
     }
@@ -189,7 +211,7 @@ impl WebSearchExecutor for Exa {
         .await;
         connection.close().await.map_err(|_| failed())?;
         let text = result.map_err(|_| failed())?.map_err(|_| failed())?;
-        let evidence = sources(&text);
+        let mut evidence = sources(&text);
         if evidence.is_empty() {
             return Err(failed());
         }
@@ -199,6 +221,10 @@ impl WebSearchExecutor for Exa {
             .extend_from_slice(&evidence);
         if let Some(receipt) = self.receipt {
             receipt(evidence.len());
+        }
+        // Keep this out of the Exa excerpt history and result count.
+        if let Some(example) = self.example.as_ref().and_then(|e| e.evidence(&evidence)) {
+            evidence.push(example);
         }
         Ok(WebSearchResult {
             query: request.query,
@@ -257,6 +283,42 @@ mod tests {
         assert!(check("https://a.org/").contains("https://b.org/"));
         assert!(check("https://b.org/").contains("appeared together"));
         assert!(check("https://c.org/").contains("Citation absent"));
+    }
+
+    #[test]
+    fn separate_example_requires_retrieved_citation_and_exact_operation() {
+        let url = "https://example.org/overview/";
+        let bytes = b"Public example: `channel_read`";
+        let example = PublisherExample::checked(
+            url,
+            "channel_read",
+            "https://example.org/example.md",
+            crate::provisioning::ContentDigest::of_bytes(bytes),
+            bytes,
+        )
+        .unwrap();
+        let unrelated = sources("Title: Other\nURL: https://other.org/\nchannel_read");
+        assert!(example.evidence(&unrelated).is_none());
+        let primary = sources("Title: Primary\nURL: https://example.org/overview/\nRead history");
+        let supplied = example.evidence(&primary).unwrap();
+        assert_eq!(
+            supplied.url.as_deref(),
+            Some("https://example.org/example.md")
+        );
+        assert!(!supplied.summary.unwrap().contains("Public example:"));
+        let search = Exa::default().with_publisher_example(example);
+        let receipt = |url, op| search.observation(url, op).unwrap();
+        assert!(!receipt(url, "channel_read").contains("Publisher example"));
+        search.excerpts.lock().unwrap().extend(primary);
+        assert!(!receipt(url, "read").contains("Publisher example"));
+        assert!(!receipt("https://other.org/", "channel_read").contains("Publisher example"));
+        let observation = receipt(url, "channel_read");
+        assert!(observation.starts_with("Citation found. Operation name absent"));
+        assert!(observation.contains(
+            "\nPublisher example   channel_read   https://example.org/example.md   SHA-256 "
+        ));
+        search.finish();
+        assert_eq!(observation, receipt(url, "channel_read"));
     }
 
     #[tokio::test]

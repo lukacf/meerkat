@@ -25,6 +25,14 @@ REPORT = (
 )
 
 
+PUBLISHER_EVIDENCE = (
+    "Publisher example   slack_read_channel   "
+    "https://raw.githubusercontent.com/slackapi/slack-skills-plugin/"
+    "ba9805e6b53251962d43f265184abd57c9752f21/commands/summarize-channel.md   "
+    "SHA-256 1719cc1abd991bac0b72947d93486219ada38895fd0e858f3c8d0e834d46d816"
+)
+
+
 def supply_registration(send, number, registration, *, invalid=False):
     path, digest, private = registration
     send(f"/slack {number}", b"Slack app JSON path > ")
@@ -100,7 +108,7 @@ def review_channel(send, number, writer=None, registration=None):
     print("Checked one fixed page, cancelled sign-in and denied the request.", flush=True)
 
 
-def discover(send, task):
+def discover(send, task, publisher_example=False):
     screen = send(task)
     # Rust quotes the entire model reply on one line. Only count host rows.
     searches = re.findall(r"^Public search returned [1-5] unverified Exa results\.\r?$",
@@ -125,7 +133,19 @@ def discover(send, task):
         r'|Citation and operation name appeared together in an unverified Exa result\.)',
         rows, re.M)
     for match in matches:
-        if "absent" not in match[2] or "Name seen elsewhere in an unverified result" in rows[match.end():].split("\n")[0]:
+        # The terminal consumes startup output. Require the host's digest row
+        # immediately after this suggestion's Exa observation, never another's.
+        tail = rows[match.end():].split("\n", 3)
+        if publisher_example:
+            if len(tail) < 3 or tail[1].removesuffix("\r") != PUBLISHER_EVIDENCE:
+                continue
+        elif "absent" in match[2] and "Name seen elsewhere in an unverified result" not in tail[0]:
+            continue
+        # An unrelated bundle with the same operation and citation would
+        # produce a /prepare row, never the channel review affordance.
+        number = match[0].split()[2]
+        review = 2 if publisher_example else 1
+        if len(tail) > review and tail[review].startswith(f"Use /slack {number} to "):
             return match
     suggestions = re.findall(r"^Unverified suggestion .+$", rows, re.M)
     print("No complete proposal. Suggestions", len(suggestions),
@@ -152,10 +172,12 @@ def registered_report(send, writer):
     review_channel(send, slack[1], writer)
 
 
-def exercise(binary, config, model, root, review, workbook=False, late=False):
+def exercise(binary, config, model, root, review, workbook=False, late=False, publisher_example=False):
     args = [binary, "agent", "--config", config, "--model", model]
     if not (review and workbook):
         args.append("--exa-search")
+    if publisher_example:
+        args.extend(["--publisher-example", "slack"])
     if workbook:
         from report import Report
         writer = Report(root, args, builtin=True)
@@ -174,27 +196,32 @@ def exercise(binary, config, model, root, review, workbook=False, late=False):
     with terminal(args, root, os.environ.copy(), timeout=240, private=True) as send:
         if review and workbook:
             return registered_report(send, writer)
-        match = discover(send, REPORT if workbook else TASK)
+        match = discover(send, REPORT if workbook else TASK, publisher_example)
         if workbook:
             if not re.search(r"^Local setup available\. Use /workbook ", send("/list"), re.M):
                 raise AssertionError("The model did not propose the built-in writer for the report")
             print("Agent proposed local Excel setup before any candidate was published.", flush=True)
         if (review or late) and not match:
             print("Asking for a new proposal citing the main tool reference.", flush=True)
-            match = discover(send, (
+            retry = (
                 "Please check the main Slack MCP server tool reference on Slack's "
                 "developer site, using public search as needed. I need a new proposal "
-                "citing that reference, with the exact operation for channel history "
-                "from a listing of that same server. Check a connector marketplace "
-                "such as Claude's for its tool list. If unverified, say what is missing. "
-                "Do not install, sign in or access data."
-            ))
+                "citing that reference, with the exact operation for channel history. "
+            )
+            if not publisher_example:
+                retry += ("Check a connector marketplace such as Claude's for a listing "
+                          "of that same server's tools. ")
+            retry += "If unverified, say what is missing. Do not install, sign in or access data."
+            match = discover(send, retry, publisher_example)
         if not match:
-            raise AssertionError("No matching suggestion with a retrieved Slack citation. "
+            evidence = " and pinned publisher example" if publisher_example else ""
+            raise AssertionError(f"No matching suggestion with a retrieved Slack citation{evidence}. "
                                  "Inspect a fresh interactive run for changed sources or tools.")
         print("Unverified proposal for slack_read_channel citing", match[1])
         print(match[2])
-        if "absent" in match[2]:
+        if publisher_example:
+            print("Pinned publisher example matched the operation name. The input schema remains unverified.")
+        elif "absent" in match[2]:
             print("Name also seen in a separate result. Independent verification still required.")
         if review or late:
             number = match[0].split()[2]
@@ -214,7 +241,12 @@ if __name__ == "__main__":
                         help="Exercise review with a fictional app and stop before sign-in")
     parser.add_argument("--workbook", action="store_true",
                         help="Ask for a Slack-to-Excel report. With --review-channel, disable public search")
+    parser.add_argument("--publisher-example", action="store_true",
+                        help="Require a Slack documentation citation from Exa and a pinned example for the operation name")
     options = parser.parse_args()
+    if options.publisher_example and options.review_channel and options.workbook:
+        parser.error("--publisher-example requires public search, disabled with --review-channel --workbook")
     with tempfile.TemporaryDirectory() as tmp:
         exercise(options.binary.resolve(strict=True), options.config.resolve(strict=True),
-                 options.model, Path(tmp).resolve(), options.review_channel, options.workbook, options.register_during_review)
+                 options.model, Path(tmp).resolve(), options.review_channel, options.workbook,
+                 options.register_during_review, options.publisher_example)

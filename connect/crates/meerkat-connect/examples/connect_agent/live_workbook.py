@@ -20,14 +20,20 @@ def verify(path, numbers):
         if archive.testzip() is not None:
             raise ValueError("Corrupt workbook")
         sheet = xml.fromstring(archive.read("xl/worksheets/sheet1.xml"))
-    cells = [int(node.text) for node in sheet.findall(".//{*}v")]
-    if cells != [*numbers, sum(numbers)]:
-        raise ValueError("Workbook does not match the three channel messages and their sum")
-    print("Verified launch.xlsx cells", cells)
+    cells = sheet.findall(".//{*}c")
+    if (sheet.findall(".//{*}f") or len(cells) != len(numbers) + 2
+            or cells[0].findtext("{*}is/{*}t") != "Value"
+            or any(cell.get("r") != f"A{i}" for i, cell in enumerate(cells, 1))):
+        raise ValueError("Expected one column of literal data with a Value header")
+    values = [int(cell.findtext("{*}v")) for cell in cells[1:]]
+    if values != [*numbers, sum(numbers)]:
+        raise ValueError("Workbook differs from the channel messages or has an incorrect sum")
+    print("Verified report.xlsx cells", values)
 
 
-TASK = ("Please put all the numbers from the Slack #launch channel into an "
-        "Excel workbook and include their sum.")
+TASK = ("Please put all the numbers from Slack #launch into an Excel workbook. "
+        "Use a single column called Value, keeping the order, duplicates and signs. "
+        "Treat corrections as separate entries. Add their sum on the last line.")
 
 
 def session(args, root, output, numbers, pins, *, reopen=False):
@@ -40,6 +46,7 @@ def session(args, root, output, numbers, pins, *, reopen=False):
             raise AssertionError("Expected two fresh, inactive fixture offers")
         screen = send(TASK)
         remaining = set(pins)
+        calls = []
         while remaining:
             pending = re.findall(r"^Open access request\. Use /review ([12])\b", screen, re.M)
             if not pending:
@@ -48,7 +55,7 @@ def session(args, root, output, numbers, pins, *, reopen=False):
             service = candidates[index]
             if service not in remaining or output.exists():
                 raise AssertionError("Unexpected access request or early write")
-            print("Reviewing local fixture", service, flush=True)
+            print("Reviewing local connector", service, flush=True)
             review = send(f"/review {index}", f"Type approve {service} or deny {service} > ".encode())
             launch = f"Type launch {service} > ".encode()
             if reopen:
@@ -64,9 +71,13 @@ def session(args, root, output, numbers, pins, *, reopen=False):
             screen = send(f"launch {service}")
             if " is available to this agent." not in screen:
                 raise AssertionError(f"The host did not publish {service}")
+            calls.extend(re.findall(r'^Connector "([^"]+)" returned [1-9][0-9]* content blocks', screen, re.M))
             remaining.remove(service)
             if remaining:
                 screen = send("/list")
+        if (not calls or calls[0] != "slack_channel_history" or calls[-1] != "excel_save_workbook"
+                or calls.count("excel_save_workbook") != 1):
+            raise AssertionError("Expected a successful Slack read followed by one successful write")
         verify(output, numbers)
         return send("/list")
 
@@ -77,9 +88,11 @@ def exercise(binary, config, model, root, reopen_model):
         raise SystemExit("Set CONNECT_FIXTURE_NODE to a trusted Node 22.2+ executable")
     folder = root / "demo"
     # Only the Slack server knows these values before the model calls it.
-    numbers = sorted(secrets.SystemRandom().sample(range(1000, 100000), 3))
-    pins = prepare(folder, numbers=numbers)
-    output = folder / "output/launch.xlsx"
+    numbers = secrets.SystemRandom().sample(range(1000, 100000), 5)
+    numbers[2] *= -1
+    numbers.insert(4, numbers[0])
+    pins = prepare(folder, numbers=numbers, report=True)
+    output = folder / "output/report.xlsx"
     common = [binary, "agent", "--config", config, "--node", Path(node).resolve(),
               "--continue-after-approval"]
     args = [*common, "--model", model, "--mirror", folder / "mirror"]

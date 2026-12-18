@@ -8,14 +8,23 @@ import sys
 GENERATOR = Path(__file__).resolve().parents[2] / "tests/provisioning/fixtures/generate.py"
 
 
-def prepare(root, *, numbers=()):
+def prepare(root, *, numbers=(), report=False):
     root = root.resolve()
-    root.mkdir(mode=0o700)
-    subprocess.run([sys.executable, "-I", "-B", GENERATOR, root, *map(str, numbers)], check=True, timeout=20)
     mirror = root / "mirror"
-    mirror.mkdir(mode=0o700)
     pins = {}
+    inputs = [sys.executable, "-I", "-B", GENERATOR, root]
+    if report:
+        builder = Path(__file__).resolve().parents[1] / "workbook/package.py"
+        subprocess.run([sys.executable, "-I", "-B", builder, root], check=True, timeout=20)
+        inputs.append("--history")
+    else:
+        root.mkdir(mode=0o700)
+        mirror.mkdir(mode=0o700)
+    subprocess.run([*inputs, *map(str, numbers)], check=True, timeout=20)
     for service in ("slack", "excel"):
+        if report and service == "excel":
+            pins[service] = hashlib.sha256((root / "excel.json").read_bytes()).hexdigest()
+            continue
         base = root / service
         package = json.loads((base / "package.json").read_bytes())
         activation = json.loads((base / "activation.json").read_bytes())
@@ -29,7 +38,8 @@ def prepare(root, *, numbers=()):
         recipe = dict(publisher="fixture", name=service, version="1.0.0",
                       description=f"{service.title()} fixture. " + package["description"],
                       license="fixture-only", source=f"https://example.org/{service}/releases",
-                      archive_url=f"https://example.org/{service}/releases/{service}.mcpb",
+                      archive_url=((mirror / f"{digest}.mcpb").as_uri() if report else
+                                   f"https://example.org/{service}/releases/{service}.mcpb"),
                       archive_digest=digest, entrypoint="server.mjs",
                       arguments=source["entrypoint"]["arguments"],
                       configuration=json.loads((base / "configuration.json").read_bytes()),

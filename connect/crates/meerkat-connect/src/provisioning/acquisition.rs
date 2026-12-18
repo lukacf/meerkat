@@ -37,6 +37,8 @@ pub enum AcquisitionError {
     Proposal,
     #[error(transparent)]
     Recipe(#[from] RecipeError),
+    #[error("local archive requires an operator-supplied file for staging")]
+    LocalArchive,
     #[error(transparent)]
     Download(#[from] DownloadError),
     #[error(transparent)]
@@ -190,6 +192,9 @@ impl ReviewedBundle {
         node: &Path,
         fetch: impl AsyncFnOnce(&str, &ContentDigest) -> Result<File, DownloadError>,
     ) -> Result<Installation, AcquisitionError> {
+        if self.recipe.requires_mirror() {
+            return Err(AcquisitionError::LocalArchive);
+        }
         let archive = fetch(&self.recipe.archive_url, &self.recipe.archive_digest).await?;
         let (root, node) = (root.to_owned(), node.to_owned());
         tokio::task::spawn_blocking(move || self.stage(archive, &root, &node))
@@ -388,6 +393,21 @@ mod tests {
             duration_ms: 60000,
         };
         Selection { proposal, recipe }
+    }
+
+    #[tokio::test]
+    async fn local_provenance_never_drives_a_fetch() {
+        let pin = ContentDigest::of_bytes(b"local");
+        let recipe = selection(format!("file:///mirror/{pin}.mcpb"), pin).recipe;
+        let bytes = serde_json::to_vec(&recipe).unwrap();
+        let bundle = ReviewedBundle::from_recipe(&bytes, &ContentDigest::of_bytes(&bytes)).unwrap();
+        let path = Path::new("/unused");
+        let result = bundle
+            .install_with(path, path, async |_, _| {
+                panic!("a local recipe must never reach the downloader")
+            })
+            .await;
+        assert!(matches!(result, Err(AcquisitionError::LocalArchive)));
     }
 
     #[test]

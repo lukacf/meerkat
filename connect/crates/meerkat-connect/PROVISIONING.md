@@ -12,7 +12,9 @@ with an empty MCP router. Bring reviewed recipes for on-demand installation
 or [review a release](examples/connect_agent/README.md#prepare-a-suggested-release)
 from the agent's research without writing a recipe. The host uses
 Core's model factory, native decisions, grant checks and live router.
-The two-fixture walkthrough requires no external service accounts.
+The [local Excel writer](examples/workbook/README.md) accepts a table from
+any approved source. It can also be offered to an existing conversation
+with `/offer`. The Slack simulation requires no external service account.
 
 Use the [live workbook check](examples/connect_agent/README.md#check-a-real-model)
 to verify the agent can discover both tools and produce the expected cells
@@ -89,6 +91,19 @@ a Rust `Proposal` by setting `bundle: None`. The wire field is optional.
   under the normal session catalog. Keep the file for later `stage` or use
   `install` for a separate verified download. Access still goes through
   Core. A changed schema at attachment stops the host before another turn.
+
+## Offer a local build
+
+For software built and reviewed locally, supply `ReviewedBundle::from_recipe`
+with an independently pinned host recipe. Keep a public HTTPS `source`
+citation. Set `archive_url` to the canonical local file URL of the built
+archive, with a filename equal to its SHA-256 followed by `.mcpb`. The URL
+records provenance only. Connect never opens the recipe path as an archive
+or uses it as a download target. The host supplies an open archive to
+`stage`, or selects a directory with `--mirror` in the terminal. Toolkit
+verifies the bytes against the reviewed digest. Existing installations can
+reopen from a verified receipt after removal of the original archive.
+Public bundle proposals continue to require HTTPS.
 
 ## Embed it
 
@@ -172,8 +187,8 @@ digest, the installation root and the trusted Node path. A fresh session
 still needs its own grant. The [terminal host](examples/connect_agent/README.md#keep-installed-tools-for-another-session)
 also handles entry locking, library selection and incomplete shutdown.
 Exercise it with two real model sessions on the configured provider.
-Both models can be the same. The operator harness approves only the local
-fixtures it prepared for this exercise.
+Both models can be the same. The operator harness approves only the Slack
+simulation and local writer it built for this exercise.
 
 ```sh
 python3 -B connect/crates/meerkat-connect/examples/connect_agent/live_workbook.py \

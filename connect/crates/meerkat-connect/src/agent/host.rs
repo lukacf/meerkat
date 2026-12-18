@@ -151,10 +151,11 @@ impl<'a> Session<'a> {
         ));
         let mut candidates = Vec::new();
         for pair in options.recipe.chunks_exact(2) {
-            candidates.push(Candidate::local(
-                Software::preapproved(Path::new(&pair[0]), &pair[1])?,
+            candidates.push(Candidate::reviewed_recipe(
+                Path::new(&pair[0]),
                 pair[1].clone(),
-            ));
+                options,
+            )?);
         }
         let uid = std::os::unix::fs::MetadataExt::uid(&root.metadata()?);
         let mut selected = options
@@ -298,6 +299,22 @@ impl<'a> Session<'a> {
                 );
             }
         }
+        Ok(())
+    }
+
+    // A host may already have an independently reviewed local solution to
+    // the missing capability. It need not come from a public suggestion.
+    async fn offer_recipe(&mut self, terminal: &Terminal) -> Result<()> {
+        let file = terminal.ask("Reviewed recipe path").await?;
+        let pin = terminal.ask("Approved recipe SHA-256").await?;
+        let candidate = Candidate::reviewed_recipe(Path::new(&file), pin, self.options)?;
+        let next = offers(&self.candidates, Some(&candidate))?;
+        candidate.describe()?;
+        terminal
+            .confirm(&format!("offer {}", candidate.offer().server))
+            .await?;
+        self.publish(candidate, next)?;
+        eprintln!("Offer published. No software installed or access granted.");
         Ok(())
     }
 
@@ -511,6 +528,11 @@ impl<'a> Session<'a> {
                         Err(err) => eprintln!("Preparation stopped. {:?}", err.to_string()),
                     }
                 }
+                (Some("/offer"), _, _) if line.trim() == "/offer" => {
+                    if let Err(err) = self.offer_recipe(terminal).await {
+                        eprintln!("Offer stopped. {:?}", err.to_string());
+                    }
+                }
                 (Some("/install"), Some(index), None) => {
                     if let Err(err) = self.install(index, terminal).await {
                         eprintln!("Installation stopped. {:?}", err.to_string());
@@ -540,7 +562,7 @@ impl<'a> Session<'a> {
                     self.save_library();
                 }
                 (Some(word), _, _) if word.starts_with('/') => eprintln!(
-                    "Type a task. /list shows suggestions and candidates. /slack N reviews one channel read with a registered Slack app. /public N inspects an account-free service for a suggested read. /http N prepares a read with sign-in. /account N checks an HTTP candidate. /logout N signs out and ends this session. /prepare N drafts a selection from a bundle lead. /install N stages a reviewed suggestion. /review opens the first matching request. /review N selects a specific candidate. /quit ends the session."
+                    "Type a task. /list shows suggestions and candidates. /offer adds an independently reviewed recipe. /slack N reviews one channel read with a registered Slack app. /public N inspects an account-free service for a suggested read. /http N prepares a read with sign-in. /account N checks an HTTP candidate. /logout N signs out and ends this session. /prepare N drafts a selection from a bundle lead. /install N stages a reviewed suggestion. /review opens the first matching request. /review N selects a specific candidate. /quit ends the session."
                 ),
                 (None, _, _) => continue,
                 _ => self.turn(line, terminal).await?,

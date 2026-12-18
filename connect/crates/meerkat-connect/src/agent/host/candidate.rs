@@ -9,6 +9,15 @@ pub(super) enum Candidate {
 }
 
 impl Candidate {
+    pub(super) fn reviewed_recipe(path: &Path, pin: String, options: &Options) -> Result<Self> {
+        if options.node.is_none() {
+            return Err("Start with --node to use local packages".into());
+        }
+        let software = Software::preapproved(path, &pin)?;
+        software.validate_source(options.mirror.as_deref())?;
+        Ok(Self::local(software, pin))
+    }
+
     pub(super) fn local(software: Software, pin: String) -> Self {
         Self::Local(Box::new(Local {
             software,
@@ -55,21 +64,25 @@ impl Candidate {
         match self {
             Self::Local(local) => {
                 eprintln!("This grant covers all arguments of the local operation.");
-                if local.retained.is_some() {
-                    let bundle = local.software.reviewed_bundle();
-                    let r = bundle.recipe();
-                    eprintln!(
-                        "Retained {} / {} version {:?} from {:?}\nArchive SHA-256 {}\nNode entry point {:?}\nArguments {:?}\nPublic settings {:?}",
-                        r.publisher,
-                        r.name,
-                        r.version,
-                        r.source,
-                        r.archive_digest,
-                        r.entrypoint,
-                        r.arguments,
-                        r.configuration
-                    );
-                }
+                let bundle = local.software.reviewed_bundle();
+                let r = bundle.recipe();
+                let kind = if local.retained.is_some() {
+                    "Retained"
+                } else {
+                    "Selected"
+                };
+                eprintln!(
+                    "{kind} {} / {} version {:?} from {:?}\nArchive {:?}\nArchive SHA-256 {}\nNode entry point {:?}\nArguments {:?}\nPublic settings {:?}",
+                    r.publisher,
+                    r.name,
+                    r.version,
+                    r.source,
+                    r.archive_url,
+                    r.archive_digest,
+                    r.entrypoint,
+                    r.arguments,
+                    r.configuration
+                );
             }
             Self::Http(route) => {
                 let scope = route.request();
@@ -118,6 +131,7 @@ impl Local {
             .node
             .as_deref()
             .ok_or("Start with --node to use local packages")?;
+        self.software.validate_source(options.mirror.as_deref())?;
         let offer = &self.software.offer;
         let mirror = options
             .mirror

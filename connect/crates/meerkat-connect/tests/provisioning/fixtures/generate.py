@@ -39,7 +39,10 @@ def generate(root, service, operation, description, argument, schema, effect, co
     script = b"const tool = " + encode(tool) + b";\n"
     if messages is not None:
         script += b"const messages = " + encode(messages) + b";\n"
-    script += (HERE / f"{service}.mjs").read_bytes() + (HERE / "stdio.mjs").read_bytes()
+    shared = HERE.parents[2] / "examples/workbook"
+    if service == "excel":
+        script += (shared / "xlsx.mjs").read_bytes()
+    script += (HERE / f"{service}.mjs").read_bytes() + (shared / "stdio.mjs").read_bytes()
     manifest = {
         "manifest_version": "0.3",
         "name": service,
@@ -98,14 +101,23 @@ def generate(root, service, operation, description, argument, schema, effect, co
         (destination / f"{name}.json").write_bytes(encode(value))
 
 
-def main(root, numbers):
-    if len(numbers) != 3 or any(abs(n) > 1_000_000 for n in numbers):
-        raise ValueError("Expected three valid fixture numbers")
+def main(root, numbers, *, history_only=False):
+    if len(numbers) != (6 if history_only else 3) or any(abs(n) > 1_000_000 for n in numbers):
+        raise ValueError("Unexpected fixture numbers")
     if not root.is_absolute() or not root.is_dir() or root.is_symlink():
         raise ValueError("Expected an absolute test directory")
     root = root.resolve()
     if root.stat().st_uid != os.getuid() or root.stat().st_mode & 0o077:
         raise ValueError("Expected a private test directory")
+    if history_only:
+        a, b, c, d, e, f = numbers
+        generate(
+            root, "slack", "channel_history", "Read the Slack messages in #launch in order.",
+            "channel", {"type": "string", "enum": ["#launch"]}, "read", {},
+            messages=[f"Morning: {a} and {b}.", "No further updates yet.",
+                      f"Correction: {c}", f"Afternoon: {d}, {e}", f"Final count: {f}."],
+        )
+        return
     output = root / "output"
     output.mkdir(mode=0o700)
     generate(
@@ -122,4 +134,6 @@ def main(root, numbers):
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), [int(n) for n in sys.argv[2:]] or [12, 18, 24])
+    history = sys.argv[2:3] == ["--history"]
+    args = sys.argv[3:] if history else sys.argv[2:]
+    main(Path(sys.argv[1]), [int(n) for n in args] or [12, 18, 24], history_only=history)

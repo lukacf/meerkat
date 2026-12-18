@@ -29,7 +29,8 @@ pub struct Recipe {
     pub license: String,
     /// Canonical public HTTPS evidence URL without query or fragment.
     pub source: String,
-    /// Independently selected canonical HTTPS download, without query or fragment.
+    /// Canonical HTTPS download or provenance of a local digest-named
+    /// archive. A file URL never authorizes opening a filesystem path.
     pub archive_url: String,
     /// SHA-256 of the raw archive.
     pub archive_digest: ContentDigest,
@@ -122,9 +123,7 @@ impl Recipe {
             .filter(|_| super::lead::citation(&self.source))
             .ok_or(RecipeError::Invalid("expected a public HTTPS citation"))?
             .fetch;
-        let archive = super::download::archive_url(&self.archive_url)
-            .map_err(|_| RecipeError::Invalid("expected an exact public HTTPS archive URL"))?
-            .fetch;
+        let archive = self.archive_location()?;
         let strategy = Id::new("node-mcpb")?;
         let service = Id::new("service")?;
         let package = IntegrationPackage {
@@ -223,6 +222,38 @@ impl Recipe {
             configuration,
             offer,
         })
+    }
+
+    /// Local provenance is inert. Only the operator can supply the actual
+    /// mirror or file handle for staging. The receipt can outlive the mirror.
+    pub fn requires_mirror(&self) -> bool {
+        self.archive_url.starts_with("file:")
+    }
+
+    fn archive_location(&self) -> Result<Url, RecipeError> {
+        if !self.requires_mirror() {
+            return super::download::archive_url(&self.archive_url)
+                .map(|target| target.fetch)
+                .map_err(|_| RecipeError::Invalid("expected an exact public HTTPS archive URL"));
+        }
+        let invalid = || RecipeError::Invalid("expected a canonical local SHA256.mcpb file URL");
+        let location = Url::parse(&self.archive_url).map_err(|_| invalid())?;
+        let path = location
+            .to_file_path()
+            .map_err(|_| RecipeError::Invalid("invalid local archive path"))?;
+        if location.host().is_some()
+            || location.path().starts_with("//")
+            || path.file_name().and_then(|name| name.to_str())
+                != Some(&format!("{}.mcpb", self.archive_digest))
+            || path
+                .to_str()
+                .is_none_or(|name| name.chars().any(char::is_control))
+            || Url::from_file_path(&path).ok().as_ref().map(Url::as_str)
+                != Some(self.archive_url.as_str())
+        {
+            return Err(invalid());
+        }
+        Ok(location)
     }
 
     fn validate_inputs(&self) -> Result<(), RecipeError> {
@@ -451,6 +482,40 @@ mod tests {
         review.documents().unwrap();
         review.archive_url = review.source.clone();
         assert!(review.documents().is_err());
+    }
+
+    #[test]
+    fn local_provenance_is_exact_and_bound_to_the_approved_archive() {
+        let mut item = recipe();
+        let name = format!("{}.mcpb", item.archive_digest);
+        let local = format!("file:///home/example/mirror/{name}");
+        item.archive_url = local.clone();
+        let docs = item.documents().unwrap();
+        assert!(item.requires_mirror());
+        let package: IntegrationPackage = serde_json::from_slice(&docs.package).unwrap();
+        assert_eq!(package.provenance.source.as_str(), local);
+        assert!(
+            !serde_json::to_string(&docs.offer)
+                .unwrap()
+                .contains("/home/example")
+        );
+        for url in [
+            format!("{local}#fragment"),
+            format!("{local}?other"),
+            format!("file://elsewhere/{name}"),
+            format!("file://localhost/{name}"),
+            format!("file:////other/{name}"),
+            format!("file:///a/../{name}"),
+            format!("file:///a%2Fb/{name}"),
+            format!("file:///%00/{name}"),
+            "file:///tmp/other.mcpb".into(),
+        ] {
+            item.archive_url = url;
+            assert!(item.documents().is_err(), "{}", item.archive_url);
+        }
+        item.archive_url = local;
+        item.archive_digest = ContentDigest::of_bytes(b"replacement");
+        assert!(item.documents().is_err());
     }
 
     #[test]

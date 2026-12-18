@@ -1,0 +1,85 @@
+# Write a local Excel workbook on demand
+
+An agent can request a writer when the conversation calls for an Excel
+file. This package builds a self-contained Node MCP server. It takes a
+table of literal values and writes `output/report.xlsx` in a directory
+chosen by the host. It needs no network service or Microsoft account.
+
+## Prepare the local package
+
+Use Linux or macOS, Python 3, a trusted Node 22.2+ executable and the
+[standalone Connect agent](../connect_agent/README.md). Review
+[the operation](tool.json), [write policy](save.mjs), [XLSX encoder](xlsx.mjs),
+[server](stdio.mjs) and [packager](package.py) before approving software
+that will run as your OS user. Choose a new directory in a trusted location.
+These commands run from the workspace root.
+
+```sh
+writer=connect/crates/meerkat-connect/examples/workbook
+work="$HOME/meerkat-report"
+python3 -I -B "$writer/package.py" "$work"
+```
+
+The builder prints the archive path and recipe digest. Check `excel.json`,
+including the destination, archive digest, write effect, operation and
+ten-minute grant duration. Verify the archive against your reviewed build.
+The archive is reproducible across directories. The recipe includes local
+paths and changes when the destination changes. Use the SHA-256 of the
+reviewed recipe as `EXCEL_PIN`.
+
+## Use the writer
+
+Set `MODEL_CONFIG` and `MODEL` for your normal tool-capable model. Set
+`NODE` to the absolute path to the trusted Node executable. Inputs and
+results can reach the model provider and incur charges.
+
+```sh
+meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL" \
+  --node "$NODE" --mirror "$work/mirror" --continue-after-approval \
+  --recipe "$work/excel.json" "$EXCEL_PIN"
+```
+
+Try “Create an Excel workbook with a row for each region. North shipped
+42 units, South shipped 37, and Central shipped 81. Add a total for units.”
+
+Use `/list`, then `/review N` for the writer's candidate number. Check
+the software and grant, then use `approve excel`, `install excel` and
+`launch excel` at the respective prompts. The continuation asks the same
+agent to finish the task. Open `$work/output/report.xlsx` and verify the
+three rows and total of 160. The file survives `/quit`.
+
+To offer the writer later, omit the `--recipe` pair but keep `--node`
+and `--mirror`. During the conversation type `/offer`, enter the absolute
+recipe path and its reviewed digest, check the settings and confirm
+`offer excel`. The next turn can discover the writer. Offering alone
+does not run the package or grant access.
+
+## What the write covers
+
+- The grant covers every valid table. It does not require approval of each
+  row. Use this only when the agent may choose the workbook contents.
+- Each call creates one sheet called Report, with 1–26 unique nonempty
+  headers, 1–1,000 rows and an optional totals row. Every row must match
+  the header width. Serialized tool arguments are limited to 512 KiB.
+  Model and transport limits can be smaller.
+- Strings stay literal, including formula-like text. Use text for IDs
+  with leading zeros. Numbers must fit 15 significant digits and six
+  fractional places. Totals use decimal arithmetic on received numbers
+  and require every cell in the selected columns to be numeric. Booleans
+  and nulls are supported in other columns.
+- The operator controls the output directory. The agent cannot choose
+  paths. The writer publishes a completed private file without replacing
+  an existing entry. To write another report, move the old file first
+  or build a new recipe in a different directory. Inspect the output if
+  a write is interrupted before retrying.
+
+## Verify
+
+The [live provider exercises](../connect_agent/README.md#verify-a-workbook)
+check the writer with a simulated Slack channel or live Microsoft Learn.
+To test the packaged server locally with an independent spreadsheet
+reader, run the following with `uv`. Only this check needs openpyxl.
+
+```sh
+uv run --no-project --with openpyxl python -B "$writer/check_workbook.py" -v
+```

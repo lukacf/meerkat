@@ -30,9 +30,12 @@ def require(pattern, output):
     return match
 
 
-def exercise(binary, config, model, root, edit, after_inspection):
+def exercise(binary, config, model, root, edit, after_inspection, workbook=False):
     args = [binary, "agent", "--config", config, "--model", model, "--exa-search",
             "--continue-after-approval"]
+    if workbook:
+        from report import Report
+        writer = Report(root, args)
     with terminal(args, root, os.environ.copy(), timeout=240, private=True) as send:
         if re.search(r"^(Candidate |Unverified suggestion )", send("/list"), re.M):
             raise AssertionError("Expected a fresh empty catalog")
@@ -114,7 +117,11 @@ def exercise(binary, config, model, root, edit, after_inspection):
         require(r'^Connector "learn_microsoft_docs_search" returned [1-9][0-9]* content blocks\.', result)
         require(r'^Agent reply +".*https://learn\.microsoft\.com/', result)
         print("Core recorded the read and the model returned a Microsoft Learn link.")
-    print("Session closed. No account or software installation.")
+        if workbook:
+            reply = require(r'^Agent reply +".*https://learn\.microsoft\.com/.*', result)
+            writer.exercise(send, reply[0])
+    print("Session closed after local workbook creation." if workbook else
+          "Session closed. No account or software installation.")
 
 
 if __name__ == "__main__":
@@ -125,7 +132,9 @@ if __name__ == "__main__":
     parser.add_argument("--edit", action="store_true", help="Replace the draft with operator-specified scope labels")
     parser.add_argument("--after-inspection", action="store_true",
                         help="Ask initially for a citation only, then request a draft with the inspected schema")
+    parser.add_argument("--workbook", action="store_true",
+                        help="Also install the reviewed in-tree workbook writer and verify its XLSX")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         exercise(args.binary.resolve(strict=True), args.config.resolve(strict=True),
-                 args.model, Path(tmp).resolve(), args.edit, args.after_inspection)
+                 args.model, Path(tmp).resolve(), args.edit, args.after_inspection, args.workbook)

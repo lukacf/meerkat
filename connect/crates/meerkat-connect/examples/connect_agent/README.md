@@ -28,14 +28,16 @@ Verify the route and record the provider and model with each result.
 | Discover, review and use a public connector | [Microsoft Learn](#use-an-actual-public-service) | Live Exa search and a real documentation read |
 | Find a connector without granting access | [Slack discovery](#start-with-an-empty-catalog) | Live Exa search of public sources only |
 | Request one channel read and deny it | [Slack review](#review-a-slack-channel) | Live research, fictional registration, no login |
+| Add a local writer after a hosted read | [Live service to XLSX](#use-an-actual-public-service) | Microsoft Learn and a local Excel writer |
 | Acquire tools and verify their output | [Workbook](#verify-a-workbook) | Local Slack simulation and XLSX writer |
 | Cancel sign-in and deny access | [Account review](#add-a-hosted-read-during-the-conversation) | Fictional service, no OAuth exchange |
 
 ### Verify a workbook
 
-This check requires Node 22.2+. Review the [fixture sources](../../tests/provisioning/fixtures)
-first. The test operator automatically approves only the two local
-packages it builds from those sources.
+This check requires Node 22.2+. Review the [Slack simulation](../../tests/provisioning/fixtures)
+and [local Excel writer](../workbook/README.md) first. The test operator
+automatically approves only the two local packages it builds from these
+sources. The same writer can produce reports from your own data.
 
 ```sh
 sample=connect/crates/meerkat-connect/examples/connect_agent
@@ -43,10 +45,11 @@ python3 -B "$sample/live_workbook.py" /absolute/path/to/meerkat-connect \
   --config "$MODEL_CONFIG" --model "$MODEL"
 ```
 
-The test generates three fresh numbers for the simulated Slack channel.
-It gives the model the task without the values, connector IDs or tool
-instructions. It then checks the cells and total in the actual XLSX
-and removes the temporary directory.
+The simulated Slack messages contain six numbers including a duplicate
+and a negative correction. The model receives the task without the values,
+connector IDs or tool instructions. The exercise checks that Core recorded
+a successful read and write, verifies the order, signs, duplicate and total
+in the actual XLSX and removes the temporary directory.
 
 This checks acquisition from reviewed recipes. The model can ask for
 both at once or acquire one at a time. No external Slack account,
@@ -211,6 +214,23 @@ the latest page repeatedly. It cannot page back or follow threads.
 Do not use a single page as evidence of a complete channel export.
 
 ### Use an actual public service
+
+To verify a report from a real service on the same agent, run the command
+below after reviewing both the [public read](live_public_read.py) and the
+[local writer](../workbook/README.md). Add Node 22.2+ to the prerequisites.
+The exercise starts with no candidates. It asks the agent to discover and
+use Microsoft Learn as described below. The operator then uses `/offer` to
+add a reviewed local writer between turns. A mismatched digest and cancelled
+offer must leave the catalog unchanged. The exercise approves installation
+and launch for that writer alone. It checks the resulting workbook against
+the previous answer's URL and four newly generated daily view counts.
+The counts are test inputs, independent of the documentation service.
+
+```sh
+sample=connect/crates/meerkat-connect/examples/connect_agent
+python3 -B "$sample/live_public_read.py" /absolute/path/to/meerkat-connect \
+  --config "$MODEL_CONFIG" --model "$MODEL" --workbook
+```
 
 The [live Microsoft Learn exercise](live_public_read.py) asks a model to
 find a documentation connector, request it and summarize an article about
@@ -389,6 +409,16 @@ the current session without writing a recipe file.
    as in the workbook exercise. The operator checks the archive digest
    again at installation. The original proposal supplies no access.
    Use `--continue-after-approval` to resume the task after the last launch.
+
+### Offer a reviewed package between turns
+
+If you have an independently reviewed recipe for a missing tool, use
+`/offer` in an agent started with `--node`. Supply the recipe path,
+its independent SHA-256 and the named confirmation. This adds an inactive
+candidate without tying it to a specific model suggestion. The next model
+turn can discover it and ask for access. Installation and launch still
+require their own decisions. For a local build supply `--mirror DIR`
+at startup. See [the writer walkthrough](../workbook/README.md).
 
 ### When the release evidence is incomplete
 

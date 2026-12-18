@@ -1,5 +1,5 @@
 
-// The fixture generator supplies one tool definition and one invoke function.
+// The packager supplies one tool definition and one invoke function.
 import { createInterface } from "node:readline";
 
 function reply(id, payload) {
@@ -39,7 +39,7 @@ for await (const line of createInterface({ input: process.stdin })) {
         value = invoke(args);
       }
     } catch {
-      reply(id, { result: { isError: true, content: [{ type: "text", text: "Workbook creation failed" }] } });
+      reply(id, { result: { isError: true, content: [{ type: "text", text: "Operation failed before completion could be confirmed" }] } });
       continue;
     }
     if (value) {

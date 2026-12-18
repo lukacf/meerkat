@@ -51,6 +51,7 @@ enum SoftwareError {
 impl From<AcquisitionError> for SoftwareError {
     fn from(error: AcquisitionError) -> Self {
         match error {
+            AcquisitionError::LocalArchive => Self::Mirror,
             AcquisitionError::Proposal => Self::Proposal,
             AcquisitionError::Pin => Self::Pin,
             AcquisitionError::Document | AcquisitionError::Recipe(_) => Self::Recipe,
@@ -106,6 +107,13 @@ impl Software {
             })
             .map_err(|_| SoftwareError::Read)?;
         Ok((bytes, expected))
+    }
+
+    pub(super) fn validate_source(&self, mirror: Option<&Path>) -> super::Result<()> {
+        if self.bundle.recipe().requires_mirror() && mirror.is_none() {
+            return Err("Use --mirror DIR to supply the reviewed local archive".into());
+        }
+        Ok(())
     }
 
     pub(super) fn reviewed_bundle(&self) -> ReviewedBundle {
@@ -202,6 +210,20 @@ mod tests {
             duration_ms: 60_000,
         };
         (recipe, proposal)
+    }
+
+    #[test]
+    fn local_recipe_requires_a_separately_selected_mirror() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut recipe, _) = inputs();
+        recipe.archive_url = format!("file:///elsewhere/{}.mcpb", recipe.archive_digest);
+        let bytes = canonical_json(&recipe).unwrap();
+        let path = dir.path().join("local.json");
+        fs::write(&path, &bytes).unwrap();
+        let software =
+            Software::preapproved(&path, ContentDigest::of_bytes(&bytes).as_str()).unwrap();
+        assert!(software.validate_source(None).is_err());
+        software.validate_source(Some(dir.path())).unwrap();
     }
 
     #[tokio::test]

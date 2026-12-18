@@ -1,0 +1,84 @@
+{
+  "schema_version": 2,
+  "project": {
+    "slug": "launch-desk",
+    "name": "Launch desk",
+    "description": "Research the latest launch discussion and check it against the release calendar."
+  },
+  "agent_classes": [
+    {
+      "id": "research",
+      "name": "Researcher",
+      "description": "Collect launch updates.",
+      "instructions": "Read the launch discussion. Prepare a short handoff for the editor covering the latest decision and open questions.",
+      "tools": {
+        "read_only": true
+      }
+    },
+    {
+      "id": "editor",
+      "name": "Editor",
+      "description": "Check dates and draft the announcement.",
+      "instructions": "Read the release calendar. Check the handoff against it and draft a short announcement. Flag conflicting dates.",
+      "tools": {
+        "read_only": true
+      }
+    }
+  ],
+  "topology": {
+    "entrypoint": "research:main",
+    "mode": "manual",
+    "edges": [
+      {
+        "a": "research:main",
+        "b": "editor:main"
+      }
+    ]
+  },
+  "requirements": {
+    "research:main": {
+      "needs": [
+        {
+          "role": "service_connector",
+          "operation": "messages.history",
+          "effect": "read",
+          "resource": "launch-channel",
+          "purpose": "collect-updates"
+        }
+      ]
+    },
+    "editor:main": {
+      "needs": [
+        {
+          "role": "service_connector",
+          "operation": "documents.read",
+          "effect": "read",
+          "resource": "release-calendar",
+          "purpose": "check-dates"
+        }
+      ]
+    }
+  },
+  "flows": [
+    {
+      "id": "briefing",
+      "name": "Launch briefing",
+      "description": "Check launch updates against the release calendar.",
+      "steps": [
+        {
+          "id": "research",
+          "agent": "research:main",
+          "prompt": "Read the latest launch-channel updates. Summarize the launch date and open questions for the editor."
+        },
+        {
+          "id": "edit",
+          "agent": "editor:main",
+          "depends_on": [
+            "research"
+          ],
+          "prompt": "Read the release-calendar and check the dates against the research handoff. Draft a short launch briefing and flag conflicting dates and open questions."
+        }
+      ]
+    }
+  ]
+}

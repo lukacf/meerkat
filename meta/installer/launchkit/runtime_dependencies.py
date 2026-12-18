@@ -230,9 +230,9 @@ def verify_runtime(destination, expected_version, *, runtime_target=None, sdk_py
     Neither branch runs a native binary or admits an installed source claim.
     """
     if runtime_target is not None:
-        from .runtime_selection import MetaToolkitRuntimeTarget
-        if type(runtime_target) is MetaToolkitRuntimeTarget:
-            return _verify_meta_toolkit_runtime(destination, expected_version, runtime_target,
+        from .runtime_selection import PRODUCT_TARGET_TYPES
+        if type(runtime_target) in PRODUCT_TARGET_TYPES:
+            return _verify_product_runtime(destination, expected_version, runtime_target,
                 sdk_python=sdk_python, site_packages=site_packages, source_custody=source_custody,
                 report_progress=report_progress, retained=retained, observation=observation)
         if source_custody is not None:
@@ -286,7 +286,10 @@ def _product_installed_observation(artifacts, native_root, site, facts, source_p
     unrelated dependency packages and environment files are outside this fence.
     """
     directories, nodes, distributions = {}, {}, {}
-    roots = [native_root / ".bin" / artifacts.prefix]
+    from .runtime_candidates import MetaRuntimeArtifacts
+    # Ordinary Meta keeps its executable under the launcher's artifact root.
+    # Its observation is part of the external input recheck below.
+    roots = [] if type(artifacts) is MetaRuntimeArtifacts else [native_root / ".bin" / artifacts.prefix]
     for fact in facts:
         package = fact.distribution.replace("-", "_")
         roots.extend((site / package, site / f"{package}-{fact.version}.dist-info"))
@@ -321,18 +324,18 @@ def _require_product_installed_observation(observed, artifacts, native_root, sit
         raise RuntimeDependencyError("The selected installed source, native prefix or SDK changed during verification.")
 
 
-def _verify_meta_toolkit_runtime(destination, expected_version, target, *, sdk_python=None, site_packages=None,
+def _verify_product_runtime(destination, expected_version, target, *, sdk_python=None, site_packages=None,
                                 previous_source=None, native_root=None, sdk_root=None, source_custody=None,
                                 report_progress=None, retained=None, observation=None):
-    """Read exact SDK and full prefix bytes; native startup keeps its authority.
+    """Check installed SDK bytes and the selected external gateway or full prefix.
 
     ``retained`` (a Start without a carrier) replaces only the archive inflate.
     ``observation`` receives the verified artifacts for a later inventory mint.
     """
     from dataclasses import asdict
     from .runtime_candidates import prefix_inventory_sha256
-    from .runtime_selection import (candidate_selection, selected_runtime_artifacts,
-        selected_runtime_marker, selected_runtime_platform)
+    from .runtime_selection import (MetaRuntimeTarget, _json_paths, candidate_selection,
+        selected_runtime_artifacts, selected_runtime_marker, selected_runtime_platform)
     from .sdk_wheel_integrity import WheelIntegrityFacts
     from .templates import install_candidate as adapter
     artifacts = selected_runtime_artifacts(target, source_custody=source_custody, destination=destination,
@@ -359,11 +362,22 @@ def _verify_meta_toolkit_runtime(destination, expected_version, target, *, sdk_p
             or deployed.get("runtimeCandidate") != selected_runtime_marker(target)):
         raise RuntimeDependencyError("The installed native product differs from the admitted source selection.")
     native_root, sdk_root = Path(native_root or destination), Path(sdk_root or destination)
-    facts = tuple(WheelIntegrityFacts(**asdict(item)) for item in (target.meta, target.toolkit))
+    ordinary = type(target) is MetaRuntimeTarget
+    expectations = (target.meta,) if ordinary else (target.meta, target.toolkit)
+    facts = tuple(WheelIntegrityFacts(**asdict(item)) for item in expectations)
     python, site, _ = adapter._sdk_location(sdk_root, sdk_python or sdk_root / ".venv/bin/python", site_packages)
     observed = _product_installed_observation(artifacts, native_root, site, facts, source_paths)
     if any(observed[1][path] != identity for path, identity in source_observation.items()):
         raise RuntimeDependencyError("The original installed product selection changed during verification.")
+    if ordinary:
+        actual, = adapter.compare_installed_meta_wheel(*facts, deployment_root=sdk_root,
+            site_packages=site, sdk_python=python)
+        selected_runtime_artifacts(target, verified_artifacts=artifacts)
+        _require_product_installed_observation(observed, artifacts, native_root, site, facts, source_paths)
+        return {"source": "meta-product", "version": expected_version,
+            "platform": selected_runtime_platform(target), "catalog_sha256": target.model_catalog.sha256,
+            "binaries": {"rpc_gateway": {"binary_sha256": target.gateway.sha256}},
+            "sdk": {"meta": _json_paths(asdict(actual))}}
     # F2: a kept inventory's fingerprints skip re-reading unchanged files, and a
     # full walk that may be kept records them, only on an allowed local disk.
     from .native_prefix_receipt import known_fingerprints, local_disk_filesystem, same_device_fingerprints
@@ -380,7 +394,6 @@ def _verify_meta_toolkit_runtime(destination, expected_version, target, *, sdk_p
         destination=destination)
     # These are the existing transaction's readback fields, not a new receipt.
     inventory = prefix_inventory_sha256(artifacts.entries)
-    from .runtime_selection import _json_paths
     sdk = _json_paths({"meta": asdict(actual[0]), "toolkit": asdict(actual[1])})
     result = {"source": "meta-toolkit-product", "version": expected_version,
         "platform": selected_runtime_platform(target), "assembly_sha256": target.assembly.sha256,
@@ -663,7 +676,7 @@ def retain_runtime(destination, transaction_root, *, expected_version="0.8.42",
     def previous_proof(native_root, sdk_root):
         require_retention_current()
         if product_predecessor:
-            proof = _verify_meta_toolkit_runtime(destination, expected_version, runtime_target,
+            proof = _verify_product_runtime(destination, expected_version, runtime_target,
                 previous_source=previous_source, native_root=native_root, sdk_root=sdk_root)
         elif product_update and runtime_target is not None:
             proof = _verify_previous_candidate(destination, native_root, sdk_root,

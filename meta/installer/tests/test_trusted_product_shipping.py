@@ -27,7 +27,7 @@ from launchkit.projects import DraftConflict
 from launchkit.remote_deployment import RemoteDeploymentService
 from launchkit.remote_product_control import ProductControlSelection
 from launchkit.runtime_candidates import ArtifactFile
-from launchkit.runtime_selection import MetaToolkitRuntimeTarget
+from launchkit import runtime_selection
 import test_meta_toolkit_runtime_selection as specimens
 from test_meta_toolkit_runtime_selection import product, no_product_execution
 from test_meta_toolkit_runtime_update import catalog_target
@@ -267,7 +267,7 @@ def test_exact_launcher_pair_retains_one_registry_and_both_original_targets(ship
     f = shipping_dispatch
     modules = {"trusted_shipping": SimpleNamespace(select=lambda: f.selection),
         "launchkit.forge_application_host": SimpleNamespace(ForgeApplicationHost=type("UnusedHost", (), {})),
-        "launchkit.runtime_selection": SimpleNamespace(MetaToolkitRuntimeTarget=MetaToolkitRuntimeTarget),
+        "launchkit.runtime_selection": runtime_selection,
         "launchkit.server": SimpleNamespace(app=f.app,
             select_product_application_runtime=f.namespace["select_product_application_runtime"])}
     monkeypatch.setenv(launch.FACTORY_ENV, "trusted_shipping:select")

@@ -13,7 +13,7 @@ import uuid
 import pytest
 
 from launchkit import (
-    connect_application_startup as startup,
+    meta_host_startup as startup,
     deployment_application_bootstrap as bootstrap,
     deployment_application_preparation as bridge,
     forge_application_host as host,

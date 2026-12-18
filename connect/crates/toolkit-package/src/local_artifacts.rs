@@ -18,6 +18,21 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
 mod zip32;
 
+/// Pack a single-file Node MCPB with fixed entry names and timestamps.
+/// The result is inert. Normal manifest and archive checks apply at staging.
+pub fn pack_node_mcpb(manifest: &[u8], script: &[u8]) -> Result<Vec<u8>> {
+    let mut archive = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Stored)
+        .last_modified_time(zip::DateTime::default())
+        .unix_permissions(0o644);
+    for (name, contents) in [("manifest.json", manifest), ("server.mjs", script)] {
+        archive.start_file(name, options)?;
+        archive.write_all(contents)?;
+    }
+    Ok(archive.finish()?.into_inner())
+}
+
 const VERSION: u16 = 1;
 const DIRECTORY_MODE: u32 = 0o500;
 const FILE_MODE: u32 = 0o400;

@@ -1,4 +1,695 @@
-# Meerkat Connect native conversation
+# Meerkat Connect
+
+## Verify with a real model
+
+Use [standalone acquisition](examples/connect_agent/README.md) to exercise
+a provider turn, a real public connector and an operator grant. For the
+destination path, [run the colony check](examples/portable_team/README.md#check-a-public-read-with-a-real-model).
+It verifies a real Finder turn, a member tool result and a restart. Both
+require explicit provider settings and external calls. Scripted fixtures
+below test protocol details only.
+
+## Embed Connect in a Rust host
+
+From the workspace root, use this dependency for `meerkat_connect::embedded`.
+
+```toml
+[dependencies]
+meerkat-connect = { path = "connect/crates/meerkat-connect", default-features = false }
+```
+
+The host keeps its own session and dispatcher. The base library uses Core
+and the Toolkit read adapters. It leaves out Meerkat Runtime, Toolkit's
+setup catalog and store, the terminal, Meta and Forge. To check the
+normal and build dependencies of the supported configurations, run
+`python3 connect/scripts/check-embedded-dependencies.py`. Inspect the
+base dependency graph with
+`./scripts/repo-cargo tree --locked -p meerkat-connect --no-default-features -e normal,build`.
+The crate's development dependencies include native host fixtures for tests.
+
+The [`meerkat-connect agent` command](examples/connect_agent/README.md) lets
+a single agent acquire tools in a terminal. Use `agent-host` for an
+embedding host or `agent-cli` for the terminal with default features off.
+Both leave out Meta and Forge. With `--registry-search` the agent can
+[find a hosted MCP server](examples/connect_agent/README.md#discover-a-hosted-server)
+in the public directory for operator inspection. With a trusted Node executable, try
+[`/workbook`](examples/workbook/README.md) to offer an Excel writer
+mid-conversation without preparing a separate recipe.
+
+The default `cli` feature enables the agent terminal and `setup`. The
+`setup` feature includes the native conversation, Forge support and the Unix
+host adapter. The `console` feature adds the application gateway and also
+enables `setup`.
+
+### Provision a tool for the current agent
+
+See [provisioning](PROVISIONING.md) to let a standalone agent discover
+software outside its runtime, submit a proposal for review, request access
+and use a newly attached local server. No team definition is required.
+
+### Find a missing integration
+
+Check the member's permitted Core catalog first, including deferred tools.
+To offer discovery beyond that catalog, compose `RecipeTools::new()` into
+the same dispatcher chain. It exposes `list_integration_recipes` and
+`read_integration_recipe` with default features off. Both read the bundled
+public inventory. They cannot inspect private accounts, install anything
+or promise a member access. Offer this inventory only to members who need it.
+
+With `mcp-host`, use `RecipeTools::hosted_reads()?` for a narrower inventory.
+It offers complete retained bundles whose strategies all describe hosted,
+account-bound, read-only HTTP MCP services. The operator can compare a
+proposal to `hosted_read::candidates()?` and call `HostedReadPin::resolve`
+to get the endpoint from the reviewed bundle. Match the package identity,
+strategy and `library_digest`. The package digest alone omits the MCP
+configuration. The host must still verify the live service and operation.
+
+For operator-assisted setup, use `hosted_read::HostedSuggestions::new`
+with the project, the missing optional reads from the current plan and
+the set of members allowed to discover recipes. Install only the dispatcher
+returned by `for_member` for the trusted member identity. This works with
+`mcp-host` alone. A portable Meta team prepares the same choices for you
+in `PreparedMetaTeam::hosted_suggestions`.
+
+An exact recipe read can return `review_options` for that member's missing
+reads. The member can quote a reference in a reply. Use `lookup` on the
+current host's choices to display the scope and recipe for review.
+References are public, deterministic suggestions. They contain no proof
+of authorship or approval and create no pending work. See the
+[operator walkthrough](examples/portable_team/README.md#find-a-hosted-recipe).
+
+### Install a scoped read in a session
+
+Use a `PreparedRead` when the host can already supply one operation on one
+resource. Its adapter owns the account, live binding revision, caller checks
+and final data access. Pin the revision again at the point of use.
+
+```rust
+use meerkat_connect::embedded::{EmbeddedConnect, PreparedRead, RegistrationError};
+use meerkat_core::{SessionId, service::SessionBuildOptions};
+use std::sync::Arc;
+
+fn install_history(
+    session: SessionId,
+    build: &mut SessionBuildOptions,
+    history: Arc<dyn PreparedRead>,
+) -> Result<(), RegistrationError> {
+    EmbeddedConnect::new(session, "messages.history", "launch", history)?.install(build)
+}
+```
+
+This is a required read. Use a read plan below for optional access.
+Install once per session build before Core composes the catalog. The
+adapter supplies a stable name and schema. A changed or withdrawn revision
+closes that binding even if the model saw the old tool in its prompt.
+Reserve distinct tool names across the host, including other dispatchers.
+Keep each granted name bound to one account, resource, operation and purpose
+for as long as any session, decision or grant can refer to it.
+
+### Who decides what
+
+| Fact | Owner |
+| --- | --- |
+| Requested team, member and service requirements | Forge's portable declaration |
+| Deployed roster, member and session | Meta's runtime |
+| Scoped operation, tool definition and live data binding | Destination adapter |
+| Catalog visibility, held decisions, grants, expiry, revocation and call admission | Core |
+| Configured MCP startup and transport | Core factory and MCP router |
+| Selected artifact bytes and generation | Destination team selector |
+
+Connect maps declared operations to trusted adapters and passes gated names
+to Core in the same build. A selected artifact, recovered transcript or
+available provider never serves as approval. An operator can withdraw a
+record at the provider independently of revoking a grant in Core.
+
+### When to model a lifecycle
+
+Embedded Connect has no separate approval machine. After a restart, ask
+Core for the current decision and grant. A transcript can still say
+“approved” after the operator has revoked access. A local copy of that
+decision would give the host two answers to the same question.
+
+[Team selection](#select-a-version-and-recover-it-after-restart) needs
+one conditional write. Even a rollback advances the revision, so an old
+writer cannot win simply because the original digest is active again.
+The selector has no work to resume between choosing a file and starting
+the team. The host owns startup.
+
+Revisit this boundary if Connect takes responsibility for completing a
+multi-step operation across crashes. For example, an installer may need
+to recover after an external install succeeded but before it recorded
+the result. First check whether an existing owner can handle recovery.
+If Connect owns a new lifecycle, specify its transitions once, generate
+the Rust kernel and TLA+ from that definition, and check interrupted
+effects, duplicate requests and concurrent recovery with TLC.
+
+### Ask for a read on an existing MCP connection
+
+If Core already makes the tool available, use it directly, including through
+deferred discovery. When the host has mounted a provider but gates the
+server, it can offer `request_connected_read` to a session allowed to submit
+durable decisions. A request writes a proposal. A strictly read-only team
+needs the host to handle requests outside its read-only turn.
+
+1. Choose a provider operation whose **entire input space** is confined to
+   the intended account and resource. Only the host can mark it read-only.
+   A grant covers a published tool on a server, including every argument
+   the provider accepts. Never map a channel alias to a search across a
+   whole workspace.
+2. Use the session's runtime surface for the trusted router, process its
+   initial connection notifications and review its exact catalog. Map an
+   operation and resource to one published name, purpose and requested
+   duration. Rebuild the mapping after a router refresh. Retire pending
+   decisions and live grants before replacing a server or reusing a name.
+3. Construct `McpReadRequests::new(&bindings, router.clone(), reads)?` for
+   a session, or `McpReadRequests::for_member` with the build's trusted member
+   and live incarnation. Compose it alongside the same router. Configure the
+   runtime's grant decision host and the build's `GrantGatedTools` for that
+   server. The request never starts or configures a server.
+4. The model supplies only `operation` and `resource`. Core returns a decision
+   ID, deadline and actual proposed lifetime. A joined request keeps its
+   original lifetime. An issued decision records what happened. Current
+   visibility, policy and admission still govern each ordinary named call.
+
+The [stdio test](tests/connected_read.rs) starts a local fixture, asks for
+one read, approves it through Core, checks the single server call and revokes
+the grant. It also tests an ungated server and a stale router snapshot.
+
+### Request a configured server before it starts
+
+For a stable operation the host has already reviewed and configured,
+use `McpReadRequests::configured(&bindings, reads)?`. Configure the same
+server on the build and gate it with `GrantGatedTools::with_mcp_server`.
+The host must know the operation and its entire argument scope before
+making this mapping. Never use this constructor to bypass a failed check
+of a live catalog.
+
+Connect translates the chosen operation and resource to Core's
+`ToolGrantTarget::McpServer` with one published tool name. The ordinary
+`request_tool_grant` tool accepts names and families. A bare name would lose
+the server constraint. The scoped request uses Core's same
+`SessionToolGrants::request_grant` and returns its decision phase and IDs.
+Core decides whether to join a pending request.
+
+A configured server left unattached at build time starts under a live grant
+at the **next build**. For an already attached server, Core can update
+access at a turn boundary. Connect never starts a process or changes a live
+attachment. A host using governed live attachments keeps its own existing
+attachment path.
+
+Run the [local provider tests](tests/connected_read.rs) with
+`./scripts/repo-cargo test --locked -p meerkat-connect --no-default-features --features setup --test connected_read`.
+They need Python 3 at `/usr/bin/python3` or an absolute `CONNECT_FIXTURE_PYTHON`.
+The fixture uses an explicitly trusted test host and a scripted model.
+The configured-server test serializes the session and reopens Core's
+SQLite stores while the request is pending, between approval and issuance,
+after issuance and after revocation. It verifies that the pending request
+joins the original decision and that only one grant and one read occur.
+
+### Request an account-bound HTTP read before login
+
+With default features off, enable `mcp-host` for
+[`FixedHttpRead`](src/fixed_http_read.rs). Use a dedicated host factory
+and a server whose operator has reviewed a single read.
+The descriptor must select the expected OAuth account, permit exactly that
+raw operation and give it one explicit published name. The service must
+limit the result to the intended scope given the exact reviewed arguments.
+
+By default the operation must accept `{}`. For a resource selected by
+public fields, bind the complete object before registering the read.
+
+```rust
+let document = document.with_public_arguments(serde_json::from_value(
+    serde_json::json!({"method":"get", "owner":"example-org", "repo":"trail-map", "issue_number":42})
+)?);
+```
+
+The destination must keep these values fixed for the lifetime of the
+mapping, including pending decisions and restored grants. The member and
+its model may see them before approval. Keep private data out.
+
+1. Construct `FixedHttpRead::reviewed` from the trusted destination config,
+   service access, purpose and requested lifetime. Extend the session's
+   gates with `read.gate()` on every build. Register `read.request()`
+   through `McpReadRequests::configured` before adding the server.
+2. On a matching held decision, use Core's `HostAuthService` with
+   `read.identity()` to check account status. When needed, offer login on
+   the operator channel and verify the selected account there. Login alone
+   cannot issue the pending grant.
+3. After Core approval, supply the same configuration from `read.server()`
+   and the host's OAuth resolver on the next session build. Use the read
+   as its MCP call context provider. It checks the descriptor, operation
+   and exact argument keys, types and values before transport. It refuses other destinations,
+   so never replace a provider that owns other policies.
+
+The [HTTP test](tests/connected_read/onboarding.rs) exercises a local
+OAuth callback, a scoped call and native revocation while the account
+stays connected. The [process-loss test](tests/connected_read/restart.rs)
+kills successive local hosts between committed steps of the stdio flow.
+
+Run the two host suites independently from the repository root on Unix.
+The connected-read fixtures use loopback and a local Python interpreter.
+
+```sh
+./scripts/repo-cargo test --locked -p meerkat-connect --no-default-features \
+  --features mcp-host --test connected_read
+./scripts/repo-cargo test --locked -p meerkat-connect --no-default-features \
+  --features colony-host --bin meerkat-colony
+```
+
+### Resolve a team’s service requirements
+
+For a Rust host that already has a reviewed application, pass its portable
+service declaration to `ReadPlan::parse(expected_project, bytes)` once.
+Forge’s `compile_requirements` writes this JSON. The host owns the expected
+project, the roster, the member identities and the service accounts. A
+declaration cannot supply any of those bindings. A Python package target
+without this resolver still rejects plans with unresolved requirements.
+
+Implement `ReadResolver` over the host’s local adapter registry. Verify the
+purpose, effect, resource, member and actual account at resolution. Use
+`plan.for_member(session_id, member_id, &resolver)` for each member build.
+Leave the tool chain unchanged for `Ok(None)` and stop that build on errors.
+This resolver supports reads only.
+
+- For `needs`, return a live approved adapter from `required`. Its named
+  tool is available from the first catalog, subject to Core filters.
+- For `may_request`, supply an eligible adapter from `operator_reviewed`.
+  Install the result with `reads.install(build)?` just as for required reads.
+  Standalone installation extends Core's `grant_gated_tools`. For a member
+  the native profile must already gate each name. A session-only gate would
+  hide the tool without giving the operator a grant target.
+  Configure Core's grant host for any session that accepts requests.
+  When permitted by policy, a member uses Core's `request_tool_grant` by
+  name. On a strictly read-only turn the operator can use the host's
+  grant surface. The named tool stays gated until a live grant covers it.
+
+On resume, resolve the same plan again. Core recovers decisions and grants.
+Connect stores no local proposal journal or approval result.
+
+### Supply a host-owned record
+
+If the host already has a reviewed excerpt of a document or channel,
+`SnapshotCatalog` implements `ReadResolver` for that data. It accepts only
+zero-argument reads. No path, query, network address or account can be
+selected through a tool call. Supply only the content the member may see.
+
+```rust
+use meerkat_connect::embedded::{Id, ServiceAccess, SnapshotCatalog, SnapshotScope};
+use meerkat_core::ToolDispatchContext;
+use std::num::NonZeroU64;
+
+fn destination(
+    excerpt: serde_json::Value,
+    revision: NonZeroU64,
+    eligible: impl Fn(&ToolDispatchContext) -> bool + Send + Sync + 'static,
+) -> Result<(SnapshotCatalog, SnapshotScope), Box<dyn std::error::Error>> {
+    let mut catalog = SnapshotCatalog::default();
+    let document = SnapshotScope {
+        project: Id::new("launch-brief")?,
+        member: Id::new("researcher:main")?,
+        access: ServiceAccess {
+            operation: Id::new("documents.read")?,
+            resource: Id::new("project-documents")?,
+        },
+        purpose: Id::new("decision-context")?,
+        operator_reviewed: true,
+    };
+    catalog.insert(document.clone(), "launch_decision", "Read the launch decision",
+        revision, excerpt, eligible)?;
+    Ok((catalog, document))
+}
+```
+
+The host supplies the scope from its own policy. Before starting a session,
+iterate `team.plan.requirements()?` and report rows for which
+`catalog.contains(&row)` is false. The example above still lacks the
+startup channel. Register that excerpt separately with `operator_reviewed:
+false` only if the host authorizes startup access. Inventory matching alone
+does not imply readiness. The runtime still checks names, caller eligibility
+and any required operator decision.
+
+Wrap the catalog in an `Arc` and pass a clone to `ReadPlanHook::new`. Keep
+the original handle. Calling `catalog.revoke(&document)` permanently withdraws
+the record from all its sessions. Revocation cannot retract an entered read
+or prior transcript. Fence older builds and use a new catalog with a new
+revision when replacing data or authority. Use a custom `PreparedRead` for
+a live query against a changing service.
+
+The [portable team test](tests/mobkit_setup_member/portable_team.rs) supplies
+both records and checks that a restart cannot grant optional access.
+
+### Run a portable team on Meta
+
+The optional [`meerkat-colony` host](examples/portable_team/README.md) runs
+a Forge export with no custom Rust code. Build it from the workspace root
+with `colony-host`, which includes `meta-host`. This build needs no
+development dependencies. No release binary is published.
+
+```sh
+./scripts/repo-cargo build --locked -p meerkat-connect --no-default-features \
+  --features colony-host --bin meerkat-colony
+```
+
+Use `--interactive` for chat and operator review, or drive Meta’s native
+JSON-RPC over trusted local stdio.
+
+For repeat deployments, `portable::destination::StartupCatalog` can
+[suggest exact live reads](examples/portable_team/README.md#reuse-live-reads-during-setup)
+for a new team from a private, independently reviewed destination.
+Revalidate the new destination and obtain authorization for the new members.
+
+Use `default-features = false, features = ["meta-host"]` on the dependency
+above to add Meta's session hook without building Connect's setup adapter,
+terminal or gateway. A standard Rust host can read a reviewed `team.json`
+exported by Forge. No Python process participates in the running team.
+
+1. Verify the entire artifact against the destination's approved digest.
+   This includes instructions, provider and model choices. Load the same
+   artifact on restart. Project name matching alone cannot validate it.
+2. Parse the original bytes for the approved project. Supply destination
+   adapters for teams declaring reads. A team without
+   reads can use `team.into_meta_builder(None)?`.
+3. Complete the returned Meta builder with the host's model provider,
+   continuity and module configuration. Send the first message to the
+   returned entrypoint.
+
+```rust
+use meerkat_connect::portable::{PortableTeam, host::HostReads};
+
+let team = PortableTeam::parse("launch-brief", approved_bytes)?;
+let reads = HostReads::new(resolver);
+let (builder, entrypoint) = team.into_meta_builder(Some(reads))?;
+```
+
+The builder installs a fixed roster, symmetric peer links and the session
+hook. Keep those settings in place. The hook checks the runtime-assigned
+member, profile and realm at each build. A missing required operation stops
+that member's build.
+
+#### Use the operator's destination files in a Rust host
+
+For a workflow, call `team.workflows()?` before handing the team to Meta.
+Each [reviewed workflow](src/portable/workflow.rs) exposes its fixed steps,
+members and transfers. Compare `matches_definition` against the runtime's
+current definition before launching. Pass `request(params)` as the parameters
+of one `meta/run_flow` call. This binds each role to its exact roster member.
+All steps receive the activation object. Each declared dependency shares
+its entire output, including any information a member copied from a read.
+
+Use `admitted` on Meta's result to obtain the run ID. An unverified reply
+requires checking the native ledger before retrying. Pass that ID and the
+`meta/flow_status` result to `status` to check the recorded workflow, role
+targets and native state. See the [two-member run](tests/portable_http/flow.rs)
+or [try it locally](examples/portable_team/README.md#run-a-two-member-briefing).
+The host needs no Forge process or independent workflow scheduler.
+The interactive host can [run a reviewed workflow daily](examples/portable_team/README.md#set-a-daily-time).
+Core owns the calendar. Each occurrence uses its delivery key to start
+one Meta run with the reviewed role targets. The operator approves the
+schedule separately from any release. The [studio example](examples/portable_team/README.md#review-a-game-build-locally)
+lets that operator inspect and save a private HTML proposal from the
+original completed workflow, together with feedback from a different
+member displayed during review. Only the HTML goes into the release file.
+
+With `meta-host`, the same library reads the [base destination](examples/portable_team/launch-brief.history.json)
+and [additional reads](examples/portable_team/launch-brief.decision.json)
+used by the operator. The host supplies the approved bytes and a check
+for each local excerpt. For example, a host serving one session can
+restrict every excerpt to that session.
+
+```rust
+use meerkat_connect::portable::{PortableTeam, destination::DestinationReads};
+
+let team = PortableTeam::parse("launch-brief", approved_team)?;
+let destination = DestinationReads::parse(
+    &team,
+    Some(reviewed_history),
+    [reviewed_decision],
+    move |_scope, caller| caller.origin_session_id() == Some(&allowed_session),
+)?;
+let reads = destination.host_reads(None)?;
+let prepared = team.prepare_meta(Some(reads))?;
+```
+
+The three inputs here are byte slices and `allowed_session` is a
+`meerkat_core::SessionId` obtained by the host. For a team with several
+sessions, check the supplied scope and dispatch context against the
+host's current policy. The callback runs when the record is used.
+Keep it fast and free of side effects. To withdraw a local record, use
+`destination.snapshots().revoke(&scope)`. Core still checks the member's
+session and any required grants.
+
+For refreshing reports, use `DestinationReads::parse_with_reports` or
+`LocalDeployment::with_reports` and supply a `ReportSource`. The default
+constructors refuse report bindings. The host reader checks the location,
+scope and age of each report and must return only data fit for the member.
+The [Unix example](examples/portable_team/README.md#give-a-member-a-fresh-local-report)
+uses a private file. Other embedded hosts can use `SnapshotCatalog::insert_live`
+to read fresh values directly from their own scoped data source. The
+revision identifies the approved source and scope. A change of source
+requires a new review. Caller policy is checked before and after loading.
+Withdrawal suppresses an outstanding result.
+
+For an [HTTP destination](examples/portable_team/launch-brief.destination.json),
+pass `Some(resolver)` to `host_reads`. Use the same Core MCP resolver the
+operator uses for this project's realm. The local excerpt check only
+applies to snapshots. Both HTTP paths use native MCP policy. Optional
+reads require a Core grant. The destination's explicit `startup_http_reads`
+authorize required reads for the deployment without a separate grant.
+Check every `startup_servers()` account with Core's `HostAuthService`
+and call `verify_startup_http(resolver, &egress).await` on the destination
+before starting Meta. Supply the runtime's resolver and egress policy.
+The probe checks that each service lists the operation. It cannot ensure
+a future member connection or invocation succeeds.
+Keep `http_reads()` private to the host because its routes include account
+identity. Use `hosted_recipes()` and `prepared.optional_reads` for review.
+
+The parser checks the project and every supplied scope. The
+`prepare_meta` step checks the roster, profiles and grant targets. To
+start with just the history, supply `[]` for additional files and pass
+`reads.allow_unconfigured_optional()` to the preparation step. Inspect
+`prepared.unconfigured_reads` for what still needs setup.
+
+Verify the team and every destination file against independent review.
+Keep the same base and ordered additions on restart. Parsing and preparing
+are in-memory operations. An existing team also needs its selected
+generation, pinned inputs and Meta definition checked before resuming.
+For a persistent host, use the same startup path as the operator below.
+
+#### Start or resume a local team from Rust
+
+With `meta-host` enabled, [LocalDeployment](src/portable/local.rs) accepts
+an approved team, an optional base destination and an ordered list of
+approved additions. It permits missing optional reads. Required reads
+must resolve before the first selection. This example uses only local
+snapshots and the host's existing access check.
+
+```rust
+use meerkat_connect::portable::local::{LocalDeployment, ReviewedFile, Start};
+
+let deployment = LocalDeployment::new(
+    "launch-brief",
+    ReviewedFile::new(team_bytes, &approved_team)?,
+    Some(ReviewedFile::new(history_bytes, &approved_history)?),
+    [ReviewedFile::new(decision_bytes, &approved_decision)?],
+    permits_snapshot,
+)?;
+let local = deployment.prepare(state_root, Start::Open, |_| {
+    Err("this host does not serve HTTP reads".into())
+}).await?;
+let runtime = local.prepared.builder.meerkat_config(config).build().await?;
+```
+
+Supply the three digests from independent review. Use a private
+`state_root` and keep the files outside Forge. For an HTTP destination,
+the resolver factory receives `None` for preflight. It receives the
+canonical generation directory only after Meta acquires the claim.
+Use the same host realm in both cases. Keep the live account service for
+operator actions. The [host implementation](src/colony/main.rs) shows
+how to connect it. Preserve the prepared builder's storage and session
+hooks. Build it once, and wait for a clean shutdown before restarting.
+
+To add one file to a running team, retain `local.selection`, review the
+new file and Meta epoch, stop the idle team and provide the complete
+ordered inputs with `Start::Append { epoch, expected: Some(&selection) }`.
+The update receipt comes from Meta. Adding a route grants no access.
+After an interruption retain the same files, inspect the current epoch
+and follow the [recovery procedure](examples/portable_team/README.md#restart-and-recovery).
+An old file cannot be dropped or silently replaced.
+
+For a different team design, stop all hosts before switching selections.
+Use `deployment.open_selection_store(state_root)?` and
+`TeamSelector::new(&store, "local", "launch-brief")?` for the existing
+destination. A switch or rollback creates a new generation. Supply its
+reviewed files again. Meta enforces one host per generation. The
+application must serialize switches between generations.
+
+#### Keep optional names stable
+
+For local optional reads the destination supplies `ReadResolver::reviewed_tool_name`
+before the member exists. The builder adds these names to the native
+member profiles. The read plan binds each name to its exact scope.
+Every fresh or resumed build checks the adapter's published name against
+that binding and the member's gate. Swapping two names on one member
+fails even when the set of gated tools stays the same.
+
+Use `team.prepare_meta(Some(reads))?` to get the builder, entrypoint and
+`optional_reads` together. Display that mapping to operators. Query Meta
+for current grants. Keep mappings stable across boots while a decision or
+grant can survive. The in-memory check covers one prepared plan.
+
+By default an optional read without an adapter name fails preparation.
+Use `HostReads::new(resolver).allow_unconfigured_optional()` to start with
+those reads listed in `prepared.unconfigured_reads`. The member can ask
+for them in a reply. They have no tool or grant target. Required reads
+still have to resolve. Prepare the original team again with the added
+adapters. For a persistent team, compare the proposed `prepared.definition`
+to the current definition and use Meta's native declaration procedure.
+The [local host](examples/portable_team/README.md#add-a-read-after-the-team-asks-for-it)
+shows how to keep earlier bindings stable while adding a scope.
+
+A custom host installing `ReadPlanHook` directly must declare the gate on
+the profile itself. Call `plan.with_reviewed_names(resolver)?` before
+installing the hook to check each scope at registration. With an unbound
+plan the host owns the mapping and the hook checks gate membership.
+
+Portable v1 profiles are read-only. Filing a durable grant request writes
+a decision, so these profiles hide `request_tool_grant` through the native
+tool policy. Each member gets its own optional operations, resources and
+purposes with guidance to ask the operator in a reply. This creates no
+pending decision. The operator can match the attributed request against
+the [checked destination report](examples/portable_team/README.md) and
+grant the named tool through Meta. Chat cannot open a gate. An ordinary
+host that permits durable requests can still offer Core's request tool.
+
+For each configured optional read, the member receives a short review
+line derived from its own identity, operation, resource and purpose.
+An interactive host can highlight the corresponding `optional_reads`
+entry by comparing the final line of a complete, attributed reply to
+`ReviewedRead::review_line()` for that member. Only use this as a display
+hint. The local list provides the tool and destination details. Always
+query current access through Meta. After setup, Meta delivers the updated
+instructions in the same conversation.
+
+#### Handle a proposed build
+
+For portable version 2, `team.publication_requests()` and the
+`publication_requests` field of `PreparedMetaTeam` describe which members
+can ask an operator to review a build. No write enters the session read
+plan. Check the proposals before accepting a team. If you support them,
+bind each review to the original member session, tracked turn, exact
+destination and immutable artifact. Meta owns the approval decision.
+The [local host](examples/portable_team/README.md#review-a-game-build-locally)
+stores the decision before writing one private HTML file. A raw JSON-RPC
+session does not implement this delivery step.
+
+#### Let a team request a reviewed HTTP read
+
+A Rust host can bind a `may_request` row to a dedicated HTTP MCP server
+using `with_http_read`. For a `needs` row, use `with_startup_http_read`
+only after independently authorizing that binding and checking readiness.
+Neither API can consume the other kind of declaration.
+The [local host](examples/portable_team/README.md#use-a-document-from-an-http-service)
+can load a reviewed HTTP destination and handle sign-in. The
+[HTTP integration test](tests/portable_http.rs) shows the
+same Forge declaration running with a local history and a remote document.
+
+Build a `FixedHttpRead` from the destination's reviewed configuration.
+Check the result scope for the exact argument object, which defaults to
+`{}`. Keep the arguments, URL, published name, account and scope
+fixed while sessions or decisions can refer to them. Forge supplies none
+of the connection settings. Use the destination's Core `HostAuthService`
+bound to the team's realm for both operator login and the MCP resolver.
+
+```rust
+use meerkat_connect::{embedded::Id, portable::{PortableTeam, host::HostReads}};
+use std::sync::Arc;
+
+let team = PortableTeam::parse("launch-brief", approved_bytes)?;
+let account = Arc::new(auth.mcp_oauth_authority()?);
+let reads = HostReads::new(local_resolver).with_http_read(
+    Id::new("launch-brief")?,
+    Id::new("researcher:main")?,
+    document.clone(),
+    account.clone(),
+);
+let prepared = team.prepare_meta(Some(reads))?;
+```
+
+Give each HTTP route a distinct server name. Clone the same resolver
+`Arc` for every route on one member. An HTTP-only team can supply
+`Arc::new(SnapshotCatalog::default())` as its local resolver. The
+composition installs the MCP call context provider on the returned builder.
+Keep it in place alongside the roster, topology, definition and session hook.
+
+To let a member with a `may_request` entry research a missing service,
+use `reads.with_hosted_discovery(Id::new("researcher:main")?)` before
+preparing the team. The member can look up a public recipe and suggest it
+in a reply. The [operator walkthrough](examples/portable_team/README.md#find-a-hosted-recipe)
+shows how to review it and add a destination later.
+
+1. Show the operator the member's requested scope and the matching
+   `prepared.optional_reads` entry. Check `document.identity()` through
+   the host and handle sign-in privately. Login leaves the grant unchanged.
+2. On operator approval, send the entry's identity and `entry.target()`
+   to `meta/tool_grants/grant` with the approved duration and reason.
+   The target names one server and one published tool. Use the same
+   mapping when checking `meta/tool_grants/list`.
+3. Follow the receipt. For `at_next_build`, the first delivery to a new
+   member can start the server. For a running member, wait until it is
+   idle and use `meta/respawn` to rebuild while keeping its session, or
+   wait for the next normal rebuild. Connect never interrupts a turn.
+4. Revoke the exact grant ID through `meta/tool_grants/revoke`. Core
+   checks the grant even if the model remembers the tool name.
+
+The test exercises first delivery, respawn and a fresh runtime reopening
+persistent state. It uses a scripted model, a loopback OAuth service and
+an in-memory account service that stays alive across the runtime restart.
+
+The [two-member test](tests/mobkit_setup_member/paired.rs) starts the
+[launch desk](tests/fixtures/portable/paired.json) and checks the live peer
+link. The researcher can read the discussion and the editor can read the
+calendar. Each sees only its own read tool.
+
+The [portable team test](tests/mobkit_setup_member/portable_team.rs) runs
+the single-member [example](tests/fixtures/portable/team.json) twice with
+Meta continuity and a scripted provider. Its strictly read-only profile
+can read required data on both boots. Core refuses the optional read
+without a grant, including when the member guesses its name. On the
+resumed host, the operator grants and revokes the read through Meta's
+normal RPC surface. The next turn sees the change in each direction.
+
+### Select a version and recover it after restart
+
+Use [TeamSelector](src/portable/selection.rs) when the destination needs to
+pin a team across restarts. Keep immutable team files and approvals at the
+destination. The store holds the active and preceding digests, a revision
+and an activation ID. It stores no files, approvals or credentials.
+
+```rust
+use meerkat_connect::portable::selection::{ContentDigest, TeamSelector};
+
+let selector = TeamSelector::new(&store, realm, "launch-brief")?;
+let digest = ContentDigest::parse(approved_sha256)?;
+let selected = selector.activate(None, &digest, bytes, &ready).await?;
+let (_, team) = selector.recover(selected.revision, &digest, bytes, &ready).await?;
+```
+
+Supply a read-only async readiness check over the parsed team. Check every
+member, model, connection and review path against destination policy. On
+restart load the current revision, independently approved digest and file,
+and call `recover` again. The [host test](tests/mobkit_setup_member/portable_team.rs)
+uses the returned team for a real Meta build.
+
+For an update pass `Some(reviewed_revision)` to `activate`. For rollback
+call `rollback` with the reviewed current revision and the separately approved
+previous file and digest. Both operations rerun readiness and advance the
+revision. If a write outcome is uncertain, re-read the selection before
+taking further action. The host must still stop or fence the old runtime,
+apply current permissions and handle a failed startup. Selecting a file
+does not switch a running member or restore earlier access.
+
+## Native conversation
 
 This page distinguishes current private source wiring from historical component checks. The standalone product still awaits native and installed-product qualification. Current native composition depends on the selected candidate sources, not merely the older released version numbers in the historical examples below. See the [development status](../../docs/releases/follow-up.md) and [availability](../../docs/site/availability.mdx) for qualification limits.
 

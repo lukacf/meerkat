@@ -900,6 +900,21 @@ def test_generated_readme_names_the_cpython_of_a_compiled_closure():
     assert "You need a complete Python 3.11+ installation" in portable and "PYTHON_BIN" not in portable
 
 
+@pytest.mark.parametrize("version, linked", [("0.9.27", False), ("0.9.28", True), ("0.10.0", True)])
+def test_generated_readme_links_only_core_tags_with_the_colony_guide(version, linked):
+    from launchkit import product_distribution
+    guide = SimpleNamespace(core_version=version, version=version, core_source="core", meta_source="meta")
+    selected = SimpleNamespace(target="linux-x86_64", meta=SimpleNamespace(version=version),
+        toolkit=SimpleNamespace(version=version), meta_wheel=SimpleNamespace(sha256="1" * 64),
+        toolkit_wheel=SimpleNamespace(sha256="2" * 64), assembly=SimpleNamespace(sha256="3" * 64),
+        dependency_wheels=[])
+    readme = product_distribution.candidate_readme(guide, selected, "origin", guide_wheel_sha256="4" * 64)
+    assert "## Start a local colony from source" in readme
+    assert "meerkat-connect agent" in readme
+    assert "meta/installer/COLONY.md" in readme
+    assert (f"blob/v{version}/meta/installer/COLONY.md" in readme) is linked
+
+
 @pytest.mark.parametrize("floor, host", [((2, 41), "Linux x86_64 with exactly glibc 2.41"), (None, "Linux x86_64")],
     ids=["declared", "undeclared"])
 def test_generated_readme_names_the_product_declared_glibc_floor(floor, host):

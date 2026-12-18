@@ -5,7 +5,7 @@ import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { webcrypto } from 'node:crypto';
+import { createHash, webcrypto } from 'node:crypto';
 
 const repository = process.env.FORGE_EXPORT_TEST_REPO_ROOT || fileURLToPath(new URL('../../', import.meta.url));
 const web = join(repository, 'installer/web');
@@ -83,12 +83,15 @@ function fixture() {
   const storage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value),
     removeItem: key => values.delete(key), key: index => [...values.keys()][index] ?? null, get length() { return values.size; } };
   const calls = [], unexpected = [], downloads = [], blobs = new Map();
-  let validationReply = () => validation(), packageReply = () => packageResponse();
+  let validationReply = () => validation(), packageReply = () => packageResponse(), importReply;
   const fetch = async (url, options = {}) => {
-    const method = options.method || 'GET', body = options.body ? JSON.parse(options.body) : undefined;
+    const method = options.method || 'GET';
+    const raw = options.body instanceof Blob ? await options.body.text() : options.body;
+    const body = raw ? JSON.parse(raw) : undefined;
     const call = { url: String(url), method, ...(body === undefined ? {} : { body }) };
     calls.push(call);
-    if (method === 'POST' && url === '/api/blueprint/import') return jsonResponse({ blueprint: body });
+    if (method === 'POST' && url === '/api/blueprint/import')
+      return importReply ? importReply(options, body) : jsonResponse({ blueprint: body });
     if (method === 'POST' && url === '/api/blueprint/validate') return await validationReply();
     if (method === 'POST' && url === '/api/blueprint/package') return await packageReply();
     if (method !== 'GET') { unexpected.push(call); throw Error(`Unexpected inert mutation: ${method} ${url}`); }
@@ -118,6 +121,7 @@ function fixture() {
     unexpected.push(call); throw Error(`Unexpected inert read: ${method} ${url}`);
   };
   return { values, storage, calls, unexpected, downloads, blobs, fetch, guideId,
+    importReply: value => { importReply = value; },
     validationReply: value => { validationReply = value; }, packageReply: value => { packageReply = value; } };
 }
 async function mountedApp(t, state, verify) {
@@ -243,4 +247,481 @@ test('Advanced export belongs to its exact editor and blueprint through preview,
       assert.equal(state.values.get(GUIDE_KEY), state.guideId, 'The saved guide selection is preserved');
     });
   }
+});
+
+const launchRead = { operation: 'messages.history', role: 'service_connector',
+  resource: 'launch-channel', effect: 'read', purpose: 'weekly-summary' };
+function capabilityFixture() {
+  const state = fixture(), draft = plan();
+  draft.agent_classes[0].tools.read_only = true;
+  draft.requirements = { 'planner:main': { needs: [launchRead], may_request: [] } };
+  state.values.set(DRAFT_KEY, JSON.stringify(draft));
+  return state;
+}
+const teamSource = (needs = [], may_request = []) => JSON.stringify({ schema_version: 1, definition_toml: "Résumé 🚀",
+  entrypoint: 'planner:main', roster: [{ identity: 'planner:main' }], edges: [],
+  requirements: { schema_version: 1, project: 'owned-export-draft', needs, may_request } }, null, 2) + '\n';
+const reviewedTeam = teamSource([{ member: 'planner:main', ...launchRead }]);
+const reviewedDigest = createHash('sha256').update(reviewedTeam).digest('hex');
+const pendingPreview = portable_team => jsonResponse({ files: [], valid: true, portable_team,
+  portable_team_sha256: typeof portable_team === 'string' ? createHash('sha256').update(portable_team).digest('hex') : null,
+  package_availability: { available: false, reason: 'This host cannot resolve the declared operations.' } });
+const showsExport = document => !!document.querySelector('[aria-label="Portable team definition"]');
+const handoff = document => document.querySelector('.portable-team-handoff input');
+
+test('Advanced saves the exact reviewed definition without offering installation or fetching a package', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const state = capabilityFixture();
+  state.validationReply(() => pendingPreview(reviewedTeam));
+  await mountedApp(t, state, async ({ document }) => {
+    await enterAdvanced(document);
+    assert.equal(button(document, 'Download deployment').disabled, true);
+    assert.equal(showsExport(document), false);
+    await click(document, 'Review package');
+    const preview = document.querySelector('.package-preview');
+    assert.match(preview.textContent, /cannot resolve the declared operations/);
+    assert.match(document.querySelector('.app-shell .capability-requirements').textContent,
+      /planner:main.*messages\.history.*launch-channel/);
+    assert.match(preview.textContent, /contains no installer and grants no access/);
+    assert.match(preview.textContent, /Prepare the destination host/);
+    assert.match(preview.textContent, /Configure every startup read before launch/);
+    assert.match(preview.textContent, /--check --draft-startup NEW_FILE/);
+    assert.match(preview.textContent, /type \/http to choose a live service/);
+    assert.match(preview.textContent, /--startup-login SERVER/);
+    assert.match(preview.textContent, /Fixed excerpts never refresh/);
+    const reads = preview.querySelector('[aria-label="Requested reads"]');
+    assert.match(reads.textContent, /Required at startup.*planner:main needs to read launch-channel.*messages\.history/);
+    assert.doesNotMatch(reads.textContent, /may ask to read/);
+    assert.doesNotMatch(preview.textContent, /\/prepare-read/);
+    assert.doesNotMatch(preview.textContent, /asks for an optional read/);
+    assert.equal(preview.querySelector('.portable-team-pin').textContent, reviewedDigest);
+    assert.match(preview.textContent, /meerkat-colony open FILE/);
+    const field = handoff(preview);
+    assert.equal(field.readOnly, true);
+    assert.equal(field.value, `owned-export-draft ${reviewedDigest}`);
+    field.click();
+    assert.equal(field.value.slice(field.selectionStart, field.selectionEnd), field.value);
+    assert.deepEqual(state.downloads, []);
+    assert.doesNotMatch(preview.textContent, /Validated|install\.sh/);
+    assert.equal(preview.querySelector('pre').textContent, reviewedTeam);
+    assert.equal(button(document, 'Download deployment').disabled, true);
+    const callsBeforeSave = state.calls.length;
+    await click(document, 'Save team JSON');
+    assert.equal(state.calls.length, callsBeforeSave);
+    assert.equal(state.calls.some(call => call.url === '/api/blueprint/package'), false);
+    assert.equal(state.downloads.length, 1);
+    const [{ name, href }] = state.downloads;
+    assert.equal(name, 'owned-export-draft.team.json');
+    const file = state.blobs.get(href);
+    assert.equal(file.type, 'application/json');
+    assert.deepEqual(Buffer.from(await file.arrayBuffer()), Buffer.from(reviewedTeam, 'utf8'));
+    assert.equal(success(document), false);
+  });
+});
+
+test('Advanced lists each publication separately and downloads only the reviewed v2 bytes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const state = fixture(), draft = plan();
+  draft.agent_classes[0].tools.read_only = false;
+  draft.agent_classes.push({ ...structuredClone(draft.agent_classes[0]), id: 'editor', name: 'Editor' });
+  const request = (resource, purpose) => ({ operation: 'build.publish', role: 'service_connector',
+    effect: 'write', review: 'operator', resource, purpose });
+  draft.requirements = {
+    'planner:main': { may_request: [request('preview', 'daily-preview')] },
+    'editor:main': { may_request: [request('final', 'release')] },
+  };
+  state.values.set(DRAFT_KEY, JSON.stringify(draft));
+  const team = JSON.parse(teamSource());
+  team.schema_version = 2;
+  team.roster.push({ identity: 'editor:main' });
+  team.requirements.may_request = Object.entries(draft.requirements)
+    .map(([member, rows]) => ({ member, ...rows.may_request[0] })).reverse();
+  const reply = () => {
+    const portable_team = JSON.stringify(team, null, 2) + '\n';
+    return { valid: true, files: [], portable_team, portable_team_sha256: createHash('sha256').update(portable_team).digest('hex'),
+      package_availability: { available: false, reason: 'Resolve requirements on the destination.' } };
+  };
+  state.validationReply(() => jsonResponse(reply()));
+  await mountedApp(t, state, async ({ document }) => {
+    await enterAdvanced(document);
+    await click(document, 'Review package');
+    const preview = document.querySelector('[aria-label="Portable team definition"]');
+    const publications = preview.querySelector('[aria-label="Build publication requests"]');
+    const rows = publications.querySelectorAll('li');
+    assert.equal(rows.length, 2);
+    assert.match(rows[0].textContent, /editor:main.*final.*build\.publish.*write.*release/);
+    assert.match(rows[1].textContent, /planner:main.*preview.*build\.publish.*write.*daily-preview/);
+    assert.match(publications.textContent, /person must review and approve each exact HTML build on the destination/);
+    assert.match(publications.textContent, /Chat messages and file downloads cannot publish/);
+    assert.equal(preview.querySelector('[aria-label="Requested reads"]') === null, true);
+    assert.doesNotMatch(preview.textContent, /may ask to read|\/prepare-read|draft-startup/);
+    assert.equal(button(document, 'Download deployment').disabled, true);
+    assert.equal(preview.querySelector('pre').textContent, reply().portable_team);
+    assert.equal(handoff(preview).value, `owned-export-draft ${reply().portable_team_sha256}`);
+    assert.deepEqual(state.downloads, []);
+    const before = state.calls.length;
+    await click(document, 'Save team JSON');
+    assert.equal(state.calls.length, before);
+    assert.equal(state.downloads.length, 1);
+    const [{ name, href }] = state.downloads;
+    assert.equal(name, 'owned-export-draft.team.json');
+    assert.deepEqual(Buffer.from(await state.blobs.get(href).arrayBuffer()), Buffer.from(reply().portable_team));
+    team.requirements.may_request[0].resource = 'elsewhere';
+    await click(document, 'Review package');
+    assert.equal(showsExport(document), false, 'A fresh digest cannot authorize a different publication');
+    assert.equal(button(document, 'Download deployment').disabled, true);
+    assert.equal(state.calls.some(call => call.url === '/api/blueprint/package'), false);
+  });
+});
+
+test('Advanced reviews activation inputs and every cross-member output before saving workflows', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const state = capabilityFixture(), draft = JSON.parse(state.values.get(DRAFT_KEY));
+  draft.agent_classes.push({ ...structuredClone(draft.agent_classes[0]), id: 'editor', name: 'Editor' });
+  draft.flows = [{ id: 'briefing', name: 'Launch briefing', steps: [
+    { id: 'research', agent: 'planner:main', prompt: 'Read the latest launch notes.', depends_on: [] },
+    { id: 'edit', agent: 'editor:main', prompt: 'Check the date and summarize.', depends_on: ['research'] },
+  ] }];
+  state.values.set(DRAFT_KEY, JSON.stringify(draft));
+  const file = JSON.parse(reviewedTeam);
+  file.definition_toml = '[mob]\nid = "owned-export-draft"\n[flows.briefing]\ndescription = "Launch briefing"\n';
+  file.roster.push({ identity: 'editor:main' });
+  const source = JSON.stringify(file, null, 2) + '\n';
+  state.validationReply(() => jsonResponse({ valid: true, files: [], portable_team: source,
+    portable_team_sha256: createHash('sha256').update(source).digest('hex'),
+    package_availability: { available: false, reason: 'Resolve service reads on the destination.' } }));
+  await mountedApp(t, state, async ({ document }) => {
+    await enterAdvanced(document);
+    await click(document, 'Review package');
+    const sharing = document.querySelector('[aria-label="Workflow data sharing"]');
+    assert.match(document.body.textContent, /\/daily 09:00 UTC briefing/);
+    assert.match(document.body.textContent, /\/unschedule ID/);
+    assert.match(sharing.textContent, /planner:main receives all run inputs/);
+    assert.match(sharing.textContent, /editor:main receives all run inputs/);
+    assert.ok(sharing.textContent.includes('/run briefing'));
+    assert.ok(sharing.textContent.includes('/status RUN_ID'));
+    assert.match(sharing.textContent, /planner:main shares the full output of step research with editor:main/);
+    assert.match(sharing.textContent, /Check the date and summarize/);
+    assert.equal(state.downloads.length, 0);
+    await click(document, 'Save team JSON');
+    assert.equal(await state.blobs.get(state.downloads[0].href).text(), source);
+    assert.ok(!state.calls.some(call => call.url === '/api/blueprint/package'));
+  });
+});
+
+test('Fixed teams without service requests retain both reviewed JSON and their ordinary ZIP', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const state = fixture(), draft = plan();
+  const reviewedTeam = teamSource();
+  const reviewedDigest = createHash('sha256').update(reviewedTeam).digest('hex');
+  draft.agent_classes[0].tools.read_only = true;
+  state.values.set(DRAFT_KEY, JSON.stringify(draft));
+  const ready = digest => jsonResponse({ valid: true, files: [{ path: 'README.md', content: 'Install the team.' }],
+    package_availability: { available: true }, portable_team: reviewedTeam, portable_team_sha256: digest });
+  state.validationReply(() => ready(reviewedDigest));
+  await mountedApp(t, state, async ({ document }) => {
+    await enterAdvanced(document);
+    await click(document, 'Review package');
+    const preview = document.querySelector('[aria-label="Portable team definition"]');
+    assert.match(preview.textContent, /A person must review/);
+    assert.equal(preview.querySelector('.portable-team-pin').textContent, reviewedDigest);
+    assert.equal(handoff(preview).value, `owned-export-draft ${reviewedDigest}`);
+    assert.match(document.querySelector('.file-browser').textContent, /Install the team/);
+    await click(document, 'Save team JSON');
+    const bytes = Buffer.from(await state.blobs.get(state.downloads[0].href).arrayBuffer());
+    assert.equal(createHash('sha256').update(bytes).digest('hex'), reviewedDigest);
+    assert.equal(state.calls.some(call => call.url === '/api/blueprint/package'), false);
+    await click(document, 'Download deployment');
+    assert.deepEqual(state.downloads.map(d => d.name), ['owned-export-draft.team.json', 'owned-export-draft.zip']);
+    await act(async () => { document.querySelector('button[aria-label="Linux machine"]').click(); await settle(); });
+    assert.equal(showsExport(document), false);
+    assert.equal(document.body.textContent.includes(reviewedDigest), false);
+    for (const digest of [undefined, 'incomplete', [reviewedDigest], '0'.repeat(64)]) {
+      state.validationReply(() => ready(digest));
+      await click(document, 'Review package');
+      assert.equal(showsExport(document), false);
+      assert.equal(Boolean(handoff(document)), false);
+      assert.equal(button(document, 'Download deployment').disabled, false);
+    }
+  });
+});
+
+test('Advanced rejects stale team previews after edits, retry or replacement by an identical editor', async t => {
+  const state = capabilityFixture();
+  state.validationReply(() => pendingPreview(reviewedTeam));
+  await mountedApp(t, state, async ({ document, finish }) => {
+    await enterAdvanced(document);
+    await click(document, 'Review package');
+    assert.ok(showsExport(document));
+    await newIdenticalOwner(document);
+    assert.equal(showsExport(document), false);
+    assert.equal(Boolean(handoff(document)), false);
+    await click(document, 'Review package');
+    assert.ok(showsExport(document));
+    const waiting = deferred();
+    state.validationReply(() => waiting.promise);
+    await click(document, 'Review package');
+    assert.equal(showsExport(document), false);
+    assert.equal(Boolean(handoff(document)), false);
+    await newIdenticalOwner(document);
+    await finish(waiting, pendingPreview(reviewedTeam));
+    assert.equal(showsExport(document), false);
+    assert.equal(Boolean(handoff(document)), false);
+    state.validationReply(() => pendingPreview(reviewedTeam));
+    await click(document, 'Review package');
+    assert.ok(showsExport(document));
+    assert.equal(handoff(document).value, `owned-export-draft ${reviewedDigest}`);
+    await act(async () => { document.querySelector('button[aria-label="Linux machine"]').click(); await settle(); });
+    assert.equal(showsExport(document), false);
+    assert.equal(Boolean(handoff(document)), false);
+    assert.equal(button(document, 'Download deployment').disabled, true);
+    for (const invalid of [undefined, '  ', { stale: true }]) {
+      state.validationReply(() => pendingPreview(invalid));
+      await click(document, 'Review package');
+      assert.equal(showsExport(document), false);
+    }
+    assert.deepEqual(state.downloads, []);
+  });
+});
+
+async function upload(document, text) {
+  const input = document.querySelector('.app-shell input[type="file"][accept="application/json,.json"]');
+  const file = new File([text], 'source.json', { type: 'text/plain' });
+  Object.defineProperty(input, 'files', { configurable: true, value: [file] });
+  await act(async () => {
+    input.dispatchEvent(new document.defaultView.Event('change', { bubbles: true }));
+    await settle();
+  });
+}
+
+async function editSource(document, source) {
+  const editor = document.querySelector('textarea[aria-label="Blueprint JSON"]');
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(document.defaultView.HTMLTextAreaElement.prototype, 'value').set.call(editor, source);
+    editor.dispatchEvent(new document.defaultView.Event('input', { bubbles: true }));
+    await settle();
+  });
+}
+
+test('Advanced sends the exact uploaded bytes and editor JSON so duplicate fields reach the validator', async t => {
+  const state = fixture();
+  await mountedApp(t, state, async ({ document }) => {
+    await enterAdvanced(document);
+    const raw = '{\r\n  "project": {"slug":"café 🚀", "slug":"last"}, "requirements": {}, "requirements": {}\r\n}\r\n';
+    const received = [];
+    state.importReply(options => {
+      received.push(options);
+      return jsonResponse({ detail: 'Duplicate fields rejected.' }, 422);
+    });
+    await upload(document, raw);
+    assert.equal(received.length, 1);
+    assert.equal(received[0].headers['Content-Type'], 'application/json');
+    assert.deepEqual(Buffer.from(await received[0].body.arrayBuffer()), Buffer.from(raw));
+    assert.match(alerts(document), /Duplicate fields rejected/);
+    await click(document, 'Source');
+    const editorText = raw.replaceAll('\r\n', '\n');
+    await editSource(document, editorText);
+    await click(document, 'Apply blueprint');
+    assert.equal(received.length, 2);
+    assert.equal(received[1].body, editorText);
+    assert.equal(received[1].headers['Content-Type'], 'application/json');
+    assert.match(document.querySelector('[aria-label="Blueprint source"]').textContent, /Duplicate fields rejected/);
+    assert.deepEqual(JSON.parse(state.values.get(DRAFT_KEY)), plan());
+  });
+});
+
+test('a superseded import cannot apply a blueprint or report an error to a new owner or draft', async t => {
+  const state = fixture();
+  await mountedApp(t, state, async ({ document, finish }) => {
+    const original = plan(), obsolete = plan(), latest = plan();
+    obsolete.project.name = 'Old import';
+    latest.project.name = 'Later import';
+    await enterAdvanced(document);
+    for (const scenario of ['editor', 'edit', 'import']) {
+      for (const failed of [false, true]) {
+        const waiting = deferred();
+        state.importReply((options, body) => body.project.name === obsolete.project.name
+          ? waiting.promise : jsonResponse({ blueprint: body }));
+        await upload(document, JSON.stringify(obsolete));
+        if (scenario === 'editor') await newIdenticalOwner(document);
+        if (scenario === 'edit') {
+          await act(async () => {
+            document.querySelector('button[aria-label="Linux machine"]').click();
+            await settle();
+          });
+          await act(async () => {
+            document.querySelector('button[aria-label="Undo last change"]').click();
+            await settle();
+          });
+        }
+        if (scenario === 'import') await upload(document, JSON.stringify(latest));
+        await finish(waiting, failed ? jsonResponse({ detail: 'Old import refusal.' }, 422)
+          : jsonResponse({ blueprint: obsolete }));
+        assert.equal(alerts(document), '');
+        assert.deepEqual(JSON.parse(state.values.get(DRAFT_KEY)), scenario === 'import' ? latest : original);
+      }
+    }
+  });
+});
+
+test('opening Source keeps the reviewed requirements when an earlier file import finishes', async t => {
+  const state = capabilityFixture();
+  state.validationReply(() => pendingPreview(reviewedTeam));
+  await mountedApp(t, state, async ({ document, finish }) => {
+    await enterAdvanced(document);
+    await click(document, 'Review package');
+    const original = JSON.parse(state.values.get(DRAFT_KEY));
+    const obsolete = structuredClone(original);
+    obsolete.requirements['planner:main'].needs[0].resource = 'other-channel';
+    const waiting = deferred();
+    state.importReply(() => waiting.promise);
+    await upload(document, JSON.stringify(obsolete));
+    await click(document, 'Source');
+    await finish(waiting, jsonResponse({ blueprint: obsolete }));
+    const editor = document.querySelector('textarea[aria-label="Blueprint JSON"]');
+    assert.deepEqual(JSON.parse(editor.value), original);
+    assert.deepEqual(JSON.parse(state.values.get(DRAFT_KEY)), original);
+    await click(document, 'Cancel');
+    assert.ok(showsExport(document));
+  });
+});
+
+test('editing or dismissing the JSON source retires a pending import', async t => {
+  const state = fixture();
+  await mountedApp(t, state, async ({ document, finish }) => {
+    await enterAdvanced(document);
+    const obsolete = plan();
+    obsolete.project.name = 'Old JSON';
+    await click(document, 'Source');
+    for (const scenario of ['edit', 'close']) {
+      const waiting = deferred();
+      state.importReply(() => waiting.promise);
+      await editSource(document, JSON.stringify(obsolete));
+      await click(document, 'Apply blueprint');
+      if (scenario === 'edit') await editSource(document, JSON.stringify(plan()));
+      else await click(document, 'Cancel');
+      await finish(waiting, jsonResponse({ blueprint: obsolete }));
+      assert.deepEqual(JSON.parse(state.values.get(DRAFT_KEY)), plan());
+      assert.equal(!!document.querySelector('[aria-label="Blueprint source"]'), scenario === 'edit');
+    }
+  });
+});
+
+async function fillRequirement(document, fields) {
+  const form = document.querySelector('#read-requirement');
+  assert.ok(form);
+  await act(async () => {
+    for (const [name, value] of Object.entries(fields)) {
+      const input = form.elements.namedItem(name);
+      Object.getOwnPropertyDescriptor(Object.getPrototypeOf(input), 'value').set.call(input, value);
+      input.dispatchEvent(new document.defaultView.Event(input.tagName === 'SELECT' ? 'change' : 'input', { bubbles: true }));
+    }
+  });
+}
+
+test('Advanced authors, reviews and saves service reads, then invalidates the review on change', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const state = fixture(), draft = plan();
+  draft.agent_classes[0].tools.read_only = true;
+  state.values.set(DRAFT_KEY, JSON.stringify(draft));
+  state.validationReply(() => pendingPreview(reviewedTeam));
+  await mountedApp(t, state, async ({ document }) => {
+    const requirements = () => JSON.parse(state.values.get(DRAFT_KEY)).requirements;
+    const action = async label => act(async () => {
+      const node = document.querySelector('button[aria-label="' + label + '"]');
+      assert.ok(node && !node.disabled, label);
+      node.click();
+      await settle();
+    });
+    await enterAdvanced(document);
+    await click(document, 'Connections');
+    await click(document, 'Add read requirement');
+    const fields = { operation: 'messages.history', resource: 'launch-channel', purpose: 'weekly-summary' };
+    await fillRequirement(document, fields);
+    await click(document, 'Add requirement');
+    const startup = { role: 'service_connector', effect: 'read', ...fields };
+    assert.deepEqual(requirements()['planner:main'].needs, [startup]);
+    await click(document, 'Add read requirement');
+    await fillRequirement(document, { ...fields, group: 'may_request' });
+    await click(document, 'Add requirement');
+    assert.match(document.querySelector('.requirement-error[role=alert]').textContent, /already has/);
+    await click(document, 'Cancel');
+    await click(document, 'Review team');
+    assert.ok(showsExport(document));
+    assert.deepEqual(state.calls.findLast(call => call.url === '/api/blueprint/validate').body,
+      { ...draft, requirements: requirements() });
+    await click(document, 'Save team JSON');
+    assert.equal(await state.blobs.get(state.downloads[0].href).text(), reviewedTeam);
+    await click(document, 'Connections');
+    const row = 'messages.history on launch-channel for planner:main';
+    await action('Edit ' + row);
+    await fillRequirement(document, { group: 'may_request', purpose: 'extra-context' });
+    await click(document, 'Save changes');
+    const optional = { ...startup, purpose: 'extra-context', review: 'operator' };
+    assert.deepEqual(requirements()['planner:main'], { needs: [], may_request: [optional] });
+    await click(document, 'Deployment');
+    assert.equal(showsExport(document), false);
+    assert.equal(button(document, 'Download deployment').disabled, true);
+    await click(document, 'Review package');
+    assert.equal(showsExport(document), false, 'A fresh digest for the old startup read cannot replace the optional request');
+    state.validationReply(() => pendingPreview(teamSource([], [{ member: 'planner:main', ...optional }])));
+    await click(document, 'Review package');
+    const handoff = document.querySelector('[aria-label="Portable team definition"]');
+    assert.match(handoff.textContent, /member asks for an optional read in a reply/);
+    assert.doesNotMatch(handoff.textContent, /Configure every startup read/);
+    assert.match(handoff.textContent, /optional reads still missing/);
+    assert.match(handoff.textContent, /\/prepare-read NEW_FILE/);
+    assert.match(handoff.textContent, /restarts the idle team/);
+    assert.match(handoff.textContent, /member, operation, resource and purpose/);
+    assert.match(handoff.textContent, /in chat leaves the tool closed/);
+    await click(document, 'Connections');
+    await action('Undo last change');
+    assert.deepEqual(requirements()['planner:main'].needs, [startup]);
+    await action('Redo last change');
+    assert.deepEqual(requirements()['planner:main'].may_request, [optional]);
+    await action('Remove ' + row);
+    assert.equal(requirements(), undefined);
+    await action('Undo last change');
+    assert.deepEqual(requirements()['planner:main'].may_request, [optional]);
+    assert.equal(state.calls.some(call => call.url === '/api/blueprint/package'), false);
+  });
+});
+
+test('A mixed plan can go to Connect without exporting the team or installing anything', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const state = capabilityFixture();
+  const draft = JSON.parse(state.values.get(DRAFT_KEY));
+  draft.agent_classes[0].tools.read_only = false;
+  const member = 'planner:main', rows = draft.requirements[member];
+  const upload = { operation: 'build.publish', role: 'service_connector', resource: 'studio-daily',
+    effect: 'write', purpose: 'game-release', review: 'operator' };
+  rows.may_request.push(upload);
+  state.values.set(DRAFT_KEY, JSON.stringify(draft));
+  const requirements = { schema_version: 1, project: draft.project.slug,
+    needs: [{ ...rows.needs[0], member }], may_request: [{ ...upload, member }] };
+  const previewFor = result => jsonResponse({ valid: true, files: [], resolved: { requirements: result },
+    package_availability: { available: false, reason: 'This host cannot resolve the declared operations.' } });
+  await mountedApp(t, state, async ({ document }) => {
+    await enterAdvanced(document);
+    for (const may_request of [[], [{ ...upload, member: 'editor:main' }], [{ ...upload, member, effect: 'read' }]]) {
+      state.validationReply(() => previewFor({ ...requirements, may_request }));
+      await click(document, 'Review package');
+      assert.equal(document.querySelector('[aria-label="Connect tool plan"]') === null, true);
+      assert.equal(button(document, 'Download deployment').disabled, true);
+      assert.deepEqual(state.downloads, []);
+    }
+    state.validationReply(() => previewFor(requirements));
+    await click(document, 'Review package');
+    assert.equal(showsExport(document), false);
+    assert.equal(button(document, 'Download deployment').disabled, true);
+    const preview = document.querySelector('[aria-label="Connect tool plan"]');
+    assert.deepEqual(JSON.parse(preview.querySelector('pre').textContent), requirements);
+    const before = state.calls.length;
+    await click(document, 'Save tool plan');
+    assert.equal(state.calls.length, before);
+    assert.equal(state.downloads.length, 1);
+    const [{ name, href }] = state.downloads;
+    assert.equal(name, 'owned-export-draft.requirements.json');
+    assert.deepEqual(JSON.parse(await state.blobs.get(href).text()), requirements);
+  });
 });

@@ -669,10 +669,20 @@ class Application:
             self.integration = await await_value(factory(self.context))
             if self.integration is None:
                 raise ValueError("application.build(context) must return an integration object.")
+            # The standalone Meta package has a fixed roster and no controller
+            # review assets. Reject incompatible hooks in --application-check
+            # as well as startup, before consulting any roster or review hook.
+            selection = self.deployment.get("runtimeCandidate")
+            ordinary_meta = isinstance(selection, dict) and selection.get("source") == "meta-product"
             for name in ("tools_for_agent", "select_host_tools", "schedule_runnables", "start", "stop", "on_console_input", "desired_roster", "admission_roster", "desired_edges", "retain_member_mcp", "lookup_member_mcp", "observe_member_mcp_requirement", "frontend_management", "controller_review_factory", "console_login_factory"):
                 hook = getattr(self.integration, name, None)
                 if hook is not None and not callable(hook):
                     raise ValueError(f"Application {name} must be callable.")
+                if ordinary_meta and hook is not None:
+                    if name == "controller_review_factory":
+                        raise ValueError("The ordinary Meta package does not support controller_review_factory.")
+                    if name in {"desired_roster", "desired_edges", "admission_roster"}:
+                        raise ValueError(f"The ordinary Meta package requires a fixed roster. Remove the {name} hook.")
             fields = application_fields(self.context.root)
             authenticated_console = console_configuration(self.context.root, fields)
             if getattr(self.integration, "on_console_input", None) and not authenticated_console:
@@ -1304,11 +1314,13 @@ def doctor(spec, *, application_startup=None):
         checks = [("Python 3.11+", sys.version_info >= (3, 11)),
                   ("Meta SDK", sdk_available((("meerkat_meta.builder", ("MetaBuilderConfig",)),
                                              ("meerkat_meta.runtime", ("MetaRuntime",))))),
-                  ("Toolkit SDK", sdk_available((("meerkat_toolkit.application_runtime", ("ToolkitApplicationRuntime",)),
-                                                ("meerkat_toolkit.host_control", ("ToolkitMobKitRuntime", "HostBootstrapSelection",
-                                                                                "SelectedHostArtifact", "ApplicationPreparation"))))),
                   ("Official MCP SDK", importlib.util.find_spec("mcp") is not None),
                   ("Selected application gateway", gateway_verified)]
+        if getattr(application_startup, "requires_toolkit", True):
+            checks.append(("Toolkit SDK", sdk_available((
+                ("meerkat_toolkit.application_runtime", ("ToolkitApplicationRuntime",)),
+                ("meerkat_toolkit.host_control", ("ToolkitMobKitRuntime", "HostBootstrapSelection",
+                                                "SelectedHostArtifact", "ApplicationPreparation"))))))
     fields = [*spec["environment"], *application_fields(ROOT, (field["key"] for field in spec["environment"]))]
     authenticated_console = console_configuration(ROOT, fields)
     authentication = console_authentication_choice(ROOT, fields) if authenticated_console else None
@@ -1851,7 +1863,8 @@ async def run(spec, args, *, application_startup=None):
                 # Optional, explicitly selected private setup component. Its
                 # installation owner supplies the qualified canonical prefix;
                 # application support/source and login authority remain theirs.
-                connect_binary = os.environ.get("MOBKIT_CONNECT_BIN")
+                connect_binary = (os.environ.get("MOBKIT_CONNECT_BIN")
+                    if getattr(application_startup, "requires_toolkit", True) else None)
                 if connect_binary:
                     from console_binding import application_console_options
                     presentation = application_console_options(application, connect_binary,

@@ -30,10 +30,14 @@ execution, typed events, providers, tools, persistence, runtime control and
 multi-agent orchestration, and every surface and product builds on its
 contracts.
 
-This repository holds the whole platform in one Cargo workspace: the Core
-runtime and the products built around it. Core, Meta and Connect release
-together under one Meerkat version, each through its own release path. Meta
-Forge keeps a version line of its own. See [Releases](#releases).
+This repository holds the whole platform in one Cargo workspace. Core and
+Meta share a release version. Connect and Forge have their own packages.
+See [Releases](#releases).
+
+**[Build a colony or give one agent new tools](meta/installer/COLONY.md)**.
+Choose the [prebuilt Connect and Forge package](meta/installer/release/colony/README.md)
+when your platform is listed, or use the source quickstart. Both include
+Forge's local interview, the Connect agent CLI and the standalone colony host.
 
 ## Products
 
@@ -51,10 +55,9 @@ packaging of agent applications built on Meta.
 
 ## Releases
 
-Meerkat has one version number. Core, Meta and Connect release together with
-matched versions (Meerkat 0.9.9 means Core 0.9.9, Meta 0.9.9 and Connect
-0.9.9), and each product publishes through its own release workflow, tag and
-packages:
+Each product has a separate release workflow and tag. A Core tag includes
+the workspace source. Check each product's release for the published
+archives, supported platforms and compatible versions.
 
 | Product | Tag | Publishes |
 |---------|-----|-----------|
@@ -384,8 +387,12 @@ of more than 100 integrations with agent-led discovery and installation beyond
 it: describe a task, review the proposed software and access, and let Connect
 guide the setup. Core and `rkat` do not depend on Connect.
 
-Connect is published as a complete CLI archive for Apple silicon macOS and for
-Linux x86_64. To set up a first integration:
+For an agent that discovers missing tools and asks for access during the
+same session, [build and run `meerkat-connect agent`](meta/installer/COLONY.md#give-one-agent-a-missing-tool)
+from this checkout. This works independently of Forge.
+
+For the separate realm setup workflow, use a Connect release that has an
+archive for your platform and follow its version requirements.
 
 1. Download the archive for your platform
    (`meerkat-connect-<version>-<platform>.tar.gz`) and its `.sha256` file from
@@ -422,10 +429,14 @@ and behavior, and build a deployment package you can review and install. Forge
 is the setup and application authoring tool in Meerkat Meta. It is a developer
 alpha and keeps its own version line.
 
-Forge opens from a prepared package, not from a source checkout. Download the
-package for your platform (Apple silicon macOS or Linux x86_64) from a Forge
-release, unpack it into a new folder you will keep, open a terminal there and
-run:
+To interview the Guide and run a local colony, follow the
+[download guide](meta/installer/release/colony/README.md) for an available
+`colony-v` release or the [source quickstart](meta/installer/COLONY.md)
+for a clean Git checkout.
+
+To use the packaged application wizard, download a prepared ZIP for your
+platform from a Forge release. Unpack it into a new folder you will keep,
+open a terminal there and run the launcher.
 
 ```bash
 bash start.sh

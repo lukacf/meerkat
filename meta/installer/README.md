@@ -4,6 +4,10 @@ Turn an idea into an agent application through a guided conversation. Answer
 one focused question at a time, inspect the proposed team and behavior, and
 build a deployment package you can review and install.
 
+**[Run Forge, Connect and a local colony from source](COLONY.md)** for
+the 0.9.28 checkout. Start with a guided interview, give a single agent
+a missing tool, or run an exported team independently.
+
 Forge is a developer alpha. The current Meta 0.9 preview opens from a complete,
 prepared product archive. Its generated README and manifest identify the
 selected platform, SDKs and native runtime. A source checkout alone is not that
@@ -15,6 +19,54 @@ Core runs agents and mobs; Meta composes applications around
 that runtime with identity, policy and Console. Forge guides design, authoring
 and packaging. See the [Meta/MobKit documentation](https://docs.rkat.ai/mobkit/introduction)
 for the application layer and its relationship to Core.
+
+## Start a local colony from source
+
+On a private Linux or macOS computer with a trusted Meerkat checkout,
+Python 3.11+, Node 20+, npm and the workspace Rust toolchain, run this
+from the repository root.
+
+```sh
+./meta/installer/meta-forge serve --colony
+```
+
+Open the printed address, choose a Guide provider and describe the job.
+For example, ask for a producer who makes a new private web game each day
+and a second agent who checks it. Tell the Guide you want the team to
+run on this computer. Review the plan, choose **Use this plan**, then
+**Set up this colony**. The terminal is where you approve starting the
+team, connecting its tools and scheduling work. Use `/flows` to see what
+you can run. The [local walkthrough](examples/capability-requirements/distribution.md#open-on-this-computer)
+explains model access, Connect discovery and how to keep the team running
+after closing Forge.
+
+The first run builds both executables locally and can take several minutes.
+This source option supports fixed teams, scoped reads and separately
+reviewed private HTML deliveries. It does not install a packaged application
+or publish a site.
+
+### Options for source hosts
+
+- [Open a reviewed team on this computer](examples/capability-requirements/distribution.md#open-on-this-computer)
+  in the foreground Forge terminal. The browser hands off the accepted
+  design without a download. You review it locally before any member starts.
+
+- [Run a local team with Meta alone](ORDINARY_META_HOST.md) for a fixed
+  roster that needs no acquisition helper. The host selects its approved
+  Meta SDK, gateway and dependencies. Existing paired archives keep their
+  original requirements.
+- [Declare the operations each member needs](examples/capability-requirements/README.md)
+  to review startup prerequisites separately from later requests. The source
+  compiler can export these declarations. Packaging refuses unresolved ones.
+- [Export a portable read-only team](examples/capability-requirements/portable.md)
+  for an independent Rust Meta host. The JSON contains a definition and
+  service requirements. The destination supplies the adapters and decisions.
+- Inspect source, release inputs and installation evidence offline. From
+  `meta/installer`, run `python3 -B -m launchkit.compatibility` in the Forge
+  Python environment. Use `--help` for optional receipt, installed directory,
+  gateway and adapter paths. This reports recorded identities and local byte
+  comparisons. It cannot establish that a process is running or that a state
+  migration is safe.
 
 **First time here? Start with [the short setup walkthrough](GETTING_STARTED.md)**
 for the path from an idea to a useful installed job, and how to return safely.
@@ -112,9 +164,13 @@ describes the commands, the JSON output and the exit codes.
 
 ### Maintainer preparation
 
-The Meta 0.9 source launcher stops before dependency preparation when the
-complete product manifest is absent. Installing a Python SDK or running a
-frontend build does not supply its original runtime selection.
+For the local colony launcher, run `./meta-forge serve --colony --prepare-only`
+from this folder to build and verify both executables without starting a
+team. If a previous Python or frontend setup was interrupted, run
+`bash start.sh --prepare-only` here before retrying. Commit any local
+Core and Meta runtime edits first so the Guide can identify its revision.
+
+For a distributable archive, prepare a complete product manifest.
 [The product packager](launchkit/product_distribution.py) assembles the exact
 Meta/Toolkit wheels, selected Connect product, the Guide's own gateway and
 client wheel (the published artifacts of the workspace's Meta release) and
@@ -637,6 +693,32 @@ When the launcher selects a Meta/Toolkit runtime, the builder and reviewer read
 that selection's exact SDK source. Recurring-work guidance stays available, while
 native scheduling capabilities come from the tools actually granted by that
 runtime. Documentation does not establish installed execution.
+
+When members have declared tool requirements, choose **Save tool plan** in
+the guided setup under **Manual exports and terminal setup** or alongside
+unavailable service checks. You can also review the file under **Advanced**
+in the package preview. Forge exports the compiler's requirements even
+when the destination cannot import the whole team. A producer might need to read an
+ideas repository at startup and request a release upload later. The
+[Connect host](../../connect/crates/meerkat-connect/PROVISIONING.md#when-a-colony-needs-tools)
+can match both operations to potential tools. The file grants no access
+and cannot clear pending service checks.
+
+After installation, look for **Schedule a recurring workflow** next to the
+Console link. It appears for a current, verified team with a workflow and
+a member configured for scheduling. Choose the workflow, recipient, time
+and time zone. Review the overlap and missed-run policy, confirm the timing
+and choose **Review in Console**. If you need to sign in, do so, then reopen
+the link from Forge. Check the member, team and workflow before choosing
+**Edit in chat**. This opens an unsent draft in a separate chat tab. Change
+it as needed and choose **Send** when ready. For older Consoles, copy the
+request into that member's chat manually.
+
+The local link carries the team, member, workflow and timing in a URL
+fragment. Anyone can construct a link. The Console checks the live roster
+and messaging access, then shows a review. Only the agent can act on the
+sent request using its granted tools. Check the native scheduler's readback
+for the ID and next run, then check the first result separately.
 
 An optional timing disclosure shows the host's recorded build phases.
 Native runs include tool execution and delivery, so phase durations overlap.

@@ -99,6 +99,12 @@ def _verify_native_bindings(data, target, root=None):
 
 
 def candidate_readme(guide, target, origin, *, guide_wheel_sha256, ordinary=False, glibc_floor=None):
+    # The source launcher and its guide first ship together in Core 0.9.28.
+    colony = "a Meerkat Git checkout containing `meta/installer/COLONY.md`"
+    if (re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", guide.core_version)
+            and tuple(map(int, guide.core_version.split("."))) >= (0, 9, 28)):
+        colony = ("the [source quickstart for the Guide's Core version]"
+                  f"(https://github.com/lukacf/meerkat/blob/v{guide.core_version}/meta/installer/COLONY.md)")
     # The legacy field name carries the resource library's exact host version.
     linux = "Linux x86_64" + (f" with exactly glibc {glibc_floor[0]}.{glibc_floor[1]}" if glibc_floor else "")
     host = (linux if target.target == "linux-x86_64"
@@ -156,8 +162,14 @@ bash start.sh --prepare-only
 ```
 
 The normal entry selects the supplied trusted runtime. You do not need to set
-a factory environment variable or assemble SDK paths. Source-only trees lack
-those package inputs and stop with preparation guidance.
+a factory environment variable or assemble SDK paths.
+
+## Start a local colony from source
+
+For a local colony or a single agent that discovers missing tools, use
+{colony}. Keep this ZIP's application wizard in its own folder.
+The checkout builds the programs for `meta-forge serve --colony`,
+`meerkat-colony open` and `meerkat-connect agent`.
 
 ## Create and use an application
 

@@ -451,32 +451,45 @@ def _sdk_fact_inventory(records, *, package=None, max_files, max_total):
     return values
 
 
+def compare_installed_meta_wheel(meta, *, deployment_root,
+        site_packages, sdk_python, execute_command=None):
+    """Read back one standalone Meta wheel using its own byte format list."""
+    return _compare_installed_sdk_wheels((meta,), deployment_root=deployment_root,
+        site_packages=site_packages, sdk_python=sdk_python, execute_command=execute_command)
+
+
 def compare_installed_meta_toolkit_wheels(meta, toolkit, *, deployment_root,
         site_packages, sdk_python, execute_command=None):
+    """Both members of the previously verified native-host pair are required."""
+    return _compare_installed_sdk_wheels((meta, toolkit), deployment_root=deployment_root,
+        site_packages=site_packages, sdk_python=sdk_python, execute_command=execute_command)
+
+
+def _compare_installed_sdk_wheels(facts, *, deployment_root, site_packages, sdk_python, execute_command):
     """Read back explicit installed SDK bytes and return the original held facts.
 
-    The caller obtains these facts from check_meta_toolkit_wheels and retains
+    The caller obtains these facts from the selected wheel checker and retains
     responsibility for that prior byte check. Constructing facts or comparing
     them here is not provenance, selection, a receipt or native compatibility.
     Both filesystem locations and the selected interpreter must be explicit;
     only existing bytecode checks may run that interpreter. No SDK is imported,
     installed or admitted, and no dependency closure is inferred. This checks
-    the two selected package inventories, not the whole site-packages environment.
+    the selected package inventories, not the whole site-packages environment.
     """
     if __package__ == "launchkit.templates":
         from ..sdk_wheel_integrity import (WheelIntegrityFacts, MAX_WHEEL_FILES, MAX_WHEEL_TOTAL,
-            SUPPORTED_META_VERSIONS, SUPPORTED_TOOLKIT_VERSIONS)
+            SUPPORTED_META_VERSIONS, SUPPORTED_ORDINARY_META_VERSIONS, SUPPORTED_TOOLKIT_VERSIONS)
     else:
         from sdk_wheel_integrity import (WheelIntegrityFacts, MAX_WHEEL_FILES, MAX_WHEEL_TOTAL,
-            SUPPORTED_META_VERSIONS, SUPPORTED_TOOLKIT_VERSIONS)
-    facts = (meta, toolkit)
+            SUPPORTED_META_VERSIONS, SUPPORTED_ORDINARY_META_VERSIONS, SUPPORTED_TOOLKIT_VERSIONS)
+    meta_versions = SUPPORTED_ORDINARY_META_VERSIONS if len(facts) == 1 else SUPPORTED_META_VERSIONS
     require(execute_command is None or callable(execute_command),
         "Installed SDK comparison needs its original selected interpreter executor.")
     selected = []
     required = ({"meerkat_meta/builder.py", "meerkat_meta/runtime.py", "meerkat_meta/_transport.py"},
                 {"meerkat_toolkit/application_runtime.py", "meerkat_toolkit/host_control.py"})
     for item, (distribution, versions), modules in zip(facts,
-            (("meerkat-meta", SUPPORTED_META_VERSIONS),
+            (("meerkat-meta", meta_versions),
              ("meerkat-toolkit", SUPPORTED_TOOLKIT_VERSIONS)), required):
         require(type(item) is WheelIntegrityFacts and item.distribution == distribution
             and type(item.version) is str and item.version in versions and isinstance(item.sha256, str)
@@ -509,9 +522,27 @@ def compare_installed_meta_toolkit_wheels(meta, toolkit, *, deployment_root,
     return facts
 
 
+def install_meta_wheel(meta_path, *, meta, deployment_root, site_packages, sdk_python, require_current,
+        dependency_requirements=None, dependency_wheels=None, execute_command=None):
+    """Install an ordinary Meta SDK without selecting a native-host pair."""
+    return _install_sdk_wheels((meta_path,), (meta,), deployment_root=deployment_root,
+        site_packages=site_packages, sdk_python=sdk_python, require_current=require_current,
+        dependency_requirements=dependency_requirements, dependency_wheels=dependency_wheels,
+        execute_command=execute_command)
+
+
 def install_meta_toolkit_wheels(meta_path, toolkit_path, *, meta, toolkit,
         deployment_root, site_packages, sdk_python, require_current,
         dependency_requirements=None, dependency_wheels=None, execute_command=None):
+    """Install the complete native-host pair. A missing member is an error."""
+    return _install_sdk_wheels((meta_path, toolkit_path), (meta, toolkit), deployment_root=deployment_root,
+        site_packages=site_packages, sdk_python=sdk_python, require_current=require_current,
+        dependency_requirements=dependency_requirements, dependency_wheels=dependency_wheels,
+        execute_command=execute_command)
+
+
+def _install_sdk_wheels(paths, expectations, *, deployment_root, site_packages, sdk_python,
+        require_current, dependency_requirements, dependency_wheels, execute_command):
     """Install caller-selected exact wheels within the existing owned venv.
 
     The synchronous caller fence owns selection and installation permission.
@@ -522,9 +553,9 @@ def install_meta_toolkit_wheels(meta_path, toolkit_path, *, meta, toolkit,
     Failures can leave partial installed changes and are not rolled back.
     """
     if __package__ == "launchkit.templates":
-        from ..sdk_wheel_integrity import check_meta_toolkit_wheels
+        from ..sdk_wheel_integrity import check_meta_wheel, check_meta_toolkit_wheels
     else:
-        from sdk_wheel_integrity import check_meta_toolkit_wheels
+        from sdk_wheel_integrity import check_meta_wheel, check_meta_toolkit_wheels
     require(callable(require_current), "SDK installation needs its original synchronous owner fence.")
     require(execute_command is None or callable(execute_command),
         "SDK installation needs its original selected interpreter executor.")
@@ -544,11 +575,16 @@ def install_meta_toolkit_wheels(meta_path, toolkit_path, *, meta, toolkit,
     require(site_packages is not None and sdk_python is not None,
         "SDK installation requires explicit site-packages and interpreter paths.")
     root = owned_directory(safe_path(deployment_root))
-    data = (read_owned(meta_path, MAX_WHEEL_BYTES), read_owned(toolkit_path, MAX_WHEEL_BYTES))
-    facts = check_meta_toolkit_wheels(*data, meta=meta, toolkit=toolkit)
+    data = tuple(read_owned(path, MAX_WHEEL_BYTES) for path in paths)
+    if len(paths) == 1:
+        facts = (check_meta_wheel(*data, meta=expectations[0]),)
+        compare = compare_installed_meta_wheel
+    else:
+        facts = check_meta_toolkit_wheels(*data, meta=expectations[0], toolkit=expectations[1])
+        compare = compare_installed_meta_toolkit_wheels
     python, site, _ = _sdk_location(root, sdk_python, site_packages)
-    dependencies = (_read_selected_dependency_wheels(dependency_requirements, dependency_wheels)
-        if dependency_requirements is not None else None)
+    dependencies = (_read_selected_dependency_wheels(dependency_requirements, dependency_wheels,
+        meta_only=len(paths) == 1) if dependency_requirements is not None else None)
     current()
     with _selected_staging(".forge-selected-sdk-pair-", root, execute_command) as temp:
         directory = owned_directory(Path(temp), private=True)
@@ -568,14 +604,14 @@ def install_meta_toolkit_wheels(meta_path, toolkit_path, *, meta, toolkit,
         else:
             _selected_command_outcome(execute_command, arguments, pip=True)
         current()
-        compare_installed_meta_toolkit_wheels(*facts, deployment_root=root,
+        compare(*facts, deployment_root=root,
             site_packages=site, sdk_python=python, **command_options)
         current()
         if dependencies is not None:
             _install_selected_dependency_bytes(dependencies, root=root, python=python, current=current,
                 **command_options)
             current()
-            compare_installed_meta_toolkit_wheels(*facts, deployment_root=root,
+            compare(*facts, deployment_root=root,
                 site_packages=site, sdk_python=python, **command_options)
             current()
     current()
@@ -797,7 +833,7 @@ def install_selected_dependency_wheels(requirements, wheels, *, deployment_root,
     return wheels
 
 
-def _read_selected_dependency_wheels(requirements, wheels):
+def _read_selected_dependency_wheels(requirements, wheels, *, meta_only=False):
     """Read and check the original selected batch without changing the venv."""
     if __package__ == "launchkit.templates":
         from ..sdk_wheel_integrity import read_wheel_members, verify_wheel_record
@@ -829,6 +865,8 @@ def _read_selected_dependency_wheels(requirements, wheels):
         name = normalized(match[1])
         require(name not in pins and name not in {"meerkat-meta", "meerkat-toolkit", "meerkat-mobkit"},
             "Dependency pins must be unique and cannot replace the selected SDKs.")
+        require(not meta_only or name != "meerkat-connect",
+            "The ordinary Meta dependency batch cannot include meerkat-connect.")
         pins[name] = match[2], match[3]
     require(len(pins) == len(wheels), "The selected dependency graph and wheel batch differ.")
     pending, names, total = [], set(), 0
@@ -871,13 +909,16 @@ def _read_selected_dependency_wheels(requirements, wheels):
 
 def verify_selected_application_dependencies(content, artifacts):
     """Check accepted application pins against the original exact offline batch."""
-    from ..runtime_candidates import MetaToolkitRuntimeArtifacts, recheck_meta_toolkit_artifacts
-    require(type(artifacts) is MetaToolkitRuntimeArtifacts and type(content) is bytes
+    from ..runtime_candidates import (MetaRuntimeArtifacts, MetaToolkitRuntimeArtifacts,
+        recheck_meta_artifacts, recheck_meta_toolkit_artifacts)
+    require(type(artifacts) in (MetaRuntimeArtifacts, MetaToolkitRuntimeArtifacts) and type(content) is bytes
         and len(content) <= MAX_METADATA_BYTES,
         "Application dependency compatibility needs its bounded accepted source and selected product.")
-    recheck_meta_toolkit_artifacts(artifacts, artifacts.selection)
+    recheck = recheck_meta_artifacts if type(artifacts) is MetaRuntimeArtifacts else recheck_meta_toolkit_artifacts
     target = artifacts.selection
-    pending = _read_selected_dependency_wheels(target.dependency_requirements, target.dependency_wheels)
+    recheck(artifacts, target)
+    pending = _read_selected_dependency_wheels(target.dependency_requirements, target.dependency_wheels,
+        meta_only=type(artifacts) is MetaRuntimeArtifacts)
     selected = {name: (filename.split("-")[1], sha256)
         for name, filename, _, sha256 in pending}
     names = set()
@@ -893,7 +934,7 @@ def verify_selected_application_dependencies(content, artifacts):
             and (match[3] is None or selected[name][1] == match[3]),
             "An accepted application dependency is absent or different in the selected offline batch. No runtime files were changed.")
         names.add(name)
-    recheck_meta_toolkit_artifacts(artifacts, target)
+    recheck(artifacts, target)
 
 
 def _install_selected_dependency_bytes(pending, *, root, python, current, execute_command=None):

@@ -18,7 +18,8 @@ import re
 from threading import RLock
 import uuid
 
-from .connect_installer_caller import CustodyError, MAX_INPUT_BYTES, _json, _private_directory, _read
+from .meta_host_startup import (CustodyError, ExactFile, MAX_INPUT_BYTES, _file_identity, _json,
+    _ModelConfiguration, _private_directory, _private_parent, _read)
 from .deployment import DeploymentService, read_receipt
 from .deployment_application_bootstrap import (FRESH_ENTRY_NAME, bootstrap_installation_binding,
     require_owner_installation, same_installation_apart_from_staged_update)
@@ -33,9 +34,10 @@ from .local_application_factory import LocalApplicationFactory, _replacement_sup
 from .local_application_source import (ORDINARY_SOURCE_UNAVAILABLE,
     create_local_application_source, _guide, _store_identity)
 from .projects import DraftConflict
-from .runtime_selection import MetaToolkitRuntimeTarget, parse_candidate_selection
+from .runtime_selection import (MetaRuntimeTarget, MetaToolkitRuntimeTarget, PRODUCT_TARGET_TYPES,
+    parse_candidate_selection)
 from .ordinary_application_source import (OrdinaryApplicationHost, RetainedOrdinaryApplication,
-    create_ordinary_application_source, ordinary_application)
+    create_ordinary_application_source, ordinary_application, selected_meta_gateway)
 
 
 @dataclass(frozen=True)
@@ -106,29 +108,36 @@ class LocalApplicationRegistry:
             except (TypeError, ValueError) as error:
                 raise CustodyError("Application declarations need their exact guide and version.") from error
         self.application_configuration_selection = application_configuration_selection
+        if type(runtime_target) is MetaRuntimeTarget:
+            if replacement_selection is not None:
+                raise CustodyError("An ordinary Meta application cannot select a Connect replacement owner.")
+            selected = selected_meta_gateway(runtime_target)
+            if ordinary_meta_gateway is None:
+                ordinary_meta_gateway = selected
+            elif ordinary_meta_gateway != selected:
+                raise CustodyError("Select the ordinary Meta gateway pinned with this SDK.")
         if ordinary_meta_gateway is not None:
-            from .connect_installer_caller import ExactFile, _private_parent
             if (type(ordinary_meta_gateway) is not ExactFile
-                    or type(runtime_target) is not MetaToolkitRuntimeTarget
+                    or type(runtime_target) not in PRODUCT_TARGET_TYPES
                     or manual_host is not None or remote_control_selection is not None):
                 raise CustodyError("Select the original local ordinary Meta gateway with its accepted SDK product.")
             _private_parent(ordinary_meta_gateway.path)
             ordinary_meta_gateway.verify(executable=True)
-        from .connect_application_update_startup import _file_identity
         self.ordinary_meta_gateway = ordinary_meta_gateway
         self._ordinary_gateway_selection = ordinary_meta_gateway
         self._ordinary_gateway_identity = (None if ordinary_meta_gateway is None else
             _file_identity(ordinary_meta_gateway.path))
         if (type(retained_ordinary_applications) is not tuple
                 or retained_ordinary_applications and (manual_host is not None or remote_control_selection is not None
-                    or type(runtime_target) is not MetaToolkitRuntimeTarget)):
+                    or type(runtime_target) not in PRODUCT_TARGET_TYPES)):
             raise CustodyError("Select retained ordinary applications through their original local launcher.")
-        from .connect_installer_caller import ExactFile, _private_parent
         retained, seen = [], set()
         for entry in retained_ordinary_applications:
             if (type(entry) is not RetainedOrdinaryApplication
-                    or type(entry.runtime_target) is not MetaToolkitRuntimeTarget
-                    or type(entry.gateway) is not ExactFile):
+                    or type(entry.runtime_target) not in PRODUCT_TARGET_TYPES
+                    or type(entry.gateway) is not ExactFile
+                    or type(entry.runtime_target) is MetaRuntimeTarget
+                        and entry.gateway != selected_meta_gateway(entry.runtime_target)):
                 raise CustodyError("Select each retained application's exact native runtime and ordinary gateway.")
             key = (_identity(entry.guide_id), _identity(entry.deployment_id))
             _identity(entry.build_id)
@@ -155,7 +164,7 @@ class LocalApplicationRegistry:
                 or implementation.guide.store is not guide_store
                 or deployment.guide.store is not guide_store
                 or deployment.implementation is not implementation
-                or runtime_target is not None and type(runtime_target) is not MetaToolkitRuntimeTarget
+                or runtime_target is not None and type(runtime_target) not in PRODUCT_TARGET_TYPES
                 or manual_host is not None and type(manual_host) is not ForgeApplicationHost):
             raise CustodyError("The registry needs its actual services and trusted launcher selections.")
         self.guide_store, self.implementation, self.deployment = guide_store, implementation, deployment
@@ -163,7 +172,6 @@ class LocalApplicationRegistry:
         self.model_configuration = deepcopy(model_configuration)
         self._model_custody = None
         if model_configuration is not None:
-            from .connect_application_startup import _ModelConfiguration
             self._model_custody = _ModelConfiguration.observe(self.model_configuration)
         self._original_model_custody = self._model_custody
         self.remote_control_selection = remote_control_selection
@@ -193,7 +201,6 @@ class LocalApplicationRegistry:
 
     def _require_registry(self):
         self._selected_model_configuration()
-        from .connect_application_update_startup import _file_identity
         if (self.ordinary_meta_gateway is not self._ordinary_gateway_selection
                 or self.ordinary_meta_gateway is not None and
                     _file_identity(self.ordinary_meta_gateway.path) != self._ordinary_gateway_identity):
@@ -256,11 +263,15 @@ class LocalApplicationRegistry:
             plan = self._current_plan(guide_id, guide_version)
             from .compiler import _product_application_supported
             from .blueprint import Blueprint
-            if (ordinary_application(plan) and self.ordinary_meta_gateway is None
-                    and not _product_application_supported(Blueprint.model_validate(plan),
-                        runtime_target=self._runtime_target_for_blueprint(plan))):
+            target = self._runtime_target_for_blueprint(plan)
+            ordinary = ordinary_application(plan)
+            if type(target) is MetaRuntimeTarget and not ordinary:
+                raise CustodyError("This Meta runtime supports local applications without capability requirements, "
+                    "acquisition or Rust tool bundles.")
+            if (ordinary and self.ordinary_meta_gateway is None
+                    and not _product_application_supported(Blueprint.model_validate(plan), runtime_target=target)):
                 raise CustodyError(ORDINARY_SOURCE_UNAVAILABLE)
-            return {"runtime_target": self._runtime_target_for_blueprint(plan)}
+            return {"runtime_target": target}
 
     def legacy_ordinary_continuation(self, guide_id, build_id):
         """Read the predecessor's signed route and retain its launcher gateway.
@@ -353,7 +364,7 @@ class LocalApplicationRegistry:
             selection = workspace.framework_provenance().get("runtime_candidate")
             target = parse_candidate_selection(selection) if selection is not None else None
             manual = self.manual_host if self.manual_host is not None and self.manual_host.applies(guide_id) else None
-            if manual is None and type(target) is not MetaToolkitRuntimeTarget:
+            if manual is None and type(target) not in PRODUCT_TARGET_TYPES:
                 if source_build_id is not None:
                     raise CustodyError("An ordinary workspace cannot replace a selected product source owner.")
                 self._ordinary_builds.add(key)
@@ -391,6 +402,8 @@ class LocalApplicationRegistry:
                         output_directory=directory / "ordinary-application-source",
                         require_current=self._require_registry,
                         model_configuration=self._selected_model_configuration())
+            elif type(target) is MetaRuntimeTarget:
+                raise CustodyError("The selected Meta runtime requires an ordinary local application source.")
             elif previous is not None:
                 original = previous.factory
                 if type(original) is not LocalApplicationFactory:
@@ -472,7 +485,7 @@ class LocalApplicationRegistry:
             host = chosen.host if chosen is not None else manual
         selection = receipt.get("runtime_candidate")
         target = parse_candidate_selection(selection) if selection is not None else None
-        if host is None and (retained is not None or type(target) is MetaToolkitRuntimeTarget):
+        if host is None and (retained is not None or type(target) in PRODUCT_TARGET_TYPES):
             raise CustodyError("This product installation needs its retained original host; saved files cannot select it.")
         if host is not None and (target != host._target
                 or chosen is not None and receipt.get("guide_version") != chosen.guide_version):
@@ -582,7 +595,7 @@ class LocalApplicationRegistry:
             raise CustodyError("The original ordinary build receipt or selected source changed.")
         selection = self.implementation._retained_runtime_candidate(directory, frozen)
         target = parse_candidate_selection(selection) if selection is not None else None
-        if type(target) is MetaToolkitRuntimeTarget:
+        if type(target) in PRODUCT_TARGET_TYPES:
             raise CustodyError("This product Build needs its retained original local source host.")
         if (self.implementation._directory(guide_id) != directory
                 or _private_directory(directory) != directory_identity
@@ -625,7 +638,7 @@ class LocalApplicationRegistry:
         bind_accepted_build_inventory(self, host, guide_id, build_id, publish=True)
         # Start would refuse host-managed models without this launcher's
         # application model configuration; Install says so before any worker.
-        from .connect_application_startup import _managed_model_classes
+        from .meta_host_startup import _managed_model_classes
         if (_managed_model_classes({"classes": host._blueprint["agent_classes"]})
                 and self._selected_model_configuration() is None):
             raise DraftConflict(MANAGED_MODELS_WITHOUT_CUSTODY)
@@ -764,7 +777,7 @@ class LocalApplicationRegistry:
             if key in self._installations or not set_up and build_key in self._builds:
                 return False
             selection = receipt.get("runtime_candidate")
-            if selection is None or type(parse_candidate_selection(selection)) is not MetaToolkitRuntimeTarget:
+            if selection is None or type(parse_candidate_selection(selection)) not in PRODUCT_TARGET_TYPES:
                 return False
         if not deployment.lock.locked():
             raise CustodyError("Reconnect setup through the original claimed installation action.")
@@ -913,7 +926,7 @@ class LocalApplicationRegistry:
                     or not _set_up(directory) and (guide_id, build_id) in self._builds):
                 return None
             selection = receipt.get("runtime_candidate")
-            if selection is None or type(parse_candidate_selection(selection)) is not MetaToolkitRuntimeTarget:
+            if selection is None or type(parse_candidate_selection(selection)) not in PRODUCT_TARGET_TYPES:
                 return None
             snapshot, files = deployment._installed_configuration(guide_id, deployment_id, with_files=True)
             _, receipt, destination, _, _, _ = snapshot

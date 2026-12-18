@@ -32965,6 +32965,36 @@ button.workgraph-drawer__link-title:focus-visible {
 .logline--warn {
   background: color-mix(in oklch, var(--warn) 5%, transparent);
 }
+.schedule-link {
+  width: min(34rem, calc(100vw - 2rem));
+  max-height: 85dvh;
+  padding: 1.25rem;
+  border: 1px solid var(--_cc-border-soft);
+  border-radius: 14px;
+  background: var(--_cc-surface-overlay);
+  color: var(--_cc-foreground);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.schedule-link::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+.schedule-link h2 {
+  font-size: 1.125rem;
+  margin: 0;
+}
+.schedule-link blockquote {
+  background: var(--_cc-surface-soft);
+  padding: 0.875rem;
+  border-radius: 8px;
+  margin: 1rem 0;
+}
+.schedule-link__actions {
+  display: flex;
+  gap: 0.5rem;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
 
 /* src/panels/CoordinationTrends.css */
 .coordination-trends__agent {

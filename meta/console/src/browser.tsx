@@ -24,7 +24,7 @@ function boot(): void {
     );
     return;
   }
-  createConsoleApp(root, { baseUrl: resolveBaseUrl() });
+  createConsoleApp(root, { baseUrl: resolveBaseUrl(), allowScheduleLinks: true });
 }
 
 if (document.readyState === "loading") {

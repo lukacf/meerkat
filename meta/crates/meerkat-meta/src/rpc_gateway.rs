@@ -40078,6 +40078,7 @@ mod steward_promotion_gate_tests {
         let launch = Launch::start(State::new(), json!({}), Steward::NotListening).await;
         let (_, gate) = launch.raise(TITLE, BODY).await;
         let pending_id = id_of(&gate);
+        assert!(launch.runtime.persist_gating_state().await);
         assert_eq!(
             launch.runtime.store_gating_state().await,
             GatingStateStored::Stored
@@ -40104,6 +40105,7 @@ mod steward_promotion_gate_tests {
             rejected["error"]["data"]["kind"],
             "gating_commit_unconfirmed"
         );
+        assert!(!launch.runtime.persist_gating_state().await);
         assert_eq!(
             launch.runtime.store_gating_state().await,
             GatingStateStored::NotStored,
@@ -40122,6 +40124,7 @@ mod steward_promotion_gate_tests {
 
         state.store_gating_document(Some("no gating state")).await;
         let launch = Launch::start(state, json!({}), Steward::NotListening).await;
+        assert!(!launch.runtime.persist_gating_state().await);
         assert_eq!(
             launch.runtime.store_gating_state().await,
             GatingStateStored::NotKept

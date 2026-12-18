@@ -16,7 +16,8 @@ import "./evolving-plan.css";
 import { ProposalSimulation } from "./proposal-simulation.jsx";
 import { ForgeWelcomePortrait } from "./first-experience.jsx";
 import { firstProposalStatus } from "./first-proposal-status.mjs";
-import { packagePreparationReason } from "./package-availability.mjs";
+import { packageAvailability, packagePreparationReason } from "./package-availability.mjs";
+import { CapabilityRequirements } from "./capability-requirements.jsx";
 import { NativeBundleSelection } from "./native-bundle-selection.jsx";
 import { IncomingDataReview } from "./incoming-data-review.jsx";
 
@@ -40,7 +41,7 @@ function Arrow({ size = 16 }) {
   );
 }
 
-function AgentRow({ agent, disabled, instanceLimit, canDecrease, onRequestChange, onResize }) {
+function AgentRow({ agent, disabled, canIncrease, canDecrease, onRequestChange, onResize }) {
   const [expanded, setExpanded] = useState(false);
   const tools = toolSummary(agent.tools);
   return (
@@ -101,7 +102,7 @@ function AgentRow({ agent, disabled, instanceLimit, canDecrease, onRequestChange
           </button>
           <span>{agent.instances}</span>
           <button
-            disabled={disabled || agent.instances >= instanceLimit}
+            disabled={disabled || !canIncrease}
             aria-label={`Ask guide for more ${agent.name} agents`}
             onClick={() =>
               onResize
@@ -126,7 +127,7 @@ export function AcquisitionReview({ plan, state, disabled = false, onRequestChan
   const agent = plan.agent_classes.find((item) => item.id === classId);
   const member = agent?.members?.find((item) => item.key === memberKey);
   const helperName = member?.name || (agent?.instances > 1 ? `${agent.name} ${memberKey}` : agent?.name);
-  const packageReason = packagePreparationReason(state, plan);
+  const packageReason = !plan.requirements && packagePreparationReason(state, plan);
   return <section aria-label="Connection preparation">
     <div className="ep-section-heading"><h3>Connection preparation</h3><span>Planned capability</span></div>
     <div className="ep-card">
@@ -241,6 +242,7 @@ export function EvolvingPlan({
     0;
   const disabled = busy || pending;
   const packageReason = packagePreparationReason(state, plan);
+  const packagePending = packageReason || (plan?.requirements && !packageAvailability(state, plan)?.available);
   const facts = setupFacts(pendingDraftContext
     ? { brief: null, answers: [], completed_stages: [], status: "question" }
     : checkedDraftContext ? { ...state, brief: designBrief } : state, plan);
@@ -290,7 +292,7 @@ export function EvolvingPlan({
         {plan && (
           <div className="ep-plan-status">
             <span
-              className={`ep-status-dot ${!previewingDraft && state?.status === "ready" ? "is-ready" : ""}`}
+              className={`ep-status-dot ${!previewingDraft && !packagePending && state?.status === "ready" ? "is-ready" : ""}`}
             />
             <span>
               {pending
@@ -302,7 +304,7 @@ export function EvolvingPlan({
                 : applicationProgress
                   ? applicationProgress.title
                 : state?.status === "ready"
-                  ? packageReason ? "Accepted design - package preparation pending" : "Accepted plan - ready to package"
+                  ? packagePending ? "Accepted design - package preparation pending" : "Accepted plan - ready to package"
                   : state?.status === "review"
                     ? "Proposal ready for your review"
                     : "Draft plan, still taking shape"}
@@ -386,7 +388,8 @@ export function EvolvingPlan({
                   <AgentRow
                     key={agent.id}
                     agent={agent}
-                    instanceLimit={classInstanceLimit(plan, agent.id)}
+                    canIncrease={agent.instances < classInstanceLimit(plan, agent.id) &&
+                      canResizeClass(plan, agent.id, agent.instances + 1)}
                     canDecrease={canResizeClass(plan, agent.id, agent.instances - 1)}
                     disabled={disabled || !(onResize || onRequestChange)}
                     onRequestChange={onRequestChange}
@@ -395,6 +398,7 @@ export function EvolvingPlan({
                 ))}
               </div>
             </section>
+            <CapabilityRequirements plan={plan} packageReason={packageReason} />
             <AcquisitionReview plan={plan} state={state} disabled={disabled} onRequestChange={onRequestChange} />
             <div className="ep-details-grid">
               <section>
@@ -428,7 +432,8 @@ export function EvolvingPlan({
                   )}
                   {!plan.connections.length && !workspace && (
                     <p className="ep-empty-detail">
-                      {stageKnown
+                      {plan.requirements ? "No MCP connections are configured. Capability requirements are listed separately."
+                        : stageKnown
                         ? "No service connections are declared yet. Review the services your application needs before building it."
                         : "Identify required services before building. Their access and required operations need to be checked."}
                     </p>

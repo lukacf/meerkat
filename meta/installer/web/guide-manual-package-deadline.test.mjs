@@ -45,8 +45,15 @@ for (const output of built.outputFiles) {
 }
 const { GuidedSetup } = await import(pathToFileURL(modulePath).href);
 
-async function manualExportRecovery(kind) {
-  const checkedApplication = kind === 'checked-application';
+async function manualExportRecovery(kind, scenario = null) {
+  const portable = kind === 'portable';
+  const unsupportedColony = scenario === 'terminal-unsupported';
+  const plainColony = scenario === 'terminal-plain' || unsupportedColony;
+  const localFinder = scenario === 'terminal-finder';
+  const localSetup = plainColony || localFinder;
+  const terminal = scenario?.startsWith('terminal');
+  const offers = [];
+  const checkedApplication = kind === 'checked-application' || portable;
   const plan = name => ({ schema_version: 2, target: 'mac', provider: 'openai', model: 'gpt-6.1-sol',
     project: { name, slug: name.toLowerCase().replaceAll(' ', '-'), description: 'Prepare a useful workshop handover.' },
     agent_classes: [{ id: 'lead', name: 'Workshop owner', description: 'Keep the supplied workshop context.',
@@ -60,6 +67,47 @@ async function manualExportRecovery(kind) {
     messages: [{ id: 'real-user', role: 'user', text: 'Prepare workshop handovers for our coordinators.' }],
     readiness: { ready: true, decision_blockers: [] }, capabilities: { available: true } });
   const a = guide('manual-export-a', 'Workshop A'), b = guide('manual-export-b', 'Workshop B');
+  const serviceHold = scenario === 'service-hold';
+  if (serviceHold) {
+    a.status = a.stage = 'review';
+    a.proposal = structuredClone(a.blueprint);
+    a.readiness = { ready: false, context_ready: true, decision_blockers: [], implementation_blockers: ['Check the issue tracker.'] };
+    a.service_preparation = { status: 'unavailable', guide_id: a.id, guide_version: a.version,
+      detail: 'Service checks are unavailable.', required_operations: [
+        { id: 'ideas', service: 'Issue tracker', capability: 'read', operation: 'Read ideas', resource: 'studio-ideas' },
+      ] };
+  }
+  const selectedPlan = a.proposal || a.blueprint;
+  if (portable) {
+    a.package_availability = { guide_id: a.id, guide_version: a.version, blueprint_hash: 'f'.repeat(64),
+      source: a.proposal ? 'proposal' : 'blueprint', available: false, reason: 'Native package unavailable.' };
+    selectedPlan.agent_classes[0].tools.read_only = true;
+    selectedPlan.agent_classes.push({ ...structuredClone(selectedPlan.agent_classes[0]), id: 'editor', name: 'Editor' });
+    selectedPlan.flows = [{ id: 'briefing', name: 'Launch briefing', steps: [
+      { id: 'research', agent: 'lead:main', prompt: 'Review the launch notes 🚀.' },
+      { id: 'check', agent: 'editor:main', prompt: 'Check dates.', depends_on: ['research'] },
+      { id: 'edit', agent: 'editor:main', prompt: 'Draft a brief.', depends_on: ['research', 'check'] },
+    ] }];
+    if (scenario === 'terminal-daily') selectedPlan.flows.push({
+      id: 'prototype', name: 'Prototype', steps: [{ id: 'draft', agent: 'lead:main', prompt: 'Draft a game.' }],
+    });
+    if (scenario === 'terminal-no-flow') selectedPlan.flows = [];
+  }
+  const need = { role: 'service_connector', operation: 'issues.read', effect: 'read', resource: 'studio-ideas', purpose: 'game-design' };
+  if (scenario) selectedPlan.requirements = { 'lead:main': { needs: [need] } };
+  if (localSetup) {
+    if (plainColony) delete selectedPlan.requirements;
+    delete a.package_availability;
+    if (unsupportedColony) selectedPlan.agent_classes[0].tools.read_only = false;
+  }
+  const publication = ['publication', 'omitted-publication', 'reassigned-publication'].includes(scenario) &&
+    { role: 'service_connector', operation: 'build.publish',
+    effect: 'write', review: 'operator', resource: 'daily-build', purpose: 'studio-preview' };
+  if (publication) {
+    if (!portable) selectedPlan.agent_classes.push({ ...structuredClone(selectedPlan.agent_classes[0]), id: 'editor', name: 'Editor' });
+    selectedPlan.agent_classes[1].tools.read_only = false;
+    selectedPlan.requirements['editor:main'] = { may_request: [publication] };
+  }
   const build = owner => ({ guide_id: owner.id, guide_version: owner.version, current: true, status: 'completed',
     build_id: `accepted-${owner.id}`, source_digest: (owner.id === a.id ? 'a' : 'b').repeat(64),
     package_sha256: (owner.id === a.id ? 'c' : 'd').repeat(64), ready_to_package: true,
@@ -72,6 +120,33 @@ async function manualExportRecovery(kind) {
     ? `/api/guide/${a.id}/implementation/package?build_id=${build(a).build_id}` : '/api/blueprint/package';
   const validationUrl = '/api/blueprint/validate';
   const validation = { valid: true, package_availability: { available: true }, files: [], checks: [] };
+  if (scenario) {
+    validation.valid = scenario !== 'invalid';
+    validation.package_availability = { available: false, reason: 'This host cannot package the requested operations.' };
+    validation.resolved = { requirements: { schema_version: 1,
+      project: scenario === 'wrong-project' ? b.blueprint.project.slug : selectedPlan.project.slug,
+      needs: scenario === 'empty' || plainColony ? [] : [{ member: 'lead:main', ...need }], may_request: [] } };
+  }
+  if (publication && scenario !== 'omitted-publication') {
+    const member = scenario === 'reassigned-publication' ? 'lead:main' : 'editor:main';
+    validation.resolved.requirements.may_request.push({ member, ...publication });
+  }
+  if (portable && scenario !== 'unsupported') {
+    validation.portable_team = JSON.stringify({ schema_version: publication ? 2 : 1, entrypoint: 'lead:main',
+      definition_toml: '[mob]\nid = "workshop-a"\n' +
+        selectedPlan.flows.map(flow => '[flows.' + flow.id + ']\ndescription = "' + flow.name + ' 🚀"\n').join(''),
+      roster: [{ identity: 'lead:main' }, { identity: 'editor:main' }], edges: [],
+      requirements: validation.resolved.requirements }, null, 2) + '\n';
+    validation.portable_team_sha256 = scenario === 'bad-digest' ? '0'.repeat(64)
+      : createHash('sha256').update(validation.portable_team).digest('hex');
+  }
+  if (unsupportedColony) {
+    delete validation.portable_team;
+    delete validation.portable_team_sha256;
+    validation.local_team_unavailable = 'Every member without a build.publish request must declare read_only.';
+  } else if (terminal || serviceHold) validation.local_team_terminal = true;
+  if (localFinder || scenario === 'terminal-daily') validation.local_team_finder = 'exa';
+  if (scenario === 'valid') validation.local_team_terminal = 'true';
   const finalContent = checkedApplication ? 'exact checked Workshop A package' : 'exact Workshop A native package';
   const noteA = '  Ask about the next workshop step.\nKeep my exact context \u00e5\u{1f9ed}.  ';
   const noteB = '  This observing idea belongs only to B.  ';
@@ -81,6 +156,11 @@ async function manualExportRecovery(kind) {
   const storage = { getItem: key => values.get(key) ?? null, setItem: (key, value) => values.set(key, value),
     removeItem: key => values.delete(key), key: index => [...values.keys()][index] ?? null, get length() { return values.size; } };
   const dom = new JSDOM('<div id="root"></div>', { url: 'http://offline.test/', pretendToBeVisual: true });
+  if (localSetup) {
+    // JSDOM has no modal dialog methods. Chromium covers the native modal.
+    dom.window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+    dom.window.HTMLDialogElement.prototype.close = function () { this.open = false; };
+  }
   const document = dom.window.document, calls = [], downloads = [], urls = new Map(), revoked = new Set();
   const deadlines = new Map(), held = [];
   const realSetTimeout = globalThis.setTimeout, realClearTimeout = globalThis.clearTimeout;
@@ -108,14 +188,18 @@ async function manualExportRecovery(kind) {
     clearTimeout(token) { if (!deadlines.delete(token)) realClearTimeout(token); },
     async fetch(url, options = {}) {
       const method = options.method || 'GET'; calls.push({ url, method });
+      if (terminal && url === `/api/guide/${a.id}/local-team`) {
+        return new Promise(resolve => offers.push({ options, resolve }));
+      }
       if (method !== 'GET') {
-        assert.equal(checkedApplication, false, 'Checked application recovery remains GET-only');
+        if (checkedApplication) assert.ok(scenario && url === validationUrl, 'A declaration export may request only plan validation');
         assert.equal(method, 'POST');
         assert.ok([validationUrl, packageUrl].includes(url), 'Only deliberate pure validation/export POSTs are allowed');
-        assert.deepEqual(JSON.parse(options.body), a.blueprint, 'Both export reads use the exact selected native plan');
+        assert.deepEqual(JSON.parse(options.body), selectedPlan, 'Export reads use the exact selected plan');
         assert.equal(options.headers?.['Content-Type'], 'application/json');
         if (url === validationUrl) {
           validationReads++;
+          if (scenario) return hold('validation', options);
           if (kind === 'native-validation' && validationReads <= 2) return hold('validation', options);
           assert.ok(validationReads <= 3, 'Validation is not automatically retried');
           return { ok: true, status: 200, json: async () => structuredClone(validation) };
@@ -138,7 +222,7 @@ async function manualExportRecovery(kind) {
       else {
         for (const owner of [a, b]) {
           const base = `/api/guide/${owner.id}`;
-          if (url === `${base}/implementation`) result = build(owner);
+          if (url === `${base}/implementation`) result = serviceHold || localSetup ? null : build(owner);
           else if (url.startsWith(`${base}/implementation/timeline?`)) result = { build_id: build(owner).build_id, frames: [], next_cursor: null, has_more: false };
           else if (url.startsWith(`${base}/timeline?`)) result = { available: true, frames: [], bindings: [], next_cursor: null, latest_cursor: null, exhausted: true };
           else if (url === `${base}/gcp-deployment`) result = null;
@@ -168,6 +252,13 @@ async function manualExportRecovery(kind) {
     assert.ok(node, `Missing actual guide control: ${label}`); return node;
   };
   const click = node => act(async () => { node.click(); await settle(); });
+  const setField = (node, value) => act(async () => {
+    const select = node.tagName === 'SELECT';
+    const proto = select ? dom.window.HTMLSelectElement.prototype : dom.window.HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(node, value);
+    node.dispatchEvent(new dom.window.Event(select ? 'change' : 'input', { bubbles: true }));
+    await settle();
+  });
   async function observeRead(index) {
     // Observe only the fake read already requested by the user's click, after existing fingerprints settle.
     for (let tries = 0; tries < 30 && !held[index]?.started; tries++) await act(settle);
@@ -184,8 +275,240 @@ async function manualExportRecovery(kind) {
     const { createRoot } = require('react-dom/client');
     root = createRoot(document.getElementById('root'));
     await act(async () => { root.render(React.createElement(GuidedSetup, { active: true, bp: null, Icon: () => null,
-      onBlueprint() {}, onSave() {}, config: { architect: { available: true, status: 'ready' } } })); await settle(); });
+      onBlueprint() {}, onSave() {}, config: { local_team_terminal: localSetup, architect: { available: true, status: 'ready' } } })); await settle(); });
     await act(settle);
+    if (localSetup) {
+      const button = named('Set up this colony');
+      assert.equal(button.disabled, false);
+      await click(button);
+      await observeRead(0);
+      await finish(held[0]);
+      if (unsupportedColony) {
+        await act(settle);
+        assert.match(document.querySelector('.setup-error')?.textContent || '', /must declare read_only/);
+        assert.equal(document.querySelector('dialog') === null, true);
+        assert.equal(offers.length, 0);
+        assert.equal(downloads.length, 0);
+        return;
+      }
+      for (let tries = 0; tries < 30 && !document.querySelector('dialog'); tries++) await act(settle);
+      assert.ok(document.querySelector('dialog[aria-label="Set up this colony"]'));
+      assert.ok(named('Open on this computer'));
+      assert.equal(offers.length, 0);
+      assert.equal(downloads.length, 0);
+      if (localFinder) {
+        const review = document.querySelector('dialog');
+        assert.match(review.textContent, /\/find.*Exa for one search/);
+        assert.doesNotMatch(review.textContent, /\/connect N/);
+        assert.equal(review.querySelector('pre').textContent, validation.portable_team);
+        await click(named('Open on this computer'));
+        assert.equal(offers.length, 1);
+        assert.deepEqual(JSON.parse(offers[0].options.body), { version: a.version, sha256: validation.portable_team_sha256 });
+        await act(async () => {
+          offers[0].resolve({ status: 202, json: async () => ({ status: 'sent_to_terminal' }) });
+          await settle();
+        });
+      }
+      return;
+    }
+    if (scenario) {
+      const container = serviceHold
+        ? [...document.querySelectorAll('[aria-label="Application build"] .implementation-warning')]
+          .find(node => node.textContent.includes(a.service_preparation.detail))
+        : manual();
+      assert.ok(container, 'The actual tool plan export surface is mounted');
+      if (serviceHold) {
+        for (const details of document.querySelectorAll('details')) if (details.contains(container)) details.open = true;
+      } else {
+        container.open = true;
+        assert.equal(download().disabled, false, 'Workshop A also has a checked application package');
+      }
+      const action = label => [...container.querySelectorAll('button')].find(node => node.textContent.trim() === label);
+      const save = action('Save tool plan');
+      assert.ok(save && !save.disabled, 'The selected plan has an available tool plan export');
+      assert.ok(!action('Save team JSON'));
+      await click(portable ? action('Review team JSON') : save); await observeRead(0);
+      assert.equal(downloads.length, 0, 'Wait for the compiler result');
+      if (scenario === 'departed' || scenario === 'reopened') {
+        await click(named('Your setups')); await click(named('Workshop B')); await act(settle);
+        assert.equal(values.get(GUIDE_KEY), b.id);
+        if (scenario === 'reopened') {
+          await click(named('Your setups')); await click(named('Workshop A')); await act(settle);
+          assert.equal(values.get(GUIDE_KEY), a.id);
+        }
+      }
+      await finish(held[0]);
+      if (portable) {
+        const preview = () => document.querySelector('[aria-label="Portable team definition"]');
+        assert.equal(downloads.length, 0, 'Review must never download a file automatically');
+        if (terminal) {
+          for (let tries = 0; tries < 30 && !preview(); tries++) await act(settle);
+          const open = action('Open on this computer');
+          assert.ok(open && !open.disabled && action('Save team JSON'));
+          assert.match(preview().textContent, /terminal for review/);
+          assert.doesNotMatch(preview().textContent, /\/find|Exa for one search/);
+          const toggle = () => preview().querySelector('.portable-team-daily input[type="checkbox"]');
+          const fields = () => preview().querySelector('.portable-daily-fields');
+          if (scenario === 'terminal-no-flow') assert.ok(!toggle());
+          else {
+            assert.equal(toggle().checked, false);
+            assert.match(preview().textContent, /Reopening a team resumes its saved schedules/);
+          }
+          assert.ok(!fields());
+          if (scenario === 'terminal') {
+            await click(toggle());
+            assert.ok(open.disabled);
+            await click(toggle());
+            assert.ok(!open.disabled && !fields(), 'Dropping the timing restores the team-only handoff');
+          }
+          const expected = { version: a.version, sha256: validation.portable_team_sha256 };
+          const daily = scenario === 'terminal-daily' || scenario === 'terminal-departed';
+          if (daily) {
+            await click(toggle());
+            assert.ok(open.disabled);
+            assert.match(preview().textContent, /no inputs/);
+            assert.match(preview().textContent, /Approve the schedule separately in the terminal/);
+            assert.match(preview().textContent, /Publication still needs its own approval/);
+            assert.match(preview().textContent, /saved team and JSON export unchanged/);
+            const flow = fields().querySelector('select');
+            const time = fields().querySelector('input[type="time"]');
+            const zone = fields().querySelector('input[type="text"]');
+            assert.equal(time.value, '');
+            assert.equal(zone.value, Intl.DateTimeFormat().resolvedOptions().timeZone);
+            assert.ok([...zone.list.options].some(item => item.value === 'Europe/Stockholm'));
+            await setField(time, '09:00');
+            if (scenario === 'terminal-daily') {
+              assert.equal(flow.value, '');
+              assert.ok(open.disabled, 'Choose one of the reviewed workflows');
+              await setField(flow, 'prototype');
+              assert.ok(!open.disabled);
+              await setField(time, '09:00:10');
+              assert.ok(open.disabled, 'Only exact minute start times are valid');
+              await setField(time, '09:00');
+              for (const invalid of ['', '+01:00', 'Unknown/Zone']) {
+                await setField(zone, invalid);
+                assert.ok(open.disabled);
+                await click(open);
+              }
+            } else assert.equal(flow.value, 'briefing');
+            await setField(zone, 'Europe/Stockholm');
+            assert.ok(!open.disabled);
+            expected.daily = { flow: scenario === 'terminal-daily' ? 'prototype' : 'briefing',
+              time: '09:00', timezone: 'Europe/Stockholm' };
+          }
+          assert.equal(offers.length, 0);
+          await act(async () => { open.click(); open.click(); await settle(); });
+          assert.equal(offers.length, 1);
+          assert.ok(open.disabled);
+          const { options } = offers[0];
+          assert.equal(options.method, 'POST');
+          assert.equal(options.mode, 'same-origin');
+          assert.equal(options.redirect, 'error');
+          assert.equal(options.headers['Content-Type'], 'application/json');
+          assert.deepEqual(JSON.parse(options.body), expected);
+          const locked = () => [...preview().querySelectorAll('.portable-team-daily :is(input, select)')].every(input => input.disabled);
+          if (daily) assert.ok(locked(), 'Timing stays locked while sending');
+          const reply = async (status, body = 'sent_to_terminal') => act(async () => {
+            offers.at(-1).resolve({ status, json: async () => ({ status: body }) });
+            await settle();
+          });
+          if (scenario === 'terminal-departed') {
+            await click(named('Your setups')); await click(named('Workshop B')); await act(settle);
+            await click(named('Your setups')); await click(named('Workshop A')); await act(settle);
+            manual().open = true;
+            await click(named('Review team JSON')); await observeRead(1); await finish(held[1]);
+            for (let tries = 0; tries < 30 && !preview(); tries++) await act(settle);
+            await reply(202);
+            assert.doesNotMatch(preview().textContent, /Sent to the Forge terminal/);
+            assert.equal(named('Open on this computer').disabled, false);
+            assert.equal(toggle().checked, false);
+            assert.ok(!fields());
+            assert.equal(offers.length, 1);
+          } else if (scenario === 'terminal-daily') {
+            await reply(202);
+            assert.ok(open.disabled && locked(), 'The sent timing remains visible but locked');
+            await click(action('Save team JSON'));
+            assert.equal(downloads.length, 1);
+            assert.equal(await downloads[0].blob.text(), validation.portable_team);
+            await click(action('Review team JSON')); await observeRead(1); await finish(held[1]);
+            for (let tries = 0; tries < 30 && !preview(); tries++) await act(settle);
+            assert.equal(toggle().checked, false, 'Even reviewing the same file starts fresh');
+            assert.equal(offers.length, 1);
+          } else {
+            await reply(409);
+            assert.match(preview().textContent, /latest saved plan/);
+            for (const [code, status] of [[200, 'sent_to_terminal'], [202, 'unexpected']]) {
+              assert.equal(open.disabled, false);
+              await click(open); await reply(code, status);
+              assert.match(preview().textContent, /Delivery could not be confirmed/);
+            }
+            await click(open); await reply(202);
+            assert.match(preview().textContent, /Sent to the Forge terminal\. Review the team there/);
+            assert.ok(open.disabled);
+            await click(open);
+            assert.equal(offers.length, 4);
+          }
+          assert.equal(downloads.length, scenario === 'terminal-daily' ? 1 : 0);
+          assert.equal(packageReads, 0);
+          return;
+        }
+        if (scenario === 'valid' || serviceHold || publication) {
+          for (let tries = 0; tries < 30 && !preview(); tries++) await act(settle);
+          assert.ok(!action('Open on this computer'), 'The terminal requires both opt-in and an accepted guide');
+          assert.ok(!preview().querySelector('.portable-team-daily'));
+          assert.equal(preview().querySelector('pre').textContent, validation.portable_team);
+          assert.equal(preview().querySelector('.portable-team-pin').textContent, validation.portable_team_sha256);
+          if (publication) {
+            const reads = preview().querySelector('[aria-label="Requested reads"]');
+            assert.match(reads.textContent, /lead:main.*studio-ideas/);
+            assert.doesNotMatch(reads.textContent, /editor:main|build\.publish|daily-build/);
+            const requests = preview().querySelector('[aria-label="Build publication requests"]');
+            assert.match(requests.textContent, /editor:main.*daily-build.*build\.publish.*studio-preview/);
+            assert.doesNotMatch(preview().textContent, /\/prepare-read/);
+          }
+          const sharing = preview().querySelector('[aria-label="Workflow data sharing"]').textContent;
+          assert.equal(sharing.match(/receives all run inputs/g).length, 3);
+          assert.equal(sharing.match(/lead:main shares the full output of step research with editor:main/g).length, 2);
+          assert.match(sharing, /editor:main also receives its own full output from step check/);
+          assert.match(sharing, /Saving this file starts no workflow/);
+          assert.match(preview().textContent, /grants no access/);
+          const before = calls.length;
+          await click(action('Save team JSON'));
+          assert.equal(calls.length, before, 'Saving uses only the file the operator reviewed');
+          assert.equal(downloads.length, 1);
+          assert.equal(downloads[0].filename, 'workshop-a.team.json');
+          assert.deepEqual(Buffer.from(await downloads[0].blob.arrayBuffer()), Buffer.from(validation.portable_team));
+          await click(named('Your setups')); await click(named('Workshop B')); await act(settle);
+          assert.ok(!preview());
+          await click(named('Your setups')); await click(named('Workshop A')); await act(settle);
+          assert.ok(!preview(), 'Returning to the same setup requires another review');
+        } else {
+          if (scenario !== 'departed' && scenario !== 'reopened') {
+            for (let tries = 0; tries < 30 && !document.querySelector('.setup-error'); tries++) await act(settle);
+            assert.match(document.querySelector('.setup-error')?.textContent || '', /could not verify portable team JSON/i);
+          }
+          assert.ok(!preview());
+          assert.ok(!action('Save team JSON'));
+          assert.equal(downloads.length, 0, 'Unsupported and stale reviews never fall back to another export');
+        }
+      } else if (scenario === 'valid' || serviceHold) {
+        for (let tries = 0; tries < 30 && !downloads.length; tries++) await act(settle);
+        assert.equal(downloads.length, 1);
+        assert.equal(downloads[0].filename, 'workshop-a.requirements.json');
+        assert.equal(downloads[0].blob.type, 'application/json');
+        assert.deepEqual(JSON.parse(await downloads[0].blob.text()), validation.resolved.requirements);
+      } else {
+        if (scenario !== 'departed') {
+          for (let tries = 0; tries < 30 && !document.querySelector('.setup-error'); tries++) await act(settle);
+          assert.match(document.querySelector('.setup-error')?.textContent || '', /could not verify the tool plan/i);
+        }
+        assert.equal(downloads.length, 0, 'An invalid, unrelated or stale response cannot become a tool plan');
+      }
+      assert.deepEqual(calls.filter(call => call.method !== 'GET'), [{ url: validationUrl, method: 'POST' }]);
+      assert.ok(!calls.some(call => /\/package(?:\?|$)/.test(call.url)), 'No application or native ZIP request');
+      assert.equal(composer().value, scenario === 'departed' ? noteB : noteA);
+      return;
+    }
     assert.ok(manual(), 'The current ready setup has the actual selected export section');
     manual().open = true;
     assert.equal(download().disabled, false); assert.equal(send().disabled, false);
@@ -246,6 +569,37 @@ async function manualExportRecovery(kind) {
 
 test('manual checked-application export recovers a held ZIP body without losing the guide draft or downloading a departed owner',
   () => manualExportRecovery('checked-application'));
+for (const [scenario, outcome] of [
+  ['terminal-unsupported', 'shows the compiler reason when a local team cannot run'],
+  ['terminal-plain', 'offers local setup even without a missing tool or a pending package'],
+  ['terminal-finder', 'displays the validated local finder without forwarding it to the terminal'],
+  ['terminal', 'sends one explicit saved version and digest to the terminal, with retry after refusal'],
+  ['terminal-daily', 'sends an optional daily workflow start for terminal review without changing the file'],
+  ['terminal-no-flow', 'offers no daily start for a team without workflows'],
+  ['terminal-departed', 'ignores a late terminal acknowledgement after reopening a guide'],
+  ['valid', 'reviews workflow transfers before saving exact compiler bytes without a ZIP'],
+  ['publication', 'keeps optional build publication separate from startup reads and saves v2 JSON'],
+  ['service-hold', 'reviews the visible proposal with service checks unavailable'],
+  ['bad-digest', 'rejects a mismatched compiler digest'],
+  ['wrong-project', 'rejects a different team even with a correct digest'],
+  ['unsupported', 'does not substitute a tool plan or package for unsupported JSON'],
+  ['departed', 'drops a late validation after switching guides'],
+  ['reopened', 'drops an earlier validation even after reopening the same setup'],
+]) {
+  test('guided portable export ' + outcome, () => manualExportRecovery('portable', scenario));
+}
+for (const [scenario, outcome] of [
+  ['valid', 'saves only the resolved requirements even when packaging is unavailable'],
+  ['service-hold', 'saves the visible proposal when required service checks are unavailable'],
+  ['invalid', 'rejects failed validation even with a requirements result'],
+  ['wrong-project', 'rejects requirements for a different project'],
+  ['empty', 'rejects an empty compiler result'],
+  ['omitted-publication', 'rejects a tool plan keeping the read but dropping a publication'],
+  ['reassigned-publication', 'rejects a publication moved to another member of the same team'],
+  ['departed', 'discards validation after switching to another guide'],
+]) {
+  test(`guided tool plan export ${outcome}`, () => manualExportRecovery('checked-application', scenario));
+}
 for (const [kind, stage] of [['native-validation', 'validation JSON'], ['native-headers', 'package response headers'], ['native-body', 'ZIP body']]) {
   test(`native-team export recovers held ${stage} without losing its draft, replaying work or downloading a departed owner`,
     () => manualExportRecovery(kind));

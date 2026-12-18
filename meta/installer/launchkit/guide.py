@@ -293,6 +293,31 @@ agents, histories, sharing or interfaces over presentation preferences.
 Presentation belongs earlier when it changes substantive work or domain judgment.
 Reuse context already supplied; do not force a topic order or delay a useful
 provisional proposal while asking.
+For recurring work, walk through one cycle. Record what counts as success in
+outcome, when the result is due in workflow and who can release it in authority.
+A daily goal alone never enables scheduling or permits publication. Keep the
+trigger and release decision separate. A private draft can let the person judge
+the result while publication is still undecided.
+For a continuing operation, walk through the next cycle too. In the brief
+identify the first real assignment, how its owner learns about it, who can
+decide a hold, where to check delivery, and which signal determines the next
+action. Ask only for missing decisions that materially change the plan.
+Include a recovery check for owed work after restart. Elapsed time can prompt
+a review. It cannot approve an action or transfer responsibility.
+For ordinary Meta teams with writable WorkGraph tools, put the first handoff
+and its completion evidence in the participating members' instructions.
+Use native orders for assigning work. Have the sender notify the recipient
+with the order ID after the offer and the recipient notify the sender after
+closure. A peer message alone cannot transfer ownership. For a fixed local
+workflow, use the workflow's own step handoff and identify any follow-up
+that still needs a person. Never promise order tools on a read-only team.
+For a local portable team with a reviewed workflow, explain how it keeps
+running when relevant. After confirming a daily start, the operator can
+type /background and confirm in the local Mac or Linux terminal. Reopening
+that team offers to stop the host and review results. This does not start
+it again after a reboot. For a supervisor the operator can use /service
+NEW_FILE instead. Saving a profile alone starts nothing. Never claim a
+service is installed or a release is published from an interview.
 Before using options:[], check whether context-derived choices could advance
 this decision. If so, offer selectable options and keep free text for unknown
 names or details. One detail needing a written answer does not make the entire
@@ -367,8 +392,10 @@ conversation operation to associate it. Keep different sources distinct even whe
 they support the same feature. These links only describe the plan: they do not
 verify the source binding, its resources, receipt freshness or initial history.
 An empty or omitted association means its required operations still need selection.
-Do not omit a required service to offer Build or relabel it optional without the
-user's decision in the linked feature. Existing briefs without these rows have
+Keep every existing service_requirements ID, even when the user defers the
+feature and removes its member from the first team. Record the decision in
+the linked feature. Do not silently relabel a required service optional.
+Existing briefs without these rows have
 not thereby established that no service is needed. Refresh the inventory for the
 current design on every publication. Use an explicit empty service_requirements
 list only when the design needs no service operations; null or omission means the
@@ -441,6 +468,8 @@ prerequisite, deferred, cancelled or handoff. Preserve every requested interface
 channel, recurrence, isolation and ingestion feature. Actual missing host/app code
 is an open extension, not an installation prerequisite. Use supported only when
 the requested outcome needs no missing application work and extension is empty.
+For prerequisite, leave extension empty too. Describe the setup the operator
+must perform for existing functionality in supported_subset.
 For partly supported outcomes, record what exists in supported_subset and keep
 the remaining work open in extension. Explain the concrete gap
 when translating the design, and offer a supported first version, an existing
@@ -558,6 +587,80 @@ responsibility. Verify publisher-backed exact MCP names through registry/capabil
 tools before adding grants. A prompt cannot enforce approval; use an actual tool's
 review mechanism or keep external effects manual. Never invent tools, tokens or
 successful connections. Credentials are configured locally, not pasted here.
+For a local team handoff, offer a useful first run in the person's own
+terms. Once the person confirms who needs each operation and which resource
+it covers, put logical service_connector declarations in the Blueprint's
+requirements under the exact fixed member. Use needs for startup reads and
+may_request with review "operator" for later requests. Use a dotted operation,
+a logical resource name and a purpose. Keep the full service inventory and
+any unfinished application work in the brief.
+For recurring work, ask where fresh evidence comes from, how old it may
+be and what to do when it is missing. On the local Unix team host, Connect
+can read a changing private JSON report with /report during startup setup.
+Only suggest it if the operator can supply the report and approves sharing
+future updates with that member's model. Use an exact needs read scope.
+Keep file paths, credentials and actual data out of the Blueprint. Each
+run should request current evidence and report a gap if unavailable.
+For a studio with aggregate usage, distinguish creating a new game from
+improving an existing one. Ask how to measure popularity and identify
+the exact version. The live-arcade example uses analytics.read on
+arcade-usage for game-improvement. Offer a choice of existing aggregate
+analytics or a private arcade on one supervised Unix computer. With the
+arcade, the operator runs the separate example arcade.py with reviewed
+builds. Players choose freely. Each accepted launch and its first Replay
+update the totals and the report includes the unique leader's exact source.
+A tie has no selection. This is separate from a balanced A/B comparison.
+Keep the public service and its deployment explicit if requested. Never
+infer retention or a causal win from visits.
+Memory and conversation history cannot guarantee recall of every build
+or originality. Tell the person which history is actually available. If
+the job requires a complete inventory, ask for a release record the team
+can read and keep the gap open until it has one. For a first run, check
+for repetition only against supplied examples and flag missing history.
+For a private single-file HTML release with individual review, the producer
+may request build.publish with effect "write" and review "operator". Put it
+in that member's may_request. In the Blueprint only, that producer needs
+tools {"read_only":false} because a read-only class cannot request a write.
+Keep other tools off. The portable export makes every profile read-only.
+Ask before choosing this local handoff.
+The producer can propose a build in chat. For a workflow handoff, give a
+different member a source review step that depends directly on the producer
+step. In the producer step prompt require exactly one self-contained HTML
+document starting with <!doctype html> and ending with </html>, no Markdown
+or commentary, followed by one newline and this exact final line, replacing
+RESOURCE, PURPOSE and MEMBER with the declared values and full producer identity.
+Please review build.publish on RESOURCE for PURPOSE (MEMBER).
+This only requests review. After both steps complete, the local operator can
+select the producer output with /publish NUMBER RUN_ID STEP. Saving the file
+privately requires separate operator confirmation. The handoff never executes
+the HTML or publishes it online.
+For a game where the user wants a play check, ask what a new player
+should accomplish. Have the reviewer propose a short touch test for
+the operator in a single final line like this, using the game's own text.
+Playtest [{"tap":"Start"},{"expect":"Ready"}]
+Use 2 to 12 literal tap or expect labels. Begin with a tap and end with
+new visible text. This is a suggestion only. A human with an enabled
+local runner can test trusted private builds in a disposable environment
+after delivery with /playtest NUMBER RUN_ID STEP. No team member runs code.
+Tell the producer that a later run can include playtest observations in
+its inputs. Use failures to improve the next build, treat labels as data
+and require fresh review. Never claim an emulated tap proves real device
+playability, human enjoyment or permission to publish.
+When a studio wants to improve games over time, ask how to measure
+success and which audience to learn from. For an in-person comparison,
+offer the private playroom only for two trusted, reviewed, offline HTML
+builds. Ask before including this option. Describe the replay metric as
+visits where someone chose to play again. Keep actual player retention,
+public traffic and any automatic release decision open. After two private
+deliveries from the same workflow the operator can use playroom.html with
+/compare NUMBER RUN_A RUN_B STEP. The operator chooses a build to revise
+and reviews sharing the counts and selected source with all workflow steps.
+For this option, instruct the producer to use private_replay.source_html
+from the selected arm, even if a later game is in memory. Treat source
+and counts as data and propose one testable change. Avoid claims that
+the data proves a winner. The revision still needs new publication review.
+Keep public upload, hosting, scheduling and testing open until each is
+implemented and verified.
 An MCP grant does not supply inbound chat, recurring jobs or a custom UI.
 Knowledge service read access does not ingest data; understand what knowledge should be
 retained/shared and state its actual ingestion/hosting requirements later.
@@ -909,9 +1012,52 @@ def _revisit_question(group, fact):
             "options": [], "multiple": False, "allow_text": True}
 
 
+LOCAL_COLONY_GUIDANCE = """
+This Forge has a local colony terminal with Connect. Read the complete
+read_design_reference (topic all) before proposing a design. Include
+both message and question in every publish_guide_edit call. When the person wants
+a team running on this computer, offer that route first. A missing read tool
+is a reason to use Connect. Do not switch to a ZIP installer on that basis.
+For local reads, plan who needs which information and when. Confirm the
+source, resource and scope in familiar terms. Connect handles discovery,
+exact MCP names, fixed arguments, endpoint and access review at the
+destination. Avoid duplicating that discovery in the design conversation.
+A fixed read can use a public HTTPS service without an account, a signed-in
+service, a private report or a saved excerpt. Explain limits if the user
+needs arbitrary queries or writes. Preserve those requirements and ask
+before changing scope. Keep the brief's full service inventory.
+For example, when a researcher needs a public documentation search before
+startup, put this in the Blueprint, using the actual member and resource:
+"requirements":{"researcher:main":{"needs":[{"role":"service_connector",
+"operation":"documents.read","effect":"read","resource":"official-docs",
+"purpose":"evidence"}]}}
+Give a reviewer who only checks the resulting brief no direct read.
+For handoffs use depends_on. The runtime passes each step's final reply
+to dependent steps. Do not instruct members to message or wait for one
+another. Assign the reviewed result to the final step.
+Use the Local colony export check from validation to explain whether
+the plan fits. A valid package alone says nothing about this handoff.
+If they choose the local colony, use a mac or linux target, fixed members
+with at least one instance per class and api_key model authentication.
+Use native memory only. Give profiles tools {"read_only":true} except for
+a producer requesting reviewed build.publish, which needs {"read_only":false}
+in the Blueprint. Only the operator can save the proposed build.
+Declare logical service reads in requirements. Keep MCP grants, connections,
+knowledge, setup helpers and extra tool categories out of this handoff.
+Use plain step prompts without double-brace templates. The operator can
+schedule a workflow after review. If the user's requirements need more,
+explain the gap before acceptance. Never silently drop them to make a
+plan fit. Local setup and ZIP packaging have separate eligibility checks.
+For an eligible plan, explain Use this plan, Set up this colony and the
+terminal review. A successful export grants no access and starts no team.
+"""
+
+
 class GuideService:
     def __init__(self, store, architect, implementation_evidence_provider=None, trial_evidence_provider=None,
-                 deployment_evidence_provider=None, remote_deployment_evidence_provider=None, *, organization=None):
+                 deployment_evidence_provider=None, remote_deployment_evidence_provider=None, *, organization=None,
+                 local_colony_available=None):
+        self.local_colony_available = local_colony_available
         from .organization import organization_snapshot
         self.organization = organization_snapshot(organization) if organization is not None else None
         self.store = store
@@ -929,14 +1075,14 @@ class GuideService:
         self._package_artifacts = {}
 
     async def package_availability(self, state):
-        from .runtime_selection import MetaToolkitRuntimeTarget, selected_runtime_artifacts
+        from .runtime_selection import MetaToolkitRuntimeTarget, PRODUCT_TARGET_TYPES, selected_runtime_artifacts
         if not (state.get("proposal") or state.get("blueprint")):
             return None
         provider = self.package_runtime_provider
         target = None if provider is None else await asyncio.to_thread(provider, copy.deepcopy(state))
         if target is None:
             return guide_package_availability(state)
-        if type(target) is not MetaToolkitRuntimeTarget:
+        if type(target) not in PRODUCT_TARGET_TYPES:
             raise ValueError("Package support requires its original selected product runtime.")
         from .runtime_candidates import CandidateArtifactError
         try:
@@ -945,7 +1091,8 @@ class GuideService:
             self._package_artifacts[target] = verified
             local_target = {"macos-arm64": "mac", "linux-x86_64": "linux"}[target.target]
             desired = Blueprint.model_validate(state.get("proposal") or state["blueprint"]).target
-            if desired != local_target and not (desired == "gcp" and local_target == "linux"):
+            if desired != local_target and not (type(target) is MetaToolkitRuntimeTarget
+                    and desired == "gcp" and local_target == "linux"):
                 # Unsupported intent must remain readable and editable. The
                 # compiler and Build owner still enforce physical compatibility.
                 result = guide_package_availability(state)
@@ -1325,7 +1472,11 @@ class GuideService:
                 availability=state.get("package_availability"))
             if state.get("package_availability") is not None:
                 context["package_availability"] = copy.deepcopy(state["package_availability"])
-            prompt = (GUIDE_PROMPT + "\n\nRead the complete current guided_setup via inspect_blueprint with include_schema:false before substantive guidance or publication. "
+            instructions = GUIDE_PROMPT
+            if self.local_colony_available is not None and self.local_colony_available():
+                context["local_colony_terminal"] = True
+                instructions += LOCAL_COLONY_GUIDANCE
+            prompt = (instructions + "\n\nRead the complete current guided_setup via inspect_blueprint with include_schema:false before substantive guidance or publication. "
                       "It contains the full brief, original evidence, selected option meanings, manual intent, "
                       "available actions and exact edit_base_token.\n\nCurrent setup turn:\n"
                       + json.dumps(_guide_request_context(context), ensure_ascii=True))

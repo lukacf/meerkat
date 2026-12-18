@@ -15,6 +15,7 @@ import threading
 import time
 import tomllib
 from types import SimpleNamespace
+from typing import NamedTuple
 import uuid
 import zipfile
 from copy import deepcopy
@@ -496,7 +497,7 @@ def _framework_provenance(files):
 
 def _candidate_source_selection(files, *, source_custody=None):
     """Read archived dependency identity without accessing its artifact locators."""
-    from .runtime_selection import (parse_candidate_selection, selected_runtime_marker,
+    from .runtime_selection import (MetaRuntimeTarget, parse_candidate_selection, selected_runtime_marker,
         selected_runtime_version, selected_runtime_platform)
     deployment = _parsed_config(files, "deployment.json")
     if "runtimeCandidate" not in deployment:
@@ -512,6 +513,7 @@ def _candidate_source_selection(files, *, source_custody=None):
         deployment_target = gcp_product_deployment_target(source_custody, target, files=files)
     suffix = {"mac": "apple-darwin", "linux": "unknown-linux-gnu"}.get(deployment_target)
     if (not _same_toml(deployment["runtimeCandidate"], expected)
+            or type(target) is MetaRuntimeTarget and "applicationInventory" in deployment
             or deployment.get("mobkitVersion") != selected_runtime_version(target)
             or suffix is None or not selected_runtime_platform(target).endswith("-" + suffix)
             or not CANDIDATE_PATHS <= files.keys()):
@@ -923,8 +925,7 @@ def _product_protected_paths(files):
 
 
 def _product_framework_paths(files, protected, version=4):
-    # Product v5 uses framework v4; product v7 uses framework v6. Historical
-    # inventories remain fixed and never acquire later helper modules.
+    # Historical inventories remain fixed and never acquire later helpers.
     compiler_paths = _runtime_framework_paths(files, version)
     if set(compiler_paths) & set(protected):
         raise ValueError("Protected product inputs collide with the compiler.")
@@ -975,7 +976,7 @@ def _product_framework_provenance(files, protected, version=4):
 def _product_framework_version(files, protected):
     # Authenticate the entire recorded baseline against each supported fixed
     # inventory. One extra filename cannot select a newer history contract.
-    for version in (6, 4):
+    for version in reversed(_PRODUCT_REFRESH_VERSIONS):
         try:
             if _product_framework_provenance(files, protected, version):
                 return version
@@ -997,7 +998,7 @@ def _product_refresh_authority(previous, candidate, receipt, old, new, prior, se
         return None
     previous_version = _product_framework_version(previous, protected)
     version = _product_framework_version(candidate, protected)
-    if previous_version == 6 and version != 6:
+    if previous_version > version:
         return None
     old, new = dict(old), dict(new)
     for value in (old, new):
@@ -1015,8 +1016,8 @@ def _product_refresh_authority(previous, candidate, receipt, old, new, prior, se
             or ordinary(previous) != ordinary(candidate)
             or any(previous[name] != candidate[name] for name in protected)):
         return None
-    return {"kind": "selected-meta-toolkit-runtime-dependency-update", "version": 7 if version == 6 else 5,
-        **({"previous_framework_version": previous_version} if version == 6 else {}),
+    return {"kind": "selected-meta-toolkit-runtime-dependency-update", "version": _PRODUCT_REFRESH_VERSIONS[version],
+        **({"previous_framework_version": previous_version} if version >= 6 else {}),
         "from_version": before.meta.version, "to_version": after.meta.version, "core_version": None,
         "definition_unchanged": True, "native_registry_update": False,
         "recovery": "forward-only-after-runtime-admission", "runtime_candidate": selected,
@@ -1027,7 +1028,7 @@ def _product_refresh_descriptor(previous, candidate, authority, *, sources, expe
     old = _parsed_config(previous, "implementation-report.json")["framework"]
     new = _parsed_config(candidate, "implementation-report.json")["framework"]
     protected = _product_protected_paths(previous)
-    version = 6 if authority["version"] == 7 else 4
+    version = _PRODUCT_FRAMEWORK_VERSIONS[authority["version"]]
     return {**authority, "protected_paths": _product_framework_paths(candidate, protected, version),
         "protected_application_paths": protected,
         "protected_application_inventory": {name: {"sha256": digest(previous[name][0]), "mode": previous[name][1]}
@@ -1052,7 +1053,7 @@ def _product_runtime_transition(previous, candidate, receipt, authority, runtime
     prior_expected = _candidate_artifact_expectation(prior_target, verified_artifacts=prior_verified)
     expected = _candidate_artifact_expectation(runtime_target, verified_artifacts=verified)
     protected = _product_protected_paths(previous)
-    version = 6 if authority["version"] == 7 else 4
+    version = _PRODUCT_FRAMEWORK_VERSIONS[authority["version"]]
     previous_version = authority.get("previous_framework_version", 4)
     old_report = _parsed_config(previous, "implementation-report.json")
     framework = _parsed_config(candidate, "implementation-report.json")["framework"]
@@ -1103,8 +1104,8 @@ class KeptRuntimeReads:
         self._limit = limit
 
     def __call__(self, target):
-        from .runtime_selection import MetaToolkitRuntimeTarget, selected_runtime_artifacts
-        if type(target) is not MetaToolkitRuntimeTarget:
+        from .runtime_selection import PRODUCT_TARGET_TYPES, selected_runtime_artifacts
+        if type(target) not in PRODUCT_TARGET_TYPES:
             return selected_runtime_artifacts(target)
         with self._lock:
             kept = next((verified for selected, verified in self._kept if selected == target), None)
@@ -1200,7 +1201,7 @@ def runtime_dependency_transition(previous, candidate, receipt, *, runtime_targe
     if authority is None:
         return None
     try:
-        if authority.get("version") in {5, 7}:
+        if authority.get("version") in _PRODUCT_FRAMEWORK_VERSIONS:
             return _product_runtime_transition(previous, candidate, receipt, authority, runtime_target, reads=reads)
         from .compiler import generate_package, generate_runtime_refresh
         from .generator import MOBKIT_VERSION, PackageFile
@@ -1276,16 +1277,16 @@ def runtime_dependency_transition(previous, candidate, receipt, *, runtime_targe
         # Admission and closed history must use the same separately fixed
         # inventory. A current export relabeled as historical v1 is refused.
         product = authority["kind"] == "selected-meta-toolkit-runtime-dependency-update"
-        version = 6 if product or authority["to_version"] in {"0.8.47", "0.8.48"} else 1
+        version = 8 if product or authority["to_version"] in {"0.8.47", "0.8.48"} else 1
         names = _runtime_framework_paths(candidate, version)
         if set(protected) != set(names) or not _archived_framework_provenance(candidate, names):
             return None
-        sources = _runtime_history_supervisor_sources(version) if version in {2, 3, 4, 6} else None
-        if version in {2, 3, 4, 6} and _archived_supervisor_sources(candidate,
+        sources = _runtime_history_supervisor_sources(version) if version in _RUNTIME_FRAMEWORKS else None
+        if version in _RUNTIME_FRAMEWORKS and _archived_supervisor_sources(candidate,
                 {"required_supervisor_sources": sources}, version) is None:
             return None
         return {**authority, "version": version, "protected_paths": names,
-            **({"required_supervisor_sources": sources} if version in {2, 3, 4, 6} else {}),
+            **({"required_supervisor_sources": sources} if version in _RUNTIME_FRAMEWORKS else {}),
             **({"runtime_candidate_artifacts": expected_artifacts} if selection is not None else {}),
             **({"previous_runtime_candidate_artifacts": previous_artifacts} if previous_artifacts is not None else {}),
             **({"accepted_baseline_digest": framework["baseline_digest"],
@@ -1643,14 +1644,49 @@ _RUNTIME_FRAMEWORK_V6_COPIED_SOURCES = {
 }
 
 
+# V8 adds the shared Meta host to exported packages. Only the compiler needs
+# the requirements module. V6 installations and V7 refreshes retain their pins.
+_RUNTIME_FRAMEWORK_V8_HELPER = "launchkit/meta_host_startup.py"
+_RUNTIME_FRAMEWORK_V8_PATHS = _RUNTIME_FRAMEWORK_V6_PATHS | {_RUNTIME_FRAMEWORK_V8_HELPER}
+_RUNTIME_FRAMEWORK_V8_SUPERVISOR_PATHS = (*_RUNTIME_FRAMEWORK_V6_SUPERVISOR_PATHS,
+    _RUNTIME_FRAMEWORK_V8_HELPER, "launchkit/capability_requirements.py")
+_RUNTIME_FRAMEWORK_V8_COPIED_SOURCES = {
+    **_RUNTIME_FRAMEWORK_V6_COPIED_SOURCES,
+    _RUNTIME_FRAMEWORK_V8_HELPER: _RUNTIME_FRAMEWORK_V8_HELPER,
+}
+
+# Each product refresh descriptor records a transition over a fixed framework.
+_PRODUCT_FRAMEWORK_VERSIONS = {5: 4, 7: 6, 9: 8}
+_PRODUCT_REFRESH_VERSIONS = {framework: refresh for refresh, framework in _PRODUCT_FRAMEWORK_VERSIONS.items()}
+
+
+class _RuntimeFramework(NamedTuple):
+    paths: frozenset[str]
+    supervisor_paths: tuple[str, ...]
+    copied_sources: dict[str, str]
+
+
+_RUNTIME_FRAMEWORKS = {
+    2: _RuntimeFramework(_RUNTIME_FRAMEWORK_V2_PATHS, _RUNTIME_FRAMEWORK_V2_SUPERVISOR_PATHS,
+        _RUNTIME_FRAMEWORK_V2_COPIED_SOURCES),
+    3: _RuntimeFramework(_RUNTIME_FRAMEWORK_V3_PATHS, _RUNTIME_FRAMEWORK_V3_SUPERVISOR_PATHS,
+        _RUNTIME_FRAMEWORK_V3_COPIED_SOURCES),
+    4: _RuntimeFramework(_RUNTIME_FRAMEWORK_V4_PATHS, _RUNTIME_FRAMEWORK_V4_SUPERVISOR_PATHS,
+        _RUNTIME_FRAMEWORK_V4_COPIED_SOURCES),
+    6: _RuntimeFramework(_RUNTIME_FRAMEWORK_V6_PATHS, _RUNTIME_FRAMEWORK_V6_SUPERVISOR_PATHS,
+        _RUNTIME_FRAMEWORK_V6_COPIED_SOURCES),
+    8: _RuntimeFramework(_RUNTIME_FRAMEWORK_V8_PATHS, _RUNTIME_FRAMEWORK_V8_SUPERVISOR_PATHS,
+        _RUNTIME_FRAMEWORK_V8_COPIED_SOURCES),
+}
+
+
 def _runtime_framework_paths(candidate, version):
     """Dispatch fixed archived contracts, never infer a generation from files."""
-    if type(version) is not int or version not in {1, 2, 3, 4, 6}:
+    if type(version) is not int or version not in {1, *_RUNTIME_FRAMEWORKS}:
         raise ValueError("Unknown runtime framework history contract.")
     if version == 1:
         return _archived_framework_paths(candidate)
-    names = set({2: _RUNTIME_FRAMEWORK_V2_PATHS, 3: _RUNTIME_FRAMEWORK_V3_PATHS,
-        4: _RUNTIME_FRAMEWORK_V4_PATHS, 6: _RUNTIME_FRAMEWORK_V6_PATHS}[version])
+    names = set(_RUNTIME_FRAMEWORKS[version].paths)
     if _candidate_source_selection(candidate) is not None:
         names.update(CANDIDATE_PATHS)
         names.update(_candidate_reader_helper_paths(candidate))
@@ -1665,12 +1701,12 @@ def _runtime_framework_paths(candidate, version):
 
 
 def _runtime_supervisor_paths(version, *, sources=None):
-    if type(version) is not int or version not in {2, 3, 4, 6}:
+    if type(version) is not int or version not in _RUNTIME_FRAMEWORKS:
         raise ValueError("Unknown runtime supervisor history contract.")
-    names = {2: _RUNTIME_FRAMEWORK_V2_SUPERVISOR_PATHS,
-        3: _RUNTIME_FRAMEWORK_V3_SUPERVISOR_PATHS,
-        4: _RUNTIME_FRAMEWORK_V4_SUPERVISOR_PATHS, 6: _RUNTIME_FRAMEWORK_V6_SUPERVISOR_PATHS}[version]
-    if sources is None or _SDK_WHEEL_SUPERVISOR_HELPER in sources:
+    names = _RUNTIME_FRAMEWORKS[version].supervisor_paths
+    # The wheel reader was optional in older archives. Every v8
+    # supervisor pins it, including builds without a selected candidate.
+    if version == 8 or sources is None or _SDK_WHEEL_SUPERVISOR_HELPER in sources:
         return (*names, _SDK_WHEEL_SUPERVISOR_HELPER)
     return names
 
@@ -1695,12 +1731,11 @@ def _archived_supervisor_sources(candidate, descriptor, version):
     if (type(sources) is not dict or set(sources) != set(_runtime_supervisor_paths(version, sources=sources))
             or not all(_sha256(value) for value in sources.values())):
         return None
-    copied = dict({2: _RUNTIME_FRAMEWORK_V2_COPIED_SOURCES,
-        3: _RUNTIME_FRAMEWORK_V3_COPIED_SOURCES, 4: _RUNTIME_FRAMEWORK_V4_COPIED_SOURCES,
-        6: _RUNTIME_FRAMEWORK_V6_COPIED_SOURCES}[version])
+    copied = dict(_RUNTIME_FRAMEWORKS[version].copied_sources)
     # The exported package initializer is generated empty. The real supervisor
     # initializer has its separate source hash and must not replace these bytes.
-    if version in {4, 6} and candidate.get("launchkit/__init__.py") != (b"", 0o644):
+    if ("launchkit/__init__.py" in _RUNTIME_FRAMEWORKS[version].paths
+            and candidate.get("launchkit/__init__.py") != (b"", 0o644)):
         return None
     selection = _candidate_source_selection(candidate)
     if selection is not None:
@@ -1749,7 +1784,7 @@ def _archived_v2_supervisor_sources(candidate, descriptor):
 def _require_runtime_framework_configuration(receipt, update):
     descriptor = update.get("runtime_dependency_update")
     if (type(descriptor) is dict and type(descriptor.get("version")) is int
-            and descriptor["version"] in {2, 3, 4, 5, 6, 7}):
+            and descriptor["version"] in {*_RUNTIME_FRAMEWORKS, *_PRODUCT_FRAMEWORK_VERSIONS}):
         from .deployment import private_configuration_snapshot
         values, _ = private_configuration_snapshot(owned_destination(receipt["destination"]))
         if values.get("MOBKIT_CONNECT_BIN"):
@@ -1860,17 +1895,17 @@ def _retained_product_proof(proof, sdk, selection, expected, destination):
 
 
 def _completed_product_runtime_transition(previous, candidate, receipt, update, root):
-    """Read product v5/v7 history from the original archived source/proofs."""
+    """Read product refresh history from the original archived source/proofs."""
     authority = _runtime_dependency_authority(previous, candidate, receipt)
     descriptor = update["runtime_dependency_update"]
-    if (authority is None or authority.get("version") not in {5, 7}
+    if (authority is None or authority.get("version") not in _PRODUCT_FRAMEWORK_VERSIONS
             or type(descriptor.get("version")) is not int
             or descriptor.get("version") != authority["version"]
             or update.get("status") != "completed" or update.get("blockers") != []
             or update.get("rollback_available") is not False or update.get("runtime_admission_possible") is not True):
         return None
     protected = _product_protected_paths(previous)
-    version = 6 if authority["version"] == 7 else 4
+    version = _PRODUCT_FRAMEWORK_VERSIONS[authority["version"]]
     if not _product_framework_provenance(candidate, protected, version):
         return None
     sources = _archived_supervisor_sources(candidate, descriptor, version)
@@ -1922,23 +1957,23 @@ def _completed_runtime_dependency_transition(previous, candidate, receipt, updat
     a worker, requalify old host source or infer current runtime readiness.
     """
     try:
-        if (update.get("runtime_dependency_update") or {}).get("version") in {5, 7}:
+        if (update.get("runtime_dependency_update") or {}).get("version") in _PRODUCT_FRAMEWORK_VERSIONS:
             return _completed_product_runtime_transition(previous, candidate, receipt, update, root)
         authority = _runtime_dependency_authority(previous, candidate, receipt)
         if (authority is None or update.get("status") != "completed" or update.get("blockers") != []
                 or update.get("rollback_available") is not False
-                or update.get("runtime_admission_possible") is not True or authority.get("version") in {5, 7}):
+                or update.get("runtime_admission_possible") is not True or authority.get("version") in _PRODUCT_FRAMEWORK_VERSIONS):
             return None
         descriptor = update["runtime_dependency_update"]
         history_version = descriptor["version"]
         product = authority["kind"] == "selected-meta-toolkit-runtime-dependency-update"
         names = _runtime_framework_paths(candidate, history_version)
-        if (history_version in {2, 3, 4, 6} and not product and authority["to_version"] not in {"0.8.47", "0.8.48"}
+        if (history_version in _RUNTIME_FRAMEWORKS and not product and authority["to_version"] not in {"0.8.47", "0.8.48"}
                 or not _archived_framework_provenance(candidate, names)):
             return None
         sources = (_archived_supervisor_sources(candidate, descriptor, history_version)
-                   if history_version in {2, 3, 4, 6} else None)
-        if history_version in {2, 3, 4, 6} and sources is None:
+                   if history_version in _RUNTIME_FRAMEWORKS else None)
+        if history_version in _RUNTIME_FRAMEWORKS and sources is None:
             return None
         old_report = _parsed_config(previous, "implementation-report.json")
         report = _parsed_config(candidate, "implementation-report.json")
@@ -2049,7 +2084,7 @@ def _completed_runtime_dependency_transition(previous, candidate, receipt, updat
                         or observed.get("candidate_tuple_sha256") != selection["accepted"]["tuple_sha256"])):
                 return None
         return {**authority, "version": history_version, "protected_paths": names,
-            **({"required_supervisor_sources": sources} if history_version in {2, 3, 4, 6} else {}),
+            **({"required_supervisor_sources": sources} if history_version in _RUNTIME_FRAMEWORKS else {}),
             **({"runtime_candidate_artifacts": expected_artifacts} if selection is not None else {}),
             **({"previous_runtime_candidate_artifacts": prior_artifacts} if prior_selection is not None else {}),
             **({"accepted_baseline_digest": report["framework"]["baseline_digest"],
@@ -2253,8 +2288,8 @@ def prepare_stage(directory, payload, report, *, runtime_target=None, restore_se
         require_complete(directory, receipt)
     if receipt.get("source_kind") == "native-team":
         raise DraftConflict("Agent-team source updates are not supported. No installed source was changed.")
-    from .runtime_selection import MetaToolkitRuntimeTarget
-    if type(runtime_target) is MetaToolkitRuntimeTarget:
+    from .runtime_selection import PRODUCT_TARGET_TYPES
+    if type(runtime_target) in PRODUCT_TARGET_TYPES:
         # The install worker refuses this too, but only after the update has
         # retained the current runtime. Nothing is staged here.
         from .deployment import selected_update_refusal

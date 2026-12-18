@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from launchkit import application_host_launch as launch
-from launchkit import connect_application_startup as startup
+from launchkit import meta_host_startup as startup
 
 
 class SelectedHost:
@@ -34,7 +34,8 @@ def supplier(monkeypatch):
     modules = {
         "trusted_operator.selection": SimpleNamespace(make_host=factory),
         "launchkit.forge_application_host": SimpleNamespace(ForgeApplicationHost=SelectedHost),
-        "launchkit.runtime_selection": SimpleNamespace(MetaToolkitRuntimeTarget=type("SelectedTarget", (), {})),
+        "launchkit.runtime_selection": SimpleNamespace(MetaToolkitRuntimeTarget=type("SelectedTarget", (), {}),
+            MetaRuntimeTarget=type("SelectedMetaTarget", (), {})),
         "launchkit.server": SimpleNamespace(app=app, select_application_host=select, **owners),
     }
 
@@ -242,7 +243,7 @@ def test_bare_toolkit_target_takes_the_application_model_custody_configured_for_
         supplier, tmp_path, monkeypatch):
     from launchkit.runtime_candidates import MetaToolkitRuntimeTarget
     owner = configured_custody(monkeypatch, model_owner(tmp_path, monkeypatch))
-    supplier.modules["launchkit.runtime_selection"] = SimpleNamespace(MetaToolkitRuntimeTarget=MetaToolkitRuntimeTarget)
+    supplier.modules["launchkit.runtime_selection"].MetaToolkitRuntimeTarget = MetaToolkitRuntimeTarget
     target = object.__new__(MetaToolkitRuntimeTarget)
     supplier.modules["trusted_operator.selection"].make_host = lambda: target
     calls = []

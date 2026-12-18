@@ -1,0 +1,30 @@
+{
+  "project": "launch-brief",
+  "http_reads": [
+    {
+      "member": "researcher:main",
+      "operation": "documents.read",
+      "resource": "project-documents",
+      "purpose": "decision-context",
+      "server": "launch-documents",
+      "account": "replace-with-verified-account-id",
+      "raw_operation": "issue_read",
+      "tool": "launch_decision",
+      "hosted": {
+        "identity": {
+          "name": "github-readonly",
+          "publisher": "meerkat-toolkit",
+          "version": "0.1.0"
+        },
+        "library_digest": "509e52ffca393859ab08134f4d780e004f2355ef3f27860c4aa85dbcb096a334",
+        "strategy": "hosted"
+      },
+      "public_arguments": {
+        "method": "get",
+        "owner": "example-org",
+        "repo": "trail-map",
+        "issue_number": 42
+      }
+    }
+  ]
+}

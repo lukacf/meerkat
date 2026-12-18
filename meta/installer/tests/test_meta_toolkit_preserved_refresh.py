@@ -130,8 +130,8 @@ def test_actual_archive_product_successor_preserves_policy_viewer_access_and_set
     archive = deployment.package_files(packed(candidate))
     assert archive == candidate
     descriptor = updates.runtime_dependency_transition(previous, archive, original_receipt(previous), runtime_target=target)
-    assert descriptor is not None and descriptor["version"] == 7
-    assert descriptor["previous_framework_version"] == 6
+    assert descriptor is not None and descriptor["version"] == 9
+    assert descriptor["previous_framework_version"] == 8
     assert descriptor["previous_runtime_candidate"] == selection.candidate_selection(old_product.target)
     assert descriptor["runtime_candidate"] == selection.candidate_selection(target)
     assert descriptor["previous_runtime_candidate"] != descriptor["runtime_candidate"]
@@ -286,10 +286,14 @@ def test_closed_product_history_uses_archived_source_and_original_both_product_p
     assert historical["runtime_dependency_update"] == descriptor
 
 
+@pytest.mark.parametrize("previous", [4, 6])
 @pytest.mark.parametrize("successor", [False, True])
-def test_fixed_v5_product_history_and_v7_successor_preserve_original_inventory(
-        tmp_path, products, inputs, monkeypatch, successor):
+def test_fixed_product_history_and_v9_successor_preserve_original_inventory(
+        tmp_path, products, inputs, monkeypatch, previous, successor):
     # Synthetic old fixed-inventory package, not a historical native result.
+    omitted = {"launchkit/meta_host_startup.py"}
+    if previous == 4:
+        omitted.add("launchkit/connect_member_class_requests.py")
     export = compiler.connect_application_finalizer_export
     generate = compiler.generate_package
     def old_generation(*args, **kwargs):
@@ -297,7 +301,7 @@ def test_fixed_v5_product_history_and_v7_successor_preserve_original_inventory(
             return generate(*args, **kwargs)
         with monkeypatch.context() as historical:
             historical.setattr(compiler, "connect_application_finalizer_export", lambda: [item
-                for item in export() if item.path != "launchkit/connect_member_class_requests.py"])
+                for item in export() if item.path not in omitted])
             return generate(*args, **kwargs)
     with monkeypatch.context() as old:
         old.setattr(compiler, "generate_package", old_generation)
@@ -305,12 +309,12 @@ def test_fixed_v5_product_history_and_v7_successor_preserve_original_inventory(
         # must apply the historical finalizer export to the predecessor.
         old.setattr("launchkit.implementation_workspace.generate_package", old_generation)
         selected = crossing.__wrapped__(tmp_path, products, inputs)
-        assert "launchkit/connect_member_class_requests.py" not in selected[2]
-        assert ("launchkit/connect_member_class_requests.py" in selected[3]) is successor
+        assert omitted.isdisjoint(selected[2])
+        assert (omitted <= selected[3].keys()) is successor
         directory, _, _, identity, descriptor = completed(tmp_path, selected)
-    assert descriptor["version"] == (7 if successor else 5)
-    assert descriptor.get("previous_framework_version", 4) == 4
-    assert ("launchkit/connect_member_class_requests.py" in descriptor["protected_paths"]) is successor
+    assert descriptor["version"] == (9 if successor else {4: 5, 6: 7}[previous])
+    assert descriptor.get("previous_framework_version", 4) == previous
+    assert (omitted <= set(descriptor["protected_paths"])) is successor
     def forbidden(*args, **kwargs):
         pytest.fail("Historical product read attempted current compilation or artifact admission")
     for name in ("generate_package", "generate_runtime_refresh"):

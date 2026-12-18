@@ -4,6 +4,64 @@ Give your agents the tools they need. Meerkat Connect combines 100
 adopted OSS integrations with agent-led discovery and installation beyond the
 catalog. Describe a task, review the proposed access and let Connect guide setup.
 
+## Give a running agent a missing tool
+
+On this development branch an agent can ask for a connector even when its
+session started with no MCP servers. The host can offer public research,
+review proposed software and add an approved operation to that same agent.
+[Ask for a live departure board in Excel](crates/meerkat-connect/examples/connect_agent/README.md#check-a-live-departure-board-against-a-spreadsheet)
+to try registry discovery and compare the workbook with a single live
+read. The [Slack-to-Excel exercise](crates/meerkat-connect/PROVISIONING.md)
+uses two local servers and a real workbook. Use [`meerkat-connect agent`](crates/meerkat-connect/examples/connect_agent/README.md)
+to run the agent in a terminal or link the optional library into your own
+host. You can [reuse reviewed installations](crates/meerkat-connect/examples/connect_agent/README.md#keep-installed-tools-for-another-session)
+in another session with fresh access requests. An embedding host needs neither Forge nor a Connect executable.
+
+## Try a team on this branch
+
+The [Rust library](crates/meerkat-connect/README.md) lets a host offer
+specific read tools and use Core for grants. A Forge team can travel as
+a reviewed JSON file. The destination supplies the local data, model
+configuration and operator. The running team needs no Forge process.
+After confirming a daily workflow, the operator can
+[run it in the background](crates/meerkat-connect/examples/portable_team/README.md#run-without-a-terminal)
+with `/background` and close Forge. Core keeps the schedule and Meta keeps the team.
+A Rust host can [load the same reviewed destination files](crates/meerkat-connect/README.md#use-the-operators-destination-files-in-a-rust-host)
+and apply its own caller checks without running a Connect binary.
+A Rust host can also [bind an optional read to a reviewed HTTP MCP server](crates/meerkat-connect/README.md#let-a-team-request-a-reviewed-http-read).
+Core handles sign-in, grants, server startup and revocation.
+
+The [Live arcade example](../meta/installer/examples/capability-requirements/live-studio/README.md)
+shows a game studio with separate workflows for new games and revisions.
+Connect reads a changing report of aggregate visits. The producer gets the
+selected version's source and the playtester reviews the revision.
+
+Start with the [portable team example](crates/meerkat-connect/examples/portable_team/README.md).
+Use `--check` to inspect the team without calling a model. With reviewed
+inputs, use `--interactive` to talk to members and manage their optional
+reads. You can [use a local excerpt alongside a reviewed HTTP read](crates/meerkat-connect/examples/portable_team/README.md#use-a-document-from-an-http-service)
+and sign in through the host browser. You can also
+[add a missing read after the team asks](crates/meerkat-connect/examples/portable_team/README.md#add-a-read-after-the-team-asks-for-it)
+and keep the same conversation. On Unix, a member can suggest a public
+lookup for one of its missing reads. With `open --find-reads MODEL`, use
+[`/connect N`](crates/meerkat-connect/examples/portable_team/README.md#find-a-read-for-a-running-member)
+to review the question, find a hosted service and configure the read.
+If you have only a description of the need, use
+[`/discover`](crates/meerkat-connect/examples/portable_team/README.md#find-a-service-from-a-public-need)
+to have Finder suggest registry keywords before you choose a server.
+The host restores approved routes on restart without calling the finder.
+For manual setup, `/prepare-read`
+guides you through setup and `/add-read` accepts an already reviewed file.
+After confirmation, the host rebuilds the idle team. Grant access separately.
+Let a selected member
+[find a hosted recipe](crates/meerkat-connect/examples/portable_team/README.md#find-a-hosted-recipe)
+and propose it in a reply. The operator can review the endpoint and
+restrict the read to one exact set of public arguments. The
+[guided setup](crates/meerkat-connect/examples/portable_team/README.md#prepare-a-missing-read-with-guided-setup)
+can create the destination file from that team's missing reads.
+This development path covers read-only teams. The published
+0.9.16 packages below use the original setup workflow.
+
 ## Install and use
 
 Connect 0.9.16 is released for Linux x86_64 with glibc 2.39: its two programs

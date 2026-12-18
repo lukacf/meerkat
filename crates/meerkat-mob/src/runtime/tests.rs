@@ -69630,6 +69630,201 @@ async fn test_recovery_rejects_flow_authority_log_projection_divergence() {
     );
 }
 
+/// Stop the native command sequence at a durable boundary. Both snapshots are
+/// projections of the accepted prefix, even while the scheduler owes work.
+fn interrupted_step_run(
+    has_successor: bool,
+    released: bool,
+) -> (MobRun, Vec<crate::run::FlowAuthorityInputRecord>) {
+    use crate::ids::{FlowNodeId, FrameId};
+    use crate::machines::mob_machine::{FrameScope, MobMachineAuthority};
+    use crate::run::{
+        FlowAuthorityInputRecord, FrameSnapshot, MobMachineFlowFrameCommand as FrameCommand,
+        MobMachineFlowRunCommand as RunCommand, flow_frame, flow_run,
+        project_flow_frame_authority_state_from_machine, project_flow_run_state_from_machine,
+    };
+
+    let mut definition = sample_definition();
+    let mut steps = IndexMap::from([(step_id("first"), flow_step("worker", "First"))]);
+    if has_successor {
+        let mut second = flow_step("worker", "Second");
+        second.depends_on = vec![step_id("first")];
+        steps.insert(step_id("second"), second);
+    }
+    definition
+        .flows
+        .insert(flow_id("demo"), FlowSpec::new(None, steps, None));
+    let mut run = running_authority_backed_run(&definition);
+    let root = &definition.flows[&flow_id("demo")].root;
+    let frame_id = FrameId::from(format!("{}-root", run.run_id));
+    let register = RunCommand::RegisterReadyFrame(flow_run::inputs::RegisterReadyFrame {
+        frame_id: frame_id.clone(),
+    })
+    .authority_input(&run.run_id);
+    let release = RunCommand::NodeExecutionReleased(flow_run::inputs::NodeExecutionReleased {
+        frame_id: frame_id.clone(),
+    })
+    .authority_input(&run.run_id);
+    let node_id = FlowNodeId::from("first");
+    let mut inputs = vec![
+        MobRun::create_frame_seed_input(
+            &run.run_id,
+            &frame_id,
+            None,
+            0,
+            FrameScope::Root,
+            root,
+            &root.nodes.keys().cloned().collect::<Vec<_>>(),
+        )
+        .expect("root frame seed"),
+        register.clone(),
+        RunCommand::PumpNodeScheduler(flow_run::inputs::PumpNodeScheduler {
+            frame_id: frame_id.clone(),
+        })
+        .authority_input(&run.run_id),
+        FrameCommand::AdmitNextReadyNode(flow_frame::inputs::AdmitNextReadyNode {
+            node_id: node_id.clone(),
+            ready_queue: vec![],
+        })
+        .authority_input(&frame_id),
+        FrameCommand::CompleteNode(flow_frame::inputs::CompleteNode { node_id })
+            .authority_input(&frame_id),
+    ];
+    let mut missing = Vec::new();
+    if released {
+        inputs.push(release);
+    } else {
+        missing.push(FlowAuthorityInputRecord::from_machine_input(release).expect("release"));
+    }
+    if has_successor {
+        missing.push(FlowAuthorityInputRecord::from_machine_input(register).expect("register"));
+    }
+    run.append_flow_authority_inputs(inputs)
+        .expect("append prefix");
+    let mut authority = MobMachineAuthority::new();
+    MobRun::replay_flow_authority_inputs_into(
+        &mut authority,
+        &run.flow_authority_inputs,
+        "interrupted step",
+    )
+    .expect("accepted prefix");
+    run.flow_state = project_flow_run_state_from_machine(authority.state(), &run.run_id)
+        .expect("project scheduler");
+    let kernel_state =
+        project_flow_frame_authority_state_from_machine(authority.state(), &frame_id)
+            .expect("project completed step");
+    run.frames.insert(frame_id, FrameSnapshot { kernel_state });
+    run.root_step_outputs
+        .insert(step_id("first"), serde_json::json!({"answer": 42}));
+    (run, missing)
+}
+
+#[tokio::test]
+async fn test_recovery_settles_interrupted_step_once() {
+    use crate::runtime::recovery::{
+        RestoreIncompatible, reconcile_run_state, settle_interrupted_step,
+    };
+
+    for (has_successor, released, field) in [
+        (false, false, "active_node_count"),
+        (true, false, "ready_frames"),
+        (true, true, "ready_frames"),
+    ] {
+        let (mut run, missing) = interrupted_step_run(has_successor, released);
+        let runs = Arc::new(InMemoryMobRunStore::new());
+        runs.create_run(run.clone())
+            .await
+            .expect("store interrupted run");
+        assert!(matches!(
+            reconcile_run_state(&mut run),
+            Err(RestoreIncompatible::ProjectionMismatch { field: actual }) if actual == field
+        ));
+        let mut expected = run.flow_authority_inputs.clone();
+        expected.extend(missing);
+        let mut stale = run.clone();
+        settle_interrupted_step(&mut run, runs.as_ref())
+            .await
+            .expect("settle step");
+        assert_eq!(run.flow_authority_inputs, expected);
+        assert_eq!(run.flow_state.active_node_count, 0);
+        assert_eq!(
+            run.flow_state.ready_frames.len(),
+            usize::from(has_successor)
+        );
+        assert_eq!(run.frames, stale.frames);
+        assert_eq!(run.root_step_outputs, stale.root_step_outputs);
+        reconcile_run_state(&mut run).expect("settled scheduler");
+
+        let settled = serde_json::to_value(&run).expect("serialize settled run");
+        settle_interrupted_step(&mut stale, runs.as_ref())
+            .await
+            .expect_err("a stale recovery must lose the scheduler CAS");
+        let mut stored = runs.get_run(&run.run_id).await.unwrap().unwrap();
+        assert_eq!(serde_json::to_value(&stored).unwrap(), settled);
+        settle_interrupted_step(&mut stored, runs.as_ref())
+            .await
+            .expect("repeat recovery");
+        assert_eq!(serde_json::to_value(&stored).unwrap(), settled);
+        let reread = runs.get_run(&run.run_id).await.unwrap().unwrap();
+        assert_eq!(serde_json::to_value(reread).unwrap(), settled);
+    }
+}
+
+#[tokio::test]
+async fn test_recovery_fences_the_step_even_if_the_scheduler_matches() {
+    use crate::machines::mob_machine::MobMachineAuthority;
+    use crate::run::project_flow_frame_authority_state_from_machine;
+    use crate::runtime::recovery::{reconcile_run_state, settle_interrupted_step};
+
+    let (mut completed, _) = interrupted_step_run(false, false);
+    let mut running = completed.clone();
+    running.flow_authority_inputs.pop().expect("CompleteNode");
+    running.root_step_outputs.clear();
+    let mut authority = MobMachineAuthority::new();
+    MobRun::replay_flow_authority_inputs_into(
+        &mut authority,
+        &running.flow_authority_inputs,
+        "running step",
+    )
+    .unwrap();
+    let (id, frame) = running.frames.iter_mut().next().unwrap();
+    frame.kernel_state =
+        project_flow_frame_authority_state_from_machine(authority.state(), id).unwrap();
+    reconcile_run_state(&mut running).unwrap();
+    assert_eq!(running.flow_state, completed.flow_state);
+
+    let runs = InMemoryMobRunStore::new();
+    runs.create_run(running.clone()).await.unwrap();
+    settle_interrupted_step(&mut completed, &runs)
+        .await
+        .expect_err("the stored frame still owns the slot");
+    let actual = runs.get_run(&running.run_id).await.unwrap().unwrap();
+    assert_eq!(actual.flow_authority_inputs, running.flow_authority_inputs);
+    assert_eq!(actual.flow_state, running.flow_state);
+    assert_eq!(actual.frames, running.frames);
+}
+
+#[tokio::test]
+async fn test_recovery_rejects_tampered_interrupted_step() {
+    let (mut run, _) = interrupted_step_run(true, false);
+    let runs = Arc::new(InMemoryMobRunStore::new());
+    runs.create_run(run.clone())
+        .await
+        .expect("store interrupted run");
+    let original = serde_json::to_value(&run).unwrap();
+    // Keep the scheduler unchanged so a CAS alone cannot catch the forgery.
+    let frame = run.frames.values_mut().next().expect("root frame");
+    frame.kernel_state.node_status.insert(
+        crate::ids::FlowNodeId::from("first"),
+        crate::run::flow_frame::NodeRunStatus::Failed,
+    );
+    crate::runtime::recovery::settle_interrupted_step(&mut run, runs.as_ref())
+        .await
+        .expect_err("a forged outcome must not authorize a release");
+    let stored = runs.get_run(&run.run_id).await.unwrap().unwrap();
+    assert_eq!(serde_json::to_value(stored).unwrap(), original);
+}
+
 #[test]
 fn test_recovery_rejects_authority_created_frame_missing_from_projection() {
     let (mut run, frame_id, _) = authority_backed_root_frame_run(false);

@@ -10,6 +10,7 @@ import {
   memberNameInMob,
   mobCreatorNamer,
   mobFullName,
+  openConsoleDockTarget,
   nestedMobIds,
   readConsoleMobView,
   resolveConsoleMobChoice,
@@ -28,6 +29,8 @@ import {
   type ConsolePanelContext,
   type ConsolePanelService,
 } from "@console-core";
+import { ScheduleLinkReview } from "./panels/ScheduleLinkReview";
+import { scheduleRecipient, type ScheduleLink } from "./lib/schedule-link";
 import { agentDirectoryBehindDoor } from "./lib/door-agent-directory";
 import { alertsWithPlacedAgents, approvalsWithPlacedAgents, attentionWithPlacedAgents, auditWithPlacedAgents, questionSetsWithPlacedAgents } from "./lib/host-list-agents";
 import { withConsoleSendStorageLock } from "./lib/send-storage-lock";
@@ -379,6 +382,8 @@ import {
 import { countRender } from "./lib/render-counts";
 
 export interface ConsoleAppProps {
+  /** The standalone Console can review structured local workflow requests. */
+  allowScheduleLinks?: boolean;
   customPanels?: readonly ConsolePanelDefinition[];
   mcpAppsHost?: ConsoleMcpAppsHost;
   panelService?: ConsolePanelService;
@@ -1494,7 +1499,7 @@ function ConsoleSignInState({ reason, onRetry, gateway, strip, look }: { reason:
   );
 }
 
-function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlPolicy, customPanels: suppliedPanels, panelService, mcpAppsHost, callerHandlers, gateway }: ConsoleAppProps & { callerHandlers: ConsoleCallerHandlers; gateway: ConsoleGatewayScope }): React.JSX.Element {
+function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNamespace, markdownUrlPolicy, customPanels: suppliedPanels, panelService, mcpAppsHost, callerHandlers, gateway }: ConsoleAppProps & { callerHandlers: ConsoleCallerHandlers; gateway: ConsoleGatewayScope }): React.JSX.Element {
   countRender("ConsoleApp");
   // Read where it is used, so that a new strip does not start anything again.
   const gatewayRef = React.useRef(gateway);
@@ -4184,7 +4189,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     previous: WorkGraphPanelData;
     items?: WorkGraphWireItem[];
   } | null>(null);
-  function workMember(name: string) {
+  function launchMember(name: string) {
     if (experience?.panel_runtimes?.length || memberDoorForRequest(name).mobId !== null ||
         memberHeldBackForRequest(name)) return;
     const agent = agents.find(row => (row.identity || row.member_id || row.agent_id) === name);
@@ -4195,7 +4200,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   async function refreshTeamWork(names: string[]) {
     const sample: NonNullable<typeof workSample.current> = { visit: teamVisit, previous: workGraphData };
     try {
-      if (emptyPanelRegistry || !names.some(workMember) || workGraphData.unavailable || workGraphData.denied) return;
+      if (emptyPanelRegistry || !names.some(launchMember) || workGraphData.unavailable || workGraphData.denied) return;
       const ledger = await readWorkGraphWorkingSet(async params => await readTeamPanel(
         CONSOLE_COMMAND_NAMES.workgraphSnapshot, controlWorkbenchTarget("workgraph"), params, AUTOMATIC,
       ) as WorkGraphSnapshotResult | null, WORKGRAPH_SNAPSHOT_LIMIT);
@@ -4209,7 +4214,7 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
     }
   }
   function observedWorkIds(name: string) {
-    const agent = workMember(name);
+    const agent = launchMember(name);
     const sample = workSample.current;
     if (!agent || !sample || sample.visit !== teamVisit) return;
     const items = sample.previous.items === workGraphData.items && !workGraphData.error &&
@@ -6498,6 +6503,46 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
   // =========================================================================
   // AGENT SELECTION
   // =========================================================================
+
+  function scheduleMember(link: ScheduleLink) {
+    const agent = scheduleRecipient(link, primaryMobId, agents);
+    if (!agent || consoleReadOnly || memberDoorForRequest(link.member).identity !== link.member ||
+        launchMember(link.member) !== agent ||
+        stagedAttachmentsByIdentity[link.member]?.length) return null;
+    return agent;
+  }
+
+  function openScheduleDraft(agent: ConsoleAgent, text: string) {
+    const identity = agent.identity;
+    if (!identity || !lifetimeRef.current.active || sendScope !== sendScopeRef.current ||
+        teamVisitRef.current !== teamVisit || consoleReadOnlyRef.current ||
+        callerHandlersRef.current.signingOut() || stagedAttachmentsRef.current[identity]?.length ||
+        !agentsRef.current.includes(agent)) return;
+    // A separate composer preserves any existing drafts and context. Never
+    // enqueue the message here, since the send queue can drain unattended.
+    const target = buildDockTarget(agent);
+    const panelId = createConsoleId("panel");
+    const tabId = createConsoleId("tab");
+    const panelKey = buildPanelConversationKey(panelId, target);
+    const key = scopedDraftKey(panelKey);
+    const saved = storedComposerDraft(identity, panelKey);
+    if (saved.text || saved.contexts.length || draftByKey[key] ||
+        dock.state.panels.some(panel => panel.id === panelId)) {
+      setActionError("Could not create a fresh draft. Please reopen the request.");
+      return;
+    }
+    dock.setState(current => openConsoleDockTarget(current, target, {
+      intent: "new_tab",
+      createPanelState: ({ target }) => ({ id: panelId, mode: "console", target: target ?? null }),
+      createTabId: () => tabId,
+      createSplitId: () => createConsoleId("split"),
+    }));
+    setDraftByKey(current => ({ ...current, [key]: text }));
+    if (!persistComposerDraft(identity, panelKey, text, [])) {
+      setActionError("The schedule draft is open but could not be saved.");
+    }
+    void refreshIdentityTimelineNow(identity).catch(() => {});
+  }
 
   function openAgentChat(
     agent: ConsoleAgent,
@@ -9037,6 +9082,9 @@ function ConsoleAppInstance({ baseUrl, transport, storageNamespace, markdownUrlP
         </a>
       )}
       {gateway.strip}
+      {allowScheduleLinks && !gateway.listed && rosterIsWhole && (
+        <ScheduleLinkReview key={teamVisit} baseUrl={baseUrl} recipient={scheduleMember} openDraft={openScheduleDraft} />
+      )}
       <ConsoleNotices
         panelErrors={panelState.errors}
         error={actionError}

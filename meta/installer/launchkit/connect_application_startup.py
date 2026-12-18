@@ -9,33 +9,25 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
-from dataclasses import asdict, dataclass
-import hashlib
+from dataclasses import asdict
 import inspect
 import json
 import math
 import os
 from pathlib import Path
-import re
 import stat
-import sys
 from urllib.parse import urlsplit
 
 from .connect_application_finalizer import ApplicationPolicyFinalizer, _Current, application_command_executor
 from .connect_installer_caller import (
-    CustodyError, ExactFile, ProductGatewayFile, NativeInstallerCaller, _artifact_pin,
-    _json, _path, _private_directory, _read, _selection,
+    ProductGatewayFile, NativeInstallerCaller, _json, _selection,
 )
-
-
-async def _join(task):
-    """Join an entered callback or blocking SDK call despite cancellation."""
-    while True:
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            if task.cancelled():
-                raise
+from .meta_host_startup import (
+    CustodyError, DYNAMIC_ROSTER_UNSUPPORTED, ExactFile, _ModelConfiguration, _join, _joined,
+    _managed_model_classes, _model_builder_options, _model_configuration_shape, _owned_shutdown,
+    _path, _private_directory, _require_fixed_roster as _check_roster, _require_model_builder,
+    _require_model_owner, _require_model_spec, _source_checks, shutdown_joined,
+)
 
 
 class NativeOriginalOperations:
@@ -140,11 +132,6 @@ def bind_native_operations(owner, application, runtime):
     application.context._native_original_operations = NativeOriginalOperations(owner, application, runtime)
 
 
-DYNAMIC_ROSTER_UNSUPPORTED = ("This application has a dynamic agent roster (desired_roster and desired_edges). "
-    "The selected Meta Toolkit product's application host needs a fixed roster, so it cannot start this "
-    "application. Rebuild it with a fixed roster.")
-
-
 def _host_composes_dynamic_roster(owner):
     """Whether this selected startup owner can compose a dynamic application.
 
@@ -160,13 +147,7 @@ def _host_composes_dynamic_roster(owner):
 
 
 def _require_fixed_roster(owner, application):
-    """Refuse a dynamic roster by name, before a startup owner's other application checks.
-
-    Every selected startup owner calls this first; it is the only place that
-    decides whether a dynamic application may start under that owner.
-    """
-    if application.dynamic and not _host_composes_dynamic_roster(owner):
-        raise CustodyError(DYNAMIC_ROSTER_UNSUPPORTED)
+    _check_roster(owner, application, composes_dynamic=_host_composes_dynamic_roster)
 
 
 def member_mcp_runtime_options(application):
@@ -304,248 +285,11 @@ def _prepare_context_parents(root, project_lease, require_current, *, initialize
             os.close(descriptor)
 
 
-def _model_configuration_shape(value):
-    """Closed owner-selected carrier, without interpreting native auth tables."""
-    if (type(value) is not dict or set(value) != {"host_config", "credential_config_root"}
-            or type(value["host_config"]) is not dict
-            or type(value["credential_config_root"]) is not str
-            or not value["credential_config_root"]
-            or len(value["credential_config_root"].encode()) > 4096
-            or "\0" in value["credential_config_root"]):
-        raise CustodyError("Model configuration requires its exact selected config and credential root.")
-    pin = _artifact_pin(value["host_config"])
-    if (type(value["host_config"]["path"]) is not str
-            or type(value["host_config"]["sha256"]) is not str
-            or not value["host_config"]["path"]
-            or len(value["host_config"]["path"].encode()) > 4096
-            or "\0" in value["host_config"]["path"]
-            or re.fullmatch(r"[0-9a-f]{64}", pin.sha256) is None
-            or not pin.path.is_absolute()
-            or not Path(value["credential_config_root"]).is_absolute()):
-        raise CustodyError("Model configuration needs an absolute original config pin and credential root.")
-    return pin, Path(value["credential_config_root"])
-
-
-def _model_file_identity(path):
-    info = _path(path).lstat()
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
-        info.st_ctime_ns, info.st_mode, info.st_uid, info.st_nlink)
-
-
-def _model_directory_identity(path):
-    _private_directory(path)
-    info = path.stat()
-    # Native credential persistence can add children. Its selected directory
-    # identity and custody remain fixed; its contents are never inspected here.
-    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid)
-
-
-@dataclass(frozen=True)
-class _ModelConfiguration:
-    """Original file/root custody only, not credential or provider readiness."""
-
-    host_config: ExactFile
-    credential_config_root: Path
-    file_identity: tuple
-    parent_identity: tuple
-    root_identity: tuple
-
-    @classmethod
-    def capture(cls, value):
-        pin, root = _model_configuration_shape(value)
-        path, root = _path(pin.path), _path(root)
-        identity = _model_file_identity(path)
-        if (not stat.S_ISREG(identity[5]) or identity[6] != os.getuid()
-                or identity[7] != 1 or identity[5] & 0o077
-                or not 0 < identity[2] <= 256 * 1024):
-            raise CustodyError("The selected model config must be private, owned and bounded.")
-        result = cls(pin, root, identity, _model_directory_identity(path.parent),
-            _model_directory_identity(root))
-        result.require_current()
-        return result
-
-    @classmethod
-    def observe(cls, value):
-        result = cls.capture(value)
-        result.require_filesystem_current()
-        return result
-
-    def selection(self):
-        return {"host_config": self.host_config.pin(),
-            "credential_config_root": str(self.credential_config_root)}
-
-    def require_current(self):
-        if (_model_file_identity(self.host_config.path) != self.file_identity
-                or _model_directory_identity(self.host_config.path.parent) != self.parent_identity
-                or _model_directory_identity(self.credential_config_root) != self.root_identity):
-            raise CustodyError("The original model config or credential-root custody changed.")
-
-    def require_filesystem_current(self):
-        self.require_current()
-        content = _read(self.host_config.path, 256 * 1024)
-        if hashlib.sha256(content).hexdigest() != self.host_config.sha256:
-            raise CustodyError("The original model config no longer matches its selected bytes.")
-        self.require_current()
-
-    def require_environment(self):
-        if (sys.platform != "linux"
-                or os.environ.get("XDG_CONFIG_HOME") != str(self.credential_config_root)):
-            raise CustodyError("The selected model configuration requires its original Linux credential environment.")
-        self.require_current()
-
-
-def _managed_model_classes(spec):
-    if (type(spec) is not dict or type(spec.get("classes")) is not list
-            or any(type(row) is not dict or type(row.get("model_auth", "api_key")) is not str
-                or row.get("model_auth", "api_key") not in {"api_key", "managed_host"}
-                for row in spec["classes"])):
-        raise CustodyError("The installed model-auth intent requires its original application classes.")
-    return any(row.get("model_auth", "api_key") == "managed_host" for row in spec["classes"])
-
-
-def _require_model_owner(owner):
-    selected = owner._model_configuration
-    if selected is not owner._original_model_configuration:
-        raise CustodyError("The startup changed its original selected model configuration.")
-    if selected is not None:
-        selected.require_environment()
-
-
-def _require_model_spec(owner, spec):
-    required = _managed_model_classes(spec)
-    owner._require_current()
-    if required and owner._model_configuration is None:
-        raise CustodyError("Managed-host models require the original trusted startup model configuration.")
-
-
-def _model_builder_options(owner, options):
-    selected = owner._model_configuration
-    if selected is not None:
-        expected = str(selected.host_config.path)
-        value = options.get("meerkat_config_path")
-        if value is not None and (type(value) is not str or value != expected):
-            raise CustodyError("The builder cannot replace its original selected model config.")
-        options["meerkat_config_path"] = expected
-
-
-def _require_model_builder(owner, config):
-    selected = owner._model_configuration
-    if selected is not None:
-        value = getattr(config, "meerkat_config_path", None)
-        if type(value) is not str or value != str(selected.host_config.path):
-            raise CustodyError("The runtime changed its original selected model config.")
-
-
-async def _joined(function, *args, **kwargs):
-    task = asyncio.create_task(asyncio.to_thread(function, *args, **kwargs))
-    cancelled = False
-    while True:
-        try:
-            result = await asyncio.shield(task)
-            break
-        except asyncio.CancelledError:
-            if task.cancelled():
-                raise
-            cancelled = True
-        except BaseException:
-            if cancelled:
-                raise asyncio.CancelledError
-            raise
-    if cancelled:
-        raise asyncio.CancelledError
-    return result
-
-
-async def _settle_shutdown(runtime, *, task=None):
-    """Keep the exact SDK cleanup owner alive through repeated cancellation."""
-    if task is None:
-        task = asyncio.create_task(runtime.shutdown())
-    while True:
-        try:
-            return await asyncio.shield(task)
-        except asyncio.CancelledError:
-            if task.cancelled():
-                raise
-
-
-async def _continue_owned_shutdown(owner, runtime):
-    """Join the SDK's retained transport, preserving the first stop failure.
-
-    Meta's GatewayCleanup contract permits a subsequent bounded shutdown of
-    the same retained transport after a failed stop. Toolkit composes its
-    private endpoint join with that stop. A normal return is the lifetime join;
-    the termination record alone never permits releasing the project lease.
-    """
+async def _close_native_operations(owner):
     context = getattr(getattr(owner, "application", None), "context", None)
     participant = getattr(context, "_native_original_operations", None)
     if participant is not None:
         await participant.close()
-    while True:
-        owner._shutdown_attempt = asyncio.create_task(runtime.shutdown())
-        try:
-            await _settle_shutdown(runtime, task=owner._shutdown_attempt)
-        except BaseException as error:
-            if owner._shutdown_error is None:
-                owner._shutdown_error = error
-            owner._shutdown_latest_error = error
-            # Only the selected SDK's public retained-cleanup contract permits
-            # continuation. Legacy/test-only owners without it keep their exact
-            # failed task rather than treating a second no-op as settlement.
-            if not isinstance(getattr(type(runtime), "last_gateway_termination", None), property):
-                raise
-            # Each call is bounded by the original SDK. Keep the original app
-            # lease while it remains uncertain, without spinning on failures or
-            # calling connect, constructing a transport or repeating Fresh.
-            await _settle_shutdown(runtime, task=asyncio.create_task(asyncio.sleep(0.25)))
-            continue
-        if owner._shutdown_error is not None:
-            raise owner._shutdown_error from None
-        return
-
-
-def shutdown_joined(owner):
-    """Read the actual latest SDK join, independently of its retained error.
-
-    This permits releasing lifetime custody, not accepting a failed native
-    operation. The original shutdown error and SDK termination record remain.
-    """
-    task = getattr(owner, "_shutdown_attempt", None)
-    return (owner.runtime is getattr(owner, "_shutdown_runtime", None)
-        and owner.runtime is not None and isinstance(task, asyncio.Task)
-        and task.done() and not task.cancelled() and task.exception() is None)
-
-
-async def _owned_shutdown(owner, runtime):
-    """Connect failure and later cleanup retain one composed runtime owner."""
-    if runtime is not owner.runtime or runtime is None:
-        raise CustodyError("Selected startup can only close its own retained runtime.")
-    if owner._shutdown_task is None:
-        owner._shutdown_runtime = runtime
-        owner._shutdown_attempt = None
-        owner._shutdown_error = owner._shutdown_latest_error = None
-        owner._shutdown_task = asyncio.create_task(_continue_owned_shutdown(owner, runtime))
-    elif runtime is not owner._shutdown_runtime:
-        raise CustodyError("Selected startup cannot replace its original cleanup owner.")
-    return await _settle_shutdown(runtime, task=owner._shutdown_task)
-
-
-def _source_checks(source, project_lease):
-    """Retain the trusted owner's full source fences, without loading a selector.
-
-    The frozen installer owns this carrier through runtime shutdown. Generated
-    hosts receive its checks through Python, never through environment or public
-    blueprint fields. The owner check stays on the event loop. Full source
-    validation is joined off-loop, with the original synchronous source fence
-    retained at the final publication boundary.
-    """
-    names = ("require_owner_current", "require_current_async", "require_filesystem_current", "require_current")
-    checks = tuple(getattr(source, name, None) for name in names)
-    receipt = getattr(source, "receipt", None)
-    if (any(not callable(check) for check in checks)
-            or not isinstance(receipt, dict)
-            or receipt.get("destination") != str(project_lease.root)):
-        raise CustodyError("Selected startup requires its original accepted application source owner.")
-    return checks
 
 
 class FreshApplicationStartup:
@@ -789,7 +533,7 @@ class FreshApplicationStartup:
         """Join cleanup of this exact connected runtime before its lease exits."""
         if runtime is not self.runtime or runtime is None:
             raise CustodyError("Fresh startup can only close its own retained runtime.")
-        return await _owned_shutdown(self, runtime)
+        return await _owned_shutdown(self, runtime, before_shutdown=_close_native_operations)
 
 
 class RestoredApplicationStartup:
@@ -1041,4 +785,4 @@ class RestoredApplicationStartup:
         """Join the same restored runtime before the project lease exits."""
         if runtime is not self.runtime or runtime is None:
             raise CustodyError("Installed restart can only close its own retained runtime.")
-        return await _owned_shutdown(self, runtime)
+        return await _owned_shutdown(self, runtime, before_shutdown=_close_native_operations)

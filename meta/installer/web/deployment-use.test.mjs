@@ -1866,3 +1866,216 @@ test("uncertain runtime status retains manual copy without a clickable primary a
   assert.deepEqual(firstJobPrimaryActions({ use, commandUnconfirmed: true }), ["Copy task"]);
   assert.deepEqual(firstJobPrimaryActions({ use, selectionBlocked: true }), []);
 });
+
+function changeScheduleField(element, value) {
+  return act(async () => {
+    Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), "value").set.call(element, value);
+    element.dispatchEvent(new element.ownerDocument.defaultView.Event("change", { bubbles: true }));
+  });
+}
+
+const studio = { ...guide, status: "ready", proposal: null, readiness: { ready: true, context_ready: true, decision_blockers: [] },
+  blueprint: { project: { slug: "daily-studio" }, target: "linux", topology: { entrypoint: "lead:main" },
+    agent_classes: [
+      { id: "lead", name: "Studio director", instances: 1, tools: { schedule: true } },
+      { id: "producer", name: "Producer", instances: 1, members: [{ key: "maya", name: "Maya" }],
+        tools: { schedule: true }, instructions: "Private instructions" },
+      { id: "review", name: "Game tester", instances: 1, tools: { read_only: true, schedule: true } },
+      { id: "art", name: "Artist", instances: 1, tools: {} },
+    ],
+    flows: [
+      { id: "briefing", name: "Morning briefing", steps: [{ agent: "lead:main" }] },
+      { id: "playtest", name: "Test game", description: "Check the daily game before release.",
+        steps: [{ agent: "review:main", prompt: "Private workflow text" }, { agent: "art:main" }] },
+    ] } };
+const studioReceipt = { ...installed, source_kind: "native-team", source_id: nextSource,
+  build_id: null };
+const studioMetadata = { ...metadata, source_kind: "native-team", source_id: nextSource,
+  guide_id: studio.id, build_id: null, continuation: { available: false } };
+
+test("installed team prepares a confirmed workflow request without sending, persisting or changing Console access", async () => {
+  await mountedInstalledReport(null, async ({ window, document, calls, admissions, rerender }) => {
+    const copied = [];
+    window.navigator.clipboard = { writeText: async value => copied.push(value) };
+    const details = document.querySelector(".deployment-use-schedule");
+    assert.ok(details);
+    details.open = true;
+    const [flow, member, repeat, zone] = details.querySelectorAll("select");
+    assert.deepEqual([...member.options].map(option => option.value), ["lead:main", "producer:maya"]);
+    await changeScheduleField(flow, "playtest");
+    await changeScheduleField(member, "producer:maya");
+    await changeScheduleField(zone, "UTC");
+    assert.match(details.textContent, /Check the daily game before release.*Game tester, Artist/);
+    assert.ok(details.querySelector("input[type=checkbox]") === null);
+    await changeScheduleField(details.querySelector("input[type=time]"), "08:35");
+    const confirm = () => details.querySelector("input[type=checkbox]");
+    const copy = () => namedButton(document, "Copy schedule request");
+    const review = () => details.querySelector("a[href]");
+    assert.ok(copy() === undefined);
+    assert.ok(review() === null);
+    await act(async () => confirm().click());
+    assert.equal(review().textContent, "Review in Console");
+    assert.ok(review().classList.contains("primary"));
+    assert.equal(review().target, "_blank");
+    assert.equal(review().rel, "noopener noreferrer");
+    assert.match(details.textContent, /unsent draft.*choose Send in Console/);
+    const draft = { version: 1, mob: "daily-studio", member: "producer:maya", flow: "playtest",
+      cadence: "Every day", time: "08:35", zone: "UTC" };
+    assert.equal(review().getAttribute("href"), installed.console_url + "#meerkat-schedule=" +
+      encodeURIComponent(JSON.stringify(draft)));
+    assert.doesNotMatch(decodeURIComponent(review().href), /Private|approval|Check the daily game|Maya|task|token/);
+    assert.deepEqual(copied, []);
+    await act(async () => copy().click());
+    const request = details.querySelector("textarea").value;
+    assert.deepEqual(copied, [request]);
+    assert.match(request, /producer:maya.*flow playtest in mob daily-studio.*Every day at 08:35 \(UTC\)/);
+    assert.match(request, /existing schedules.*uncertain result.*Read back the schedule ID/);
+    assert.doesNotMatch(request, /Private|http|Check the daily game/);
+    assert.equal(document.querySelector("a[href]").href, installed.console_url);
+    assert.doesNotMatch(JSON.stringify(window.sessionStorage), /playtest|08:35|producer:maya/);
+    await changeScheduleField(repeat, "Monday to Friday");
+    assert.equal(confirm().checked, false);
+    assert.ok(copy() === undefined);
+    assert.ok(review() === null);
+    await act(async () => confirm().click());
+    assert.equal(review().href, installed.console_url + "#meerkat-schedule=" +
+      encodeURIComponent(JSON.stringify({ ...draft, cadence: "Monday to Friday" })));
+    window.navigator.clipboard = undefined;
+    await act(async () => copy().click());
+    assert.match(details.textContent, /copy it manually/);
+    assert.match(details.querySelector("textarea").value, /Monday to Friday/);
+    await changeScheduleField(flow, "briefing");
+    assert.equal(confirm().checked, false);
+    assert.ok(review() === null);
+    for (const flags of [
+      { blocked: true }, { commandUnconfirmed: true }, { receipt: { ...studioReceipt, current: false } },
+      { receipt: { ...studioReceipt, source_verified: false } }, { receipt: { ...studioReceipt, source_digest: archive } },
+      { state: { ...studio, proposal: studio.blueprint } }, { state: { ...studio, readiness: { ready: false } } },
+      { state: { ...studio, service_preparation: { status: "unavailable" } } },
+      { state: { ...studio, blueprint: { ...studio.blueprint, flows: [] } } },
+      { state: { ...studio, blueprint: { ...studio.blueprint, agent_classes:
+        studio.blueprint.agent_classes.map(agent => ({ ...agent, tools: { read_only: true, schedule: true } })) } } },
+    ]) {
+      await rerender(null, flags);
+      assert.ok(document.querySelector(".deployment-use-schedule") === null);
+    }
+    assert.ok(calls.every(call => call.method === "GET"));
+    assert.deepEqual(admissions, []);
+  }, studioMetadata, null, { nativeTeam: true, expectDisclosure: false,
+    props: { state: studio, receipt: studioReceipt, build: null } });
+});
+
+test("application scheduling requires the installed accepted source and native chat handoff", async () => {
+  const build = { ...checked, acceptance_trusted: true, acceptance_current: true,
+    acceptance: { status: "pass" }, ready_to_package: true };
+  await mountedInstalledReport(noUi, async ({ document, rerender }) => {
+    const schedule = () => document.querySelector(".deployment-use-schedule");
+    assert.ok(schedule());
+    await rerender(declaredUi);
+    assert.ok(schedule() === null);
+    await rerender(null);
+    assert.ok(schedule() === null);
+    for (const change of [{ acceptance_trusted: false }, { build_id: "different" },
+      { source_digest: nextSource }, { cleanup_pending: true }]) {
+      await rerender(noUi, { build: { ...build, ...change } });
+      assert.ok(schedule() === null);
+    }
+  }, { ...metadata, guide_id: studio.id }, null, { props: { state: studio,
+    receipt: { ...installed, source_digest: undefined }, build } });
+});
+
+test("an earlier installed design can still open Console but cannot borrow the latest Guide workflows", async () => {
+  await mountedInstalledReport(null, async ({ document }) => {
+    assert.equal(document.querySelector("a[href]").href, installed.console_url);
+    assert.ok(document.querySelector(".deployment-use-schedule") === null);
+  }, { ...studioMetadata, current: false, current_guide_version: null }, null, {
+    nativeTeam: true, expectDisclosure: false, props: { state: studio, receipt: studioReceipt, build: null },
+  });
+});
+
+test("the studio can keep Stockholm time while its operator travels and changing zones requires new confirmation", async () => {
+  await mountedInstalledReport(null, async ({ document }) => {
+    const details = document.querySelector(".deployment-use-schedule");
+    details.open = true;
+    const zone = details.querySelectorAll("select")[3];
+    const choices = [...zone.options].map(option => option.value);
+    assert.ok(choices.includes("UTC"));
+    assert.ok(choices.includes("Europe/Stockholm"));
+    assert.equal(choices[0], Intl.DateTimeFormat().resolvedOptions().timeZone);
+    assert.equal(new Set(choices).size, choices.length);
+    await changeScheduleField(details.querySelector("input[type=time]"), "09:00");
+    await changeScheduleField(zone, "Europe/Stockholm");
+    await act(async () => details.querySelector("input[type=checkbox]").click());
+    assert.match(details.querySelector("textarea").value, /Every day at 09:00 \(Europe\/Stockholm\)/);
+    assert.match(details.querySelector("a[href]").hash, /Europe%2FStockholm/);
+    await changeScheduleField(zone, "UTC");
+    assert.equal(details.querySelector("input[type=checkbox]").checked, false);
+    assert.ok(details.querySelector("textarea") === null);
+    assert.ok(details.querySelector("a[href]") === null);
+  }, studioMetadata, null, { nativeTeam: true, expectDisclosure: false,
+    props: { state: studio, receipt: studioReceipt, build: null } });
+});
+
+test("Console schedule review checks the current Guide again on activation and leaves Forge unchanged", async () => {
+  let selected = true;
+  const selectionScope = { token: () => "studio", capture: () => () => selected };
+  await mountedInstalledReport(null, async ({ document, window, calls, admissions }) => {
+    const initialCalls = structuredClone(calls);
+    const storage = () => JSON.stringify([window.sessionStorage, window.localStorage]);
+    const initialStorage = storage();
+    const details = document.querySelector(".deployment-use-schedule");
+    details.open = true;
+    await changeScheduleField(details.querySelector("input[type=time]"), "10:25");
+    await act(async () => details.querySelector("input[type=checkbox]").click());
+    const review = details.querySelector("a[href]");
+    const click = () => new window.MouseEvent("click", { bubbles: true, cancelable: true });
+    let allowed;
+    document.addEventListener("click", event => {
+      allowed = !event.defaultPrevented;
+      event.preventDefault(); // Observe the browser handoff without navigating in this test.
+    }, { once: true });
+    await act(async () => review.dispatchEvent(click()));
+    assert.equal(allowed, true);
+
+    // Lose selection after the outer capture guard and before the link's own handler.
+    review.addEventListener("click", () => { selected = false; }, { once: true });
+    const stale = click();
+    await act(async () => review.dispatchEvent(stale));
+    assert.equal(stale.defaultPrevented, true);
+    const middle = new window.MouseEvent("auxclick", { bubbles: true, cancelable: true, button: 1 });
+    await act(async () => review.dispatchEvent(middle));
+    assert.equal(middle.defaultPrevented, true);
+    assert.equal(storage(), initialStorage);
+    assert.deepEqual(calls, initialCalls);
+    assert.deepEqual(admissions, []);
+  }, studioMetadata, null, { nativeTeam: true, expectDisclosure: false,
+    props: { state: studio, receipt: studioReceipt, build: null, selectionScope } });
+});
+
+test("only the exact verified loopback Console URL can receive a schedule draft", async () => {
+  let observed = installed.console_url;
+  await mountedInstalledReport(null, async ({ document, rerender }) => {
+    async function select(consoleUrl, verified = consoleUrl) {
+      observed = verified;
+      await rerender(null, { receipt: { ...studioReceipt, console_url: consoleUrl } });
+      return document.querySelector(".deployment-use-schedule");
+    }
+    for (const port of [1024, 65535]) {
+      const url = "http://127.0.0.1:" + port + "/console";
+      const details = await select(url);
+      details.open = true;
+      await changeScheduleField(details.querySelector("input[type=time]"), "18:00");
+      await act(async () => details.querySelector("input[type=checkbox]").click());
+      assert.ok(details.querySelector("a[href]").href.startsWith(url + "#meerkat-schedule="));
+    }
+    for (const url of ["http://127.0.0.1/console", "http://127.0.0.1:1023/console",
+      "http://127.0.0.1:65536/console", "https://127.0.0.1:8812/console", "http://example.invalid:8812/console",
+      "http://user:pass@127.0.0.1:8812/console", installed.console_url + "/", installed.console_url + "?",
+      installed.console_url + "#", installed.console_url + "?token=fixture", installed.console_url + "#draft"]) {
+      assert.ok(await select(url) === null, url);
+    }
+    assert.ok(await select("http://127.1:8812/console", installed.console_url) === null);
+    assert.ok(await select(installed.console_url, "http://127.0.0.1:8999/console") === null);
+  }, studioMetadata, () => ({ ok: true, json: async () => ({ ...studioMetadata, console_url: observed }) }),
+  { nativeTeam: true, expectDisclosure: false, props: { state: studio, receipt: studioReceipt, build: null } });
+});

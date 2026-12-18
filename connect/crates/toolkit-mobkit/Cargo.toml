@@ -21,7 +21,10 @@ unimplemented = "deny"
 
 [features]
 default = []
-test-support = ["native-host"]
+# Dev dependencies also build for examples. Enable the probes without
+# pulling in the setup host. Connect's setup feature requests native-host
+# explicitly, so its native tests still build the host with probes.
+test-support = []
 native-host = ["dep:meerkat", "dep:meerkat-mcp", "dep:meerkat-mobkit", "dep:meerkat-mob", "dep:meerkat-mob-mcp", "dep:meerkat-runtime", "dep:meerkat-authorization", "dep:nix", "dep:axum", "dep:futures"]
 
 [dependencies]

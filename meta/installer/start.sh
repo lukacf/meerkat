@@ -132,14 +132,35 @@ if [ -e standalone-manifest.json ] || [ -L standalone-manifest.json ]; then
     echo "This Forge candidate selects its bundled Meta runtime. Remove MOBKIT_GATEWAY_BIN and retry." >&2
     exit 1
   fi
-elif "$PYTHON_BIN" -c 'import sys,tomllib; from pathlib import Path; project=tomllib.loads(Path("pyproject.toml").read_text()); sys.exit(0 if any(item.startswith("meerkat-meta") for item in project["project"]["dependencies"]) else 1)'; then
-  echo "Meta Forge 0.9 startup needs its prepared product runtime." >&2
-  echo "Unpack the complete owner-prepared Forge candidate archive into a new folder, then run bash start.sh there." >&2
-  echo "A source-only checkout must first be packaged with its exact selected Meta SDK, guide gateway and Connect product." >&2
-  exit 1
-elif ! command -v npm >/dev/null 2>&1; then
-  echo "This source checkout requires Node.js 20+ and npm. The standalone bundle runs without a frontend build." >&2
-  exit 1
+else
+  # A source build of Forge runs this checkout's Meta SDK. Check the pin
+  # before creating .venv, which the CLI uses to detect a prepared checkout.
+  source_sdk="$("$PYTHON_BIN" - <<'PY'
+from pathlib import Path
+import tomllib
+
+dependencies = tomllib.loads(Path("pyproject.toml").read_text())["project"]["dependencies"]
+path = Path("../sdk/python/pyproject.toml")
+sdk = tomllib.loads(path.read_text())["project"] if path.is_file() else {}
+if any(item.startswith("meerkat-meta") for item in dependencies):
+    if sdk.get("name") != "meerkat-meta" or f"meerkat-meta=={sdk.get('version')}" not in dependencies:
+        raise SystemExit("Forge needs ../sdk/python from the same checkout, matching the meerkat-meta pin in pyproject.toml.")
+    print("meta")
+else:
+    # Older source trees also support their published SDK.
+    print("local" if f"meerkat-mobkit=={sdk.get('version')}" in dependencies else "registry")
+PY
+)"
+  if [ "$source_sdk" = meta ] && [ "$prepare_only" = false ] && [ -z "${META_FORGE_APPLICATION_HOST_FACTORY:-}" ]; then
+    echo "Forge needs a selected Guide gateway before it can serve from this checkout." >&2
+    echo "Run ./meta-forge serve --colony to build and start the local Guide and colony host." >&2
+    echo "For a packaged runtime, unpack the complete Forge archive and run bash start.sh there." >&2
+    exit 1
+  fi
+  if ! command -v npm >/dev/null 2>&1; then
+    echo "This source checkout requires Node.js 20+ and npm. The standalone bundle runs without a frontend build." >&2
+    exit 1
+  fi
 fi
 echo "Preparing the Python environment..."
 if [ "$retained_venv" = false ]; then
@@ -164,7 +185,7 @@ if [ -n "$standalone_sdk_wheel" ]; then
     prepare_forge_dependency_step "installing the bundled SDK" .venv/bin/python -m pip install --quiet --force-reinstall --no-deps "$standalone_sdk_wheel"
   fi
   prepare_forge_dependency_step "checking installed dependencies" .venv/bin/python -m pip check
-elif [ -f ../sdk/python/pyproject.toml ] && .venv/bin/python -c 'import sys,tomllib; from pathlib import Path; project=tomllib.loads(Path("pyproject.toml").read_text()); sdk=tomllib.loads(Path("../sdk/python/pyproject.toml").read_text()); sys.exit(0 if "meerkat-mobkit=="+sdk["project"]["version"] in project["project"]["dependencies"] else 1)'; then
+elif [ "$source_sdk" != registry ]; then
   prepare_forge_dependency_step "installing the source checkout and SDK" .venv/bin/python -m pip install --quiet -e ../sdk/python -e .
 else
   prepare_forge_dependency_step "installing the source checkout" .venv/bin/python -m pip install --quiet -e .
@@ -175,14 +196,20 @@ if [ "$standalone_runtime" = meta-toolkit ]; then
   if ! .venv/bin/python -B -m launchkit.pairing --environment .; then
     exit 1
   fi
-  if ! .venv/bin/python -c 'from meerkat_meta import Meta; import sys; sys.exit(0 if callable(getattr(Meta.builder(), "gateway_init_timeout", None)) else 1)' >/dev/null 2>&1; then
-    echo "This Forge candidate needs its bundled Meta SDK." >&2
-    echo "Unpack a fresh candidate or retry preparation in the same folder." >&2
+fi
+if [ "$standalone_runtime" = legacy ]; then
+  if ! .venv/bin/python -c 'from meerkat_mobkit import MobKit; import sys; sys.exit(0 if callable(getattr(MobKit.builder(), "gateway_init_timeout", None)) else 1)' >/dev/null 2>&1; then
+    echo "This installer needs the SDK gateway_init_timeout API." >&2
+    echo "Install the SDK version pinned in pyproject.toml, or unpack a fresh standalone bundle." >&2
     exit 1
   fi
-elif ! .venv/bin/python -c 'from meerkat_mobkit import MobKit; import sys; sys.exit(0 if callable(getattr(MobKit.builder(), "gateway_init_timeout", None)) else 1)' >/dev/null 2>&1; then
-  echo "This installer needs the SDK gateway_init_timeout API." >&2
-  echo "Install the SDK version pinned in pyproject.toml, or unpack a fresh standalone bundle." >&2
+elif ! .venv/bin/python -c 'from meerkat_meta import Meta; import sys; sys.exit(0 if callable(getattr(Meta.builder(), "gateway_init_timeout", None)) else 1)' >/dev/null 2>&1; then
+  if [ "$standalone_runtime" = meta-toolkit ]; then
+    echo "This Forge candidate needs its bundled Meta SDK." >&2
+    echo "Unpack a fresh candidate or retry preparation in the same folder." >&2
+  else
+    echo "Forge needs the Meta SDK gateway_init_timeout API. Check ../sdk/python and rerun bash start.sh --prepare-only." >&2
+  fi
   exit 1
 fi
 if [ -z "$standalone_sdk_wheel" ]; then

@@ -97,6 +97,10 @@
 .deployment-use :is(.deployment-use-job-help, .deployment-use-console-send, .deployment-use-admin, .deployment-use-feedback-disclosure)[open] > summary::after { transform: rotate(225deg); }
 .deployment-use-job-help > summary { padding: 12px 0; font-size: 14px; font-weight: 600; }
 .deployment-use-job-help > .deployment-use-help { margin: 8px 0 16px; }
+.deployment-use-schedule { grid-column: 1 / -1; margin-top: 12px; min-width: 0; overflow-wrap: anywhere; }
+.deployment-use-schedule-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); gap: 12px; margin-bottom: 14px; }
+.deployment-use-schedule-options label { display: grid; gap: 6px; min-width: 0; font-size: 14px; font-weight: 500; }
+.deployment-use-schedule-options :is(input, select) { min-width: 0; width: 100%; box-sizing: border-box; padding: 9px; border-radius: 8px; background: #fff; color: var(--use-ink); border: 1px solid var(--use-line); font: inherit; }
 .deployment-use-walkthrough { margin: 0 0 16px; }
 .deployment-use-walkthrough h4, .deployment-use-success h4 { margin: 0 0 8px; font-size: 14px; font-weight: 600; }
 .deployment-use-walkthrough p, .deployment-use-success p { margin: 8px 0; font-size: 13px; line-height: 1.55; overflow-wrap: anywhere; }

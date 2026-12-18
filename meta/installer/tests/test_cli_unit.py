@@ -620,6 +620,19 @@ def test_turn_bodies_match_the_browser_requests():
         option_ids(question(), ["nobody"])
 
 
+async def test_packaged_colony_points_to_the_matching_source_without_executing(tmp_path, monkeypatch):
+    from launchkit.cli.commands import host
+    monkeypatch.setattr(host, "FORGE_ROOT", tmp_path)
+    (tmp_path / "standalone-manifest.json").write_text("{}")
+    (tmp_path / "start.sh").touch()
+    result = await cli(["serve", "--colony", "--prepare-only"],
+                       executor=lambda *args: pytest.fail("unexpected launch"))
+    assert result.code == 86
+    assert "meerkat-connect agent" in result.text
+    assert "Start a local colony from source" in result.text
+    assert "meta/installer/COLONY.md" in result.text
+
+
 def test_child_environment_withholds_provider_credentials():
     # Meerkat reads RKAT_<NAME> before <NAME> for every credential variable, the token names included.
     environ = {"PATH": "/usr/bin", "OPENAI_API_KEY": "x", "RKAT_GEMINI_API_KEY": "y", "GOOGLE_API_KEY": "z",

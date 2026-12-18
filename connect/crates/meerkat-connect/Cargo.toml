@@ -4,7 +4,7 @@ version = "0.9.17"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "Meerkat Connect's standalone terminal and reusable native setup conversation"
+description = "Meerkat Connect embedded tool acquisition, native setup conversation and standalone terminal"
 publish = false
 
 [package.metadata.release]
@@ -14,64 +14,146 @@ publish = false
 release = false
 
 [[bin]]
+name = "meerkat-connect"
+path = "src/main.rs"
+required-features = ["agent-cli"]
+
+[[bin]]
 name = "toolkit_gateway"
 path = "src/bin/toolkit_gateway.rs"
 required-features = ["console"]
 doc = false
 
+# The destination runs Meta directly. No Forge service or Connect CLI is required.
+[[bin]]
+name = "meerkat-colony"
+path = "src/colony/main.rs"
+required-features = ["colony-host"]
+
 [features]
-default = []
-console = ["dep:meerkat-mobkit", "dep:meerkat-mob", "dep:axum"]
+# Embedding hosts can use meerkat_connect::embedded with default features off.
+# The existing setup conversation shares Forge and the Unix native host across
+# approvals, installation and session management.
+default = ["cli"]
+cli = ["setup", "agent-cli"]
+console = ["setup", "meta-host", "dep:axum"]
+mcp-host = ["dep:meerkat-mcp", "dep:meerkat-auth-core", "dep:serde"]
+agent-host = ["remote-mcpb", "dep:meerkat"]
+agent-cli = [
+    "agent-host", "dep:clap", "dep:meerkat-models", "dep:meerkat-store",
+    "dep:nix", "meerkat-runtime/sqlite-store",
+]
+public-mcp = ["mcp-host", "dep:jsonschema", "dep:tokio", "dep:thiserror", "dep:url"]
+remote-mcpb = ["public-mcp", "local-live", "connector-research", "dep:reqwest", "dep:tempfile", "dep:sha2"]
+local-live = ["local-mcpb", "dep:meerkat-runtime", "dep:tokio"]
+connector-research = ["mcp-host", "dep:tokio", "dep:thiserror", "dep:meerkat-llm-core", "dep:url"]
+local-mcpb = ["mcp-host", "toolkit-package/local-artifacts", "dep:cap-std", "dep:thiserror"]
+colony-host = ["meta-host", "connector-research", "dep:reqwest", "dep:clap", "dep:meerkat-runtime", "dep:nix", "dep:tempfile", "dep:tokio"]
+meta-host = [
+    "public-mcp",
+    "dep:meerkat",
+    "dep:toolkit-store",
+    "dep:url",
+    "dep:meerkat-mob",
+    "dep:meerkat-mobkit",
+    "dep:thiserror",
+    "dep:uuid",
+]
+setup = [
+    "meerkat-toolkit/setup",
+    "dep:cookie",
+    "dep:dbus-secret-service",
+    "dep:futures-util",
+    "dep:keyring",
+    "dep:meerkat",
+    "meerkat/native-keyring",
+    "meerkat-auth-core/default",
+    "dep:meerkat-anthropic",
+    "dep:meerkat-auth-core",
+    "dep:meerkat-authorization",
+    "dep:meerkat-authorization-contracts",
+    "dep:meerkat-gemini",
+    "dep:meerkat-llm-core",
+    "dep:meerkat-mcp",
+    "dep:meerkat-models",
+    "dep:meerkat-openai",
+    "dep:meerkat-runtime",
+    "dep:meerkat-session",
+    "dep:meerkat-store",
+    "dep:nix",
+    "dep:reqwest",
+    "dep:rustix",
+    "dep:serde",
+    "dep:sha2",
+    "dep:tempfile",
+    "dep:thiserror",
+    "dep:tokio",
+    "dep:toolkit-mobkit",
+    "dep:uuid",
+]
 
 [dependencies]
-meerkat-authorization = { workspace = true }
+jsonschema = { workspace = true, optional = true }
+cap-std = { version = "4.0.3", optional = true }
+url = { workspace = true, optional = true }
+toolkit-store = { path = "../toolkit-store", optional = true }
+meerkat-authorization = { workspace = true, optional = true }
 axum = { version = "0.8", optional = true }
-meerkat-authorization-contracts = { workspace = true }
+meerkat-authorization-contracts = { workspace = true, optional = true }
 meerkat-mob = { workspace = true, optional = true }
 meerkat-mobkit = { workspace = true, optional = true }
-meerkat = { workspace = true, default-features = true, features = ["local-authorization", "session-store", "mcp", "skills", "native-keyring"] }
+meerkat = { workspace = true, default-features = true, features = ["local-authorization", "session-store", "mcp", "skills"], optional = true }
 meerkat-core = { workspace = true }
-meerkat-mcp = { workspace = true }
-meerkat-runtime = { workspace = true, default-features = true }
-meerkat-session = { workspace = true, default-features = true }
-meerkat-store = { workspace = true, default-features = true, features = ["sqlite", "jsonl"] }
-meerkat-models = { workspace = true }
-meerkat-llm-core = { workspace = true }
-meerkat-auth-core = { workspace = true, default-features = true }
-meerkat-openai = { workspace = true }
-meerkat-anthropic = { workspace = true, features = ["oauth"] }
-meerkat-gemini = { workspace = true, features = ["oauth"] }
-clap = { version = "4.5", features = ["derive"] }
-futures-util = "0.3"
-serde.workspace = true
+meerkat-mcp = { workspace = true, optional = true }
+meerkat-runtime = { workspace = true, default-features = true, optional = true }
+meerkat-session = { workspace = true, default-features = true, optional = true }
+meerkat-store = { workspace = true, default-features = true, features = ["sqlite", "jsonl"], optional = true }
+meerkat-models = { workspace = true, optional = true }
+meerkat-llm-core = { workspace = true, optional = true }
+meerkat-auth-core = { workspace = true, features = ["oauth"], optional = true }
+meerkat-openai = { workspace = true, optional = true }
+meerkat-anthropic = { workspace = true, features = ["oauth"], optional = true }
+meerkat-gemini = { workspace = true, features = ["oauth"], optional = true }
+clap = { version = "4.5", features = ["derive"], optional = true }
+futures-util = { version = "0.3", optional = true }
+serde = { workspace = true, optional = true }
 serde_json = { workspace = true, features = ["raw_value"] }
-sha2.workspace = true
-uuid.workspace = true
-tempfile.workspace = true
+sha2 = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
 toolkit-package = { path = "../toolkit-package", default-features = false }
-meerkat-toolkit = { path = "../meerkat-toolkit" }
-nix = { version = "=0.31.3", features = ["signal", "process", "term", "poll", "fs", "dir", "user"] }
-thiserror.workspace = true
-tokio = { workspace = true, features = ["signal"] }
-async-trait.workspace = true
-reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls", "cookies"] }
-cookie = "=0.18.3"
+meerkat-toolkit = { path = "../meerkat-toolkit", default-features = false }
+nix = { version = "=0.31.3", features = ["signal", "process", "term", "poll", "fs", "dir", "user"], optional = true }
+thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["signal"], optional = true }
+async-trait = { workspace = true }
+reqwest = { version = "=0.12.28", default-features = false, features = ["rustls-tls", "cookies"], optional = true }
+cookie = { version = "=0.18.3", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "=3.6.3", default-features = false, features = ["apple-native"] }
+keyring = { version = "=3.6.3", default-features = false, features = ["apple-native"], optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "=1.1.6", features = ["net", "fs"] }
-dbus-secret-service = { version = "=4.1.0", default-features = false, features = ["crypto-rust", "vendored"] }
+rustix = { version = "=1.1.6", features = ["net", "fs"], optional = true }
+dbus-secret-service = { version = "=4.1.0", default-features = false, features = ["crypto-rust", "vendored"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
-toolkit-mobkit = { path = "../toolkit-mobkit", features = ["native-host"] }
+toolkit-mobkit = { path = "../toolkit-mobkit", features = ["native-host"], optional = true }
 
 [target.'cfg(unix)'.dev-dependencies]
 # Read-only recovery observation for the real Driver late-adoption child control.
 toolkit-mobkit = { path = "../toolkit-mobkit", features = ["test-support"] }
+# Exercise the MCP adapter and restart fixtures with setup disabled.
+meerkat-store = { workspace = true, features = ["sqlite"] }
+nix = { version = "=0.31.3", features = ["user", "fs"] }
 
 [dev-dependencies]
+meerkat-runtime = { workspace = true, features = ["sqlite-store"] }
+futures-util = "0.3"
+meerkat-llm-core.workspace = true
+clap = { version = "4.5", features = ["derive"] }
+tempfile.workspace = true
+tokio.workspace = true
 # Canonical definitions for mandatory mob comms in the fresh SDK fixture.
 meerkat-comms = { workspace = true }
 # Native definitions for the fresh SDK host's expected surface, not a capture.
@@ -81,7 +163,7 @@ rusqlite.workspace = true
 toolkit-store = { path = "../toolkit-store" }
 meerkat-workgraph = { workspace = true }
 # Native fault controls are available only to this crate's tests.
-meerkat = { workspace = true, default-features = true, features = ["test-support"] }
+meerkat = { workspace = true, default-features = true, features = ["mcp", "test-support", "test-mcp-oauth-fixtures"] }
 meerkat-client = { workspace = true, default-features = true }
 meerkat-mob = { workspace = true }
 axum = "0.8"
@@ -99,17 +181,115 @@ todo = "deny"
 unimplemented = "deny"
 
 [[test]]
+name = "agent_investigation"
+required-features = ["setup"]
+
+[[test]]
+name = "cli_boundary"
+required-features = ["cli"]
+
+[[test]]
+name = "cli_paired_host"
+required-features = ["cli"]
+
+[[test]]
+name = "cli_progress"
+required-features = ["cli"]
+
+[[test]]
+name = "deferred_paired_host"
+required-features = ["setup"]
+
+[[test]]
+name = "forge_configuration"
+required-features = ["setup"]
+
+[[test]]
+name = "forge_login"
+required-features = ["setup"]
+
+[[test]]
+name = "lazy_services"
+required-features = ["setup"]
+
+[[test]]
 name = "mobkit_setup_member"
 required-features = ["console"]
+
+[[test]]
+name = "native_session"
+required-features = ["setup"]
+
+[[test]]
+name = "packaged_setup"
+required-features = ["setup"]
+
+[[test]]
+name = "paired_host_composition"
+required-features = ["setup"]
+
+[[test]]
+name = "paired_host_device"
+required-features = ["setup"]
+
+[[test]]
+name = "paired_host_frontend"
+required-features = ["setup"]
+
+[[test]]
+name = "paired_host_secret_composition"
+required-features = ["setup"]
+
+[[test]]
+name = "paired_host_secret_intents"
+required-features = ["setup"]
+
+[[test]]
+name = "paired_host_secret_service"
+required-features = ["setup"]
+
+[[test]]
+name = "paired_host_sources"
+required-features = ["setup"]
+
+[[test]]
+name = "paired_host_status"
+required-features = ["setup"]
+
+[[test]]
+name = "portable_http"
+required-features = ["meta-host"]
+
+[[test]]
+name = "provider_setup"
+required-features = ["setup"]
+
+[[test]]
+name = "real_frontend_research"
+required-features = ["setup"]
+
+[[test]]
+name = "recipe_candidate_adapter"
+required-features = ["setup"]
+
+[[test]]
+name = "terminal_pairing"
+required-features = ["setup"]
 
 # Explicit acceptance-only trusted host. Never installed as the product CLI.
 [[example]]
 name = "private_service_probe_host"
 path = "tests/support/private_service_probe_host.rs"
+required-features = ["setup"]
 test = false
 
 # Acceptance-only result-dependent native collection host. Never product-installed.
 [[example]]
 name = "private_service_collection_host"
 path = "tests/support/private_service_collection_host.rs"
+required-features = ["setup"]
 test = false
+
+[[example]]
+name = "shared_driver_acceptance"
+required-features = ["setup"]

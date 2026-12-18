@@ -1,0 +1,704 @@
+//! Run an approved Forge export in a persistent Rust host.
+//!
+//! The host supplies immutable, independently approved bytes, a private
+//! root and account resolution. Meta claims the generation before persistent
+//! accounts open and owns definition changes. Core owns grants. Serialize
+//! changes to the selected team against the lifetime of a running host.
+//! Meta's claim protects one generation, not a switch between generations.
+
+mod additions;
+
+use super::{
+    PortableTeam,
+    destination::{DestinationReads, ReportSource},
+    host::PreparedMetaTeam,
+    selection::{ContentDigest, SelectionError, TeamSelection, TeamSelector},
+};
+use crate::embedded::SnapshotScope;
+use meerkat_core::ToolDispatchContext;
+use meerkat_mcp::McpAuthResolver;
+use meerkat_mobkit::{UnifiedRuntime, spec_update_ceremony::SpecUpdateReceipt};
+use std::{
+    fs,
+    num::NonZeroU64,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use toolkit_store::SqliteStore;
+
+/// Startup preserves the original errors from the host, store and Meta.
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+/// A file whose exact bytes match a digest supplied by the trusted host.
+/// Obtain the digest independently. Computing it does not grant approval.
+#[derive(Clone, Copy)]
+pub struct ReviewedFile<'a> {
+    bytes: &'a [u8],
+    digest: &'a ContentDigest,
+}
+
+impl<'a> ReviewedFile<'a> {
+    pub fn new(bytes: &'a [u8], approved: &'a ContentDigest) -> Result<Self> {
+        if &ContentDigest::of_bytes(bytes) != approved {
+            return Err("file differs from its independently reviewed SHA-256".into());
+        }
+        Ok(Self {
+            bytes,
+            digest: approved,
+        })
+    }
+}
+
+/// A previously deployed definition cannot change implicitly on restart.
+pub enum Start<'a> {
+    /// Open the selected team, or select it if the destination is new.
+    Open,
+    /// Add one reviewed file to an existing definition. Pass the selection
+    /// obtained before shutdown when rebuilding an already running team.
+    Append {
+        epoch: NonZeroU64,
+        expected: Option<&'a TeamSelection>,
+    },
+}
+
+enum Launch<'a> {
+    Prepare(Start<'a>),
+    Resume(&'a TeamSelection),
+}
+
+/// A host can downcast a startup error to show a review or a resume action.
+/// Never automatically approve a newly observed epoch.
+#[derive(Debug, thiserror::Error)]
+pub enum DeclarationError {
+    #[error("review the proposed changes to {fields:?} at Meta epoch {epoch}")]
+    Review { fields: Vec<String>, epoch: u64 },
+    #[error("definition already matches. Restart without a declaration")]
+    AlreadyApplied,
+}
+
+/// The same builder holds the Meta claim through startup. The host can
+/// supply model settings and extensions. Keep the state paths, storage,
+/// roster, hooks, definition, topology and MCP policy intact.
+pub struct LocalTeam {
+    /// Private state directory within the claimed generation. Open any
+    /// host-owned stores only while this runtime holds its claim.
+    pub generation_dir: std::path::PathBuf,
+    pub prepared: PreparedMetaTeam,
+    pub selection: TeamSelection,
+    /// The live catalog used for this build. Withdrawals can only narrow
+    /// access after the file-backed profile gates have been established.
+    pub destination: DestinationReads,
+    /// Meta's own receipt, present only on a successful update.
+    pub update: Option<SpecUpdateReceipt>,
+}
+
+/// Reviewed inputs for a local deployment. Files and accounts stay at the
+/// destination. No directory, account or runtime is opened by construction.
+pub struct LocalDeployment<'a> {
+    project: &'a str,
+    team: ReviewedFile<'a>,
+    base: Option<ReviewedFile<'a>>,
+    additions: Vec<ReviewedFile<'a>>,
+    records: DestinationReads,
+    reports: Option<Arc<dyn ReportSource>>,
+}
+
+fn project_directory(root: &Path, project: &str) -> PathBuf {
+    root.join(ContentDigest::of_bytes(project.as_bytes()).as_str())
+}
+
+// Keep the original v1 layout. Changing the base destination must never
+// inherit another destination's grants or ordered addition pins.
+fn destination_directory(root: &Path, project: &str, base: Option<&ContentDigest>) -> PathBuf {
+    let digest = base
+        .cloned()
+        .unwrap_or_else(|| ContentDigest::of_bytes(&[]));
+    project_directory(root, project).join(digest.as_str())
+}
+
+fn selected_store(directory: &Path) -> Result<Option<SqliteStore>> {
+    for dir in [
+        directory.parent().ok_or("missing project directory")?,
+        directory,
+    ] {
+        match dir.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err("invalid destination directory".into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let path = directory.join("selection.sqlite");
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => Ok(Some(SqliteStore::open_existing(path)?)),
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && directory.read_dir()?.next().is_none() =>
+        {
+            Ok(None)
+        }
+        _ => Err("invalid or missing selection database".into()),
+    }
+}
+
+// An empty selector can belong to a newly opened SQLite store. If a
+// generation survived the selector, only the host can reconcile it.
+fn require_fresh_destination(directory: &Path) -> Result<()> {
+    for entry in directory.read_dir()? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file()
+            || !matches!(
+                entry.file_name().to_str(),
+                Some(
+                    "selection.sqlite"
+                        | "selection.sqlite-wal"
+                        | "selection.sqlite-shm"
+                        | "selection.sqlite-journal"
+                )
+            )
+        {
+            return Err("existing destination state has no team selection".into());
+        }
+    }
+    Ok(())
+}
+
+/// Observe the selected generation and its ordered, verified file pins
+/// without activating a team, creating a store or changing any record.
+/// An empty list means the selection exists but has no additions. Ordinary
+/// SQLite WAL coordination still applies. Resolve each pin against its exact
+/// bytes and use [LocalDeployment::resume_selected] to check this observation
+/// under the generation claim.
+pub async fn pinned_additions(
+    root: &Path,
+    project: &str,
+    team: &ContentDigest,
+    base: Option<&ContentDigest>,
+) -> Result<Option<(TeamSelection, Vec<ContentDigest>)>> {
+    let directory = destination_directory(root, project, base);
+    let Some(store) = selected_store(&directory)? else {
+        return Ok(None);
+    };
+    let selector = TeamSelector::new(&store, "local", project)?;
+    let Some(selected) = selector.current().await? else {
+        require_fresh_destination(&directory)?;
+        return Ok(None);
+    };
+    if &selected.active != team {
+        return Err(SelectionError::NotCurrent.into());
+    }
+    let pins = additions::pinned(&store, selected.generation).await?;
+    if selector.current().await?.as_ref() != Some(&selected) {
+        return Err(SelectionError::Conflict.into());
+    }
+    Ok(Some((selected, pins)))
+}
+
+/// Recover a previously selected base pin for a single-destination operator.
+/// A file in the workspace alone cannot supply this approval. If another
+/// destination exists, require an independent choice of base from the host.
+/// Serialize selection changes as for [LocalDeployment::prepare]. Recheck
+/// the file against this digest before using it.
+pub async fn sole_destination_pin(
+    root: &Path,
+    project: &str,
+    team: &ContentDigest,
+) -> Result<ContentDigest> {
+    let mut entries = project_directory(root, project).read_dir()?;
+    let entry = entries.next().ok_or("missing destination")??;
+    if entries.next().is_some() || !entry.file_type()?.is_dir() {
+        return Err("expected a single destination".into());
+    }
+    let pin = ContentDigest::parse(
+        entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "invalid destination")?,
+    )?;
+    let store = SqliteStore::open_existing(entry.path().join("selection.sqlite"))?;
+    let selected = TeamSelector::new(&store, "local", project)?
+        .current()
+        .await?;
+    if selected.is_none_or(|selection| &selection.active != team) {
+        return Err("team is not selected at this destination".into());
+    }
+    Ok(pin)
+}
+
+impl<'a> LocalDeployment<'a> {
+    /// `permits` narrows live access to local snapshots at dispatch time.
+    pub fn new(
+        project: &'a str,
+        team: ReviewedFile<'a>,
+        base: Option<ReviewedFile<'a>>,
+        additions: impl IntoIterator<Item = ReviewedFile<'a>>,
+        permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
+    ) -> Result<Self> {
+        Self::with_reports(project, team, base, additions, permits, None)
+    }
+
+    /// Explicitly opt in to reading fresh reports from the reviewed base.
+    /// Keep the reader and path semantics fixed across restarts.
+    pub fn with_reports(
+        project: &'a str,
+        team: ReviewedFile<'a>,
+        base: Option<ReviewedFile<'a>>,
+        additions: impl IntoIterator<Item = ReviewedFile<'a>>,
+        permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
+        reports: Option<Arc<dyn ReportSource>>,
+    ) -> Result<Self> {
+        let deployment = Self::with_public_reads(project, team, base, additions, permits, reports)?;
+        if deployment.records.has_public_reads() {
+            return Err("Public reads require explicit host opt-in".into());
+        }
+        Ok(deployment)
+    }
+
+    /// Explicitly permit fixed, account-free public reads on the reviewed host.
+    /// Verify required public definitions before booting or resuming the team.
+    pub fn with_public_reads(
+        project: &'a str,
+        team: ReviewedFile<'a>,
+        base: Option<ReviewedFile<'a>>,
+        additions: impl IntoIterator<Item = ReviewedFile<'a>>,
+        permits: impl Fn(&SnapshotScope, &ToolDispatchContext) -> bool + Send + Sync + 'static,
+        reports: Option<Arc<dyn ReportSource>>,
+    ) -> Result<Self> {
+        let parsed = PortableTeam::parse(project, team.bytes)?;
+        let additions: Vec<_> = additions.into_iter().collect();
+        let records = DestinationReads::parse_with_public_reads(
+            &parsed,
+            base.map(|f| f.bytes),
+            additions.iter().map(|f| f.bytes),
+            permits,
+            reports.clone(),
+        )?;
+        Ok(Self {
+            project,
+            team,
+            base,
+            additions,
+            records,
+            reports,
+        })
+    }
+
+    /// Validate account setup targets before acquiring any persistent state.
+    pub fn startup_servers(&self) -> &std::collections::BTreeSet<crate::embedded::Id> {
+        self.records.startup_servers()
+    }
+
+    fn directory(&self, root: &Path) -> PathBuf {
+        destination_directory(root, self.project, self.base.map(|f| f.digest))
+    }
+
+    /// Open the existing selector's store without creating a deployment.
+    /// Use [TeamSelector::new] with realm `local` and the approved project.
+    /// Stop all hosts before switching or rolling back the selected team.
+    /// Both operations create a fresh generation.
+    pub fn open_selection_store(&self, root: &Path) -> Result<SqliteStore> {
+        Ok(SqliteStore::open_existing(
+            self.directory(root).join("selection.sqlite"),
+        )?)
+    }
+
+    /// Preflight the complete roster and profile gates before opening state.
+    /// The host must separately check model readiness and destination policy.
+    /// For HTTP reads only, `resolver` is called with None for an in-memory
+    /// preview and then with the canonical generation directory under Meta's
+    /// exclusive claim. Do not initiate sign-in or deliver requests here.
+    /// A refused or interrupted update may have pinned its files. Reopen
+    /// with the exact same inputs and inspect Meta's epoch before retrying.
+    pub async fn prepare(
+        self,
+        root: &Path,
+        start: Start<'_>,
+        resolver: impl FnMut(Option<&Path>) -> Result<Arc<dyn McpAuthResolver>>,
+    ) -> Result<LocalTeam> {
+        self.prepare_inner(root, Launch::Prepare(start), resolver)
+            .await
+    }
+
+    /// Reopen only a committed Meta definition with the observed selection
+    /// and exact ordered additions. Even without additions the first build
+    /// must have committed. No activation, pin write or update is attempted.
+    /// The resolver and claim follow the same contract as [Self::prepare].
+    pub async fn resume_selected(
+        self,
+        root: &Path,
+        expected: &TeamSelection,
+        resolver: impl FnMut(Option<&Path>) -> Result<Arc<dyn McpAuthResolver>>,
+    ) -> Result<LocalTeam> {
+        self.prepare_inner(root, Launch::Resume(expected), resolver)
+            .await
+    }
+
+    async fn prepare_inner(
+        self,
+        root: &Path,
+        launch: Launch<'_>,
+        mut resolver: impl FnMut(Option<&Path>) -> Result<Arc<dyn McpAuthResolver>>,
+    ) -> Result<LocalTeam> {
+        let resume = matches!(launch, Launch::Resume(_));
+        let (apply_at, expected) = match launch {
+            Launch::Resume(expected) => (None, Some(expected)),
+            Launch::Prepare(Start::Open) => (None, None),
+            Launch::Prepare(Start::Append { epoch, expected }) => {
+                if self.additions.is_empty() {
+                    return Err("an update requires a reviewed addition".into());
+                }
+                (Some(epoch), expected)
+            }
+        };
+        let http = !self.records.http_reads().is_empty();
+        let preview = http.then(|| resolver(None)).transpose()?;
+        let check = self
+            .records
+            .host_reads(preview.clone())?
+            .allow_unconfigured_optional();
+        let checked = PortableTeam::parse(self.project, self.team.bytes)?
+            .prepare_meta(Some(check))?
+            .definition;
+
+        let directory = self.directory(root);
+        let mut dirs = fs::DirBuilder::new();
+        dirs.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
+        let store = if resume {
+            selected_store(&directory)?.ok_or(SelectionError::Conflict)?
+        } else if apply_at.is_some() {
+            self.open_selection_store(root)?
+        } else if let Some(store) = selected_store(&directory)? {
+            store
+        } else {
+            dirs.create(&directory)?;
+            SqliteStore::open(directory.join("selection.sqlite"))?
+        };
+        let selector = TeamSelector::new(&store, "local", self.project)?;
+        let ready = async |candidate: &PortableTeam| {
+            candidate.plan.requirements().is_ok_and(|mut rows| {
+                rows.all(|row| row.operator_reviewed || self.records.contains(&row))
+            })
+        };
+        let selected = match selector.current().await? {
+            None if resume => return Err(SelectionError::Conflict.into()),
+            None if apply_at.is_some() => return Err("no existing team selection to update".into()),
+            None => {
+                require_fresh_destination(&directory)?;
+                selector
+                    .activate(None, self.team.digest, self.team.bytes, ready)
+                    .await?
+            }
+            Some(current) => current,
+        };
+        if expected.is_some_and(|prior| prior != &selected) {
+            return Err(SelectionError::Conflict.into());
+        }
+        let state = directory.join(selected.generation.to_string());
+        if apply_at.is_some() && !state.is_dir() {
+            return Err("no existing team state to update".into());
+        }
+        if &selected.active != self.team.digest {
+            return Err(SelectionError::NotCurrent.into());
+        }
+        if resume {
+            if !state.symlink_metadata()?.is_dir() {
+                return Err("invalid selected generation directory".into());
+            }
+        } else {
+            dirs.create(&state)?;
+        }
+        let state = fs::canonicalize(state)?;
+        let builder = UnifiedRuntime::builder()
+            .session_identity_config_root(&state)
+            .persistent_state(&state)
+            .continuity_from_state_dir(&state)
+            .await?;
+        let (current, team) = selector
+            .recover(selected.revision, self.team.digest, self.team.bytes, ready)
+            .await?;
+        if current != selected {
+            return Err(SelectionError::Conflict.into());
+        }
+
+        let digests = self
+            .additions
+            .iter()
+            .map(|f| f.digest.clone())
+            .collect::<Vec<_>>();
+        // Reject a stale prefix before opening a persistent account service.
+        // The declaration checks again and fences its own write.
+        if resume {
+            additions::verify_pins(&store, selected.generation, &digests).await?;
+            additions::verify_resume(&state, &checked).await?;
+        } else {
+            additions::existing(&store, selected.generation, &digests).await?;
+        }
+        drop(checked);
+        let previous = |count: usize| -> Result<_> {
+            let base_team = PortableTeam::parse(self.project, self.team.bytes)?;
+            let sources = DestinationReads::parse_with_public_reads(
+                &base_team,
+                self.base.map(|f| f.bytes),
+                self.additions[..count].iter().map(|f| f.bytes),
+                |_, _| false,
+                self.reports.clone(),
+            )?;
+            let reads = sources.host_reads(preview)?.allow_unconfigured_optional();
+            Ok(base_team.prepare_meta(Some(reads))?.definition)
+        };
+        let auth = http.then(|| resolver(Some(&state))).transpose()?;
+        let reads = self.records.host_reads(auth)?.allow_unconfigured_optional();
+        let mut prepared = team.prepare_on(builder, Some(reads))?;
+        if selector.current().await?.as_ref() != Some(&selected) {
+            return Err(SelectionError::Conflict.into());
+        }
+        let update = if resume {
+            additions::verify_pins(&store, selected.generation, &digests).await?;
+            None
+        } else {
+            additions::configure(
+                &store,
+                selected.generation,
+                &digests,
+                &state,
+                &prepared.definition,
+                apply_at,
+                previous,
+            )
+            .await?
+        };
+        let receipt = if let Some(u) = update {
+            prepared.builder = prepared.builder.mob_storage(u.storage, u.provenance);
+            Some(u.receipt)
+        } else {
+            None
+        };
+        if selector.current().await?.as_ref() != Some(&selected) {
+            return Err(SelectionError::Conflict.into());
+        }
+        Ok(LocalTeam {
+            generation_dir: state,
+            prepared,
+            selection: selected,
+            destination: self.records,
+            update: receipt,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEAM: &str = include_str!("../../tests/fixtures/portable/team.json");
+    const BASE: &str = include_str!("../../examples/portable_team/launch-brief.history.json");
+    const EXTRA: &str = include_str!("../../examples/portable_team/launch-brief.decision.json");
+
+    fn no_http(_: Option<&Path>) -> Result<Arc<dyn McpAuthResolver>> {
+        panic!("snapshot deployment must not open accounts")
+    }
+
+    #[tokio::test]
+    async fn observation_neither_initializes_nor_repairs_a_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("missing");
+        let team = ContentDigest::of_bytes(TEAM.as_bytes());
+        let observe = || pinned_additions(&root, "launch-brief", &team, None);
+        assert!(observe().await.unwrap().is_none());
+        assert!(!root.exists());
+
+        let directory = destination_directory(&root, "launch-brief", None);
+        fs::create_dir_all(&directory).unwrap();
+        let db = directory.join("selection.sqlite");
+        let store = SqliteStore::open(&db).unwrap();
+        assert!(observe().await.unwrap().is_none());
+        let selector = TeamSelector::new(&store, "local", "launch-brief").unwrap();
+        assert!(selector.current().await.unwrap().is_none());
+        drop(store);
+        fs::write(&db, b"invalid").unwrap();
+        assert!(observe().await.is_err());
+        assert_eq!(fs::read(db).unwrap(), b"invalid");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn orphaned_generation_prevents_reactivation_with_an_empty_or_missing_store() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let project = "launch-brief";
+        let team = ContentDigest::of_bytes(TEAM.as_bytes());
+        let base = ContentDigest::of_bytes(BASE.as_bytes());
+        let open = || {
+            LocalDeployment::new(
+                project,
+                ReviewedFile::new(TEAM.as_bytes(), &team).unwrap(),
+                Some(ReviewedFile::new(BASE.as_bytes(), &base).unwrap()),
+                [],
+                |_, _| true,
+            )
+            .unwrap()
+            .prepare(root, Start::Open, no_http)
+        };
+        let observe = || pinned_additions(root, project, &team, Some(&base));
+        let directory = destination_directory(root, project, Some(&base));
+        let generation = directory.join(uuid::Uuid::new_v4().to_string());
+        fs::create_dir_all(&generation).unwrap();
+        let db = directory.join("selection.sqlite");
+        assert!(observe().await.is_err());
+        assert!(Box::pin(open()).await.is_err());
+        assert!(!db.exists());
+
+        let store = SqliteStore::open(&db).unwrap();
+        let selector = TeamSelector::new(&store, "local", project).unwrap();
+        assert!(observe().await.is_err());
+        assert!(Box::pin(open()).await.is_err());
+        assert!(selector.current().await.unwrap().is_none());
+
+        fs::remove_dir(generation).unwrap();
+        assert!(observe().await.unwrap().is_none());
+        let first = Box::pin(open()).await.unwrap();
+        assert_eq!(selector.current().await.unwrap(), Some(first.selection));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn base_only_resume_requires_a_committed_definition() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let project = "base-only-resume";
+        let [design, history] = [TEAM, BASE].map(|file| file.replace("launch-brief", project));
+        let team = ContentDigest::of_bytes(design.as_bytes());
+        let base = ContentDigest::of_bytes(history.as_bytes());
+        let deployment = || {
+            LocalDeployment::new(
+                project,
+                ReviewedFile::new(design.as_bytes(), &team).unwrap(),
+                Some(ReviewedFile::new(history.as_bytes(), &base).unwrap()),
+                [],
+                |_, _| true,
+            )
+            .unwrap()
+        };
+
+        // The operator stopped after selecting the team, before Meta started.
+        drop(
+            Box::pin(deployment().prepare(root, Start::Open, no_http))
+                .await
+                .unwrap(),
+        );
+        let (selected, pins) = pinned_additions(root, project, &team, Some(&base))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(pins.is_empty());
+        let resume = || deployment().resume_selected(root, &selected, no_http);
+        assert!(Box::pin(resume()).await.is_err());
+
+        let first = Box::pin(deployment().prepare(root, Start::Open, no_http))
+            .await
+            .unwrap();
+        assert_eq!(first.selection, selected);
+        let runtime = Box::pin(first.prepared.builder.build()).await.unwrap();
+        assert!(Box::pin(runtime.shutdown()).await.cleanup_completed());
+        drop(runtime);
+
+        let resumed = Box::pin(resume()).await.unwrap();
+        assert_eq!(resumed.selection, selected);
+        assert_eq!(resumed.generation_dir, first.generation_dir);
+        assert!(resumed.update.is_none());
+        let runtime = Box::pin(resumed.prepared.builder.build()).await.unwrap();
+        assert!(Box::pin(runtime.shutdown()).await.cleanup_completed());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cold_resume_rechecks_the_generation_exact_pins_and_committed_definition() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = &temp.path().join("host");
+        let project = "cold-resume";
+        let data = [TEAM, BASE, EXTRA].map(|file| file.replace("launch-brief", project));
+        let [design, history, decision] = data.each_ref().map(String::as_bytes);
+        let [team, base, extra] = [design, history, decision].map(ContentDigest::of_bytes);
+        let deployment = |with_extra: bool| {
+            LocalDeployment::new(
+                project,
+                ReviewedFile::new(design, &team).unwrap(),
+                Some(ReviewedFile::new(history, &base).unwrap()),
+                with_extra.then(|| ReviewedFile::new(decision, &extra).unwrap()),
+                |_, _| true,
+            )
+            .unwrap()
+        };
+        let observe = || pinned_additions(root, project, &team, Some(&base));
+        let first = Box::pin(deployment(false).prepare(root, Start::Open, no_http))
+            .await
+            .unwrap();
+        let expected = first.selection.clone();
+        drop(first);
+        let resume = |with_extra| deployment(with_extra).resume_selected(root, &expected, no_http);
+
+        // Resume cannot append, even before the first runtime build.
+        assert!(Box::pin(resume(true)).await.is_err());
+        assert_eq!(observe().await.unwrap(), Some((expected.clone(), vec![])));
+        let pending = Box::pin(deployment(true).prepare(root, Start::Open, no_http))
+            .await
+            .unwrap();
+        drop(pending);
+        assert!(Box::pin(resume(true)).await.is_err());
+        assert!(Box::pin(resume(false)).await.is_err());
+        assert_eq!(
+            observe().await.unwrap(),
+            Some((expected.clone(), vec![extra.clone()]))
+        );
+        assert!(
+            pinned_additions(root, project, &extra, Some(&base))
+                .await
+                .is_err()
+        );
+        assert!(
+            pinned_additions(root, project, &team, None)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let initial = Box::pin(deployment(true).prepare(root, Start::Open, no_http))
+            .await
+            .unwrap();
+        let runtime = Box::pin(initial.prepared.builder.build()).await.unwrap();
+        assert!(Box::pin(runtime.shutdown()).await.cleanup_completed());
+        drop(runtime);
+        let resumed = Box::pin(resume(true)).await.unwrap();
+        assert_eq!(resumed.selection, expected);
+        assert_eq!(resumed.prepared.optional_reads.len(), 1);
+        assert!(resumed.update.is_none());
+        assert!(Box::pin(resume(true)).await.is_err());
+        drop(resumed);
+
+        // Identical team bytes after a rollback still belong to a new generation.
+        let store = deployment(true).open_selection_store(root).unwrap();
+        let selector = TeamSelector::new(&store, "local", project).unwrap();
+        let changed = [design, b" "].concat();
+        let current = selector
+            .activate(
+                Some(expected.revision),
+                &ContentDigest::of_bytes(&changed),
+                &changed,
+                async |_| true,
+            )
+            .await
+            .unwrap();
+        let next = selector
+            .rollback(current.revision, &team, design, async |_| true)
+            .await
+            .unwrap();
+        assert_eq!(observe().await.unwrap(), Some((next, vec![])));
+        assert!(Box::pin(resume(true)).await.is_err());
+        let missing = root.join("absent");
+        assert!(
+            Box::pin(deployment(true).resume_selected(&missing, &expected, no_http))
+                .await
+                .is_err()
+        );
+        assert!(!missing.exists());
+    }
+}

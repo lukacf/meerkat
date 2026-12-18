@@ -327,6 +327,19 @@ impl UnifiedRuntime {
         self.module_runtime.lock().await.gating_retention()
     }
 
+    /// Confirm that the durable metadata store holds the gating owner's
+    /// current pending approvals and bounded audit, writing them if needed.
+    /// Call this after settling a gate and before performing an effect that
+    /// requires the decision to survive a restart.
+    ///
+    /// Returns `false` if the write fails or this runtime has no writer,
+    /// including read-only launches and runtimes that keep gating in memory.
+    /// Enable [`keep_gating_state`](crate::UnifiedRuntimeBuilder::keep_gating_state)
+    /// with a durable metadata store to persist gating decisions.
+    pub async fn persist_gating_state(&self) -> bool {
+        self.store_gating_state().await == crate::gating_persistence::GatingStateStored::Stored
+    }
+
     /// Keep the gating owner's state in the composition's metadata store
     /// from now on ([`crate::gating_persistence`]): restore what the store
     /// holds, then write the state after every gating change and at

@@ -23,6 +23,9 @@ MAX_WHEEL_FILES = 4096
 HEX = re.compile(r"[a-f0-9]{64}")
 # Supported byte formats, not source selection or native compatibility evidence.
 SUPPORTED_META_VERSIONS = frozenset({"0.9.0", "0.9.1", "0.9.4", "0.9.5", "0.9.6", "0.9.7", "0.9.9", "0.9.10"})
+# Ordinary applications can also use the standalone public and source SDK
+# formats. This does not expand the set of approved native-host pairs.
+SUPPORTED_ORDINARY_META_VERSIONS = SUPPORTED_META_VERSIONS | {"0.9.25", "0.9.26", "0.9.27", "0.9.28"}
 SUPPORTED_TOOLKIT_VERSIONS = frozenset({"0.9.0", "0.9.4", "0.9.5", "0.9.10"})
 
 
@@ -196,6 +199,28 @@ def _native_host_marker(marker):
         if match is not None:
             return _normalized(match.group("extra")) == "native-host"
     return False
+
+
+def check_meta_wheel(meta_content, *, meta):
+    """Verify a standalone Meta SDK, including its lack of a Toolkit dependency."""
+    try:
+        _require(type(meta) is WheelByteExpectation and type(meta.version) is str
+            and meta.version in SUPPORTED_ORDINARY_META_VERSIONS,
+            "The selected ordinary Meta SDK version is not supported by this byte reader.")
+        facts, metadata = _check_selected_wheel(meta_content, meta,
+            distribution="meerkat-meta", version=meta.version,
+            required={"meerkat_meta/builder.py", "meerkat_meta/runtime.py", "meerkat_meta/_transport.py"})
+        for requirement in metadata.get_all("Requires-Dist", []):
+            name = re.match(r"[A-Za-z0-9][A-Za-z0-9_.-]*", requirement)
+            _require(name is not None and _normalized(name.group()) not in
+                {"meerkat-toolkit", "meerkat-mobkit", "meerkat-connect"},
+                "The ordinary Meta SDK has an invalid or unsupported dependency.")
+        return facts
+    except WheelIntegrityError:
+        raise
+    except (ValueError, TypeError, KeyError, AttributeError, UnicodeError, zipfile.BadZipFile,
+            NotImplementedError, EOFError, csv.Error) as error:
+        raise WheelIntegrityError("The selected Meta wheel bytes or metadata are invalid.") from error
 
 
 def check_meta_toolkit_wheels(meta_content, toolkit_content, *, meta, toolkit):

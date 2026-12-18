@@ -288,6 +288,7 @@ def plan_summary(blueprint):
         "classes": classes,
         "connections": [connection_summary(item) for item in blueprint.get("connections") or []],
         "flows": flows,
+        **({"requirements": blueprint["requirements"]} if blueprint.get("requirements") else {}),
         "knowledge": knowledge.get("mode", "none") if isinstance(knowledge, dict) else "none",
     }
 
@@ -307,6 +308,8 @@ def plan_lines(blueprint, *, label, version=None, readiness=None, availability=N
         names = ", ".join(map(scalar, item["identities"])) or "(no initial identities)"
         lines.append(f"    {names}: {scalar(item['name'])} [{scalar(item['model'])}]")
         lines.append("      tools: " + (", ".join(map(scalar, item["tools"])) or "none"))
+    if "requirements" in summary:
+        lines.extend(document_lines({"requirements": summary["requirements"]}))
     if summary["connections"]:
         lines.append("  Connections:")
         for item in summary["connections"]:

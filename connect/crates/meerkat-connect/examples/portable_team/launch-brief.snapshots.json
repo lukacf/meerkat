@@ -1,0 +1,33 @@
+{
+  "project": "launch-brief",
+  "snapshots": [
+    {
+      "member": "researcher:main",
+      "operation": "messages.history",
+      "resource": "launch-channel",
+      "purpose": "weekly-summary",
+      "operator_reviewed": false,
+      "tool": "launch_history",
+      "description": "Read the launch channel discussion",
+      "data": {
+        "messages": [
+          "The new trail map is ready. All six routes now have distance labels.",
+          "The parks team recorded the publication date in the launch decision."
+        ]
+      }
+    },
+    {
+      "member": "researcher:main",
+      "operation": "documents.read",
+      "resource": "project-documents",
+      "purpose": "decision-context",
+      "operator_reviewed": true,
+      "tool": "launch_decision",
+      "description": "Read the trail map launch decision",
+      "data": {
+        "decision": "Publish the trail map on Friday morning.",
+        "reason": "Visitors can plan their weekend walks before the visitor center opens."
+      }
+    }
+  ]
+}

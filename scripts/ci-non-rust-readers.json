@@ -733,6 +733,9 @@
         "package": "meerkat-connect",
         "target": "test:recipe_candidate_adapter",
         "scope": "target",
+        "features": [
+          "setup"
+        ],
         "sources": [
           "connect/crates/meerkat-connect/tests/recipe_candidate_adapter.rs"
         ]
@@ -790,6 +793,32 @@
         ],
         "sources": [
           "connect/crates/toolkit-mobkit/tests/discovery.rs"
+        ]
+      }
+    ],
+    "connect/crates/toolkit-package/tests/fixtures/node-install/activation.json": [
+      {
+        "package": "meerkat-connect",
+        "target": "lib",
+        "scope": "target",
+        "features": [
+          "local-mcpb"
+        ],
+        "sources": [
+          "connect/crates/meerkat-connect/src/provisioning/mcpb.rs"
+        ]
+      }
+    ],
+    "connect/crates/toolkit-package/tests/fixtures/node-install/package.json": [
+      {
+        "package": "meerkat-connect",
+        "target": "lib",
+        "scope": "target",
+        "features": [
+          "local-mcpb"
+        ],
+        "sources": [
+          "connect/crates/meerkat-connect/src/provisioning/mcpb.rs"
         ]
       }
     ],

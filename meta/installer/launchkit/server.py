@@ -122,7 +122,8 @@ provider_settings = ProviderSettings(STUDIO_ROOT)
 architect = ArchitectService(STUDIO_ROOT)
 architect.provider_settings = provider_settings
 projects = ProjectStore(STUDIO_ROOT)
-guide = GuideService(GuideStore(STUDIO_ROOT), architect, organization=load_organization_plugin())
+guide = GuideService(GuideStore(STUDIO_ROOT), architect, organization=load_organization_plugin(),
+                     local_colony_available=lambda: getattr(app.state, "local_team_terminal", None) is not None)
 toolkit_saved_requests = ToolkitSavedRequests(STUDIO_ROOT / 'toolkit-saved-requests')
 
 
@@ -230,14 +231,14 @@ def select_local_application_runtime(selected, *, remote_control_selection=None,
     Fresh Builds select it once; continuations retain their original source.
     """
     global application_host
-    from .runtime_selection import MetaToolkitRuntimeTarget
-    if type(selected) is not MetaToolkitRuntimeTarget:
-        raise TypeError("Select the original trusted Meta Toolkit runtime target.")
+    from .runtime_selection import MetaRuntimeTarget, PRODUCT_TARGET_TYPES
+    if type(selected) not in PRODUCT_TARGET_TYPES:
+        raise TypeError("Select the original trusted Meta or Meta Toolkit runtime target.")
     if remote_control_selection is not None:
         from .remote_product_control import ProductControlSelection
         if type(remote_control_selection) is not ProductControlSelection:
             raise TypeError("Select the original private Linux product control owner.")
-    from .connect_application_startup import _ModelConfiguration
+    from .meta_host_startup import _ModelConfiguration
     if model_configuration is not None and type(model_configuration) is not _ModelConfiguration:
         raise TypeError("Select the original application model configuration owner.")
     if model_configuration is not None:
@@ -257,7 +258,8 @@ def select_local_application_runtime(selected, *, remote_control_selection=None,
                 or application_host.replacement_selection is not replacement_selection
                 or application_host.application_configuration_selection is not application_configuration_selection
                 or application_host.retained_ordinary_applications is not retained_ordinary_applications
-                or application_host.ordinary_meta_gateway is not ordinary_meta_gateway):
+                or application_host.ordinary_meta_gateway is not ordinary_meta_gateway and not (
+                    type(selected) is MetaRuntimeTarget and ordinary_meta_gateway is None)):
             raise DraftConflict("Preserve the original selected application runtime owner.")
         application_host._require_registry()
         if application_host._selected_model_configuration() != selected_models:
@@ -1824,8 +1826,8 @@ async def build_implementation(identity: str, value: ImplementationRequest):
                 raise DraftConflict("Runtime refresh needs the exact current independently accepted application. Reload its status before continuing.")
             target = await asyncio.to_thread(implementation.selected_runtime_target, identity,
                 build_id=value.previous_build_id, source_digest=checked.get("source_digest"))
-            from .runtime_selection import MetaToolkitRuntimeTarget
-            if type(target) is MetaToolkitRuntimeTarget and application_host is not None:
+            from .runtime_selection import PRODUCT_TARGET_TYPES
+            if type(target) in PRODUCT_TARGET_TYPES and application_host is not None:
                 if type(application_host) is LocalApplicationRegistry:
                     selected = application_host.initial_build_options(identity, value.version)
                 elif type(application_host) is ForgeApplicationHost:
@@ -1833,8 +1835,7 @@ async def build_implementation(identity: str, value: ImplementationRequest):
                 else:
                     raise DraftConflict("Runtime refresh needs the original trusted application source owner.")
                 current_target = selected.get("runtime_target")
-                if (type(current_target) is not MetaToolkitRuntimeTarget
-                        or current_target.target != target.target):
+                if type(current_target) is not type(target) or current_target.target != target.target:
                     raise DraftConflict("Runtime refresh must retain the accepted SDK family and deployment platform.")
                 target = current_target
             options = {"preserve_design": True, "runtime_target": target}
@@ -1918,7 +1919,8 @@ def blueprint_or_error(value):
 @app.get("/api/workbench")
 async def workbench():
     from .blueprint import starter_blueprint
-    return {"blueprint": starter_blueprint().model_dump(mode="json"), "capabilities": await capabilities(),
+    return {**({"local_team_terminal": True} if getattr(app.state, "local_team_terminal", None) is not None else {}),
+            "blueprint": starter_blueprint().model_dump(mode="json"), "capabilities": await capabilities(),
             "architect": architect.status(), "presets": [], "projects": await asyncio.to_thread(projects.list)}
 
 
@@ -1928,12 +1930,44 @@ async def blueprint_schema():
     return Blueprint.model_json_schema()
 
 
+@app.post("/api/guide/{identity}/local-team", status_code=202)
+async def open_local_team(identity: str, request: Request):
+    from .local_team import send_to_terminal
+    return await send_to_terminal(request, identity, guide.store)
+
+
 @app.post("/api/blueprint/validate")
 async def validate_blueprint(value: dict):
     from .compiler import package_preview
+    from .portable_team import UnsupportedTeam, export_team
     spec = blueprint_or_error(value)
     try:
-        return await asyncio.to_thread(package_preview, spec)
+        preview = await asyncio.to_thread(package_preview, spec)
+        # The portable definition and the installer have independent eligibility.
+        # Keep the additional bytes in this review, outside the ZIP and Guide.
+        terminal = getattr(app.state, "local_team_terminal", None)
+        local = terminal is not None
+        try:
+            team = await asyncio.to_thread(export_team, spec)
+        except UnsupportedTeam as error:
+            if local:
+                preview["local_team_unavailable"] = str(error)
+            return preview
+        except ValueError:
+            return preview
+        preview["portable_team"] = team.decode("utf-8")
+        preview["portable_team_sha256"] = hashlib.sha256(team).hexdigest()
+        if local:
+            from .local_team import check_size
+            try:
+                check_size(team)
+            except UnsupportedTeam as error:
+                preview["local_team_unavailable"] = str(error)
+            else:
+                preview["local_team_terminal"] = True
+                if terminal.finder is not None:
+                    preview["local_team_finder"] = terminal.finder.search
+        return preview
     except ValueError as error:
         raise HTTPException(422, str(error)) from None
 
@@ -1958,8 +1992,13 @@ async def blueprint_package(value: dict):
 
 
 @app.post("/api/blueprint/import")
-async def import_blueprint(value: dict):
-    from .blueprint import from_v1
+async def import_blueprint(request: Request, value: dict):
+    from .blueprint import from_v1, parse_blueprint_json
+    # FastAPI validates the object shape but its JSON decoder collapses duplicate keys.
+    try:
+        value = parse_blueprint_json(await request.body())
+    except (ValueError, RecursionError):
+        raise HTTPException(422, "Blueprint must be a JSON object with unique fields.") from None
     warnings = []
     if value.get("schema_version") == 1:
         try:

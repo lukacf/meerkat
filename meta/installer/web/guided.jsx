@@ -22,6 +22,8 @@ import {
   manualFeedback,
 } from "./guided-state.mjs";
 import { SetupPlan, ScopeDecisions, SetupRequirementGroups } from "./evolving-plan.jsx";
+import { canReviewPortableTeam, compiledToolPlan, savePortableTeam, saveToolPlan, verifiedPortableTeam } from "./capability-requirements.mjs";
+import { PortableTeamReview } from "./capability-requirements.jsx";
 import { guidePlan } from "./evolving-plan-state.mjs";
 import { NativeGuideChat, useGuideTimeline } from "./native-guide-chat.jsx";
 import { isSignInRequired } from "./sign-in-recovery.mjs";
@@ -228,7 +230,7 @@ export function SetupProgressCard({ progress, primary = false, resume, onResume,
 }
 
 /** Keep the current receipt projection visible above the retained conversation. */
-export function SetupCurrentStatusAnchor({ progress, statusText, onNavigate, disabled, Icon, resume, onResume }) {
+export function SetupCurrentStatusAnchor({ progress, statusText, onNavigate, disabled, Icon, resume, onResume, onShowTools, onSetupColony }) {
   if (!progress || statusText !== progress.title) return null;
   const action = progress.actions?.[0];
   return <>
@@ -246,6 +248,9 @@ export function SetupCurrentStatusAnchor({ progress, statusText, onNavigate, dis
         : <button type="button" disabled={disabled} onClick={event => {
           if (!disabled && event.currentTarget.isConnected) onNavigate(action);
         }}>{action.label} <Icon name="arrow" size={14} /></button>)}
+    {!action && onShowTools && <button type="button" disabled={disabled} onClick={onSetupColony ?? onShowTools}>
+      {onSetupColony ? "Set up this colony" : "Review tools and exports"} <Icon name="arrow" size={14} />
+    </button>}
     {(progress.actions.length > 1 || resume) && <details className="setup-status-options">
       <summary>More options</summary>
       {progress.actions.slice(1).map(item => item.target === "console"
@@ -523,9 +528,9 @@ export function NativeTeamPackage({ state, packageBusy, blocked, onPackage, onIn
   </details> : content;
 }
 
-export function ManualSetupExports({ plan, showPackage, checkedApplication, packageBusy, blocked,
+export function ManualSetupExports({ plan, toolPlanExport, targetRef, showPackage, checkedApplication, packageBusy, blocked,
   downloaded, saving, onPackage, onBrief, onSave, onAdjust, Icon, briefBlocked = blocked }) {
-  return <details className="setup-manual-export">
+  return <details className="setup-manual-export" ref={targetRef}>
     <summary>Manual exports and terminal setup (optional)</summary>
     <p>{showPackage ? "Inspect your setup files, save a revision or download the implementation brief here."
       : "Download the implementation brief to keep your current plan for reference."}</p>
@@ -552,7 +557,86 @@ export function ManualSetupExports({ plan, showPackage, checkedApplication, pack
     </div>}
     <p>The implementation brief records your current understanding, native setup and remaining integrations for reference.</p>
     <button className="setup-action" onClick={onBrief} disabled={briefBlocked}>Download implementation brief <Icon name="download" size={16} /></button>
+    {toolPlanExport}
   </details>;
+}
+
+function LocalColonyReview({ title, sending, onDismiss, children }) {
+  const dialog = useRef(null);
+  React.useLayoutEffect(() => {
+    const element = dialog.current;
+    element.showModal();
+    return () => element.close();
+  }, []);
+  return <dialog className="local-colony-review" ref={dialog} aria-label="Set up this colony"
+    onCancel={event => { event.preventDefault(); if (!sending) onDismiss(); }}>
+    <header>
+      <h2>{title}</h2>
+      <button type="button" className="setup-action" disabled={sending} onClick={onDismiss}>Close review</button>
+    </header>
+    {children}
+  </dialog>;
+}
+
+const localTeamMessages = {
+  ready: "Open on this computer sends the saved team to the Forge terminal for review. It grants no access.",
+  sending: "Sending to the Forge terminal…",
+  sent: "Sent to the Forge terminal. Review the team there before starting it. After canceling or closing the team, review the team again to reopen it.",
+  conflict: "The terminal could not accept this request. Finish any terminal review or close the running team, then review the latest saved plan and try again.",
+  unavailable: "Use the local Forge address printed in your terminal or save the team JSON instead.",
+  unknown: "Delivery could not be confirmed. Check the Forge terminal before retrying.",
+};
+
+function dailyStartError(daily, flows) {
+  if (!daily) return "";
+  if (!/^[a-z][a-z0-9_-]{0,39}$/.test(daily.flow) || !flows?.some(flow => flow.id === daily.flow))
+    return "Choose a reviewed workflow.";
+  if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(daily.time)) return "Set a daily start time in hours and minutes.";
+  if (/^[A-Za-z][A-Za-z0-9/_+-]{0,127}$/.test(daily.timezone)) {
+    try {
+      const zone = new Intl.DateTimeFormat("en", { timeZone: daily.timezone }).resolvedOptions().timeZone;
+      if (zone === daily.timezone || Intl.supportedValuesOf?.("timeZone").includes(daily.timezone)) return "";
+      return "Use the time zone name " + zone + ".";
+    } catch { /* An incomplete or unknown zone stays editable. */ }
+  }
+  return "Choose an IANA time zone such as Europe/Stockholm or UTC.";
+}
+
+function LocalTeamDaily({ flows, daily, onChange, error, locked }) {
+  const zonesId = React.useId();
+  const [zones] = useState(() => [...new Set([Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC",
+    "UTC", ...(Intl.supportedValuesOf?.("timeZone") ?? [])])]);
+  return <div className="portable-team-daily">
+    <label><input type="checkbox" checked={!!daily} disabled={locked}
+      onChange={event => onChange(event.target.checked
+        ? { flow: flows.length === 1 ? flows[0].id : "", time: "", timezone: zones[0] } : null)} />
+      Review a daily start time in the terminal</label>
+    <p>Reopening a team resumes its saved schedules even if you skip this step. Check <code>/schedules</code> in the terminal.</p>
+    {daily && <>
+      <div className="portable-daily-fields">
+        <label>Daily workflow
+          <select value={daily.flow} disabled={locked} onChange={event => onChange({ ...daily, flow: event.target.value })}>
+            {flows.length > 1 && <option value="">Choose a workflow</option>}
+            {flows.map(flow => <option key={flow.id} value={flow.id}>{flow.name} ({flow.id})</option>)}
+          </select>
+        </label>
+        <label>Daily start time
+          <input type="time" value={daily.time} disabled={locked}
+            onChange={event => onChange({ ...daily, time: event.target.value })} />
+        </label>
+        <label>Daily time zone
+          <input type="text" list={zonesId} value={daily.timezone} disabled={locked} spellCheck={false}
+            onChange={event => onChange({ ...daily, timezone: event.target.value })} />
+        </label>
+        <datalist id={zonesId}>{zones.map(zone => <option key={zone} value={zone} />)}</datalist>
+      </div>
+      {error && <p role="status">{error}</p>}
+      <p>Each run starts with no inputs. Approve the schedule separately in the terminal.
+        To keep working after Forge closes, type <code>/background</code> there and confirm.
+        Reopen this team to stop it and see results. Publication still needs its own approval.
+        This timing leaves the saved team and JSON export unchanged.</p>
+    </>}
+  </div>;
 }
 
 function GuideAvatar() {
@@ -592,6 +676,7 @@ export function GuidedSetup({
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [composerFocused, setComposerFocused] = useState(false);
   const [startingHelpEdit, setStartingHelpEdit] = useState(null);
+  const manualExports = useRef(null);
   const mobileMenuButton = useRef(null), deploymentsButton = useRef(null);
   const [savedToolsGuide, setSavedToolsGuide] = useState(null);
   const [deploymentNavigation, setDeploymentNavigation] = useState(null);
@@ -662,6 +747,9 @@ export function GuidedSetup({
     } catch { /* Guide and installed-app readback remain independent of setup-team status. */ }
   }
   const [validation, setValidation] = useState(null),
+    [teamReview, setTeamReview] = useState(null),
+    [terminalStatus, setTerminalStatus] = useState(null),
+    [dailyStart, setDailyStart] = useState(null),
     [downloaded, setDownloaded] = useState(false),
     [nativeDownloadedKey, setNativeDownloadedKey] = useState(null),
     [packageBusy, setPackageBusy] = useState(false);
@@ -695,6 +783,7 @@ export function GuidedSetup({
     sendRequests = useRef(new Map()),
     sendingToken = useRef(null),
     packagePreparing = useRef(false),
+    terminalOwner = useRef(null),
     countPreparing = useRef(null);
   const chatScroll = useRef(null),
     conversationRef = useRef(null),
@@ -1771,10 +1860,9 @@ export function GuidedSetup({
       !latestLifecycle.current?.flags?.packageBusy && latestState.current?.operation?.status !== "running";
     setConfigError("");
     try {
-      const candidate = JSON.parse(editor.draft);
       const checked = await request("/api/blueprint/import", {
         method: "POST",
-        body: candidate,
+        jsonSource: editor.draft,
       });
       if (!current()) return;
       const feedback = manualFeedback(editor.base, checked.blueprint);
@@ -1836,8 +1924,13 @@ export function GuidedSetup({
   }
   async function inspectPackage(download = false, scope = "selected", displayed = state) {
     const current = latestState.current, flags = latestLifecycle.current?.flags;
-    const plan = scope === "native" ? nativeTeamPackagePlan(current) : current?.blueprint;
-    if (!plan || scope !== "native" && current.status !== "ready" ||
+    const toolsOnly = scope === "requirements";
+    const portable = scope === "portable" || scope === "local";
+    const teamPlan = toolsOnly || portable || scope === "native";
+    const selectedPlan = guide => teamPlan ? nativeTeamPackagePlan(guide)
+      : guide?.status === "ready" && guide.blueprint;
+    const plan = selectedPlan(current);
+    if (!plan ||
         current.id !== displayed?.id || current.version !== displayed?.version ||
         current.operation?.status === "running" || processing.current || packagePreparing.current || loadGate.current.pending() ||
         flags?.designBusy || flags?.pendingChanges || flags?.packageBusy)
@@ -1845,29 +1938,34 @@ export function GuidedSetup({
     const navigationToken = loadGate.current.token();
     const inputs = canonicalJson({ plan, brief: current.brief });
     const selectedImplementation = latestImplementation.current;
-    const checkedApplication = scope !== "native" && download && implementationCanDownload(selectedImplementation, current);
+    const checkedApplication = !teamPlan && download && implementationCanDownload(selectedImplementation, current);
     const packageReason = packagePreparationReason(current, plan);
-    if (packageReason && !checkedApplication) { setError(packageReason); return; }
+    if (packageReason && !checkedApplication && !toolsOnly && !portable) { setError(packageReason); return; }
     const buildKey = (receipt) => canonicalJson({ build_id: receipt?.build_id, source_digest: receipt?.source_digest,
       package_sha256: receipt?.package_sha256 });
     const selectedBuildKey = checkedApplication ? buildKey(selectedImplementation) : null;
     const ownsSelection = () => {
       const latest = latestState.current, flags = latestLifecycle.current?.flags;
-      const nextPlan = scope === "native" ? nativeTeamPackagePlan(latest) : latest?.status === "ready" && latest.blueprint;
+      const nextPlan = selectedPlan(latest);
       return loadGate.current.current(navigationToken) && !loadGate.current.pending() &&
         latest?.id === current.id && latest.version === current.version && !!nextPlan &&
+        (!portable || (flags?.active && !!latest.proposal === !!current.proposal)) &&
         latest.operation?.status !== "running" && !processing.current && !flags?.designBusy && !flags?.pendingChanges &&
         inputs === canonicalJson({ plan: nextPlan, brief: latest.brief }) &&
         (!checkedApplication || implementationCanDownload(latestImplementation.current, latest) &&
           buildKey(latestImplementation.current) === selectedBuildKey);
     };
     packagePreparing.current = true;
+    terminalOwner.current = null;
+    setTerminalStatus(null);
+    setDailyStart(null);
+    setTeamReview(null);
     setPackageBusy(true);
     setError("");
     try {
       const snapshot = await fingerprint({ plan, brief: current.brief });
       if (!ownsSelection()) return;
-      const displayedPlan = scope === "native" ? nativeTeamPackagePlan(displayed) : displayed?.blueprint;
+      const displayedPlan = selectedPlan(displayed);
       const displayedSnapshot = await fingerprint({ plan: displayedPlan, brief: displayed.brief });
       if (!ownsSelection()) return;
       if (snapshot !== displayedSnapshot)
@@ -1875,7 +1973,7 @@ export function GuidedSetup({
       const stillCurrent = async () => {
         if (!ownsSelection()) return false;
         const latest = latestState.current;
-        const nextPlan = scope === "native" ? nativeTeamPackagePlan(latest) : latest?.status === "ready" && latest.blueprint;
+        const nextPlan = selectedPlan(latest);
         const nextSnapshot = await fingerprint({ plan: nextPlan, brief: latest.brief });
         return ownsSelection() && snapshot === nextSnapshot;
       };
@@ -1899,6 +1997,24 @@ export function GuidedSetup({
         stillCurrent,
       });
       if (!await stillCurrent()) return;
+      if (portable) {
+        if (scope === "local" && typeof result?.local_team_unavailable === "string")
+          throw new Error(`Local setup is unavailable. ${result.local_team_unavailable} You can ask the Guide to revise this plan before trying again.`);
+        const file = await verifiedPortableTeam(plan, result);
+        if (!await stillCurrent()) return;
+        if (!file || !canReviewPortableTeam(plan)) throw new Error("Forge could not verify portable team JSON for this plan. Use fixed members, service reads or operator-reviewed build.publish requests, and plain workflow prompts without double braces.");
+        if (scope === "local" && result.local_team_terminal !== true)
+          throw new Error("Local setup is unavailable for this team. Review the saved team under manual exports.");
+        setTeamReview({ file, ownsSelection, localTerminal: result.local_team_terminal === true,
+          localSetup: scope === "local", localFinder: scope === "local" ? result.local_team_finder : undefined });
+        return;
+      }
+      if (toolsOnly) {
+        const requirements = compiledToolPlan(plan, result);
+        if (!requirements) throw new Error("Forge could not verify the tool plan for this team. Review the member requirements with your guide.");
+        saveToolPlan(requirements);
+        return;
+      }
       setValidation(result);
       if (result?.valid !== true) throw new Error("This plan could not be compiled. Review its validation before downloading.");
       if (result.package_availability?.available === false) throw new Error(result.package_availability.reason);
@@ -1927,6 +2043,33 @@ export function GuidedSetup({
       packagePreparing.current = false;
       setPackageBusy(false);
     }
+  }
+  async function openLocalTeam() {
+    const current = latestState.current;
+    if (!canOpenLocalTeam || terminalLocked || dailyError || !teamReview.ownsSelection() || terminalOwner.current === teamReview ||
+        packagePreparing.current || latestLifecycle.current?.flags?.packageBusy || latestManualNote.current ||
+        current.status !== "ready" || current.proposal != null || !current.blueprint) return;
+    terminalOwner.current = teamReview;
+    setTerminalStatus("sending");
+    let result = "unknown";
+    try {
+      const response = await fetch(`/api/guide/${encodeURIComponent(current.id)}/local-team`, {
+        method: "POST", mode: "same-origin", redirect: "error",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ version: current.version, sha256: teamReview.file.portable_team_sha256,
+          ...(dailyStart && { daily: dailyStart }) }),
+        signal: AbortSignal.timeout(30000),
+      });
+      if (response.status === 409) result = "conflict";
+      else if (response.status === 403 || response.status === 404) result = "unavailable";
+      else if (response.status === 202 && (await response.json())?.status === "sent_to_terminal") result = "sent";
+    } catch {
+      // Delivery may have succeeded even if the reply was lost. Never retry automatically.
+    }
+    if (terminalOwner.current !== teamReview || !setupsMounted.current) return;
+    const currentReview = teamReview.ownsSelection();
+    if (!currentReview || result !== "sent") terminalOwner.current = null;
+    setTerminalStatus(currentReview ? result : null);
   }
   function downloadHandoff() {
     const current = latestState.current, flags = latestLifecycle.current?.flags;
@@ -2171,7 +2314,51 @@ export function GuidedSetup({
     runtime?.available ?? state.capabilities?.available ?? config?.architect?.available;
   const completed = [...new Set(state.completed_stages || [])];
   const blocked = busy || applyUnconfirmed || sendUnconfirmed || packageBusy || loadingSetup || !!manualNote;
+  const toolsPlan = nativeTeamPackagePlan(state);
+  const hasRequirements = Object.keys(toolsPlan?.requirements || {}).length > 0;
+  const reviewableTeam = canReviewPortableTeam(toolsPlan);
   const hasSavedToolsGuide = typeof state.id === "string" && state.id.trim().length > 0;
+  const acceptedTeam = ready && hasSavedToolsGuide && Number.isSafeInteger(state.version) && state.version > 0 &&
+    state.proposal == null && !!state.blueprint;
+  const canOpenLocalTeam = acceptedTeam && !blocked && teamReview?.localTerminal === true && teamReview.ownsSelection();
+  const terminalLocked = terminalStatus === "sending" || terminalStatus === "sent";
+  const dailyError = dailyStartError(dailyStart, toolsPlan?.flows);
+  const setupColony = acceptedTeam && toolsPlan && config?.local_team_terminal === true
+    ? () => inspectPackage(false, "local", state) : null;
+  const reviewedTeam = reviewableTeam && teamReview?.ownsSelection() && (
+    <PortableTeamReview plan={toolsPlan} validation={teamReview.file} localSetup={teamReview.localSetup}
+      localFinder={teamReview.localFinder}>
+      {canOpenLocalTeam && toolsPlan.flows?.length > 0 &&
+        <LocalTeamDaily flows={toolsPlan.flows} daily={dailyStart} onChange={setDailyStart}
+          error={dailyError} locked={terminalLocked} />}
+      <div className="portable-export-actions">
+        {!teamReview.localSetup && <button type="button" className="setup-action primary" disabled={blocked} onClick={() => {
+          if (!blocked && !packagePreparing.current && teamReview.ownsSelection())
+            savePortableTeam(toolsPlan, teamReview.file);
+        }}>Save team JSON <Icon name="download" size={16} /></button>}
+        {canOpenLocalTeam && <button type="button" className={teamReview.localSetup ? "setup-action primary" : "setup-action"} onClick={openLocalTeam}
+          disabled={terminalLocked || !!dailyError}>Open on this computer</button>}
+      </div>
+      {canOpenLocalTeam && <p role="status">{localTeamMessages[terminalStatus ?? "ready"]}</p>}
+    </PortableTeamReview>
+  );
+  const toolPlanExport = toolsPlan && (hasRequirements || reviewableTeam) && !manualNote && (
+    <div className="setup-review-card">
+      <strong>{hasRequirements ? "Tools for" : "Read-only team for"} {toolsPlan.project.name}</strong>
+      {hasRequirements && <p>Save the {state.proposal ? "proposed" : "current"} requirements so Connect can find tools for each member.
+        The plan separates startup needs from later requests. Saving it grants no access and leaves service checks unchanged.</p>}
+      {reviewableTeam && <p>Review the {state.proposal ? "proposed" : "current"} team and its workflows for a compatible host. This file leaves out custom application code.</p>}
+      <div className="portable-export-actions">
+        {hasRequirements && <button type="button" className="setup-action" disabled={blocked}
+          onClick={() => inspectPackage(false, "requirements", state)}>
+          Save tool plan <Icon name="download" size={16} />
+        </button>}
+        {reviewableTeam && <button type="button" className="setup-action" disabled={blocked || (canOpenLocalTeam && terminalStatus === "sending")}
+          onClick={() => inspectPackage(false, "portable", state)}>Review team JSON</button>}
+      </div>
+      {!teamReview?.localSetup && reviewedTeam}
+    </div>
+  );
   const savedToolsOpen = hasSavedToolsGuide && savedToolsGuide === state.id;
   const consoleUrl = runtime?.browser_console_url ?? null;
   const messages = state.messages || [];
@@ -2207,6 +2394,15 @@ export function GuidedSetup({
   const primaryProgress = progress && !designConversationActive &&
     (hasLifecycle || applicationBuildRequired || progress.kind === "package-pending" ||
       buildObservation !== "known" || deploymentObservation !== "known" || remoteObservation !== "known") ? progress : null;
+  const showTools = primaryProgress?.kind === "package-pending" && toolPlanExport && plan &&
+    (ready || state.status === "handoff") ? () => {
+      const section = manualExports.current;
+      if (blocked || !section?.isConnected) return;
+      section.open = true;
+      const target = section.querySelector(".portable-export-actions button") || section.querySelector("summary");
+      target?.focus({ preventScroll: true });
+      target?.scrollIntoView({ block: "center" });
+    } : null;
   const guideResume = setupGuideResume(state, latestLifecycle.current.receipts,
     { ...latestLifecycle.current.flags, setupLoading: loadingSetup });
   const resumeGuide = (resume) => {
@@ -2502,10 +2698,24 @@ export function GuidedSetup({
               </a>
             )}
           </div>
+          {!primaryProgress && !hasLifecycle && !applicationBuildRequired && setupColony && !manualNote &&
+            !timeline.authenticationRequired && !busy && !loadingSetup && !error && !appError && !savedGuideFailure(state) &&
+            <section className="setup-current-status" aria-label="Local colony setup">
+              <div className="setup-current-status-copy">
+                <h2>Run your team on this computer</h2>
+                <p>Check the members and workflows here. Approve startup in the Forge terminal.</p>
+              </div>
+              <button type="button" disabled={blocked || !active} onClick={setupColony}>
+                Set up this colony <Icon name="arrow" size={14} />
+              </button>
+            </section>}
+          {teamReview?.localSetup && reviewedTeam && canOpenLocalTeam && !timeline.authenticationRequired &&
+            <LocalColonyReview title={toolsPlan.project.name} sending={terminalStatus === "sending"}
+              onDismiss={() => setTeamReview(null)}>{reviewedTeam}</LocalColonyReview>}
           {timeline.authenticationRequired && !deploymentsOpen && <SignInRecovery key={state.id}
             className="setup-sign-in-anchor" onCheck={timeline.checkSignIn} />}
           {!journeyChat && !timeline.authenticationRequired && !busy && !error && !appError && !savedGuideFailure(state) &&
-            <SetupCurrentStatusAnchor progress={primaryProgress} statusText={statusText}
+            <SetupCurrentStatusAnchor progress={primaryProgress} statusText={statusText} onShowTools={showTools} onSetupColony={showTools && setupColony}
               disabled={blocked || loadingSetup || !active} onNavigate={navigateCurrentStatusAction} Icon={Icon}
               resume={guideResume} onResume={resumeGuide} />}
           {journeyChat && !timeline.authenticationRequired && <section className="setup-journey-now" aria-label="Current step">
@@ -2517,7 +2727,7 @@ export function GuidedSetup({
                 <div className="setup-journey-summary"><strong>{loadingSetup ? "Opening saved conversation"
                   : busyAction === "apply" ? "Saving your plan" : statusText}</strong></div>}
               {!busy && !loadingSetup && !error && !appError && !savedGuideFailure(state) && primaryProgress &&
-                <SetupCurrentStatusAnchor progress={primaryProgress} statusText={statusText}
+                <SetupCurrentStatusAnchor progress={primaryProgress} statusText={statusText} onShowTools={showTools} onSetupColony={showTools && setupColony}
                   disabled={blocked || loadingSetup || !active} onNavigate={navigateCurrentStatusAction} Icon={Icon}
                   resume={guideResume} onResume={resumeGuide} />}
               {!busy && !loadingSetup && (!primaryProgress || error || appError || savedGuideFailure(state)) && (
@@ -2776,7 +2986,7 @@ export function GuidedSetup({
               <p className="setup-custom-application-intro"><strong>Custom application</strong>
                 <span>{agentTeamAvailable ? "Use the builder when your requested outcomes need custom screens or application code. The agent team package does not implement remaining application work."
                   : "Build application turns your proposal into an application and installs your agents with it."}</span></p>
-              <ImplementationPanel state={state} plan={plan} designBusy={busy || applyUnconfirmed || sendUnconfirmed || state.operation?.status === "running"}
+              <ImplementationPanel toolPlanExport={toolPlanExport} state={state} plan={plan} designBusy={busy || applyUnconfirmed || sendUnconfirmed || state.operation?.status === "running"}
                 selectionScope={lifecycleSelection.current} pendingManual={!!manualNote} Icon={Icon} admittedReceipt={implementationAdmission}
                 navigation={implementationNavigation} onNavigate={navigateProgressAction} onRevise={revisePackagePlan}
                 onReceipt={acceptImplementationReceipt} onDownloaded={acceptApplicationDownloaded} />
@@ -2797,8 +3007,8 @@ export function GuidedSetup({
               </div>
               </details>
             </details>}
-            {(ready || state.status === "handoff") && !busy && plan && <ManualSetupExports
-              plan={plan} showPackage={ready && checkedApplication} checkedApplication={checkedApplication}
+            {(ready || state.status === "handoff") && !busy && plan && <ManualSetupExports targetRef={manualExports}
+              toolPlanExport={toolPlanExport} plan={plan} showPackage={ready && checkedApplication} checkedApplication={checkedApplication}
               packageBusy={packageBusy} blocked={blocked} briefBlocked={blocked || loadingSetup} downloaded={downloaded} saving={saving}
               onPackage={inspectPackage} onBrief={downloadHandoff} onSave={onSave} onAdjust={openDetails} Icon={Icon} />}
             {completed.length > 0 && !busy && (

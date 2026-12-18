@@ -428,7 +428,7 @@ mod tests {
         let response = registry
             .remember(vec![first.clone(), first.clone()])
             .unwrap();
-        assert_eq!(response, [first.clone()]);
+        assert_eq!(response.as_slice(), std::slice::from_ref(&first));
         registry
             .remember(vec![second.clone(), first.clone()])
             .unwrap();

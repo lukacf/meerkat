@@ -92,6 +92,7 @@ def test_one_build_pins_all_three_executables_outside_cargo(tmp_path, monkeypatc
         "meerkat-connect/colony-host", "meerkat-connect/agent-cli"}
     assert {command[i + 1] for i, arg in enumerate(command) if arg == "--bin"} == {
         "rpc_gateway", "meerkat-colony", "meerkat-connect"}
+    assert guide.foreground_terminal is True
     assert guide.core_source == guide.meta_source == "a"*40
     for name, pin in (("rpc_gateway", guide.gateway), ("meerkat-colony", host), ("meerkat-connect", connect)):
         assert pin.path.parent == tmp_path / "forge/colony-tools"

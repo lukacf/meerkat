@@ -51,6 +51,9 @@ class SelectedGuideRuntime:
     core_version: str
     meta_source: str
     core_source: str
+    # Only the foreground launcher owns terminal shutdown. Never export
+    # this setting to workers whose descendants must stay in their group.
+    foreground_terminal: bool = field(default=False, kw_only=True)
     _model_route: dict | None = field(default=None, repr=False)
     _model_custody: object = field(default=None, repr=False, compare=False)
     _route_bytes: bytes | None = field(default=None, init=False, repr=False)

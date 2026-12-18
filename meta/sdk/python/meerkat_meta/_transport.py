@@ -484,6 +484,10 @@ class PersistentTransport:
       default). A production fleet lost a week of panic-hook lines to the old
       silent default; opt out only when the host genuinely cannot carry the
       child's stderr.
+
+    On POSIX a foreground host can set ``start_new_session=True`` to
+    receive terminal interrupts itself and stop its child over stdio.
+    Keep the default for supervisors that signal a whole process group.
     """
 
     def __init__(
@@ -494,6 +498,7 @@ class PersistentTransport:
         timeout: float = 60.0,
         inherited_fds: tuple[int, ...] = (),
         extra_args: tuple[str, ...] = (),
+        start_new_session: bool = False,
     ):
         if any(isinstance(fd, bool) or not isinstance(fd, int) or fd < 3 for fd in inherited_fds):
             raise ValueError("inherited_fds must contain open non-stdio descriptors")
@@ -505,6 +510,9 @@ class PersistentTransport:
             raise ValueError("extra_args must be strings without NUL")
         # These are process-local startup capabilities, never serialized in RPC.
         # Their creator retains ownership and closes parent copies after start.
+        if type(start_new_session) is not bool or (start_new_session and os.name != "posix"):
+            raise ValueError("start_new_session must be a bool and requires POSIX when enabled")
+        self._start_new_session = start_new_session
         self._inherited_fds = tuple(inherited_fds)
         self._extra_args = tuple(extra_args)
         self.gateway_bin = gateway_bin
@@ -694,6 +702,7 @@ class PersistentTransport:
                 env=self._env,
                 close_fds=True,
                 pass_fds=self._inherited_fds,
+                start_new_session=self._start_new_session,
             )
         except BaseException:
             # No gateway process was started: there is none to describe.

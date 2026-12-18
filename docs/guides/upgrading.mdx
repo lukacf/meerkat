@@ -57,11 +57,11 @@ Meerkat is pre-1.0, and patch releases can carry declared breaking changes.
 
 ## Upgrading to 0.9.27
 
-**Stop all writers and back up the complete store and configuration together.**
+**Stop all writers and back up the store, files and configuration together.**
 For SQLite, take a consistent backup of the entire database. Meta reads v1
 and v2 approval snapshots but writes v3 on the first successful change.
 Older gateways cannot use v3. To roll back, stop writers, reconcile effects
-since the backup and restore the matching store and configuration before
+since the backup and restore the matching store, files and configuration before
 starting the older version.
 
 - **Before resuming announcement dispatch**, upgrade every announcement
@@ -88,9 +88,11 @@ starting the older version.
   `UnwindSafe` or `RefUnwindSafe`. If you use `catch_unwind`, keep the
   route and references to it outside the closure.
 
-If you embed Meta in Rust, check the [0.9.27 migration notes](https://github.com/lukacf/meerkat/blob/meta-v0.9.27/meta/CHANGELOG.md#L45-L86)
+If you embed Meta in Rust, check the [0.9.27 migration notes](https://github.com/lukacf/meerkat/blob/meta-v0.9.27/meta/CHANGELOG.md#L45-L88)
 for delivery settlement, atomic approval writes, conditional Console and
-announcement store updates, and new image admission errors. Treat
+announcement store updates, and new image admission errors. Include a fallback
+arm when matching `AfterCommit`. Leave the batch unsubmitted for unknown actions.
+Treat
 `SourceIngestionState::apply` and `ReplaySubscriptionState::apply` as previews
 only. Check the event store’s replay or backfill result for ingestion and the
 subscription’s snapshot, gap and live events for replay.

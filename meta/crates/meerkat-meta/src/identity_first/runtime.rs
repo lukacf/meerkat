@@ -7288,12 +7288,13 @@ impl IdentityRuntime {
         // recall does; telemetry never fails the read.
         if let Err(err) = provider
             .mark_usage(
+                realm,
                 std::slice::from_ref(&whole.record.id),
                 UsageEvent::ExplicitRecall,
             )
             .await
         {
-            tracing::debug!(error = %err, "agent memory explicit-recall usage marking skipped");
+            tracing::debug!(error = %err, "agent memory explicit-recall usage marking incomplete");
         }
         let record = whole.record;
         Ok(Some(AgentMemoryRecord {
@@ -7392,6 +7393,7 @@ impl IdentityRuntime {
             .ok_or_else(|| {
                 AgentMemoryError::InvalidConfig("agent memory is not configured".to_string())
             })?;
+        let realm = request.realm.clone();
         let records = provider.recall(request).await?;
         // §9.2: explicit recall reads mark usage mechanically. Telemetry
         // never fails the read — providers without usage support
@@ -7401,8 +7403,11 @@ impl IdentityRuntime {
                 .iter()
                 .map(|record| record.memory_id.clone())
                 .collect();
-            if let Err(err) = provider.mark_usage(&ids, UsageEvent::ExplicitRecall).await {
-                tracing::debug!(error = %err, "agent memory explicit-recall usage marking skipped");
+            if let Err(err) = provider
+                .mark_usage(&realm, &ids, UsageEvent::ExplicitRecall)
+                .await
+            {
+                tracing::debug!(error = %err, "agent memory explicit-recall usage marking incomplete");
             }
         }
         Ok(records)

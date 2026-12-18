@@ -146,7 +146,7 @@ impl FakeJudgmentStore {
             working_set_rank: None,
             created_at_ms: 1,
             updated_at_ms: 1,
-            usage: UsageStats::default(),
+            usage: UsageStats::default().into(),
             ever_quarantined: false,
         });
         fake
@@ -1023,7 +1023,7 @@ fn fake_fact(id: String, identity: &str, updated_at_ms: u64, body: String) -> Me
         working_set_rank: None,
         created_at_ms: updated_at_ms,
         updated_at_ms,
-        usage: UsageStats::default(),
+        usage: UsageStats::default().into(),
         ever_quarantined: false,
     }
 }

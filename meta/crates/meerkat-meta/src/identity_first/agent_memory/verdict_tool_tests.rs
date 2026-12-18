@@ -703,7 +703,12 @@ async fn reading_the_open_verdicts_marks_no_recall() -> Result<(), Box<dyn Error
 
     assert_eq!(ids_of(&read_through(&gardener, None).await?), beds);
     assert_eq!(
-        stored(&store, &beds[0]).await?.usage.explicit_recall_count,
+        stored(&store, &beds[0])
+            .await?
+            .usage
+            .counts()
+            .ok_or("missing counters")?
+            .explicit_recall_count,
         0
     );
 
@@ -714,7 +719,12 @@ async fn reading_the_open_verdicts_marks_no_recall() -> Result<(), Box<dyn Error
     .await?;
     assert!(!is_error);
     assert_eq!(
-        stored(&store, &beds[0]).await?.usage.explicit_recall_count,
+        stored(&store, &beds[0])
+            .await?
+            .usage
+            .counts()
+            .ok_or("missing counters")?
+            .explicit_recall_count,
         1
     );
     Ok(())

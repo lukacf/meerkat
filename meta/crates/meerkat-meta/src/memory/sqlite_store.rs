@@ -43,8 +43,8 @@ use super::capabilities::{GatedPromotionCommit, GatedPromotionEnd, PROPOSAL_ID_P
 use super::records::{
     InjectionLogEntry, InjectionSurface, ManifestTier, MemoryAuthor, MemoryId, MemoryKind,
     MemoryProvenance, MemoryRecordEdit, MemoryScope, NewMemoryRecord, ProposalId, RecordMeta,
-    RecordStatus, TrustTier, UsageEvent, UsageStats, WholeMemoryRecord, age_days, content_hash,
-    validate_record_fields,
+    RecordStatus, RecordUsage, TrustTier, UsageEvent, UsageStats, UsageUnavailable,
+    WholeMemoryRecord, age_days, content_hash, validate_record_fields,
 };
 use super::review::{
     QuarantineDecision, QuarantineReviewError, QuarantineReviewOutcome, QuarantineReviewRefusal,
@@ -2887,85 +2887,40 @@ impl SqliteAgentMemoryStore {
 
     fn mark_usage_blocking(
         &self,
+        realm: &str,
         ids: &[MemoryId],
         event: UsageEvent,
     ) -> Result<(), AgentMemoryError> {
+        if ids.is_empty() {
+            return Ok(());
+        }
         if self.serves_a_candidate() {
-            // No mark is written on a candidate launch, and the caller's
-            // read is not failed for it: each mark the store of a launch
-            // that speaks would have written is counted for its realm.
-            for realm in self.known_realms()? {
-                let marks = self.with_realm_conn(&realm, |conn| {
-                    let mut marks = 0_u64;
-                    for id in ids {
-                        let held: Option<i64> = conn
-                            .query_row(
-                                "SELECT 1 FROM records WHERE memory_id = ?1",
-                                params![id],
-                                |row| row.get(0),
-                            )
-                            .optional()
-                            .map_err(sql_err)?;
-                        if held.is_some() {
-                            marks = marks.saturating_add(1);
-                        }
+            // Count the would-be marks on this launch without writing them.
+            let marks = self.with_realm_conn(realm, |conn| {
+                let mut read = conn
+                    .prepare_cached("SELECT 1 FROM records WHERE memory_id = ?1")
+                    .map_err(sql_err)?;
+                let mut marks = 0_u64;
+                for id in ids {
+                    if read.exists(params![id]).map_err(sql_err)? {
+                        marks = marks.saturating_add(1);
                     }
-                    Ok(marks)
-                })?;
-                self.leave_to_the_authoritative_launch(
-                    &realm,
-                    LeftByACandidateLaunch {
-                        usage_marks: marks,
-                        ..LeftByACandidateLaunch::default()
-                    },
-                );
-            }
+                }
+                Ok(marks)
+            })?;
+            self.leave_to_the_authoritative_launch(
+                realm,
+                LeftByACandidateLaunch {
+                    usage_marks: marks,
+                    ..LeftByACandidateLaunch::default()
+                },
+            );
             return Ok(());
         }
         let now = now_ms();
-        for realm in self.known_realms()? {
-            self.with_realm_conn(&realm, |conn| {
-                for id in ids {
-                    let usage_json: Option<String> = conn
-                        .query_row(
-                            "SELECT usage_stats FROM records WHERE memory_id = ?1",
-                            params![id],
-                            |row| row.get(0),
-                        )
-                        .optional()
-                        .map_err(sql_err)?;
-                    let Some(usage_json) = usage_json else {
-                        continue;
-                    };
-                    let mut usage: UsageStats =
-                        serde_json::from_str(&usage_json).unwrap_or_default();
-                    match event {
-                        UsageEvent::Injected => {
-                            usage.injected_count += 1;
-                            usage.last_injected_at_ms = Some(now);
-                        }
-                        // Counted apart from ambient injection (§9.2): a
-                        // pull on purpose is a much stronger usefulness
-                        // signal than a push that may have been ignored.
-                        UsageEvent::ExplicitRecall => {
-                            usage.explicit_recall_count += 1;
-                            usage.last_recalled_at_ms = Some(now);
-                        }
-                        UsageEvent::JudgedUseful => {
-                            usage.judged_useful_count += 1;
-                            usage.last_useful_at_ms = Some(now);
-                        }
-                    }
-                    conn.execute(
-                        "UPDATE records SET usage_stats = ?1 WHERE memory_id = ?2",
-                        params![json_string(&usage)?, id],
-                    )
-                    .map_err(sql_err)?;
-                }
-                Ok(())
-            })?;
-        }
-        Ok(())
+        self.with_realm_conn(realm, |conn| {
+            mark_usage_in_realm(conn, ids.iter().map(String::as_str), event, now, None).map(|_| ())
+        })
     }
 
     fn log_injections_blocking(
@@ -3638,12 +3593,14 @@ impl AgentMemoryProvider for SqliteAgentMemoryStore {
 
     async fn mark_usage(
         &self,
+        realm: &str,
         ids: &[MemoryId],
         event: UsageEvent,
     ) -> Result<(), AgentMemoryError> {
         let store = self.clone();
         let ids = ids.to_vec();
-        run_blocking(move || store.mark_usage_blocking(&ids, event)).await
+        let realm = realm.to_owned();
+        run_blocking(move || store.mark_usage_blocking(&realm, &ids, event)).await
     }
 
     async fn log_injections(
@@ -3933,13 +3890,13 @@ impl StewardStore for SqliteAgentMemoryStore {
         let id = id.to_owned();
         run_blocking(move || {
             store.with_realm_conn(scope.realm(), |conn| {
-                let changed = conn.execute(
-                    "UPDATE records SET usage_stats = json_set(usage_stats, \
-                     '$.judged_useful_count', COALESCE(json_extract(usage_stats, '$.judged_useful_count'), 0) + 1, \
-                     '$.last_useful_at_ms', ?4) WHERE memory_id = ?1 AND scope_kind = ?2 \
-                     AND scope_key = ?3 AND status_kind != 'tombstoned'",
-                    params![id, scope.kind_str(), scope.key(), now_ms()],
-                ).map_err(sql_err)?;
+                let changed = mark_usage_in_realm(
+                    conn,
+                    std::iter::once(id.as_str()),
+                    UsageEvent::JudgedUseful,
+                    now_ms(),
+                    Some(&scope),
+                )?;
                 Ok(changed == 1)
             })
         })
@@ -6453,6 +6410,82 @@ impl StagedBatchView for ConnBatchView<'_> {
     }
 }
 
+/// A malformed ledger is a fault of the counters, never a new zero
+/// measurement. Use this same decoder for reports and for every writer.
+fn read_usage(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<RecordUsage> {
+    let raw = row.get_ref(column)?;
+    // JSON structs also accept positional arrays by default. The stored
+    // ledger must be an object: even [] must not decode to all defaults.
+    Ok(
+        match raw
+            .as_str()
+            .ok()
+            .filter(|text| text.trim_start().starts_with('{'))
+            .and_then(|text| serde_json::from_str(text).ok())
+        {
+            Some(stats) => RecordUsage::Counts(stats),
+            None => RecordUsage::Unavailable {
+                status: UsageUnavailable::Unreadable,
+            },
+        },
+    )
+}
+
+/// The connection cache is local to one store. An immediate transaction
+/// also serializes marks from other store instances and the steward.
+/// Prepare the two indexed statements once and commit the batch once.
+/// A bad counter leaves that cell as found. Independent marks still commit.
+fn mark_usage_in_realm<'a>(
+    conn: &mut Connection,
+    ids: impl Iterator<Item = &'a str>,
+    event: UsageEvent,
+    at_ms: u64,
+    scope: Option<&MemoryScope>,
+) -> Result<usize, AgentMemoryError> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(sql_err)?;
+    let mut changed = 0;
+    let mut fault = None;
+    {
+        let mut read = tx.prepare_cached(
+            "SELECT usage_stats FROM records WHERE memory_id = ?1 \
+             AND (?2 IS NULL OR (scope_kind = ?2 AND scope_key = ?3 AND status_kind != 'tombstoned'))"
+        ).map_err(sql_err)?;
+        let mut write = tx
+            .prepare_cached("UPDATE records SET usage_stats = ?1 WHERE memory_id = ?2")
+            .map_err(sql_err)?;
+        let kind = scope.map(MemoryScope::kind_str);
+        let key = scope.map(MemoryScope::key);
+        for id in ids {
+            let Some(usage) = read
+                .query_row(params![id, kind, key], |row| read_usage(row, 0))
+                .optional()
+                .map_err(sql_err)?
+            else {
+                continue;
+            };
+            let RecordUsage::Counts(stats) = usage else {
+                fault.get_or_insert_with(|| {
+                    AgentMemoryError::Parse("unreadable memory usage counters".into())
+                });
+                continue;
+            };
+            let Some(updated) = stats.marked(event, at_ms) else {
+                fault.get_or_insert_with(|| {
+                    AgentMemoryError::InvalidRecord("memory usage counter overflow".into())
+                });
+                continue;
+            };
+            changed += write
+                .execute(params![json_string(&updated)?, id])
+                .map_err(sql_err)?;
+        }
+    }
+    tx.commit().map_err(sql_err)?;
+    fault.map_or(Ok(changed), Err)
+}
+
 // ---- row mapping ----
 
 struct MemoryRecordRow {
@@ -6473,7 +6506,7 @@ struct MemoryRecordRow {
     working_set_rank: Option<i64>,
     created_at_ms: i64,
     updated_at_ms: i64,
-    usage_stats: String,
+    usage_stats: RecordUsage,
     ever_quarantined: bool,
 }
 
@@ -6496,7 +6529,7 @@ fn row_to_record_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRecordRo
         working_set_rank: row.get(14)?,
         created_at_ms: row.get(17)?,
         updated_at_ms: row.get(18)?,
-        usage_stats: row.get(19)?,
+        usage_stats: read_usage(row, 19)?,
         ever_quarantined: row.get(21)?,
     })
 }
@@ -6526,7 +6559,7 @@ impl MemoryRecordRow {
             working_set_rank: self.working_set_rank.map(|rank| rank as u32),
             created_at_ms: self.created_at_ms as u64,
             updated_at_ms: self.updated_at_ms as u64,
-            usage: serde_json::from_str(&self.usage_stats).unwrap_or_default(),
+            usage: self.usage_stats,
             ever_quarantined: self.ever_quarantined,
         })
     }
@@ -9103,6 +9136,205 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn concurrent_usage_marks_count_once_each_for_the_read_revision()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let first = SqliteAgentMemoryStore::open(dir.path())?;
+        let second = SqliteAgentMemoryStore::open(dir.path())?;
+        let id = first
+            .remember("team", &identity()?, new_memory("Fact", "Body"))
+            .await?
+            .memory_id;
+        let scope = identity_scope("team")?;
+        // Warm both caches. They deliberately have separate connections.
+        assert!(!Arc::ptr_eq(
+            &first.realm_connection("team")?,
+            &second.realm_connection("team")?
+        ));
+        let ids = std::slice::from_ref(&id);
+        let (injections, judgments) = tokio::join!(
+            async {
+                for _ in 0..64 {
+                    first.mark_usage("team", ids, UsageEvent::Injected).await?;
+                }
+                Ok::<_, AgentMemoryError>(())
+            },
+            async {
+                for _ in 0..64 {
+                    assert!(second.mark_judged_useful_in_scope(&scope, &id).await?);
+                }
+                Ok::<_, AgentMemoryError>(())
+            }
+        );
+        injections?;
+        judgments?;
+        drop(first);
+        drop(second);
+        let reopened = SqliteAgentMemoryStore::open(dir.path())?;
+        let rows = reopened.records_by_ids("team", ids).await?;
+        let usage = rows[0].usage.counts().ok_or("counters unavailable")?;
+        assert_eq!((usage.injected_count, usage.judged_useful_count), (64, 64));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn usage_marks_visit_only_the_realm_read_and_keep_the_latest_time()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let id = store
+            .remember("team", &identity()?, new_memory("Fact", "Body"))
+            .await?
+            .memory_id;
+        let other = store
+            .remember("second", &identity()?, new_memory("Another", "Second"))
+            .await?;
+        // The same revision id can occur in two realm files.
+        store.with_realm_conn("second", |conn| {
+            assert_eq!(
+                conn.execute(
+                    "UPDATE records SET memory_id = ?1 WHERE memory_id = ?2",
+                    params![id, other.memory_id],
+                )
+                .map_err(sql_err)?,
+                1
+            );
+            Ok(())
+        })?;
+        let ids = std::slice::from_ref(&id);
+        store
+            .mark_usage("team", ids, UsageEvent::ExplicitRecall)
+            .await?;
+        store.with_realm_conn("team", |conn| {
+            for at in [17, 15] {
+                mark_usage_in_realm(
+                    conn,
+                    std::iter::once(id.as_str()),
+                    UsageEvent::Injected,
+                    at,
+                    None,
+                )?;
+            }
+            Ok(())
+        })?;
+        let team = store.records_by_ids("team", ids).await?;
+        let usage = team[0].usage.counts().ok_or("counters unavailable")?;
+        assert_eq!(usage.explicit_recall_count, 1);
+        assert_eq!(
+            (usage.injected_count, usage.last_injected_at_ms),
+            (2, Some(17))
+        );
+        let other = store.records_by_ids("second", ids).await?;
+        assert_eq!(other[0].usage, RecordUsage::Counts(UsageStats::default()));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_bad_usage_cell_survives_both_writers_and_does_not_hide_other_marks()
+    -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let who = identity()?;
+        let scope = identity_scope("team")?;
+        let bad = store
+            .remember("team", &who, new_memory("First", "One"))
+            .await?
+            .memory_id;
+        let good = store
+            .remember("team", &who, new_memory("Second", "Two"))
+            .await?
+            .memory_id;
+        let ids = [bad.clone(), good];
+        let unreadable = [
+            "broken",
+            "[]",
+            "null",
+            r#"{"extra":1}"#,
+            r#"{"injected_count":-1}"#,
+        ];
+        for (index, raw) in unreadable.iter().enumerate() {
+            store.with_realm_conn("team", |conn| {
+                conn.execute(
+                    "UPDATE records SET usage_stats = ?1 WHERE memory_id = ?2",
+                    params![raw, bad],
+                )
+                .map_err(sql_err)?;
+                Ok(())
+            })?;
+            assert!(matches!(
+                store.mark_usage("team", &ids, UsageEvent::Injected).await,
+                Err(AgentMemoryError::Parse(_))
+            ));
+            assert!(matches!(
+                store.mark_judged_useful_in_scope(&scope, &bad).await,
+                Err(AgentMemoryError::Parse(_))
+            ));
+            let stored: String = store.with_realm_conn("team", |conn| {
+                conn.query_row(
+                    "SELECT usage_stats FROM records WHERE memory_id = ?1",
+                    params![bad],
+                    |row| row.get(0),
+                )
+                .map_err(sql_err)
+            })?;
+            assert_eq!(&stored, raw);
+            let rows = store.records_by_ids("team", &ids).await?;
+            assert_eq!(rows[0].body, "One");
+            assert_eq!(
+                rows[0].usage,
+                RecordUsage::Unavailable {
+                    status: UsageUnavailable::Unreadable
+                }
+            );
+            let projection = serde_json::to_value(&rows[0])?;
+            assert_eq!(
+                projection["usage"],
+                serde_json::json!({"status":"unreadable"})
+            );
+            assert_eq!(
+                rows[1].usage.counts().ok_or("good ledger")?.injected_count,
+                u64::try_from(index)? + 1
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn legacy_usage_objects_accrue_but_full_counters_never_wrap() -> Result<(), Box<dyn Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteAgentMemoryStore::open(dir.path())?;
+        let id = store
+            .remember("team", &identity()?, new_memory("Fact", "Body"))
+            .await?
+            .memory_id;
+        store.with_realm_conn("team", |conn| {
+            conn.execute(
+                "UPDATE records SET usage_stats = ?1 WHERE memory_id = ?2",
+                params![r#"{"injected_count":18446744073709551615}"#, id],
+            )
+            .map_err(sql_err)?;
+            Ok(())
+        })?;
+        let ids = std::slice::from_ref(&id);
+        assert!(matches!(
+            store.mark_usage("team", ids, UsageEvent::Injected).await,
+            Err(AgentMemoryError::InvalidRecord(_))
+        ));
+        store
+            .mark_usage("team", ids, UsageEvent::ExplicitRecall)
+            .await?;
+        let rows = store.records_by_ids("team", ids).await?;
+        let usage = rows[0].usage.counts().ok_or("usage")?;
+        assert_eq!(
+            (usage.injected_count, usage.explicit_recall_count),
+            (u64::MAX, 1)
+        );
+        assert_eq!(usage.last_injected_at_ms, None);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn mark_usage_updates_counters() -> Result<(), Box<dyn Error>> {
         let dir = tempfile::tempdir()?;
         let store = SqliteAgentMemoryStore::open(dir.path())?;
@@ -9112,16 +9344,32 @@ mod tests {
             .await?;
 
         store
-            .mark_usage(&[record.memory_id.clone()], UsageEvent::Injected)
+            .mark_usage(
+                "team",
+                std::slice::from_ref(&record.memory_id),
+                UsageEvent::Injected,
+            )
             .await?;
         store
-            .mark_usage(&[record.memory_id.clone()], UsageEvent::ExplicitRecall)
+            .mark_usage(
+                "team",
+                std::slice::from_ref(&record.memory_id),
+                UsageEvent::ExplicitRecall,
+            )
             .await?;
         store
-            .mark_usage(&[record.memory_id.clone()], UsageEvent::ExplicitRecall)
+            .mark_usage(
+                "team",
+                std::slice::from_ref(&record.memory_id),
+                UsageEvent::ExplicitRecall,
+            )
             .await?;
         store
-            .mark_usage(&[record.memory_id.clone()], UsageEvent::JudgedUseful)
+            .mark_usage(
+                "team",
+                std::slice::from_ref(&record.memory_id),
+                UsageEvent::JudgedUseful,
+            )
             .await?;
 
         let conn = store.realm_connection("team")?;

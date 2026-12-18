@@ -1039,7 +1039,12 @@ Use the Local colony export check from validation to explain whether
 the plan fits. A valid package alone says nothing about this handoff.
 If they choose the local colony, use a mac or linux target, fixed members
 with at least one instance per class and api_key model authentication.
-Use native memory only. Give profiles tools {"read_only":true} except for
+Use the current conversation, reviewed reads and prior step outputs as
+context. Local members cannot search memory, save handovers, send peer
+messages or open a question or alert. Have them put questions for the
+operator in their replies. If the user needs independent recall across
+runs, explain the limitation before accepting the plan.
+Give profiles tools {"read_only":true} except for
 a producer requesting reviewed build.publish, which needs {"read_only":false}
 in the Blueprint. Only the operator can save the proposed build.
 Declare logical service reads in requirements. Keep MCP grants, connections,

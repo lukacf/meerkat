@@ -95,7 +95,11 @@ COLONY="$bin/meerkat-colony"
 For teams that assign ongoing work, the [standing team exercise](examples/standing-team/README.md)
 uses the general Forge compiler and Meta's native WorkGraph. Its members
 can assign and close work. The local portable export retains its read-only
-profiles and fixed workflow handoffs.
+profiles and fixed workflow handoffs. Use `depends_on` to pass a result
+to another member. Local members can include questions in their replies.
+They cannot message peers, send alerts, open questions or call native
+memory search and handover tools. Give a recurring job an explicit source
+for any history it needs, such as a reviewed report.
 
 ## Give one agent a missing tool
 

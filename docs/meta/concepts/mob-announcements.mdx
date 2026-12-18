@@ -4,7 +4,7 @@ description: "Announce a development to a mob and deliver it, in bounded batches
 icon: "bullhorn"
 ---
 
-*Mirrored from Meerkat Meta main at [a54a68bfc9d9](https://github.com/lukacf/meerkat/commit/a54a68bfc9d926d7b9c38f4c253898fbdd9d28f1) on 2026-12-17; Meta version 0.9.26 at that commit.*
+*Mirrored from Meerkat Meta main at [416dead4c3ed](https://github.com/lukacf/meerkat/commit/416dead4c3edd6607ecf15b225f58791d8a5034c) on 2026-12-18; Meta version 0.9.27 at that commit.*
 
 Mob announcements carry developments to the members that asked for them. The
 host, or a member through its tools, announces a development to a mob. Every
@@ -99,13 +99,20 @@ within per-member limits.
 - A lost acknowledgment is reconciled from the native status, without a second
   submission. A batch is submitted again only after a signed answer that
   nothing was committed.
-- A delivery stranded on a retired incarnation moves to a successor batch that
-  names its predecessor.
+- The batch, the items it carries and any successor change in one transaction.
+  An admission, refusal or stranding for a committed delivery must name both
+  its delivery ID and its submission digest. Conflicting evidence blocks the
+  batch and its items. It cannot mark them delivered or start a successor.
+- If the committed delivery is stranded on a retired incarnation and a
+  subscription still needs it, a single successor takes over. Its predecessor
+  no longer owns the outstanding items. A withdrawal before the transfer
+  commits can prevent the handoff.
 - What waited past the retention window for a delivery that never started
   expires, and the member's next batch reports it as a gap. A batch whose
   outcome, or whose admission, was never confirmed settles without being
   submitted again, and the next batch reports its announcements as not
-  confirmed.
+  confirmed. Late evidence stays on the original batch. It cannot reopen it,
+  report the gaps twice or move the time from which retention is measured.
 - Reading a batch shows the native status and the admitted input's runtime
   state. Admission is not processing: the input's state says what the
   runtime did with it.

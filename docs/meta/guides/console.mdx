@@ -4,7 +4,7 @@ description: "Embedded Meta console with configurable branding, grouped roster, 
 icon: "desktop"
 ---
 
-*Mirrored from Meerkat Meta main at [a54a68bfc9d9](https://github.com/lukacf/meerkat/commit/a54a68bfc9d926d7b9c38f4c253898fbdd9d28f1) on 2026-12-17; Meta version 0.9.26 at that commit.*
+*Mirrored from Meerkat Meta main at [416dead4c3ed](https://github.com/lukacf/meerkat/commit/416dead4c3edd6607ecf15b225f58791d8a5034c) on 2026-12-18; Meta version 0.9.27 at that commit.*
 
 <Note>
 Folded Q&A history and the chat-only reasoning-notice filter are available starting in Meta 0.9.19. In Meta 0.9.18, neither feature is available.
@@ -2926,7 +2926,11 @@ Identity-first status and inspect payloads use lowercase wire enums for addressa
     dispatched then, once, into the session the send recorded; a retry of a
     send the runtime already admitted only settles it. `meta/console/recover_send`
     (`POST /console/send/recover`) reports a send's status and what the runtime
-    holds for it, for the caller's own sends only.
+    holds for it, for the caller's own sends only. If a stored delivery status
+    is unreadable, Console keeps the message with a warning. Check its
+    runtime and the version that last wrote the log before resending.
+    Automatic recovery checks older messages in the background. It never
+    submits them. See [send recovery](/meta/api/rpc#meta%2Fconsole%2Frecover_send).
 
     `skill_refs` is optional: typed, source-pinned skills selected for this
     turn (`[{"kind": "structured", "source_uuid": "...", "skill_name": "..."}]`,

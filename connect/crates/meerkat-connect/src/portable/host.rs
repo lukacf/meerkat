@@ -219,10 +219,19 @@ pub struct PreparedMetaTeam {
 // profile would invalidate existing deployments and changing launch policy
 // would interfere with restoring the owner's restrictions.
 struct PortableSessionHook {
+    mob_id: meerkat_mob::MobId,
     reads: Option<ReadPlanHook>,
 }
 
-fn restrict_portable_tools(build: &mut SessionBuildOptions) {
+fn restrict_portable_tools(build: &mut SessionBuildOptions, mob_id: &str) {
+    // The session service can also build members of other mobs.
+    if build
+        .mob_member_binding
+        .as_ref()
+        .is_none_or(|binding| binding.mob_id != mob_id)
+    {
+        return;
+    }
     let Some(restriction) = build
         .declared_tool_restriction
         .as_mut()
@@ -270,10 +279,8 @@ impl SessionHook for PortableSessionHook {
         if let Some(reads) = &self.reads {
             reads.before_create(request).await?;
         }
-        if let Some(build) = request.build.as_mut()
-            && build.mob_member_binding.is_some()
-        {
-            restrict_portable_tools(build);
+        if let Some(build) = request.build.as_mut() {
+            restrict_portable_tools(build, self.mob_id.as_str());
         }
         Ok(())
     }
@@ -329,7 +336,10 @@ impl PortableTeam {
         let mut optional_reads = Vec::new();
         let mut unconfigured_reads = Vec::new();
         let mut hosted_suggestions = HostedSuggestions::default();
-        let mut hook = PortableSessionHook { reads: None };
+        let mut hook = PortableSessionHook {
+            mob_id: self.definition.id.clone(),
+            reads: None,
+        };
         let has_reads = self.plan.members().next().is_some();
         if has_reads
             || reads
@@ -566,11 +576,23 @@ mod tests {
                 deferred_mcp_servers: Default::default(),
             };
             restriction.deny.insert("other_tool");
+            let launch =
+                meerkat_core::ops::ToolAccessPolicy::AllowList(["peers"].into_iter().collect());
             let mut build = SessionBuildOptions {
+                mob_member_binding: Some(meerkat_core::MobMemberBinding {
+                    mob_id: "team".into(),
+                    member: "tester".into(),
+                    role: "review".into(),
+                }),
+                tool_access_policy: Some(launch.clone()),
                 override_memory: memory,
                 declared_tool_restriction: Some(restriction),
                 ..Default::default()
             };
+            let previous = build.declared_tool_restriction.clone();
+            restrict_portable_tools(&mut build, "other");
+            assert_eq!(build.declared_tool_restriction, previous);
+
             let mut with_adapter = build.clone();
             let mut server = meerkat_core::mcp_config::McpServerConfig::stdio(
                 "example",
@@ -580,13 +602,13 @@ mod tests {
             );
             server.tool_names.insert("lookup".into(), "ask_user".into());
             with_adapter.mcp_servers.push(server);
-            restrict_portable_tools(&mut with_adapter);
+            restrict_portable_tools(&mut with_adapter, "team");
             let supplied = with_adapter.declared_tool_restriction.unwrap();
             assert!(!supplied.deny.contains("ask_user"));
             assert!(supplied.deny.contains("alert_user"));
 
-            restrict_portable_tools(&mut build);
-            restrict_portable_tools(&mut build);
+            restrict_portable_tools(&mut build, "team");
+            restrict_portable_tools(&mut build, "team");
             let current = build.declared_tool_restriction.unwrap();
             assert!(current.read_only);
             assert!(current.deny.contains("other_tool"));
@@ -610,7 +632,7 @@ mod tests {
                 memory == ToolCategoryOverride::Enable
             );
             assert_eq!(build.override_memory, memory);
-            assert!(build.tool_access_policy.is_none());
+            assert_eq!(build.tool_access_policy, Some(launch));
         }
     }
 

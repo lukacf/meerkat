@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.9.27] - 2026-12-18
+
 ### Added
 
 - The Console and the Python and TypeScript SDKs can upload, inspect,
@@ -18,6 +20,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   shell permissions remain under host control.
 
 ### Breaking
+
+- **Use 0.9.27 on every participant before attaching files to work
+  orders.** Version 0.9.26 rejects an offer with `terms.files` and cannot
+  read a saved order containing those references. One such order also
+  prevents the older reader from listing a page that contains it.
+  Direct lookups of plain orders remain
+  compatible. Reopen with 0.9.27 or restore a full pre-upgrade backup
+  of the store and configuration and reconcile any later changes.
 
 - **Back up the realm before upgrading.** Stop writers and take a
   consistent backup of the entire SQLite database or hosted store.

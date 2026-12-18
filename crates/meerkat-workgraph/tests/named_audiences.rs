@@ -339,6 +339,10 @@ async fn a_mutation_of_an_item_the_caller_is_not_given_is_the_answer_of_an_absen
                 json!({ "id": id, "expected_revision": 1 }),
             ),
             (
+                "workgraph_unblock",
+                json!({ "id": id, "expected_revision": 1 }),
+            ),
+            (
                 "workgraph_claim",
                 json!({
                     "id": id,

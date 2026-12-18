@@ -42,6 +42,7 @@ import {
   useNow,
 } from "../../../packages/console-components/src/panel-kit";
 import type { AgentAvatarSize, TechnicalDetail } from "../../../packages/console-components/src/panel-kit";
+import { waitNote } from "./WorkGraphWait";
 import { GraphView, StatusSquare, ZOOM, itemCardGeometry } from "../../../packages/console-components/src/viz";
 import type { GraphViewHandle, VizNode, VizNodeBox, VizRelation, VizViewport } from "../../../packages/console-components/src/viz";
 
@@ -75,10 +76,11 @@ import type { WorkGraphGraph, WorkGraphModel, WorkGraphModelItem, WorkGraphNodeD
 
 // ── Action handlers ──────────────────────────────────────────────────────
 
-/// An absent revision means the snapshot never carried one: handlers must
-/// resolve the live revision before mutating (never substitute 0).
+/// Without an observed revision, refresh and let the viewer decide again.
 export interface WorkGraphItemHandlers {
-  onClaim?: (input: { itemId: string; revision?: number }) => void;
+  onClaim?: (input: { itemId: string; revision?: number; namespace?: string }) => void;
+  onUnblock?: (input: { itemId: string; revision?: number; namespace?: string }) => void;
+  canClaim?: (item: WorkGraphWireItem) => boolean;
   onClose?: (input: { itemId: string; revision?: number }) => void;
   /// Hands a claimed item back (in progress to open).
   onRelease?: (input: { itemId: string; revision?: number }) => void;
@@ -125,27 +127,42 @@ export function WorkGraphPerson({
 
 // ── Item actions ─────────────────────────────────────────────────────────
 
-/// Claim and Done for one item, or null when neither applies: Claim for an
-/// open item nobody owns, Done for anything not finished and not blocked;
-/// with `release`, Release for an item in progress (the drawer).
+/// An explicit block needs a separate decision. Unblocking returns the
+/// item to open and leaves claiming to the next readiness check.
 export function workGraphItemActions(
   item: WorkGraphWireItem,
   itemId: string,
   canManage: boolean,
-  { onClaim, onClose, onRelease, canRelease }: WorkGraphItemHandlers,
+  { onClaim, onClose, onRelease, onUnblock, canRelease, canClaim }: WorkGraphItemHandlers,
   options: { variant?: "ghost" | "default"; release?: boolean } = {},
 ): React.ReactNode {
   const status = item.status || "open";
-  const revision = typeof item.revision === "number" ? item.revision : undefined;
+  const revision = Number.isSafeInteger(item.revision) && item.revision! > 0 ? item.revision : undefined;
   const title = item.title || "this work item";
-  const claim = canManage && onClaim && status === "open" && !workGraphItemOwner(item);
+  const reclaim = status === "in_progress";
+  const claim = canManage && onClaim && (reclaim || (status === "open" && !workGraphItemOwner(item)))
+    && (canClaim?.(item) ?? !reclaim);
+  const claimLabel = reclaim ? "Reclaim" : "Claim";
+  const unblock = canManage && onUnblock && status === "blocked" && !item.claim;
   const close = canManage && onClose && !isWorkGraphTerminal(status) && status !== "blocked";
   const release = options.release && canManage && onRelease && status === "in_progress"
     && (canRelease?.(item) ?? true);
-  if (!claim && !close && !release) return null;
+  if (!claim && !close && !release && !unblock) return null;
   const variant = options.variant ?? "ghost";
   return (
     <>
+      {unblock ? (
+        <Button
+          size="sm"
+          variant={variant}
+          aria-label={`Unblock ${title}`}
+          title="Return to open. Prerequisites and time limits still apply."
+          data-testid={`workgraph-panel-action:${itemId}:unblock`}
+          onClick={() => onUnblock({ itemId, revision, namespace: item.namespace })}
+        >
+          Unblock
+        </Button>
+      ) : null}
       {release ? (
         <Button
           size="sm"
@@ -162,12 +179,12 @@ export function workGraphItemActions(
         <Button
           size="sm"
           variant={variant}
-          aria-label={`Claim ${title}`}
-          title={`Claim ${title}`}
+          aria-label={`${claimLabel} ${title}`}
+          title={`${claimLabel} ${title}`}
           data-testid={`workgraph-panel-action:${itemId}:claim`}
-          onClick={() => onClaim?.({ itemId, revision })}
+          onClick={() => onClaim?.({ itemId, revision, ...(item.namespace ? { namespace: item.namespace } : {}) })}
         >
-          Claim
+          {claimLabel}
         </Button>
       ) : null}
       {close ? (
@@ -715,6 +732,7 @@ function WorkItemDrawer({ model, itemId, events, activity, items, doneBy, canMan
   const entry = model.items.get(itemId);
   const item = entry?.item;
   const status = entry?.status ?? "open";
+  const note = waitNote(item?.wait_note);
   const titleOf = (id: string) => model.items.get(id)?.title;
   const owner = item ? workGraphItemOwner(item, directory) : null;
   const priority = priorityTone(item?.priority);
@@ -758,6 +776,12 @@ function WorkItemDrawer({ model, itemId, events, activity, items, doneBy, canMan
         ) : null}
       </div>
       {item?.description ? <p className="workgraph-graph__detail-description">{item.description}</p> : null}
+      {status === "blocked" ? (
+        <p className="workgraph-graph__detail-description">
+          Manually blocked. Unblock returns this item to open. Prerequisites and time limits still apply.
+          {note ? <> Operator note · {note.reason} · Resume when {note.resume_when}</> : null}
+        </p>
+      ) : null}
       {goal ? (
         <DrawerSection label="Progress" testId="workgraph-drawer:progress">
           <div className="workgraph-drawer__progress">

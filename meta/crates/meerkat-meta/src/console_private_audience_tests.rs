@@ -8913,6 +8913,11 @@ async fn a_workgraph_write_naming_an_item_the_callers_reads_withhold_is_answered
                 json!({ "id": id, "expected_revision": revision }),
             ),
             (
+                "an unblock",
+                "meta/workgraph/unblock",
+                json!({ "id": id, "expected_revision": revision }),
+            ),
+            (
                 "an added evidence",
                 "meta/workgraph/evidence/add",
                 json!({

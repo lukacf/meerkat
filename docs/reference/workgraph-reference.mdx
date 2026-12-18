@@ -133,7 +133,7 @@ never shows an item beside the target of another revision, and never shows a
 created or updated item without the target that write gave it.
 
 The answer of a write that is no create and no update (a claim, a release, a
-block, a close, added evidence, a policy escalation, a goal's close request or
+block, an unblock, a close, added evidence, a policy escalation, a goal's close request or
 confirmation) is the item as that write left it, with its target read after
 the write. A set or a clear that lands between the two is the target that
 answer shows. A surface that answers such a write with the whole item (the
@@ -215,7 +215,7 @@ The Meta SDKs carry the target on their own `WorkGraphItem` (`finish_by`,
 |--------|---------|
 | `open` | Created and not currently claimed |
 | `in_progress` | Claimed or actively being worked |
-| `blocked` | Set by `workgraph_block`, or at creation with `status: "blocked"`. Not ready and not claimable. There is currently no transition back to `open`: an update keeps the item `blocked`. It leaves `blocked` only by closing: through `workgraph_close` (see [Closing a blocked item](#closing-a-blocked-item)), or automatically when it is a parent whose `failed_child_join_policy` or `cancelled_child_join_policy` is `propagate` and a child has failed or been cancelled. Then the next claim attempt or trusted readiness observation on the parent closes it as `failed` or `cancelled` (child-join propagation). A dependency (a `blocks` edge) does not set this status; see below |
+| `blocked` | Manually stopped, with no claim. Use [`workgraph_unblock`](#unblocking-an-item) to return it to `open`, or [close it directly](#closing-a-blocked-item) for a terminal outcome. |
 | `completed` | Terminal success |
 | `cancelled` | Terminal cancellation |
 | `failed` | Terminal failure |
@@ -238,13 +238,39 @@ and `terminal_items_cannot_be_claimed` in `crates/meerkat-workgraph/src/machine.
 `ClaimExpiredInProgress` guards in
 `crates/meerkat-machine-schema/src/catalog/dsl/workgraph_lifecycle.rs`.
 
+### Unblocking an item
+
+`workgraph_unblock` accepts the item's `id`, current `expected_revision` and
+optional granted `namespace`. The same authority as `workgraph_block` applies.
+Only `blocked` can transition this way, including an item created in that
+state. A stale revision or any other status requires a fresh read before
+deciding what to do.
+
+Success changes the status to `open`, increments the revision once and
+appends an `unblocked` event. The item keeps its identity, history, evidence,
+metadata and edges. It has no owner or lease. Updates and elapsed time alone
+leave a manual block in place.
+
+A new claim records its starting item revision in `claim.claim_revision`.
+That revision stays fixed through edits and evidence writes. A work order
+that accepted the previous claim stays lapsed even when the same owner
+claims again. Claims written by older versions omit the field.
+
+Check `workgraph_ready` before making a separate `workgraph_claim` with the
+current revision. Unresolved `blocks` edges, child joins and future
+`due_at`, `not_before` or `snoozed_until` values still apply. See
+[Resume a manually blocked item](/guides/workgraph#resume-a-manually-blocked-item).
+
 ### Closing a blocked item
 
-A `blocked` item holds no claim and cannot take one: blocking an item releases
-its claim, and a claim is admitted only from `open`, or from `in_progress`
-whose lease has expired. It is closed directly from `blocked`, with
-`workgraph_close` and any terminal status. No claim and no reopen step comes
-first. Three separate things decide the call:
+A parent can also close through child-join propagation. If its
+`failed_child_join_policy` or `cancelled_child_join_policy` is `propagate`
+and a child has the corresponding terminal status, the next claim attempt
+or trusted readiness observation closes the parent with that status.
+
+For a terminal outcome, call `workgraph_close` directly on the `blocked`
+item with an explicit terminal status. You can skip unblocking and claiming.
+Three conditions govern the call.
 
 - **The lifecycle.** The item is `blocked` and `expected_revision` is its
   current revision.
@@ -303,8 +329,10 @@ agent may only tighten a policy monotonically through the injected
 | `supersedes` | Source replaces target |
 | `derived_from` | Source was derived from target |
 
-WorkGraph rejects invalid endpoints, self edges, duplicate edges, and cycles for
-`blocks` and `parent`.
+WorkGraph rejects invalid endpoints, self edges, duplicate edges and dependency
+cycles, including paths that combine `blocks` and `parent`. For example, if a
+child points to its parent with `parent`, the parent cannot also block that
+child. Each would be waiting for the other. Existing links are preserved.
 
 For `blocks`, the source satisfies the edge only in `completed`; failed or
 cancelled blockers remain unsatisfied. A `parent` edge points from direct child
@@ -584,7 +612,7 @@ wake.
 ## Events And Durable Facts
 
 `WorkGraphEventKind` is one of `created`, `updated`, `readiness_observed`,
-`claimed`, `released`, `blocked`, `closed`, `linked`, `evidence_added`,
+`claimed`, `released`, `blocked`, `unblocked`, `closed`, `linked`, `evidence_added`,
 `attention_created`, `attention_updated`, `execution_bound`, or
 `execution_transitioned`.
 
@@ -2320,7 +2348,8 @@ launched under an older binding digest.
 | `workgraph_claim` | Claim an item with CAS revision |
 | `workgraph_release` | Release an active claim |
 | `workgraph_update` | Update mutable item fields |
-| `workgraph_block` | Put an item into blocked state (there is no unblock; see Statuses) |
+| `workgraph_block` | Block an item and drop its claim |
+| `workgraph_unblock` | [Return a blocked item to open](#unblocking-an-item) without claiming it |
 | `workgraph_close` | Close as `completed`, `cancelled`, or `failed` |
 | `workgraph_link` | Add a graph edge |
 | `workgraph_add_evidence` | Add an evidence reference |
@@ -2393,7 +2422,7 @@ deadline.
 Access is checked on every page before the paging options are read. The opaque
 cursor is validated, not authenticated, and binds an item, its realm and
 namespace, revision and append position. A continuation is refused after any
-item change: an append, withdrawal, update, claim, release or close changes the
+item change. An append, withdrawal, update, claim, release, block, unblock or close changes the
 revision. On an often-written item a walk past the first page may not finish;
 restart without the cursor or omit both options to read the whole item.
 
@@ -2406,7 +2435,7 @@ REST, generated schema files or SDKs.
 
 A tool that writes an item (`workgraph_create`, `workgraph_claim`,
 `workgraph_release`, `workgraph_update`, `workgraph_policy_escalate`,
-`workgraph_block`, `workgraph_close` and `workgraph_add_evidence`) answers one
+`workgraph_block`, `workgraph_unblock`, `workgraph_close` and `workgraph_add_evidence`) answers one
 of two things, and its `answer` argument names which: `receipt`, a receipt of
 the write, or `full`, the whole item as `workgraph_get` returns it
 (`{"item": ...}`). A call that names no `answer` gets the answer of its
@@ -2438,7 +2467,7 @@ refused and nothing is written. The receipt:
 | `id` | The item's id |
 | `revision` | The item's revision after the write: pass it as the next write's `expected_revision` |
 | `status` | The item's status after the write |
-| `owner` | Who holds the item after the write, by key (`kind`, `id`) and `display_name`. Absent when nobody holds it: a release, a block and a close leave the item without an owner |
+| `owner` | Who holds the item after the write, by key (`kind`, `id`) and `display_name`. Absent after release, block, unblock or close |
 | `updated_at` | When the write happened. For a create it is the item's `created_at` |
 | `changed` | What the write changed, tagged by `kind` (below) |
 | `seq` | The sequence of the event the write appended. `workgraph_events` with `after_seq` set to it reads what happened since. Absent when the store could not say which event the committed write appended (it looks only among the newest events) |
@@ -2451,6 +2480,7 @@ refused and nothing is written. The receipt:
 | `updated` | `workgraph_update` | `fields`, the names of the arguments the update set, and `title`, `priority` and `due_at` when the update set them. An update that set or cleared the finish-by target names `finish_by` in `fields`; `finish_by` is the target after an update that set it, and is absent after one that cleared it |
 | `policy_escalated` | `workgraph_policy_escalate` | |
 | `blocked` | `workgraph_block` | |
+| `unblocked` | `workgraph_unblock` | |
 | `closed` | `workgraph_close`, and a `workgraph_claim` of a parent that its failed or cancelled child closes under the parent's child join policy (nothing is claimed) | |
 | `evidence_added` | `workgraph_add_evidence` | `evidence_id`, `evidence_kind`, and `evidence_count`, the item's references after the write, withdrawn ones included |
 
@@ -2489,7 +2519,7 @@ no targets.
 
 On a host that opted in to attention turn starts, an agent's call of a
 WorkGraph tool that changes an item (claim, release, update, policy
-escalation, block, close, add evidence) can also end as a tool error and
+escalation, block, unblock, close, add evidence) can also end as a tool error and
 answer no receipt: `attention_mark_not_made` (the write was not made and may
 be asked again) or `commit_not_known` (whether the write was committed is not
 known: read the item with `workgraph_get` before asking again).

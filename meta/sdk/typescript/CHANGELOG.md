@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- Use `MobHandle.workgraphUnblock` to reopen a manually blocked item
+  at its expected revision. Check `workgraphReady` before claiming it.
+  Dependencies and time limits still apply.
+
 ## 0.9.27
 
 ### Added

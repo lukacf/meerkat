@@ -759,6 +759,7 @@ const WORKGRAPH_WORDS: Readonly<Record<string, readonly [string, string]>> = {
   workgraph_close: ["closed a work item", "Work item closed"],
   workgraph_release: ["released a work item", "Work item released"],
   workgraph_block: ["marked a work item blocked", "Work item blocked"],
+  workgraph_unblock: ["unblocked a work item", "Work item unblocked"],
   workgraph_update: ["updated a work item", "Work item updated"],
   workgraph_link: ["linked work items", "Work items linked"],
   workgraph_add_evidence: ["added evidence to a work item", "Evidence added"],

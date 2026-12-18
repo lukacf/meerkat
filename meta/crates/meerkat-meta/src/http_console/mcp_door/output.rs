@@ -239,6 +239,7 @@ fn result_schema(method: &str) -> Value {
         | "meta/workgraph/claim"
         | "meta/workgraph/release"
         | "meta/workgraph/block"
+        | "meta/workgraph/unblock"
         | "meta/workgraph/close"
         | "meta/workgraph/evidence/add"
         | "meta/workgraph/policy/escalate" => json!({"item":item()}),

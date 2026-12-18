@@ -5568,9 +5568,9 @@ export interface WorkGraphItem {
   readonly externalRefs: readonly WorkGraphExternalRef[];
   readonly evidenceRefs: readonly WorkGraphEvidenceRef[];
   /**
-   * Not a member of the item: set only on the item a write returns (claim,
-   * release, close, block, add evidence, policy escalation), when that write
-   * committed and the item's targets could not be read after it.
+   * The SDK sets this on the returned item when a claim, release, close,
+   * block, unblock, evidence addition or policy escalation committed but
+   * the gateway could not read the item's targets afterward.
    */
   readonly targetsNotRead?: WorkGraphTargetsNotRead;
 }

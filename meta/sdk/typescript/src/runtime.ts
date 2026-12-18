@@ -6646,6 +6646,21 @@ export class MobHandle {
     return parseWrittenWorkGraphItem(asWireRecord(raw));
   }
 
+  /** Reopen a blocked WorkGraph item at the expected revision. */
+  async workgraphUnblock(
+    id: string,
+    expectedRevision: number,
+    options?: { namespace?: string },
+  ): Promise<WorkGraphItem> {
+    const params: Record<string, unknown> = {
+      id,
+      expected_revision: expectedRevision,
+    };
+    if (options?.namespace !== undefined) params.namespace = options.namespace;
+    const raw = await this._runtime._rpc("meta/workgraph/unblock", params);
+    return parseWrittenWorkGraphItem(asWireRecord(raw));
+  }
+
   async workgraphLink(
     kind: string,
     fromId: string,

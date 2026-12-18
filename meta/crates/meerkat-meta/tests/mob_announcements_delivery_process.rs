@@ -2892,6 +2892,7 @@ fn candidate_refused_operator_mutations() -> Vec<(&'static str, Value)> {
             "meta/workgraph/release",
             "meta/workgraph/close",
             "meta/workgraph/block",
+            "meta/workgraph/unblock",
             "meta/workgraph/link",
             "meta/workgraph/evidence/add",
             "meta/workgraph/policy/escalate",

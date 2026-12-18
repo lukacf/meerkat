@@ -271,6 +271,10 @@ async def test_the_tools_of_an_agent_are_read_typed():
     no_table = AgentToolChoice(False, "tool_family_has_no_table")
     assert units["comms"].preset == "on"
     assert [entry.add for entry in units["comms"].entries] == [given] * 5
+    # The hosted tools follow the item, order and register catalogs.
+    assert [entry.name for entry in units["workgraph"].entries[-3:]] == [
+        "workgraph_wait", "workgraph_wait_status", "workgraph_unblock",
+    ]
     for family in ("shell", "memory", "workgraph", "mob", "schedule", "image_generation"):
         assert units[family].preset == "off", family
         assert units[family].entries, family

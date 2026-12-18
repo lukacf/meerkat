@@ -144,6 +144,16 @@ pub enum WorkGraphToolContract {
     AttentionReassign,
 }
 
+// What every tool that writes an item says of its answer.
+macro_rules! with_receipt {
+    ($what:literal) => {
+        concat!(
+            $what,
+            " Answers a short receipt (the item's id, its revision, status and owner after the write, when it was written, what changed, and seq, the sequence of the write's event: pass the revision as the next write's expected_revision, and workgraph_events after seq reads what happened since) or, with answer: \"full\", the whole item as workgraph_get reads it (if it carries targets_not_read beside the item, the write happened and the item's targets could not be read after it: read the item, do not repeat the write). A call that names no answer gets the receipt from an agent's tool call and the whole item from a host's direct call."
+        )
+    };
+}
+
 impl WorkGraphToolContract {
     pub const fn name(self) -> &'static str {
         match self {
@@ -166,15 +176,6 @@ impl WorkGraphToolContract {
     }
 
     pub const fn description(self) -> &'static str {
-        // What every tool that writes an item says of its answer.
-        macro_rules! with_receipt {
-            ($what:literal) => {
-                concat!(
-                    $what,
-                    " Answers a short receipt (the item's id, its revision, status and owner after the write, when it was written, what changed, and seq, the sequence of the write's event: pass the revision as the next write's expected_revision, and workgraph_events after seq reads what happened since) or, with answer: \"full\", the whole item as workgraph_get reads it (if it carries targets_not_read beside the item, the write happened and the item's targets could not be read after it: read the item, do not repeat the write). A call that names no answer gets the receipt from an agent's tool call and the whole item from a host's direct call."
-                )
-            };
-        }
         match self {
             Self::Create => with_receipt!("Create a durable WorkGraph item."),
             Self::Get => {
@@ -193,14 +194,18 @@ impl WorkGraphToolContract {
                 "Read WorkGraph event history in sequence order. A result that ends early has `truncated: true` and a `next_after_seq` to pass back as `after_seq`. Each event names its `actor`, the caller that wrote it, when the host knew one. `exclude_own: true` leaves out the events you wrote yourself; `labels` keeps only the events of items that carried every named label before the event or after it, so the event that takes a label off an item is still in that label's feed. With either of the two, one call reads a bounded stretch of the history: its result can say `truncated: true` with fewer events than `limit`, or with none, so pass `next_after_seq` back as `after_seq` until `truncated` is false."
             }
             Self::Claim => {
-                with_receipt!("Claim a ready WorkGraph item with CAS revision checking.")
+                with_receipt!(
+                    "Claim a ready WorkGraph item with CAS revision checking. For a manually blocked item, use workgraph_unblock once the hold ends, then check workgraph_ready."
+                )
             }
             Self::Release => with_receipt!("Release a claimed WorkGraph item."),
             Self::Update => with_receipt!("Update non-terminal WorkGraph item fields."),
             Self::PolicyEscalate => {
                 with_receipt!("Monotonically tighten a WorkGraph completion policy.")
             }
-            Self::Block => with_receipt!("Mark a WorkGraph item blocked."),
+            Self::Block => with_receipt!(
+                "Park a WorkGraph item and clear its claim. Use workgraph_unblock to return it to open when the hold ends."
+            ),
             Self::Close => with_receipt!("Close a WorkGraph item with a terminal status."),
             Self::Link => "Create a dependency or relationship edge.",
             Self::AddEvidence => {
@@ -268,6 +273,8 @@ pub enum WorkGraphHostedToolContract {
     /// `workgraph_wait_status`: how a waiter's waits stand and how their
     /// wakes stand. A read, served wherever the store keeps waits.
     WaitStatus,
+    /// Lift a manual block. Every WorkGraph service can serve this write.
+    Unblock,
 }
 
 impl WorkGraphHostedToolContract {
@@ -275,11 +282,15 @@ impl WorkGraphHostedToolContract {
         match self {
             Self::Wait => "workgraph_wait",
             Self::WaitStatus => "workgraph_wait_status",
+            Self::Unblock => "workgraph_unblock",
         }
     }
 
     pub const fn description(self) -> &'static str {
         match self {
+            Self::Unblock => with_receipt!(
+                "Return a manually blocked WorkGraph item to open at its current expected_revision. It stays unclaimed. Dependencies, checklist joins, not_before and snoozes still apply. Check workgraph_ready before workgraph_claim."
+            ),
             Self::Wait => {
                 "Wait on a WorkGraph item for a condition, until a deadline. `until: \"closed\"` waits for the item to close. `until: \"evidence\"` waits for the first evidence record added to the item after the wait was opened. With `on: \"checklist\"` the condition is judged over the item's direct entries (the items with a `parent` edge to it) instead of the item: `closed` is met when the item's child join over them is satisfied, and with `on: \"checklist\"`, `until: \"evidence\"` is met by the first evidence on any direct entry, whether written after the wait opened or brought by an entry linked after it opened. A wait for evidence, and a wait on a checklist, also end when the item itself closes with the condition not met: the wake then says the item closed first, and a wait for evidence reads `item_closed`, not `satisfied`. When the condition is met and the item is closed at once, the condition counts. The waiter is woken once when the wait ends. If `deadline_at` passes first, the wait also owes one wake to the owner that holds the item then: the host wakes an owner that is a session, or a member of the mob whose realm the item is in (named by its member owner key or by its name: the member the claim names, not the one that made the call), and no other owner; `owner_wake` in `workgraph_wait_status` says whether it was woken. Returns the wait at once and never blocks the turn. The host arms the deadline as a schedule of its own, which the schedule tools do not list; a wait is not cancelled. Read how it stands with `workgraph_wait_status`."
             }
@@ -293,16 +304,18 @@ impl WorkGraphHostedToolContract {
         match self {
             Self::Wait => wait_schema(),
             Self::WaitStatus => wait_status_schema(),
+            Self::Unblock => revision_id_schema(),
         }
     }
 
-    fn definition(self) -> Value {
+    /// The same name, schema and description for every host offering this tool.
+    pub fn definition(self) -> Value {
         tool(self.name(), self.description(), self.schema())
     }
 
     pub const fn is_unscoped_surface_allowed(self) -> bool {
         match self {
-            Self::Wait | Self::WaitStatus => true,
+            Self::Wait | Self::WaitStatus | Self::Unblock => true,
         }
     }
 
@@ -317,6 +330,7 @@ impl WorkGraphHostedToolContract {
         match self {
             Self::Wait => service.wait_timer().is_some(),
             Self::WaitStatus => service.wait_timer_slot().is_some(),
+            Self::Unblock => true,
         }
     }
 
@@ -648,8 +662,7 @@ pub(crate) async fn handle_workgraph_tools_call(
 /// answer of an item's links; no argument of the call changes it.
 ///
 /// A name the released catalog does not hold is looked up among the hosted
-/// tools. A hosted tool answers its own result: neither `unnamed` nor
-/// `links` reaches it, and it reads no `answer` argument.
+/// tools. Hosted item writes use the same answer defaults as catalog writes.
 pub(crate) async fn run_workgraph_tools_call(
     service: &WorkGraphService,
     name: &str,
@@ -681,7 +694,7 @@ async fn workgraph_tools_answer(
         Err(unknown) => {
             return match WorkGraphHostedToolContract::from_name(name) {
                 Some(hosted) => {
-                    handle_hosted_workgraph_tools_call(service, hosted, arguments).await
+                    handle_hosted_workgraph_tools_call(service, hosted, arguments, unnamed).await
                 }
                 None => Err(unknown),
             };
@@ -749,7 +762,15 @@ async fn workgraph_tools_answer(
             // The receipt says what the service did with the item: a claim
             // of a parent that its failed or cancelled child closes claims
             // nothing and answers the closed parent.
-            let (item, write) = service.claim_write(request).await.map_err(map_error)?;
+            let (item, write) = service.claim_write(request).await.map_err(|error| {
+                let mut refusal = map_error(error);
+                if refusal.code == WorkGraphToolErrorCode::InvalidTransition {
+                    refusal.message.push_str(
+                        ". Check workgraph_get. If the status is blocked and the manual hold has ended, use workgraph_unblock. Check workgraph_ready before claiming.",
+                    );
+                }
+                refusal
+            })?;
             let changed = match write {
                 ClaimWrite::Claimed => Change::claimed(&item),
                 ClaimWrite::ClosedByChildJoin => Change::Closed,
@@ -848,8 +869,35 @@ async fn handle_hosted_workgraph_tools_call(
     service: &WorkGraphService,
     contract: WorkGraphHostedToolContract,
     arguments: &Value,
+    unnamed: MutationAnswer,
 ) -> Result<Value, WorkGraphToolError> {
     match contract {
+        WorkGraphHostedToolContract::Unblock => {
+            let answer = MutationAnswer::of(arguments, unnamed)?;
+            // Refuse extra instructions before writing. In particular an
+            // unblock never accepts an owner or changes a wait note.
+            let schema = contract.schema();
+            if arguments.as_object().is_none_or(|args| {
+                args.keys()
+                    .any(|key| schema["properties"].get(key).is_none())
+            }) {
+                return Err(WorkGraphToolError::new(
+                    WorkGraphToolErrorCode::InvalidArguments,
+                    "workgraph_unblock takes only id, expected_revision, realm_id, namespace and answer",
+                ));
+            }
+            let request: RevisionIdParams = parse(arguments)?;
+            let item = service
+                .unblock(
+                    request.realm_id,
+                    request.namespace,
+                    request.id,
+                    request.expected_revision,
+                )
+                .await
+                .map_err(map_error)?;
+            mutation_answer(service, answer, item, Change::Unblocked).await
+        }
         WorkGraphHostedToolContract::Wait => {
             // Asked again at every call, whatever a list said earlier: with
             // no timer installed nothing would fire the deadline.
@@ -1155,7 +1203,7 @@ fn object(properties: serde_json::Map<String, Value>, required: &[&str]) -> Valu
 }
 
 fn id_schema(include_revision: bool) -> Value {
-    // The two tools that take an id and a revision write the item.
+    // Tools taking an id and a revision write the item.
     let mut properties = if include_revision {
         mutation_properties()
     } else {
@@ -2097,7 +2145,11 @@ mod tests {
         let hosted_names = workgraph_hosted_tool_names();
         assert_eq!(
             hosted_names,
-            vec!["workgraph_wait", "workgraph_wait_status"]
+            vec![
+                "workgraph_wait",
+                "workgraph_wait_status",
+                "workgraph_unblock"
+            ]
         );
         // The released catalog's own names. `workgraph_tool_names()` holds
         // them first and ends with the work order and register tools, which
@@ -2443,6 +2495,7 @@ mod tests {
                 ("workgraph_update", json!({ "title": "renamed" })),
                 ("workgraph_release", json!({})),
                 ("workgraph_block", json!({})),
+                ("workgraph_unblock", json!({})),
                 ("workgraph_close", json!({ "status": "cancelled" })),
             ] {
                 let mut arguments = arguments;
@@ -3326,6 +3379,7 @@ mod tests {
                 ),
                 ("workgraph_release", json!({})),
                 ("workgraph_block", json!({})),
+                ("workgraph_unblock", json!({})),
             ] {
                 let mut arguments = arguments;
                 arguments["id"] = id.clone();

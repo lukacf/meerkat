@@ -3478,10 +3478,10 @@ def _targets_not_read(raw: Any) -> WorkGraphTargetsNotRead | None:
 class WorkGraphItem:
     """A WorkGraph work item (verbatim serde of upstream `WorkItem`).
 
-    ``targets_not_read`` is not a member of the item: it is set only on the
-    item a write returns (claim, release, close, block, add evidence, policy
-    escalation), when that write committed and the item's targets could not be
-    read after it. See :class:`WorkGraphTargetsNotRead`.
+    The SDK sets ``targets_not_read`` on the returned item when a claim,
+    release, close, block, unblock, evidence addition or policy escalation
+    committed but the gateway could not read the item's targets afterward.
+    See :class:`WorkGraphTargetsNotRead`.
     """
     id: str
     realm_id: str

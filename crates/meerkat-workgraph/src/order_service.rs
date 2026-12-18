@@ -2590,6 +2590,7 @@ impl WorkGraphService {
                     facts.subject = Some(order_lifecycle::subject_facts(
                         &read,
                         holder,
+                        &order.subject,
                         WorkGraphMachine::classify_terminality(&read)?,
                     ));
                     item = Some(read);
@@ -4154,6 +4155,8 @@ impl WorkGraphService {
                 .is_some_and(|order| {
                     order.holder() == Some(offerer)
                         && order.subject.item_id() == Some(&parent.item_id)
+                        && crate::order_read::standing_at(&order, Some(&item), now)
+                            == crate::WorkOrderStanding::Current
                 });
             if !held_under {
                 return Err(not_held().into());
@@ -4571,7 +4574,9 @@ impl WorkGraphService {
         {
             Some(standing) => {
                 let handed_over = LifecycleInput::HandOver {
-                    successor_offered_by_holder: standing.acceptor == order.offerer,
+                    successor_offered_by_holder: standing.acceptor == order.offerer
+                        && crate::order_read::standing_at(&standing, Some(&item), now)
+                            == crate::WorkOrderStanding::Current,
                 };
                 let ended = match order_lifecycle::apply(
                     &order_lifecycle::state_of(&standing),
@@ -4806,6 +4811,7 @@ fn lapse_of(
                 let (status, claim, lease, _) = order_lifecycle::subject_facts(
                     item,
                     holder,
+                    &order.subject,
                     WorkGraphMachine::classify_terminality(item)?,
                 );
                 (status, claim, lease)

@@ -55,7 +55,7 @@ Use `workgraph_create` for a durable commitment.
 
 To an agent, every tool that writes an item (`workgraph_create`,
 `workgraph_claim`, `workgraph_release`, `workgraph_update`,
-`workgraph_policy_escalate`, `workgraph_block`, `workgraph_close`,
+`workgraph_policy_escalate`, `workgraph_block`, `workgraph_unblock`, `workgraph_close`,
 `workgraph_add_evidence`) answers a short receipt of the write, not the item:
 
 ```json
@@ -269,8 +269,8 @@ Use `workgraph_close` only when terminal truth exists.
 Use `workgraph_release` if you stop before terminal completion and another
 agent should be able to claim the item.
 
-A `blocked` item cannot be claimed and holds no claim. Close it directly, with
-no claim first: see
+If the work has reached a terminal outcome while `blocked`, close it
+directly without claiming or unblocking it first. See
 [Closing a blocked item](/reference/workgraph-reference#closing-a-blocked-item).
 
 A completion policy applies to a close as `completed` only: `cancelled` and
@@ -278,6 +278,52 @@ A completion policy applies to a close as `completed` only: `cancelled` and
 cannot impersonate the reserved host, principal, supervisor, or reviewer
 confirmation kinds. Those typed confirmations are stamped only by trusted
 goal-confirm authority.
+
+## Resume A Manually Blocked Item
+
+A claim can fail with `GuardRejected` even when the item has zero unresolved
+blockers. Read the item with `workgraph_get` and check its `status`. A manual
+`workgraph_block` drops the claim and leaves the item `blocked` until someone
+acts. Editing the item, resolving a dependency or waiting out the old lease
+cannot lift that block.
+
+When the reason for the stop has cleared, use `workgraph_unblock` on the
+original item. For example, if the blocked item is at revision 7, send
+
+```json
+{
+  "id": "work_review_route",
+  "expected_revision": 7
+}
+```
+
+The same authority that allows blocking allows unblocking. Omit `namespace`
+to use the granted namespace. The receipt reports `changed.kind` as
+`unblocked`, status `open` and revision 8. The item has no owner. Its
+history, evidence, metadata, dependencies and other readiness gates remain
+in place.
+
+Check `workgraph_ready` again. If the item appears, use its current revision
+for a separate `workgraph_claim`. Resume only when the result confirms
+you hold the claim. If another write won the race, reload the item before deciding
+what to do next. In a turn bound to an attention projection, the unblock
+invalidates that projection. Leave further calls for a fresh turn.
+
+Before repeating a publish, deployment or other external action, check the
+remote outcome and the evidence on the item. An unblock grants no permission
+to repeat a side effect. If the claim belonged to an accepted work order,
+check its standing. Reclaiming the item does not restore that order, even
+for the same worker. Obtain a new order if the work requires one.
+
+Choose the kind of pause that fits the work.
+
+| Intent | Action |
+|--------|--------|
+| Let another worker take over | Use `workgraph_release` on your claim. An expired lease also allows a new claim when the item is eligible. |
+| Defer eligibility until a time | Set `snoozed_until` or `not_before`. A future `due_at` also delays eligibility. |
+| Require another item to succeed | Link it as the source of a `blocks` edge. Only `completed` satisfies that edge. |
+| Get a notification about another item | Use [a wait with a deadline](#wait-with-a-deadline) where available. The wait leaves the item's status unchanged. |
+| Require a deliberate decision before work resumes | Use `workgraph_block`, then `workgraph_unblock` when the reason has cleared. |
 
 ## Wait With A Deadline
 

@@ -1083,6 +1083,7 @@ impl WorkGraphMachine {
         item.owner = Some(request.owner.clone());
         item.claim = Some(WorkClaim {
             owner: request.owner,
+            claim_revision: Some(dsl_state.revision),
             claimed_at: now,
             lease_expires_at,
             expiry_observed_at: None,
@@ -1194,6 +1195,26 @@ impl WorkGraphMachine {
         sync_item_from_machine_state(&mut item)?;
         item.updated_at = now;
         let event = item_event(&item, WorkGraphEventKind::Blocked, now)?;
+        Ok((item, event))
+    }
+
+    /// Lift an explicit block at the observed revision. A worker must
+    /// still claim the open item through the ordinary eligibility checks.
+    pub fn unblock_item(
+        mut item: WorkItem,
+        expected_revision: u64,
+        now: DateTime<Utc>,
+    ) -> Result<(WorkItem, WorkGraphEvent), WorkGraphError> {
+        let dsl_state = apply_item_dsl(
+            &item,
+            item.machine_state.unresolved_blocker_count,
+            wg_dsl::WorkGraphLifecycleInput::Unblock { expected_revision },
+            Some(expected_revision),
+        )?;
+        item.machine_state = dsl_state;
+        sync_item_from_machine_state(&mut item)?;
+        item.updated_at = now;
+        let event = item_event(&item, WorkGraphEventKind::Unblocked, now)?;
         Ok((item, event))
     }
 
@@ -1490,7 +1511,7 @@ impl WorkGraphMachine {
         existing_items: &[WorkItem],
         existing_edges: &[WorkEdge],
     ) -> Result<(), WorkGraphError> {
-        let topology_state = topology_state(existing_items, existing_edges);
+        let topology_state = topology_state(existing_items, existing_edges, &edge.to_id);
         apply_link_validation_dsl(
             topology_state,
             wg_dsl::WorkGraphLifecycleInput::ValidateLink {
@@ -2125,7 +2146,18 @@ fn cancelled_child_join_policy_from_dsl(
 fn topology_state(
     existing_items: &[WorkItem],
     existing_edges: &[WorkEdge],
+    start: &WorkItemId,
 ) -> WorkGraphMachineState {
+    // Both dependency kinds point from prerequisite to dependent. A path
+    // may alternate between them. Project the paths from the proposed
+    // target into each guard's key space, leaving admission to ValidateLink.
+    let reachable = dependency_reachability(existing_edges, start);
+    let paths = |kind| {
+        reachable
+            .iter()
+            .map(|target| dependency_path_key(kind, start, target))
+            .collect()
+    };
     WorkGraphMachineState {
         topology_item_keys: existing_items
             .iter()
@@ -2135,43 +2167,35 @@ fn topology_state(
             .iter()
             .map(|edge| work_edge_key(edge.kind, &edge.from_id, &edge.to_id))
             .collect(),
-        blocks_reachability: dependency_reachability(existing_edges, WorkEdgeKind::Blocks),
-        parent_reachability: dependency_reachability(existing_edges, WorkEdgeKind::Parent),
+        blocks_reachability: paths(WorkEdgeKind::Blocks),
+        parent_reachability: paths(WorkEdgeKind::Parent),
         ..Default::default()
     }
 }
 
-fn dependency_reachability(
-    edges: &[WorkEdge],
-    kind: WorkEdgeKind,
-) -> BTreeSet<wg_dsl::WorkDependencyPathKey> {
-    let mut adjacency = BTreeMap::<WorkItemId, BTreeSet<WorkItemId>>::new();
-    for edge in edges.iter().filter(|edge| edge.kind == kind) {
-        adjacency
-            .entry(edge.from_id.clone())
-            .or_default()
-            .insert(edge.to_id.clone());
-    }
-
-    let mut reachability = BTreeSet::new();
-    for start in adjacency.keys() {
-        let mut stack = adjacency
-            .get(start)
-            .into_iter()
-            .flat_map(|targets| targets.iter().cloned())
-            .collect::<Vec<_>>();
-        let mut seen = BTreeSet::new();
-        while let Some(current) = stack.pop() {
-            if !seen.insert(current.clone()) {
-                continue;
-            }
-            reachability.insert(dependency_path_key(kind, start, &current));
-            if let Some(targets) = adjacency.get(&current) {
-                stack.extend(targets.iter().cloned());
-            }
+fn dependency_reachability<'a>(
+    edges: &'a [WorkEdge],
+    start: &WorkItemId,
+) -> BTreeSet<&'a WorkItemId> {
+    let mut adjacency = BTreeMap::<&WorkItemId, Vec<&WorkItemId>>::new();
+    for edge in edges {
+        if matches!(edge.kind, WorkEdgeKind::Blocks | WorkEdgeKind::Parent) {
+            adjacency
+                .entry(&edge.from_id)
+                .or_default()
+                .push(&edge.to_id);
         }
     }
-    reachability
+    let mut seen = BTreeSet::new();
+    let mut stack = adjacency.remove(start).unwrap_or_default();
+    while let Some(current) = stack.pop() {
+        if seen.insert(current)
+            && let Some(targets) = adjacency.remove(current)
+        {
+            stack.extend(targets);
+        }
+    }
+    seen
 }
 
 fn work_item_key(id: &WorkItemId) -> wg_dsl::WorkItemKey {
@@ -2734,8 +2758,8 @@ mod tests {
     #[test]
     fn manually_blocked_items_cannot_be_claimed_and_an_update_keeps_them_blocked() {
         // Claim is admitted only from Open (`ClaimOpen`) or from InProgress with an
-        // expired lease (`ClaimExpiredInProgress`). A manually Blocked item has no
-        // transition back to Open: an update keeps it Blocked, and it stays unclaimable.
+        // expired lease (`ClaimExpiredInProgress`). Only an explicit unblock
+        // returns a blocked item to Open. Editing its title cannot lift the hold.
         let now = Utc::now();
         let item = create("parked", now);
         let (item, _) = WorkGraphMachine::block_item(item, 1, now).expect("block");
@@ -2780,8 +2804,17 @@ mod tests {
         .expect("update a blocked item");
         assert_eq!(updated.status, WorkStatus::Blocked);
         assert!(!WorkGraphMachine::is_ready(&updated, now));
-        let error = claim(updated, 3).expect_err("still not claimable after an update");
+        let error = claim(updated.clone(), 3).expect_err("still not claimable after an update");
         assert!(matches!(error, WorkGraphError::InvalidTransition(_)));
+        WorkGraphMachine::unblock_item(updated.clone(), 2, now).expect_err("stale unblock");
+        let (open, event) = WorkGraphMachine::unblock_item(updated, 3, now).expect("unblock");
+        assert_eq!(event.kind, WorkGraphEventKind::Unblocked);
+        assert_eq!(open.status, WorkStatus::Open);
+        assert_eq!(open.revision, 4);
+        assert!(open.claim.is_none());
+        WorkGraphMachine::unblock_item(open.clone(), 4, now).expect_err("already open");
+        let (claimed, _) = claim(open, 4).expect("fresh claim");
+        WorkGraphMachine::unblock_item(claimed, 5, now).expect_err("cannot evict a claim");
     }
 
     #[test]

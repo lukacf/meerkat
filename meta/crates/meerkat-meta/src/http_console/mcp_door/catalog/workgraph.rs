@@ -106,7 +106,8 @@ fn dispose_work() -> DoorTool {
 }
 
 fn item_tools() -> Vec<DoorTool> {
-    let core = meerkat::workgraph_tools_list();
+    let mut core = meerkat::workgraph_tools_list();
+    core.push(meerkat::WorkGraphHostedToolContract::Unblock.definition());
     let policy = core_fields(&core, "workgraph_policy_escalate")["completion_policy"].clone();
     let owner = core_fields(&core, "workgraph_attention_reassign")["target"].clone();
     let target = json!({"oneOf":[
@@ -178,7 +179,7 @@ fn item_tools() -> Vec<DoorTool> {
             "meta_claim_work",
             "meta/workgraph/claim",
             WRITE,
-            "Claim an item as the caller, optionally for a fixed lease.",
+            "Claim a ready item as the caller, optionally for a fixed lease. For a manual hold that has ended, use meta_unblock_work first.",
             revision,
         ),
         (
@@ -194,7 +195,15 @@ fn item_tools() -> Vec<DoorTool> {
             "meta_block_work",
             "meta/workgraph/block",
             WRITE,
-            "Mark an item blocked. Optionally add a wait_note with a reason and resume_when.",
+            "Mark an item blocked and drop its claim. Optionally add a wait_note. Use meta_unblock_work to reopen it.",
+            revision,
+        ),
+        (
+            "workgraph_unblock",
+            "meta_unblock_work",
+            "meta/workgraph/unblock",
+            WRITE,
+            "Reopen a manually blocked item without claiming it. Check meta_ready_work before claiming. Dependencies and time limits still apply.",
             revision,
         ),
         (

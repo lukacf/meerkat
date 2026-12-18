@@ -10,6 +10,7 @@ ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Release " \o IF (TRUE) THEN "eli
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ObserveLeaseExpiry " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ObserveReadiness " \o IF ((0..2) # {} /\ (BOOLEAN) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Block " \o IF (TRUE) THEN "eligible" ELSE "empty")
+ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:Unblock " \o IF (TRUE) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:RefreshEligibility " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ClassifyChildJoin " \o IF ((0..2) # {}) THEN "eligible" ELSE "empty")
 ASSUME PrintT("MEERKAT_EXCLUSIVITY_DOMAIN input:ValidateLink " \o IF ((WorkDependencyPathKeyValues) # {} /\ (WorkEdgeKeyValues) # {} /\ (WorkEdgeKindValues) # {} /\ (WorkItemKeyValues) # {}) THEN "eligible" ELSE "empty")
@@ -133,6 +134,10 @@ GuardEnabled_ObserveReadinessOpen(expected_revision, observed_at_utc_ms, child_j
     /\ (IF (due_at_utc_ms = None) THEN TRUE ELSE ((IF "value" \in DOMAIN due_at_utc_ms THEN due_at_utc_ms["value"] ELSE None) <= observed_at_utc_ms))
     /\ (IF (not_before_utc_ms = None) THEN TRUE ELSE ((IF "value" \in DOMAIN not_before_utc_ms THEN not_before_utc_ms["value"] ELSE None) <= observed_at_utc_ms))
     /\ (IF (snoozed_until_utc_ms = None) THEN TRUE ELSE ((IF "value" \in DOMAIN snoozed_until_utc_ms THEN snoozed_until_utc_ms["value"] ELSE None) <= observed_at_utc_ms))
+
+GuardEnabled_UnblockBlocked(expected_revision) ==
+    /\ phase = "Blocked"
+    /\ (revision = expected_revision)
 
 GuardEnabled_BlockOpen(expected_revision) ==
     /\ phase = "Open"
@@ -1507,6 +1512,10 @@ Checked_ObserveLeaseExpiryInProgress(expected_revision, observed_at_utc_ms) ==
 
 Checked_ObserveReadinessOpen(expected_revision, observed_at_utc_ms, child_join_satisfied) ==
     /\ ObserveReadinessOpen(expected_revision, observed_at_utc_ms, child_join_satisfied)
+    /\ ambiguous_transition' = FALSE
+
+Checked_UnblockBlocked(expected_revision) ==
+    /\ UnblockBlocked(expected_revision)
     /\ ambiguous_transition' = FALSE
 
 Checked_BlockOpen(expected_revision) ==
@@ -3896,6 +3905,7 @@ ExclusivityNext ==
     \/ (phase = "InProgress") /\ \E expected_revision \in {revision} : Checked_ReleaseInProgress(expected_revision)
     \/ (phase = "InProgress") /\ \E expected_revision \in {revision} : \E observed_at_utc_ms \in 0..2 : Checked_ObserveLeaseExpiryInProgress(expected_revision, observed_at_utc_ms)
     \/ (phase = "Open") /\ \E expected_revision \in {revision} : \E observed_at_utc_ms \in 0..2 : Checked_ObserveReadinessOpen(expected_revision, observed_at_utc_ms, TRUE)
+    \/ (phase = "Blocked") /\ \E expected_revision \in {revision} : Checked_UnblockBlocked(expected_revision)
     \/ (phase = "Open") /\ \E expected_revision \in {revision} : Checked_BlockOpen(expected_revision)
     \/ (phase = "InProgress") /\ \E expected_revision \in {revision} : Checked_BlockInProgress(expected_revision)
     \/ (phase = "Blocked") /\ \E expected_revision \in {revision} : Checked_BlockBlocked(expected_revision)

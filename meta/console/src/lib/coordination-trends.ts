@@ -65,7 +65,7 @@ const COORDINATION = new Set([
   "identity_remove", "identity_list", "identity_get", "identity_directory",
   "workgraph_create", "workgraph_get", "workgraph_list", "workgraph_ready",
   "workgraph_snapshot", "workgraph_events", "workgraph_claim", "workgraph_release",
-  "workgraph_update", "workgraph_policy_escalate", "workgraph_block", "workgraph_close",
+  "workgraph_update", "workgraph_policy_escalate", "workgraph_block", "workgraph_unblock", "workgraph_close",
   "workgraph_link", "workgraph_add_evidence", "workgraph_attention_reassign",
   "workgraph_wait", "workgraph_wait_status",
   "workgraph_order_offer", "workgraph_order_accept", "workgraph_order_decline",

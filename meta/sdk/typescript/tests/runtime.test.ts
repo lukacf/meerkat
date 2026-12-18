@@ -4218,6 +4218,40 @@ describe("MobHandle.workgraphBlock()", () => {
   });
 });
 
+describe("MobHandle.workgraphUnblock()", () => {
+  it("sends the blocked revision and returns the reopened item", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+    setResponse(() => ({ item: { ...WG_ITEM_WIRE, revision: 3 } }));
+
+    const item = await handle.workgraphUnblock("work_1", 2);
+    assert.deepEqual(calls, [{
+      method: "meta/workgraph/unblock",
+      params: { id: "work_1", expected_revision: 2 },
+    }]);
+    assert.equal(item.status, "open");
+    assert.equal(item.revision, 3);
+    assert.equal(item.targetsNotRead, undefined);
+  });
+
+  it("forwards only namespace and preserves a committed write when targets cannot be read", async () => {
+    const { handle, calls, setResponse } = createMockRuntime();
+    const options = { namespace: "planning", waitNote: "pending review" };
+    const targets = { cause: "read_failed_after_write" };
+    setResponse(() => ({
+      item: { ...WG_ITEM_WIRE, namespace: options.namespace, revision: 3 },
+      targets_not_read: targets,
+    }));
+
+    const item = await handle.workgraphUnblock("work_1", 2, options);
+    assert.deepEqual(calls, [{
+      method: "meta/workgraph/unblock",
+      params: { id: "work_1", expected_revision: 2, namespace: "planning" },
+    }]);
+    assert.deepEqual(item.targetsNotRead, targets);
+    assert.equal(item.revision, 3);
+  });
+});
+
 describe("MobHandle.workgraphLink()", () => {
   it("sends kind/from_id/to_id and parses the {edge} wrapped result", async () => {
     const { handle, calls, setResponse } = createMockRuntime();

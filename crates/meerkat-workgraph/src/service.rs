@@ -4064,6 +4064,23 @@ impl WorkGraphService {
             .await
     }
 
+    /// Lift an explicit block at the observed revision. A worker must
+    /// still claim the open item through the ordinary eligibility checks.
+    pub async fn unblock(
+        &self,
+        realm_id: Option<String>,
+        namespace: Option<WorkNamespace>,
+        id: WorkItemId,
+        expected_revision: u64,
+    ) -> Result<WorkItem, WorkGraphError> {
+        let now = self.store.get_store_time_utc().await?;
+        let item = self.get(realm_id, namespace, id).await?;
+        let expected_previous_revision = item.revision;
+        let (item, event) = WorkGraphMachine::unblock_item(item, expected_revision, now)?;
+        self.update_item_as_written(item, expected_previous_revision, event, now)
+            .await
+    }
+
     pub async fn close(&self, request: CloseWorkItemRequest) -> Result<WorkItem, WorkGraphError> {
         self.close_answering_bindings(request)
             .await

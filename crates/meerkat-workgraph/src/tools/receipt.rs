@@ -120,6 +120,7 @@ pub(crate) enum Change {
     },
     PolicyEscalated,
     Blocked,
+    Unblocked,
     Closed,
     EvidenceAdded {
         evidence_id: String,
@@ -222,7 +223,7 @@ struct Receipt<'a> {
     revision: u64,
     status: WorkStatus,
     /// Who holds the item after the write. Absent when nobody does: a
-    /// release, a block and a close leave the item without an owner.
+    /// release, block, unblock or close leaves the item without an owner.
     #[serde(skip_serializing_if = "Option::is_none")]
     owner: Option<OwnerHead>,
     /// When the write happened: the item's `updated_at` after it, and its

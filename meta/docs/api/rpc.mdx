@@ -8388,8 +8388,8 @@ value says nothing of audiences answers every caller as before.
   deleting verb and removes only terminal attention-binding rows. The event
   stream keeps the history.
 - A `parent` edge points from the child (`from_id`) to the parent (`to_id`);
-  use `blocks` only when the target must not be ready until the source is
-  terminally resolved.
+  a `blocks` edge keeps the target ineligible until the source is
+  `completed`. A failed or cancelled source leaves that dependency unresolved.
 - `close` without `status` records `completed`. Pass `status` explicitly when
   the outcome is anything else.
 
@@ -8419,8 +8419,36 @@ The note follows the item's audience. On update, pass
 `{"op":"set","value":{"reason":"Waiting for review","resume_when":"Review attached"}}`
 as `wait_note` or use `{"op":"clear"}`. Omitting the field leaves it alone.
 An optional `snoozed_until` timestamp on the same update defers readiness
-in that revision. A manual block has no automatic return to open.
-Neither clearing the note nor reaching the time clears a block.
+in that revision. Neither clearing the note nor reaching the time clears
+a manual block.
+
+### Resume a manually blocked item
+
+If claim fails even with an empty `waiting_on`, read the item's `status`
+and `revision` with `meta/workgraph/get`. When the manual stop has cleared,
+a caller with the same management rights as `meta/workgraph/block` can
+return that `blocked` item to `open` in its granted namespace.
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "meta/workgraph/unblock",
+  "params": {"id": "work_review_route", "expected_revision": 7}
+}
+```
+
+On success, `result.item` has revision 8 and no owner. The `unblocked` event
+extends the item's history. Evidence, metadata, wait notes and dependencies
+remain intact. Check `meta/workgraph/ready` again. Child joins, dependencies
+and time gates can still prevent a claim. Claim eligible work separately
+with `meta/workgraph/claim` and the current revision. On a stale revision or
+lost response, read the item again before deciding whether to retry.
+
+On a Meta SDK `MobHandle`, the same unblock call is
+`await mob.workgraph_unblock("work_review_route", 7)` in Python
+or `await mob.workgraphUnblock("work_review_route", 7)` in
+TypeScript. Both return the updated `WorkGraphItem`.
 
 ### Read methods (ABAC `workgraph.view`)
 
@@ -8454,7 +8482,8 @@ The paging rules are Meerkat's (`docs/api/rpc.mdx`, `workgraph/list`).
 | `meta/workgraph/release` | `{id, expected_revision, namespace?}`; on the console the claim's owner releases it, and so does an access admin: an admin's release of someone else's claim is a break-glass release, whose Released event in the work graph's events records the admin and the released claim under `break_glass`. Anyone else is refused `-32030` `access_denied`, an open console's caller without a token `-32057` `person_authentication_required`. The release is bound to `expected_revision`, and the console reads the caller's grants again after its item read. The stdio gateway releases any claim | `{item}` |
 | `meta/workgraph/dispose` | Signed-in Console only. `{key, action, items, retained?, reason, namespace?}` | Atomic receipt with `realm_id`, `namespace`, `actor`, `at`, `key`, `action`, `reason`, `items` and any `retained` pin |
 | `meta/workgraph/close` | `{id, expected_revision, status?, namespace?}`; `status` is `completed` (default), `cancelled`, or `failed` | `{item}` |
-| `meta/workgraph/block` | `{id, expected_revision, namespace?, wait_note?}`; blocker edges are `link` with kind `blocks` | `{item}` |
+| `meta/workgraph/block` | `{id, expected_revision, namespace?, wait_note?}` drops the claim and sets `blocked` | `{item}` |
+| `meta/workgraph/unblock` | `{id, expected_revision, namespace?}` [returns a blocked item to open](#resume-a-manually-blocked-item) without claiming it | `{item}` |
 | `meta/workgraph/link` | `{kind, from_id, to_id, namespace?}`; `kind` is `blocks`, `parent`, `related`, `supersedes`, or `derived_from` | `{edge: WorkEdge}` |
 | `meta/workgraph/evidence/add` | `{id, expected_revision, evidence: {kind, id, label?, summary?, withdraws?}, namespace?}`; `evidence` is an object, not a string; `withdraws` lists the ids of earlier evidence on the item that the new ref withdraws (nothing is removed; a withdrawal of an unknown id, of the ref's own id, of another withdrawal, or of confirmation or execution evidence is refused `-32602`) | `{item}` |
 | `meta/workgraph/policy/escalate` | `{binding_id, id, expected_revision, completion_policy, namespace?}`; the authority witness is fetched server-side from `binding_id`, `authority_projection` is rejected | `{item}` |
@@ -8469,7 +8498,7 @@ The paging rules are Meerkat's (`docs/api/rpc.mdx`, `workgraph/list`).
 | `meta/workgraph/attention/reconcile` | console surface only, access admins only: `{binding_id, expected_revision, item_revision, starts, reason (required, non-empty), namespace?}`; reconciles the one attention ledger record it names, while the gateway runs (the offline form is `meta_gateway storage-reconcile-attention`; see the configuration reference, "WorkGraph"). `expected_revision` is the binding's revision, `item_revision` the item's and `starts` the record's start count, as `goal/status` shows them; the ledger compares them with what the store holds. The principal is the authenticated console principal, never a wire param. A caller that is not an access admin, and every caller of a console with no access configuration, gets `-32030`, and `meta/capabilities` does not list the method to it | `{reconciled: {record, item_revision, starts}}` |
 
 A write that committed is never answered as an error for the read made after
-it. `claim`, `release`, `close`, `block`, `evidence/add`, `policy/escalate`,
+it. `claim`, `release`, `close`, `block`, `unblock`, `evidence/add`, `policy/escalate`,
 `goal/confirm` and `goal/request_close` answer the item as the write left it,
 with its finish-by target read after the write. Where that read fails the
 result is still a success: `item` carries its other members and no

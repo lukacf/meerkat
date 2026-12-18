@@ -14041,6 +14041,26 @@ workgraph_ObserveReadinessOpen(arg_expected_revision, arg_observed_at_utc_ms, ar
        /\ model_step_count' = model_step_count + 1
 
 
+workgraph_UnblockBlocked(arg_expected_revision) ==
+    /\ \E packet \in SeqElements(pending_inputs) :
+       /\ packet.machine = "workgraph"
+       /\ packet.variant = "Unblock"
+       /\ packet.payload.expected_revision = arg_expected_revision
+       /\ ~HigherPriorityReady("workgraph_authority")
+       /\ workgraph_phase = "Blocked"
+       /\ (workgraph_revision = packet.payload.expected_revision)
+       /\ workgraph_phase' = "Open"
+       /\ workgraph_revision' = (workgraph_revision) + 1
+       /\ UnchangedFrame_86d4e231134093d9
+       /\ pending_inputs' = SeqRemove(pending_inputs, packet)
+       /\ observed_inputs' = observed_inputs
+       /\ pending_routes' = pending_routes
+       /\ delivered_routes' = delivered_routes
+       /\ emitted_effects' = emitted_effects \cup { [machine |-> "workgraph", variant |-> "Unblocked", payload |-> [tag |-> "unit"], effect_id |-> (model_step_count + 1), source_transition |-> "UnblockBlocked"] }
+       /\ observed_transitions' = observed_transitions \cup {[machine |-> "workgraph", transition |-> "UnblockBlocked", actor |-> "workgraph_authority", step |-> (model_step_count + 1), from_phase |-> workgraph_phase, to_phase |-> "Open"]}
+       /\ model_step_count' = model_step_count + 1
+
+
 workgraph_BlockOpen(arg_expected_revision) ==
     /\ \E packet \in SeqElements(pending_inputs) :
        /\ packet.machine = "workgraph"
@@ -26300,6 +26320,7 @@ EntryPacketAdmissible_workgraph(packet) ==
     \/ /\ (packet.variant = "Release") /\ (workgraph_phase = "InProgress") /\ (((workgraph_revision = packet.payload.expected_revision) /\ (workgraph_claim_owner_key # None)))
     \/ /\ (packet.variant = "ObserveLeaseExpiry") /\ (workgraph_phase = "InProgress") /\ ((workgraph_revision = packet.payload.expected_revision)) /\ ((workgraph_claim_owner_key # None)) /\ ((workgraph_lease_expires_at_utc_ms # None)) /\ (((IF "value" \in DOMAIN workgraph_lease_expires_at_utc_ms THEN workgraph_lease_expires_at_utc_ms["value"] ELSE None) <= packet.payload.observed_at_utc_ms))
     \/ /\ (packet.variant = "ObserveReadiness") /\ (workgraph_phase = "Open") /\ ((workgraph_revision = packet.payload.expected_revision)) /\ ((workgraph_unresolved_blocker_count = 0)) /\ (packet.payload.child_join_satisfied) /\ ((IF (workgraph_due_at_utc_ms = None) THEN TRUE ELSE ((IF "value" \in DOMAIN workgraph_due_at_utc_ms THEN workgraph_due_at_utc_ms["value"] ELSE None) <= packet.payload.observed_at_utc_ms))) /\ ((IF (workgraph_not_before_utc_ms = None) THEN TRUE ELSE ((IF "value" \in DOMAIN workgraph_not_before_utc_ms THEN workgraph_not_before_utc_ms["value"] ELSE None) <= packet.payload.observed_at_utc_ms))) /\ ((IF (workgraph_snoozed_until_utc_ms = None) THEN TRUE ELSE ((IF "value" \in DOMAIN workgraph_snoozed_until_utc_ms THEN workgraph_snoozed_until_utc_ms["value"] ELSE None) <= packet.payload.observed_at_utc_ms)))
+    \/ /\ (packet.variant = "Unblock") /\ (workgraph_phase = "Blocked") /\ ((workgraph_revision = packet.payload.expected_revision))
     \/ /\ (packet.variant = "Block") /\ (workgraph_phase = "Open") /\ ((workgraph_revision = packet.payload.expected_revision))
     \/ /\ (packet.variant = "Block") /\ (workgraph_phase = "InProgress") /\ ((workgraph_revision = packet.payload.expected_revision))
     \/ /\ (packet.variant = "Block") /\ (workgraph_phase = "Blocked") /\ ((workgraph_revision = packet.payload.expected_revision))
@@ -27746,6 +27767,7 @@ CoreNext ==
     \/ \E arg_expected_revision \in {workgraph_revision} : workgraph_ReleaseInProgress(arg_expected_revision)
     \/ \E arg_expected_revision \in {workgraph_revision} : \E arg_observed_at_utc_ms \in 0..2 : workgraph_ObserveLeaseExpiryInProgress(arg_expected_revision, arg_observed_at_utc_ms)
     \/ \E arg_expected_revision \in {workgraph_revision} : \E arg_observed_at_utc_ms \in 0..2 : workgraph_ObserveReadinessOpen(arg_expected_revision, arg_observed_at_utc_ms, TRUE)
+    \/ \E arg_expected_revision \in {workgraph_revision} : workgraph_UnblockBlocked(arg_expected_revision)
     \/ \E arg_expected_revision \in {workgraph_revision} : workgraph_BlockOpen(arg_expected_revision)
     \/ \E arg_expected_revision \in {workgraph_revision} : workgraph_BlockInProgress(arg_expected_revision)
     \/ \E arg_expected_revision \in {workgraph_revision} : workgraph_BlockBlocked(arg_expected_revision)

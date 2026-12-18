@@ -332,6 +332,15 @@ ObserveReadinessOpen(expected_revision, observed_at_utc_ms, child_join_satisfied
     /\ UnchangedFrame_a4ebdae9c5aa0a2c
 
 
+UnblockBlocked(expected_revision) ==
+    /\ phase = "Blocked"
+    /\ (revision = expected_revision)
+    /\ phase' = "Open"
+    /\ model_step_count' = model_step_count + 1
+    /\ revision' = (revision) + 1
+    /\ UnchangedFrame_a4ebdae9c5aa0a2c
+
+
 BlockOpen(expected_revision) ==
     /\ phase = "Open"
     /\ (revision = expected_revision)
@@ -3035,6 +3044,7 @@ Next ==
     \/ (phase = "InProgress") /\ \E expected_revision \in {revision} : ReleaseInProgress(expected_revision)
     \/ (phase = "InProgress") /\ \E expected_revision \in {revision} : \E observed_at_utc_ms \in 0..2 : ObserveLeaseExpiryInProgress(expected_revision, observed_at_utc_ms)
     \/ (phase = "Open") /\ \E expected_revision \in {revision} : \E observed_at_utc_ms \in 0..2 : ObserveReadinessOpen(expected_revision, observed_at_utc_ms, TRUE)
+    \/ (phase = "Blocked") /\ \E expected_revision \in {revision} : UnblockBlocked(expected_revision)
     \/ (phase = "Open") /\ \E expected_revision \in {revision} : BlockOpen(expected_revision)
     \/ (phase = "InProgress") /\ \E expected_revision \in {revision} : BlockInProgress(expected_revision)
     \/ (phase = "Blocked") /\ \E expected_revision \in {revision} : BlockBlocked(expected_revision)

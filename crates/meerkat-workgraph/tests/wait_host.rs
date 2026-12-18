@@ -583,6 +583,7 @@ async fn the_wait_is_offered_only_while_a_timer_is_installed_and_arms_before_it_
     let mut catalog_then_hosted = names(&workgraph_tools_list());
     catalog_then_hosted.push(WAIT.to_string());
     catalog_then_hosted.push(WorkGraphHostedToolContract::WaitStatus.name().to_string());
+    catalog_then_hosted.push(WorkGraphHostedToolContract::Unblock.name().to_string());
     assert_eq!(
         names(&offered_workgraph_tools_list(&service)),
         catalog_then_hosted

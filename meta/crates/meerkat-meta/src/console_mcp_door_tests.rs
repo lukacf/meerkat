@@ -3135,6 +3135,10 @@ async fn scoped_calls_do_not_reach_privileged_or_indirect_operations() {
             "meta_update_work",
             json!({"id":"work","expected_revision":1,"answer":"full"}),
         ),
+        (
+            "meta_unblock_work",
+            json!({"id":"work","expected_revision":1,"wait_note":null}),
+        ),
         ("meta_update_agent", json!({"requester":"operator"})),
         ("meta_list_agents", json!({"url":"https://other.invalid"})),
     ] {

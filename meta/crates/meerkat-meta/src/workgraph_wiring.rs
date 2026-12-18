@@ -5679,6 +5679,7 @@ comms = true
             ),
             ("meta/workgraph/release", serde_json::json!({})),
             ("meta/workgraph/block", serde_json::json!({})),
+            ("meta/workgraph/unblock", serde_json::json!({})),
             (
                 "meta/workgraph/close",
                 serde_json::json!({ "status": "cancelled" }),

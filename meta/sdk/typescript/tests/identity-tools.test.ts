@@ -352,6 +352,10 @@ describe("agent tools: the typed page", () => {
     assert.equal(units.comms.preset, "on");
     assert.equal(units.comms.entries.length, 5);
     for (const entry of units.comms.entries) assert.deepEqual(entry.add, given, entry.name);
+    // The hosted tools follow the item, order and register catalogs.
+    assert.deepEqual(units.workgraph.entries.slice(-3).map((entry) => entry.name), [
+      "workgraph_wait", "workgraph_wait_status", "workgraph_unblock",
+    ]);
     for (const family of ["shell", "memory", "workgraph", "mob", "schedule", "image_generation"]) {
       assert.equal(units[family].preset, "off", family);
       assert.ok(units[family].entries.length > 0, family);

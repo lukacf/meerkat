@@ -4706,6 +4706,7 @@ export interface WorkRulingRead {
 }
 
 export interface WorkItemClaim {
+  claim_revision?: number | null;
   claimed_at: string;
   expiry_observed_at?: string | null;
   lease_expires_at?: string | null;
@@ -6413,7 +6414,7 @@ export type WorkEvidenceKind = "host_confirmation" | "principal_confirmation" | 
 
 export type WorkExchangeId = string;
 
-export type WorkGraphEventKind = "created" | "updated" | "readiness_observed" | "claimed" | "released" | "blocked" | "closed" | "linked" | "evidence_added" | "attention_created" | "attention_updated" | "execution_bound" | "execution_transitioned";
+export type WorkGraphEventKind = "created" | "updated" | "readiness_observed" | "claimed" | "released" | "blocked" | "unblocked" | "closed" | "linked" | "evidence_added" | "attention_created" | "attention_updated" | "execution_bound" | "execution_transitioned";
 
 export interface WireWorkOrderRefusalActorRequired {
   code: "actor_required";
@@ -6777,7 +6778,7 @@ export const WORK_DECISION_DURATIONS = ["once", "standing", "unspecified"] as co
 export const WORK_REGISTER_REFUSAL_CODES = ["actor_required", "responsibility_not_found", "responsibility_exists", "work_not_held", "not_a_child", "not_responsible", "participant_not_seated", "participant_exists", "proposal_not_found", "proposal_not_open", "not_the_decider", "outside_decider_scope", "work_not_under_responsibility", "ruling_not_operative", "stale_register_version", "not_the_successor", "authority_not_live", "authority_not_known", "replacement_too_narrow"] as const;
 export type WorkRegisterRefusalCode = typeof WORK_REGISTER_REFUSAL_CODES[number];
 
-export const WORK_GRAPH_EVENT_KINDS = ["created", "updated", "readiness_observed", "claimed", "released", "blocked", "closed", "linked", "evidence_added", "attention_created", "attention_updated", "execution_bound", "execution_transitioned"] as const;
+export const WORK_GRAPH_EVENT_KINDS = ["created", "updated", "readiness_observed", "claimed", "released", "blocked", "unblocked", "closed", "linked", "evidence_added", "attention_created", "attention_updated", "execution_bound", "execution_transitioned"] as const;
 
 export type McpLiveOperation = "add" | "remove" | "reload";
 
@@ -10133,6 +10134,7 @@ export function parseWorkWaitStatusPage(value: unknown): WorkWaitStatusPage {
 export function parseWorkItemClaim(value: unknown): WorkItemClaim {
   const data = expectWireObject(value, "WorkItemClaim");
   return {
+    ...(data["claim_revision"] === undefined || data["claim_revision"] === null ? {} : { claim_revision: expectWireInteger(data["claim_revision"], "WorkItemClaim.claim_revision") }),
     claimed_at: expectWireString(requireWireField(data, "claimed_at", "WorkItemClaim"), "WorkItemClaim.claimed_at"),
     ...(data["expiry_observed_at"] === undefined || data["expiry_observed_at"] === null ? {} : { expiry_observed_at: expectWireString(data["expiry_observed_at"], "WorkItemClaim.expiry_observed_at") }),
     ...(data["lease_expires_at"] === undefined || data["lease_expires_at"] === null ? {} : { lease_expires_at: expectWireString(data["lease_expires_at"], "WorkItemClaim.lease_expires_at") }),
@@ -10213,7 +10215,7 @@ export function parseWorkEdgeKind(value: unknown): WorkEdgeKind {
 
 /** Fail-closed wire parser for WorkGraphEventKind (K21): throws MeerkatError(INVALID_RESPONSE). */
 export function parseWorkGraphEventKind(value: unknown): WorkGraphEventKind {
-  return expectWireEnum(value, ["created", "updated", "readiness_observed", "claimed", "released", "blocked", "closed", "linked", "evidence_added", "attention_created", "attention_updated", "execution_bound", "execution_transitioned"], "WorkGraphEventKind") as WorkGraphEventKind;
+  return expectWireEnum(value, ["created", "updated", "readiness_observed", "claimed", "released", "blocked", "unblocked", "closed", "linked", "evidence_added", "attention_created", "attention_updated", "execution_bound", "execution_transitioned"], "WorkGraphEventKind") as WorkGraphEventKind;
 }
 
 /** Fail-closed wire parser for WorkGraphEventRecord (K21): throws MeerkatError(INVALID_RESPONSE). */

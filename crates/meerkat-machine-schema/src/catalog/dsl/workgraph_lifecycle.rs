@@ -748,6 +748,7 @@ machine! {
                 child_join_satisfied: bool,
             },
             Block { expected_revision: u64 },
+            Unblock { expected_revision: u64 },
             RefreshEligibility { unresolved_blocker_count: u64 },
             ClassifyChildJoin {
                 active_child_count: u64,
@@ -898,6 +899,7 @@ machine! {
             Released,
             LeaseExpiryObserved,
             ReadinessObserved,
+            Unblocked,
             Blocked,
             LinkValidated,
             Closed { terminal_state: WorkLifecycleState, at_utc_ms: u64 },
@@ -1199,6 +1201,7 @@ machine! {
         disposition LeaseExpiryObserved => local seam NoOwnerRealization,
         disposition ReadinessObserved => local seam NoOwnerRealization,
         disposition Blocked => local seam NoOwnerRealization,
+        disposition Unblocked => local seam NoOwnerRealization,
         disposition LinkValidated => local seam NoOwnerRealization,
         disposition Closed => routed [WorkAttentionLifecycleMachine] seam NoOwnerRealization,
         disposition EvidenceAdded => local seam NoOwnerRealization,
@@ -1541,6 +1544,18 @@ machine! {
             update { self.revision += 1; }
             to Open
             emit ReadinessObserved
+        }
+
+        // Lift only the explicit hold. A new Claim must independently
+        // satisfy all eligibility gates at the new revision.
+        transition UnblockBlocked {
+            on input Unblock { expected_revision }
+            guard { self.lifecycle_phase == Phase::Blocked && self.revision == expected_revision }
+            update {
+                self.revision += 1;
+            }
+            to Open
+            emit Unblocked
         }
 
         transition BlockOpen {

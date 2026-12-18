@@ -532,6 +532,138 @@ rust_test(
 )
 
 rust_test(
+    name = "manual_unblock_test",
+    aliases = aliases(
+        package_name = "crates/meerkat-workgraph",
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    crate_name = "manual_unblock",
+    crate_root = "tests/manual_unblock.rs",
+    crate_features = [
+        "machine-schema-exports",
+        "schema",
+        "skills",
+    ],
+    edition = "2024",
+    rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
+    compile_data = [
+        "Cargo.toml",
+        "skills/work-orders/SKILL.md",
+        "skills/workgraph-workflow/SKILL.md",
+        "src/order_service.rs",
+        "src/service.rs",
+        "src/service/targets.rs",
+        "src/store/sqlite_hand_over.rs",
+        "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
+    ],
+    srcs = [
+        "tests/manual_unblock.rs",
+    ],
+    visibility = ["//visibility:public"],
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.9.27",
+        "CARGO_BIN_NAME": "manual_unblock",
+        "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
+    },
+    tags = [
+        "fast",
+    ],
+    size = "medium",
+    timeout = "long",
+    data = [],
+    env = {
+        "RUST_MIN_STACK": "8388608",
+        "RUST_TEST_THREADS": "1",
+    },
+    proc_macro_deps = all_crate_deps(
+        package_name = "crates/meerkat-workgraph",
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//crates/meerkat-capabilities:meerkat_capabilities",
+        "//crates/meerkat-core:meerkat_core",
+        "//crates/meerkat-machine-schema:meerkat_machine_schema",
+        "//crates/meerkat-skills:meerkat_skills",
+        "//crates/meerkat-sqlite:meerkat_sqlite",
+        "//crates/meerkat-workgraph:meerkat_workgraph",
+    ] + all_crate_deps(
+        package_name = "crates/meerkat-workgraph",
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
+    name = "mixed_dependency_cycles_test",
+    aliases = aliases(
+        package_name = "crates/meerkat-workgraph",
+        normal = True,
+        normal_dev = True,
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    crate_name = "mixed_dependency_cycles",
+    crate_root = "tests/mixed_dependency_cycles.rs",
+    crate_features = [
+        "machine-schema-exports",
+        "schema",
+        "skills",
+    ],
+    edition = "2024",
+    rustc_flags = WORKSPACE_LINT_RUSTC_FLAGS,
+    compile_data = [
+        "Cargo.toml",
+        "skills/work-orders/SKILL.md",
+        "skills/workgraph-workflow/SKILL.md",
+        "src/order_service.rs",
+        "src/service.rs",
+        "src/service/targets.rs",
+        "src/store/sqlite_hand_over.rs",
+        "tests/data/attention_weighing_ledger_v1/workgraph.sqlite",
+    ],
+    srcs = [
+        "tests/mixed_dependency_cycles.rs",
+    ],
+    visibility = ["//visibility:public"],
+    rustc_env = {
+        "CARGO_PKG_VERSION": "0.9.27",
+        "CARGO_BIN_NAME": "mixed_dependency_cycles",
+        "CARGO_MANIFEST_DIR": "./crates/meerkat-workgraph",
+    },
+    tags = [
+        "fast",
+    ],
+    size = "medium",
+    timeout = "long",
+    data = [],
+    env = {
+        "RUST_MIN_STACK": "8388608",
+        "RUST_TEST_THREADS": "1",
+    },
+    proc_macro_deps = all_crate_deps(
+        package_name = "crates/meerkat-workgraph",
+        proc_macro = True,
+        proc_macro_dev = True,
+    ),
+    deps = [
+        "//crates/meerkat-capabilities:meerkat_capabilities",
+        "//crates/meerkat-core:meerkat_core",
+        "//crates/meerkat-machine-schema:meerkat_machine_schema",
+        "//crates/meerkat-skills:meerkat_skills",
+        "//crates/meerkat-sqlite:meerkat_sqlite",
+        "//crates/meerkat-workgraph:meerkat_workgraph",
+    ] + all_crate_deps(
+        package_name = "crates/meerkat-workgraph",
+        normal = True,
+        normal_dev = True,
+    ),
+)
+
+rust_test(
     name = "named_audiences_test",
     aliases = aliases(
         package_name = "crates/meerkat-workgraph",
@@ -1338,7 +1470,9 @@ test_suite(
         ":finish_by_caller_results_test",
         ":finish_by_contracts_test",
         ":keyed_finish_by_contracts_test",
+        ":manual_unblock_test",
         ":meerkat_workgraph_unit_test",
+        ":mixed_dependency_cycles_test",
         ":named_audiences_test",
         ":recent_evidence_test",
         ":wait_checklist_audiences_test",

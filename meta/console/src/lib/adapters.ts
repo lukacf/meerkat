@@ -1439,6 +1439,7 @@ export const WORKGRAPH_TOOL_NAMES = new Set([
   "workgraph_update",
   "workgraph_policy_escalate",
   "workgraph_block",
+  "workgraph_unblock",
   "workgraph_close",
   "workgraph_link",
   "workgraph_add_evidence",
@@ -1747,6 +1748,7 @@ const WORKGRAPH_RECEIPT_KINDS: ReadonlySet<string> = new Set([
   "updated",
   "policy_escalated",
   "blocked",
+  "unblocked",
   "closed",
   "evidence_added",
 ]);
@@ -2061,6 +2063,7 @@ const WORKGRAPH_FAILURE_ACTIONS: Readonly<Record<string, string>> = {
   workgraph_update: "update a work item",
   workgraph_policy_escalate: "tighten the completion policy",
   workgraph_block: "mark a work item blocked",
+  workgraph_unblock: "unblock a work item",
   workgraph_close: "close a work item",
   workgraph_link: "link work items",
   workgraph_add_evidence: "add evidence to a work item",

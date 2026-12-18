@@ -1,9 +1,9 @@
-//! Closing a `blocked` work item, through the tools as a session is given
+//! Unblocking or closing an item through the tools as a session is given
 //! them: the session adapter over the tool surface, with the runtime
 //! identity of the calling session in the dispatch context.
 //!
-//! A blocked item holds no claim and takes none, so it leaves `blocked` by a
-//! close alone. Three things decide that close, and the rows keep them apart:
+//! A blocked item holds no claim and takes none. Unblocking returns it to
+//! open without a claim. Alternatively, three things decide a direct close:
 //! the lifecycle (the item is blocked, at the revision the caller read), the
 //! caller (any session that has the tools and is given the item; holding a
 //! claim is no condition) and the evidence (the item's completion policy,
@@ -24,7 +24,7 @@ use crate::{
 
 /// The session that parks an item.
 const PARKING: &str = "019e63c2-0000-7000-8000-0000000000d1";
-/// The session that closes it. It parked nothing and claims nothing.
+/// The second session, which may either close the item or lift its hold.
 const CLOSING: &str = "019e63c2-0000-7000-8000-0000000000d2";
 /// The session a goal is bound to. It makes no call in these rows.
 const BOUND: &str = "019e63c2-0000-7000-8000-0000000000d3";
@@ -139,6 +139,127 @@ async fn parked_item(service: &WorkGraphService, how: Parked, title: &str) -> (S
             )
         }
     }
+}
+
+/// A manual hold can end without closing the item. The receipt identifies
+/// the write and lets the agent make a separate claim if the item is ready.
+#[tokio::test]
+async fn a_session_can_lift_a_manual_hold_before_claiming_the_same_item() {
+    let service = WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new()));
+    let tools = CurrentSessionWorkGraphToolDispatcher::new(
+        Arc::new(WorkGraphToolSurface::new(service.clone())),
+        session(CLOSING),
+    );
+    let definitions = tools.tools();
+    let definition = |name: &str| definitions.iter().find(|tool| tool.name == name).unwrap();
+    let unblock = definition("workgraph_unblock");
+    assert_eq!(
+        unblock.input_schema,
+        definition("workgraph_block").input_schema
+    );
+    assert!(
+        unblock.input_schema["properties"]
+            .get("wait_note")
+            .is_none()
+    );
+    for name in ["workgraph_block", "workgraph_claim"] {
+        assert!(definition(name).description.contains("workgraph_unblock"));
+    }
+    for how in [Parked::ByBlock, Parked::AtCreation] {
+        let (id, revision) = parked_item(&service, how, "manual hold").await;
+        let args = json!({ "id": id, "expected_revision": revision });
+        let mut claim = args.clone();
+        claim["owner"] = json!({ "key": WorkOwnerKey::session(CLOSING).unwrap() });
+        let refused = try_call(&service, CLOSING, "workgraph_claim", claim.clone())
+            .await
+            .expect_err("cannot claim a manual hold");
+        assert!(refused.contains("workgraph_unblock"), "{refused}");
+
+        let history = events_of(&service, &id).await;
+        for (key, invalid) in [
+            ("answer", json!("brief")),
+            ("wait_note", json!({"op": "clear"})),
+            ("owner", claim["owner"].clone()),
+            ("expected_revision", json!(revision + 1)),
+        ] {
+            let mut wrong = args.clone();
+            wrong[key] = invalid;
+            try_call(&service, CLOSING, "workgraph_unblock", wrong)
+                .await
+                .expect_err("invalid or stale unblock");
+        }
+        assert_eq!(events_of(&service, &id).await, history);
+
+        let answer = call(&service, CLOSING, "workgraph_unblock", args.clone()).await;
+        let receipt = &answer["receipt"];
+        assert_eq!(receipt["id"], id);
+        assert_eq!(receipt["revision"], revision + 1);
+        assert_eq!(receipt["status"], "open");
+        assert_eq!(receipt["changed"], json!({ "kind": "unblocked" }));
+        assert!(receipt.get("owner").is_none());
+        let item = read(&service, CLOSING, &id).await;
+        assert_eq!(item["revision"], receipt["revision"]);
+        assert!(item.get("claim").is_none_or(Value::is_null));
+        let seq = receipt["seq"].as_i64().unwrap();
+        let feed = call(
+            &service,
+            CLOSING,
+            "workgraph_events",
+            json!({ "after_seq": seq - 1 }),
+        )
+        .await;
+        let event = &feed["events"][0];
+        assert_eq!(event["seq"], seq);
+        assert_eq!(event["item_id"], id);
+        assert_eq!(event["actor"]["id"], CLOSING);
+        assert_eq!(event["kind"], "unblocked");
+
+        let mut current = args.clone();
+        current["expected_revision"] = receipt["revision"].clone();
+        for attempt in [args, current] {
+            try_call(&service, CLOSING, "workgraph_unblock", attempt)
+                .await
+                .expect_err("neither a stale nor a fresh repeat can unblock an open item");
+        }
+        assert_eq!(events_of(&service, &id).await.len(), history.len() + 1);
+        claim["expected_revision"] = receipt["revision"].clone();
+        let claimed = call(&service, CLOSING, "workgraph_claim", claim).await;
+        assert_eq!(claimed["receipt"]["changed"]["kind"], "claimed");
+    }
+}
+
+#[tokio::test]
+async fn unblocking_preserves_other_readiness_conditions() {
+    let service = WorkGraphService::new(Arc::new(MemoryWorkGraphStore::new()));
+    let created = call(
+        &service,
+        PARKING,
+        "workgraph_create",
+        json!({"title": "later", "status": "blocked", "not_before": "2099-01-01T00:00:00Z"}),
+    )
+    .await;
+    let blocked = &created["receipt"];
+    let opened = call(
+        &service,
+        CLOSING,
+        "workgraph_unblock",
+        json!({"id": blocked["id"], "expected_revision": blocked["revision"], "answer": "full"}),
+    )
+    .await;
+    let item = &opened["item"];
+    assert_eq!(item["status"], "open");
+    assert_eq!(item["not_before"], "2099-01-01T00:00:00Z");
+    let ready = call(&service, CLOSING, "workgraph_ready", json!({})).await;
+    assert_eq!(ready["rows"], json!([]));
+    try_call(
+        &service,
+        CLOSING,
+        "workgraph_claim",
+        json!({"id": item["id"], "expected_revision": item["revision"],
+               "owner": { "key": WorkOwnerKey::session(CLOSING).unwrap() }}),
+    )
+    .await
+    .expect_err("a future not_before still gates the claim");
 }
 
 /// A BLOCKED ITEM IS CLOSED FROM `blocked`, WITH NO CLAIM. Whether it was

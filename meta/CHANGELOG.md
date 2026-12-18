@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- Recover a blocked WorkGraph item in the Console with **Unblock**, through
+  `meta/workgraph/unblock`, or with the Console MCP tool `meta_unblock_work`.
+  This requires the same management access as blocking an item. The item
+  opens without a claim. Refresh readiness before claiming it.
+
+### Breaking
+
+- Upgrade all readers of a shared WorkGraph store before the first unblock.
+  Older readers cannot decode the new `unblocked` event.
+
 ## [0.9.27] - 2026-12-18
 
 ### Added

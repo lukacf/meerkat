@@ -8839,6 +8839,24 @@ async def test_list_workgraph_events_rejects_non_list_events() -> None:
     assert excinfo.value.code == "INVALID_RESPONSE"
 
 
+def test_workgraph_events_and_records_decode_unblocked_and_reject_unknown_kinds() -> None:
+    from meerkat import WorkGraphEventsResponse, WorkGraphFeedPage
+
+    event = {
+        "at": "2026-12-18T10:00:00Z",
+        "realm_id": "example",
+        "namespace": "default",
+        "item_id": "item-1",
+    }
+    events = [{**event, "seq": 7, "kind": "blocked"}, {**event, "seq": 8, "kind": "unblocked"}]
+    for decode in (WorkGraphEventsResponse.from_wire, WorkGraphFeedPage.from_wire):
+        page = decode({"events": events})
+        assert [(row.seq, row.kind) for row in page.events] == [(7, "blocked"), (8, "unblocked")]
+        with pytest.raises(MeerkatError) as excinfo:
+            decode({"events": [{**event, "kind": "unknown_kind"}]})
+        assert excinfo.value.code == "INVALID_RESPONSE"
+
+
 @pytest.mark.asyncio
 async def test_list_workgraph_event_records_reads_events_as_recorded() -> None:
     """The recorded read is a way of its own beside the released event read:
@@ -8966,6 +8984,26 @@ async def test_get_workgraph_item_rejects_invalid_status_enum() -> None:
         await client.get_workgraph_item("i1")
     assert excinfo.value.code == "INVALID_RESPONSE"
     assert "status" in str(excinfo.value)
+
+
+def test_workgraph_claim_revision_preserves_older_positional_claims() -> None:
+    from meerkat import WorkItemClaim
+
+    claim = {
+        "owner": {"key": {"kind": "agent", "id": "worker"}},
+        "claimed_at": "2026-12-18T10:00:00Z",
+        "expiry_observed_at": "2026-12-18T10:02:00Z",
+        "lease_expires_at": "2026-12-18T10:01:00Z",
+    }
+    earlier = WorkItemClaim.from_wire(claim)
+    assert earlier.claim_revision is None
+    assert earlier == WorkItemClaim(
+        claim["claimed_at"], earlier.owner, claim["expiry_observed_at"], claim["lease_expires_at"]
+    )
+    assert WorkItemClaim.from_wire({**claim, "claim_revision": 7}) == replace(earlier, claim_revision=7)
+    with pytest.raises(MeerkatError) as excinfo:
+        WorkItemClaim.from_wire({**claim, "claim_revision": True})
+    assert excinfo.value.code == "INVALID_RESPONSE"
 
 
 @pytest.mark.asyncio

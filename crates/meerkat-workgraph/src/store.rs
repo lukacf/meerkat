@@ -12969,6 +12969,7 @@ fn replay_event_tx(tx: &Transaction<'_>, event: &WorkGraphEvent) -> Result<(), W
         | WorkGraphEventKind::Claimed
         | WorkGraphEventKind::Released
         | WorkGraphEventKind::Blocked
+        | WorkGraphEventKind::Unblocked
         | WorkGraphEventKind::Closed
         | WorkGraphEventKind::EvidenceAdded => {
             // The event's item is the row as it was recorded: the released

@@ -430,6 +430,7 @@ impl<'a, O: AudienceObservation> ReaderJudgment<'a, O> {
             | WorkGraphEventKind::Claimed
             | WorkGraphEventKind::Released
             | WorkGraphEventKind::Blocked
+            | WorkGraphEventKind::Unblocked
             | WorkGraphEventKind::Closed
             | WorkGraphEventKind::EvidenceAdded => event.item_id.is_some(),
             WorkGraphEventKind::Linked => {

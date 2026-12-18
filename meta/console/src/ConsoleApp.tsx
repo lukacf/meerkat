@@ -1863,6 +1863,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   const [workSnapshotOffered, setWorkSnapshotOffered] = React.useState(false);
   const [dispositionOffered, setDispositionOffered] = React.useState(false);
   const [workUpdateOffered, setWorkUpdateOffered] = React.useState(false);
+  const [workUnblockOffered, setWorkUnblockOffered] = React.useState(false);
   const [workOrdersOffer, setWorkOrdersOffer] = React.useState<ConsoleWorkOrdersOffer>(NO_CONSOLE_WORK_ORDERS);
   // Whether the gateway serves the reads of the agents' records: the
   // details pane then shows who asked for an agent and when, and the roster
@@ -4147,6 +4148,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         setWorkSnapshotOffered(capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.workgraphSnapshot)));
         setDispositionOffered(capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.workgraphDispose)));
         setWorkUpdateOffered(capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.workgraphUpdate)));
+        setWorkUnblockOffered(capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.workgraphUnblock)));
         setAgentRecordOffered(
           capabilities.methods.includes(consoleCommandMethod(CONSOLE_COMMAND_NAMES.getAgentRecord)),
         );
@@ -4171,6 +4173,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         setWorkSnapshotOffered(false);
         setDispositionOffered(false);
         setWorkUpdateOffered(false);
+        setWorkUnblockOffered(false);
         setAgentRecordOffered(false);
         setAgentListOffered(false);
         setRoutingOffered(false);
@@ -7475,6 +7478,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
       command:
         | typeof CONSOLE_COMMAND_NAMES.workgraphClaim
         | typeof CONSOLE_COMMAND_NAMES.workgraphRelease
+        | typeof CONSOLE_COMMAND_NAMES.workgraphUnblock
         | typeof CONSOLE_COMMAND_NAMES.workgraphClose
         | typeof CONSOLE_COMMAND_NAMES.workgraphGoalConfirm
         | typeof CONSOLE_COMMAND_NAMES.workgraphGoalRequestClose
@@ -7616,13 +7620,14 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         // The gateway owns a claim by the connection's caller, so the
         // request names no owner. A caller who can own nothing is offered
         // no claim, and only a signed-in person confirms a goal.
-        onClaim: workGraphClaimant === undefined ? undefined : ({ itemId, revision }: { itemId: string; revision?: number }) =>
+        onClaim: workGraphClaimant === undefined ? undefined : ({ itemId, revision, namespace }: { itemId: string; revision?: number; namespace?: string }) =>
           dispatch(
             revision,
             { id: itemId },
             (expectedRevision) =>
               runWorkGraphCommand(CONSOLE_COMMAND_NAMES.workgraphClaim, {
                 id: itemId,
+                ...(namespace ? { namespace } : {}),
                 expected_revision: expectedRevision,
               }, cardIdentity),
           ),
@@ -8897,6 +8902,16 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
           onKeepItem={setWorkGraphKeptItem}
           onReadActivity={() => void readWorkGraphActivityData().catch(() => {})}
           onClaim={workGraphPanelHandlers.onClaim}
+          onUnblock={canManageWorkGraph && workUnblockOffered ? ({ itemId, namespace, revision }) => {
+            if (teamVisitRef.current !== teamVisit) return;
+            if (revision === undefined) {
+              void holdUnobservedWorkGraphAction({ id: itemId });
+              return;
+            }
+            void runWorkGraphCommand(CONSOLE_COMMAND_NAMES.workgraphUnblock, {
+              id: itemId, namespace, expected_revision: revision,
+            });
+          } : undefined}
           onClose={workGraphPanelHandlers.onClose}
           canRelease={(item) => workGraphMayRelease(item, { principal: workGraphClaimant, canAdminister: workGraphAdmin })}
           onRelease={({ itemId, revision }) => {

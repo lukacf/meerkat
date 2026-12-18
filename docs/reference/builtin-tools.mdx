@@ -91,7 +91,8 @@ may apply explicit presets of their own.
 | `workgraph_claim` | WorkGraph | No | `work_graph` | Claim an item |
 | `workgraph_release` | WorkGraph | No | `work_graph` | Release a claim |
 | `workgraph_update` | WorkGraph | No | `work_graph` | Update item fields |
-| `workgraph_block` | WorkGraph | No | `work_graph` | Mark an item blocked |
+| `workgraph_block` | WorkGraph | No | `work_graph` | Block an item and drop its claim |
+| `workgraph_unblock` | WorkGraph | No | `work_graph` | Return a blocked item to open without claiming it |
 | `workgraph_close` | WorkGraph | No | `work_graph` | Close an item terminally |
 | `workgraph_link` | WorkGraph | No | `work_graph` | Add an edge |
 | `workgraph_add_evidence` | WorkGraph | No | `work_graph` | Add evidence |
@@ -1368,7 +1369,8 @@ attention controls.
 | `workgraph_claim` | Claim an item with expected revision and typed owner |
 | `workgraph_release` | Release an active claim |
 | `workgraph_update` | Update mutable fields |
-| `workgraph_block` | Mark an item blocked |
+| `workgraph_block` | Block an item and drop its claim |
+| `workgraph_unblock` | [Remove a manual block](/guides/workgraph#resume-a-manually-blocked-item) with `id`, `expected_revision` and optional `namespace`. Check readiness and claim separately. |
 | `workgraph_close` | Close as `completed`, `cancelled`, or `failed` |
 | `workgraph_link` | Add an edge |
 | `workgraph_add_evidence` | Add an evidence reference |

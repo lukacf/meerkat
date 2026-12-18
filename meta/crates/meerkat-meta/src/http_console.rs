@@ -4145,6 +4145,7 @@ const CONSOLE_METHODS_SERVED_PER_MOB: &[&str] = &[
     "meta/workgraph/ready",
     "meta/workgraph/release",
     "meta/workgraph/snapshot",
+    "meta/workgraph/unblock",
     "meta/workgraph/update",
 ];
 

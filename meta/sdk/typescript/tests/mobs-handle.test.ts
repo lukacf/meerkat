@@ -140,7 +140,7 @@ const WIRE_METHODS: ReadonlySet<string> = new Set(
   meta/workgraph/orders/withdraw
   meta/workgraph/policy/escalate
   meta/workgraph/ready meta/workgraph/release meta/workgraph/snapshot
-  meta/workgraph/update
+  meta/workgraph/unblock meta/workgraph/update
   `
     .split(/\s+/)
     .filter((name) => name !== ""),
@@ -682,7 +682,7 @@ describe("the handle of a launch's own mob names no mob on the wire", () => {
         .filter((method) => !MULTIPART_ALWAYS.has(method))
         .sort(),
     );
-    assert.equal(WIRE_METHODS.size, 183);
+    assert.equal(WIRE_METHODS.size, 184);
     assert.equal(IDENTITY_FIRST_WIRE_METHODS.size, 31);
     for (const method of IDENTITY_FIRST_WIRE_METHODS) assert.equal(WIRE_METHODS.has(method), false);
   });

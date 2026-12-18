@@ -7940,6 +7940,9 @@ struct SubmittingSendBinder {
     /// The frame's dispatch ownership, kept for as long as anything holds
     /// this binder.
     owner: Option<Arc<crate::console_aggregator::SendDispatchClaim>>,
+    /// A live caller joins the runtime-owned write after protected entry.
+    /// Dropping the caller detaches the writer, which still owns its claim.
+    unresolved_write: std::sync::Mutex<Option<tokio::task::JoinHandle<bool>>>,
 }
 
 impl SubmittingSendBinder {
@@ -7956,7 +7959,26 @@ impl SubmittingSendBinder {
             frame_id,
             mob,
             owner,
+            unresolved_write: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Wait outside protected entry, without holding the lock. On a missing
+    /// or unsuccessful write the caller still attempts the conditional mark.
+    async fn unresolved_recorded(&self) -> bool {
+        let write = self
+            .unresolved_write
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(write) = write else {
+            return false;
+        };
+        #[cfg(test)]
+        if let Some(gate) = self.aggregator.unresolved_write_gate().get() {
+            gate.waiting.notify_one();
+        }
+        matches!(write.await, Ok(true))
     }
 }
 
@@ -8009,21 +8031,32 @@ impl crate::identity_first::GovernedInputBinder for SubmittingSendBinder {
             let frame_id = self.frame_id.clone();
             let mob = self.mob.clone();
             let claim = self.owner.clone();
-            runtime.spawn(async move {
+            let write = runtime.spawn(async move {
                 let _owner = claim;
+                #[cfg(test)]
+                if let Some(gate) = aggregator.unresolved_write_gate().get() {
+                    gate.entered.notify_one();
+                    gate.release.notified().await;
+                }
                 match aggregator
                     .mark_interaction_unresolved_of_mob(mob.as_ref(), &frame_id)
                     .await
                 {
-                    // Recorded, or the send settled first.
-                    Ok(()) | Err(ConsoleSendError::State(_)) => {}
-                    Err(error) => tracing::warn!(
-                        frame_id = %frame_id,
-                        %error,
-                        "a governed console send's admission is unresolved but its record failed"
-                    ),
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::warn!(
+                            frame_id = %frame_id,
+                            %error,
+                            "a governed console send's admission is unresolved but its record failed"
+                        );
+                        false
+                    }
                 }
             });
+            *self
+                .unresolved_write
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(write);
         }
     }
 }
@@ -8847,7 +8880,7 @@ async fn console_send_identity_first_governed(
     // state, unless its replay began it), and its binder records the send's
     // submission when its bind answers bound: a hold is recorded only on a
     // dispatch before that.
-    let governed = match governed {
+    let submitting = match governed {
         Some(inner) => {
             if !dispatching {
                 aggregator
@@ -8860,11 +8893,13 @@ async fn console_send_identity_first_governed(
                 accepted.input_frame_id.clone(),
                 mob.cloned(),
                 claim.clone(),
-            ))
-                as Arc<dyn crate::identity_first::GovernedInputBinder>)
+            )))
         }
         None => None,
     };
+    let governed = submitting
+        .as_ref()
+        .map(|binder| binder.clone() as Arc<dyn crate::identity_first::GovernedInputBinder>);
 
     if let Some(events) = console_events {
         events
@@ -8943,9 +8978,14 @@ async fn console_send_identity_first_governed(
                     // Unresolved, not failed: the input may have run. The
                     // send stays submitted, its answer recorded, until the
                     // runtime's evidence settles it.
-                    if let Err(mark) = aggregator
-                        .mark_interaction_unresolved_of_mob(mob, &accepted.input_frame_id)
-                        .await
+                    let recorded = match submitting {
+                        Some(binder) => binder.unresolved_recorded().await,
+                        None => false,
+                    };
+                    if !recorded
+                        && let Err(mark) = aggregator
+                            .mark_interaction_unresolved_of_mob(mob, &accepted.input_frame_id)
+                            .await
                     {
                         tracing::warn!(
                             identity = %identity,
@@ -9075,12 +9115,17 @@ async fn console_send_identity_first_governed(
                     // Unresolved, not failed: the input may have run. The
                     // send stays submitted, its answer recorded, until the
                     // runtime's evidence settles it.
-                    if let Err(mark) = dispatch_aggregator
-                        .mark_interaction_unresolved_of_mob(
-                            dispatch_mob.as_ref(),
-                            &dispatch_accepted.input_frame_id,
-                        )
-                        .await
+                    let recorded = match submitting {
+                        Some(binder) => binder.unresolved_recorded().await,
+                        None => false,
+                    };
+                    if !recorded
+                        && let Err(mark) = dispatch_aggregator
+                            .mark_interaction_unresolved_of_mob(
+                                dispatch_mob.as_ref(),
+                                &dispatch_accepted.input_frame_id,
+                            )
+                            .await
                     {
                         tracing::warn!(
                             identity = %dispatch_identity,

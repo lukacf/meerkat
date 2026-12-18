@@ -331,6 +331,14 @@ impl ConsoleAggregatorId {
     }
 }
 
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct UnresolvedWriteGate {
+    pub(crate) entered: tokio::sync::Notify,
+    pub(crate) waiting: tokio::sync::Notify,
+    pub(crate) release: tokio::sync::Notify,
+}
+
 struct AggregatorInner {
     /// Which aggregator this is ([`MetaConsoleAggregator::id`]).
     id: ConsoleAggregatorId,
@@ -466,6 +474,8 @@ struct AggregatorInner {
     /// The live dispatch owner of each console send frame in this process,
     /// shared with every policy view (see [`SendDispatchClaims`]).
     send_dispatch_claims: Arc<SendDispatchClaims>,
+    #[cfg(test)]
+    unresolved_write_gate: std::sync::OnceLock<UnresolvedWriteGate>,
     /// The streamed blocks whose delta rows the projection compacts (see
     /// [`delta_compaction`]), shared with every policy view: a dedupe cache
     /// over the console log's durable rows, holding no lifecycle.
@@ -1728,6 +1738,8 @@ impl MetaConsoleAggregator {
                 log_retention: Arc::new(retention::LogRetentionState::default()),
                 #[cfg(test)]
                 send_admission_override: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                unresolved_write_gate: std::sync::OnceLock::new(),
             }),
             member_scope: None,
         }
@@ -1860,6 +1872,8 @@ impl MetaConsoleAggregator {
                 log_retention: owner.log_retention.clone(),
                 #[cfg(test)]
                 send_admission_override: std::sync::Mutex::new(None),
+                #[cfg(test)]
+                unresolved_write_gate: std::sync::OnceLock::new(),
             }),
             member_scope: self.member_scope.clone(),
         };
@@ -6514,6 +6528,11 @@ impl MetaConsoleAggregator {
         .await
         .map_err(ConsoleSendError::Log)?;
         Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unresolved_write_gate(&self) -> &std::sync::OnceLock<UnresolvedWriteGate> {
+        &self.inner.unresolved_write_gate
     }
 
     /// Whether a live dispatch owns the send frame `frame_id`.

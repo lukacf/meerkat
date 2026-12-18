@@ -99,6 +99,7 @@ impl MetaRuntimeHandle {
         RuntimeShutdownReport {
             terminated_modules,
             orphan_processes,
+            delivery_settlement: self.delivery_calls.shutdown_snapshot(),
             physical_cleanup,
         }
     }

@@ -1600,6 +1600,16 @@ export interface UnifiedModuleEvent {
 export type UnifiedEvent = UnifiedAgentEvent | UnifiedModuleEvent;
 ```
 
+`handle.sendDelivery({ resolution, payload, idempotency_key })` returns a
+`DeliveryResult`. Inspect `status` and `attempts`. A status of `sent` confirms
+adapter acceptance. For `unconfirmed`, reconcile with the adapter before
+sending again. `handle.deliveryHistory()` exposes the same typed results
+in `deliveries`. See [Delivery](/concepts/delivery) for replay limits.
+
+`handle.gatingAuditPage(limit, afterAuditId?)` returns `entries`, `nextCursor`,
+`gap` and `retention`. Pass `nextCursor` on the next read. Resynchronize if
+`gap` is true. Use `handle.gatingAudit(limit)` for just the newest entries.
+
 `handle.gatingDecide(...)` returns the decision plus `approverId`, `outcome`,
 `decidedAtMs`, `reason`, and `nextPendingId`. These added fields are optional for
 compatibility with existing TypeScript objects; parsed responses use `null` when

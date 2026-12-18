@@ -46,9 +46,22 @@ describe("the route and delivery join", () => {
     expect(finance.deliveries[0].retried).toBe("retried 1 time");
     expect(model.unmatched.map((view) => view.id)).toEqual(["d3"]);
     expect(model.approximate).toBe(true);
-    expect(model.totals).toEqual({ routes: 2, deliveries: 3, delivered: 2, failed: 1 });
+    expect(model.totals).toEqual({ routes: 2, deliveries: 3, accepted: 2, failed: 1, unconfirmed: 0 });
     // Newest first, whatever order the history read gave.
     expect(model.deliveries.map((view) => view.id)).toEqual(["d3", "d2", "d1"]);
+  });
+
+  it("keeps an uncertain dispatch distinct from both acceptance and failure", () => {
+    const model = buildRoutingModel({
+      routes: [route("alerts", "ops@example.com")],
+      deliveries: [
+        delivery("d1", "alerts", "ops@example.com", 1),
+        delivery("d2", "alerts", "ops@example.com", 2, "unconfirmed"),
+      ],
+    });
+    expect(model.totals).toMatchObject({ accepted: 1, failed: 0, unconfirmed: 1 });
+    expect(model.routes[0]).toMatchObject({ tone: "warn", statusWords: "1 of 2 unconfirmed" });
+    expect(model.routes[0].last).toMatchObject({ tone: "warn", word: "Unconfirmed", retried: null });
   });
 
   it("lists a delivery under every route that shares its recipient, sink and module", () => {
@@ -92,7 +105,8 @@ describe("routing words", () => {
     expect(recipientKind("https://hooks.example.com/x", "webhook", isAgent)).toBe("url");
     expect(recipientKind("+44 20 7946 0000", "sms", isAgent)).toBe("phone");
     expect(recipientKind("queue:refunds", "queue", isAgent)).toBe("other");
-    expect(deliveryWord("sent")).toBe("Delivered");
+    expect(deliveryWord("sent")).toBe("Accepted");
+    expect(deliveryWord("unconfirmed")).toBe("Unconfirmed");
     expect(deliveryWord("dead_letter")).toBe("Gave up");
     expect(deliveryWord("custom_state")).toBe("Custom state");
     expect(retriedWords(1)).toBe("not retried");

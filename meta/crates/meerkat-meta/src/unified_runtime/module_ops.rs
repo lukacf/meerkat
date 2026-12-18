@@ -64,13 +64,18 @@ impl UnifiedRuntime {
         run_blocking(|| rt.resolve_routing(request))
     }
 
-    /// Send delivery — runs blocking MCP boundary call via `block_in_place`.
+    /// Reserve an attempt, then await the module without holding the runtime lock.
     pub async fn send_delivery(
         &self,
         request: DeliverySendRequest,
     ) -> Result<DeliveryRecord, DeliverySendError> {
-        let mut rt = self.module_runtime.lock().await;
-        run_blocking(|| rt.send_delivery(request))
+        crate::runtime::MetaRuntimeHandle::send_on(&self.module_runtime, request).await
+    }
+
+    /// Current outstanding adapter calls, even after a shutdown deadline.
+    /// The shutdown report itself remains a snapshot.
+    pub async fn outstanding_deliveries(&self) -> usize {
+        self.module_runtime.lock().await.outstanding_deliveries()
     }
 
     pub async fn list_runtime_routes(&self) -> Vec<RuntimeRoute> {

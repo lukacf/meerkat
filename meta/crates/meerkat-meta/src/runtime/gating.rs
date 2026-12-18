@@ -164,23 +164,33 @@ pub(crate) fn is_legacy_sequential_pending_id(pending_id: &str) -> bool {
 
 /// How an approval notification ended, for the `approval_notification`
 /// audit event:
-/// - `acknowledged`: the delivery owner reports it sent;
-/// - `not_delivered`: the delivery owner reports another status;
+/// - `acknowledged`: the adapter accepted the dispatch
+/// - `not_delivered`: the adapter refused the dispatch
 /// - `not_sent`: refused before the delivery module was called;
 /// - `unknown`: the module call failed, so it may or may not have gone out.
 fn approval_notification_disposition(
     sent: &Result<DeliveryRecord, DeliverySendError>,
 ) -> &'static str {
     match sent {
-        Ok(record) if record.status == "sent" => "acknowledged",
-        Ok(_) => "not_delivered",
-        Err(DeliverySendError::DeliveryBoundary(RuntimeBoundaryError::Mcp(
-            McpBoundaryError::McpRequired { .. },
-        ))) => "not_sent",
-        Err(DeliverySendError::DeliveryBoundary(_)) => "unknown",
-        // Every other refusal happens before the delivery module is called.
+        Ok(DeliveryRecord {
+            status: DeliveryStatus::Sent,
+            ..
+        }) => "acknowledged",
+        Ok(DeliveryRecord {
+            status: DeliveryStatus::Failed,
+            ..
+        }) => "not_delivered",
+        Ok(DeliveryRecord {
+            status: DeliveryStatus::Unconfirmed,
+            ..
+        })
+        | Err(DeliverySendError::MobRetired) => "unknown",
+        // Boundary errors are returned only before tools/call. Once
+        // entered, missing evidence is an Unconfirmed receipt.
         Err(
-            DeliverySendError::DeliveryModuleNotLoaded
+            DeliverySendError::DeliveryBoundary(_)
+            | DeliverySendError::DispatchBusy
+            | DeliverySendError::DeliveryModuleNotLoaded
             | DeliverySendError::InvalidRouteTarget(_)
             | DeliverySendError::InvalidRouteId
             | DeliverySendError::UnknownRouteId(_)
@@ -1039,7 +1049,7 @@ impl MetaRuntimeHandle {
                     });
                     let disposition = approval_notification_disposition(&sent);
                     let (delivery_id, error) = match &sent {
-                        Ok(record) if record.status == "sent" => {
+                        Ok(record) if record.status == DeliveryStatus::Sent => {
                             (Some(record.delivery_id.clone()), None)
                         }
                         Ok(record) => (
@@ -2531,8 +2541,9 @@ mod gating_identity_tests {
 mod notification_disposition_tests {
     use super::*;
 
-    fn record(status: &str) -> DeliveryRecord {
+    fn record(status: DeliveryStatus) -> DeliveryRecord {
         DeliveryRecord {
+            receipt_contract: crate::runtime::DeliveryReceiptContract::AdapterReceiptV1,
             delivery_id: "delivery-000001".to_string(),
             route_id: "route-1".to_string(),
             mob_id: None,
@@ -2540,8 +2551,12 @@ mod notification_disposition_tests {
             sink: "email".to_string(),
             target_module: "delivery".to_string(),
             payload: Value::Null,
-            status: status.to_string(),
-            attempts: Vec::new(),
+            status,
+            attempts: vec![crate::runtime::DeliveryAttempt {
+                attempt: 1,
+                status,
+                backoff_ms: 0,
+            }],
             first_attempt_ms: 0,
             final_attempt_ms: 0,
             idempotency_key: None,
@@ -2552,12 +2567,16 @@ mod notification_disposition_tests {
     #[test]
     fn dispositions_separate_acknowledged_rejected_pre_entry_and_unknown() {
         assert_eq!(
-            approval_notification_disposition(&Ok(record("sent"))),
+            approval_notification_disposition(&Ok(record(DeliveryStatus::Sent))),
             "acknowledged"
         );
         assert_eq!(
-            approval_notification_disposition(&Ok(record("failed"))),
+            approval_notification_disposition(&Ok(record(DeliveryStatus::Failed))),
             "not_delivered"
+        );
+        assert_eq!(
+            approval_notification_disposition(&Ok(record(DeliveryStatus::Unconfirmed))),
+            "unknown"
         );
         for pre_entry in [
             DeliverySendError::DeliveryModuleNotLoaded,
@@ -2582,7 +2601,7 @@ mod notification_disposition_tests {
                     timeout_ms: 1,
                 })
             ))),
-            "unknown"
+            "not_sent"
         );
     }
 }

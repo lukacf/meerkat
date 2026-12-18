@@ -16,7 +16,6 @@
     clippy::useless_vec
 )]
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -38,30 +37,12 @@ const DELAY_ON_ENV: &str = "META_PHASE_C_DELAY_ON";
 const DELAY_MS_ENV: &str = "META_PHASE_C_DELAY_MS";
 
 fn fixture_binary_path() -> PathBuf {
-    if let Ok(path) = std::env::var("CARGO_BIN_EXE_mcp_fixture") {
-        return PathBuf::from(path);
-    }
-
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root");
-    let binary_path = workspace_root
-        .join("target")
-        .join("debug")
-        .join("mcp_fixture");
-    if binary_path.exists() {
-        return binary_path;
-    }
-
-    let status = Command::new("cargo")
-        .args(["build", "-p", "meerkat-meta", "--bin", "mcp_fixture"])
-        .current_dir(workspace_root)
-        .status()
-        .expect("build mcp_fixture");
-    assert!(status.success(), "building mcp_fixture must succeed");
-    binary_path
+    // An archived nextest run can relocate the binary. Otherwise Cargo
+    // already built the fixture as part of this integration target.
+    std::env::var_os("CARGO_BIN_EXE_mcp_fixture").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_mcp_fixture")),
+        PathBuf::from,
+    )
 }
 
 fn fixture_module(id: &str, fixture_binary: &std::path::Path) -> ModuleConfig {
@@ -203,6 +184,10 @@ fn phase0_contract_009_runtime_routes_and_delivery_history_project_without_host_
         json!("vip@example.com")
     );
     assert_eq!(history["result"]["deliveries"][0]["sink"], json!("sms"));
+    assert_eq!(
+        history["result"]["deliveries"][0]["receipt_contract"],
+        json!("adapter_receipt_v1")
+    );
     assert_eq!(
         history["result"]["deliveries"][0]["target_module"],
         json!("delivery")
@@ -560,6 +545,7 @@ fn a_keyed_retry_of_one_mob_is_not_sent_again_because_another_mob_was_busy() {
         Some("kept-key"),
     );
     let of_the_default = resolve_for_the_default_mob(&mut runtime, Some(10_000));
+    let own = send_for(&mut runtime, None, &of_the_default, Some("kept-key")).unwrap();
     let busy = (0..BUSY)
         .filter(|_| send_for(&mut runtime, None, &of_the_default, None).is_ok())
         .count();
@@ -571,6 +557,12 @@ fn a_keyed_retry_of_one_mob_is_not_sent_again_because_another_mob_was_busy() {
     );
     let second_history = deliveries_of(&runtime, Some("second"));
     let default_history = deliveries_of(&runtime, None);
+    assert!(!default_history.contains(&own));
+    assert_eq!(
+        send_for(&mut runtime, None, &of_the_default, Some("kept-key")).unwrap(),
+        own,
+        "an unkeyed history rollover does not release a replay key"
+    );
     let send_events = delivery_send_events(&runtime);
     runtime.shutdown();
 
@@ -583,8 +575,8 @@ fn a_keyed_retry_of_one_mob_is_not_sent_again_because_another_mob_was_busy() {
     );
     assert_eq!(
         send_events,
-        BUSY + 1,
-        "the retry made no delivery of its own"
+        BUSY + 2,
+        "neither retry made a delivery of its own"
     );
     assert_eq!(
         default_history.len(),
@@ -827,10 +819,12 @@ fn a_resolution_whose_mob_was_edited_is_refused_whatever_mob_it_is_sent_for() {
         "an edited resolution was not refused as expected:\n{}",
         wrong.join("\n")
     );
+    // An edited resolution must get the same refusal for every payload.
+    // Only a caller with the canonical route may learn about a mismatch.
     assert!(
         matches!(
             with_another_payload,
-            Err(DeliverySendError::IdempotencyPayloadMismatch)
+            Err(DeliverySendError::ForgedResolution)
         ),
         "under a used key with another payload: {with_another_payload:?}"
     );
@@ -934,6 +928,7 @@ fn an_approval_notice_is_a_delivery_of_the_mob_its_action_came_from() {
                 "first_attempt_ms",
                 "idempotency_key",
                 "payload",
+                "receipt_contract",
                 "recipient",
                 "route_id",
                 "sink",
@@ -1239,6 +1234,10 @@ fn a_resolution_and_a_delivery_of_the_default_mob_have_the_members_they_always_h
     );
     assert_eq!(sent["result"]["status"], json!("sent"), "{sent}");
     assert_eq!(
+        sent["result"]["receipt_contract"],
+        json!("adapter_receipt_v1")
+    );
+    assert_eq!(
         members(&sent["result"]),
         [
             "attempts",
@@ -1247,6 +1246,7 @@ fn a_resolution_and_a_delivery_of_the_default_mob_have_the_members_they_always_h
             "first_attempt_ms",
             "idempotency_key",
             "payload",
+            "receipt_contract",
             "recipient",
             "route_id",
             "sink",
@@ -1292,8 +1292,7 @@ fn phase10_choke_107_routing_resolve_hands_off_to_delivery_send() {
     assert_eq!(
         sent["result"]["attempts"],
         json!([
-            {"attempt":1,"status":"transient_failure","backoff_ms":250},
-            {"attempt":2,"status":"sent","backoff_ms":0}
+            {"attempt":1,"status":"sent","backoff_ms":0}
         ])
     );
 }
@@ -1476,7 +1475,7 @@ fn phase10_forged_delivery_send_resolution_is_rejected() {
 
 #[test]
 #[ignore]
-fn phase10_retry_max_greater_than_one_is_honored_deterministically() {
+fn phase10_retry_policy_does_not_invent_transient_failures() {
     let mut runtime = routing_delivery_runtime();
 
     let resolved = parse_response(&handle_meta_rpc_json(
@@ -1505,10 +1504,7 @@ fn phase10_retry_max_greater_than_one_is_honored_deterministically() {
     assert_eq!(
         sent["result"]["attempts"],
         json!([
-            {"attempt":1,"status":"transient_failure","backoff_ms":125},
-            {"attempt":2,"status":"transient_failure","backoff_ms":125},
-            {"attempt":3,"status":"transient_failure","backoff_ms":125},
-            {"attempt":4,"status":"sent","backoff_ms":0}
+            {"attempt":1,"status":"sent","backoff_ms":0}
         ])
     );
     assert_eq!(
@@ -1518,7 +1514,7 @@ fn phase10_retry_max_greater_than_one_is_honored_deterministically() {
             - sent["result"]["first_attempt_ms"]
                 .as_u64()
                 .unwrap_or_default(),
-        375
+        0
     );
 }
 
@@ -1836,6 +1832,7 @@ fn phase10_rate_limit_is_isolated_per_route_scope() {
 #[ignore]
 fn phase10_rejected_rate_limited_calls_do_not_advance_delivery_clock() {
     let mut runtime = routing_delivery_runtime();
+    let elapsed = std::time::Instant::now();
 
     let route_a = parse_response(&handle_meta_rpc_json(
         &mut runtime,
@@ -1906,15 +1903,12 @@ fn phase10_rejected_rate_limited_calls_do_not_advance_delivery_clock() {
 
     assert_eq!(first_send["result"]["status"], json!("sent"));
     assert_eq!(second_send["result"]["status"], json!("sent"));
-    assert_eq!(
-        second_send["result"]["first_attempt_ms"]
-            .as_u64()
-            .unwrap_or_default(),
-        first_send["result"]["first_attempt_ms"]
-            .as_u64()
-            .unwrap_or_default()
-            .saturating_add(1_000)
-    );
+    // Wall time may advance during the calls. None of the rejected
+    // calls adds a synthetic second to the clock.
+    let first = first_send["result"]["first_attempt_ms"].as_u64().unwrap();
+    let second = second_send["result"]["first_attempt_ms"].as_u64().unwrap();
+    assert!(second >= first);
+    assert!(u128::from(second - first) <= elapsed.elapsed().as_millis() + 50);
 }
 
 #[test]
@@ -1990,6 +1984,89 @@ fn phase10_rate_limit_cannot_be_bypassed_via_artificial_delivery_clock_advanceme
             .as_str()
             .is_some_and(|message| message.contains("rate limit exceeded for sink 'email'"))
     );
+}
+
+#[test]
+fn resuming_at_a_routing_checkpoint_includes_each_later_delivery_once() {
+    use meerkat_meta::{EventEnvelope, SubscribeRequest};
+
+    // Put the merged timeline well ahead of wall time, two ticks short of
+    // a rate-window boundary. No sleep or clock granularity assumptions.
+    const BOUNDARY_MS: u64 = 6_000_000_000_000;
+    let mut runtime = start_meta_runtime(
+        routing_delivery_config(&[], &[]),
+        vec![EventEnvelope {
+            event_id: "previous".into(),
+            source: "agent".into(),
+            timestamp_ms: BOUNDARY_MS - 2,
+            event: UnifiedEvent::Agent {
+                agent_id: "worker".into(),
+                event_type: "interaction_complete".into(),
+                payload: None,
+            },
+        }],
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let route = resolve_for_the_default_mob(&mut runtime, Some(2));
+    let initial = runtime
+        .subscribe_events(SubscribeRequest::default())
+        .unwrap();
+    let checkpoint = initial.events.last().expect("routing event");
+    assert!(checkpoint.event_id.starts_with("evt-routing-"));
+    assert_eq!(checkpoint.timestamp_ms, BOUNDARY_MS - 1);
+    let send = send_for(&mut runtime, None, &route, Some("first")).unwrap();
+    let attempt_ms = send["first_attempt_ms"].as_u64().unwrap();
+    assert!((1_000_000_000_000..BOUNDARY_MS - 2).contains(&attempt_ms));
+    assert_eq!(send["first_attempt_ms"], send["final_attempt_ms"]);
+    let resume = |runtime: &meerkat_meta::MetaRuntimeHandle, id: &str| {
+        runtime
+            .subscribe_events(SubscribeRequest {
+                last_event_id: Some(id.to_owned()),
+                ..SubscribeRequest::default()
+            })
+            .unwrap()
+    };
+    let first = resume(&runtime, &checkpoint.event_id);
+    // The protocol includes the checkpoint itself.
+    assert_eq!(first.events.len(), 2);
+    assert_eq!(first.events[0].event_id, checkpoint.event_id);
+    let event = &first.events[1];
+    assert!(event.timestamp_ms > checkpoint.timestamp_ms);
+    let UnifiedEvent::Module(module) = &event.event else {
+        panic!("expected a delivery event");
+    };
+    assert_eq!(module.module, "delivery");
+    assert_eq!(module.event_type, "send");
+    assert_eq!(module.payload["delivery_id"], send["delivery_id"]);
+    assert_eq!(module.payload["receipt_contract"], "adapter_receipt_v1");
+    assert_eq!(first.event_frames.len(), 2);
+
+    // Replay must not publish again. A second dispatch must advance even
+    // when wall time remains behind the entire merged timeline.
+    assert_eq!(
+        send_for(&mut runtime, None, &route, Some("first")).unwrap(),
+        send
+    );
+    assert_eq!(resume(&runtime, &event.event_id).events.len(), 1);
+    let second = send_for(&mut runtime, None, &route, Some("second")).unwrap();
+    let next = resume(&runtime, &event.event_id);
+    assert_eq!(next.events.len(), 2);
+    assert_eq!(next.events[0].event_id, event.event_id);
+    assert!(next.events[1].timestamp_ms > event.timestamp_ms);
+    let UnifiedEvent::Module(module) = &next.events[1].event else {
+        panic!("expected the second delivery");
+    };
+    assert_eq!(module.payload["delivery_id"], second["delivery_id"]);
+    assert!(matches!(
+        send_for(&mut runtime, None, &route, Some("third")),
+        Err(DeliverySendError::RateLimited {
+            window_start_ms: 0,
+            ..
+        })
+    ));
+    assert_eq!(delivery_send_events(&runtime), 2);
+    runtime.shutdown();
 }
 
 #[test]
@@ -2205,9 +2282,10 @@ fn phase10_idempotent_replay_survives_routing_resolution_cache_eviction() {
         forged_replay_after_eviction["error"]["message"],
         json!("Invalid params: resolution does not match the trusted route for route_id")
     );
+    assert_eq!(replay_after_eviction["result"], first_send["result"]);
     assert_eq!(
-        replay_after_eviction["result"]["delivery_id"],
-        first_send["result"]["delivery_id"]
+        replay_after_eviction["result"]["receipt_contract"],
+        json!("adapter_receipt_v1")
     );
 }
 
@@ -2260,7 +2338,7 @@ fn phase10_routing_and_delivery_paths_consume_module_boundary_outputs() {
     assert_eq!(sent_ok["result"]["sink_adapter"], json!("smtp-mock"));
     assert_eq!(sent_failed["result"]["status"], json!("failed"));
     assert_eq!(
-        sent_failed["result"]["attempts"][1]["status"],
+        sent_failed["result"]["attempts"][0]["status"],
         json!("failed")
     );
 }
@@ -2336,4 +2414,335 @@ fn phase10_runtime_route_update_surface_changes_resolve_behavior() {
         invalid_add["error"]["message"],
         json!("Invalid params: route_key must be a non-empty string")
     );
+}
+
+#[test]
+fn one_observed_attempt_per_call_even_when_the_receipt_is_inconclusive() {
+    use meerkat_meta::runtime::DeliveryStatus;
+    let scratch = tempfile::tempdir().unwrap();
+    let log = scratch.path().join("calls");
+    let mut runtime =
+        routing_delivery_runtime_with_env(&[], &[("META_PHASE_C_LOG_PATH", log.to_str().unwrap())]);
+    let resolution = resolve_for_the_default_mob(&mut runtime, Some(20));
+    let cases = [
+        (Value::Null, DeliveryStatus::Unconfirmed),
+        (json!({}), DeliveryStatus::Unconfirmed),
+        (json!(["sent"]), DeliveryStatus::Unconfirmed),
+        (json!(["sent", "local"]), DeliveryStatus::Unconfirmed),
+        (
+            json!({"adapter":"local", "force_fail":false}),
+            DeliveryStatus::Unconfirmed,
+        ),
+        (json!({"status":"future"}), DeliveryStatus::Unconfirmed),
+        (
+            json!({"status":"sent", "adapter":false}),
+            DeliveryStatus::Unconfirmed,
+        ),
+        (
+            json!({"status":"sent", "force_fail":true}),
+            DeliveryStatus::Unconfirmed,
+        ),
+        (json!({"status":"failed"}), DeliveryStatus::Failed),
+        (
+            json!({"status":"sent", "adapter":"local"}),
+            DeliveryStatus::Sent,
+        ),
+    ];
+    let count = cases.len();
+    for (i, (receipt, expected)) in cases.into_iter().enumerate() {
+        let request = DeliverySendRequest {
+            mob_id: None,
+            resolution: resolution.clone(),
+            payload: json!({"fixture_receipt":receipt,"force_fail":true}),
+            idempotency_key: Some(format!("observed-{i}")),
+        };
+        let record = runtime.send_delivery(request.clone()).unwrap();
+        assert_eq!(record.status, expected);
+        assert_eq!(record.first_attempt_ms, record.final_attempt_ms);
+        assert_eq!(record.attempts.len(), 1);
+        assert_eq!(record.attempts[0].status, expected);
+        assert_eq!(record.attempts[0].backoff_ms, 0);
+        assert_eq!(runtime.send_delivery(request).unwrap(), record);
+    }
+    assert_eq!(delivery_send_events(&runtime), count);
+    runtime.shutdown();
+    assert_eq!(
+        std::fs::read_to_string(log)
+            .unwrap()
+            .matches("delivery:call:delivery.send:")
+            .count(),
+        count
+    );
+}
+
+// Return only once the adapter has entered delivery.send and its caller
+// has gone away. Its log records the actual effect *after* the delay.
+async fn disconnected_delivery(
+    scratch: &tempfile::TempDir,
+    mob_id: &str,
+    drain_timeout: Duration,
+) -> (Arc<UnifiedRuntime>, DeliverySendRequest) {
+    let log = scratch.path().join("calls");
+    let config = routing_delivery_config(
+        &[],
+        &[
+            ("META_PHASE_C_LOG_PATH", log.to_str().unwrap()),
+            (DELAY_ON_ENV, "call_tool:delivery.send"),
+            (DELAY_MS_ENV, "1600"),
+        ],
+    );
+    let definition = MobDefinition::from_toml(&format!(
+        "[mob]\nid = \"{mob_id}\"\n[profiles.lead]\nmodel = \"gpt-5.5\"\nexternal_addressable = true\n",
+    )).unwrap();
+    let host = Arc::new(
+        Box::pin(
+            UnifiedRuntime::builder()
+                .definition(definition)
+                .module_config(config)
+                .persistent_state(scratch.path().join("state"))
+                .drain_timeout(drain_timeout)
+                .default_llm_client(Arc::new(TestClient::default()))
+                .timeout(Duration::from_secs(2))
+                .build(),
+        )
+        .await
+        .unwrap(),
+    );
+    let resolution = host
+        .resolve_routing(RoutingResolveRequest {
+            mob_id: None,
+            recipient: "recipient".into(),
+            channel: None,
+            retry_max: Some(5),
+            backoff_ms: Some(5000),
+            rate_limit_per_minute: Some(1),
+        })
+        .await
+        .unwrap();
+    let request = DeliverySendRequest {
+        mob_id: None,
+        resolution,
+        payload: json!({"text":"test"}),
+        idempotency_key: Some("slow".into()),
+    };
+    let caller = {
+        let host = Arc::clone(&host);
+        let request = request.clone();
+        tokio::spawn(async move { host.send_delivery(request).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("delivery:delay:call_tool:delivery.send")
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    caller.abort();
+    let _ = caller.await;
+    assert_eq!(host.outstanding_deliveries().await, 1);
+    (host, request)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_deadline_withholds_cleanup_and_keeps_custody_until_the_adapter_settles() {
+    use meerkat_meta::state_dir_claim::StateDirClaim;
+    use meerkat_meta::storage_layout::StorageLayoutError;
+
+    let scratch = tempfile::tempdir().unwrap();
+    let (host, request) =
+        disconnected_delivery(&scratch, "delivery-short-drain", Duration::from_millis(5)).await;
+    let log = scratch.path().join("calls");
+    let state = scratch.path().join("state");
+    let report = Box::pin(host.shutdown()).await;
+    assert_eq!(
+        report.module_shutdown.delivery_settlement,
+        meerkat_meta::DeliverySettlement::Outstanding { count: 1 },
+        "{report:?}"
+    );
+    assert!(!report.cleanup_completed());
+    assert!(!report.cleanup_retained_until_process_exit());
+    assert!(matches!(
+        host.send_delivery(request).await,
+        Err(DeliverySendError::DeliveryModuleNotLoaded)
+    ));
+    assert!(
+        !std::fs::read_to_string(&log)
+            .unwrap()
+            .contains("delivery:call:delivery.send:")
+    );
+
+    // A caller can drop its last runtime handle immediately after shutdown.
+    // No successor can claim this directory while an external send is possible.
+    drop(host);
+    assert!(matches!(
+        StateDirClaim::acquire(&state),
+        Err(StorageLayoutError::StateDirInUse { .. })
+    ));
+    let _successor = tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            match StateDirClaim::acquire(&state) {
+                Ok(claim) => break claim,
+                Err(StorageLayoutError::StateDirInUse { .. }) => {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(error) => panic!("unexpected state claim error: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("the detached task releases custody after settlement");
+    assert_eq!(
+        std::fs::read_to_string(log)
+            .unwrap()
+            .matches("delivery:call:delivery.send:")
+            .count(),
+        1
+    );
+    assert!(
+        !report.cleanup_completed(),
+        "the snapshot cannot change retroactively"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_with_time_to_drain_waits_for_the_adapter_and_reports_no_outstanding_delivery() {
+    let scratch = tempfile::tempdir().unwrap();
+    let (host, _) =
+        disconnected_delivery(&scratch, "delivery-long-drain", Duration::from_secs(5)).await;
+    let report = Box::pin(host.shutdown()).await;
+    assert!(report.cleanup_completed(), "{report:?}");
+    assert!(report.module_shutdown.delivery_settlement.is_drained());
+    assert_eq!(host.outstanding_deliveries().await, 0);
+    assert_eq!(host_deliveries_of(&host, None).await.len(), 1);
+    drop(
+        meerkat_meta::state_dir_claim::StateDirClaim::acquire(&scratch.path().join("state"))
+            .expect("the settled runtime releases the state directory"),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_dispatch_releases_the_owner_and_keeps_its_key_and_quota_after_disconnect() {
+    let scratch = tempfile::tempdir().unwrap();
+    let log = scratch.path().join("calls");
+    let (host, request) =
+        disconnected_delivery(&scratch, "module-dispatch", Duration::from_secs(5)).await;
+    let history = tokio::time::timeout(Duration::from_millis(800), host_deliveries_of(&host, None))
+        .await
+        .expect("a delayed adapter cannot stall history reads");
+    assert!(history.is_empty());
+    let mut mismatch = request.clone();
+    mismatch.payload = Value::Null;
+    assert!(matches!(
+        host.send_delivery(mismatch).await,
+        Err(DeliverySendError::IdempotencyPayloadMismatch)
+    ));
+    let mut other = request.clone();
+    other.idempotency_key = None;
+    assert!(matches!(
+        host.send_delivery(other).await,
+        Err(DeliverySendError::RateLimited { .. })
+    ));
+    let joined = host.send_delivery(request.clone()).await.unwrap();
+    assert_eq!(host.send_delivery(request).await.unwrap(), joined);
+    assert_eq!(host_deliveries_of(&host, None).await.len(), 1);
+    let _ = host.shutdown().await;
+    assert_eq!(
+        std::fs::read_to_string(log)
+            .unwrap()
+            .matches("delivery:call:delivery.send:")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn only_entry_spends_quota_or_publishes_an_attempt() {
+    use meerkat_meta::runtime::DeliveryStatus;
+    for (flag, entered) in [
+        ("META_PHASE_C_HIDE_TOOL", false),
+        ("META_PHASE_C_FAIL_TOOL", true),
+    ] {
+        let scratch = tempfile::tempdir().unwrap();
+        let log = scratch.path().join("calls");
+        let mut runtime = routing_delivery_runtime_with_env(
+            &[],
+            &[
+                ("META_PHASE_C_LOG_PATH", log.to_str().unwrap()),
+                (flag, "delivery.send"),
+            ],
+        );
+        let resolution = resolve_for_the_default_mob(&mut runtime, Some(1));
+        let request = DeliverySendRequest {
+            mob_id: None,
+            resolution,
+            payload: json!({"message":"local"}),
+            idempotency_key: Some("entry".into()),
+        };
+        let first = runtime.send_delivery(request.clone());
+        let again = runtime.send_delivery(request);
+        if entered {
+            let record = first.unwrap();
+            assert_eq!(record.status, DeliveryStatus::Unconfirmed);
+            assert_eq!(again.unwrap(), record);
+        } else {
+            assert!(matches!(first, Err(DeliverySendError::DeliveryBoundary(_))));
+            assert!(matches!(again, Err(DeliverySendError::DeliveryBoundary(_))));
+        }
+        let count = usize::from(entered);
+        assert_eq!(runtime.delivery_rate_window_count_entries(), count);
+        assert_eq!(delivery_send_events(&runtime), count);
+        runtime.shutdown();
+        assert_eq!(
+            std::fs::read_to_string(log)
+                .unwrap()
+                .matches("delivery:call:delivery.send:")
+                .count(),
+            count
+        );
+    }
+}
+
+#[test]
+fn require_one_consistent_receipt_across_mcp_result_blocks() {
+    use meerkat_meta::runtime::DeliveryStatus;
+    let mut runtime = routing_delivery_runtime();
+    let resolution = resolve_for_the_default_mob(&mut runtime, Some(20));
+    let sent = json!({"status":"sent","adapter":"local"});
+    for (payload, expected) in [
+        (
+            json!({"fixture_structured":sent,"fixture_blocks":[]}),
+            DeliveryStatus::Sent,
+        ),
+        (
+            json!({"fixture_structured":sent,"fixture_receipt":sent}),
+            DeliveryStatus::Sent,
+        ),
+        (
+            json!({"fixture_structured":sent,"fixture_receipt":{"status":"failed"}}),
+            DeliveryStatus::Unconfirmed,
+        ),
+        (
+            json!({"fixture_blocks":[{"type":"text","text":"{\"status\":"},{"type":"text","text":"\"sent\"}"}]}),
+            DeliveryStatus::Unconfirmed,
+        ),
+        (
+            json!({"fixture_blocks":[{"type":"text","text":"{\"status\":\"failed\",\"status\":\"sent\"}"}]}),
+            DeliveryStatus::Unconfirmed,
+        ),
+    ] {
+        let record = runtime
+            .send_delivery(DeliverySendRequest {
+                mob_id: None,
+                resolution: resolution.clone(),
+                payload,
+                idempotency_key: None,
+            })
+            .unwrap();
+        assert_eq!(record.status, expected);
+        assert_eq!(record.attempts.len(), 1);
+    }
+    runtime.shutdown();
 }

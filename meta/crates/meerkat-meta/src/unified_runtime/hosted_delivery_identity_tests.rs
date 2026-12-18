@@ -476,14 +476,15 @@ fn kept_route(mob_id: Option<&str>) -> crate::RuntimeRoute {
 /// default mob), from its wire form.
 fn kept_delivery(delivery_id: &str, mob_id: Option<&str>) -> crate::runtime::DeliveryRecord {
     let mut record = json!({
+        "receipt_contract": "adapter_receipt_v1",
         "delivery_id": delivery_id,
         "route_id": "route-1",
         "recipient": "vip@example.com",
         "sink": "sms",
         "target_module": "delivery",
         "payload": { "text": "hello" },
-        "status": "delivered",
-        "attempts": [],
+        "status": "sent",
+        "attempts": [{"attempt": 1, "status": "sent", "backoff_ms": 0}],
         "first_attempt_ms": 1,
         "final_attempt_ms": 1,
         "idempotency_key": null,

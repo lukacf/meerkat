@@ -344,6 +344,7 @@ MONOREPO_JOB_FILES = frozenset({
     "scripts/ci-resource-readings.sh",
     ".github/actions/setup-rust-ci/action.yml",
     ".github/actions/setup-sccache-ci/action.yml",
+    ".github/actions/setup-tlc-ci/action.yml",
     ".github/actions/setup-mold-ci/action.yml",
     ".github/actions/setup-cargo-tool-ci/action.yml",
 })

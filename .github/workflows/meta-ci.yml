@@ -447,7 +447,7 @@ jobs:
           }
           need 1 "^ +PASS \\[[^]]*\\] +(\\([0-9]+/[0-9]+\\) +)?meerkat-meta::sdk_productization ${row}\$"
           need 1 '^ +Summary \[[^]]*\] 1 test run: 1 passed( \(1 slow\))?, 0 skipped$'
-          need 1 '^ *TypeScript gateway acceptance: 85 named cases passed$'
+          need 1 '^ *TypeScript gateway acceptance: 86 named cases passed$'
           need 1 '^ *SDK SUMMARY typescript parity: 8 passed, 0 failed: .+'
           need 1 '^ *SDK SUMMARY typescript productization: 12 passed, 0 failed: .+'
           need 1 '^ *SDK SUMMARY python parity: 8 passed, 0 failed: .+'
@@ -1216,12 +1216,17 @@ jobs:
         uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "20"
+      # meta_machines checks the same declarations as production. Only
+      # its shard needs the pinned model checker and a JDK.
+      - if: matrix.shard == 4
+        uses: ./.github/actions/setup-tlc-ci
       # One --test per pattern; read splits the list without expanding the
       # globs against the checkout.
       - name: Integration tests
         working-directory: .
         env:
           RUST_MIN_STACK: "16777216"
+          META_MACHINE_TLC: "1"
           TESTS: ${{ matrix.tests }}
         run: |
           read -r -a patterns <<< "${TESTS}"

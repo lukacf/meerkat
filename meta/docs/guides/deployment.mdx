@@ -774,13 +774,17 @@ shutdown. It writes one of four lines, and exits with status 0 after each:
 |---------|-------|------|
 | `meta_gateway shutdown complete; exiting` | INFO | The runtime's report attests that its cleanup completed. |
 | `meta_gateway shutdown ran to its end; its durable child mobs are held until this process exits; exiting` | INFO | Every other phase completed, and durable child mobs are held until the process exits. Its exit releases them. |
-| `meta_gateway shutdown ran to its end, but the runtime's cleanup did not complete; exiting` | WARN | The report says that cleanup did not complete. `not_completed=` names the phases that did not, of `event_drain`, `mob_stop`, `identity_authority_release`, `module_shutdown`, `retired_supervisor_cleanup`, `member_mcp_settlement` and `child_mob_stand_down`. |
+| `meta_gateway shutdown ran to its end, but the runtime's cleanup did not complete; exiting` | WARN | The report says that cleanup did not complete. `not_completed=` names the phases that did not, of `event_drain`, `mob_stop`, `identity_authority_release`, `delivery_settlement`, `module_shutdown`, `retired_supervisor_cleanup`, `member_mcp_settlement` and `child_mob_stand_down`. |
 | `meta_gateway shutdown ran to its end, but the runtime gave no report of its own shutdown, so its cleanup is not attested; exiting` | WARN | The gateway has no report of the runtime's shutdown: its wait for the report ran out, or the shutdown task failed. |
 
 Before a bookend at WARN, the gateway's own warning says more: `gateway
 runtime shutdown completed without cleanup attestation` carries the stop's
 result and what became of the mob's terminal teardown, and a wait that ran
-out or a task that failed has a warning of its own.
+out or a task that failed has a warning of its own. When
+`delivery_settlement` is incomplete, the `Outstanding` count identifies
+dispatches that may still send. `UnsettledClose` means the MCP owner
+could not confirm a close. `Unknown` means the host has no settlement
+evidence. Reconcile with the adapter before retrying those deliveries.
 
 Panics are reported through the same stream at ERROR, with `thread`, `file`,
 `line`, `column` and `payload` fields, before the standard panic message

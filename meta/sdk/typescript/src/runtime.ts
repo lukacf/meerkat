@@ -392,6 +392,7 @@ import {
   type GatingDecisionResult,
   type GatingWithdrawResult,
   type GatingAuditEntry,
+  type GatingAuditPage,
   type GatingPendingEntry,
   type GatingQuestionAnswer,
   type GatingQuestionSet,
@@ -6255,12 +6256,21 @@ export class MobHandle {
   }
 
   async gatingAudit(limit = 100): Promise<GatingAuditEntry[]> {
-    const raw = await this._runtime._rpc("meta/gating/audit", { limit });
-    const entries =
-      typeof raw === "object" && raw !== null
-        ? (((raw as Record<string, unknown>).entries as unknown[]) ?? [])
-        : [];
-    return (entries as unknown[]).map(parseGatingAuditEntry);
+    return (await this.gatingAuditPage(limit)).entries;
+  }
+
+  /** Resume with nextCursor. A gap means the cursor fell outside the retained log. */
+  async gatingAuditPage(limit = 100, afterAuditId?: string): Promise<GatingAuditPage> {
+    const params: Record<string, unknown> = { limit };
+    if (afterAuditId !== undefined) params.after_audit_id = afterAuditId;
+    const raw = await this._runtime._rpc("meta/gating/audit", params);
+    const page = (raw ?? {}) as Record<string, unknown>;
+    return {
+      entries: Array.isArray(page.entries) ? page.entries.map(parseGatingAuditEntry) : [],
+      nextCursor: typeof page.next_cursor === "string" ? page.next_cursor : null,
+      gap: page.gap !== false,
+      retention: typeof page.retention === "string" ? page.retention : "unknown",
+    };
   }
 
   /**

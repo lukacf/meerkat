@@ -23,7 +23,7 @@ export type DeliveryMatch = "exact" | "recipient";
 /** What a recipient is, for its mark and its words. */
 export type RecipientKind = "agent" | "email" | "url" | "phone" | "other";
 
-export type DeliveryOutcome = "delivered" | "failed" | "pending" | "other";
+export type DeliveryOutcome = "accepted" | "unconfirmed" | "failed" | "pending" | "other";
 
 export type ModelTone = "neutral" | "info" | "ok" | "warn" | "crit" | "live";
 
@@ -41,7 +41,7 @@ export interface DeliveryView {
   word: string;
   /** Attempts recorded for it. */
   attempts: number;
-  /** "retried 1 time", only for a failed delivery (attempts are synthetic). */
+  /** "retried 1 time", only for a failed delivery. */
   retried: string | null;
   /** What was sent, in words, when the payload names it. */
   summary: string | null;
@@ -61,12 +61,12 @@ export interface RouteView {
   /** Other routes that share this route's recipient, sink and module, so a
    * delivery matched by recipient may belong to either. */
   sharedWith: string[];
-  delivered: number;
+  accepted: number;
   failed: number;
   total: number;
   last: DeliveryView | null;
   tone: ModelTone;
-  /** "4 of 12 failed", "12 delivered", "No deliveries yet". */
+  /** "4 of 12 failed", "12 accepted", "No deliveries yet". */
   statusWords: string;
 }
 
@@ -86,7 +86,7 @@ export interface RoutingModel {
   deliveries: DeliveryView[];
   /** Deliveries no configured route matches. */
   unmatched: DeliveryView[];
-  totals: { routes: number; deliveries: number; delivered: number; failed: number };
+  totals: { routes: number; deliveries: number; accepted: number; failed: number; unconfirmed: number };
   /** The time span the delivery strips share. */
   window: { start: number; end: number; clock: "epoch" | "runtime" } | null;
   /** Some route's deliveries were matched by recipient. */
@@ -134,11 +134,12 @@ export function recipientKind(recipient: string, sink: string, isAgent: (key: st
 }
 
 const OUTCOME_BY_STATUS: Record<string, DeliveryOutcome> = {
-  sent: "delivered",
-  delivered: "delivered",
-  succeeded: "delivered",
-  success: "delivered",
-  ok: "delivered",
+  unconfirmed: "unconfirmed",
+  sent: "accepted",
+  delivered: "accepted",
+  succeeded: "accepted",
+  success: "accepted",
+  ok: "accepted",
   failed: "failed",
   failure: "failed",
   delivery_failed: "failed",
@@ -154,7 +155,8 @@ const OUTCOME_BY_STATUS: Record<string, DeliveryOutcome> = {
 };
 
 const WORD_BY_STATUS: Record<string, string> = {
-  sent: "Delivered",
+  sent: "Accepted",
+  unconfirmed: "Unconfirmed",
   delivered: "Delivered",
   succeeded: "Delivered",
   success: "Delivered",
@@ -186,22 +188,24 @@ export function deliveryOutcome(status: string): DeliveryOutcome {
   return OUTCOME_BY_STATUS[normalizeStatus(status)] ?? "other";
 }
 
-/** A delivery's status in words: "Delivered" for sent, "Failed", "Queued". */
+/** A delivery's status in words: "Accepted" for sent, "Failed", "Queued". */
 export function deliveryWord(status: string): string {
   return WORD_BY_STATUS[normalizeStatus(status)] ?? (sentenceCase(status) || "Unknown");
 }
 
 function outcomeTone(outcome: DeliveryOutcome, status: string): ModelTone {
-  if (outcome === "delivered") return "ok";
+  if (outcome === "accepted") return "ok";
   if (outcome === "failed") return "crit";
+  if (outcome === "unconfirmed") return "warn";
   if (outcome === "pending") return normalizeStatus(status) === "delivering" || normalizeStatus(status) === "sending" ? "live" : "info";
   return "neutral";
 }
 
 /** "retried 1 time", "retried 3 times": only a failed delivery says how
- * often it was retried (the attempt list is synthetic). */
+ * often it was retried. */
 export function retriedWords(attempts: number): string | null {
-  const retries = Math.max(0, attempts - 1);
+  if (!attempts) return null;
+  const retries = attempts - 1;
   if (retries === 0) return "not retried";
   return `retried ${retries} ${retries === 1 ? "time" : "times"}`;
 }
@@ -240,7 +244,7 @@ export function deliverySummaries(historyResponse: unknown): Record<string, stri
 export function deliveryView(delivery: Delivery, summaries?: Readonly<Record<string, string>>): DeliveryView {
   const at = deliveryTime(delivery);
   const outcome = deliveryOutcome(delivery.status);
-  const attempts = Math.max(delivery.attempts?.length ?? 0, 1);
+  const attempts = delivery.attempts?.length ?? 0;
   return {
     delivery,
     id: delivery.delivery_id,
@@ -262,21 +266,24 @@ function targetKey(target: Pick<Route, "recipient" | "sink" | "target_module">):
 }
 
 export function deliveryStatus(deliveries: readonly DeliveryView[]) {
-  let delivered = 0;
+  let accepted = 0;
   let failed = 0;
   let pending = 0;
+  let unconfirmed = 0;
   for (const { outcome } of deliveries) {
-    if (outcome === "delivered") delivered++;
+    if (outcome === "accepted") accepted++;
     if (outcome === "failed") failed++;
     if (outcome === "pending") pending++;
+    if (outcome === "unconfirmed") unconfirmed++;
   }
   const total = deliveries.length;
-  const counts = { total, delivered, failed, last: deliveries[0] ?? null };
+  const counts = { total, accepted, failed, last: deliveries[0] ?? null };
   if (!total) return { ...counts, tone: "neutral" as const, statusWords: "No deliveries yet" };
   if (failed) return { ...counts, tone: "crit" as const, statusWords: `${failed} of ${total} failed` };
+  if (unconfirmed) return { ...counts, tone: "warn" as const, statusWords: `${unconfirmed} of ${total} unconfirmed` };
   if (pending) return { ...counts, tone: "info" as const, statusWords: pending === total ? `${pending} waiting` : `${pending} of ${total} waiting` };
-  if (delivered !== total) return { ...counts, tone: "neutral" as const, statusWords: `${delivered} of ${total} delivered` };
-  return { ...counts, tone: "ok" as const, statusWords: `${delivered} delivered` };
+  if (accepted !== total) return { ...counts, tone: "neutral" as const, statusWords: `${accepted} of ${total} accepted` };
+  return { ...counts, tone: "ok" as const, statusWords: `${accepted} accepted` };
 }
 
 /**
@@ -381,8 +388,9 @@ export function buildRoutingModel(
     totals: {
       routes: routes.length,
       deliveries: deliveries.length,
-      delivered: deliveries.filter((view) => view.outcome === "delivered").length,
+      accepted: deliveries.filter((view) => view.outcome === "accepted").length,
       failed: deliveries.filter((view) => view.outcome === "failed").length,
+      unconfirmed: deliveries.filter((view) => view.outcome === "unconfirmed").length,
     },
     window,
     approximate: routeViews.some((view) => view.match === "recipient"),
@@ -397,7 +405,7 @@ export function runtimeOffsetWords(ms: number): string {
 }
 
 /** A route in one sentence for its row's accessible name and the drawer:
- * "Email to finance-lead@example.com: 12 delivered". */
+ * "Email to finance-lead@example.com: 12 accepted". */
 export function routeSentence(view: RouteView, recipientName: string): string {
   return `${view.channelLabel} through ${view.key} to ${recipientName}: ${view.statusWords}`;
 }
@@ -405,5 +413,5 @@ export function routeSentence(view: RouteView, recipientName: string): string {
 /** A failed delivery as a sentence: "Couldn't deliver to alerts@example.com,
  * retried 1 time." */
 export function failureSentence(view: DeliveryView, recipientName: string): string {
-  return `Couldn't deliver to ${recipientName}, ${view.retried ?? "not retried"}.`;
+  return `Couldn't deliver to ${recipientName}${view.retried ? `, ${view.retried}` : ""}.`;
 }

@@ -716,12 +716,38 @@ pub struct SupervisorReport {
     pub transitions: Vec<ModuleHealthTransition>,
 }
 
+/// Snapshot of external adapter calls at the module shutdown boundary.
+/// Old reports lacking evidence never imply successful settlement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum DeliverySettlement {
+    Drained,
+    Outstanding {
+        count: u64,
+    },
+    /// An invocation returned without a settled close from the MCP owner.
+    UnsettledClose,
+    #[default]
+    Unknown,
+}
+
+impl DeliverySettlement {
+    pub fn is_drained(self) -> bool {
+        self == Self::Drained
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuntimeShutdownReport {
     pub terminated_modules: Vec<String>,
     /// Module processes whose termination was not confirmed by this shutdown.
     /// They stay owned by the runtime handle (see `physical_cleanup`).
     pub orphan_processes: u32,
+    /// Dispatches whose adapter calls had not settled when shutdown took
+    /// this snapshot. Their tasks retain the runtime and any state directory
+    /// claims until the adapter returns, including after caller cancellation.
+    #[serde(default)]
+    pub delivery_settlement: DeliverySettlement,
     /// The owners' own record of this shutdown: confirmed reaps, and every
     /// process still retained because its termination was not confirmed.
     #[serde(default = "ModuleCleanupObservation::settled")]
@@ -805,15 +831,61 @@ pub struct DeliverySendRequest {
     pub idempotency_key: Option<String>,
 }
 
+/// Evidence returned by a delivery adapter. Even a positive receipt
+/// establishes only acceptance by the adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStatus {
+    Sent,
+    Failed,
+    Unconfirmed,
+}
+
+impl DeliveryStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sent => "sent",
+            Self::Failed => "failed",
+            Self::Unconfirmed => "unconfirmed",
+        }
+    }
+}
+
+impl std::fmt::Display for DeliveryStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A delivery module's answer to one `delivery.send` call. Missing,
+/// invalid and ambiguous answers cannot establish success or refusal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeliveryReceipt {
+    pub status: DeliveryStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryAttempt {
     pub attempt: u32,
-    pub status: String,
+    pub status: DeliveryStatus,
     pub backoff_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DeliveryReceiptContract {
+    /// Exactly one dispatch classified by the adapter receipt protocol.
+    /// Older gateways could synthesize even a one-attempt success.
+    #[serde(rename = "adapter_receipt_v1")]
+    AdapterReceiptV1,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliveryRecord {
+    /// Set by the gateway, never inferred from payload or adapter text.
+    pub receipt_contract: DeliveryReceiptContract,
     pub delivery_id: String,
     pub route_id: String,
     /// The mob the delivery was sent for, when it is not the host's default
@@ -826,7 +898,7 @@ pub struct DeliveryRecord {
     pub sink: String,
     pub target_module: String,
     pub payload: Value,
-    pub status: String,
+    pub status: DeliveryStatus,
     pub attempts: Vec<DeliveryAttempt>,
     pub first_attempt_ms: u64,
     pub final_attempt_ms: u64,
@@ -1484,8 +1556,7 @@ impl std::error::Error for GatingDecideError {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DeliveryIdempotencyEntry {
-    delivery_id: String,
-    payload: Value,
+    record: Arc<DeliveryRecord>,
     canonical_resolution: RoutingResolution,
 }
 
@@ -1499,18 +1570,13 @@ struct RouterBoundaryOverrides {
     rate_limit_per_minute: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-struct DeliveryBoundaryOutcome {
-    sink_adapter: Option<String>,
-    force_fail: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct DeliveryRateWindowKey {
+    // Primary sort field so pruning visits only expired windows.
+    window_start_ms: u64,
     route_id: String,
     recipient: String,
     sink: String,
-    window_start_ms: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -1559,16 +1625,19 @@ pub struct MetaRuntimeHandle {
     /// By mob (none for the host's default mob) and route key.
     runtime_routes: BTreeMap<(Option<String>, String), RuntimeRoute>,
     delivery_sequence: u64,
-    delivery_runtime_epoch_ms: u64,
-    delivery_now_floor_ms: u64,
-    delivery_clock_ms: u64,
+    // Elapsed time controls quotas. Anchor it once to stamp real attempts
+    // in Unix milliseconds. Merged event ordering has a separate clock.
+    delivery_started_at: std::time::Instant,
+    delivery_epoch_ms: u64,
+    delivery_event_clock_ms: u64,
     /// The deliveries the host keeps, by mob (none for the host's default
     /// mob), each mob's oldest first. A mob keeps its newest
     /// `DELIVERY_HISTORY_LIMIT_MAX`: what one mob sends never drops another
     /// mob's deliveries, nor the idempotency entries that go with them.
-    delivery_history: BTreeMap<Option<String>, Vec<DeliveryRecord>>,
+    delivery_history: BTreeMap<Option<String>, std::collections::VecDeque<Arc<DeliveryRecord>>>,
     delivery_idempotency: BTreeMap<String, DeliveryIdempotencyEntry>,
-    delivery_idempotency_by_delivery: BTreeMap<String, Vec<String>>,
+    delivery_replay_order: BTreeMap<Option<String>, std::collections::VecDeque<String>>,
+    delivery_calls: delivery::Calls,
     delivery_rate_window_counts: BTreeMap<DeliveryRateWindowKey, u32>,
     /// This owner's random epoch, carried by every gate identity it mints.
     /// `None` when entropy was unavailable at boot, and on a frozen owner
@@ -1744,6 +1813,11 @@ pub enum DeliverySendError {
     InvalidSink,
     InvalidIdempotencyKey,
     IdempotencyPayloadMismatch,
+    /// The bounded dispatch pool is full, or a synchronous caller cannot
+    /// join an asynchronous dispatch of the same key.
+    DispatchBusy,
+    /// A mob was forgotten while the module held the request.
+    MobRetired,
     RateLimited {
         sink: String,
         window_start_ms: u64,
@@ -1779,6 +1853,10 @@ impl std::fmt::Display for DeliverySendError {
             Self::InvalidSink => write!(f, "invalid sink"),
             Self::InvalidIdempotencyKey => write!(f, "invalid idempotency key"),
             Self::IdempotencyPayloadMismatch => write!(f, "idempotency payload mismatch"),
+            Self::DispatchBusy => f.write_str("delivery in progress, retry with the same key"),
+            Self::MobRetired => {
+                f.write_str("delivery mob retired during dispatch, outcome unknown")
+            }
             Self::RateLimited {
                 sink,
                 window_start_ms,
@@ -1976,7 +2054,7 @@ const ROUTING_RESOLUTION_LIMIT_MAX: usize = 512;
 pub const ROUTING_RETRY_MAX_CAP: u32 = 10;
 const DELIVERY_RATE_WINDOW_MS: u64 = 60_000;
 const DELIVERY_RATE_WINDOWS_RETAINED: u64 = 2;
-const DELIVERY_CLOCK_STEP_MS: u64 = 1_000;
+
 const GATING_APPROVAL_TIMEOUT_DEFAULT_MS: u64 = 60_000;
 /// Lower bound on a caller-supplied R3 approval timeout. Without it a value of
 /// `0` (or a few ms) makes `deadline_at_ms == created_at_ms`, so the pending

@@ -81,6 +81,9 @@ _GATEWAY_CASES = {
         "test_a_gateway_launched_with_the_option_serves_the_door",
         "test_a_gateway_launched_without_the_option_has_no_door",
     ),
+    "test_delivery_real_gateway.py": (
+        "test_delivery_receipts_and_audit_cursor",
+    ),
     "test_customizer_tools_real_gateway.py": (
         "test_customizer_tools_are_still_advertised_after_a_restart",
         "test_the_member_callbacks_of_a_gateway_name_its_launch_mob",

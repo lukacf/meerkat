@@ -220,6 +220,7 @@ from .types import (
     GatingAlert,
     GatingAlertResult,
     GatingAuditEntry,
+    GatingAuditPage,
     GatingDecisionResult,
     GatingEvaluateResult,
     GatingPendingEntry,
@@ -6293,10 +6294,23 @@ class MobHandle:
         return GatingAlertResult.from_dict(raw)
 
     async def gating_audit(self, limit: int = 100) -> list[GatingAuditEntry]:
-        """Query the gating audit log."""
-        raw = await self._runtime._rpc("meta/gating/audit", {"limit": limit})
-        entries = raw.get("entries", []) if isinstance(raw, dict) else []
-        return [GatingAuditEntry.from_dict(e) for e in entries]
+        """Read recent entries. Use gating_audit_page for resumable reads."""
+        return (await self.gating_audit_page(limit)).entries
+
+    async def gating_audit_page(
+        self, limit: int = 100, *, after_audit_id: str | None = None
+    ) -> GatingAuditPage:
+        """Read a page with the gateway cursor, retention and gap signal."""
+        params: dict[str, Any] = {"limit": limit}
+        if after_audit_id is not None:
+            params["after_audit_id"] = after_audit_id
+        raw = await self._runtime._rpc("meta/gating/audit", params)
+        return GatingAuditPage(
+            entries=[GatingAuditEntry.from_dict(e) for e in raw.get("entries", [])],
+            next_cursor=raw.get("next_cursor"),
+            gap=raw.get("gap", True),
+            retention=raw.get("retention", "unknown"),
+        )
 
     # -----------------------------------------------------------------
     # Durable decisions (the stdio host's `meta/decisions/*`)

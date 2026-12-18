@@ -90,6 +90,47 @@ pub(super) fn call_module_mcp_tool_text(
     args: &Value,
     timeout_duration: Duration,
 ) -> Result<String, RuntimeBoundaryError> {
+    run_in_tokio_runtime(invoke_module_tool(
+        module,
+        pre_spawn,
+        tool_name,
+        args,
+        timeout_duration,
+        &mut false,
+    ))
+}
+
+/// `entered` is set just before the tools/call boundary. Once set, a lost
+/// response is inconclusive even when the connection subsequently fails.
+pub(super) async fn invoke_module_tool(
+    module: &ModuleConfig,
+    pre_spawn: Option<&PreSpawnData>,
+    tool_name: &str,
+    args: &Value,
+    timeout_duration: Duration,
+    entered: &mut bool,
+) -> Result<String, RuntimeBoundaryError> {
+    invoke_module_blocks(
+        module,
+        pre_spawn,
+        tool_name,
+        args,
+        timeout_duration,
+        entered,
+    )
+    .await
+    .map(content_blocks_to_text)
+}
+
+/// Keep the original block boundaries for tools with typed receipts.
+pub(super) async fn invoke_module_blocks(
+    module: &ModuleConfig,
+    pre_spawn: Option<&PreSpawnData>,
+    tool_name: &str,
+    args: &Value,
+    timeout_duration: Duration,
+    entered: &mut bool,
+) -> Result<Vec<ContentBlock>, RuntimeBoundaryError> {
     let env = module_env_with_extra(module, pre_spawn, &[]);
     let env_map = env.into_iter().collect::<HashMap<_, _>>();
     let config = McpServerConfig::stdio(
@@ -98,39 +139,26 @@ pub(super) fn call_module_mcp_tool_text(
         module.args.clone(),
         env_map,
     );
-    let module_id = module.id.clone();
-    let requested_tool = tool_name.to_string();
-    let args = args.clone();
-
-    run_in_tokio_runtime(async move {
-        let connection = connect_within(&module_id, &config, timeout_duration).await?;
-        let operation_result = async {
-            let tools = list_tools_with_timeout(&module_id, &connection, timeout_duration).await?;
-            let available_tools = tools
-                .iter()
-                .map(|tool| tool.name.as_str().to_string())
-                .collect::<Vec<String>>();
-            if !available_tools.iter().any(|name| name == &requested_tool) {
-                return Err(RuntimeBoundaryError::Mcp(McpBoundaryError::ToolNotFound {
-                    module_id: module_id.clone(),
-                    tool: requested_tool.clone(),
-                    available_tools,
-                }));
-            }
-            call_tool_with_timeout(
-                &module_id,
-                &requested_tool,
-                &connection,
-                &args,
-                timeout_duration,
-            )
-            .await
+    let id = &module.id;
+    let connection = connect_within(id, &config, timeout_duration).await?;
+    let operation_result = async {
+        let tools = list_tools_with_timeout(id, &connection, timeout_duration).await?;
+        if !tools.iter().any(|tool| tool.name.as_str() == tool_name) {
+            return Err(RuntimeBoundaryError::Mcp(McpBoundaryError::ToolNotFound {
+                module_id: id.clone(),
+                tool: tool_name.to_owned(),
+                available_tools: tools
+                    .into_iter()
+                    .map(|tool| tool.name.into_string())
+                    .collect(),
+            }));
         }
-        .await;
-
-        let close_result = close_settled(&module_id, connection).await;
-        finalize_mcp_operation_with_close(operation_result, close_result)
-    })
+        *entered = true;
+        call_tool_with_timeout(id, tool_name, &connection, args, timeout_duration).await
+    }
+    .await;
+    let close_result = close_settled(id, connection).await;
+    finalize_mcp_operation_with_close(operation_result, close_result)
 }
 
 pub(super) fn call_module_mcp_tool_json(
@@ -150,7 +178,7 @@ pub(super) fn call_module_mcp_tool_json(
     })
 }
 
-fn run_in_tokio_runtime<F, T>(future: F) -> Result<T, RuntimeBoundaryError>
+pub(super) fn run_in_tokio_runtime<F, T>(future: F) -> Result<T, RuntimeBoundaryError>
 where
     F: std::future::Future<Output = Result<T, RuntimeBoundaryError>>,
 {
@@ -245,7 +273,7 @@ async fn call_tool_with_timeout(
     connection: &McpConnection,
     args: &Value,
     timeout_duration: Duration,
-) -> Result<String, RuntimeBoundaryError> {
+) -> Result<Vec<ContentBlock>, RuntimeBoundaryError> {
     let blocks = timeout(timeout_duration, connection.call_tool(tool_name, args))
         .await
         .map_err(|_| {
@@ -256,7 +284,7 @@ async fn call_tool_with_timeout(
             )
         })?
         .map_err(|error| mcp_tool_call_error(module_id, tool_name, error))?;
-    Ok(content_blocks_to_text(blocks))
+    Ok(blocks)
 }
 
 /// Close the module server and wait for its close to report, with no bound

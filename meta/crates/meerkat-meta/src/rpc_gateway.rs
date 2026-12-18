@@ -11470,6 +11470,7 @@ comms = true
                 module_shutdown: RuntimeShutdownReport {
                     terminated_modules: vec!["router".to_string()],
                     orphan_processes: 0,
+                    delivery_settlement: crate::DeliverySettlement::Drained,
                     physical_cleanup: crate::runtime::ModuleCleanupObservation::settled(),
                 },
                 mob_stop: Ok(()),
@@ -11514,6 +11515,16 @@ comms = true
         assert_eq!(
             blocked["identity_authority_release"]["outcome"],
             "skipped_mob_stop_failed"
+        );
+
+        // Pending adapter calls alone withhold both attestations.
+        let mut report = clean_report();
+        report.module_shutdown.delivery_settlement =
+            crate::DeliverySettlement::Outstanding { count: 2 };
+        let blocked = diagnostics(&report);
+        assert_eq!(
+            blocked["module_shutdown"]["delivery_settlement"]["count"],
+            2
         );
 
         // 4. orphan processes remain
@@ -11768,6 +11779,7 @@ comms = true
             module_shutdown: RuntimeShutdownReport {
                 terminated_modules: vec!["router".to_string()],
                 orphan_processes: 0,
+                delivery_settlement: crate::DeliverySettlement::Drained,
                 physical_cleanup: crate::runtime::ModuleCleanupObservation::settled(),
             },
             mob_stop: Ok(()),
@@ -11809,6 +11821,7 @@ comms = true
                 module_shutdown: RuntimeShutdownReport {
                     terminated_modules: vec!["router".to_string()],
                     orphan_processes: 0,
+                    delivery_settlement: crate::DeliverySettlement::Drained,
                     physical_cleanup: crate::runtime::ModuleCleanupObservation::settled(),
                 },
                 mob_stop: Ok(()),
@@ -15633,6 +15646,7 @@ fn gateway_shutdown_diagnostics(runtime_shutdown: Option<&UnifiedRuntimeShutdown
         },
         "module_shutdown": {
             "orphan_processes": report.module_shutdown.orphan_processes,
+            "delivery_settlement": report.module_shutdown.delivery_settlement,
             // Settled only on confirmed reaps by the process owners; retained
             // processes keep this pending or failed. Counts, not messages.
             "physical_cleanup": {
@@ -27496,6 +27510,7 @@ mod native_host_cleanup_tests {
             module_shutdown: crate::RuntimeShutdownReport {
                 terminated_modules: Vec::new(),
                 orphan_processes: 0,
+                delivery_settlement: crate::DeliverySettlement::Drained,
                 physical_cleanup: crate::runtime::ModuleCleanupObservation::settled(),
             },
             mob_stop: Ok(()),

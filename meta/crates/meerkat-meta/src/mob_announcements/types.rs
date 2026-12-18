@@ -1726,6 +1726,7 @@ impl Batch {
 
 /// The only follow-up authorized by a committed step.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AfterCommit {
     Submit,
     AuditAdmission,

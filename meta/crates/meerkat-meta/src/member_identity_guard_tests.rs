@@ -4,7 +4,7 @@
 //! The source reading below (`production`, `code_only` and their helpers)
 //! follows the helpers of `identity_first/runtime/seat_tests.rs`, which are
 //! private to that module: comments and literals are blanked before code is
-//! matched, and every `#[cfg(test)]` module is removed.
+//! matched, and test-only modules and helper functions are removed.
 
 #![allow(clippy::expect_used)]
 
@@ -360,7 +360,7 @@ fn crate_production_sources() -> Vec<(String, String)> {
 
 /// The production part of `source`, twice: as code (comments and literals
 /// blanked to spaces) and as text (comments and literals kept), each with
-/// every `#[cfg(test)]` module removed, inline or out of line.
+/// test-only modules and helper functions removed.
 fn production(source: &str) -> (String, String) {
     const TEST_GATE: &[u8] = b"#[cfg(test)]";
     let code = code_only(source);
@@ -370,7 +370,7 @@ fn production(source: &str) -> (String, String) {
     let mut copied = 0;
     let mut at = 0;
     while let Some(start) = find_from(&code, TEST_GATE, at) {
-        match test_module_end(&code, start + TEST_GATE.len()) {
+        match test_item_end(&code, start + TEST_GATE.len()) {
             Some(end) => {
                 kept_code.extend_from_slice(&code[copied..start]);
                 kept_text.extend_from_slice(&raw[copied..start]);
@@ -532,10 +532,9 @@ fn char_literal_end(source: &str, at: usize) -> Option<usize> {
     (bytes.get(at + 1 + width) == Some(&b'\'')).then_some(at + 2 + width)
 }
 
-/// Where the item a `#[cfg(test)]` that ends at `from` gates ends, when
-/// that item is a module: after its `;` (out of line) or after the brace
-/// that closes its body. `None` when the gated item is no module.
-fn test_module_end(code: &[u8], from: usize) -> Option<usize> {
+/// End of a module or helper function immediately gated by `#[cfg(test)]`.
+/// Leave other forms in the census.
+fn test_item_end(code: &[u8], from: usize) -> Option<usize> {
     let mut at = skip_whitespace(code, from);
     // Further attributes of the same item.
     while code.get(at) == Some(&b'#') {
@@ -547,6 +546,13 @@ fn test_module_end(code: &[u8], from: usize) -> Option<usize> {
         if code.get(at) == Some(&b'(') {
             at = skip_whitespace(code, matching_close(code, at, b'(', b')')?);
         }
+    }
+    // The stdio test helpers call the same approval reader as dispatch.
+    // Require a function body here so a declaration ending in a semicolon
+    // cannot hide the next production item.
+    if code.get(at..)?.starts_with(b"fn") && code.get(at + 2)?.is_ascii_whitespace() {
+        let open = at + code[at..].iter().position(|c| matches!(c, b'{' | b';'))?;
+        return matching_close(code, open, b'{', b'}');
     }
     if !code.get(at..)?.starts_with(b"mod")
         || !code.get(at + 3).is_some_and(u8::is_ascii_whitespace)
@@ -565,6 +571,21 @@ fn test_module_end(code: &[u8], from: usize) -> Option<usize> {
         b'{' => matching_close(code, at, b'{', b'}'),
         _ => None,
     }
+}
+
+#[test]
+fn the_census_keeps_the_production_reads_beside_test_helpers() {
+    let (code, _) = production(
+        r"
+        fn before() { read_before(); }
+        #[cfg(test)]
+        pub(crate) fn helper() { if yes { read_test(); } }
+        fn after() { read_after(); }
+        ",
+    );
+    assert!(code.contains("read_before()"));
+    assert!(!code.contains("read_test()"));
+    assert!(code.contains("read_after()"));
 }
 
 /// The position just after the `close` that matches the `open` at `at`.

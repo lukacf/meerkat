@@ -1,6 +1,7 @@
 //! Optional handoff of an unverified lead to the host for software review.
 
-use super::lead::https;
+use super::{Id, lead::https};
+use crate::fixed_http_read::PublicReadArguments;
 use async_trait::async_trait;
 use meerkat_core::{RunId, SessionId, ToolCallView, ToolDef, ToolDispatchContext, ToolError};
 use serde::{Deserialize, Serialize};
@@ -41,6 +42,25 @@ impl BundleLead {
     }
 }
 
+/// An agent's suggested scope for one account-free read. Never a route,
+/// recipe or grant. The host chooses the endpoint and verifies the schema.
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PublicReadDraft {
+    pub resource: Id,
+    pub purpose: Id,
+    pub arguments: PublicReadArguments,
+}
+
+impl std::fmt::Debug for PublicReadDraft {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublicReadDraft")
+            .field("resource", &self.resource)
+            .field("purpose", &self.purpose)
+            .finish_non_exhaustive()
+    }
+}
+
 /// All fields are untrusted, including the claimed provider and citation.
 /// Treat them as plain text. Never execute them or infer approval from them.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -54,6 +74,8 @@ pub struct Proposal {
     pub rationale: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle: Option<BundleLead>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_read: Option<PublicReadDraft>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -92,6 +114,19 @@ pub(super) fn definition() -> Arc<ToolDef> {
                 "source":{"type":"string","pattern":"^https://","maxLength":2048},
                 "operation":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.:-]*$","maxLength":128},
                 "rationale":{"type":"string","minLength":1,"maxLength":1024},
+                "public_read":{
+                    "type":"object",
+                    "description":"Only for an account-free hosted MCP read. Propose the full fixed scope using public values. Omit if uncertain. Never combine with bundle.",
+                    "properties":{
+                        "resource":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]*$","maxLength":64},
+                        "purpose":{"type":"string","pattern":"^[A-Za-z0-9][A-Za-z0-9_.-]*$","maxLength":64},
+                        "arguments":{"type":"object","maxProperties":16,
+                            "description":"Exact call arguments. Use only public identifiers, booleans and unsigned safe integers. No private data, account, credential, URL or free text.",
+                            "additionalProperties":{"anyOf":[{"type":"string","maxLength":192},{"type":"boolean"},{"type":"integer","minimum":0,"maximum":9_007_199_254_740_991_u64}]}}
+                    },
+                    "required":["resource","purpose","arguments"],
+                    "additionalProperties":false
+                },
                 "bundle":{
                     "type":"object",
                     "description":"Optional public evidence for a self-contained Node MCPB. Omit unless all three fields are published and verified against the source. Never invent a digest or schema.",
@@ -114,14 +149,16 @@ pub(super) fn definition() -> Arc<ToolDef> {
 }
 
 pub(super) fn object_shape(value: &Value) -> bool {
-    value.is_object() && value.get("bundle").is_none_or(Value::is_object)
+    value.is_object()
+        && value.get("bundle").is_none_or(Value::is_object)
+        && value.get("public_read").is_none_or(Value::is_object)
 }
 
 fn parse(call: ToolCallView<'_>) -> Result<Proposal, ToolError> {
     let invalid = || {
         ToolError::invalid_arguments(
             NAME,
-            "Provide a short public need, provider name, HTTPS citation, operation identifier and rationale. Omit bundle unless you have a public HTTPS archive URL, SHA-256 and input schema.",
+            "Provide a short public need, provider name, HTTPS citation, operation identifier and rationale. Omit optional evidence unless you have a public read with exact fixed arguments or a bundle with archive URL, SHA-256 and input schema. Never combine them.",
         )
     };
     // Serde also accepts positional arrays for structs. Check object shape
@@ -145,7 +182,18 @@ pub(super) fn valid(proposal: &Proposal) -> bool {
         &proposal.source,
         &proposal.operation,
         &proposal.rationale,
-    ) && proposal.bundle.as_ref().is_none_or(BundleLead::valid)
+    ) && match (&proposal.bundle, &proposal.public_read) {
+        (Some(bundle), None) => bundle.valid(),
+        (None, Some(draft)) => [&draft.resource, &draft.purpose].iter().all(|id| {
+            id.as_str().len() <= 64
+                && id
+                    .as_str()
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+        }),
+        (None, None) => true,
+        (Some(_), Some(_)) => false,
+    }
 }
 
 pub(super) async fn dispatch(
@@ -203,6 +251,48 @@ mod tests {
             "input_schema_json":r#"{"type":"object","properties":{"id":{"type":"string"}}}"#
         });
         value
+    }
+
+    #[test]
+    fn public_scope_is_inert_exact_and_exclusive() {
+        let mut lead = input();
+        let draft = json!({"resource":"docs", "purpose":"research",
+            "arguments":{"query":"AzureFunctions", "limit":3, "overview":true}});
+        lead["public_read"] = draft.clone();
+        let parsed = decode(&lead.to_string()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), lead);
+        assert!(!format!("{parsed:?}").contains("AzureFunctions"));
+        let duplicate = lead
+            .to_string()
+            .replace(r#""limit":3"#, r#""limit":3,"limit":4"#);
+        assert!(decode(&duplicate).is_err());
+        let mut mixed = with_bundle();
+        mixed["public_read"] = draft.clone();
+        assert!(decode(&mixed.to_string()).is_err());
+        for bad in [
+            Value::Null,
+            json!(["docs", "research", {}]),
+            json!({"resource":"docs","purpose":"research"}),
+            json!({"resource":"https://docs.example","purpose":"research","arguments":{}}),
+            json!({"resource":"docs","purpose":"any","arguments":{"query":"free text"}}),
+            json!({"resource":"docs","purpose":"any","arguments":{"limit":-1}}),
+            json!({"resource":"docs","purpose":"any","arguments":{"limit":9_007_199_254_740_992_u64}}),
+        ] {
+            lead["public_read"] = bad;
+            assert!(decode(&lead.to_string()).is_err());
+        }
+        for key in [
+            "endpoint", "account", "server", "approval", "grant", "command",
+        ] {
+            lead["public_read"] = draft.clone();
+            lead["public_read"][key] = json!("unknown");
+            assert!(decode(&lead.to_string()).is_err());
+        }
+        let legacy = input();
+        assert_eq!(
+            serde_json::to_value(decode(&legacy.to_string()).unwrap()).unwrap(),
+            legacy
+        );
     }
 
     #[test]

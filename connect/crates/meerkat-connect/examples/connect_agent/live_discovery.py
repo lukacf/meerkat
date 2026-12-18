@@ -31,6 +31,8 @@ def exercise(binary, config, model, root):
         rows = send("/list")
         if re.search(r"^(Candidate |Open access request\.)", screen + "\n" + rows, re.M):
             raise AssertionError("Unexpected catalog entry or grant request")
+        if re.search(r"^Proposed public read of ", rows, re.M):
+            raise AssertionError("The agent proposed an account-free read for a Slack channel")
         # Requiring a publisher URL from actual results distinguishes this
         # exercise from an answer based on memory. Check the suggested
         # spelling, without treating any search snippet as a service schema.

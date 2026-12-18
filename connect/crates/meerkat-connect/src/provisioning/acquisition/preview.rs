@@ -200,6 +200,7 @@ mod tests {
             operation: "create_workbook".into(),
             rationale: "Export the numbers".into(),
             source: "https://example.org/releases".into(),
+            public_read: None,
             bundle: Some(BundleLead {
                 archive_url: url.into(),
                 archive_sha256: digest.clone(),

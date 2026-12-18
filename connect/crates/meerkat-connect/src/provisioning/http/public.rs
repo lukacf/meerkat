@@ -10,6 +10,7 @@ pub struct PublicInspection {
     url: String,
     operation: Id,
     definition: ToolDef,
+    validator: jsonschema::Validator,
     digest: ContentDigest,
 }
 
@@ -89,10 +90,7 @@ impl PublicInspection {
         &self,
         public_arguments: &PublicReadArguments,
     ) -> Result<(), HttpOfferError> {
-        // The workspace disables JSON Schema file and HTTP resolution.
-        let validator = jsonschema::validator_for(self.input_schema())
-            .map_err(|_| HttpOfferError::Operation)?;
-        if !validator.is_valid(&json!(public_arguments)) {
+        if !self.validator.is_valid(&json!(public_arguments)) {
             return Err(HttpOfferError::Arguments);
         }
         Ok(())
@@ -146,6 +144,10 @@ impl PublicInspection {
             operation,
             definition: tool.clone(),
             digest: definition_digest(tool)?,
+            // Validate the bounded schema once, before offering a model-assisted draft.
+            // The workspace disables JSON Schema file and HTTP resolution.
+            validator: jsonschema::validator_for(&tool.input_schema)
+                .map_err(|_| HttpOfferError::Operation)?,
         })
     }
 
@@ -232,6 +234,25 @@ mod tests {
             "Public docs".into(),
             serde_json::from_value(args).unwrap(),
         )
+    }
+
+    #[test]
+    fn inspection_rejects_an_unusable_schema_before_drafting() {
+        let mut invalid = tool();
+        invalid.input_schema["type"] = json!("not-a-type");
+        assert!(matches!(select(&[invalid]), Err(HttpOfferError::Operation)));
+    }
+
+    #[test]
+    fn description_budget_includes_the_entire_argument_object() {
+        let args = serde_json::from_value(json!({"query":"docs"})).unwrap();
+        let baseline = HttpOffer::read_description("x", &args).unwrap().len();
+        let max = Catalog::MAX_DESCRIPTION_BYTES + 1 - baseline;
+        assert!(HttpOffer::read_description(&"a".repeat(max), &args).is_ok());
+        assert!(matches!(
+            HttpOffer::read_description(&"a".repeat(max + 1), &args),
+            Err(HttpOfferError::Description)
+        ));
     }
 
     #[test]

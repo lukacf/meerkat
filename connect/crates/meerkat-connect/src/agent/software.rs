@@ -175,6 +175,7 @@ mod tests {
 
     fn inputs() -> (Recipe, Proposal) {
         let proposal = Proposal {
+            public_read: None,
             bundle: None,
             need: "Reports".into(),
             provider: "Example".into(),

@@ -42,6 +42,22 @@ impl Inbox {
             .clone())
     }
 
+    pub(super) fn software_proposal(&self, index: usize) -> super::Result<Proposal> {
+        let entries = self
+            .entries
+            .lock()
+            .map_err(|_| "Proposal inbox unavailable")?;
+        let proposal = &entries.get(index).ok_or("Unknown suggestion")?.proposal;
+        if proposal.public_read.is_some() {
+            return Err(format!(
+                "This draft is for a public read. Use /public {} to review it",
+                index + 1
+            )
+            .into());
+        }
+        Ok(proposal.clone())
+    }
+
     pub(super) fn proposals(&self) -> super::Result<Vec<Proposal>> {
         let entries = self
             .entries
@@ -101,6 +117,7 @@ mod tests {
 
     fn proposal(operation: &str) -> Proposal {
         Proposal {
+            public_read: None,
             bundle: None,
             need: "Issue tracking".into(),
             provider: "Example".into(),
@@ -108,6 +125,47 @@ mod tests {
             operation: operation.into(),
             rationale: "Summarize the current sprint.".into(),
         }
+    }
+
+    #[tokio::test]
+    async fn scope_changes_require_a_fresh_suggestion_and_never_select_software() {
+        let session = SessionId::new();
+        let run = RunId::new();
+        let inbox = Inbox::new(session.clone(), None);
+        let mut citation = proposal("read");
+        inbox
+            .submit(&session, &run, "first", citation.clone())
+            .await
+            .unwrap();
+        citation.public_read = Some(
+            serde_json::from_value(serde_json::json!({
+                "resource":"docs", "purpose":"research", "arguments":{"query":"Example"}
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            inbox
+                .submit(&session, &run, "first", citation.clone())
+                .await,
+            Err(ProposalError::Refused)
+        );
+        inbox
+            .submit(&session, &run, "second", citation.clone())
+            .await
+            .unwrap();
+        inbox
+            .submit(&session, &run, "second", citation.clone())
+            .await
+            .unwrap();
+        assert_eq!(inbox.proposals().unwrap(), [proposal("read"), citation]);
+        assert_eq!(inbox.software_proposal(0).unwrap(), proposal("read"));
+        assert!(
+            inbox
+                .software_proposal(1)
+                .unwrap_err()
+                .to_string()
+                .contains("/public 2")
+        );
     }
 
     #[tokio::test]
@@ -122,6 +180,7 @@ mod tests {
             operation: "list_events".into(),
             source: "https://example.org/".into(),
             rationale: "Check appointments".into(),
+            public_read: None,
             bundle: None,
         };
         inbox

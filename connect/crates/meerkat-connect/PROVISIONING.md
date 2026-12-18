@@ -119,7 +119,14 @@ When a capability is missing, use the following interfaces in
    terms. Governed sessions need their native search authority. Treat
    returned text, citations and `propose_connector` fields as untrusted.
    The host owns deduplication by session, run and call. A proposal carries
-   no installation command and creates no grant.
+   no installation command and creates no grant. An optional
+   `public_read` proposes a resource ID, purpose ID and exact public
+   arguments for a hosted read without an account. It cannot accompany
+   a bundle. A host can present this as a draft after independently
+   selecting the endpoint and inspecting the operation. Validate the
+   arguments with `PublicInspection::check_arguments` and show the full
+   scope for review. See the [public read walkthrough](examples/connect_agent/README.md#use-an-actual-public-service).
+   The remaining steps cover installation of a software bundle.
 4. The host reviews a provider, its release and the access it needs. With
    `remote-mcpb`, keep the unmodified proposal and a host-authored
    [recipe](src/provisioning/recipe.rs) together as an

@@ -140,7 +140,8 @@ impl ReviewedBundle {
 
     fn validated(recipe: Recipe, proposal: Option<&Proposal>) -> Result<Self, AcquisitionError> {
         if let Some(proposal) = proposal
-            && (!proposal::valid(proposal)
+            && (proposal.public_read.is_some()
+                || !proposal::valid(proposal)
                 || recipe.source != proposal.source
                 || recipe.operation.as_str() != proposal.operation
                 || proposal.bundle.as_ref().is_some_and(|lead| {
@@ -360,6 +361,7 @@ mod tests {
 
     fn selection(archive_url: String, archive_digest: ContentDigest) -> Selection {
         let proposal = Proposal {
+            public_read: None,
             bundle: None,
             need: "Slack".into(),
             provider: "Fixture".into(),
@@ -443,6 +445,17 @@ mod tests {
         let live =
             ReviewedBundle::from_recipe_for_proposal(&bytes, &pin, &review.proposal).unwrap();
         assert_eq!(standalone.offer().id(), live.offer().id());
+        let mut public = review.proposal.clone();
+        public.public_read = Some(proposal::PublicReadDraft {
+            resource: Id::new("docs").unwrap(),
+            purpose: Id::new("research").unwrap(),
+            arguments: Default::default(),
+        });
+        assert!(proposal::valid(&public));
+        assert!(matches!(
+            ReviewedBundle::from_recipe_for_proposal(&bytes, &pin, &public),
+            Err(AcquisitionError::Proposal)
+        ));
         let mut other = review.proposal.clone();
         other.provider.clear();
         assert!(matches!(

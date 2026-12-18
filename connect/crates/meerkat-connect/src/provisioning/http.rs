@@ -38,6 +38,11 @@ pub enum HttpOfferError {
     Operation,
     #[error("Fixed arguments do not match the inspected input schema")]
     Arguments,
+    #[error(
+        "The public description and fixed arguments together exceed the catalog description limit of {} bytes",
+        Catalog::MAX_DESCRIPTION_BYTES
+    )]
+    Description,
     #[error("Expected a strict HTTP read object with one operation and explicit public arguments")]
     Document,
     #[error(
@@ -100,6 +105,19 @@ impl HttpOffer {
         Self::from_descriptor(input, expected.clone(), None)
     }
 
+    /// Render the exact model-visible description before the operator accepts a draft.
+    pub fn read_description(
+        description: &str,
+        arguments: &PublicReadArguments,
+    ) -> Result<String, HttpOfferError> {
+        let arguments = serde_json::to_string(arguments).map_err(|_| HttpOfferError::Document)?;
+        let text = format!("{description} Use exactly these arguments {arguments}");
+        if text.len() > Catalog::MAX_DESCRIPTION_BYTES {
+            return Err(HttpOfferError::Description);
+        }
+        Ok(text)
+    }
+
     fn from_descriptor(
         input: Descriptor,
         manifest: ContentDigest,
@@ -109,18 +127,13 @@ impl HttpOffer {
         if input.description.trim().is_empty() {
             return Err(HttpOfferError::Read);
         }
-        let arguments =
-            serde_json::to_string(&input.public_arguments).map_err(|_| HttpOfferError::Document)?;
         let offer = Connector {
             manifest,
             server: input.server,
             operation: input.operation,
             tool: input.tool,
             effect: DeclaredEffect::Read,
-            description: format!(
-                "{} Use exactly these arguments {arguments}",
-                input.description
-            ),
+            description: Self::read_description(&input.description, &input.public_arguments)?,
             duration_ms: Self::DURATION_MS,
         };
         Catalog::new(vec![offer.clone()]).map_err(|_| HttpOfferError::Read)?;

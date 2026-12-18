@@ -110,12 +110,14 @@ impl Connector {
 pub struct Catalog(Arc<[Connector]>);
 
 impl Catalog {
+    const MAX_DESCRIPTION_BYTES: usize = 512;
+
     pub fn new(entries: Vec<Connector>) -> Result<Self, &'static str> {
         let mut names = BTreeSet::new();
         let mut servers = std::collections::BTreeMap::new();
         for entry in &entries {
             if entry.description.trim().is_empty()
-                || entry.description.len() > 512
+                || entry.description.len() > Self::MAX_DESCRIPTION_BYTES
                 || entry.description.chars().any(char::is_control)
                 || entry.duration_ms == 0
                 || !(1..=64).contains(&entry.tool.len())

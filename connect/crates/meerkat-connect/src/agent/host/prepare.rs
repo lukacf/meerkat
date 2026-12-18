@@ -81,11 +81,10 @@ impl Session<'_> {
         index: usize,
         terminal: &Terminal,
     ) -> Result<AfterAcceptance> {
+        let proposal = &self.inbox.software_proposal(index)?;
         if self.options.node.is_none() {
             return Err("Start with --node to use local packages".into());
         }
-        let suggestions = self.inbox.proposals()?;
-        let proposal = suggestions.get(index).ok_or("Unknown suggestion")?;
         let lead = proposal.bundle.as_ref().ok_or(
             "Missing public bundle evidence. Use /install with a separately reviewed recipe instead"
         )?;

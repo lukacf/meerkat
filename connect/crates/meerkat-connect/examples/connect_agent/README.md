@@ -164,11 +164,17 @@ python3 -B "$sample/live_public_read.py" /absolute/path/to/meerkat-connect \
 
 The exercise acts as the operator for exactly `microsoft_docs_search` on
 `https://learn.microsoft.com/api/mcp` with `query=AzureFunctions`. It
-checks that a mismatched operation stops review. It only publishes a
-candidate if the service still lists the inspected tool definition.
-Changing that pin requires fresh review. Success requires a nonempty
-tool result recorded by Core and a model answer containing a Microsoft
-Learn link. Check the article separately for factual accuracy.
+checks that a different operation stops review. It requires the agent
+to draft the exact arguments. If the first proposal lacks a usable
+draft, the exercise authorizes one more model turn with the pinned
+public schema. Use `--after-inspection` to exercise that path deliberately.
+Use `--edit` to replace the draft with operator-supplied scope labels.
+
+Before sharing the schema or publishing the candidate the exercise checks
+the inspected definition against an independent pin. A change requires
+fresh review. Success requires a nonempty tool result recorded by Core
+and a model answer containing a Microsoft Learn link. Check the article
+separately for factual accuracy.
 
 To do the same by hand, start `meerkat-connect agent` with `--config`,
 `--model`, `--exa-search` and `--continue-after-approval`. Use a public
@@ -181,12 +187,23 @@ task, ask the agent for a proposal and check the service independently.
    its connection before review.
 2. Read the provider description and input schema as untrusted data.
    Only proceed if you verified that this exact operation is read-only.
-   Supply the resource and purpose IDs, public description and fixed
-   arguments, one per line. End with an empty line. The arguments support
-   identifier strings, booleans and unsigned safe integers. Use
-   `query=AzureFunctions` for the example. The host checks the arguments
-   against the inspected schema.
-3. Review the offer and type `accept NAME and continue`. This lets
+   Check the proposed resource, purpose and fixed arguments against
+   your task. For this example the entire argument object should be
+   `{"query":"AzureFunctions"}`. Type `use` to carry the draft into review.
+   This grants no access.
+3. If the proposal lacks a draft or the arguments do not match the
+   schema, you can type `draft` to send the inspected input schema to
+   the same agent. Do this only if you trust the schema for disclosure.
+   This is a normal model turn with existing tools and possible charges.
+   The host checks that exactly one new proposal matches the original
+   provider, source and operation, then checks its arguments against
+   the schema. Review the proposed scope before choosing `use`.
+4. To specify the scope yourself, choose `edit`. Enter the resource and
+   purpose IDs, public description and fixed arguments, one per line.
+   Use `query=AzureFunctions` for the example. End with an empty line.
+   Both paths support identifier strings, booleans and unsigned safe
+   integers. Both validate the final arguments against the live schema.
+5. Review the offer and type `accept NAME and continue`. This lets
    the agent request access. Use `/review N` with the **candidate**
    number and choose `deny NAME` or `approve NAME`. Only `connect NAME`
    issues the ten-minute grant and starts the agent's connection.
@@ -196,7 +213,9 @@ task, ask the agent for a proposal and check the service independently.
 
 This route is only for public services that need no account. Never
 enter a private endpoint or secrets. Use `/http` for an account-backed
-read. A sign-in failure never switches a service to public access.
+read with a citation-only proposal. A public draft cannot be used
+for account access or a software installation. A sign-in failure
+never switches a service to public access.
 
 ### Add a hosted read during the conversation
 

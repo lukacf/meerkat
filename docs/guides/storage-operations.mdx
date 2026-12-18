@@ -246,6 +246,12 @@ read-only with the registered `*.pre-<version>-<timestamp>` naming scheme.
 Meerkat does not synthesize or merge divergent WorkGraph event streams,
 schedule aggregates, or session histories.
 
+The comparison covers the SQLite inventory and its companion files, JSONL
+sessions, blobs and artifacts. A failed directory scan or file read makes
+the comparison inconclusive. The command keeps every copy in place and
+reports the path it could not inspect. Resolve the reported storage fault,
+then rerun the dry run before adopting a copy.
+
 `--adopt-root` requires `--apply` and must name one of the swept roots that
 actually contains the realm.
 

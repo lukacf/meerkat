@@ -467,29 +467,31 @@ fn fold_ledger_baseline(
 /// versions are read, but v1 never opens mob stores offline — the owning
 /// store converges each file on its next open.
 fn mob_report_only_entries(realm_dir: &Path, entry: &mut RealmMigrateReport) {
-    let Ok(dir_entries) = std::fs::read_dir(realm_dir.join("mobs")) else {
-        return;
-    };
-    let mut databases: Vec<PathBuf> = dir_entries
-        .filter_map(Result::ok)
-        .map(|dir_entry| dir_entry.path())
-        .filter(|path| {
-            path.extension().and_then(|ext| ext.to_str()) == Some("db") && path.is_file()
-        })
-        .collect();
-    databases.sort();
-    if databases.is_empty() {
+    let inventory = store_migrate::enumerate_realm_sqlite_inventory(realm_dir);
+    let mobs = realm_dir.join("mobs");
+    let mut databases = inventory
+        .files
+        .into_iter()
+        .filter(|path| path.starts_with(&mobs))
+        .peekable();
+    if databases.peek().is_none() {
         return;
     }
     for database in databases {
-        let version = store_migrate::read_domain_versions(&database)
-            .ok()
-            .flatten()
-            .and_then(|rows| {
-                rows.into_iter()
-                    .find(|(domain, _)| domain == "mob")
-                    .map(|(_, version)| version)
-            });
+        let rows = match store_migrate::read_domain_versions(&database) {
+            Ok(rows) => rows.unwrap_or_default(),
+            Err(error) => {
+                entry.errors.push(format!(
+                    "ledger unreadable for {}: {error}",
+                    database.display()
+                ));
+                continue;
+            }
+        };
+        let version = rows
+            .into_iter()
+            .find(|(domain, _)| domain == "mob")
+            .map(|(_, version)| version);
         let mut ledger_entry =
             LedgerBaselineEntry::new(database, "mob", LedgerBaselineAction::ReportOnly);
         ledger_entry.before = version;
@@ -618,7 +620,9 @@ async fn apply_realm(
     // typed).
     let fence_dir = realm.dir.clone();
     let fence = match tokio::task::spawn_blocking(move || {
-        store_migrate::RealmMaintenanceFence::acquire(&fence_dir, fence_wait)
+        let fence = store_migrate::RealmMaintenanceFence::acquire(&fence_dir, fence_wait)?;
+        store_migrate::enumerate_realm_sqlite_inventory(&fence_dir).require_complete()?;
+        Ok::<_, meerkat_store::StoreError>(fence)
     })
     .await
     {

@@ -37,7 +37,7 @@
 //! disk realms — because only the top of the dependency graph can see every
 //! store crate.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -74,10 +74,13 @@ pub const FINDING_LEGACY_HOME_SESSIONS_DIR: &str = "legacy-home-sessions-dir";
 
 /// Enumerate every SQLite database file currently materialized under a realm
 /// directory: the fixed [`REALM_SQLITE_FILES`] list plus per-mob `mobs/*.db`
-/// databases. Sorted (deterministic order). Symlinked entries are excluded
-/// (see [`enumerate_realm_sqlite_inventory`] for the reporting variant).
-pub fn enumerate_realm_sqlite_files(realm_dir: &Path) -> Vec<PathBuf> {
-    enumerate_realm_sqlite_inventory(realm_dir).files
+/// databases. Sorted in deterministic order. This list requires a complete
+/// sweep. Use [`enumerate_realm_sqlite_inventory`] to diagnose individual
+/// gaps in a partial sweep.
+pub fn enumerate_realm_sqlite_files(realm_dir: &Path) -> Result<Vec<PathBuf>, StoreError> {
+    let inventory = enumerate_realm_sqlite_inventory(realm_dir);
+    inventory.require_complete()?;
+    Ok(inventory.files)
 }
 
 /// Realm SQLite inventory with symlinked entries reported instead of
@@ -91,54 +94,192 @@ pub struct RealmSqliteInventory {
     /// digesting or archiving through a link would reach a target outside
     /// the realm. Callers surface these as per-realm errors/notes.
     pub symlinks: Vec<PathBuf>,
+    /// Entries whose type or membership could not be established. A
+    /// directory failure covers all its descendants.
+    pub errors: Vec<(PathBuf, String)>,
 }
 
-/// [`enumerate_realm_sqlite_files`] variant that also reports symlinked
-/// inventory entries (checked via `symlink_metadata`, never followed).
+#[derive(Clone, Copy)]
+enum EntryKind {
+    Directory,
+    File,
+}
+
+/// Only a missing optional path is evidence of absence. Never follow a
+/// link while deciding membership, including at a directory boundary.
+#[derive(Debug, thiserror::Error)]
+enum ScanFailure {
+    #[error("refusing to follow symlink {}", .0.display())]
+    Symlink(PathBuf),
+    #[error("cannot inspect {}: {}", .0.display(), .1)]
+    Unreadable(PathBuf, std::io::Error),
+}
+
+impl From<ScanFailure> for StoreError {
+    fn from(error: ScanFailure) -> Self {
+        match error {
+            failure @ ScanFailure::Symlink(_) => Self::Internal(failure.to_string()),
+            ScanFailure::Unreadable(path, error) => Self::Io(std::io::Error::new(
+                error.kind(),
+                format!("cannot inspect {}: {error}", path.display()),
+            )),
+        }
+    }
+}
+
+fn present(path: &Path, kind: EntryKind) -> Result<bool, ScanFailure> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(ScanFailure::Unreadable(path.into(), error)),
+    };
+    if metadata.is_symlink() {
+        return Err(ScanFailure::Symlink(path.into()));
+    }
+    let expected = match kind {
+        EntryKind::Directory if metadata.is_dir() => return Ok(true),
+        EntryKind::File if metadata.is_file() => return Ok(true),
+        EntryKind::Directory => "expected a directory",
+        EntryKind::File => "expected a regular file",
+    };
+    Err(ScanFailure::Unreadable(
+        path.into(),
+        std::io::Error::other(expected),
+    ))
+}
+
+/// Iteration itself can fail after a successful open. Never use a partial
+/// list as the membership witness for a fence or an archive decision.
+fn children(dir: &Path) -> Result<Vec<PathBuf>, ScanFailure> {
+    let failed = |error| ScanFailure::Unreadable(dir.into(), error);
+    let mut paths = fs::read_dir(dir)
+        .map_err(failed)?
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(failed)?;
+    paths.sort();
+    Ok(paths)
+}
+
+fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(suffix);
+    name.into()
+}
+
+impl RealmSqliteInventory {
+    fn reject(&mut self, failure: ScanFailure) {
+        match failure {
+            ScanFailure::Symlink(path) => self.symlinks.push(path),
+            ScanFailure::Unreadable(path, error) => self.errors.push((path, error.to_string())),
+        }
+    }
+
+    fn database(&mut self, path: PathBuf, listed: bool) {
+        let exists = match present(&path, EntryKind::File) {
+            Ok(exists) => exists,
+            Err(error) => return self.reject(error),
+        };
+        if listed && !exists {
+            self.errors
+                .push((path, "database disappeared during enumeration".into()));
+            return;
+        }
+        // SQLite can touch these even for a read-only open. Check them
+        // before any SQL and associate a refusal with the database itself.
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let companion = sidecar(&path, suffix);
+            match present(&companion, EntryKind::File) {
+                Err(error) => {
+                    self.errors.push((path, error.to_string()));
+                    if let ScanFailure::Symlink(link) = error {
+                        self.symlinks.push(link);
+                    }
+                    return;
+                }
+                Ok(true) if !exists => {
+                    self.errors
+                        .push((path, format!("orphaned sidecar {}", companion.display())));
+                    return;
+                }
+                Ok(_) => {}
+            }
+        }
+        if exists {
+            self.files.push(path);
+        }
+    }
+
+    fn collect_mobs(&mut self, realm_dir: &Path) {
+        let mobs = realm_dir.join("mobs");
+        match present(&mobs, EntryKind::Directory) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(error) => return self.reject(error),
+        }
+        match children(&mobs) {
+            Ok(paths) => {
+                for path in paths {
+                    if path.extension().is_some_and(|ext| ext == "db") {
+                        self.database(path, true);
+                    }
+                }
+            }
+            Err(error) => self.reject(error),
+        }
+    }
+
+    /// Require a complete membership witness before using this inventory
+    /// for maintenance. Report-only callers can show the individual errors.
+    pub fn require_complete(&self) -> Result<(), StoreError> {
+        if let Some(path) = self.symlinks.first() {
+            return Err(ScanFailure::Symlink(path.clone()).into());
+        }
+        if let Some((path, error)) = self.errors.first() {
+            return Err(StoreError::Internal(format!(
+                "cannot inspect {}: {error}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Enumerate fixed and dynamic databases, recording every failed path
+/// probe or directory enumeration alongside the regular files.
 pub fn enumerate_realm_sqlite_inventory(realm_dir: &Path) -> RealmSqliteInventory {
     let mut inventory = RealmSqliteInventory::default();
-    for path in REALM_SQLITE_FILES
-        .iter()
-        .map(|relative| realm_dir.join(relative))
-    {
-        classify_inventory_path(path, &mut inventory);
-    }
-    if let Ok(entries) = fs::read_dir(realm_dir.join("mobs")) {
-        for entry in entries.filter_map(Result::ok) {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) == Some("db") {
-                classify_inventory_path(path, &mut inventory);
-            }
+    match present(realm_dir, EntryKind::Directory) {
+        Ok(true) => {}
+        Ok(false) => return inventory,
+        Err(error) => {
+            inventory.reject(error);
+            return inventory;
         }
     }
+    for relative in REALM_SQLITE_FILES {
+        let path = realm_dir.join(relative);
+        if let Some(parent) = path.parent()
+            && parent != realm_dir
+        {
+            match present(parent, EntryKind::Directory) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    inventory.reject(error);
+                    continue;
+                }
+            }
+        }
+        inventory.database(path, false);
+    }
+    inventory.collect_mobs(realm_dir);
     inventory.files.sort();
     inventory.symlinks.sort();
+    inventory.symlinks.dedup();
+    inventory.errors.sort();
+    inventory.errors.dedup();
     inventory
-}
-
-fn classify_inventory_path(path: PathBuf, inventory: &mut RealmSqliteInventory) {
-    match fs::symlink_metadata(&path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => inventory.symlinks.push(path),
-        Ok(metadata) if metadata.is_file() => inventory.files.push(path),
-        // Absent, wrong-typed, or unprobeable: not a digestible database.
-        _ => {}
-    }
-}
-
-/// The dynamic per-mob `mobs/*.db` databases currently materialized under a
-/// realm directory, sorted.
-fn mob_database_files(realm_dir: &Path) -> Vec<PathBuf> {
-    let mut files = Vec::new();
-    if let Ok(entries) = fs::read_dir(realm_dir.join("mobs")) {
-        for entry in entries.filter_map(Result::ok) {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) == Some("db") && path.is_file() {
-                files.push(path);
-            }
-        }
-    }
-    files.sort();
-    files
 }
 
 /// File-name stem of the realm-level write-admission fence: guards and the
@@ -218,11 +359,11 @@ impl RealmMaintenanceFence {
         let started = Instant::now();
         let remaining = |started: &Instant| deadline.saturating_sub(started.elapsed());
 
-        let admission = meerkat_sqlite::ExclusiveFence::acquire(
-            &realm_write_admission_target(realm_dir),
-            remaining(&started),
-        )
-        .map_err(StoreError::from)?;
+        present(realm_dir, EntryKind::Directory)?;
+        let target = realm_write_admission_target(realm_dir);
+        present(&meerkat_sqlite::fence_lock_path(&target), EntryKind::File)?;
+        let admission = meerkat_sqlite::ExclusiveFence::acquire(&target, remaining(&started))
+            .map_err(StoreError::from)?;
 
         // Full fixed inventory, existing or not: a database created during
         // the maintenance window is already excluded by its sibling fence.
@@ -233,9 +374,12 @@ impl RealmMaintenanceFence {
         databases.sort();
         let mut fences = Vec::with_capacity(databases.len());
         for database in &databases {
-            if let Some(parent) = database.parent() {
+            if let Some(parent) = database.parent()
+                && !present(parent, EntryKind::Directory)?
+            {
                 fs::create_dir_all(parent)?;
             }
+            present(&meerkat_sqlite::fence_lock_path(database), EntryKind::File)?;
             let fence = meerkat_sqlite::ExclusiveFence::acquire(database, remaining(&started))
                 .map_err(|error| {
                     // Dropping `admission`/`fences` here releases everything.
@@ -250,9 +394,13 @@ impl RealmMaintenanceFence {
         // first pass always runs; later growth is bounded by the deadline.
         let mut first_pass = true;
         loop {
-            let new: Vec<PathBuf> = mob_database_files(realm_dir)
+            let mut inventory = RealmSqliteInventory::default();
+            inventory.collect_mobs(realm_dir);
+            inventory.require_complete()?;
+            let new: Vec<PathBuf> = inventory
+                .files
                 .into_iter()
-                .filter(|database| !databases.contains(database))
+                .filter(|database| databases.binary_search(database).is_err())
                 .collect();
             if new.is_empty() {
                 break;
@@ -266,13 +414,14 @@ impl RealmMaintenanceFence {
             }
             first_pass = false;
             for database in new {
+                present(&meerkat_sqlite::fence_lock_path(&database), EntryKind::File)?;
                 let fence = meerkat_sqlite::ExclusiveFence::acquire(&database, remaining(&started))
                     .map_err(StoreError::from)?;
                 fences.push(fence);
                 databases.push(database);
             }
+            databases.sort();
         }
-        databases.sort();
 
         Ok(Self {
             admission,
@@ -1068,9 +1217,20 @@ pub struct RealmLedgerBaseline {
 /// into "safely recorded".
 pub fn read_realm_ledger_baseline(realm_dir: &Path) -> RealmLedgerBaseline {
     let mut baseline = RealmLedgerBaseline::default();
+    let inventory = enumerate_realm_sqlite_inventory(realm_dir);
+    for link in &inventory.symlinks {
+        baseline
+            .errors
+            .push(ScanFailure::Symlink(link.clone()).to_string());
+    }
+    for (path, error) in &inventory.errors {
+        baseline
+            .errors
+            .push(format!("cannot inspect {}: {error}", path.display()));
+    }
     for (relative, expected_domains) in crate::doctor::REALM_DATABASE_FILES {
         let db_path = realm_dir.join(relative);
-        if !db_path.is_file() {
+        if inventory.files.binary_search(&db_path).is_err() {
             continue;
         }
         let rows = match read_domain_versions(&db_path) {
@@ -1145,11 +1305,13 @@ fn session_digests(db_path: &Path) -> Result<SessionDigests, StoreError> {
     let mut hashers: BTreeMap<String, Sha256> = BTreeMap::new();
     let mut feed = |session_id: String, tag: &str, chunks: &[&[u8]]| {
         let hasher = hashers.entry(session_id).or_default();
+        // The payload can contain NULs. Frame both rows and columns.
+        hasher.update((tag.len() as u64).to_le_bytes());
         hasher.update(tag.as_bytes());
-        hasher.update([0u8]);
+        hasher.update((chunks.len() as u64).to_le_bytes());
         for chunk in chunks {
+            hasher.update((chunk.len() as u64).to_le_bytes());
             hasher.update(chunk);
-            hasher.update([0u8]);
         }
     };
 
@@ -1474,37 +1636,28 @@ fn session_digests(db_path: &Path) -> Result<SessionDigests, StoreError> {
         .collect())
 }
 
-/// Stream one file's bytes into `hasher` through the fixed-size buffer
+/// Hash one file through the fixed-size buffer
 /// `std::io::copy` maintains — divergence hashing must never materialize an
 /// entire database (or blob) in memory.
-fn stream_file_into(hasher: &mut Sha256, path: &Path) -> Result<(), StoreError> {
-    let mut file = fs::File::open(path)?;
-    std::io::copy(&mut file, hasher)?;
-    Ok(())
-}
-
-/// Streamed digest of one file's bytes; for SQLite databases the `-wal`
-/// sidecar (if present) is folded in, so uncheckpointed frames register as
-/// divergence (conservative: never reports "equal" for possibly-different
-/// content).
 fn file_digest(path: &Path) -> Result<[u8; 32], StoreError> {
     let mut hasher = Sha256::new();
-    stream_file_into(&mut hasher, path)?;
-    let mut wal = path.as_os_str().to_os_string();
-    wal.push("-wal");
-    let wal = PathBuf::from(wal);
-    match fs::symlink_metadata(&wal) {
-        // A symlinked sidecar would smuggle external bytes into the digest;
-        // refuse it so the entry poisons as Unknown instead of comparing.
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            return Err(StoreError::Internal(format!(
-                "refusing to follow symlink {} while digesting {}",
-                wal.display(),
-                path.display()
-            )));
+    let mut file = fs::File::open(path)?;
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(hasher.finalize().into())
+}
+
+/// Sidecars are SQLite-specific. Hash each component separately so moving
+/// bytes across a database/WAL boundary cannot manufacture equality. The
+/// shared-memory index is derived and carries no durable content.
+fn database_digest(path: &Path) -> Result<[u8; 32], StoreError> {
+    let mut hasher = Sha256::new();
+    hasher.update(file_digest(path)?);
+    for suffix in ["-wal", "-journal"] {
+        let companion = sidecar(path, suffix);
+        if present(&companion, EntryKind::File)? {
+            hasher.update(suffix.as_bytes());
+            hasher.update(file_digest(&companion)?);
         }
-        Ok(metadata) if metadata.is_file() => stream_file_into(&mut hasher, &wal)?,
-        _ => {}
     }
     Ok(hasher.finalize().into())
 }
@@ -1519,224 +1672,194 @@ struct RealmContentSnapshot {
     sessions: Option<SessionDigests>,
     /// Relative path (`/`-separated) → streamed content digest.
     files: BTreeMap<String, [u8; 32]>,
-    /// Entries that exist on this side but could not be read/enumerated.
-    /// Directory entries carry a trailing `/` and poison every path under
-    /// the prefix.
-    unreadable: Vec<String>,
-    /// Human-readable read failures (folded into the report's errors).
+    /// A failed probe poisons the path and its descendants. An empty
+    /// prefix means the realm root itself could not be inspected.
+    unreadable: BTreeSet<String>,
     errors: Vec<String>,
 }
 
 impl RealmContentSnapshot {
     fn poisons(&self, relative: &str) -> bool {
-        self.unreadable.iter().any(|entry| {
-            entry == relative || (entry.ends_with('/') && relative.starts_with(entry.as_str()))
-        })
+        if self.unreadable.is_empty() {
+            return false;
+        }
+        // Check the path and its component prefixes, independent of how
+        // many other files failed.
+        self.unreadable.contains("")
+            || self.unreadable.contains(relative)
+            || relative
+                .match_indices('/')
+                .any(|(index, _)| self.unreadable.contains(&relative[..index]))
     }
 
     fn record_unreadable(&mut self, relative: String, error: String) {
-        self.errors.push(error);
-        self.unreadable.push(relative);
+        if self.unreadable.insert(relative) {
+            self.errors.push(error);
+        }
     }
-}
 
-fn snapshot_relative(location: &Path, path: &Path) -> Option<String> {
-    path.strip_prefix(location)
-        .ok()
-        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
-}
+    /// The report has UTF-8 keys separated by '/'. Never use lossy
+    /// conversion or replace a literal backslash in a Unix file name.
+    fn relative(&mut self, location: &Path, path: &Path) -> Option<String> {
+        let relative = path.strip_prefix(location).ok();
+        if let Some(name) = relative.and_then(Path::to_str) {
+            return Some(if std::path::MAIN_SEPARATOR == '/' {
+                name.to_owned()
+            } else {
+                name.replace(std::path::MAIN_SEPARATOR, "/")
+            });
+        }
+        let parent = relative
+            .and_then(|path| path.ancestors().find_map(Path::to_str))
+            .unwrap_or_default();
+        self.record_unreadable(
+            parent.replace(std::path::MAIN_SEPARATOR, "/"),
+            format!("cannot represent path {path:?} in a realm comparison"),
+        );
+        None
+    }
 
-/// Digest one directory entry into the snapshot. Symlinks are never
-/// followed (a link could smuggle external bytes into — or hide realm bytes
-/// from — the comparison) and non-regular files cannot be accounted for:
-/// both poison their entry instead of silently passing.
-fn digest_entry_into(path: &Path, relative: String, snapshot: &mut RealmContentSnapshot) {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => snapshot.record_unreadable(
-            relative,
-            format!(
-                "refusing to follow symlink {} during divergence comparison",
-                path.display()
-            ),
-        ),
-        Ok(metadata) if metadata.is_file() => match file_digest(path) {
+    fn record_digest(
+        &mut self,
+        relative: String,
+        path: &Path,
+        digest: Result<[u8; 32], StoreError>,
+    ) {
+        match digest {
             Ok(digest) => {
-                snapshot.files.insert(relative, digest);
+                self.files.insert(relative, digest);
             }
-            Err(error) => snapshot.record_unreadable(
+            Err(error) => self.record_unreadable(
                 relative,
                 format!("file digest unavailable for {}: {error}", path.display()),
             ),
-        },
-        Ok(_) => snapshot.record_unreadable(
-            relative,
-            format!(
-                "{} is not a regular file; divergence cannot account for it",
-                path.display()
-            ),
-        ),
-        Err(error) => {
-            snapshot
-                .record_unreadable(relative, format!("cannot stat {}: {error}", path.display()));
         }
     }
 }
 
-/// The canonical JSONL session files (`sessions_jsonl/*.jsonl`) — the
-/// durable truth of a jsonl-backend realm; the SQLite index next to them is
-/// a derived projection covered by the database sweep.
-fn snapshot_jsonl_sessions(location: &Path, snapshot: &mut RealmContentSnapshot) {
-    let dir = location.join("sessions_jsonl");
-    let entries = match fs::read_dir(&dir) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+/// A tree is optional only at its root. A listed directory disappearing
+/// during the walk is a failed observation, just like a failed entry read.
+fn snapshot_directory(
+    location: &Path,
+    dir: &Path,
+    snapshot: &mut RealmContentSnapshot,
+    jsonl_only: bool,
+) {
+    let paths = match children(dir) {
+        Ok(paths) => paths,
         Err(error) => {
-            snapshot.record_unreadable(
-                "sessions_jsonl/".to_string(),
-                format!("cannot list {}: {error}", dir.display()),
-            );
+            if let Some(relative) = snapshot.relative(location, dir) {
+                snapshot.record_unreadable(relative, error.to_string());
+            }
             return;
         }
     };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .collect();
-    paths.sort();
     for path in paths {
-        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+        if jsonl_only && path.extension().is_none_or(|ext| ext != "jsonl") {
             continue;
         }
-        let Some(relative) = snapshot_relative(location, &path) else {
-            continue;
-        };
-        digest_entry_into(&path, relative, snapshot);
-    }
-}
-
-/// Recursive content walk of one authoritative tree (`blobs/`,
-/// `artifacts/`).
-fn snapshot_tree(location: &Path, tree: &str, snapshot: &mut RealmContentSnapshot) {
-    let root = location.join(tree);
-    match fs::symlink_metadata(&root) {
-        Ok(metadata) if metadata.file_type().is_symlink() => {
-            snapshot.record_unreadable(
-                format!("{tree}/"),
-                format!(
-                    "refusing to follow symlink {} during divergence comparison",
-                    root.display()
-                ),
-            );
-            return;
-        }
-        Ok(metadata) if metadata.is_dir() => {}
-        Ok(_) | Err(_) => return, // absent (or a stray file the db sweep ignores)
-    }
-    walk_tree_into(location, &root, snapshot);
-}
-
-fn walk_tree_into(location: &Path, dir: &Path, snapshot: &mut RealmContentSnapshot) {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(error) => {
-            let relative = snapshot_relative(location, dir).unwrap_or_default();
-            snapshot.record_unreadable(
-                format!("{relative}/"),
-                format!("cannot list {}: {error}", dir.display()),
-            );
-            return;
-        }
-    };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .collect();
-    paths.sort();
-    for path in paths {
-        let Some(relative) = snapshot_relative(location, &path) else {
+        let Some(relative) = snapshot.relative(location, &path) else {
             continue;
         };
         match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                walk_tree_into(location, &path, snapshot);
+            Ok(metadata) if metadata.is_file() => {
+                snapshot.record_digest(relative, &path, file_digest(&path));
             }
-            _ => digest_entry_into(&path, relative, snapshot),
+            Ok(metadata) if metadata.is_dir() && !jsonl_only => {
+                snapshot_directory(location, &path, snapshot, false);
+            }
+            Ok(metadata) if metadata.is_symlink() => {
+                snapshot.record_unreadable(relative, ScanFailure::Symlink(path).to_string());
+            }
+            Ok(_) => snapshot.record_unreadable(
+                relative,
+                format!("{} is not a regular file", path.display()),
+            ),
+            Err(error) => snapshot
+                .record_unreadable(relative, format!("cannot stat {}: {error}", path.display())),
         }
     }
 }
 
-/// Snapshot one copy: session rows first, then every authoritative file's
-/// bytes, in one sequential pass. The caller's fence is what quiesces the
-/// side; reading rows and bytes together per side is what makes the
-/// snapshot represent a single moment under that fence.
+/// Snapshot a single side under the caller's fence. Validate inventory,
+/// including SQLite companions, before opening any database for SQL.
 fn snapshot_realm_content(location: &Path) -> RealmContentSnapshot {
     let mut snapshot = RealmContentSnapshot {
         sessions: Some(SessionDigests::new()),
         files: BTreeMap::new(),
-        unreadable: Vec::new(),
+        unreadable: BTreeSet::new(),
         errors: Vec::new(),
     };
-
-    let sessions_db = location.join("sessions.sqlite3");
-    match fs::symlink_metadata(&sessions_db) {
-        // A symlinked sessions database is never opened (the row-level SQL
-        // would read the external target); the inventory sweep below records
-        // the refusal, and `None` poisons the session comparison.
-        Ok(metadata) if metadata.file_type().is_symlink() => snapshot.sessions = None,
-        Ok(metadata) if metadata.is_file() => match session_digests(&sessions_db) {
-            Ok(digests) => snapshot.sessions = Some(digests),
-            Err(error) => {
-                snapshot.sessions = None;
-                snapshot.errors.push(format!(
-                    "session divergence unavailable for {}: {error}",
-                    sessions_db.display()
-                ));
-            }
-        },
-        _ => {}
+    let missing_root = match present(location, EntryKind::Directory) {
+        Ok(true) => None,
+        Ok(false) => Some(format!(
+            "realm directory {} disappeared",
+            location.display()
+        )),
+        Err(error) => Some(error.to_string()),
+    };
+    if let Some(reason) = missing_root {
+        snapshot.sessions = None;
+        snapshot.record_unreadable(String::new(), reason);
+        return snapshot;
     }
-
     let inventory = enumerate_realm_sqlite_inventory(location);
-    for link in &inventory.symlinks {
-        let Some(relative) = snapshot_relative(location, link) else {
-            continue;
-        };
-        snapshot.record_unreadable(
-            relative,
-            format!(
-                "refusing to follow symlink {} during divergence comparison",
-                link.display()
-            ),
-        );
-    }
-    for db in inventory.files {
-        let Some(relative) = snapshot_relative(location, &db) else {
-            continue;
-        };
-        match file_digest(&db) {
-            Ok(digest) => {
-                snapshot.files.insert(relative, digest);
-            }
-            Err(error) => snapshot.record_unreadable(
-                relative,
-                format!("file digest unavailable for {}: {error}", db.display()),
-            ),
+    for link in inventory.symlinks {
+        if let Some(relative) = snapshot.relative(location, &link) {
+            snapshot.record_unreadable(relative, ScanFailure::Symlink(link).to_string());
         }
     }
-
-    snapshot_jsonl_sessions(location, &mut snapshot);
-    snapshot_tree(location, "blobs", &mut snapshot);
-    snapshot_tree(location, "artifacts", &mut snapshot);
+    for (path, error) in inventory.errors {
+        if let Some(relative) = snapshot.relative(location, &path) {
+            snapshot.record_unreadable(
+                relative,
+                format!("cannot inspect {}: {error}", path.display()),
+            );
+        }
+    }
+    if snapshot.poisons("sessions.sqlite3") {
+        snapshot.sessions = None;
+    }
+    for db in inventory.files {
+        let Some(relative) = snapshot.relative(location, &db) else {
+            continue;
+        };
+        if relative == "sessions.sqlite3" {
+            match session_digests(&db) {
+                Ok(digests) => snapshot.sessions = Some(digests),
+                Err(error) => {
+                    snapshot.sessions = None;
+                    snapshot.errors.push(format!(
+                        "session divergence unavailable for {}: {error}",
+                        db.display()
+                    ));
+                }
+            }
+        }
+        snapshot.record_digest(relative, &db, database_digest(&db));
+    }
+    for (name, jsonl_only) in [
+        ("sessions_jsonl", true),
+        ("blobs", false),
+        ("artifacts", false),
+    ] {
+        let dir = location.join(name);
+        match present(&dir, EntryKind::Directory) {
+            Ok(true) => snapshot_directory(location, &dir, &mut snapshot, jsonl_only),
+            Ok(false) => {}
+            Err(error) => snapshot.record_unreadable(name.into(), error.to_string()),
+        }
+    }
     snapshot
 }
 
 /// Compute the per-domain divergence report for one split-brain realm.
 ///
 /// Sessions are compared row-level (id + content digest over the session
-/// tables, read-only SQL); every other authoritative store — the SQLite
-/// databases, the canonical `sessions_jsonl/*.jsonl` files, and the
-/// `blobs/` / `artifacts/` trees — is compared at streamed file-digest
-/// level. Read failures are folded into [`SplitBrainReport::errors`] AND
+/// tables, read-only SQL). The rest of the comparison inventory (SQLite
+/// databases, JSONL sessions and the `blobs/` and `artifacts/` trees) is
+/// compared by streaming file content. Read failures are folded into
+/// [`SplitBrainReport::errors`] AND
 /// poison the affected entries as [`DivergenceStatus::Unknown`]: a failed
 /// read must never manufacture an equal / only-in claim
 /// ([`SplitBrainReport::comparison_is_conclusive`] is the archive-decision
@@ -1816,7 +1939,7 @@ pub fn compute_split_brain_report(realm: &str, locations: &[PathBuf]) -> SplitBr
                 snapshot
                     .unreadable
                     .iter()
-                    .filter(|entry| !entry.ends_with('/'))
+                    .filter(|entry| !entry.is_empty())
                     .cloned(),
             )
         })
@@ -2393,6 +2516,154 @@ mod tests {
     }
 
     #[test]
+    fn only_a_missing_optional_store_proves_absence() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        fs::create_dir(&a).unwrap();
+        assert!(
+            !compute_split_brain_report("r", &[a.clone(), b.clone()]).comparison_is_conclusive()
+        );
+        fs::create_dir_all(b.join("blobs/sub")).unwrap();
+        fs::write(b.join("blobs/sub/item"), b"content").unwrap();
+        let compare = || compute_split_brain_report("r", &[a.clone(), b.clone()]);
+        let absent = compare();
+        assert!(absent.comparison_is_conclusive());
+        assert!(matches!(
+            absent.files[0].status,
+            DivergenceStatus::OnlyIn { .. }
+        ));
+        fs::write(a.join("blobs"), b"not a directory").unwrap();
+        fs::create_dir(a.join("sessions.sqlite3")).unwrap();
+        let report = compare();
+        assert!(!report.comparison_is_conclusive());
+        for path in ["blobs/sub/item", "sessions.sqlite3"] {
+            assert!(
+                report
+                    .files
+                    .iter()
+                    .any(|entry| entry.file == path && entry.status == DivergenceStatus::Unknown),
+                "{report:?}"
+            );
+        }
+        assert!(snapshot_realm_content(&a).sessions.is_none());
+        assert!(!read_realm_ledger_baseline(&a).errors.is_empty());
+    }
+
+    #[test]
+    fn mob_fence_needs_a_complete_enumeration() {
+        let temp = tempfile::tempdir().unwrap();
+        let realm = temp.path();
+        fs::write(realm.join("mobs"), b"broken directory").unwrap();
+        assert!(RealmMaintenanceFence::acquire(realm, Duration::ZERO).is_err());
+        fs::remove_file(realm.join("mobs")).unwrap();
+        fs::create_dir_all(realm.join("mobs/bad.db")).unwrap();
+        assert!(RealmMaintenanceFence::acquire(realm, Duration::ZERO).is_err());
+        fs::remove_dir(realm.join("mobs/bad.db")).unwrap();
+        // A failed enumeration releases every lock.
+        RealmMaintenanceFence::acquire(realm, Duration::ZERO).unwrap();
+    }
+
+    #[test]
+    fn file_and_database_boundaries_cannot_hide_differences() {
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("left");
+        let b = temp.path().join("right");
+        for dir in [&a, &b] {
+            fs::create_dir_all(dir.join("blobs")).unwrap();
+        }
+        fs::write(a.join("runtime.sqlite3"), b"a").unwrap();
+        fs::write(a.join("runtime.sqlite3-wal"), b"bc").unwrap();
+        fs::write(b.join("runtime.sqlite3"), b"ab").unwrap();
+        fs::write(b.join("runtime.sqlite3-wal"), b"c").unwrap();
+        fs::write(a.join("blobs/data"), b"a").unwrap();
+        fs::write(a.join("blobs/data-wal"), b"bc").unwrap();
+        fs::write(b.join("blobs/data"), b"abc").unwrap();
+        fs::create_dir_all(a.join("sessions_jsonl")).unwrap();
+        fs::write(a.join("sessions_jsonl/one.jsonl"), b"durable").unwrap();
+        fs::create_dir_all(a.join("artifacts/dir")).unwrap();
+        fs::write(a.join("artifacts/dir/item"), b"nested").unwrap();
+        let report = compute_split_brain_report("r", &[a, b]);
+        assert!(report.comparison_is_conclusive(), "{report:?}");
+        assert_eq!(report.files.len(), 5);
+        for file in [
+            "sessions_jsonl/one.jsonl",
+            "artifacts/dir/item",
+            "blobs/data-wal",
+        ] {
+            assert!(report.files.iter().any(|entry| entry.file == file));
+        }
+        for file in ["runtime.sqlite3", "blobs/data"] {
+            assert!(
+                report
+                    .files
+                    .iter()
+                    .any(|entry| entry.file == file && entry.status == DivergenceStatus::Divergent)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_roots_and_sqlite_companions_are_rejected_before_io() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let outside = temp.path().join("outside");
+        let realm = temp.path().join("realm");
+        fs::create_dir(&outside).unwrap();
+        fs::create_dir(&realm).unwrap();
+        for name in ["memory", "sessions_jsonl", "mobs", "artifacts"] {
+            symlink(&outside, realm.join(name)).unwrap();
+        }
+        create_db(&realm.join("sessions.sqlite3"));
+        symlink(
+            outside.join("not-created"),
+            realm.join("sessions.sqlite3-shm"),
+        )
+        .unwrap();
+        let inventory = enumerate_realm_sqlite_inventory(&realm);
+        assert!(inventory.files.is_empty());
+        assert_eq!(inventory.symlinks.len(), 4);
+        assert!(inventory.require_complete().is_err());
+        let snapshot = snapshot_realm_content(&realm);
+        assert!(snapshot.sessions.is_none());
+        for path in [
+            "sessions.sqlite3",
+            "mobs/x.db",
+            "memory/memory.sqlite3",
+            "artifacts/sub/x",
+            "sessions_jsonl/data.jsonl",
+        ] {
+            assert!(snapshot.poisons(path), "{path}");
+        }
+        assert!(RealmMaintenanceFence::acquire(&realm, Duration::ZERO).is_err());
+        assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn comparison_never_coalesces_unrepresentable_names_or_unix_backslashes() {
+        use std::os::unix::ffi::OsStrExt;
+        let temp = tempfile::tempdir().unwrap();
+        let a = temp.path().join("a");
+        let b = temp.path().join("b");
+        fs::create_dir_all(a.join("blobs")).unwrap();
+        fs::create_dir_all(b.join("blobs/sub")).unwrap();
+        fs::write(a.join(r"blobs/sub\x"), b"abc").unwrap();
+        fs::write(b.join("blobs/sub/x"), b"abc").unwrap();
+        let compare = || compute_split_brain_report("r", &[a.clone(), b.clone()]);
+        let report = compare();
+        assert!(report.comparison_is_conclusive());
+        assert_eq!(report.files.len(), 2);
+        fs::write(
+            a.join("blobs").join(std::ffi::OsStr::from_bytes(&[0xff])),
+            b"x",
+        )
+        .unwrap();
+        assert!(!compare().comparison_is_conclusive());
+    }
+
+    #[test]
     fn split_brain_divergence_classifies_sessions_and_files() {
         let temp = tempfile::tempdir().unwrap();
         let dir_a = temp.path().join("a/team");
@@ -2622,7 +2893,7 @@ mod tests {
         let inventory = enumerate_realm_sqlite_inventory(&dir_a);
         assert!(inventory.files.is_empty());
         assert_eq!(inventory.symlinks, vec![dir_a.join("sessions.sqlite3")]);
-        assert!(enumerate_realm_sqlite_files(&dir_a).is_empty());
+        assert!(enumerate_realm_sqlite_files(&dir_a).is_err());
 
         let report = compute_split_brain_report("team", &[dir_a, dir_b]);
         assert!(

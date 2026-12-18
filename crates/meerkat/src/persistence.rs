@@ -1192,6 +1192,7 @@ pub fn bridge_pre_0_8_10_realm_storage_in(
     if let Some(path) = inventory.symlinks.first() {
         return Err(PersistenceError::PreV0810BridgeSymlink { path: path.clone() });
     }
+    inventory.require_complete()?;
     let expected_admission = meerkat_sqlite::fence_lock_path(
         &meerkat_store::migrate::realm_write_admission_target(&paths.root),
     );

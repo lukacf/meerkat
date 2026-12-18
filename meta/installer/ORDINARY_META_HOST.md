@@ -44,7 +44,8 @@ Obtain each lowercase SHA-256 from your approved build or release records.
   `package==version --hash=sha256:HEX_DIGEST` line per wheel.
   Include the dependency file's own approved digest too.
 
-Use exactly these fields in `approved.toml`. Replace the placeholders and
+Use exactly these fields in `approved.toml`. Replace both occurrences of `VERSION`
+with the approved SDK and gateway version. Replace the other placeholders and
 list **every** dependency wheel. The artifact root is a directory below the
 manifest's parent and all pins are relative to that root. Use canonical paths
 without `.` or `..` components.
@@ -55,9 +56,9 @@ source_commit = "<40 lowercase hex characters>"
 
 [application]
 target = "linux-x86_64"  # or "macos-arm64"
-version = "0.9.26"
+version = "VERSION"
 gateway = ["bin/rpc_gateway", "<gateway SHA-256>"]
-meta_wheel = ["meerkat_meta-0.9.26-py3-none-any.whl", "<SDK SHA-256>"]
+meta_wheel = ["meerkat_meta-VERSION-py3-none-any.whl", "<SDK SHA-256>"]
 model_catalog = ["model-catalog.json", "<catalog SHA-256>"]
 dependency_requirements = ["dependencies.hashes.txt", "<requirements SHA-256>"]
 dependency_wheels = [

@@ -70,7 +70,7 @@ def compiler_output(tmp_path):
     return messages
 
 
-def test_one_build_pins_both_executables_outside_cargo(tmp_path, monkeypatch):
+def test_one_build_pins_all_three_executables_outside_cargo(tmp_path, monkeypatch):
     builds = compiler_output(tmp_path)
     monkeypatch.setattr(source, "checkout", lambda: "a"*40)
     monkeypatch.setenv("META_FORGE_HOME", str(tmp_path / "forge"))
@@ -85,10 +85,15 @@ def test_one_build_pins_both_executables_outside_cargo(tmp_path, monkeypatch):
                 print(json.dumps(item), file=kwargs["stdout"])
 
     monkeypatch.setattr(source.subprocess, "run", run)
-    guide, host = source.prepare()
+    guide, host, connect = source.prepare()
     assert len(calls) == 2 and "--locked" in calls[-1]
+    command = calls[-1]
+    assert set(command[command.index("--features") + 1].split(",")) == {
+        "meerkat-connect/colony-host", "meerkat-connect/agent-cli"}
+    assert {command[i + 1] for i, arg in enumerate(command) if arg == "--bin"} == {
+        "rpc_gateway", "meerkat-colony", "meerkat-connect"}
     assert guide.core_source == guide.meta_source == "a"*40
-    for name, pin in (("rpc_gateway", guide.gateway), ("meerkat-colony", host)):
+    for name, pin in (("rpc_gateway", guide.gateway), ("meerkat-colony", host), ("meerkat-connect", connect)):
         assert pin.path.parent == tmp_path / "forge/colony-tools"
         assert pin.sha256 == hashlib.sha256(name.encode()).hexdigest()
         assert pin.path.stat().st_mode & 0o777 == 0o500
@@ -98,7 +103,7 @@ def test_one_build_pins_both_executables_outside_cargo(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("variant", ["duplicate", "missing", "test", "renamed", "wrong-package"])
-def test_only_accept_both_matching_production_artifacts(tmp_path, variant):
+def test_only_accept_all_matching_production_artifacts(tmp_path, variant):
     lines = compiler_output(tmp_path)
     if variant == "duplicate":
         lines.append(lines[-1])

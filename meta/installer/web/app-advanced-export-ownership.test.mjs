@@ -295,7 +295,7 @@ test('Advanced saves the exact reviewed definition without offering installation
     assert.doesNotMatch(preview.textContent, /\/prepare-read/);
     assert.doesNotMatch(preview.textContent, /asks for an optional read/);
     assert.equal(preview.querySelector('.portable-team-pin').textContent, reviewedDigest);
-    assert.match(preview.textContent, /portable_team open FILE/);
+    assert.match(preview.textContent, /meerkat-colony open FILE/);
     const field = handoff(preview);
     assert.equal(field.readOnly, true);
     assert.equal(field.value, `owned-export-draft ${reviewedDigest}`);

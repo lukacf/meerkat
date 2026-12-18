@@ -4,6 +4,10 @@ Turn an idea into an agent application through a guided conversation. Answer
 one focused question at a time, inspect the proposed team and behavior, and
 build a deployment package you can review and install.
 
+**[Run Forge, Connect and a local colony from source](COLONY.md)** for
+the 0.9.28 checkout. Start with a guided interview, give a single agent
+a missing tool, or run an exported team independently.
+
 Forge is a developer alpha. The current Meta 0.9 preview opens from a complete,
 prepared product archive. Its generated README and manifest identify the
 selected platform, SDKs and native runtime. A source checkout alone is not that

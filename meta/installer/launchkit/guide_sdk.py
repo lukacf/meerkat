@@ -1,6 +1,6 @@
 """The Guide runs the workspace's own Meta release.
 
-Meta, Core and Connect share this repository's version and release together.
+Meta and Core share a release version. Connect has its own version line.
 SELECTED_VERSION is that version: the Guide runs Meta of it with Core of the
 same version, never an older, separately pinned release.
 

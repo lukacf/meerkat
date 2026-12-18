@@ -225,8 +225,9 @@ export function PortableTeamReview({ plan, validation, localSetup = false, local
       </>}
       {children}
       {!localSetup && <>
-        <p>After reviewing and saving the file, run <code>portable_team open FILE</code> on a trusted destination
-          with the Connect example installed. Replace <code>FILE</code> with the saved path. Paste the line below
+        <p>After reviewing and saving the file, run <code>meerkat-colony open FILE</code> on a trusted destination
+          with the colony host built from source. See “Start a local colony from source” in the Forge README.
+          Replace <code>FILE</code> with the saved path. Paste the line below
           at the operator prompt.{publications.length > 0 && " Opening the team grants no permission to publish."}</p>
         <label className="portable-team-handoff">
           Project and SHA-256

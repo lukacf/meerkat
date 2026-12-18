@@ -61,8 +61,8 @@ def register(commands, command_parser):
     serve = command_parser(commands, "serve", "Run Forge's launcher (start.sh) in this terminal.")
     serve.add_argument("--port", type=port_number, help="port for Forge (sets META_FORGE_PORT)")
     serve.add_argument("--colony", action="store_true",
-                       help="build the Guide and local colony host together from this Meerkat checkout "
-                            "and offer colony setup in the browser")
+                       help="build the Guide, colony host and Connect CLI in a Meerkat Git checkout "
+                            "and offer colony setup in the browser (source only)")
     serve.add_argument("--colony-config", metavar="FILE",
                        help="use this local model configuration for the deployed colony only")
     serve.add_argument("--find-reads", metavar="MODEL",
@@ -111,6 +111,12 @@ async def serve_command(context):
         from ...local_team import valid_model_id
         if not valid_model_id(args.find_reads):
             raise CliError("usage", "Use one visible model ID without whitespace, up to 256 UTF-8 bytes.")
+    manifest = FORGE_ROOT / "standalone-manifest.json"
+    if args.colony and (manifest.exists() or manifest.is_symlink()):
+        raise CliError("prerequisite_unavailable",
+                       "This package runs the application wizard. For --colony and meerkat-connect agent, "
+                       "use a separate Git checkout. See 'Start a local colony from source' in "
+                       "this package's README.md and follow meta/installer/COLONY.md in the checkout.")
     launcher = FORGE_ROOT / "start.sh"
     if not launcher.is_file():
         raise CliError("prerequisite_unavailable", f"{launcher} is missing. Unpack a complete Forge package.",

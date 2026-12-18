@@ -6,6 +6,11 @@ Core and Meta. See the [component overview](README.md)
 for how they fit together. Forge is a developer alpha. A running process or an
 attractive simulation does not establish that your job works.
 
+**Want to run a local colony or give an agent a missing tool?**
+Use the [source quickstart in the README](README.md#start-a-local-colony-from-source).
+The `--colony` launcher and `meerkat-connect agent` use a separate Git
+checkout. The steps below use the packaged application wizard.
+
 You can design, save and build a setup now. Follow the installation controls
 offered by your copy of Forge. **Install application** leaves it stopped for
 private application setup before first use; **Install and start** also starts
@@ -60,11 +65,9 @@ product bundles include their application runtime and select it when you run
 `start.sh`; they do not need application-host environment variables.
 The standalone wizard opens without Node.js or npm. Follow the printed address, normally
 [http://127.0.0.1:8787](http://127.0.0.1:8787), and keep the terminal open.
-A source-only Meta 0.9 checkout does not include the selected product runtime;
-its launcher stops before dependency preparation. Maintainers must first assemble
-[the complete product package](README.md#maintainer-preparation). Installing
-Node.js or a Python SDK alone does not turn that checkout into a launchable ZIP.
-See [startup prerequisites](README.md#open-the-wizard) if preparation fails.
+The packaged wizard needs its selected product runtime. If you have a
+Git checkout, use the [local colony launcher](README.md#start-a-local-colony-from-source)
+for a guided interview and a team you can run on this computer.
 
 To install applications, run Forge on CPython 3.11: the Toolkit packages in this
 release are built for it. On Ubuntu 24.04, whose `python3` is 3.12, run

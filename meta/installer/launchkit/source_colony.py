@@ -1,4 +1,4 @@
-"""Build and select a local Guide and colony host from one trusted source checkout."""
+"""Install the Guide, colony host and Connect CLI from one trusted source checkout."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ from importlib import metadata, util
 import json
 import os
 from pathlib import Path
+import shlex
 import stat
 import subprocess
 import sys
@@ -25,13 +26,15 @@ ROOT = FORGE.parents[1]
 TARGETS = {
     "rpc_gateway": "meta/crates/meerkat-meta",
     "meerkat-colony": "connect/crates/meerkat-connect",
+    "meerkat-connect": "connect/crates/meerkat-connect",
 }
 
 
 def checkout():
     if ((FORGE / "standalone-manifest.json").exists() or not (ROOT / "scripts/repo-cargo").is_file()
             or os.environ.get("META_FORGE_APPLICATION_HOST_FACTORY")):
-        raise ValueError("Use --colony in a Meerkat checkout without a packaged or custom application host.")
+        raise ValueError("Use --colony in a clean Meerkat Git checkout without a packaged or custom "
+                         "application host. See meta/installer/COLONY.md there.")
     spec = util.find_spec("meerkat_meta")
     if (spec is None or not spec.origin
             or Path(spec.origin).resolve().parent != ROOT / "meta/sdk/python/meerkat_meta"
@@ -46,8 +49,8 @@ def checkout():
 
     commit = git("rev-parse", "--verify", "HEAD")
     if git("status", "--porcelain", "--untracked-files=normal", "--", "crates", "meta/crates",
-           "meta/sdk/python", "Cargo.toml", "Cargo.lock"):
-        raise ValueError("Use a committed Meta and Core checkout to identify the Guide build.")
+           "meta/sdk/python", "connect/crates", "Cargo.toml", "Cargo.lock"):
+        raise ValueError("Use a committed Meta, Core and Connect checkout to identify the build.")
     return commit
 
 
@@ -68,7 +71,7 @@ def artifacts(lines):
             raise ValueError("Unexpected colony build artifact.")
         selected[name] = path
     if selected.keys() != TARGETS.keys():
-        raise ValueError("The build did not produce the Guide and colony host.")
+        raise ValueError("The build did not produce the Guide, colony host and Connect CLI.")
     return selected
 
 
@@ -78,7 +81,8 @@ def build():
     subprocess.run(["npm", "--prefix", "web", "run", "build", "--silent"], cwd=FORGE, env=env, check=True)
     command = [ROOT / "scripts/repo-cargo", "build", "--locked", "--message-format=json-render-diagnostics",
                "-p", "meerkat-connect", "-p", "meerkat-meta", "--no-default-features",
-               "--features", "meerkat-connect/colony-host", "--bin", "rpc_gateway", "--bin", "meerkat-colony"]
+               "--features", "meerkat-connect/colony-host,meerkat-connect/agent-cli",
+               *[arg for name in TARGETS for arg in ("--bin", name)]]
     with tempfile.TemporaryFile(mode="w+t") as messages:
         subprocess.run(command, check=True, cwd=ROOT, env=env, stdout=messages)
         messages.seek(0)
@@ -119,16 +123,17 @@ def retain(source, directory):
 
 def prepare():
     commit = checkout()
-    print("Building the Guide and colony host from this checkout…", flush=True)
+    print("Building the Guide, colony host and Connect CLI from this checkout…", flush=True)
     outputs = build()
     if checkout() != commit:
         raise ValueError("The checkout changed during the build. Start again with a stable revision.")
     directory = saved_state_root(FORGE / ".studio") / "colony-tools"
     gateway = retain(outputs["rpc_gateway"], directory)
     operator = retain(outputs["meerkat-colony"], directory)
+    connect = retain(outputs["meerkat-connect"], directory)
     guide = bootstrap.SelectedGuideRuntime(gateway=gateway, version=guide_sdk.SELECTED_VERSION,
         core_version=guide_sdk.declared_core_version(), meta_source=commit, core_source=commit)
-    return guide, operator
+    return guide, operator, connect
 
 
 def main():
@@ -155,9 +160,11 @@ def main():
     os.umask(0o077)
     os.chdir(FORGE)
     try:
-        guide, operator = prepare()
+        guide, operator, connect = prepare()
         if args.prepare_only:
-            print("Guide and colony host prepared. No team started.")
+            print(f"Prepared Core/Meta {guide.version} from {guide.meta_source}. No team started.")
+            for name, pin in (("GATEWAY", guide.gateway), ("COLONY", operator), ("CONNECT", connect)):
+                print(f"{name}={shlex.quote(str(pin.path))}")
             return
         bootstrap.configure_selected_guide_runtime(guide)
         asyncio.run(serve(operator, args.colony_config, args.port, find_reads=args.find_reads,

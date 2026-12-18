@@ -2,7 +2,10 @@
 
 use async_trait::async_trait;
 use meerkat_connect::provisioning::proposal::{Proposal, ProposalError, ProposalSink};
-use meerkat_connect::provisioning::research::exa::Exa;
+use meerkat_connect::provisioning::research::{
+    exa::Exa,
+    registry::{Listing, Registry},
+};
 use meerkat_core::{RunId, SessionId};
 use std::sync::{Arc, Mutex};
 
@@ -18,14 +21,24 @@ struct Entry {
 pub(super) struct Inbox {
     session: SessionId,
     search: Option<Arc<Exa>>,
+    registry: Option<Arc<Registry>>,
     entries: Mutex<Vec<Entry>>,
 }
 
 impl Inbox {
+    #[cfg(test)]
     pub(super) fn new(id: SessionId, search: Option<Arc<Exa>>) -> Self {
+        Self::with_registry(id, search, None)
+    }
+    pub(super) fn with_registry(
+        id: SessionId,
+        search: Option<Arc<Exa>>,
+        registry: Option<Arc<Registry>>,
+    ) -> Self {
         Self {
             session: id,
             search,
+            registry,
             entries: Mutex::new(Vec::new()),
         }
     }
@@ -34,6 +47,18 @@ impl Inbox {
         if let Some(search) = &self.search {
             search.finish();
         }
+        if let Some(registry) = &self.registry {
+            registry.finish();
+        }
+    }
+
+    pub(super) fn listings(&self) -> super::Result<Vec<Listing>> {
+        Ok(self
+            .registry
+            .as_deref()
+            .map(Registry::listings)
+            .transpose()?
+            .unwrap_or_default())
     }
 
     pub(super) fn observation(&self, index: usize) -> super::Result<Option<String>> {

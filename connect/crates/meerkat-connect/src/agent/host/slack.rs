@@ -136,8 +136,8 @@ impl Session<'_> {
             candidate.offer().manifest
         );
         let action = prepare::acceptance(terminal, &candidate.offer().server).await?;
-        // No model turn runs during operator review. Close the shared Exa
-        // executor before the first turn that can see the channel ID.
+        // No model turn runs during operator review. Close both public
+        // search routes before the first turn that can see the channel ID.
         self.inbox.finish_search();
         eprintln!("Public search closed for this session.");
         self.publish(candidate, next)?;

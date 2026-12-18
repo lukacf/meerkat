@@ -25,6 +25,7 @@ Verify the route and record the provider and model with each result.
 
 | What to check | Live model exercise | Service coverage |
 | --- | --- | --- |
+| Find the service address and choose a live operation | [Registry discovery](#discover-a-hosted-server) | MCP Registry, Exa and Microsoft Learn |
 | Discover, review and use a public connector | [Microsoft Learn](#use-an-actual-public-service) | Live Exa search and a real documentation read |
 | Find a connector without granting access | [Slack discovery](#start-with-an-empty-catalog) | Live Exa search of public sources only |
 | Request one channel read and deny it | [Slack review](#review-a-slack-channel) | Live research, fictional registration, no login |
@@ -132,8 +133,9 @@ can set up. With `--node` this includes a built-in Excel writer. With
 The agent can submit a proposal with the supplied public HTTPS citation
 and operation. The operator still chooses settings and reviews access.
 An existing server or tool name suppresses the corresponding setup option.
-External search is off by default. Pick one route for a public task.
-Both can disclose model-selected queries to a third party. Keep private
+External search is off by default. Pick at most one web search route.
+The optional registry lookup works by itself or alongside web search.
+Each external service receives model-selected queries. Keep private
 work, channel names and credentials out of these sessions.
 
 * `--web-search` uses Core's search with a compatible provider configuration.
@@ -143,7 +145,10 @@ work, channel names and credentials out of these sessions.
   search attempts per session, using only `web_search_exa` and no account.
   It sends the model's search terms and research instructions. The model
   receives selected, untrusted excerpts from up to five results per search.
-  No retrieved URL is opened by Connect.
+  Connect never follows an Exa citation.
+* `--registry-search` enables [directory lookups](#discover-a-hosted-server)
+  on a catalog miss. Accepting a Slack setup closes both the Registry
+  and Exa for future searches in the session.
 
 For a live check with an empty catalog and no Slack account, run
 
@@ -297,6 +302,56 @@ The user scope covers public channel history. The tool fixes the channel
 and page size for every call during the ten-minute grant. It can read
 the latest page repeatedly. It cannot page back or follow threads.
 Do not use a single page as evidence of a complete channel export.
+
+### Discover a hosted server
+
+Ask the agent to find a hosted MCP server for the service you need.
+For example, start a new public session and ask it to find the Microsoft
+Learn server in the registry, check the publisher's documentation and
+wait for inspection before choosing a tool.
+
+```sh
+meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL" \
+  --registry-search --exa-search --continue-after-approval
+```
+
+1. Look for **Registry lead** in the terminal or use `/list`. Check the
+   publisher and full HTTPS address independently. Confirm that it is a
+   public service you trust and it needs no sign-in. Directory metadata
+   cannot establish any of this. No listed server has been contacted yet.
+2. Enter `/explore N` with the registry lead number. Review the address
+   again, give the server a short name and type `inspect NAME at HOST`
+   with the verified hostname. This authorizes a handshake and tool
+   listing only. Cancel by entering an empty line.
+3. Check the returned names before typing `choose NAME`. This shares the
+   names and the selected public listing, including the endpoint, with the
+   model for a new turn. Review the selected read, exact
+   arguments and access separately as in the [public service exercise](#use-an-actual-public-service).
+   A registry lead is never an installation, a tool or a grant.
+
+The agent uses `find_connector` with `registry_search=true` and one short
+public keyword. The host sends up to eight such queries to the
+[MCP Registry](https://registry.modelcontextprotocol.io/docs) per session.
+It considers the first 20 results and shows a limited subset of active
+latest listings. Each must have a single Streamable HTTP remote with a
+plain HTTPS URL, no supplied headers and a hostname matching the reversed
+publisher namespace or a subdomain. For example, `com.microsoft` matches
+`learn.microsoft.com`. Results are partial and untrusted. An empty result
+can mean a keyword missed or a listing was excluded. If you have an
+independently verified address, use `/explore` without a number.
+
+To check the complete path, run the following from the repository root.
+The exercise supplies no server address, registry identifier or operation
+to the model. It checks the listing against the expected name and URL,
+tries a confirmation without the hostname, cancels sharing once and
+verifies the final read against an independent definition digest. Add
+`--workbook --builtin-writer` to check the Excel step with Node 22.2+.
+
+```sh
+sample=connect/crates/meerkat-connect/examples/connect_agent
+python3 -B "$sample/live_public_read.py" /absolute/path/to/meerkat-connect \
+  --config "$MODEL_CONFIG" --model "$MODEL" --registry
+```
 
 ### Use an actual public service
 

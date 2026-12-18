@@ -33,7 +33,7 @@ def terminal(args, root, env, *, expect_failure=False, expect_exit=False, timeou
                     if not chunk:
                         raise EOFError("Terminal closed during review")
                     output.extend(chunk)
-                    if output.endswith(CONNECT) and expected != CONNECT:
+                    if output.endswith(CONNECT) and not output.endswith(expected):
                         raise AssertionError(f"Expected {expected!r}" if private else f"Expected {expected!r}, received {output!r}")
                 return output.decode()
 

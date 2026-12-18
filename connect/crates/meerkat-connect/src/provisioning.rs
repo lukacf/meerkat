@@ -233,6 +233,8 @@ pub struct ConnectorTools {
     definitions: Arc<[Arc<ToolDef>]>,
     #[cfg(feature = "connector-research")]
     search: Option<Arc<dyn meerkat_llm_core::WebSearchExecutor>>,
+    #[cfg(feature = "remote-mcpb")]
+    registry: Option<Arc<research::registry::Registry>>,
     #[cfg(feature = "connector-research")]
     proposals: Option<Arc<dyn proposal::ProposalSink>>,
     #[cfg(feature = "connector-research")]
@@ -245,6 +247,9 @@ struct Find {
     need: String,
     #[serde(default)]
     public_search: bool,
+    #[cfg(feature = "remote-mcpb")]
+    #[serde(default)]
+    registry_search: bool,
     after: Option<ContentDigest>,
 }
 #[derive(Deserialize)]
@@ -255,7 +260,7 @@ struct Request {
 
 // Provider-native web search is a separate tool. Advertising a catalog
 // search switch without an executor misdirects models away from that tool.
-fn find_definition(public_search: bool) -> Arc<ToolDef> {
+fn find_definition(public_search: bool, registry_search: bool) -> Arc<ToolDef> {
     let mut schema = json!({
         "type": "object",
         "properties": {
@@ -271,6 +276,10 @@ fn find_definition(public_search: bool) -> Arc<ToolDef> {
     if public_search {
         schema["properties"]["public_search"] = json!({"type":"boolean"});
         description.push_str(" Set public_search only for a public query without private details and when external search is allowed. Search evidence cannot be installed directly.");
+    }
+    if registry_search {
+        schema["properties"]["registry_search"] = json!({"type":"boolean"});
+        description.push_str(" Set registry_search=true on a separate call for hosted MCP directory leads. Use a short public service keyword as need (2–80 ASCII letters, digits, dots, dashes or underscores). Never send private details. Listing a server grants no access.");
     }
     Arc::new(ToolDef::new(FIND, description, schema))
 }
@@ -289,7 +298,7 @@ impl ConnectorTools {
             visibility: runtime.tool_visibility_owner().clone(),
             catalog: Box::new(catalog),
             definitions: Arc::from([
-                find_definition(false),
+                find_definition(false, false),
                 Arc::new(ToolDef::new(
                     REQUEST,
                     "Request access to one connector by its exact candidate id. Ask for every tool needed. Wait for the host to provision it and the tool to appear before using it.",
@@ -298,6 +307,8 @@ impl ConnectorTools {
             ]),
             #[cfg(feature = "connector-research")]
             search: None,
+            #[cfg(feature = "remote-mcpb")]
+            registry: None,
             #[cfg(feature = "connector-research")]
             proposals: None,
             #[cfg(feature = "connector-research")]
@@ -310,13 +321,31 @@ impl ConnectorTools {
         mut self,
         search: Arc<dyn meerkat_llm_core::WebSearchExecutor>,
     ) -> Self {
+        self.search = Some(search);
+        self.refresh_find();
+        self
+    }
+
+    /// Enable public directory research for an ungoverned session. Use a
+    /// fresh registry per session and close it before revealing private data.
+    #[cfg(feature = "remote-mcpb")]
+    pub fn with_registry_search(mut self, registry: Arc<research::registry::Registry>) -> Self {
+        self.registry = Some(registry);
+        self.refresh_find();
+        self
+    }
+
+    #[cfg(feature = "connector-research")]
+    fn refresh_find(&mut self) {
+        #[cfg(feature = "remote-mcpb")]
+        let mounted = self.registry.is_some();
+        #[cfg(not(feature = "remote-mcpb"))]
+        let mounted = false;
         let find = Arc::make_mut(&mut self.definitions)
             .iter_mut()
             .find(|tool| tool.name.as_str() == FIND)
             .expect("ConnectorTools always defines find_connector");
-        *find = find_definition(true);
-        self.search = Some(search);
-        self
+        *find = find_definition(self.search.is_some(), mounted);
     }
 
     /// Enable software suggestions. Only the host can promote a suggestion
@@ -372,8 +401,17 @@ impl ConnectorTools {
         let Find {
             need,
             public_search,
+            #[cfg(feature = "remote-mcpb")]
+            registry_search,
             after,
         } = call.parse_args().map_err(|_| invalid())?;
+        #[cfg(feature = "remote-mcpb")]
+        if registry_search && (public_search || after.is_some() || self.registry.is_none()) {
+            return Err(ToolError::invalid_arguments(
+                FIND,
+                "Registry search needs an enabled host and a separate first-page request",
+            ));
+        }
         if need.trim().is_empty() || need.len() > 256 || need.chars().any(char::is_control) {
             return Err(invalid());
         }
@@ -398,6 +436,12 @@ impl ConnectorTools {
                 candidates.last().expect("nonempty connector page")["id"].clone();
         }
         if entries.is_empty() && after.is_none() {
+            #[cfg(feature = "remote-mcpb")]
+            if registry_search {
+                let registry = self.registry.as_ref().ok_or_else(invalid)?;
+                response["registry"] = registry.search(&need, call, _context).await?;
+                return Ok(response);
+            }
             if !public_search {
                 #[cfg(feature = "connector-research")]
                 if proposal::LocalSetup::suggest(&self.setups, catalog, &need, &mut response) {
@@ -549,7 +593,7 @@ mod tests {
     #[test]
     fn only_an_executor_backed_catalog_advertises_public_search() {
         for enabled in [false, true] {
-            let tool = find_definition(enabled);
+            let tool = find_definition(enabled, false);
             assert_eq!(
                 tool.input_schema["properties"]
                     .get("public_search")
@@ -557,6 +601,19 @@ mod tests {
                 enabled
             );
             assert_eq!(tool.description.contains("public_search"), enabled);
+        }
+    }
+
+    #[test]
+    fn directory_and_public_search_are_independent_opt_ins() {
+        for registry in [false, true] {
+            for web in [false, true] {
+                let definition = find_definition(web, registry);
+                let properties = &definition.input_schema["properties"];
+                assert_eq!(properties.get("public_search").is_some(), web);
+                assert_eq!(properties.get("registry_search").is_some(), registry);
+                assert_eq!(definition.description.contains("registry_search"), registry);
+            }
         }
     }
 

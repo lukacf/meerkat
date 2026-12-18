@@ -3,6 +3,8 @@
 //! citation, imports a package, selects a provider or creates a grant.
 
 pub mod exa;
+#[cfg(feature = "remote-mcpb")]
+pub mod registry;
 
 use meerkat_core::{
     LlmRequestAuthorization, ToolCallView, ToolDispatchContext, WebSearchRequest, WebSearchStatus,
@@ -266,6 +268,13 @@ mod tests {
             .await
             .unwrap_err();
         assert!(refusal.contains("web_search"));
+        #[cfg(feature = "remote-mcpb")]
+        assert!(
+            registry::Registry::default()
+                .search("maps", call, &context)
+                .await
+                .is_err()
+        );
         assert!(mock.requests.lock().unwrap().is_empty());
     }
 

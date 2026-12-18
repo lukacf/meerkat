@@ -30,7 +30,9 @@ The crate's development dependencies include native host fixtures for tests.
 The [`meerkat-connect agent` command](examples/connect_agent/README.md) lets
 a single agent acquire tools in a terminal. Use `agent-host` for an
 embedding host or `agent-cli` for the terminal with default features off.
-Both leave out Meta and Forge. With a trusted Node executable, try
+Both leave out Meta and Forge. With `--registry-search` the agent can
+[find a hosted MCP server](examples/connect_agent/README.md#discover-a-hosted-server)
+in the public directory for operator inspection. With a trusted Node executable, try
 [`/workbook`](examples/workbook/README.md) to offer an Excel writer
 mid-conversation without preparing a separate recipe.
 

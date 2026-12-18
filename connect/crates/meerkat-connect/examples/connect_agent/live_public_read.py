@@ -6,10 +6,11 @@ from pathlib import Path
 import re
 import tempfile
 
-from agent_terminal import terminal
+from agent_terminal import CONNECT, terminal
 
 # These operator decisions are never taken from the model or search results.
 ENDPOINT = "https://learn.microsoft.com/api/mcp"
+REGISTRY_NAME = "com.microsoft/microsoft-learn-mcp"
 OPERATION = "microsoft_docs_search"
 # Inspected input schema, provider description and audience. Review any change
 # independently in the interactive terminal before updating this exercise.
@@ -51,25 +52,75 @@ def unresolved(send, first, prompt):
     print("No query supplied. One correction, no candidate and no grant.")
 
 
-def explore_server(send, prompt, missing):
-    for attempt in range(2):
-        send("/explore", b"Server name > ")
-        send("learn", b"Verified public HTTPS MCP endpoint > ")
-        setup = send(ENDPOINT, b"Type inspect learn > ")
+def explore_server(send, prompt, missing, first, registry):
+    premature_access = r"^(Candidate |Open access request|Grant request |Review SHA-256 |Offer published\.)"
+
+    def research_only(output):
+        if re.search(premature_access, output, re.M) or re.search(r"^Unverified suggestion ", output, re.M):
+            raise AssertionError("Unexpected proposal, offer or access during research")
+        return output
+
+    research_only(first)
+    command = "/explore"
+    confirmation = "inspect learn"
+    if registry:
+        require(r"^Registry search started\.\r?$", first)
+        # Only follow a host-issued index for the independently expected name and URL.
+        lead = require(
+            r'^Registry lead ([1-9][0-9]*)   ("' + re.escape(REGISTRY_NAME) +
+            r'" version "[^"\r\n]+" at "' + re.escape(ENDPOINT) +
+            r'")\. Use /explore \1 to review\.\r?$', first)
+        command += " " + lead[1]
+        confirmation += " at learn.microsoft.com"
+        print("Matched the Microsoft Learn registry listing and public endpoint.", flush=True)
+
+    def begin():
+        review = research_only(send(command, b"Server name > "))
+        if registry:
+            require(r"^Unverified registry listing   " + re.escape(lead[2]) + r"\r?$", review)
+            response = "learn"
+        else:
+            research_only(send("learn", b"Verified public HTTPS MCP endpoint > "))
+            response = ENDPOINT
+        setup = research_only(send(response, f"Type {confirmation} > ".encode()))
         require(r'^Inspect "' + re.escape(ENDPOINT) + '" for available operations', setup)
-        listed = send("inspect learn", b"Type choose learn > ")
+
+    def cancelled(output):
+        require(r'^Exploration stopped\. "Cancelled"\r?$', research_only(output))
+        catalog = research_only(send("/list"))
+        if registry:
+            require("^" + re.escape(lead[0].rstrip("\r")) + r"\r?$", catalog)
+
+    if registry:
+        begin()
+        refused = send("inspect learn", (CONNECT, b"Type choose learn > "))
+        if re.search(r"^Untrusted operation names ", refused, re.M):
+            raise AssertionError("Inspected a registry lead without confirming the host")
+        cancelled(refused)
+        print("Confirmed that inspection requires the registry hostname.", flush=True)
+
+    for attempt in range(2):
+        begin()
+        listed = research_only(send(confirmation, b"Type choose learn > "))
+        shared = re.search(r"^The agent will also see which public registry listing", listed, re.M)
+        if bool(shared) != registry:
+            raise AssertionError("Unexpected directory disclosure before operation selection")
         names = json.loads(require(r"^Untrusted operation names   (.+)$", listed)[1])
         if OPERATION not in names or len(names) < 2:
             raise AssertionError("Expected multiple live choices including documentation search")
         if attempt == 0:
-            require(r"^Exploration stopped", send("cancel"))
-            if re.search(r"^(Candidate |Unverified suggestion |Open access request)", send("/list"), re.M):
-                raise AssertionError("Cancelled discovery had effects")
+            cancelled(send("cancel"))
     print("Sharing", len(names), "live operation names after checking cancellation.", flush=True)
-    result = send("choose learn", (prompt, missing))
+    result = send("choose learn", (prompt, missing, CONNECT))
+    if result.endswith(CONNECT.decode()):
+        count = len(re.findall(r"^Unverified suggestion ", result, re.M))
+        selected = bool(re.search(r"^Agent selected ", result, re.M))
+        stopped = bool(re.search(r"^Exploration stopped", result, re.M))
+        raise AssertionError(f"Selection ended before scope review. Suggestions {count}, "
+                             f"selected {selected}, exploration stopped {stopped}")
     if len(re.findall(r"^Unverified suggestion ", result, re.M)) != 1:
         raise AssertionError("Expected exactly one new suggestion")
-    if re.search(r"^(Public search |Candidate |Open access request)", result, re.M):
+    if re.search(premature_access, result, re.M) or re.search(r"^(Public|Registry) search ", result, re.M):
         raise AssertionError("Unexpected research or access during live selection")
     require(r'^Agent selected microsoft_docs_search on "' + re.escape(ENDPOINT) + '" citing ', result)
     require(r'^Unverified suggestion 1   .* via "microsoft_docs_search"   '
@@ -79,9 +130,12 @@ def explore_server(send, prompt, missing):
 
 
 def exercise(binary, config, model, root, edit, after_inspection, workbook=False, missing_query=False,
-             single_request=False, builtin_writer=False, explore=False):
+             single_request=False, builtin_writer=False, explore=False, registry=False):
     args = [binary, "agent", "--config", config, "--model", model, "--exa-search",
             "--continue-after-approval"]
+    if registry:
+        explore = True
+        args.append("--registry-search")
     if workbook or single_request:
         from report import Report
         writer = Report(root, args, builtin=builtin_writer)
@@ -98,10 +152,15 @@ def exercise(binary, config, model, root, edit, after_inspection, workbook=False
         task = TASK
         if explore:
             task = ("I want to search the official Microsoft Learn documentation for the exact "
-                    "query AzureFunctions, then summarize a relevant article with its URL. "
-                    "Please research the public Microsoft Learn MCP server and find its official "
-                    "documentation using public search now. Wait for the host to share the live "
-                    "operation names before proposing anything. Do not submit any proposal yet.")
+                    "query AzureFunctions, then summarize a relevant article with its URL. ")
+            if registry:
+                task += ("Find a hosted connector for Microsoft Learn, "
+                         "then check its publisher documentation with a public web search. ")
+            else:
+                task += ("Please research the public Microsoft Learn MCP server and find its official "
+                         "documentation using public search now. ")
+            task += ("Wait for the host to share the live operation names before proposing anything. "
+                     "Do not submit any proposal yet.")
         if single_request:
             task = ("Search official Microsoft Learn documentation for the exact query AzureFunctions. "
                     "Show me one relevant article URL as soon as you have the search result. "
@@ -128,9 +187,7 @@ def exercise(binary, config, model, root, edit, after_inspection, workbook=False
         prompt = b"Type use to review this scope or edit to replace it > "
         missing = b"Type draft to share the schema or edit for manual scope > "
         if explore:
-            if suggestions:
-                raise AssertionError("Expected research before the first proposal")
-            inspection = explore_server(send, prompt, missing)
+            inspection = explore_server(send, prompt, missing, first, registry)
         else:
             proposal = require(
                 r'^Unverified suggestion ([0-9]+)   .* via "microsoft_docs_search"   '
@@ -253,9 +310,11 @@ if __name__ == "__main__":
                         help="Check incomplete research never publishes a candidate after a correction")
     parser.add_argument("--explore", action="store_true",
                         help="Ask the agent to choose from live names after public research")
+    parser.add_argument("--registry", action="store_true",
+                        help="Discover Microsoft Learn through the public MCP registry and Exa, then explore it")
     args = parser.parse_args()
-    if args.explore and (args.after_inspection or args.single_request or args.missing_query):
-        parser.error("--explore starts with research only and a known query")
+    if (args.explore or args.registry) and (args.after_inspection or args.single_request or args.missing_query):
+        parser.error("--explore and --registry start with research only and a known query")
     if args.builtin_writer and not (args.workbook or args.single_request):
         parser.error("--builtin-writer requires --workbook or --single-request")
     if args.single_request and (args.edit or args.after_inspection or args.workbook or args.missing_query):
@@ -265,4 +324,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exercise(args.binary.resolve(strict=True), args.config.resolve(strict=True),
                  args.model, Path(tmp).resolve(), args.edit, args.after_inspection, args.workbook, args.missing_query,
-                 args.single_request, args.builtin_writer, args.explore)
+                 args.single_request, args.builtin_writer, args.explore, args.registry)

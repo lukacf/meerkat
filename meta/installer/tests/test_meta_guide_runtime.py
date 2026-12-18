@@ -3,6 +3,7 @@ import asyncio
 from dataclasses import replace
 import hashlib
 import json
+import os
 import tomllib
 from types import SimpleNamespace
 
@@ -201,3 +202,28 @@ def test_failed_start_keeps_sdk_cleanup_through_wrapping_and_cancellation():
             asyncio.run(guide_runtime.build_with_cleanup(Builder(), retained))
         assert caught.value is failure
     assert retained == [cleanup], "cleanup stays owned once, never inferred stopped from failed startup"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX terminal process groups")
+def test_foreground_gateway_is_isolated_but_supervised_workers_stay_in_group(selected, monkeypatch):
+    from meerkat_meta.builder import Meta
+
+    foreground = replace(selected, foreground_terminal=True)
+    monkeypatch.setattr(bootstrap, "_selected_guide_runtime", foreground)
+    builder = guide_runtime.configure_builder(Meta.builder(), foreground)
+    factory = builder._config.gateway_transport
+    first = factory()
+    assert first.gateway_bin == str(selected.gateway.path)
+    assert first._start_new_session is True
+    assert factory() is not first
+
+    context = bootstrap.export_selected_guide_context()
+    assert "foreground_terminal" not in context
+    monkeypatch.setattr(bootstrap, "_selected_guide_runtime", None)
+    worker = bootstrap.restore_selected_guide_context(context)
+    assert not worker.foreground_terminal
+    assert guide_runtime.configure_builder(Meta.builder(), worker)._config.gateway_transport is None
+
+    selected.gateway.path.write_bytes(b"changed fixture")
+    with pytest.raises(CustodyError):
+        factory()

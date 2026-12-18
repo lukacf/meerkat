@@ -6,6 +6,8 @@ All notable changes to the Python SDK are documented here.
 
 ### Added
 
+- POSIX hosts can opt into `PersistentTransport(..., start_new_session=True)`
+  to handle Ctrl+C themselves and shut down the gateway over stdio.
 - Use `MobHandle.workgraph_unblock` to reopen a manually blocked item
   at its expected revision. Check `workgraph_ready` before claiming it.
   Dependencies and time limits still apply.

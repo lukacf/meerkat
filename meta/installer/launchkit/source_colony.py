@@ -134,7 +134,7 @@ def prepare():
     operator = retain(outputs["meerkat-colony"], directory)
     connect = retain(outputs["meerkat-connect"], directory)
     guide = bootstrap.SelectedGuideRuntime(gateway=gateway, version=guide_sdk.SELECTED_VERSION,
-        core_version=guide_sdk.declared_core_version(), meta_source=commit, core_source=commit)
+        core_version=guide_sdk.declared_core_version(), meta_source=commit, core_source=commit, foreground_terminal=True)
     return guide, operator, connect
 
 

@@ -201,7 +201,7 @@ def run(args):
     programs = check_programs(root, manifest)
     commit = manifest["commit"]
     guide = bootstrap.SelectedGuideRuntime(gateway=programs["rpc_gateway"], version=version,
-        core_version=version, meta_source=commit, core_source=commit)
+        core_version=version, meta_source=commit, core_source=commit, foreground_terminal=True)
     bootstrap.configure_selected_guide_runtime(guide)
 
     # Import the server only after selecting its runtime, credentials and state.

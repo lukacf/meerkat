@@ -7,6 +7,7 @@ installed application's activation or open a predecessor's native actor store.
 from __future__ import annotations
 
 import json
+import os
 
 
 def selected_runtime():
@@ -48,6 +49,7 @@ def model_profile_lines(provider, model, configuration=None):
 
 def configure_builder(builder, selected):
     """Bind a fresh native mob to this exact RPC gateway and model host config."""
+    from .bootstrap import SelectedGuideRuntime
     from .guide_transport import SelectedGuideTransport
     from .protected_startup import SelectedProtectedRuntime
     if type(selected) is SelectedProtectedRuntime:
@@ -56,6 +58,15 @@ def configure_builder(builder, selected):
         return selected.configure_builder(builder)
     selected.recheck(verify_gateway=True)
     builder.gateway(str(selected.gateway.path))
+    if type(selected) is SelectedGuideRuntime and selected.foreground_terminal and os.name == "posix":
+        # Ctrl+C belongs to Forge. Its SDK must receive the gateway's
+        # shutdown acknowledgement before reaping that exact child.
+        def transport():
+            from meerkat_meta._transport import PersistentTransport
+            selected.recheck(verify_gateway=True)
+            return PersistentTransport(str(selected.gateway.path), start_new_session=True)
+
+        builder.gateway_transport(transport)
     configuration = selected.model_configuration
     if configuration is not None and configuration.get("meerkat_config_path") is not None:
         builder.meerkat_config(configuration["meerkat_config_path"])

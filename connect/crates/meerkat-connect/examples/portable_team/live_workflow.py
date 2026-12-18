@@ -12,7 +12,7 @@ def reply(message):
     raise ValueError("Missing final member reply")
 
 
-def read_workflow(database):
+def read_workflow(database, *, turns=1):
     # Observe the two native sessions. This never sends a turn or opens a grant.
     sessions = {}
     with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True)) as db:
@@ -24,8 +24,8 @@ def read_workflow(database):
         raise ValueError("Use a fresh team with exactly two member sessions")
     calls = []
     for key, messages in sessions.items():
-        if sum(message["role"] == "user" for message in messages) != 1:
-            raise ValueError("Check one workflow before sending any extra turns")
+        if sum(message["role"] == "user" for message in messages) != turns:
+            raise ValueError(f"Expected exactly {turns} workflow turns per member")
         for index, message in enumerate(messages):
             if message["role"] == "block_assistant":
                 calls.extend((key, index, block["data"]) for block in message["blocks"]

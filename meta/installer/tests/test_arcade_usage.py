@@ -17,8 +17,9 @@ STUDIO = Path(__file__).resolve().parents[1] / "examples/capability-requirements
 def test_live_studio_export():
     doc = json.loads((STUDIO / "blueprint.json").read_bytes())
     payload = export_team(doc)
-    assert hashlib.sha256(payload).hexdigest() == "3baf8ba046703de919eba265165c414ee93e25049e0ce8c50d0bde873bd82b8f"
     team = json.loads(payload)
+    review = f"{team['requirements']['project']} {hashlib.sha256(payload).hexdigest()}\n"
+    assert (STUDIO / "review.txt").read_bytes() == review.encode("ascii")
     assert team["entrypoint"] == "producer:main"
     required, = team["requirements"]["needs"]
     assert required == dict(member="producer:main", role="service_connector", operation="analytics.read",

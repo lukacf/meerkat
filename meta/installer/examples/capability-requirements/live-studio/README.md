@@ -11,6 +11,30 @@ keeps no player identities and makes no public or automatic deliveries.
 The producer's model can see all approved reports and the source of each
 selected game. Check your data sharing rules before using this example.
 
+## Try the improvement workflow with a real model
+
+From the workspace root on Unix, review the [live exercise](../../../../../connect/crates/meerkat-connect/examples/portable_team/live_arcade.py)
+and the [Blueprint](blueprint.json). Use a trusted local colony binary
+and a configured model. Both members send turns to the provider and
+can incur charges. The exercise checks the default export against
+[review.txt](review.txt) before assigning your provider and model to
+both members. It prints the digest of this separate test team.
+
+```sh
+meta/installer/.venv/bin/python -B connect/crates/meerkat-connect/examples/portable_team/live_arcade.py \
+  /absolute/path/to/meerkat-colony /path/to/new-private-directory \
+  --config /path/to/trusted/meerkat.toml --provider "$PROVIDER" --model "$MODEL"
+```
+
+The same two members handle three reports with example visits. Orbit
+Relay leads first, Reef Riddle leads next, then both have 85 visits.
+The check compares each tool result with the report for that turn,
+looks for the selected title and answers in a changed game, and checks
+that the tester received the exact proposal. A tie should produce an
+explanation without a game. The operator rejects both private saves.
+The exercise leaves the reports and transcripts in the new directory.
+It never runs the HTML and cannot establish that a change improves play.
+
 ## Open the studio
 
 Use the [`meerkat-colony` host](../../../../../connect/crates/meerkat-connect/examples/portable_team/README.md#build-the-local-host)
@@ -26,8 +50,10 @@ printf '%s\n' "$reports/usage.json"
 meerkat-colony open live.team.json
 ```
 
-1. Confirm the exported team's review line. For this version the line is
-   `live-arcade 3baf8ba046703de919eba265165c414ee93e25049e0ce8c50d0bde873bd82b8f`.
+1. Compare the exported team's review line with the [reviewed project
+   and digest](review.txt) for this version. Type the matching line to
+   open the team. If you changed the models or prompts, review the new
+   export separately before accepting its new digest.
 2. For the producer's `analytics.read`, enter `/report`, then `usage`, then
    the absolute path printed above. Choose the maximum report age in
    seconds. For daily data you might allow 90,000 seconds. Check the

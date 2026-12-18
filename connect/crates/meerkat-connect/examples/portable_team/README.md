@@ -130,6 +130,12 @@ server answered. The team snapshot and transcripts stay in the new directory.
 If interrupted, inspect the saved schedule before reopening that state.
 This check never opens a game in a browser or starts a background service.
 
+### Check revisions against changing visits
+
+Use the [live arcade exercise](../../../../../meta/installer/examples/capability-requirements/live-studio/README.md#try-the-improvement-workflow-with-a-real-model)
+to check the same running members against a change of leader and a tie.
+It uses the scoped report reader and a real model for both roles.
+
 ### Start a reviewed team
 
 With a trusted foreground operator and Forge on the same computer,

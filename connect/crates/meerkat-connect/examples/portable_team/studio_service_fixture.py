@@ -30,7 +30,7 @@ SUN = """<!doctype html>
 <details><summary>Water</summary>A green shoot!</details>
 </html>"""
 GAMES = {"moon": HTML, "garden": SUN}
-PIN = "3baf8ba046703de919eba265165c414ee93e25049e0ce8c50d0bde873bd82b8f"
+REVIEW_LINE = (STUDIO / "review.txt").read_text(encoding="ascii").strip()
 
 
 def digest(data):
@@ -43,7 +43,7 @@ def exercise(binary, root, model):
 
     team = root / "arcade.team.json"
     team.write_bytes(export_team(json.loads((STUDIO / "blueprint.json").read_bytes())))
-    assert digest(team.read_bytes()) == PIN
+    assert "live-arcade " + digest(team.read_bytes()) == REVIEW_LINE
     config = root / "loopback.toml"
     config.write_text(CONFIG.format(port=model.server_port))
     reports = root / "daily"
@@ -57,7 +57,7 @@ def exercise(binary, root, model):
             send(child, line)
             return prompt(child, 70)
 
-        for answer in ["live-arcade " + PIN, "/report", "usage", str(feed), "3600", "live-arcade"]:
+        for answer in [REVIEW_LINE, "/report", "usage", str(feed), "3600", "live-arcade"]:
             send(child, answer)
         ready = prompt(child, 80)
         assert "Team ready." in ready and not model.calls, ready
@@ -195,7 +195,7 @@ def exercise(binary, root, model):
             host.send_signal(signal.SIGTERM)
         assert len(model.calls) == 13 and hint in json.dumps(model.calls[-1]["input"])
         assert set((state / "releases").rglob("*.html")) == releases
-        with session(binary, root, team, "live-arcade " + PIN) as (command, _, _):
+        with session(binary, root, team, REVIEW_LINE) as (command, _, _):
             listing = command("/schedules")
             assert SCHEDULES.findall(listing) == [schedule]
             run, = RUNS.findall(listing)

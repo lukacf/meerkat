@@ -1100,17 +1100,10 @@ impl OpenAiCompatibleClient {
                     // `finish_reason` would discard the very accounting this
                     // request asked for. The latch is spent exactly once, by
                     // the terminal emission below.
-                    let mut latched_stop: Option<StopReason> = None;
-                    // The provider's account of a latched refusal or filter.
-                    let mut latched_detail: Option<ProviderStopDetail> = None;
+                    let mut latched_stop: Option<LatchedChatStop> = None;
                     // A refusal the model streams in `delta.refusal`: never
                     // answer text, it ends the response as a refusal.
                     let mut refusal_text = String::new();
-                    // The instant the latch was taken, which is where the
-                    // post-finish trailer window starts. `time_compat::Instant`
-                    // is the browser-safe monotonic clock; this path is compiled
-                    // for wasm32, where `tokio::time::Instant` does not exist.
-                    let mut latched_at: Option<meerkat_core::time_compat::Instant> = None;
                     let mut saw_done_sentinel = false;
                     let trailer_window = self.post_finish_trailer_window;
 
@@ -1135,11 +1128,11 @@ impl OpenAiCompatibleClient {
                         // ONE budget measured from the latch, not a per-chunk
                         // idle window: keepalive bytes are not progress toward
                         // the trailer, so they must not buy more time.
-                        let next = match latched_at {
+                        let next = match &latched_stop {
                             None => stream.next().await,
-                            Some(latched_at) => {
+                            Some(finished) => {
                                 let remaining =
-                                    trailer_window.saturating_sub(latched_at.elapsed());
+                                    trailer_window.saturating_sub(finished.at.elapsed());
                                 match tokio::time::timeout(remaining, stream.next()).await {
                                     Ok(next) => next,
                                     // EXPIRY IS END OF STREAM, NOT TURN FAILURE
@@ -1423,10 +1416,11 @@ impl OpenAiCompatibleClient {
                                     // first, so a usage-only event that
                                     // follows this finish event is still
                                     // read. The trailer window starts here.
-                                    latched_stop = Some(stop_reason);
-                                    latched_detail = stop_detail;
-                                    latched_at =
-                                        Some(meerkat_core::time_compat::Instant::now());
+                                    latched_stop = Some(LatchedChatStop {
+                                        reason: stop_reason,
+                                        detail: stop_detail,
+                                        at: meerkat_core::time_compat::Instant::now(),
+                                    });
                                 }
                             }
                         }
@@ -1468,38 +1462,43 @@ impl OpenAiCompatibleClient {
                             })?;
                         }
                     }
-                    // On Copilot a turn completes only with a finish reason (a
-                    // streamed refusal ends it too): an upstream cut or idle
-                    // close, at a line boundary or at `[DONE]`, would otherwise
-                    // commit truncated text or drop a pending tool call.
-                    if self.copilot_chat_stream
-                        && latched_stop.is_none()
-                        && refusal_text.is_empty()
-                    {
-                        Err::<(), _>(LlmError::IncompleteResponse {
+                    // A clean HTTP close, even at an SSE boundary or after
+                    // accounting, says nothing about whether a choice finished.
+                    // Plain compatible routes also support a bare [DONE] for
+                    // text. Only a choice finish settles buffered tool calls.
+                    let (stop_reason, detail) = if let Some(finish) = latched_stop {
+                        (finish.reason, finish.detail)
+                    } else if !refusal_text.is_empty() {
+                        (
+                            StopReason::Refusal,
+                            Some(ProviderStopDetail::openai("refusal", Some(refusal_text))),
+                        )
+                    } else if self.copilot_chat_stream {
+                        Err(LlmError::IncompleteResponse {
                             message: "GitHub Copilot chat stream ended without a finish reason"
                                 .to_string(),
-                        })?;
-                    }
+                        })?
+                    } else if !saw_done_sentinel {
+                        Err(LlmError::IncompleteResponse {
+                            message: "chat completions stream ended before a finish reason or [DONE]"
+                                .to_string(),
+                        })?
+                    } else if !tool_buffers.is_empty() {
+                        Err(LlmError::IncompleteResponse {
+                            message: "chat completions stream ended before a tool call finish reason"
+                                .to_string(),
+                        })?
+                    } else {
+                        (StopReason::EndTurn, None)
+                    };
                     if !reasoning_text.is_empty() {
                         yield LlmEvent::ReasoningComplete {
                             text: reasoning_text,
                             meta: None,
                         };
                     }
-                    // The single terminal emission, after every usage event the
-                    // server chose to send. A refusal streamed without a
-                    // finish reason still ends the response as a refusal.
-                    if latched_stop.is_none() && !refusal_text.is_empty() {
-                        latched_stop = Some(StopReason::Refusal);
-                        latched_detail = Some(ProviderStopDetail::openai(
-                            "refusal",
-                            Some(std::mem::take(&mut refusal_text)),
-                        ));
-                    }
-                    let stop_reason = latched_stop.unwrap_or(StopReason::EndTurn);
                     yield LlmEvent::Done {
-                        outcome: match latched_detail {
+                        outcome: match detail {
                             Some(detail) => LlmDoneOutcome::success_with_detail(stop_reason, detail),
                             None => LlmDoneOutcome::success(stop_reason),
                         },
@@ -1817,6 +1816,14 @@ impl ChatCompletionsErrorEnvelope {
         }
         None
     }
+}
+
+/// A choice that reached its provider-defined finish. Its reason,
+/// optional detail and trailer deadline always originate in one event.
+struct LatchedChatStop {
+    reason: StopReason,
+    detail: Option<ProviderStopDetail>,
+    at: meerkat_core::time_compat::Instant,
 }
 
 #[derive(Debug, Deserialize)]
@@ -4725,6 +4732,85 @@ mod tests {
             "this stream carries no usage event, got {events:?}"
         );
         assert_eq!(done_count(&events), 1, "exactly one terminal Done");
+        assert!(matches!(
+            observed_done_outcome(&events),
+            Some(LlmDoneOutcome::Success {
+                stop_reason: StopReason::EndTurn,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn chat_close_on_a_line_boundary_needs_terminal_evidence() {
+        for stream in [
+            "",
+            ": keepalive\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n",
+        ] {
+            let events = collect_chat_stream_events(stream).await;
+            assert_eq!(done_count(&events), 1);
+            let Some(LlmDoneOutcome::Error { error }) = observed_done_outcome(&events) else {
+                panic!("body ended before any finish: {events:?}");
+            };
+            assert!(matches!(error, LlmError::IncompleteResponse { .. }));
+            assert!(error.is_retryable());
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_close_with_only_usage_after_text_keeps_accounting_and_fails_the_turn() {
+        let events = collect_chat_stream_events(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4,\"total_tokens\":16}}\n\n"
+        )).await;
+        assert_eq!(done_count(&events), 1);
+        assert!(usage_update_index(&events).expect("usage") < done_index(&events).expect("done"));
+        assert!(matches!(
+            observed_done_outcome(&events),
+            Some(LlmDoneOutcome::Error {
+                error: LlmError::IncompleteResponse { .. }
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn chat_close_with_pending_calls_cannot_silently_discard_them() {
+        // A syntactically complete argument object is still a delta.
+        for arguments in ["{", "{}"] {
+            let chunk = serde_json::json!({"choices":[{"delta":{"tool_calls":[{
+                "index":0, "id":"a", "function":{"name":"list", "arguments":arguments}
+            }]}}]});
+            for end in ["", "data: [DONE]\n\n"] {
+                let events = collect_chat_stream_events(&format!("data: {chunk}\n\n{end}")).await;
+                assert_eq!(done_count(&events), 1);
+                assert!(
+                    !events
+                        .iter()
+                        .any(|e| matches!(e, LlmEvent::ToolCallComplete { .. }))
+                );
+                assert!(
+                    matches!(
+                        observed_done_outcome(&events),
+                        Some(LlmDoneOutcome::Error {
+                            error: LlmError::IncompleteResponse { .. }
+                        })
+                    ),
+                    "{events:?}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_close_with_an_explicit_sentinel_still_completes_plain_text() {
+        let events = collect_chat_stream_events(concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        ))
+        .await;
+        assert_eq!(done_count(&events), 1);
         assert!(matches!(
             observed_done_outcome(&events),
             Some(LlmDoneOutcome::Success {

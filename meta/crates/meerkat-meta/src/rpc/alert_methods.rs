@@ -29,7 +29,7 @@ use super::question_set_methods::{
 use super::*;
 use crate::ask_user::alerts::{
     AlertAcknowledge, AlertRefusal, HeldAlert, acknowledge_alert, acknowledgement_request,
-    alerts_result, held_alert, open_alerts,
+    alerts_result, open_alerts,
 };
 use crate::ask_user::decide_field::{DecideField, DecideFieldInvalid, DecideFieldReason};
 use crate::ask_user::{HOST_CHANNEL, QuestionSetEvent};
@@ -60,38 +60,37 @@ pub(crate) fn gating_alerts_response(
     }
 }
 
-/// The alert the `pending_id` of a decide's `params` names in the durable
-/// decisions `slot` was filled with (the host's: the slot is the process's,
-/// whatever mob a request names), when it names one.
-fn named_alert(
-    slot: &crate::ask_user::AskUserSlot,
-    params: &Value,
-) -> Option<(RuntimeDecisions, HeldAlert)> {
-    let pending_id = params.get("pending_id").and_then(Value::as_str)?.trim();
-    let decisions = slot.decisions()?;
-    let alert = held_alert(&decisions, pending_id)?;
-    Some((decisions, alert))
-}
-
-/// Whether a `meta/gating/decide` with `params` names an alert. Any other
-/// id is not this branch's to answer.
+#[cfg(test)]
 pub(crate) fn gating_decide_names_alert(
     slot: &crate::ask_user::AskUserSlot,
     params: &Value,
 ) -> bool {
-    named_alert(slot, params).is_some()
+    matches!(
+        crate::ask_user::named_approval(slot, params),
+        Some(crate::ask_user::NamedApproval::Alert(..))
+    )
 }
 
-/// `meta/gating/decide` for an alert, as the host: `approve` acknowledges
-/// it; every other decision is invalid params that name the field.
+#[cfg(test)]
 pub(crate) fn gating_decide_alert(
     slot: &crate::ask_user::AskUserSlot,
     params: &Value,
     response_id: Value,
 ) -> JsonRpcResponse {
-    let Some((decisions, alert)) = named_alert(slot, params) else {
+    let Some(crate::ask_user::NamedApproval::Alert(decisions, item)) =
+        crate::ask_user::named_approval(slot, params)
+    else {
         return invalid(response_id, "pending_id names no alert");
     };
+    decide_named(decisions, *item, params, response_id)
+}
+
+pub(crate) fn decide_named(
+    decisions: RuntimeDecisions,
+    alert: HeldAlert,
+    params: &Value,
+    response_id: Value,
+) -> JsonRpcResponse {
     // An alert that is no longer open takes no acknowledgement, so no
     // correction either: the decision's own refusal, before any field is
     // read.

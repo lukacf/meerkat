@@ -21,6 +21,8 @@ from urllib import request as urllib_request
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote as url_quote
 
+from ._approval_operations import GatingDecision, GatingMethod
+
 if TYPE_CHECKING:
     from .identity_first_models import RegisteredSpec
     # Named by annotations below; the methods import them when they run.
@@ -6120,12 +6122,12 @@ class MobHandle:
     ) -> GatingEvaluateResult:
         """Evaluate an action against configured gating policies."""
         params: dict[str, Any] = {"action": action, "actor_id": actor_id, **kwargs}
-        raw = await self._runtime._rpc("meta/gating/evaluate", params)
+        raw = await self._runtime._rpc(GatingMethod.EVALUATE, params)
         return GatingEvaluateResult.from_dict(raw)
 
     async def gating_pending(self) -> list[GatingPendingEntry]:
         """List gating decisions awaiting approval."""
-        raw = await self._runtime._rpc("meta/gating/pending")
+        raw = await self._runtime._rpc(GatingMethod.PENDING)
         entries = raw.get("pending", []) if isinstance(raw, dict) else []
         return [GatingPendingEntry.from_dict(e) for e in entries]
 
@@ -6149,7 +6151,7 @@ class MobHandle:
             "approver_id": approver_id,
             **kwargs,
         }
-        raw = await self._runtime._rpc("meta/gating/decide", params)
+        raw = await self._runtime._rpc(GatingMethod.DECIDE, params)
         return GatingDecisionResult.from_dict(raw)
 
     async def gating_withdraw(
@@ -6172,7 +6174,7 @@ class MobHandle:
         params: dict[str, Any] = {"pending_id": pending_id}
         if reason is not None:
             params["reason"] = reason
-        raw = await self._runtime._rpc("meta/gating/withdraw", params)
+        raw = await self._runtime._rpc(GatingMethod.WITHDRAW, params)
         return GatingWithdrawResult.from_dict(raw)
 
     async def gating_questions(self) -> list[GatingQuestionSet]:
@@ -6183,7 +6185,7 @@ class MobHandle:
         :meth:`gating_answer` or dismiss it with :meth:`gating_dismiss`; a set
         nobody answers ends ``timed_out`` at its deadline.
         """
-        raw = await self._runtime._rpc("meta/gating/questions")
+        raw = await self._runtime._rpc(GatingMethod.QUESTIONS)
         entries = raw.get("question_sets", []) if isinstance(raw, dict) else []
         return [GatingQuestionSet.from_dict(e) for e in entries]
 
@@ -6216,10 +6218,10 @@ class MobHandle:
         if not wire_answers:
             raise ValueError("gating_answer needs at least one answer")
         raw = await self._runtime._rpc(
-            "meta/gating/decide",
+            GatingMethod.DECIDE,
             {
                 "pending_id": pending_id,
-                "decision": "approve",
+                "decision": GatingDecision.APPROVE.value,
                 "approver_id": approver_id,
                 "presented_digest": presented_digest,
                 "answers": wire_answers,
@@ -6240,10 +6242,10 @@ class MobHandle:
         ``presented_digest`` is the set's ``subject_digest``.
         """
         raw = await self._runtime._rpc(
-            "meta/gating/decide",
+            GatingMethod.DECIDE,
             {
                 "pending_id": pending_id,
-                "decision": "reject",
+                "decision": GatingDecision.REJECT.value,
                 "approver_id": approver_id,
                 "presented_digest": presented_digest,
             },
@@ -6260,7 +6262,7 @@ class MobHandle:
         ``timed_out`` at its deadline. A gateway older than alerts answers
         method not found.
         """
-        raw = await self._runtime._rpc("meta/gating/alerts")
+        raw = await self._runtime._rpc(GatingMethod.ALERTS)
         entries = raw.get("alerts", []) if isinstance(raw, dict) else []
         return [GatingAlert.from_dict(e) for e in entries]
 
@@ -6282,10 +6284,10 @@ class MobHandle:
         :class:`DecisionFieldInvalidError`.
         """
         raw = await self._runtime._rpc(
-            "meta/gating/decide",
+            GatingMethod.DECIDE,
             {
                 "pending_id": pending_id,
-                "decision": "approve",
+                "decision": GatingDecision.APPROVE.value,
                 "approver_id": approver_id,
                 "presented_digest": presented_digest,
             },
@@ -6303,7 +6305,7 @@ class MobHandle:
         params: dict[str, Any] = {"limit": limit}
         if after_audit_id is not None:
             params["after_audit_id"] = after_audit_id
-        raw = await self._runtime._rpc("meta/gating/audit", params)
+        raw = await self._runtime._rpc(GatingMethod.AUDIT, params)
         return GatingAuditPage(
             entries=[GatingAuditEntry.from_dict(e) for e in raw.get("entries", [])],
             next_cursor=raw.get("next_cursor"),

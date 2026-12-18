@@ -1610,6 +1610,10 @@ in `deliveries`. See [Delivery](/concepts/delivery) for replay limits.
 `gap` and `retention`. Pass `nextCursor` on the next read. Resynchronize if
 `gap` is true. Use `handle.gatingAudit(limit)` for just the newest entries.
 
+Use the SDK's `GatingDecision.Approve`, `GatingDecision.Reject` or
+`GatingDecision.Escalate` when submitting a decision. The strings
+`"approve"`, `"reject"` and `"escalate"` also work.
+
 `handle.gatingDecide(...)` returns the decision plus `approverId`, `outcome`,
 `decidedAtMs`, `reason`, and `nextPendingId`. These added fields are optional for
 compatibility with existing TypeScript objects; parsed responses use `null` when

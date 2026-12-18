@@ -2420,11 +2420,7 @@ struct RetainedConsoleVerification {
 /// to one immutable router. Dropping its grant prevents later admissions.
 enum ConsoleCredential {
     Login(String),
-    ScopedMcp {
-        key: String,
-        id: String,
-        can_decide: bool,
-    },
+    ScopedMcp(Box<crate::auth::mcp::BoundGrant>),
     PersonalMcp {
         verified: Box<VerifiedConsoleToken>,
         active: std::sync::Weak<()>,
@@ -2432,35 +2428,6 @@ enum ConsoleCredential {
 }
 
 impl ResolvedConsoleCaller {
-    pub(crate) fn accepts_grant(
-        decisions: &RuntimeDecisionState,
-        grant: &crate::auth::mcp::PersonalGrant,
-    ) -> Option<()> {
-        let oidc = &decisions.trusted_oidc;
-        if decisions.console.read_only
-            || oidc.shared_account_tokens
-            || grant.provider == AuthProvider::ServiceIdentity
-            || grant.subject.trim().is_empty()
-            || oidc.audience != grant.audience
-            || oidc.require_verified_email != grant.require_verified_email
-            || parse_oidc_discovery_json(&oidc.discovery_json).ok()?.issuer != grant.issuer
-            || crate::gateway_composition::ConsoleAuthPosture::of(decisions)
-                != crate::gateway_composition::ConsoleAuthPosture::Enforced
-        {
-            return None;
-        }
-        crate::decisions::enforce_console_route_access(
-            &decisions.auth,
-            &decisions.console,
-            &ConsoleAccessRequest {
-                email: grant.principal.clone(),
-                provider: grant.provider.clone(),
-            },
-        )
-        .ok()?;
-        Some(())
-    }
-
     /// Rebuild the caller of an independent personal credential from a
     /// trusted session record. Only MCP admits these credentials. No signed
     /// login association is claimed, and a deployment that changed its
@@ -2472,7 +2439,6 @@ impl ResolvedConsoleCaller {
         key: String,
         digest: [u8; 32],
     ) -> Option<Self> {
-        Self::accepts_grant(decisions, grant)?;
         let refused_from = match grant.expires_at {
             Some(expiry) => Some(UNIX_EPOCH.checked_add(std::time::Duration::from_secs(expiry))?),
             None => None,
@@ -2482,13 +2448,9 @@ impl ResolvedConsoleCaller {
                 decisions: decisions.clone(),
                 fences: fences.clone(),
                 fence_revision: fences.revision(),
-                credential: ConsoleCredential::ScopedMcp {
-                    key,
-                    id: grant.id.clone(),
-                    can_decide: grant
-                        .permissions
-                        .contains(&crate::auth::mcp::Permission::ApprovalsDecide),
-                },
+                credential: ConsoleCredential::ScopedMcp(Box::new(
+                    crate::auth::mcp::BoundGrant::new(decisions, key, grant.clone()),
+                )),
                 caller: ConsoleTokenCaller {
                     principal: grant.principal.clone(),
                     provider: grant.provider.clone(),
@@ -2584,7 +2546,7 @@ pub(crate) struct CurrentConsoleCaller {
 impl ConsoleCallerVerification {
     pub(crate) fn mcp_token_id(&self) -> Option<&str> {
         match &self.retained.credential {
-            ConsoleCredential::ScopedMcp { id, .. } => Some(id),
+            ConsoleCredential::ScopedMcp(binding) => Some(binding.id()),
             _ => None,
         }
     }
@@ -2633,27 +2595,12 @@ impl ConsoleCallerVerification {
                     refused_from: verified.refused_from,
                 })
             }
-            ConsoleCredential::ScopedMcp { key, id, .. } => {
+            ConsoleCredential::ScopedMcp(binding) => {
                 let second = now.duration_since(UNIX_EPOCH).ok()?.as_secs();
                 let principal = &retained.caller.principal;
-                let fence = retained.fences.not_before(principal);
-                let current = retained.fences.read_mcp_grants(|grants| {
-                    grants
-                        .get(key)
-                        .is_some_and(|grant| grant.id == *id && grant.active(second, fence))
-                });
-                if !current {
+                if !binding.current(&retained.decisions, &retained.fences, second) {
                     return None;
                 }
-                crate::decisions::enforce_console_route_access(
-                    &retained.decisions.auth,
-                    &retained.decisions.console,
-                    &ConsoleAccessRequest {
-                        provider: retained.caller.provider.clone(),
-                        email: principal.clone(),
-                    },
-                )
-                .ok()?;
                 Some(CurrentConsoleCaller {
                     principal: principal.clone(),
                     refused_from: retained.refused_from,
@@ -2862,14 +2809,11 @@ impl AuthenticatedConsoleHuman {
     /// Console's own live checks or qualify for host consent evidence.
     pub(crate) fn may_decide(&self) -> bool {
         self.verification.as_ref().is_some_and(|verification| {
-            matches!(
-                verification.retained.credential,
-                ConsoleCredential::Login(_)
-                    | ConsoleCredential::ScopedMcp {
-                        can_decide: true,
-                        ..
-                    }
-            )
+            match &verification.retained.credential {
+                ConsoleCredential::Login(_) => true,
+                ConsoleCredential::ScopedMcp(binding) => binding.may_decide(),
+                ConsoleCredential::PersonalMcp { .. } => false,
+            }
         })
     }
 

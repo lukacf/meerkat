@@ -45,6 +45,7 @@ export type {
 
 // -- Builder + Runtime ----------------------------------------------------
 
+export { GatingDecision } from "./approval-operations.js";
 export { Meta, MetaBuilder } from "./builder.js";
 export type { ForkInstructionPolicy, MemberRestore, MetaBuilderConfig } from "./builder.js";
 export {

@@ -399,6 +399,9 @@ test("console contract route and method names stay synchronized with Rust http c
   const rustSource = readFileSync(resolve(process.cwd(), "../crates/meerkat-meta/src/http_console.rs"), "utf8");
   const registeredRoutes = parseAxumRoutes(rustSource);
   const dispatchedRpcMethods = parseJsonRpcDispatchMethods(rustSource);
+  for (const method of consoleApprovalMethods(rustSource).methods) {
+    dispatchedRpcMethods.add(method);
+  }
   // The meta/workgraph/* group dispatches through one guard arm
   // (`method if workgraph_methods::is_workgraph_method(method)`) whose
   // authoritative method list lives in rpc/workgraph_methods.rs — union it in
@@ -578,6 +581,44 @@ function parseJsonRpcDispatchMethods(source: string): Set<string> {
     }
   }
   return methods;
+}
+
+// Resolve actual HTTP match arms independently of the operations with a
+// Console audience. A host SDK method alone proves neither.
+function consoleApprovalMethods(dispatcher: string) {
+  const source = readFileSync(resolve(process.cwd(), "../crates/meerkat-meta/src/approval_operations.rs"), "utf8");
+  const table = /operations!\s*\{([^}]+)\}/.exec(source)?.[1];
+  assert.ok(table, "approval operation declaration");
+  const rows = [...table.matchAll(/^\s*(\w+)\s+([A-Z_]+)\s*=\s*"([^"]+)"/gm)];
+  const keys = new Map(rows.map(([, , key, method]) => [key!, method!]));
+  assert.equal(keys.size, rows.length, "unique approval operation keys");
+  const methods = new Set<string>();
+  for (const [, key] of dispatcher.matchAll(/^\s*crate::approval_operations::([A-Z_]+)\s*=>/gm)) {
+    const method = keys.get(key!);
+    assert.ok(method, "unknown approval dispatch key " + key);
+    methods.add(method);
+  }
+
+  // Read the positive arms of the two rules. Rust tests also exercise the
+  // selector with real request parameters for each of the declared rows.
+  const variants = (rule: "writes" | "console", result: "false" | "Audience::") => {
+    const body = new RegExp("fn " + rule + "\\(self\\)[^{]+\\{[^{}]*match self\\s*\\{([^}]+)\\}").exec(source)?.[1];
+    assert.ok(body, "approval rule " + rule);
+    const arms = new RegExp("^\\s*(Self::\\w+(?:\\s*\\|\\s*Self::\\w+)*)\\s*=>\\s*" + result, "gm");
+    const names = new Set<string>();
+    for (const [, pattern] of body.matchAll(arms)) {
+      for (const [, variant] of pattern!.matchAll(/Self::(\w+)/g)) names.add(variant!);
+    }
+    assert.ok(names.size, "expected approval operation rules");
+    const selected = new Set(rows.filter(([, variant]) => names.has(variant!)).map(([, , , method]) => method!));
+    assert.equal(selected.size, names.size, "each rule names distinct declared operations");
+    return selected;
+  };
+  const visible = variants("console", "Audience::");
+  assert.deepEqual(methods, visible, "approval dispatch and Console audiences agree");
+  assert.ok(/takes_mobs:\s*!self\.writes\(\)/.test(source), "approval reads take the selector");
+  const reads = variants("writes", "false");
+  return { methods, lists: [...methods].filter((method) => reads.has(method)) };
 }
 
 function parseWorkGraphMethodLists(source: string): Set<string> {
@@ -1043,16 +1084,26 @@ test("the gateway's methods of the host are contract v0.6.0's", () => {
   // list the door that takes a request's mob decides by.
   const door = gatewaySource("../crates/meerkat-meta/src/http_console/mobs_selector.rs");
   assert.notEqual(door, null, "the console's door lists its methods of the host (http_console/mobs_selector.rs)");
-  const listOf = (name: string): Set<string> => {
-    const list = new RegExp(`const ${name}: &\\[&str\\] = &\\[([^\\]]*)\\]`).exec(door!)?.[1] ?? "";
-    return new Set([...list.matchAll(/"([^"]+)"/g)].map((match) => match[1]!));
-  };
-  const hostMethods = listOf("CONSOLE_METHODS_OF_THE_HOST");
+  const literals = (list: string) => [...list.matchAll(/"([^"]+)"/g)].map((match) => match[1]!);
+  const host = /static CONSOLE_METHODS_OF_THE_HOST\b[\s\S]*?let mut methods = vec!\[([^\]]+)\]/.exec(door!)?.[1];
+  const lists = /const HOST_LIST_METHODS: &\[&str\] = &\[([^\]]+)\]/.exec(door!)?.[1];
+  assert.ok(host && lists, "host and selector method lists");
+  assert.ok(
+    /methods\.extend\(\s*crate::approval_operations::ALL[^;]*\.filter\(\|op\| op\.console\(\)\.is_some\(\)\)/.test(door!),
+    "the host includes operations with a Console audience",
+  );
+  assert.ok(
+    /approval_operations::console\(method\)\s*\.is_some_and\(\|rule\| rule\.takes_mobs\)/.test(door!),
+    "the selector follows the approval rule",
+  );
+  const dispatcher = readFileSync(resolve(process.cwd(), "../crates/meerkat-meta/src/http_console.rs"), "utf8");
+  const approvals = consoleApprovalMethods(dispatcher);
+  const hostMethods = new Set([...literals(host), ...approvals.methods]);
   assert.equal(hostMethods.size > 0, true, "the door lists its methods of the host");
   // The lists of the host that take the selector are the document's.
   const selectorLists = (schema.mob_addressing.mobs_selector.valid_on as { host_lists?: string[] }).host_lists ?? [];
   assert.deepEqual(
-    [...listOf("HOST_LIST_METHODS")].sort(),
+    [...literals(lists), ...approvals.lists].sort(),
     [...selectorLists].sort(),
     "the lists that take the selector are the document's",
   );

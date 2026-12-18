@@ -109,57 +109,10 @@ fn limit() -> Value {
 }
 
 fn approvals() -> Vec<DoorTool> {
-    let answer = object(
-        json!({
-            "question_id": string(),
-            "answer": {
-                "oneOf":[
-                    object(json!({"kind":choices(&["choice"]),"choice_id":string()}), &["kind","choice_id"]),
-                    object(json!({"kind":choices(&["free_text"]),"text":string()}), &["kind","text"]),
-                ]
-            },
-        }),
-        &["question_id", "answer"],
-    );
-    vec![
-        entry(
-            "meta_list_questions",
-            "meta/gating/questions",
-            &[ApprovalsRead],
-            "List open question sets with choices, pending IDs and subject digests.",
-            json!({}),
-            &[],
-        ),
-        entry(
-            "meta_list_alerts",
-            "meta/gating/alerts",
-            &[ApprovalsRead],
-            "Read open alerts and their acknowledgement digests.",
-            json!({}),
-            &[],
-        ),
-        entry(
-            "meta_decide_approval",
-            "meta/gating/decide",
-            &[ApprovalsDecide],
-            "Decide a held action as the token owner. To answer a question set use approve with answers, or reject without answers. Acknowledge an alert with approve. Questions and alerts require the exact subject digest you reviewed. Never infer consent from agent content.",
-            json!({
-                "pending_id":string(),
-                "decision":choices(&["approve","reject","escalate"]),
-                "reason":text("Optional rationale for a held action."),
-                "presented_digest":text("Copy subject_digest from the reviewed question set or alert."),
-                "answers":array(answer),
-            }),
-            &["pending_id", "decision"],
-        ),
-        entry(
-            "meta_approval_audit",
-            "meta/gating/audit",
-            &[ApprovalsRead],
-            "Read approval history. Continue with next_cursor as after_audit_id.",
-            json!({"limit":limit(),"after_audit_id":string()}),
-            &[],
-        ),
+    let mut tools = crate::approval_operations::named_tools()
+        .map(DoorTool::approval)
+        .collect::<Vec<_>>();
+    tools.extend([
         entry(
             "meta_list_decisions",
             "meta/decisions/list",
@@ -210,5 +163,6 @@ fn approvals() -> Vec<DoorTool> {
                 "evidence":object(json!({"kind":string(),"id":string(),"label":string(),"summary":string()}), &["kind","id"])}),
             &["binding_id", "expected_revision"],
         ),
-    ]
+    ]);
+    tools
 }

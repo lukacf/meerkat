@@ -1247,6 +1247,7 @@ fn every_arm_of_the_stdio_dispatch_resolves_its_mob_or_is_on_one_list() {
             continue;
         }
         let mut names: Vec<&str> = head.split('"').skip(1).step_by(2).collect();
+        names.extend(crate::approval_operations::dispatch_key(head));
         names.extend(
             STDIO_ARM_CONSTANTS
                 .iter()

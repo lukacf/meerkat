@@ -48,10 +48,13 @@ fn select<'a, T>(rows: &'a [T], number: &str) -> Result<&'a T> {
         .ok_or_else(|| "choose a listed number".into())
 }
 
+mod registry;
+
 enum Source {
     Text,
     Url,
     Public(Option<PublicReadProfile>),
+    Registry(String),
     Hosted(hosted_read::HostedReadPin),
 }
 
@@ -85,6 +88,9 @@ fn choose_source(
             profile.definition_sha256()
         );
     }
+    if allow_public {
+        eprintln!("Type registry to look up a public server in the MCP Registry.");
+    }
     let label = match (allow_text, allow_public) {
         (true, true) => {
             "Hosted candidate number, url for OAuth, public for HTTPS without an account, or text for a local excerpt"
@@ -95,18 +101,41 @@ fn choose_source(
         (true, false) => "Hosted candidate number, url for OAuth, or text for a local excerpt",
         (false, false) => "Hosted candidate number or url for OAuth",
     };
-    Ok(match ask(input, label)?.as_str() {
-        "text" if allow_text => Source::Text,
-        "url" => Source::Url,
-        "profile" => Source::Public(Some(profile.ok_or("No matching public read profile")?)),
-        "public" if allow_public => Source::Public(None),
-        "public" => {
-            return Err(
-                "Public inspection requires a standalone host without governance or confinement"
-                    .into(),
-            );
-        }
-        number => Source::Hosted(select(&pins, number)?.clone()),
+    loop {
+        let source = match ask(input, label)?.as_str() {
+            "text" if allow_text => Source::Text,
+            "url" => Source::Url,
+            "profile" => Source::Public(Some(profile.ok_or("No matching public read profile")?)),
+            "public" if allow_public => Source::Public(None),
+            "registry" if allow_public => {
+                let Some(url) = registry::lookup(input, lead.map(|item| item.provider.as_str()))?
+                else {
+                    eprintln!("Choose registry for a fresh lookup or select another source.");
+                    continue;
+                };
+                Source::Registry(url)
+            }
+            "public" | "registry" => {
+                let reason = "Public inspection requires a standalone host without governance or confinement";
+                return Err(reason.into());
+            }
+            number => Source::Hosted(select(&pins, number)?.clone()),
+        };
+        return Ok(source);
+    }
+}
+
+// Startup runs in the host runtime. Optional additions run on a separate
+// stdio thread and need a temporary runtime for the same bounded request.
+fn drive<F: std::future::Future>(request: F) -> Result<F::Output> {
+    let request = Box::pin(request);
+    Ok(if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        tokio::task::block_in_place(|| handle.block_on(request))
+    } else {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(request)
     })
 }
 
@@ -116,35 +145,35 @@ fn inspect_public(
     url: &str,
     operation: &str,
     profile: Option<PublicReadProfile>,
+    registry: bool,
 ) -> Result<PublicInspection> {
     let server = Id::new(server)?;
     let operation = Id::new(operation)?;
     eprintln!(
         "Inspect {url:?} for {operation}. This sends an MCP handshake and lists tools without an account. It does not call the tool."
     );
+    let confirmation = if registry {
+        let parsed = url::Url::parse(url)?;
+        format!(
+            "inspect {}",
+            parsed.domain().ok_or("Expected a directory hostname")?
+        )
+    } else {
+        "inspect".to_owned()
+    };
     if ask(
         input,
-        "Type inspect to contact this endpoint or press Enter to cancel",
-    )? != "inspect"
+        &format!("Type {confirmation} to contact this endpoint or press Enter to cancel"),
+    )? != confirmation
     {
         return Err("Inspection cancelled".into());
     }
-    let request = Box::pin(async {
+    let inspection = drive(async {
         match profile {
             Some(profile) => profile.inspect(server).await,
             None => PublicInspection::inspect(server, url.to_owned(), operation).await,
         }
-    });
-    let inspection = if let Ok(handle) = tokio::runtime::Handle::try_current() {
-        tokio::task::block_in_place(|| handle.block_on(request))?
-    } else {
-        // Optional additions run on the dedicated stdio thread, which has
-        // no handle to the team's runtime. Only drive this inspection here.
-        tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?
-            .block_on(request)?
-    };
+    })??;
     eprintln!(
         "Untrusted provider description   {:?}\nAudience   {:?}\nUntrusted input schema   {:?}\nDefinition SHA-256   {}",
         inspection.provider_description(),
@@ -164,7 +193,9 @@ fn http_route(
     mut row: Value,
     lead: Option<ReadLead>,
 ) -> Result<Value> {
+    let from_registry = matches!(source, Source::Registry(_));
     let public_url = match source {
+        Source::Registry(url) => Some((url, None)),
         Source::Url => {
             row["url"] = json!(ask(input, "Canonical MCP URL without secrets")?);
             None
@@ -209,7 +240,19 @@ fn http_route(
     let inspection = if let Some((url, profile)) = public_url {
         // Finder allocates local names after reserving all manual bindings.
         let server = row["server"].as_str().unwrap_or("public-read");
-        let inspection = inspect_public(input, server, &url, &operation, profile)?;
+        let profile = if from_registry {
+            let pin = PublicReadProfile::for_endpoint(&url, &operation);
+            if let Some(pin) = pin {
+                eprintln!(
+                    "Matching profile. Expected definition SHA-256 {}",
+                    pin.definition_sha256()
+                );
+            }
+            pin
+        } else {
+            profile
+        };
+        let inspection = inspect_public(input, server, &url, &operation, profile, from_registry)?;
         row["url"] = json!(url);
         Some(inspection)
     } else {
@@ -677,6 +720,42 @@ mod tests {
         let error = found(&mut input, lead, json!({})).unwrap_err();
         assert_eq!(error.to_string(), "Inspection cancelled");
         assert_eq!(input, b"next\n");
+    }
+
+    #[test]
+    fn registry_checks_host_policy_before_asking_for_a_query() {
+        let mut input = "registry\ndocs\nsearch\n".as_bytes();
+        assert!(choose_source(&mut input, true, false, None).is_err());
+        assert_eq!(input, b"docs\nsearch\n");
+        let mut input = "registry\ndocs\ncancel\nnext\n".as_bytes();
+        assert!(choose_source(&mut input, false, true, None).is_err());
+        assert_eq!(input, b"next\n");
+    }
+
+    #[test]
+    fn registry_requires_the_exact_operation_and_hostname_before_inspection() {
+        let lead = || ReadLead {
+            provider: "Docs".into(),
+            source: "https://example.invalid/docs".into(),
+            operation: "search".into(),
+            rationale: "Look up documentation".into(),
+            public_arguments: Default::default(),
+        };
+        for (answer, expected) in [
+            (
+                "other\n",
+                "Operation did not match. No authorization issued.",
+            ),
+            ("search\ninspect\n", "Inspection cancelled"),
+            ("search\ninspect other.invalid\n", "Inspection cancelled"),
+        ] {
+            let answers = format!("{answer}next\n");
+            let mut input = answers.as_bytes();
+            let source = Source::Registry("https://docs.example.invalid/mcp".into());
+            let err = http_route(&mut input, source, json!({}), Some(lead())).unwrap_err();
+            assert_eq!(err.to_string(), expected);
+            assert_eq!(input, b"next\n");
+        }
     }
 
     #[test]

@@ -13,6 +13,8 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 
+from live_workflow import verified_members
+
 
 # Operator decisions, independent of the model and search results.
 ENDPOINT = "https://learn.microsoft.com/api/mcp"
@@ -92,39 +94,48 @@ def first_article(item):
     return match.group(1) if match else None
 
 
-def verify_receipt(root, result, expected=None):
+def verify_receipt(root, result, team, expected=None):
     # Read only after clean shutdown. This private acceptance check observes
     # Core's transcript. Runtime authorization never depends on this query.
     database, = (root / "state").rglob("runtime.sqlite")
     calls = set()
-    successes = set()
+    successes = []
     matched = False
     with contextlib.closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
-        for session, strand, raw in db.execute(
-                "SELECT session_id, strand, message_json FROM session_strand_messages "
-                "ORDER BY session_id, strand, seq"):
+        ((session, strand), (identity, tokens)), = verified_members(db, team).items()
+        if identity != "researcher:main":
+            raise AssertionError("Expected the reviewed researcher")
+        for seq, raw in db.execute(
+                "SELECT seq, message_json FROM session_strand_messages "
+                "WHERE session_id = ? AND strand = ? ORDER BY seq", (session, strand)):
             message = json.loads(raw)
             if message["role"] == "block_assistant":
                 for block in message["blocks"]:
                     if block["block_type"] == "tool_use":
                         tool = block["data"]
-                        if tool["name"] == "azure_docs" and tool["args"] == {}:
-                            calls.add((session, strand, tool["id"]))
+                        if tool["name"] == "azure_docs":
+                            if tool["args"] != {}:
+                                raise AssertionError("Unexpected arguments for the fixed read")
+                            calls.add(tool["id"])
             if message["role"] != "tool_results":
                 continue
             for item in message["results"]:
-                if (session, strand, item["tool_use_id"]) not in calls or item["is_error"] is not False:
+                if item["tool_use_id"] not in calls or item["is_error"] is not False:
                     continue
-                successes.add((session, strand, item["tool_use_id"]))
+                successes.append((session, strand, seq, item["tool_use_id"]))
                 url = first_article(item)
                 if url and url in result:
                     matched = True
     if not matched:
         raise AssertionError("No matching successful tool execution in the member session")
-    if expected is not None and successes != expected:
-        raise AssertionError("Successful reads changed after revocation and restart")
+    if expected is not None:
+        previous_reads, previous_tokens = expected
+        if successes != previous_reads:
+            raise AssertionError("Successful reads changed after revocation and restart")
+        if tokens <= previous_tokens:
+            raise AssertionError("No additional model output recorded after restart")
     print("Verified Core receipts against the first cited article.", flush=True)
-    return successes
+    return successes, tokens
 
 
 def approve_addition(send, approval):
@@ -149,8 +160,34 @@ def approve_addition(send, approval):
     print("Verified separate grant for the reviewed public read.", flush=True)
 
 
+def select_registry_lead(send, found):
+    require(r"^Type registry to look up a public server in the MCP Registry\.$", found)
+    query = send("registry")
+    require("Public registry keyword", query)
+    proposed = re.search(r'^Suggested keyword from the unverified provider name   "microsoft-learn"\.', query, re.M)
+    review = send("/suggested" if proposed else "microsoft-learn")
+    print("Registry keyword from", "Finder provider name" if proposed else "operator", flush=True)
+    require(r'^Send "microsoft-learn" to the public MCP Registry\.$', review)
+    require("Type search", review)
+    # Registry ordering and versions can change. Check the publisher name
+    # and exact endpoint before selecting the displayed number.
+    server = r'"com\.microsoft/microsoft-learn-mcp"'
+    endpoint = '"' + re.escape(ENDPOINT) + '"'
+    lead = require(r'^Registry lead ([1-9][0-9]*)   ' + server
+                   + r' version "[^"\r\n]+" at ' + endpoint + '$', send("search"))
+    selected = send(lead.group(1))
+    require(r'^Selected ' + server + ' at ' + endpoint + '$', selected)
+    require("Type the independently verified read-only operation", selected)
+    inspection = send(OPERATION)
+    require(r'^Inspect ' + endpoint + ' for ' + OPERATION + r'\.', inspection)
+    require(r"^Matching profile\. Expected definition SHA-256 " + DEFINITION + "$", inspection)
+    require(r"Type inspect learn\.microsoft\.com", inspection)
+    print("Selected Microsoft Learn from the public MCP Registry.", flush=True)
+
+
 def exercise(args, root):
     path, digest = team_file(root, args.provider, args.model, args.optional)
+    team = json.loads(path.read_bytes())
     command = [args.binary.resolve(strict=True), "open", path, "--state-dir", root / "state",
                "--meerkat-config", args.config.resolve(strict=True)]
     command.extend(["--review-local", "launch-brief", digest])
@@ -173,7 +210,11 @@ def exercise(args, root):
         require(r'^Operation "microsoft_docs_search"$', found)
         require(r'^Citation "https://(?:learn\.microsoft\.com/[^"]+|github\.com/(?i:microsoftdocs/mcp)(?:/[^"]*)?)"$', found)
         print("Finder suggested the reviewed operation with a Microsoft citation.", flush=True)
-        if args.profile:
+        inspect = "inspect"
+        if args.registry:
+            select_registry_lead(send, found)
+            inspect = "inspect learn.microsoft.com"
+        elif args.profile:
             require(r"^Type profile to review " + OPERATION + " on " + re.escape(ENDPOINT)
                     + r"\. Expected definition SHA-256 " + DEFINITION + "$", found)
             selection = send("profile")
@@ -184,14 +225,25 @@ def exercise(args, root):
             send("public")
             send(ENDPOINT)
             require("Type inspect", send(OPERATION))
-        require("^Definition SHA-256   " + DEFINITION + "$", send("inspect"))
+        require("^Definition SHA-256   " + DEFINITION + "$", send(inspect))
         approval = send('{"query":"AzureFunctions"}')
         if args.optional:
             approve_addition(send, approval)
         else:
-            require(r'^  public_arguments   \{"query":"AzureFunctions"\}$', approval)
-            require(r'^  tool   "azure_docs"$', approval)
-            require(f'^  public_definition_sha256   "{DEFINITION}"$', approval)
+            # Verify the final route, even after a successful inspection. A
+            # definition digest alone cannot bind a URL or a team member.
+            fields = {
+                "member": "researcher:main", "operation": "documents.read",
+                "resource": "azure-docs", "purpose": "weekly-summary", "tool": "azure_docs",
+                "raw_operation": OPERATION, "public_definition_sha256": DEFINITION,
+                "public_arguments": {"query": "AzureFunctions"},
+                "Public endpoint without an account": ENDPOINT,
+            }
+            for key, value in fields.items():
+                lines = [line for line in approval.splitlines() if line.startswith(f"  {key}   ")]
+                expected = json.dumps(value, separators=(",", ":"))
+                if lines != [f"  {key}   {expected}"]:
+                    raise AssertionError(f"Unexpected startup scope for {key}")
             require("Type the exact project slug", approval)
             send("launch-brief", "operator > ")
             print("Approved one pinned startup read for researcher:main.", flush=True)
@@ -200,7 +252,7 @@ def exercise(args, root):
         print("Member returned a Microsoft Learn link.", flush=True)
         if args.optional:
             require("Revoked grant", send("/revoke 1", "operator > "))
-    receipts = verify_receipt(root, result)
+    receipts = verify_receipt(root, result, team)
     with host(command, root) as send:
         send()
         require("Team ready. Entrypoint researcher:main", send(review, "operator > "))
@@ -211,7 +263,7 @@ def exercise(args, root):
             require(DEFINITION, listing)
             require(r'^Agent "researcher:main"', send(QUESTION, "operator > "))
     if args.optional:
-        verify_receipt(root, result, receipts)
+        verify_receipt(root, result, team, receipts)
         print("Grant remained revoked. The next turn recorded no additional successful read.")
 
 
@@ -220,7 +272,9 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--optional", action="store_true", help="Exercise /connect, grant, revoke and restart")
-    parser.add_argument("--profile", action="store_true", help="Select the built-in Microsoft Learn profile")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--profile", action="store_true", help="Select the built-in Microsoft Learn profile")
+    source.add_argument("--registry", action="store_true", help="Find Microsoft Learn in the public MCP Registry")
     parser.add_argument("--provider", default="anthropic")
     parser.add_argument("--model", required=True)
     with TemporaryDirectory() as work:

@@ -14,8 +14,15 @@ model configuration and supplies any local excerpts and reviewed HTTP
 routes separately. A model may receive read results during a turn and
 they can remain in history.
 
-For acceptance, verify the provider and model used at each stage. The
-[Guide interview](#verify-the-guide-with-a-real-model) and the deployed
+Use Python 3.11 or later for the live checks. The public read, briefing
+and studio checks compare each current member session's provider and
+model with the reviewed team and require recorded input and output
+tokens. Use a fresh test team. The checks match each recorded identity
+and role with the roster before attributing tool calls or proposals.
+A gateway can route requests further, so verify the upstream service
+separately when needed.
+
+The [Guide interview](#verify-the-guide-with-a-real-model) and the deployed
 team have independent model settings. Check the [public documentation
 read](#check-a-public-read-with-a-real-model) to exercise a live service.
 To test a handoff from Forge through execution, [start the team you
@@ -268,16 +275,28 @@ meta/installer/.venv/bin/python -B "$sample/live_public_read.py" /absolute/path/
   --config "$MODEL_CONFIG" --model "$MODEL"
 ```
 
-Add `--profile` to use the built-in Microsoft Learn endpoint and operation.
-This works with either a startup read or `--optional`. The exercise
-requires the reviewed operation to match the pinned definition.
-After shutdown it reads the private Core transcript, pairs
+Choose one of these discovery paths for a startup read or add `--optional`
+for a running team.
+
+* With no extra flag, the exercise enters a known Microsoft Learn URL.
+* `--profile` selects the built-in endpoint and operation.
+* `--registry` exercises [public directory lookup](#look-up-a-hosted-server).
+  This also sends the public product keyword to the MCP Registry. The
+  exercise checks the returned publisher name and exact address before
+  confirming the operation and hostname. It uses Finder's suggested
+  keyword if it matches the expected term, otherwise it enters that term.
+
+Each path requires the reviewed operation to match the pinned definition.
+After shutdown it checks the current researcher session for the selected
+provider and model and positive input and output token counts. This
+verifies what Core recorded. It cannot establish which service a proxy
+contacted. In that session alone the check pairs
 the member's tool call with its successful result and requires the first
 Microsoft Learn article URL to appear in the reply. It then reopens the
 team without Finder. Add `--optional` to exercise a missing tool on a
 running team. This variant checks the proposal, the separate ten-minute
-grant, revocation, and a new turn after restart with no additional
-successful read. Both variants use a fresh private directory and remove
+grant, revocation, and a new turn after restart with more recorded model
+output and no additional successful read. Both variants use a fresh private directory and remove
 it on exit. The check covers neither account sign-in nor a Guide interview.
 
 If public research fails or the citation or tool definition changes,
@@ -310,13 +329,50 @@ Use the single runtime database under the private team directory printed
 at startup. Keep the database private. From the workspace root run
 
 ```sh
-python3 -B "$sample/live_briefing.py" /absolute/path/to/runtime.sqlite --tool microsoft_learn
+python3 -B "$sample/live_briefing.py" /absolute/path/to/runtime.sqlite \
+  --team /path/to/reviewed.team.json --tool microsoft_learn
 ```
 
 This read-only check expects one successful fixed read, a citation to
 the first article, the exact brief in the dependent step and a reviewer
 reply. A peer message attempt fails the check even if the workflow
 completed. The check cannot assess the quality of either answer.
+
+## Look up a hosted server
+
+When the destination asks for a hosted candidate, type `registry` to
+look up a public HTTPS service that works without an account. This works
+after a Finder suggestion at startup or during `/connect`. You can also
+use it when setting up an HTTP read by hand. Only standalone hosts
+without governance or confinement offer this option.
+
+1. Enter a public product keyword such as `microsoft-learn`. If the
+   terminal suggests a term derived from Finder's provider name, check
+   it for private details before selecting it with `/suggested`.
+2. Check the exact term and type `search` to send it to the
+   [MCP Registry](https://registry.modelcontextprotocol.io/docs).
+   This is a separate decision from a Finder model turn or web search.
+   The registry receives the keyword. The host keeps the team, scope,
+   member messages and arguments out of the lookup.
+3. Review the untrusted [directory results](../connect_agent/README.md#discover-a-hosted-server).
+   Check the publisher, full address and account requirements independently.
+   Choose a listing number or type `back` to change sources. No listed
+   service has been contacted. An empty page or failed lookup returns
+   you to source selection without discarding your earlier assignments.
+4. Verify the read-only operation in the publisher's documentation and
+   type the exact operation. If Finder suggested an operation, it must
+   match. Type `inspect HOST` with the displayed hostname to contact that
+   server and list its tools. A matching built-in profile checks the
+   definition digest before showing the schema.
+5. Review the scope and fixed public arguments. The normal destination
+   review still applies. At startup a required read becomes available
+   when you approve the team. For a later addition, reviewing the
+   deployment and granting member access are separate steps.
+
+Only the reviewed route and its scope enter the destination. Reopening
+does not depend on a new registry search. Empty results can mean that a
+server is outside the supported subset. You can still use `public` with
+an independently verified HTTPS address.
 
 ## Find a missing startup read
 
@@ -362,6 +418,7 @@ and you want search, choose one option at launch.
    select it to use the host's reviewed public endpoint and operation.
    The first profile covers Microsoft Learn documentation search. Confirm
    with `inspect` to list tools. A changed definition stops setup.
+   Type `registry` to [look up a hosted server](#look-up-a-hosted-server).
    For OAuth choose a bundled endpoint by
    number or type `url` and supply the verified MCP endpoint. For a
    public service that needs no account, type `public` and supply the
@@ -901,8 +958,9 @@ apply as at startup. Forge can be closed throughout.
    the displayed question to a fresh finder session. If setup stops and
    the terminal asks for `/resume-chat`, it discards input until you
    type that command or `/quit`.
-3. Check the cited source independently. Select a verified endpoint,
-   confirm the exact read-only operation, review or correct the public
+3. Check the cited source independently. Select a verified endpoint.
+   You can [look up a hosted server](#look-up-a-hosted-server) with
+   `registry`. Confirm the exact read-only operation, review or correct the public
    arguments and complete inspection or account setup as at startup.
    Never paste credentials. Keep the arguments public.
 4. Finish outstanding turns. Review the fixed scope, generated names and

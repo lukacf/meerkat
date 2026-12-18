@@ -3,7 +3,7 @@
 //! citation, imports a package, selects a provider or creates a grant.
 
 pub mod exa;
-#[cfg(feature = "remote-mcpb")]
+#[cfg(any(feature = "remote-mcpb", feature = "colony-host"))]
 pub mod registry;
 
 use meerkat_core::{

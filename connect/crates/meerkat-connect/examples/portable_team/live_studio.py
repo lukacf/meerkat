@@ -11,13 +11,14 @@ def check(team, state):
     document = team.read_bytes()
     if hashlib.sha256(document).hexdigest() != state.name:
         raise ValueError("Use the private state directory for this exact team")
-    requirements = json.loads(document)["requirements"]
+    plan = json.loads(document)
+    requirements = plan["requirements"]
     request, = requirements["may_request"]
     if (requirements["needs"] or request["operation"] != "build.publish"
             or request["effect"] != "write" or request["review"] != "operator"):
         raise ValueError("Expected only one reviewed build request and no startup reads")
     database, = state.rglob("runtime.sqlite")
-    sessions, calls = read_workflow(database)
+    sessions, calls = read_workflow(database, plan)
     if calls:
         raise ValueError("Unexpected member tool call in a source-only workflow")
 
@@ -30,7 +31,7 @@ def check(team, state):
     expected = (content.decode("utf-8") + "\nPlease review build.publish on "
                 + "{resource} for {purpose} ({member}).".format(**request))
     producers = [key for key, messages in sessions.items() if reply(messages[-1]) in (expected, expected + "\n")]
-    if len(producers) != 1:
+    if producers != [request["member"]]:
         raise ValueError("Expected the delivered HTML and exact review line from one member")
     original = reply(sessions.pop(producers[0])[-1])
     review, = sessions.values()

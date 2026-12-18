@@ -37,6 +37,12 @@ impl PublicReadProfile {
         (operation == LEARN.operation && (repository || reference)).then_some(LEARN)
     }
 
+    /// Check the profile pin even when an operator found the endpoint in
+    /// a directory rather than selecting a built-in profile by citation.
+    pub fn for_endpoint(endpoint: &str, operation: &str) -> Option<Self> {
+        (endpoint == LEARN.endpoint && operation == LEARN.operation).then_some(LEARN)
+    }
+
     pub fn name(self) -> &'static str {
         self.name
     }
@@ -99,6 +105,20 @@ mod tests {
         ] {
             assert!(PublicReadProfile::find(source, LEARN.operation()).is_none());
         }
+    }
+
+    #[test]
+    fn matching_a_directory_entry_requires_the_exact_endpoint_and_operation() {
+        let profile = PublicReadProfile::for_endpoint(LEARN.endpoint, LEARN.operation).unwrap();
+        assert_eq!(profile.definition_sha256(), LEARN.definition);
+        assert!(PublicReadProfile::for_endpoint(LEARN.endpoint, "microsoft_docs_fetch").is_none());
+        assert!(
+            PublicReadProfile::for_endpoint(
+                "https://learn.microsoft.com/api/mcp/",
+                LEARN.operation
+            )
+            .is_none()
+        );
     }
 
     #[test]

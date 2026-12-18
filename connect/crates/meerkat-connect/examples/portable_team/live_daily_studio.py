@@ -106,7 +106,7 @@ def exercise(args):
     if any((state / "releases").rglob("*.html")):
         raise ValueError("Rejected proposal created a file")
     database, = state.rglob("runtime.sqlite")
-    sessions, calls = read_workflow(database)
+    sessions, calls = read_workflow(database, team)
     if calls:
         raise ValueError("Unexpected member tool calls")
     for messages in sessions.values():
@@ -115,6 +115,8 @@ def exercise(args):
             raise ValueError("A member received work before the scheduled minute")
     suffix = "\nPlease review build.publish on {resource} for {purpose} ({member}).".format(**request)
     source, = (key for key, messages in sessions.items() if reply(messages[-1]).removesuffix("\n").endswith(suffix))
+    if source != request["member"]:
+        raise ValueError("Build proposal came from the wrong member")
     original = reply(sessions.pop(source)[-1])
     messages, = sessions.values()
     response = reviewed_output(messages, original)

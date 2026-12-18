@@ -72,14 +72,17 @@ def split_turns(messages):
     return [messages[i:j] for i, j in zip(starts, starts[1:] + [len(messages)], strict=True)]
 
 
-def verify(state, checks):
+def verify(state, checks, team):
     if any((state / "releases").rglob("*.html")):
         raise ValueError("A private game was saved despite rejection")
     database, = state.rglob("runtime.sqlite")
-    sessions, calls = read_workflow(database, turns=len(WINDOWS))
+    sessions, calls = read_workflow(database, team, turns=len(WINDOWS))
     if len(calls) != len(WINDOWS) or len({key for key, _, _ in calls}) != 1:
         raise ValueError("Expected only the producer to read usage, once per workflow")
-    producer = split_turns(sessions.pop(calls[0][0]))
+    read, = team["requirements"]["needs"]
+    if calls[0][0] != read["member"]:
+        raise ValueError("Analytics read came from the wrong member")
+    producer = split_turns(sessions.pop(read["member"]))
     tester, = sessions.values()
     for (leader, _), (report, review), turn, inspection in zip(
             WINDOWS, checks, producer, split_turns(tester), strict=True):
@@ -121,6 +124,7 @@ def exercise(args):
     reports = root / "reports"
     reports.mkdir(mode=0o700)
     team, digest = team_file(args, root)
+    plan = json.loads(team.read_bytes())
     print("Live arcade", digest, args.provider, args.model, flush=True)
     command = [args.binary.resolve(strict=True), "open", team, "--state-dir", state,
                "--meerkat-config", args.config.resolve(strict=True), "--review-local", "live-arcade", digest]
@@ -162,7 +166,7 @@ def exercise(args):
             if review["workflow"]["run_id"] != run_id or review["team_sha256"] != digest:
                 raise ValueError("Review does not match the live workflow")
             checks.append((report, review))
-    verify(state, checks)
+    verify(state, checks, plan)
 
 
 if __name__ == "__main__":

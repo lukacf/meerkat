@@ -715,8 +715,17 @@ async fn an_authority_bound_to_one_session_changes_nothing_of_another() {
     here_turns.release();
     there_turns.release();
     drop(bindings);
-    let machine = Arc::into_inner(machine).expect("the row holds the only machine handle");
+    // Both runtime loops can briefly upgrade their weak handles as the
+    // turns finish. Observe the lifetime of the owner the authority uses.
+    let owner = Arc::downgrade(&machine.shared);
     drop(machine);
+    tokio::time::timeout(BOUND, async {
+        while owner.strong_count() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the authority keeps no runtime owner alive");
     assert!(
         matches!(
             authority.acknowledge(&mine.to_string()).await,

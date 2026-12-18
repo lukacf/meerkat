@@ -95,7 +95,7 @@ def startup(tmp_path, monkeypatch):
 
     controller = SimpleNamespace(outcomes=[], builds=0, builders=0, available=True,
                                  entered=asyncio.Event(), release=None, lock_events=[], modes=[], mob_configs=[], callback_runner=None,
-                                 gateway_init_timeouts=[], gateways=[], spec_updates=[])
+                                 gateway_init_timeouts=[], gateways=[], spec_updates=[], identity_roots=[])
 
     class FakeBuilder:
         def __getattr__(self, name):
@@ -106,6 +106,8 @@ def startup(tmp_path, monkeypatch):
             def chained(*args, **kwargs):
                 if name in {"roster", "topology_provider", "session_service"}:
                     setattr(self, name + "_callback", args[0])
+                if name == "session_identity_config_root":
+                    controller.identity_roots.append(args[0])
                 if name == "mob_inline":
                     controller.mob_configs.append(args[0])
                 if name == "declare_spec_update":
@@ -1152,3 +1154,61 @@ async def test_callback_failure_never_reports_returned(startup, monkeypatch, cal
     assert "returned" not in json.dumps(progress)
     assert "PRIVATE_CALLBACK_FAILURE" not in json.dumps(service.status())
     await service.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_local_guide_keeps_original_identity_location_across_restart(startup, legacy):
+    service, controller = startup
+    service.local_colony_available = lambda: True
+    directory = module.setup_runtime_root(service.root) / ".mobkit"
+    if legacy:
+        (directory / "state").mkdir(parents=True, mode=0o700)
+        directory.chmod(0o700)
+    for _ in range(2):
+        runtime = FakeRuntime()
+        warmed = []
+
+        async def warm(identity):
+            warmed.append(identity)
+            return await runtime.status(identity)
+
+        runtime.identity_warm = warm
+        controller.outcomes = [runtime]
+        assert (await service.start())["status"] == "ready"
+        assert warmed == list(module._SETUP_IDENTITIES)
+        (directory / "state").mkdir(mode=0o700, exist_ok=True)
+        await service.shutdown()
+    if legacy:
+        assert controller.identity_roots == [] and not (directory / "guide-identity").exists()
+    else:
+        assert controller.identity_roots == [directory / "guide-identity"] * 2
+        assert controller.identity_roots[0].stat().st_mode & 0o077 == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["wrong-session", "unavailable"])
+async def test_local_guide_cannot_report_ready_with_a_broken_wake(startup, fault):
+    service, controller = startup
+    service.local_colony_available = lambda: True
+    runtime = FakeRuntime()
+    controller.outcomes = [runtime]
+
+    async def warm(identity):
+        if fault == "unavailable":
+            raise RuntimeError("private native detail")
+        return SimpleNamespace(identity=identity, session_id="another-session")
+
+    runtime.identity_warm = warm
+    with pytest.raises(ArchitectUnavailable, match="Preserve the entire Forge home"):
+        await service.start()
+    assert service.status()["status"] == "failed"
+    assert runtime.shutdown_calls == 1 and controller.lock_events == ["acquired", "released"]
+
+
+def test_local_guide_refuses_redirected_identity_directory(tmp_path):
+    from launchkit.runtime_dependencies import RuntimeDependencyError
+
+    (tmp_path / "guide-identity").symlink_to(tmp_path)
+    with pytest.raises(RuntimeDependencyError):
+        module._local_guide_identity_root(tmp_path / "state")

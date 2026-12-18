@@ -100,6 +100,13 @@ the file. Forge uses this binding for its own agents and for sample trial
 profiles that match the provider and model. Deployed teams still need their
 own settings. Never put a credential value on the command line.
 
+Keep the entire private Forge home together, including hidden folders. New
+local Guides store their members’ signing identities there. If you used an
+older Guide, restart it under the original operating-system account with
+its original state directory (on Linux, `XDG_STATE_HOME` or the default
+under `HOME`). Changing only `--home` cannot recover missing identities.
+The Guide checks each member before reporting ready.
+
 1. Describe a task, for example “Have a researcher read a project update
    and an editor check it against a calendar before drafting a briefing.”
 2. Review the design. Choose **Use this plan**, **Set up this colony** and

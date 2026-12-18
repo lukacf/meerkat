@@ -12,9 +12,23 @@ case "$root" in
     exit 86
     ;;
 esac
-if [ ! -x "$root/.venv/bin/python" ]; then
+# Python exists before pip and npm have finished. An interrupted source
+# install must retry start.sh with the retained environment.
+source_needs_setup() {
+  local ready="$root/.venv/.forge-source-ready"
+  [ -f "$root/web/package.json" ] || return 1
+  if [ -e "$root/standalone-manifest.json" ] || [ -L "$root/standalone-manifest.json" ]; then
+    return 1
+  fi
+  # An upgrade can change the SDK pin or the web dependencies in place.
+  [ ! -f "$ready" ] || [ "$root/pyproject.toml" -nt "$ready" ] ||
+    [ "$root/../sdk/python/pyproject.toml" -nt "$ready" ] ||
+    [ "$root/web/package.json" -nt "$ready" ] || [ "$root/web/package-lock.json" -nt "$ready" ]
+}
+if [ ! -x "$root/.venv/bin/python" ] || source_needs_setup; then
   echo "Preparing Forge's Python environment first (bash start.sh --prepare-only)..." >&2
   (
+    unset PYTHONPATH
     # Preparation needs no provider credentials; none reach it. Meerkat reads
     # RKAT_<NAME> before <NAME>, so the prefixed names are credentials too.
     while IFS= read -r name; do

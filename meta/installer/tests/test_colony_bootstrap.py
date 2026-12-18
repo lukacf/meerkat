@@ -1,5 +1,6 @@
 """First CLI use in a checkout, with inert pip, npm and server commands."""
 
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -18,6 +19,7 @@ def checkout(tmp_path):
     sdk.mkdir(parents=True)
     shutil.copyfile(INSTALLER.parent / "sdk/python/pyproject.toml", sdk / "pyproject.toml")
     (root / "web").mkdir(parents=True)
+    (root / "web/package.json").touch()
     (root / "web/package-lock.json").touch()
     for name in ("meta-forge", "start.sh", "pyproject.toml"):
         shutil.copy(INSTALLER / name, root / name)
@@ -31,13 +33,14 @@ set -eu
 echo "$*" >> "$LOG"
 case "$1:${2:-}" in
   -m:venv) mkdir -p "$3/bin"; cp "$0" "$3/bin/python"; exit 0 ;;
-  -m:pip|-m:uvicorn) exit 0 ;;
+  -m:pip) if [ "$3" = install ] && [ "${FAIL_STEP:-}" = pip ]; then exit 17; fi; exit 0 ;;
+  -m:uvicorn) exit 0 ;;
 esac
 exec "$REAL_PYTHON" -S -B "$@"
 """)
     python.chmod(0o755)
     npm = tmp_path / "npm"
-    npm.write_text('#!/bin/sh\necho "npm $*" >> "$LOG"\n')
+    npm.write_text('#!/bin/sh\necho "npm $*" >> "$LOG"\nif [ "${FAIL_STEP:-}" = npm ]; then exit 17; fi\n')
     npm.chmod(0o755)
     log = tmp_path / "calls"
 
@@ -101,3 +104,42 @@ def test_custom_host_factory_still_launches_after_source_preparation(checkout):
     result, calls = run("start.sh", META_FORGE_APPLICATION_HOST_FACTORY="operator:make_host")
     assert result.returncode == 0, result.stderr
     assert calls[-1].startswith("-m uvicorn launchkit.application_host_launch:create_app --factory ")
+
+
+@pytest.mark.parametrize("failure", ["pip", "npm"])
+def test_launcher_retries_partial_setup_then_reuses_prepared_checkout(checkout, tmp_path, failure):
+    root, _, run = checkout
+    launch = ("meta-forge", "serve", "--colony", "--help")
+    result, calls = run(*launch, FAIL_STEP=failure)
+    assert result.returncode == (1 if failure == "pip" else 17), result.stderr
+    assert (root / ".venv/bin/python").is_file()
+    assert not any("launchkit.cli" in call for call in calls)
+
+    # The caller's Python search path must not affect preparation on retry.
+    (tmp_path / "tomllib.py").write_text("raise SystemExit(89)\n")
+    for _ in range(2):
+        result, calls = run(*launch, PYTHONPATH=str(tmp_path))
+        assert result.returncode == 0, result.stderr
+        assert "--colony" in result.stdout
+    assert calls.count("-m venv .venv") == 1
+    assert calls.count("-m pip install --quiet -e ../sdk/python -e .") == 2
+    assert calls.count("npm --prefix web run build --silent") == 1
+
+
+def test_checkout_upgrade_and_failed_repreparation_invalidate_setup(checkout):
+    root, sdk, run = checkout
+    launch = ("meta-forge", "--help")
+    result, _ = run(*launch)
+    assert result.returncode == 0, result.stderr
+    ready = root / ".venv/.forge-source-ready"
+    newer = ready.stat().st_mtime + 5
+    os.utime(sdk / "pyproject.toml", (newer, newer))
+    result, calls = run(*launch)
+    assert result.returncode == 0, result.stderr
+    assert calls.count("npm --prefix web run build --silent") == 2
+    result, _ = run("start.sh", "--prepare-only", FAIL_STEP="npm")
+    assert result.returncode == 17
+    assert not ready.exists()
+    result, calls = run(*launch)
+    assert result.returncode == 0, result.stderr
+    assert calls.count("npm --prefix web run build --silent") == 3

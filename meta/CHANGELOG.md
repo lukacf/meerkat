@@ -17,6 +17,73 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   with its source revision and return it separately. Applications and
   shell permissions remain under host control.
 
+### Breaking
+
+- **Back up the realm before upgrading.** Stop writers and take a
+  consistent backup of the entire SQLite database or hosted store.
+  Meta reads v1 and v2 approval records and writes v3 on the first
+  successful change. Restore the backup to roll back. Upgrade every
+  announcement writer before resuming dispatch.
+- **Upgrade delivery adapters, gateway and clients together.** Return one
+  JSON receipt such as `{"status":"sent"}` from `delivery.send`. Use
+  `failed` for explicit refusal and `unconfirmed` for uncertainty.
+  `sent` means the adapter accepted the dispatch. Missing or ambiguous
+  receipts and legacy gateway results appear as `unconfirmed`. Reconcile
+  them with the adapter before retrying, especially after restart.
+  Python and TypeScript callers should read `status` and `attempts`
+  instead of `delivered`, including when inspecting history.
+- **Rust delivery hosts.** Use `DeliveryStatus` for `DeliveryRecord` and
+  `DeliveryAttempt`. Records now carry `receipt_contract`. Handle
+  `DeliverySendError::DispatchBusy` and `MobRetired`. Check
+  `RuntimeShutdownReport::delivery_settlement` and keep the executor
+  running while calls are outstanding. Only `DeliverySettlement::Drained`
+  allows shutdown to report completed cleanup.
+- **Rust approval stores.** Implement atomic
+  `PersistentMetadataStore::compare_exchange_realm_document` for durable
+  approvals. Obtain `GatingStateSnapshot` from `gating_state_snapshot`
+  and persist the complete value. Handle `GatingDecideError::EscalationLimit`
+  and the new `StateNotStored` cases on decisions and withdrawals. Check
+  the pending ID and audit before retrying an unconfirmed write.
+- **Rust Console and announcement stores.** Custom `ConsoleLogStore`
+  implementations must support conditional send transitions to accept
+  sends. Implement `commit_send_change` for atomic transcript updates
+  and `send_recovery_page` for paged recovery. Handle
+  `ConsoleFrameStatus::Unrecognized` and new `SendTransition` variants
+  `Checked`, `ObserveAdmission`, `ReportRefusal` and `TakeHold`.
+  In `AnnouncementStore`, initialize
+  `Batch.revision` to zero, replace `transition_batch` with `advance_batch`
+  and use `Batch::version()` for conditional updates. Replace
+  `BatchEvent::settlement` with the full decision from `BatchState::decide`.
+  Submit only when the committed result specifies `AfterCommit::Submit`.
+  See the [Rust store migration guide](docs/sdks/rust.mdx#announcement-stores).
+- **Rust image sends.** Update exhaustive matches for
+  `ImageCapabilityUnavailable` on `BridgeError`, `BridgeAdmissionError`,
+  `IdentityRuntimeError` and `MobRuntimeError`.
+
+### Fixed
+
+- Open approvals survive audit pruning. At 512 concurrent requests, a
+  new request returns a draft with `pending_capacity`. Only the current
+  escalation ID can decide. The host can withdraw through a known
+  predecessor. Notification delivery cannot approve an action.
+- Console recovery checks interrupted sends against runtime admission
+  without resubmitting them. If a status is unfamiliar, the Console
+  preserves the message and warns you to inspect the runtime before
+  resending. A delivered input can still have a failed turn.
+- Announcement batches check the delivery ID and digest before settling.
+  Topology recovery checks both endpoints after restart. Member replacement
+  reports partial restoration separately from failed cleanup. Retirement
+  hooks can run again after interruption, so make them safe to repeat.
+- Memory tracks incoming peer evidence in the receiving session. Quoted
+  text cannot change a trust verdict. Peers without a trust declaration
+  may cause more writes to enter quarantine. Image sends check the active
+  session model. If that check is unavailable, the gateway returns
+  `image_capability_unavailable` before submission and allows a retry.
+- Approval pages apply mob and audience restrictions before pagination.
+  Console token listings and authorization now use the same expiry and
+  revocation checks. A waiting action must retain its original grant.
+  Existing token permissions and lifetimes stay in place.
+
 ## [0.9.26] - 2026-12-16
 
 ### Added

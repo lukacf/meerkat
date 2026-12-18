@@ -44,6 +44,34 @@ them.
   Work orders can pin inputs, grant temporary access on acceptance and
   require a registered result linked to those inputs. Text-only orders
   and messages keep their existing wire format.
+- Custom hosts can opt into file handoffs by implementing
+  `CommsRuntime::set_peer_file_access` for peer messages and
+  `WorkGraphStore::visit_order_subject_held` for work orders. Install the
+  order authority with `WorkGraphService::install_order_file_authority`.
+  Existing implementations can keep the defaults for text-only traffic.
+
+### Fixed
+
+- A single stalled RPC connection can no longer use the entire process
+  budget for ordinary outbound traffic. Replies, notifications and callback
+  requests on one connection share a limit of 128 messages and 128 MiB of
+  charged memory. Two busy connections can still exhaust the process limits
+  of 256 messages and 256 MiB.
+
+### Breaking
+
+- Behaviour-only change in `meerkat-rpc`. A busy connection can now report
+  `RpcOutboundAdmissionError::Backpressured` while other connections still
+  have capacity. Embedded hosts that send callbacks should construct the
+  sink with `NotificationSink::for_callback_route(tx, &route)`, pass it to
+  `MethodRouter::new` and pass the same route to
+  `MethodRouter::with_callback_route`. An independently constructed
+  `NotificationSink::new` has its own budget. The stock server already
+  shares the budget.
+- Behaviour-only change in `meerkat-core`. `PeerMessageMarks` now recognizes
+  `files` as required revision references. Omit the field for ordinary
+  messages. A malformed pin or a route that cannot carry it causes the
+  handoff to fail instead of delivering the text alone.
 
 ## [0.9.26] - 2026-12-16
 

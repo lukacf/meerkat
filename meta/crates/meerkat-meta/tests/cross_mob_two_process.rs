@@ -56,6 +56,7 @@
 )]
 
 use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc;
@@ -105,22 +106,16 @@ const MARKER_B_TO_A: &str = "cross-mob-marker-bravo-to-alpha-2e91";
 /// How many times the row is run before a taken control port is its failure.
 const PORT_ATTEMPTS: usize = 3;
 
-/// Two free loopback ports. Both probes are held until both ports are read,
-/// so the two are never one port.
+/// Bind both loopback probes before releasing either
+/// so the OS assigns distinct ports.
 ///
-/// The ports are released before the gateways bind them (both directories
-/// must be written before either child boots, so `:0` cannot be used here),
-/// and any process of the host can take one in between: the second gateway's
-/// port stays free for the whole boot of the first. A gateway whose port was
-/// taken refuses its init with [`control_port_taken`], and
-/// [`on_two_control_ports`] then runs the row again.
-fn probe_two_ports() -> (u16, u16) {
-    let first = std::net::TcpListener::bind("127.0.0.1:0").expect("probe port");
-    let second = std::net::TcpListener::bind("127.0.0.1:0").expect("probe port");
-    (
-        first.local_addr().expect("probe addr").port(),
-        second.local_addr().expect("probe addr").port(),
-    )
+/// Both directories must be written before either child boots, so the
+/// gateways cannot bind `:0`. Give the row the second probe so it can
+/// keep that port taken when exercising the retry.
+fn probe_two_ports() -> (u16, TcpListener) {
+    let first = TcpListener::bind("127.0.0.1:0").expect("probe port");
+    let second = TcpListener::bind("127.0.0.1:0").expect("probe port");
+    (first.local_addr().expect("probe addr").port(), second)
 }
 
 /// What `meta/init` answers when another socket holds the address of the
@@ -143,15 +138,16 @@ struct PortTaken(String);
 /// ports (and, in the row, on new state directories and keys), at most
 /// [`PORT_ATTEMPTS`] times; nothing else is tried again. Each attempt that
 /// found a port taken prints one line, so a row that passed after one
-/// leaves a trace. Returns the init answers of those attempts.
-fn on_two_control_ports(row: impl Fn(&str, &str) -> Result<(), PortTaken>) -> Vec<String> {
+/// leaves a trace.
+fn on_two_control_ports(mut row: impl FnMut(&str, &str, TcpListener) -> Result<(), PortTaken>) {
     let mut taken = Vec::new();
     while taken.len() < PORT_ATTEMPTS {
-        let (port_a, port_b) = probe_two_ports();
+        let (port_a, probe_b) = probe_two_ports();
+        let port_b = probe_b.local_addr().expect("probe addr").port();
         let control_a = format!("tcp://127.0.0.1:{port_a}");
         let control_b = format!("tcp://127.0.0.1:{port_b}");
-        match row(&control_a, &control_b) {
-            Ok(()) => return taken,
+        match row(&control_a, &control_b, probe_b) {
+            Ok(()) => return,
             Err(PortTaken(answer)) => {
                 eprintln!(
                     "[{}] attempt {} of {PORT_ATTEMPTS} on {control_a} and {control_b}: a gateway \
@@ -474,41 +470,36 @@ fn bob_report_after(receiver: &mut Gateway, after_seq: Option<u64>) -> (u64, Str
 
 #[test]
 fn two_process_cross_mob_wire_and_delivery_round_trip() {
-    on_two_control_ports(round_trip);
+    on_two_control_ports(|a, b, probe| {
+        drop(probe);
+        round_trip(a, b)
+    });
 }
 
-/// The fixture's own answer to a taken port, on the real gateways: the
-/// first attempt's second control port is held here before its gateway
-/// binds it, as another process of the host can hold it. That gateway's
-/// init must give the answer [`control_port_taken`] pins, and the whole
-/// round trip must then pass on two other ports.
+/// A boots first. If another process takes A's port before it binds, B
+/// never starts. Keep forcing B's collision on fresh pairs until B names
+/// its held address. Then require the complete round trip on other ports.
 #[test]
 fn a_control_port_taken_before_its_gateway_binds_it_is_tried_again_on_other_ports() {
-    let held: Mutex<Vec<(String, Option<std::net::TcpListener>)>> = Mutex::new(Vec::new());
-    let taken = on_two_control_ports(|control_a, control_b| {
-        {
-            let mut held = held.lock().expect("held ports");
-            if held.is_empty() {
-                let address = control_b
-                    .strip_prefix("tcp://")
-                    .expect("a tcp control address");
-                // A bind refused here means another process already took
-                // the port, which holds it just as well.
-                let holder = std::net::TcpListener::bind(address).ok();
-                held.push((control_b.to_string(), holder));
-            }
+    let mut held_b = None;
+    on_two_control_ports(|control_a, control_b, probe_b| {
+        if held_b.is_some() {
+            drop(probe_b);
+            return round_trip(control_a, control_b);
         }
-        round_trip(control_a, control_b)
+
+        let taken = round_trip(control_a, control_b)
+            .expect_err("gateway B cannot bind its held control port");
+        if taken.0.contains(&control_port_taken(control_b)) {
+            held_b = Some(probe_b);
+        } else {
+            assert!(
+                taken.0.contains(&control_port_taken(control_a)),
+                "expected the held port {control_b} or an earlier conflict on {control_a}: {taken:?}"
+            );
+        }
+        Err(taken)
     });
-    let held = held.into_inner().expect("held ports");
-    let (held_address, _holder) = held.first().expect("the first attempt's port was held");
-    let first = taken
-        .first()
-        .expect("the attempt whose port was held must report its port taken");
-    assert!(
-        first.contains(&control_port_taken(held_address)),
-        "the first attempt's answer names the held address {held_address}: {first}"
-    );
 }
 
 /// The row on two control addresses: every assertion of the two-process
@@ -695,7 +686,10 @@ const CONTROL_FRAME_BYTES: u64 = 64 * 1024;
 /// size, and the same door still carries a content that fits.
 #[test]
 fn a_cross_mob_send_over_one_control_request_is_refused_as_too_large() {
-    on_two_control_ports(send_over_one_control_request);
+    on_two_control_ports(|a, b, probe| {
+        drop(probe);
+        send_over_one_control_request(a, b)
+    });
 }
 
 fn send_over_one_control_request(control_a: &str, control_b: &str) -> Result<(), PortTaken> {

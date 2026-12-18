@@ -2311,25 +2311,34 @@ impl DistillerEngine {
         session_key: &str,
         cause: DistillCause,
     ) {
+        if let Err(error) = self
+            .try_drop_orphaned_session_scope(session_key, cause)
+            .await
+        {
+            tracing::warn!(session_key,cause=cause.as_str(),%error,
+                "agent memory GC: dropping orphaned session scope failed, rows remain");
+        }
+    }
+
+    /// The projection owns its retry budget and records exhausted effects.
+    pub(crate) async fn try_drop_orphaned_session_scope(
+        &self,
+        session_key: &str,
+        cause: DistillCause,
+    ) -> Result<(), DistillerError> {
         let Some(compaction) = self.compaction.as_ref() else {
-            return;
+            return Ok(());
         };
-        match compaction.drop_scope(session_key).await {
-            Ok(0) => {}
-            Ok(dropped) => tracing::debug!(
+        let dropped = compaction.drop_scope(session_key).await?;
+        if dropped > 0 {
+            tracing::debug!(
                 session_key,
                 cause = cause.as_str(),
                 dropped,
                 "agent memory GC: reclaimed orphaned session semantic-memory rows"
-            ),
-            Err(err) => tracing::warn!(
-                session_key,
-                cause = cause.as_str(),
-                error = %err,
-                "agent memory GC: dropping orphaned session scope failed; \
-                 rows remain (re-embed tax persists), rotation proceeds"
-            ),
+            );
         }
+        Ok(())
     }
 
     /// Detached distillation (reset / resume-fallback / compaction): never

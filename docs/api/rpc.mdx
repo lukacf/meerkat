@@ -481,18 +481,24 @@ Standard JSON-RPC 2.0 with `"jsonrpc": "2.0"` on every message. Three message ty
 
 ### Outbound limits
 
-Responses, data notifications and callback requests share a budget until the
-server writes or discards them. Each connection can hold up to 128 messages
-and 128 MiB of charged memory. Across all connections the limits are 256
-messages and 256 MiB. The server charges four times the estimated wire size,
-with a minimum charge of 256 KiB per message. The maximum message size is
-32 MiB, or 8 MiB for a data notification.
+In 0.9.26, all connections in a server process share one outbound budget:
+256 messages and 256 MiB of charged memory. Responses, data notifications
+and callback requests count until the server writes or discards them. The
+server charges four times the estimated wire size, with a minimum charge of
+256 KiB per message. The maximum message size is 32 MiB, or 8 MiB for a
+data notification.
+
+With [#3872](https://github.com/lukacf/meerkat/pull/3872), merged after
+0.9.26, each connection also has its own limit of 128 messages and
+128 MiB of charged memory. These count against the process budget, not in
+addition to it. The per-connection limit does not apply in 0.9.26.
 
 If either limit is reached, a result can return a budget error and a data
 notification can be dropped. Keep reading while requests are in flight.
 Bounded control errors and stream termination notices have separate capacity.
 
-The stock server connects these budgets automatically. Rust hosts that build
+With this change, the stock server applies both budgets automatically.
+Rust hosts that build
 their own router should create one `CallbackRoute` per connection. Pass the
 same route to `NotificationSink::for_callback_route` when constructing the
 sink, to `MethodRouter::with_callback_route` and to
@@ -717,9 +723,9 @@ Handshake. Returns server capabilities.
   "result": {
     "server_info": {
       "name": "meerkat-rpc",
-      "version": "0.9.26"
+      "version": "0.9.27"
     },
-    "contract_version": "0.9.26",
+    "contract_version": "0.9.27",
     "methods": [
       "initialize", "initialized",
       "session/create", "session/list", "session/read",
@@ -1064,7 +1070,7 @@ Trajectory Interchange Format) v1.7 trajectory document.
   "params": {
     "session_id": "01936f8a-7b2c-7000-8000-000000000001",
     "agent_name": "meerkat",
-    "agent_version": "0.9.26",
+    "agent_version": "0.9.27",
     "model_name": "claude-opus-5"
   }
 }
@@ -5246,7 +5252,7 @@ Return the curated model catalog with provider profiles, capability metadata, an
   "jsonrpc": "2.0",
   "id": 17,
   "result": {
-    "contract_version": {"major": 0, "minor": 9, "patch": 26},
+    "contract_version": {"major": 0, "minor": 9, "patch": 27},
     "providers": [
       {
         "provider": "anthropic",
@@ -5310,7 +5316,7 @@ synthesized with that status.
   "jsonrpc": "2.0",
   "id": 8,
   "result": {
-    "contract_version": {"major": 0, "minor": 9, "patch": 26},
+    "contract_version": {"major": 0, "minor": 9, "patch": 27},
     "capabilities": [
       {
         "id": "sessions",

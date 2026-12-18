@@ -26,17 +26,18 @@ use meerkat_meta::{
 };
 use meerkat_mob::{MobDefinition, MobStorage, SpawnMemberSpec};
 
-fn mob_spec(temp_dir: &tempfile::TempDir) -> MobBootstrapSpec {
+// Each fixture registers a supervisor in the process-wide participant registry.
+fn mob_spec(temp_dir: &tempfile::TempDir, mob_id: &str) -> MobBootstrapSpec {
     let session_path = temp_dir.path().join("sessions");
     std::fs::create_dir_all(&session_path).expect("session path");
 
     let factory = AgentFactory::new(&session_path).comms(true);
     let session_service = Arc::new(build_ephemeral_service(factory, Config::default(), 16));
 
-    let definition = MobDefinition::from_toml(
+    let definition = MobDefinition::from_toml(&format!(
         r#"
 [mob]
-id = "shutdown-drain-mob"
+id = "{mob_id}"
 
 [profiles.worker]
 model = "gpt-5.5"
@@ -44,8 +45,8 @@ external_addressable = true
 
 [profiles.worker.tools]
 comms = true
-"#,
-    )
+"#
+    ))
     .expect("parse mob definition");
 
     MobBootstrapSpec::new(definition, MobStorage::in_memory(), session_service).with_options(
@@ -92,7 +93,7 @@ async fn shutdown_stops_mob_before_tearing_down_loaded_modules() {
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let runtime = Box::pin(
         UnifiedRuntime::builder()
-            .mob_spec(mob_spec(&temp_dir))
+            .mob_spec(mob_spec(&temp_dir, "shutdown-with-router"))
             .module_config(MetaConfig {
                 modules: vec![shell_module(
                     "router",
@@ -114,6 +115,7 @@ async fn shutdown_stops_mob_before_tearing_down_loaded_modules() {
     assert_eq!(runtime.loaded_modules().await, vec!["router".to_string()]);
 
     let shutdown = runtime.shutdown().await;
+    assert!(shutdown.module_shutdown.delivery_settlement.is_drained());
 
     assert_eq!(
         shutdown.module_shutdown.terminated_modules,
@@ -124,11 +126,10 @@ async fn shutdown_stops_mob_before_tearing_down_loaded_modules() {
 }
 
 #[tokio::test]
-#[ignore]
 async fn shutdown_drain_completes_immediately_with_no_active_members() {
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let runtime = UnifiedRuntime::bootstrap(
-        mob_spec(&temp_dir),
+        mob_spec(&temp_dir, "shutdown-no-active"),
         empty_module_config("drain-no-active"),
         Duration::from_secs(2),
     )
@@ -136,6 +137,7 @@ async fn shutdown_drain_completes_immediately_with_no_active_members() {
     .expect("bootstrap");
 
     let shutdown = runtime.shutdown().await;
+    assert!(shutdown.module_shutdown.delivery_settlement.is_drained());
 
     // Drain cycles through the event ingress loop (typically 2 passes even for empty mobs)
     assert!(!shutdown.drain.timed_out);
@@ -145,12 +147,11 @@ async fn shutdown_drain_completes_immediately_with_no_active_members() {
 }
 
 #[tokio::test]
-#[ignore]
 async fn shutdown_drain_report_fields_populated_with_active_members() {
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let runtime = Box::pin(
         UnifiedRuntime::builder()
-            .mob_spec(mob_spec(&temp_dir))
+            .mob_spec(mob_spec(&temp_dir, "shutdown-with-worker"))
             .module_config(empty_module_config("drain-active"))
             .timeout(Duration::from_secs(2))
             .drain_timeout(Duration::from_millis(200))
@@ -165,6 +166,7 @@ async fn shutdown_drain_report_fields_populated_with_active_members() {
         .expect("spawn member");
 
     let shutdown = runtime.shutdown().await;
+    assert!(shutdown.module_shutdown.delivery_settlement.is_drained());
 
     // Drain cycles through the mob event ingress and completes once the channel is quiescent.
     assert!(shutdown.drain.drained_count > 0);
@@ -173,11 +175,10 @@ async fn shutdown_drain_report_fields_populated_with_active_members() {
 }
 
 #[tokio::test]
-#[ignore]
 async fn shutdown_drain_uses_default_timeout_from_bootstrap() {
     let temp_dir = tempfile::tempdir().expect("temp dir");
     let runtime = UnifiedRuntime::bootstrap(
-        mob_spec(&temp_dir),
+        mob_spec(&temp_dir, "shutdown-default"),
         empty_module_config("drain-default"),
         Duration::from_secs(2),
     )
@@ -187,6 +188,7 @@ async fn shutdown_drain_uses_default_timeout_from_bootstrap() {
     // With no active members, drain completes immediately regardless of
     // timeout. This test just validates the default path works without panic.
     let shutdown = runtime.shutdown().await;
+    assert!(shutdown.module_shutdown.delivery_settlement.is_drained());
 
     assert!(!shutdown.drain.timed_out);
     shutdown.mob_stop.expect("mob stop should succeed");

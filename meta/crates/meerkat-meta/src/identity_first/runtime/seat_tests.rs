@@ -7957,6 +7957,13 @@ async fn a_seal_unlisting_reaches_the_retirement_hook_once() {
             .expect("registered live");
     }
     let seen = recording_hook(&runtime);
+    let memory_dir = tempfile::tempdir().expect("memory dir");
+    let (memory, tracker) = memory_reading(memory_dir.path(), Arc::new(ReadSessions::default()));
+    let retired = core.session_of(&bob).expect("live seat").to_string();
+    memory.note_current_session(&bob, &retired);
+    tracker.observe_dispatched_tool_result(bob.as_str(), "web_search", None);
+    assert!(tracker.identity_taint(bob.as_str()).is_some());
+    runtime.set_agent_memory(Some(memory)).await;
     runtime.settle_lifecycle_projection().await;
 
     let pass = runtime
@@ -7991,6 +7998,8 @@ async fn a_seal_unlisting_reaches_the_retirement_hook_once() {
     let heard = lock(&seen).clone();
     assert_eq!(heard.len(), 1, "{heard:?}");
     assert_eq!(heard[0].identity, bob);
+    assert!(tracker.identity_taint(bob.as_str()).is_none());
+    assert!(tracker.session_taint(&retired).is_some());
 
     let again = runtime
         .declare_roster_pass(
@@ -8145,12 +8154,15 @@ impl StewardClientHandle for UnaskedClient {
 /// A source of compaction discards that holds none, and records each session
 /// whose semantic-memory scope the distiller drops.
 #[derive(Default)]
-struct DroppedScopes(StdMutex<Vec<String>>);
+struct DroppedScopes {
+    asked: StdMutex<Vec<String>>,
+    fail: bool,
+}
 
 impl DroppedScopes {
     /// The sessions whose scope was dropped, in order.
     fn dropped(&self) -> Vec<String> {
-        lock(&self.0).clone()
+        lock(&self.asked).clone()
     }
 }
 
@@ -8165,7 +8177,10 @@ impl CompactionDiscardSource for DroppedScopes {
     }
 
     async fn drop_scope(&self, session_key: &str) -> Result<usize, DistillerError> {
-        lock(&self.0).push(session_key.to_string());
+        lock(&self.asked).push(session_key.to_string());
+        if self.fail {
+            return Err(DistillerError::Transcript("scope unavailable".into()));
+        }
         Ok(1)
     }
 }
@@ -10788,6 +10803,56 @@ async fn a_retried_reset_core_re_drives_reaches_the_hook_as_reset() {
     assert_eq!(calls.len(), 1, "{calls:?}");
     assert_eq!(calls[0].generation, 0);
     assert_eq!(calls[0].cause.as_str(), "reset", "{calls:?}");
+}
+
+#[tokio::test]
+async fn a_failed_scope_drop_is_recorded_once_and_preserves_the_other_retirement_effects() {
+    let alice = identity("personal:alice");
+    let session = SessionId::new();
+    let core = Arc::new(SeatCore::default());
+    core.core.keep_journal();
+    let runtime = runtime_over(None, &core);
+    runtime.bind_lifecycle_projection(None);
+    runtime.set_lifecycle_effect_limits(Duration::from_secs(5), 2);
+    register_live(&runtime, &core.core, spec(&alice), 0, session.clone())
+        .await
+        .expect("registered live");
+    let seen = recording_hook(&runtime);
+    let dir = tempfile::tempdir().expect("memory dir");
+    let scopes = Arc::new(DroppedScopes {
+        fail: true,
+        ..Default::default()
+    });
+    let (memory, store) = memory_with_exit_interviews_over(
+        dir.path(),
+        &Arc::new(ReadSessions::default()),
+        Some(scopes.clone()),
+    );
+    runtime.set_agent_memory(Some(memory)).await;
+    runtime
+        .delete_identity_tracked(&alice)
+        .await
+        .expect("deleted")
+        .expect("live member");
+    runtime.settle_lifecycle_projection().await;
+    runtime.settle_lifecycle_projection().await;
+    let failures = runtime
+        .lifecycle_effect_failures(0, 16)
+        .await
+        .expect("read failures");
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(
+        failures[0].effect,
+        crate::runtime::LifecycleEffectKind::SessionScopeDrop
+    );
+    assert_eq!(failures[0].attempts, 2);
+    assert_eq!(failures[0].session_id.as_ref(), Some(&session));
+    assert_eq!(scopes.dropped(), [session.to_string(), session.to_string()]);
+    assert_eq!(
+        exit_interviews_of(&store, &alice).await,
+        ["delete".to_owned()]
+    );
+    assert_eq!(heard_of(&seen, &alice), [("delete".to_owned(), 0)]);
 }
 
 /// The delete twin of [`a_retried_reset_core_re_drives_reaches_the_hook_as_reset`]:

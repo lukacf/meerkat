@@ -5128,6 +5128,10 @@ pub enum CommsCapabilityError {
 #[cfg_attr(target_arch = "wasm32", async_trait(?Send))]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait)]
 pub trait CommsRuntime: Send + Sync {
+    /// Attach the local host's live metadata lookup to the sending router.
+    /// A runtime without file support declines file-bearing marked sends.
+    fn set_peer_file_access(&self, _access: Arc<dyn crate::comms::PeerFileAccess>) {}
+
     /// Canonical runtime routing identity for this peer, if available.
     ///
     /// `PeerId` is the UUID-shaped routing key used by peer directories and

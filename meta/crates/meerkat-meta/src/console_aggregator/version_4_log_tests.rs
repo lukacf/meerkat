@@ -283,6 +283,10 @@ async fn every_read(
         "unsettled sends".to_string(),
         serde_json::to_value(store.unsettled_send_frames(1000, 100).await?)?,
     );
+    reads.insert(
+        "send recovery page".to_string(),
+        serde_json::to_value(store.send_recovery_page(None, None, 1000, 100).await?)?,
+    );
     let mut activity: Vec<(String, u64)> = store
         .latest_activity_times(&["alice".to_string(), "bob".to_string()])
         .await?
@@ -501,6 +505,10 @@ async fn a_log_stamped_above_version_4_while_it_is_open_refuses_every_operation(
         (
             "the unsettled sends",
             refusal(store.unsettled_send_frames(1000, 100).await),
+        ),
+        (
+            "send recovery",
+            refusal(store.send_recovery_page(None, None, 1000, 100).await),
         ),
         (
             "a member's last activity",
@@ -889,7 +897,7 @@ async fn a_version_5_log_is_refused() -> TestResult {
 /// mob, on a log of schema version 3 (no mob column, so every frame is the
 /// default mob's): each finds nothing and changes nothing, and the log is
 /// not moved; named for the default mob, the reads find its send and the
-/// status change reaches it.
+/// observed admission reaches it. Raw status changes always refuse sends.
 #[tokio::test]
 async fn the_operations_that_name_a_hosted_mob_find_nothing_on_a_version_3_log() -> TestResult {
     let dir = tempfile::tempdir()?;
@@ -938,8 +946,14 @@ async fn the_operations_that_name_a_hosted_mob_find_nothing_on_a_version_3_log()
         .send_frame_by_interaction_of_mob(None, INTERACTION)
         .await?
         .map(|frame| frame.id);
+    assert!(
+        store
+            .update_frame_status_of_mob(None, &send.id, ConsoleFrameStatus::Delivered)
+            .await?
+            .is_none()
+    );
     let marked = store
-        .update_frame_status_of_mob(None, &send.id, ConsoleFrameStatus::Delivered)
+        .transition_send_frame_of_mob(None, &send.id, SendTransition::ObserveAdmission, None)
         .await?
         .map(|frame| frame.status);
     drop(store);

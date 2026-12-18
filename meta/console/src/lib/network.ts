@@ -223,7 +223,7 @@ function formatTimeoutReason(timeoutMs: number): string {
   return `${timeoutMs} ms`;
 }
 
-async function fetchWithConsoleTimeout(
+export async function fetchWithConsoleTimeout(
   input: RequestInfo | URL,
   init: RequestInit,
   label: string,
@@ -235,7 +235,7 @@ async function fetchWithConsoleTimeout(
 /// hold a stalled body open past it. `consume`'s own failures (an HTTP status,
 /// an unusable body) keep their errors; only the timer becomes a timeout and a
 /// caller cancellation keeps its abort error.
-async function fetchWithConsoleTimeout<T>(
+export async function fetchWithConsoleTimeout<T>(
   input: RequestInfo | URL,
   init: RequestInit,
   label: string,
@@ -243,7 +243,7 @@ async function fetchWithConsoleTimeout<T>(
   signal: AbortSignal | undefined,
   consume: (response: Response) => Promise<T>,
 ): Promise<T>;
-async function fetchWithConsoleTimeout<T>(
+export async function fetchWithConsoleTimeout<T>(
   input: RequestInfo | URL,
   init: RequestInit,
   label: string,

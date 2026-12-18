@@ -295,6 +295,7 @@ import { SchedulesSection } from "./panels/SchedulesSection";
 import { SchedulesPanel } from "./panels/SchedulesPanel";
 import { WorkOrderObservations } from "./lib/work-order-observations";
 import { trendFrames } from "./lib/trend-frames";
+import { FilesPanel } from "./panels/FilesPanel";
 import { WorkOrdersPanel, type WorkOrderActKeys } from "./panels/WorkOrdersPanel";
 import { createWorkOrderItemTitles, type WorkOrderItemTitles } from "./lib/work-order-item-titles";
 import {
@@ -4762,6 +4763,8 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
   // administrators only, Memory when readable and, on a team runtime with
   // no memory store, as a "not set up" entry, WorkGraph when viewable, and
   // Schedules when the gateway lists them.
+  const filesOffered = !listedGateway && !transport && caller?.actorKind === "person" &&
+    !!caller.callerScope && experience?.files?.available === true;
   const visibleControls = React.useMemo<NavKind[]>(() => consoleNavControls({
     hasMobControlSurface,
     sidebar: experience?.console_config?.sidebar,
@@ -4771,6 +4774,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     emptyPanelRegistry,
     schedulesListed: scheduleOffer.list,
     workOrdersOffered: workOrdersShown,
+    filesOffered,
   }), [
     experience?.console_config?.sidebar,
     experience?.access,
@@ -4780,6 +4784,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
     hasMobControlSurface,
     scheduleOffer.list,
     workOrdersShown,
+    filesOffered,
   ]);
 
   // =========================================================================
@@ -8915,6 +8920,28 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
         />
       );
     }
+    if (target.kind === "files" && filesOffered && visibleControls.includes("files")) {
+      const writable = !consoleReadOnly && experience.files.can_manage === true;
+      return (
+        <FilesPanel
+          key={JSON.stringify([baseUrl, caller.callerScope, experience.runtime_id, persistentSendScope, writable])}
+          agents={agents}
+          launchMob={consoleTransport.mobAddressing?.table.launchMobId ?? primaryMobId}
+          sendScope={writable && experience.files.can_send === true ? persistentSendScope : null}
+          openOrder={visibleControls.includes("workorders") && workOrderTeam?.mobId === null && workOrderTeam.runtimeKey === null
+            ? id => {
+                consoleNavigation.openPanel?.("workorders");
+                navigationFocus.focus("work-order", id);
+              }
+            : undefined}
+          baseUrl={baseUrl}
+          callerScope={caller.callerScope}
+          callerForRequest={callerForRequest}
+          reportFailure={reportCallerFailure}
+          writable={writable}
+        />
+      );
+    }
     // Work orders: only where the gateway serves them to this caller. A
     // pane kept from an earlier visit shows nothing of them otherwise.
     if (target.kind === "workorders" && workOrdersShown) {
@@ -8977,6 +9004,7 @@ function ConsoleAppInstance({ baseUrl, allowScheduleLinks, transport, storageNam
                   <WorkOrdersPanel
                     // One panel per team: its list, its drafts and what it said are that team's.
                     key={team.key}
+                    launchTeam={team.mobId === null && team.runtimeKey === null}
                     handoffs={handoffs}
                     api={consoleWorkOrdersApi({
                       door,

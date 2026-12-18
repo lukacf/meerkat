@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 use super::page::list_field;
 
 fn result_schema(method: &str) -> Value {
+    if let Some(tool) = crate::approval_operations::tool(method) {
+        return tool.result();
+    }
     let list = || json!({"type":"array","items":{"type":"object"}});
     let string = || json!({"type":"string"});
     let cursor = || json!({"type":["string","null"]});
@@ -157,8 +160,6 @@ fn result_schema(method: &str) -> Value {
             json!({"schedule_id":string(),"revision":number(),"phase":string()})
         }
         "meta/delivery/history" => json!({"deliveries":list()}),
-        "meta/gating/audit" => json!({"entries":list(),"next_cursor":cursor()}),
-        "meta/gating/decide" => json!({"outcome":string(),"next_pending_id":cursor()}),
         "meta/topology/plan" => {
             json!({"authority":string(),"base_revision":number(),"operations":list()})
         }

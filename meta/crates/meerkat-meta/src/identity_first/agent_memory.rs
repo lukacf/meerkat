@@ -1139,6 +1139,13 @@ impl AgentMemoryRuntimeInjector {
         }
     }
 
+    /// Stop retaining an unlisted member's session as a live binding.
+    pub(crate) fn unlist_session(&self, identity: &AgentIdentity, session_key: &str) {
+        if let Some(taint) = self.taint.as_ref() {
+            taint.unlist_session(identity.as_str(), session_key);
+        }
+    }
+
     /// Explicit taint clear for `reset()` — the deliberate clean-slate
     /// lifecycle path (§10.1 fresh-context boundary).
     pub fn clear_taint_for_identity(&self, identity: &AgentIdentity) {
@@ -1320,6 +1327,20 @@ impl AgentMemoryRuntimeInjector {
                 .drop_orphaned_session_scope(session_key, cause)
                 .await;
         }
+    }
+
+    pub(super) async fn try_drop_retired_scope(
+        &self,
+        session_key: &str,
+        cause: crate::memory::distiller::DistillCause,
+    ) -> Result<(), String> {
+        if let Some(distiller) = self.distiller.as_ref() {
+            distiller
+                .try_drop_orphaned_session_scope(session_key, cause)
+                .await
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
     }
 
     /// §8.5 exit interviews: record a retired/deleted identity in the

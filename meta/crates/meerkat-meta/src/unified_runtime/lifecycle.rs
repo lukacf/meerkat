@@ -370,6 +370,16 @@ impl UnifiedRuntime {
         if let Some(announcements) = self.mob_announcements() {
             announcements.stop();
         }
+        // Close delivery before any teardown can release authority. Take
+        // the bounded set under the admission lock, then wait outside it.
+        let delivery_settlement = {
+            let mut modules = self.module_runtime.lock().await;
+            let claims = self
+                .state_dir_claims
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            modules.begin_delivery_drain(&claims)
+        };
         // The liveness probe is observation only. Abort it before anything
         // can quiesce the mob actor so an intentional shutdown stall cannot
         // page a false ActorLoopStalled.
@@ -619,6 +629,9 @@ impl UnifiedRuntime {
             self.persistent_metadata.settle_detached_writes(),
         )
         .await;
+        // The final module snapshot, taken under the same lock as settlement,
+        // counts any dispatches that outlive the drain window.
+        let _ = tokio::time::timeout_at(drain_deadline, delivery_settlement).await;
         // A runtime that keeps the gating owner's state in its metadata
         // store writes the last state before the modules stop, within what
         // is left of the drain window.
@@ -642,6 +655,12 @@ impl UnifiedRuntime {
 
         // Phase 4: Shutdown modules
         let module_shutdown = self.module_runtime.lock().await.shutdown();
+        if !module_shutdown.delivery_settlement.is_drained() {
+            tracing::warn!(
+                delivery_settlement = ?module_shutdown.delivery_settlement,
+                "delivery tasks retain custody after the shutdown deadline"
+            );
+        }
         // No supervisor is ever retired (see
         // `RETIRED_SUPERVISOR_JOIN_BUDGET`).
         let retired_supervisor_cleanup = RetiredSupervisorCleanupOutcome::NothingPending;
@@ -650,8 +669,8 @@ impl UnifiedRuntime {
         self.teardown_settled.store(true, Ordering::SeqCst);
         // A mob runtime that stood down cleanly released its share of the
         // state directory's claim. This runtime's own share ends with the
-        // shutdown that covered it, so a successor may claim the directory;
-        // otherwise the claim stays until the runtime drops.
+        // shutdown that covered it. Each outstanding delivery keeps its own
+        // share through settlement, even if this runtime is dropped.
         if !self.default_mob().mob_runtime.holds_state_dir_claims() {
             self.state_dir_claims
                 .lock()
@@ -2056,7 +2075,7 @@ comms = true
     }
 
     /// The words a gateway's closing line prints for the phases a shutdown
-    /// did not complete: one fixed word for each of the seven phases that
+    /// did not complete: one fixed word for each of the eight phases that
     /// complete cleanup requires, in the order the shutdown runs them. A
     /// phase short of its boundary, in every variant of its outcome, says
     /// its word and no other; a phase at its boundary, in every variant,
@@ -2071,7 +2090,7 @@ comms = true
         // For each phase, in the order the shutdown runs them: its word, the
         // forms in which it is short of its boundary, and the forms in which
         // it reached it.
-        let phases: [(&str, &[Set], &[Set]); 7] = [
+        let phases: [(&str, &[Set], &[Set]); 8] = [
             (
                 "event_drain",
                 &[|report| report.drain.timed_out = true],
@@ -2116,6 +2135,26 @@ comms = true
                             IdentityAuthorityReleaseOutcome::NotConfigured;
                     },
                 ],
+            ),
+            (
+                "delivery_settlement",
+                &[
+                    |report| {
+                        report.module_shutdown.delivery_settlement =
+                            crate::DeliverySettlement::UnsettledClose;
+                    },
+                    |report| {
+                        report.module_shutdown.delivery_settlement =
+                            crate::DeliverySettlement::Outstanding { count: 1 };
+                    },
+                    |report| {
+                        report.module_shutdown.delivery_settlement =
+                            crate::DeliverySettlement::Unknown;
+                    },
+                ],
+                &[|report| {
+                    report.module_shutdown.delivery_settlement = crate::DeliverySettlement::Drained;
+                }],
             ),
             (
                 "module_shutdown",
@@ -2254,6 +2293,7 @@ comms = true
                 "event_drain",
                 "mob_stop",
                 "identity_authority_release",
+                "delivery_settlement",
                 "module_shutdown",
                 "retired_supervisor_cleanup",
                 "member_mcp_settlement",

@@ -1,7 +1,9 @@
 //! What a message attaches, as the agent's own send tools read it.
 //!
 //! `send_message` and `reply_to_peer` take an optional `attachments`
-//! argument. Each entry names a blob of the sending agent's own blob store.
+//! argument. Required file pins travel in their own mark without metadata,
+//! and are checked on the resolved route immediately before dispatch.
+//! Legacy entries name blobs of the sending agent's own blob store.
 //! The host reads the blob's media type and its size from that store, never
 //! from the call, and the entry travels in the message's delivery marks as a
 //! typed reference ([`PeerAttachment::blob`]): a few bytes whatever the
@@ -20,6 +22,7 @@
 //! sender with no blob store answer in the same words.
 
 use meerkat_core::BlobId;
+use meerkat_core::artifact::FileRevision;
 use meerkat_core::comms::{
     MAX_PEER_ATTACHMENTS, PeerAttachment, PeerAttachmentContent, PeerAttachmentsRefusal, PeerId,
     PeerMessageMarks, check_peer_attachments,
@@ -43,7 +46,7 @@ const LEFT_OUT_KEY: &str = "attachments_left_out";
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(inline)]
-pub(super) struct SendAttachmentInput {
+pub(super) struct BlobInput {
     /// Blob id of the file in your own blob store, for example the
     /// "sha256:..." id of a generated image. Its media type and its size are
     /// read from the store.
@@ -60,9 +63,47 @@ pub(super) struct SendAttachmentInput {
     inline: bool,
 }
 
+/// Required file pins can never be inline or carry user-stated metadata.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+pub(super) struct FileInput {
+    #[schemars(schema_with = "file_schema")]
+    file: FileRevision,
+}
+
+fn file_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    let mut generator = schemars::generate::SchemaSettings::default()
+        .with(|settings| settings.inline_subschemas = true)
+        .into_generator();
+    FileRevision::json_schema(&mut generator)
+}
+
+#[derive(Debug, Clone, JsonSchema)]
+#[serde(untagged)]
+#[schemars(inline)]
+pub(super) enum SendAttachmentInput {
+    Blob(BlobInput),
+    File(FileInput),
+}
+
+impl<'de> Deserialize<'de> for SendAttachmentInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Dispatch by the typed field to keep the blob reader's detailed
+        // diagnostics and reject entries specifying both kinds.
+        let value = Value::deserialize(deserializer)?;
+        if value.get("file").is_some() {
+            serde_json::from_value(value).map(Self::File)
+        } else {
+            serde_json::from_value(value).map(Self::Blob)
+        }
+        .map_err(serde::de::Error::custom)
+    }
+}
+
 /// What the sender's store holds for one entry.
 struct StoredEntry {
-    entry: SendAttachmentInput,
+    entry: BlobInput,
     media_type: String,
     size_bytes: u64,
 }
@@ -142,7 +183,15 @@ pub(super) async fn attach(
     // refuses the call whatever the entry asks and whatever its size.
     let store = router.attachment_blob_store();
     let mut stored = Vec::with_capacity(entries.len());
+    let mut files = Vec::new();
     for (index, entry) in entries.into_iter().enumerate() {
+        let entry = match entry {
+            SendAttachmentInput::File(pin) => {
+                files.push(pin.file);
+                continue;
+            }
+            SendAttachmentInput::Blob(blob) => blob,
+        };
         let payload = match &store {
             Some(store) => store.get(&entry.blob_id).await.ok(),
             None => None,
@@ -216,6 +265,11 @@ pub(super) async fn attach(
                 });
         }
     }
+    let marks = if files.is_empty() {
+        marks
+    } else {
+        marks.with_files(files)
+    };
     if named.is_empty() {
         return Ok(marks);
     }

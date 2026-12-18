@@ -760,7 +760,22 @@ impl FileGrantOwnerStore {
             Some(parent) if !parent.as_os_str().is_empty() => parent,
             _ => Path::new("."),
         };
-        std::fs::File::open(parent)?.sync_all()
+        // On Windows a directory handle needs backup semantics, and the
+        // flush requires write access. A failed flush must still refuse
+        // the OsCrash acknowledgement on any filesystem.
+        #[cfg(windows)]
+        let directory = {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(parent)?
+        };
+        #[cfg(not(windows))]
+        let directory = std::fs::File::open(parent)?;
+        directory.sync_all()
     }
 }
 

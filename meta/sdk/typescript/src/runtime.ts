@@ -18,7 +18,9 @@ import { request as httpsRequest } from "node:https";
 import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 
+import { GatingDecision, GatingMethod } from "./approval-operations.js";
 import type { MetaBuilderConfig } from "./builder.js";
+import { FilesClient } from "./files.js";
 import { RETENTION_KEYS as EVENT_LOG_RETENTION_KEYS } from "./config/event-log.js";
 import {
   CallbackDispatcher,
@@ -391,6 +393,7 @@ import {
   type GatingDecisionResult,
   type GatingWithdrawResult,
   type GatingAuditEntry,
+  type GatingAuditPage,
   type GatingPendingEntry,
   type GatingQuestionAnswer,
   type GatingQuestionSet,
@@ -2645,6 +2648,14 @@ export class MetaRuntime {
       throw rpcErrorFromPayload(response.error as Record<string, unknown>, rid, method);
     }
     return response.result;
+  }
+
+  /** Authenticated file transfers for the launch mob over this gateway's HTTP origin. */
+  files(bearerToken: string): FilesClient {
+    if (MOB_VIEWS.has(this)) {
+      throw new NotConnectedError("File transfers require the launch mob");
+    }
+    return new FilesClient(() => this.rustHttpBaseUrl, bearerToken);
   }
 
   get rustHttpBaseUrl(): string | null {
@@ -6181,7 +6192,7 @@ export class MobHandle {
     options?: Record<string, unknown>,
   ): Promise<GatingEvaluateResult> {
     return parseGatingEvaluateResult(
-      await this._runtime._rpc("meta/gating/evaluate", {
+      await this._runtime._rpc(GatingMethod.Evaluate, {
         action,
         actor_id: actorId,
         ...(options ?? {}),
@@ -6190,7 +6201,7 @@ export class MobHandle {
   }
 
   async gatingPending(): Promise<GatingPendingEntry[]> {
-    const raw = await this._runtime._rpc("meta/gating/pending");
+    const raw = await this._runtime._rpc(GatingMethod.Pending);
     const entries =
       typeof raw === "object" && raw !== null
         ? (((raw as Record<string, unknown>).pending as unknown[]) ?? [])
@@ -6212,7 +6223,7 @@ export class MobHandle {
     options?: Record<string, unknown>,
   ): Promise<GatingDecisionResult> {
     return parseGatingDecisionResult(
-      await this._runtime._rpc("meta/gating/decide", {
+      await this._runtime._rpc(GatingMethod.Decide, {
         pending_id: pendingId,
         decision,
         approver_id: approverId,
@@ -6228,17 +6239,17 @@ export class MobHandle {
    * followed along its escalations to the live successor, which is
    * withdrawn; the result's `pendingId` names the id actually withdrawn. A
    * request already decided, timed out or withdrawn (or whose escalation
-   * chain ended so) answers an unknown id. The chain is read from the gating
-   * audit, which keeps only the last 512 records: if the escalation record
-   * has aged out, withdrawing the original id answers an unknown id although
-   * the successor is still pending, so withdraw the successor by its own id.
+   * chain ended so) answers an unknown id. The owner retains every ID while
+   * a chain stays open. For a legacy snapshot with missing escalation
+   * records, use the current pending ID. Refresh pending requests before
+   * retrying a withdrawal with an unconfirmed commit.
    */
   async gatingWithdraw(
     pendingId: string,
     reason?: string,
   ): Promise<GatingWithdrawResult> {
     return parseGatingWithdrawResult(
-      await this._runtime._rpc("meta/gating/withdraw", {
+      await this._runtime._rpc(GatingMethod.Withdraw, {
         pending_id: pendingId,
         ...(reason === undefined ? {} : { reason }),
       }),
@@ -6246,12 +6257,21 @@ export class MobHandle {
   }
 
   async gatingAudit(limit = 100): Promise<GatingAuditEntry[]> {
-    const raw = await this._runtime._rpc("meta/gating/audit", { limit });
-    const entries =
-      typeof raw === "object" && raw !== null
-        ? (((raw as Record<string, unknown>).entries as unknown[]) ?? [])
-        : [];
-    return (entries as unknown[]).map(parseGatingAuditEntry);
+    return (await this.gatingAuditPage(limit)).entries;
+  }
+
+  /** Resume with nextCursor. A gap means the cursor fell outside the retained log. */
+  async gatingAuditPage(limit = 100, afterAuditId?: string): Promise<GatingAuditPage> {
+    const params: Record<string, unknown> = { limit };
+    if (afterAuditId !== undefined) params.after_audit_id = afterAuditId;
+    const raw = await this._runtime._rpc(GatingMethod.Audit, params);
+    const page = (raw ?? {}) as Record<string, unknown>;
+    return {
+      entries: Array.isArray(page.entries) ? page.entries.map(parseGatingAuditEntry) : [],
+      nextCursor: typeof page.next_cursor === "string" ? page.next_cursor : null,
+      gap: page.gap !== false,
+      retention: typeof page.retention === "string" ? page.retention : "unknown",
+    };
   }
 
   /**
@@ -6262,7 +6282,7 @@ export class MobHandle {
    * deadline.
    */
   async gatingQuestions(): Promise<GatingQuestionSet[]> {
-    const raw = await this._runtime._rpc("meta/gating/questions");
+    const raw = await this._runtime._rpc(GatingMethod.Questions);
     const entries =
       typeof raw === "object" && raw !== null
         ? (((raw as Record<string, unknown>).question_sets as unknown[]) ?? [])
@@ -6294,9 +6314,9 @@ export class MobHandle {
       throw new Error("gatingAnswer needs at least one answer");
     }
     return parseGatingQuestionSetResult(
-      await this._runtime._rpc("meta/gating/decide", {
+      await this._runtime._rpc(GatingMethod.Decide, {
         pending_id: pendingId,
-        decision: "approve",
+        decision: GatingDecision.Approve,
         approver_id: options.approverId,
         presented_digest: options.presentedDigest,
         answers: options.answers.map(gatingQuestionAnswerToWire),
@@ -6314,9 +6334,9 @@ export class MobHandle {
     options: { approverId: string; presentedDigest: string },
   ): Promise<GatingQuestionSetResult> {
     return parseGatingQuestionSetResult(
-      await this._runtime._rpc("meta/gating/decide", {
+      await this._runtime._rpc(GatingMethod.Decide, {
         pending_id: pendingId,
-        decision: "reject",
+        decision: GatingDecision.Reject,
         approver_id: options.approverId,
         presented_digest: options.presentedDigest,
       }),
@@ -6331,7 +6351,7 @@ export class MobHandle {
    * its deadline. A gateway older than alerts answers method not found.
    */
   async gatingAlerts(): Promise<GatingAlert[]> {
-    const raw = await this._runtime._rpc("meta/gating/alerts");
+    const raw = await this._runtime._rpc(GatingMethod.Alerts);
     const entries =
       typeof raw === "object" && raw !== null
         ? (((raw as Record<string, unknown>).alerts as unknown[]) ?? [])
@@ -6353,9 +6373,9 @@ export class MobHandle {
     options: { approverId: string; presentedDigest: string },
   ): Promise<GatingAlertResult> {
     return parseGatingAlertResult(
-      await this._runtime._rpc("meta/gating/decide", {
+      await this._runtime._rpc(GatingMethod.Decide, {
         pending_id: pendingId,
-        decision: "approve",
+        decision: GatingDecision.Approve,
         approver_id: options.approverId,
         presented_digest: options.presentedDigest,
       }),

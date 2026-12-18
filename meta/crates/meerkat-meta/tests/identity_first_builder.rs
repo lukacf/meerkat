@@ -5400,9 +5400,7 @@ async fn strict_incremental_persistence_refuses_a_whole_blob_provider_session_st
 /// server.
 const SLOT8_MODEL: &str = "slot8-fixture-model";
 
-/// The catalog model the mirror harness's image identity runs on. Meta's image
-/// gate refuses every self-hosted model, so the image-bearing session needs a
-/// catalog model that takes images.
+/// The mirror harness's image identity uses a catalog model with vision.
 const SLOT8_IMAGE_MODEL: &str = "gpt-5.5";
 
 fn slot8_definition_toml(mob_id: &str) -> String {
@@ -5527,10 +5525,9 @@ fn mirror_row_session(row: &serde_json::Map<String, serde_json::Value>) -> meerk
 /// its committed session and the blobs that session references, in the rows
 /// the continuity export's JSON Lines provider and restore_blobs.py read.
 /// alice runs on the self-hosted model with two plain turns; bob runs on a
-/// catalog model with an image turn, since Meta's image gate refuses every
-/// self-hosted model. Shutdown writes the last copy without a stop() from the
-/// host. With SLOT8_MIRROR_OUT set, the files and the source facts a restore
-/// check needs are copied there.
+/// catalog model with an image as its first turn. Shutdown writes the last
+/// copy without a stop() from the host. With SLOT8_MIRROR_OUT set, the files
+/// and the source facts a restore check needs are copied there.
 #[tokio::test]
 async fn the_continuity_mirror_copies_each_identity_current_session() {
     use meerkat_meta::unified_runtime::continuity_mirror::JsonlFileMirrorSink;
@@ -5575,6 +5572,11 @@ async fn the_continuity_mirror_copies_each_identity_current_session() {
             .await
             .expect("alice's plain turn");
     }
+    let member = meerkat_meta::member_comms_id::mob_member_id(bob.as_str());
+    assert!(
+        runtime.mob_handle().member_unmaterialized(&member),
+        "the first image delivery must wake a dormant recipient"
+    );
     identity_runtime
         .send(
             &bob,
@@ -6365,8 +6367,7 @@ async fn a_continuity_mirror_blob_the_sink_refuses_holds_back_only_its_session()
         refusing: AtomicBool::new(true),
         refused: AtomicUsize::new(0),
     });
-    // A catalog model that takes images: Meta's image gate refuses every
-    // self-hosted model, so the restore harness's profile cannot carry one.
+    // Both identities use a catalog model with vision.
     let runtime = Box::pin(
         UnifiedRuntimeBuilder::default()
             .definition(

@@ -59,7 +59,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::decide_field::{self, DecideField, DecideFieldInvalid, DecideFieldReason};
-use super::{AskUserSlot, MemberKeyedNotices, QuestionSetEvent, asker_requester, is_decision_id};
+use super::{AskUserSlot, MemberKeyedNotices, QuestionSetEvent, asker_requester};
 use crate::durable_decisions::RuntimeDecisions;
 
 /// The `kind` of an acknowledged alert in a `meta/gating/decide` result.
@@ -289,7 +289,7 @@ impl HeldAlert {
     /// The alert `row` holds. The match on the decision's kind is closed:
     /// only `alert_user.alert` is one, and a body of that kind this version
     /// cannot read is none either.
-    fn of(row: StoredDecision) -> Result<Self, AlertRefusal> {
+    pub(super) fn of(row: StoredDecision) -> Result<Self, AlertRefusal> {
         match row.descriptor.kind.as_str() {
             ALERT_USER_ALERT_KIND => {}
             _ => return Err(AlertRefusal::NotAnAlert),
@@ -439,19 +439,6 @@ pub(super) fn alert_askers(
         .into_iter()
         .map(|alert| alert.body.asker)
         .collect())
-}
-
-/// The alert the pending id `pending_id` names in `decisions`, open or
-/// ended; `None` for an id that names none (not a decision id, no such
-/// decision, a decision of another kind, a body this version cannot read),
-/// which a decide route then answers as any unknown pending id.
-pub(crate) fn held_alert(decisions: &RuntimeDecisions, pending_id: &str) -> Option<HeldAlert> {
-    if !is_decision_id(pending_id) || !decisions.is_available() {
-        return None;
-    }
-    let decision_id = DecisionId::new(pending_id.to_owned()).ok()?;
-    let row = decisions.owner().get(&decision_id).ok()?;
-    HeldAlert::of(row).ok()
 }
 
 /// The digest a `meta/gating/decide` request that acknowledges an alert

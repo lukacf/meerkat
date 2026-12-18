@@ -1490,6 +1490,12 @@ async fn a_failed_conflict_lookups_error_text_in_the_gating_audit_is_for_an_admi
     gate_with_origin(&scratch, "router").await;
     let mut stored = serde_json::to_value(scratch.gating_state_snapshot().await)
         .expect("the gating state serializes");
+    // This synthetic pre-ledger document only records a failed lookup.
+    stored["version"] = json!(2);
+    stored
+        .as_object_mut()
+        .expect("a document")
+        .remove("protocol");
     stored["pending"] = json!([]);
     let mut entry = stored["audit"][0].clone();
     entry["event_type"] = json!("memory_conflict_lookup_failed");

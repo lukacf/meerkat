@@ -17,7 +17,6 @@
 )]
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 use meerkat_meta::runtime::{
@@ -35,30 +34,12 @@ const BOUNDARY_ENV_KEY: &str = "META_MODULE_BOUNDARY";
 const BOUNDARY_ENV_VALUE_MCP: &str = "mcp";
 
 fn fixture_binary_path() -> PathBuf {
-    if let Ok(path) = std::env::var("CARGO_BIN_EXE_mcp_fixture") {
-        return PathBuf::from(path);
-    }
-
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir
-        .parent()
-        .and_then(|path| path.parent())
-        .expect("workspace root");
-    let binary_path = workspace_root
-        .join("target")
-        .join("debug")
-        .join("mcp_fixture");
-    if binary_path.exists() {
-        return binary_path;
-    }
-
-    let status = Command::new("cargo")
-        .args(["build", "-p", "meerkat-meta", "--bin", "mcp_fixture"])
-        .current_dir(workspace_root)
-        .status()
-        .expect("build mcp_fixture");
-    assert!(status.success(), "building mcp_fixture must succeed");
-    binary_path
+    // An archived nextest run can relocate the binary. Otherwise Cargo
+    // already built the fixture as part of this integration target.
+    std::env::var_os("CARGO_BIN_EXE_mcp_fixture").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_mcp_fixture")),
+        PathBuf::from,
+    )
 }
 
 fn fixture_module(id: &str, fixture_binary: &Path) -> ModuleConfig {

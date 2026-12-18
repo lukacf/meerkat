@@ -24,11 +24,12 @@
 //!   states it; and the window of `unsettled_send_frames`, which is the
 //!   default mob's own frames (another mob's frames are never counted in
 //!   it and never move the default mob's send out of it); and the six
-//!   operations on a send that name its mob (`update_frame_status_of_mob`,
+//!   operations that name a mob (`update_frame_status_of_mob`,
 //!   `transition_send_frame_of_mob`, `take_send_frame_hold_of_mob`,
 //!   `frame_by_dedupe_key_of_mob`, `send_frame_by_interaction_of_mob`,
-//!   `unsettled_send_frames_of_mob`), each reaching the send of the mob it
-//!   names and no other. A store that keeps the trait's default
+//!   `unsettled_send_frames_of_mob`), each reaching only that mob's frames.
+//!   A raw status update changes ordinary frames only. Sends settle through
+//!   conditional transitions. A store that keeps the trait's default
 //!   `remove_frames_of_mob` fails it, as such a host refuses every create
 //!   of a second mob over that store; so does a store that reads one mob's
 //!   frames and keeps the defaults of the six, which refuse another mob.

@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import {
+  GatingDecision,
   Meta,
   MetaRuntime,
   MobHandle,
@@ -2313,7 +2314,9 @@ describe("MobHandle.sendDelivery()", () => {
   it("sends meta/delivery/send with options", async () => {
     const { handle, calls, setResponse } = createMockRuntime();
     setResponse(() => ({
-      delivered: true,
+      status: "sent",
+      receipt_contract: "adapter_receipt_v1",
+      attempts: [{ attempt: 1, status: "sent", backoff_ms: 0 }],
       delivery_id: "dlv-1",
     }));
 
@@ -2323,7 +2326,7 @@ describe("MobHandle.sendDelivery()", () => {
     });
     assert.equal(calls[0].method, "meta/delivery/send");
     assert.deepEqual(calls[0].params, { recipient: "alice", payload: "hi" });
-    assert.equal(result.delivered, true);
+    assert.equal(result.status, "sent");
     assert.equal(result.deliveryId, "dlv-1");
   });
 });
@@ -3333,6 +3336,21 @@ describe("MobHandle.gatingWithdraw()", () => {
 });
 
 describe("MobHandle.gatingDecide()", () => {
+  it("exports the decision vocabulary and sends its wire value", async () => {
+    assert.deepEqual(GatingDecision, {
+      Approve: "approve",
+      Reject: "reject",
+      Escalate: "escalate",
+    });
+    const { handle, calls, setResponse } = createMockRuntime();
+    setResponse(() => ({ pending_id: "p-2", action_id: "a-2", decision: "reject" }));
+    await handle.gatingDecide("p-2", GatingDecision.Reject, "admin-1");
+    assert.deepEqual(calls, [{
+      method: "meta/gating/decide",
+      params: { pending_id: "p-2", decision: "reject", approver_id: "admin-1" },
+    }]);
+  });
+
   for (const [decision, outcome, nextPendingId] of [
     ["approve", "allowed", null],
     ["reject", "safe_draft", null],

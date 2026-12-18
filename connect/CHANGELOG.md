@@ -33,6 +33,15 @@ guides give the conditional wording for Connect 0.9.14.
 
 ## [Unreleased]
 
+### Added
+
+- Channel adapters can record an outcome for each attachment and explain
+  a rejection in the original conversation even when no agent runs.
+- The Python toolkit can bind an authenticated upload or an authorized
+  provider reference to the original conversation, hand off a specific
+  revision and return a file privately. If a send may have succeeded,
+  the host can reconcile its receipt before risking a duplicate.
+
 ### Changed
 
 - A Connect session that names no model takes the default of the OpenAI

@@ -229,7 +229,7 @@ function stripItems(deliveries: readonly DeliveryView[], recipientName: string):
       id: delivery.id,
       // Slot 15 is the newest delivery, slot 14 the one before it, and so on.
       t: STRIP_DELIVERIES - 1 - index,
-      shape: delivery.outcome === "failed" ? "diamond" : delivery.outcome === "delivered" ? "dot" : "hollow",
+      shape: delivery.outcome === "failed" ? "diamond" : delivery.outcome === "accepted" ? "dot" : "hollow",
       tone: delivery.tone === "live" ? undefined : delivery.tone,
       live: delivery.tone === "live",
       label,
@@ -259,12 +259,15 @@ function DeliveryStrip({
     return <span className="routing-flow__dots routing-flow__dots--empty" data-testid={testId}>No deliveries yet</span>;
   }
   const shown = Math.min(deliveries.length, STRIP_DELIVERIES);
-  const delivered = deliveries.slice(0, shown).filter((delivery) => delivery.outcome === "delivered").length;
-  const failed = deliveries.slice(0, shown).filter((delivery) => delivery.outcome === "failed").length;
+  const recent = deliveries.slice(0, shown);
+  const unconfirmed = recent.filter((delivery) => delivery.outcome === "unconfirmed").length;
+  const accepted = recent.filter((delivery) => delivery.outcome === "accepted").length;
+  const failed = recent.filter((delivery) => delivery.outcome === "failed").length;
   const label = joinMeta(
     `The ${plural(shown, "newest delivery", "newest deliveries")} to ${recipientName}, oldest first`,
-    delivered ? `${delivered} delivered` : null,
+    accepted ? `${accepted} accepted` : null,
     failed ? `${failed} failed` : null,
+    unconfirmed ? `${unconfirmed} unconfirmed` : null,
     matched ? "matched by recipient" : null,
   );
   return (
@@ -518,7 +521,7 @@ function RouteDrawer({
     setDeliveryPage(page);
   };
   const policy = [
-    { key: "retries", label: "Retries", value: retriesWords(route.retry_max) },
+    { key: "retries", label: "Retry limit", value: retriesWords(route.retry_max) },
     { key: "backoff", label: "Backoff", value: formatBackoff(route.backoff_ms) },
     { key: "rate", label: "Rate limit", value: route.rate_limit_per_minute ? `${route.rate_limit_per_minute} per minute` : "" },
   ].filter((item) => item.value);
@@ -796,6 +799,7 @@ export function RoutingPanel({
       },
       { key: "deliveries", text: plural(model.totals.deliveries, "recent delivery", "recent deliveries") },
     ];
+    if (model.totals.unconfirmed > 0) summary.push({ key: "unconfirmed", text: `${model.totals.unconfirmed} unconfirmed`, tone: "warn", testId: "routing-summary-unconfirmed" });
     if (model.totals.failed > 0) summary.push({ key: "failed", text: `${model.totals.failed} failed`, tone: "crit", testId: "routing-summary-failed" });
   }
 

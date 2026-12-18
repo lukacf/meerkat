@@ -23,10 +23,11 @@ use super::sources::{
 };
 use super::types::{
     AnnounceOutcome, AnnounceRequest, Announcement, AnnouncementStoreError, Batch, BatchEvent,
-    BatchId, BatchItem, BatchPosition, BatchQuery, BatchStateTag, ChildMemberLimits, ExpiryReport,
-    Member, MemberBacklog, MemberRouteRecord, MobId, MobLineage, OperationId, PruneReport,
-    PutSubscription, Result, SealingPolicy, SourceId, SourceKey, Subscription, SubscriptionChange,
-    SubscriptionChangeOutcome, SubscriptionEnd, SubscriptionId, SubscriptionState, Topic,
+    BatchId, BatchItem, BatchPosition, BatchQuery, BatchVersion, ChildMemberLimits, CommittedBatch,
+    ExpiryReport, Member, MemberBacklog, MemberRouteRecord, MobId, MobLineage, OperationId,
+    PruneReport, PutSubscription, Result, SealingPolicy, SourceId, SourceKey, Subscription,
+    SubscriptionChange, SubscriptionChangeOutcome, SubscriptionEnd, SubscriptionId,
+    SubscriptionState, Topic,
 };
 
 /// Durable mob announcements, member subscriptions and delivery batches.
@@ -42,7 +43,7 @@ use super::types::{
 /// - `announce` refuses an announcement whose rendering, JSON-encoded,
 ///   exceeds [`super::types::MAX_ITEM_WIRE_BYTES`], so any one announcement
 ///   fits a batch for a member on a peer gateway.
-/// - `transition_batch` applies [`super::types::BatchState::apply`] against
+/// - `advance_batch` commits the generated plan against
 ///   the state the caller observed, and settles or moves the batch's owed
 ///   announcements in the same transaction.
 ///
@@ -283,7 +284,7 @@ pub trait AnnouncementStore: Send + Sync {
     async fn check_before_submission(
         &self,
         id: &BatchId,
-        expected: BatchStateTag,
+        expected: BatchVersion,
         facts: Option<MemberFacts>,
         may_cancel: bool,
         now_ms: u64,
@@ -347,13 +348,18 @@ pub trait AnnouncementStore: Send + Sync {
     /// The position of the last unsettled batch in that order, if any.
     async fn newest_unsettled_batch(&self) -> Result<Option<BatchPosition>>;
 
-    async fn transition_batch(
+    /// Commit the single generated outcome at the observed version.
+    /// Check [`Batch::check_version`], call [`super::BatchState::decide`],
+    /// apply its item, gap, late read and handling actions, advance the
+    /// revision and save the next state in the same transaction.
+    /// A submission is authorized only by the returned commit receipt.
+    async fn advance_batch(
         &self,
         id: &BatchId,
-        expected: BatchStateTag,
+        expected: BatchVersion,
         event: BatchEvent,
         now_ms: u64,
-    ) -> Result<Batch>;
+    ) -> Result<CommittedBatch>;
 
     /// Batches that settled without their delivery being confirmed and
     /// whose next late read is due at `now_ms`, the longest due first. A
@@ -366,10 +372,12 @@ pub trait AnnouncementStore: Send + Sync {
     /// confirmed: the outcome it found, if any, is kept on the batch, which
     /// is otherwise left as it is (its state, and when it settled), and the
     /// next read is due at `next_read_at_ms`, or never when `None`. Any
-    /// other batch is refused.
+    /// other batch is refused. Apply [`Batch::note_late_read`] and store
+    /// the new version and timer atomically, even for a timer-only change.
     async fn record_late_read(
         &self,
         id: &BatchId,
+        expected: BatchVersion,
         late: Option<super::types::LateOutcome>,
         next_read_at_ms: Option<u64>,
     ) -> Result<Batch>;

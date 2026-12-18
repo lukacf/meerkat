@@ -83,6 +83,12 @@ impl GatingParamsError {
             GatingParamsError::Decision(GatingDecideError::UnknownPendingId(pending_id)) => {
                 format!("pending_id '{pending_id}' was not found")
             }
+            GatingParamsError::Decision(
+                error @ (GatingDecideError::EscalationLimit | GatingDecideError::StateNotStored),
+            ) => error.to_string(),
+            GatingParamsError::Withdrawal(GatingWithdrawError::StateNotStored) => {
+                "withdrawal not committed".to_owned()
+            }
             GatingParamsError::Decision(GatingDecideError::SelfApprovalForbidden) => {
                 "approver_id cannot self-approve the action actor".to_string()
             }
@@ -144,6 +150,9 @@ pub(crate) const APPROVER_MISMATCH_KIND: &str = "approver_mismatch";
 /// refusal apart reads the kind, not the sentence.
 pub(super) fn gating_decide_rpc_error(err: GatingParamsError) -> JsonRpcError {
     match err {
+        GatingParamsError::Decision(GatingDecideError::StateNotStored) => {
+            gating_commit_unconfirmed_error()
+        }
         GatingParamsError::Decision(GatingDecideError::IdsUnavailable(reason)) => {
             gating_ids_unavailable_rpc_error(reason)
         }
@@ -262,6 +271,9 @@ pub(super) fn parse_gating_evaluate_params(
 /// JSON-RPC error for a failed `gating/withdraw`, mapped like `gating/decide`.
 pub(super) fn gating_withdraw_rpc_error(err: GatingParamsError) -> JsonRpcError {
     match err {
+        GatingParamsError::Withdrawal(GatingWithdrawError::StateNotStored) => {
+            gating_commit_unconfirmed_error()
+        }
         GatingParamsError::Withdrawal(GatingWithdrawError::IdsUnavailable(reason)) => {
             gating_ids_unavailable_rpc_error(reason)
         }
@@ -450,28 +462,25 @@ fn parse_gating_decision(raw: &str) -> Result<GatingDecision, GatingParamsError>
     if normalized.is_empty() {
         return Err(GatingParamsError::DecisionRequired);
     }
-    GATING_DECISIONS
-        .iter()
-        .find(|(name, _)| *name == normalized)
-        .map(|(_, decision)| decision.clone())
+    crate::approval_operations::parse_decision(&normalized)
         .ok_or_else(|| GatingParamsError::UnknownDecision(raw.to_string()))
 }
 
-/// Every decision `gating/decide` accepts, by its wire name: the one list
-/// the parser reads and both decision errors name.
-const GATING_DECISIONS: [(&str, GatingDecision); 3] = [
-    ("approve", GatingDecision::Approve),
-    ("reject", GatingDecision::Reject),
-    ("escalate", GatingDecision::Escalate),
-];
-
 /// The accepted decisions as the errors list them.
 fn gating_decision_names() -> String {
-    GATING_DECISIONS
+    crate::approval_operations::DECISIONS
         .iter()
         .map(|(name, _)| *name)
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+pub(crate) fn gating_commit_unconfirmed_error() -> JsonRpcError {
+    JsonRpcError {
+        code: -32603,
+        message: "Approval state could not be confirmed. Refresh before retrying.".to_owned(),
+        data: Some(serde_json::json!({"kind":"gating_commit_unconfirmed"})),
+    }
 }
 
 #[cfg(test)]

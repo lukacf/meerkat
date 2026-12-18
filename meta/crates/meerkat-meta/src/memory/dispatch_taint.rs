@@ -310,6 +310,34 @@ pub(crate) fn attach_member_taint_decorator(
     }));
 }
 
+/// A projection refresh can replace the last message without shrinking
+/// the request. Check that boundary in O(1) before reusing an append cursor.
+fn cursor_stamp(
+    message: &Message,
+) -> (
+    std::mem::Discriminant<Message>,
+    meerkat_core::types::MessageTimestamp,
+) {
+    let time = match message {
+        Message::System(item) => item.created_at,
+        Message::SystemNotice(item) => item.created_at,
+        Message::User(item) => item.created_at,
+        Message::BlockAssistant(item) => item.created_at,
+        Message::ToolResults { created_at, .. } => *created_at,
+    };
+    (std::mem::discriminant(message), time)
+}
+
+#[derive(Default)]
+struct ScanCursor {
+    scope: Option<crate::memory::taint::ObservationScope>,
+    end: usize,
+    last: Option<(
+        std::mem::Discriminant<Message>,
+        meerkat_core::types::MessageTimestamp,
+    )>,
+}
+
 /// Observe-and-mark wrapper over the member's final agent-facing LLM client.
 /// Never denies, never mutates: every method delegates verbatim; the only
 /// side effect is marking the in-memory taint tracker. "Every method"
@@ -328,7 +356,7 @@ pub struct TaintObservingLlmClient {
     /// Messages already classified. The transcript is append-only within a
     /// session; a shrink (compaction rebuild) resets the cursor and rescans
     /// - marking is idempotent, so a rescan only costs time.
-    scanned: Mutex<usize>,
+    scanned: Mutex<ScanCursor>,
 }
 
 impl TaintObservingLlmClient {
@@ -338,7 +366,7 @@ impl TaintObservingLlmClient {
             identity,
             mob_id: None,
             slot,
-            scanned: Mutex::new(0),
+            scanned: Mutex::default(),
         }
     }
 
@@ -356,7 +384,7 @@ impl TaintObservingLlmClient {
 
     /// Classify every tool result newly appended since the last call. Tool
     /// results carry only `tool_use_id`; the paired assistant `ToolUse`
-    /// block (same appended window - results never precede their call)
+    /// block (the appended window includes the previous assistant tail)
     /// supplies the name, and the request's tool catalog supplies the typed
     /// provenance for the dispatch-time MCP attribution.
     fn mark_request_ingestions(
@@ -369,14 +397,29 @@ impl TaintObservingLlmClient {
             .scanned
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let start = if *scanned > messages.len() {
-            0
+        let start = if tracker.continue_scan(&self.identity, &mut scanned.scope)
+            && scanned.end > 0
+            && messages.get(scanned.end - 1).map(cursor_stamp) == scanned.last
+        {
+            // Include the previous tail for refreshed notices and for
+            // calls whose results were appended in the next window.
+            if matches!(
+                &messages[scanned.end - 1],
+                Message::SystemNotice(_) | Message::BlockAssistant(_)
+            ) {
+                scanned.end - 1
+            } else {
+                scanned.end
+            }
         } else {
-            *scanned
+            0
         };
         let mut names: HashMap<&str, &str> = HashMap::new();
         for message in &messages[start..] {
             match message {
+                Message::SystemNotice(notice) => {
+                    tracker.observe_dispatched_notice(&self.identity, notice);
+                }
                 Message::BlockAssistant(assistant) => {
                     for block in &assistant.blocks {
                         match block {
@@ -413,7 +456,8 @@ impl TaintObservingLlmClient {
                 _ => {}
             }
         }
-        *scanned = messages.len();
+        scanned.end = messages.len();
+        scanned.last = messages.last().map(cursor_stamp);
     }
 
     /// Classify the provider-executed server-tool content of one response
@@ -808,6 +852,127 @@ mod tests {
             .stream_response(messages, tools, 128, None, None)
             .await
             .expect("scripted call succeeds");
+    }
+
+    #[tokio::test]
+    async fn model_request_classifies_incoming_committed_peer_blocks_without_an_observer() {
+        use meerkat_core::comms::{PeerId, SenderContentTaint};
+        use meerkat_core::types::{
+            CommsNoticeKind, SystemNoticeBlock, SystemNoticeDirection, SystemNoticeKind,
+            SystemNoticeMessage, SystemNoticePeer, message_timestamp_now,
+        };
+        let tracker = SessionTaintTracker::new(ContentTrustConfig::default());
+        let slot = DispatchTaintSlot::default();
+        slot.fill(tracker.clone());
+        let client = TaintObservingLlmClient::new(
+            Arc::new(ScriptedInner { blocks: vec![] }),
+            "reader".to_string(),
+            slot,
+        );
+        tracker.note_current_session("reader", "active");
+        let notice = |direction, sender_taint| {
+            Message::SystemNotice(SystemNoticeMessage {
+                kind: SystemNoticeKind::Comms,
+                runtime_origin: None,
+                body: None,
+                created_at: message_timestamp_now(),
+                blocks: vec![SystemNoticeBlock::Comms {
+                    kind: CommsNoticeKind::Request,
+                    direction,
+                    peer: Some(SystemNoticePeer {
+                        id: PeerId::new(),
+                        display_name: None,
+                    }),
+                    sender_taint,
+                    request_id: None,
+                    intent: None,
+                    status: None,
+                    summary: None,
+                    payload: None,
+                    content: vec![],
+                    delivery_id: None,
+                    in_reply_to: None,
+                }],
+            })
+        };
+        drive(
+            &client,
+            &[notice(
+                SystemNoticeDirection::Outgoing,
+                Some(SenderContentTaint::Tainted),
+            )],
+            &[],
+        )
+        .await;
+        drive(
+            &client,
+            &[notice(
+                SystemNoticeDirection::Incoming,
+                Some(SenderContentTaint::Clean),
+            )],
+            &[],
+        )
+        .await;
+        assert!(tracker.identity_taint("reader").is_none());
+        drive(
+            &client,
+            &[notice(SystemNoticeDirection::Incoming, None)],
+            &[],
+        )
+        .await;
+        assert!(
+            tracker
+                .session_taint("active")
+                .expect("undeclared peer")
+                .source
+                .contains("without a trust declaration")
+        );
+    }
+
+    #[tokio::test]
+    async fn copied_history_is_classified_when_receiver_or_tracker_changes() {
+        let slot = DispatchTaintSlot::default();
+        let client = TaintObservingLlmClient::new(
+            Arc::new(ScriptedInner { blocks: vec![] }),
+            "reader".to_owned(),
+            slot.clone(),
+        );
+        // The untrusted pair is in the interior, before the shared tail.
+        let messages = vec![
+            assistant(vec![tool_use("a", "web_search")]),
+            tool_results("a", "one"),
+            assistant(vec![tool_use("b", "shell")]),
+            tool_results("b", "two"),
+        ];
+        for _ in 0..2 {
+            let tracker = SessionTaintTracker::new(ContentTrustConfig::default());
+            slot.fill(tracker.clone());
+            for session in ["one", "two", "one"] {
+                tracker.note_current_session("reader", session);
+                drive(&client, &messages, &[]).await;
+                assert!(tracker.session_taint(session).is_some());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn tool_results_can_follow_the_previous_assistant_tail() {
+        let tracker = SessionTaintTracker::new(ContentTrustConfig::default());
+        let slot = DispatchTaintSlot::default();
+        slot.fill(tracker.clone());
+        let client = TaintObservingLlmClient::new(
+            Arc::new(ScriptedInner { blocks: vec![] }),
+            "reader".to_owned(),
+            slot,
+        );
+        let messages = vec![
+            assistant(vec![tool_use("a", "web_search")]),
+            tool_results("a", "one"),
+        ];
+        drive(&client, &messages[..1], &[]).await;
+        assert!(tracker.identity_taint("reader").is_none());
+        drive(&client, &messages, &[]).await;
+        assert!(tracker.identity_taint("reader").is_some());
     }
 
     // The decorator marks an unqualified MCP tool via typed provenance from

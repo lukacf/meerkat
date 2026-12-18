@@ -4,7 +4,7 @@ description: "Design an agent team in a guided conversation, then build, try and
 icon: "hammer"
 ---
 
-*Mirrored from Meerkat Meta main at [2c6b17a0bcc6](https://github.com/lukacf/meerkat/commit/2c6b17a0bcc6982473a2af3d28cd85641d6e5ee1) on 2026-12-16; Meta version 0.9.25 at that commit.*
+*Mirrored from Meerkat Meta main at [a54a68bfc9d9](https://github.com/lukacf/meerkat/commit/a54a68bfc9d926d7b9c38f4c253898fbdd9d28f1) on 2026-12-17; Meta version 0.9.26 at that commit.*
 
 Meta Forge is the setup and application authoring tool in Meerkat Meta. You
 describe a useful job, answer one focused question at a time, and inspect the
@@ -83,10 +83,11 @@ Each stage is a separate outcome:
 
 ## Current scope
 
-- Each release package names the one destination it supports. Forge 0.3.0
-  supports Linux x86_64 with exactly glibc 2.39, and Apple Silicon macOS 13.5
-  or newer. Other platforms and cloud deployment are not qualified by these
-  packages.
+- [Download the package for your computer](/meta/forge/quickstart): Meta installer
+  0.3.1 for Linux x86_64 with exactly glibc 2.39, or the earlier standalone
+  Forge 0.3.0 for Apple Silicon macOS 13.5 or newer. These ZIPs do not
+  qualify other platforms or cloud deployment.
+
 - Generated applications support static durable identities, native flows and
   the Console, scoped tools, local notes and an optional knowledge service.
 - Authenticated end-user applications, inbound messaging adapters, automatic

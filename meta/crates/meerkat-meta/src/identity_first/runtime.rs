@@ -709,6 +709,9 @@ fn admission_phase_error(
 ) -> IdentityRuntimeError {
     let identity = identity.clone();
     match err {
+        BridgeAdmissionError::ImageCapabilityUnavailable => {
+            IdentityRuntimeError::ImageCapabilityUnavailable
+        }
         BridgeAdmissionError::HostHumanInput(error) => IdentityRuntimeError::HostHumanInput(error),
         BridgeAdmissionError::GovernedInput(error) => IdentityRuntimeError::GovernedInput(error),
         BridgeAdmissionError::CompletionUnsupported(reason) => {
@@ -863,6 +866,7 @@ fn release_error(
 fn ingress_phase_error(identity: &AgentIdentity, err: BridgeError) -> IdentityRuntimeError {
     let identity = identity.clone();
     match err {
+        BridgeError::ImageCapabilityUnavailable => IdentityRuntimeError::ImageCapabilityUnavailable,
         BridgeError::HostHumanInput(error) => IdentityRuntimeError::HostHumanInput(error),
         BridgeError::ActorAdmissionTimeout {
             operation,
@@ -1132,6 +1136,8 @@ impl WakeHold {
 /// Errors from identity-first runtime operations.
 #[derive(Debug)]
 pub enum IdentityRuntimeError {
+    /// Image preflight could not read a stable active model. No submission.
+    ImageCapabilityUnavailable,
     HostHumanInput(super::bridge::HostHumanInputError),
     /// A governed delivery failed. A definite pre-admission refusal means
     /// the input was not admitted; [`GovernedInputError::AdmissionUnresolved`]
@@ -1535,6 +1541,11 @@ pub enum IdentityRuntimeError {
 impl std::fmt::Display for IdentityRuntimeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ImageCapabilityUnavailable => write!(
+                f,
+                "{}",
+                crate::mob_handle_runtime::MobRuntimeError::ImageCapabilityUnavailable
+            ),
             Self::HostHumanInput(error) => write!(f, "{error}"),
             Self::GovernedInput(error) => write!(f, "{error}"),
             Self::ToolArtifactRefused(refusal) => write!(f, "{refusal}"),
@@ -2267,7 +2278,8 @@ impl IdentityRuntimeError {
     pub(crate) fn clears_on_its_own(&self) -> bool {
         matches!(
             self,
-            Self::IdentityHistoryUnavailable { .. }
+            Self::ImageCapabilityUnavailable
+                | Self::IdentityHistoryUnavailable { .. }
                 | Self::MemberHistoryUnavailable { .. }
                 | Self::IdentityWakeRetryable { .. }
                 | Self::IdentitySessionAbsent { .. }
@@ -2285,6 +2297,9 @@ impl IdentityRuntimeError {
     /// Omitted execution/retry flags are not a nonexecution verdict.
     pub fn structured_data(&self) -> Option<serde_json::Value> {
         match self {
+            Self::ImageCapabilityUnavailable => {
+                Some(crate::mob_handle_runtime::image_capability_unavailable_data())
+            }
             Self::HostHumanInput(error) => Some(error.structured_data()),
             Self::ToolArtifactRefused(refusal) => {
                 let mut data = serde_json::to_value(refusal.as_ref()).ok()?;
@@ -24753,6 +24768,32 @@ mod wake_refusal_classifier_tests {
 
     fn keeper() -> Result<AgentIdentity, Box<dyn std::error::Error>> {
         Ok(AgentIdentity::parse("keeper")?)
+    }
+
+    #[test]
+    fn unavailable_model_is_a_preflight_refusal_on_both_admission_paths() {
+        let member = keeper().expect("identity");
+        let ingress = BridgeError::from(BridgeAdmissionError::ImageCapabilityUnavailable);
+        let receipt = BridgeAdmissionError::from(BridgeError::ImageCapabilityUnavailable);
+        for error in [
+            ingress_phase_error(&member, ingress),
+            admission_phase_error(&member, receipt),
+        ] {
+            assert!(error.clears_on_its_own());
+            let response = crate::rpc::identity_json_rpc_error(&error);
+            assert_eq!(response.code, -32000);
+            assert_eq!(
+                response.data,
+                Some(serde_json::json!({
+                    "kind":"image_capability_unavailable", "retryable":true, "submitted":false
+                }))
+            );
+        }
+        // A diagnostic that resembles this error carries no such evidence.
+        let message = BridgeAdmissionError::ImageCapabilityUnavailable.to_string();
+        let unknown = admission_phase_error(&member, BridgeAdmissionError::Mob(message));
+        assert!(!unknown.clears_on_its_own());
+        assert!(unknown.structured_data().is_none());
     }
 
     fn rejected(kind: ResumeRejectionKind) -> BridgeError {

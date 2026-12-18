@@ -2350,6 +2350,7 @@ fn approval_notification_record(
     pending_id: &str,
 ) -> crate::runtime::DeliveryRecord {
     crate::runtime::DeliveryRecord {
+        receipt_contract: crate::runtime::DeliveryReceiptContract::AdapterReceiptV1,
         delivery_id: delivery_id.to_string(),
         route_id: "route-approvals".to_string(),
         mob_id: None,
@@ -2366,8 +2367,12 @@ fn approval_notification_record(
             "requested_approver": null,
             "deadline_at_ms": 0,
         }),
-        status: "sent".to_string(),
-        attempts: Vec::new(),
+        status: crate::runtime::DeliveryStatus::Sent,
+        attempts: vec![crate::runtime::DeliveryAttempt {
+            attempt: 1,
+            status: crate::runtime::DeliveryStatus::Sent,
+            backoff_ms: 0,
+        }],
         first_attempt_ms: 0,
         final_attempt_ms: 0,
         idempotency_key: Some(format!("gating-approval-{pending_id}")),

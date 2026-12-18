@@ -1826,7 +1826,7 @@ fn the_gateways_methods_of_the_host_and_member_words_are_the_contract_documents(
     }
     // The door's list is walked too: a method the door serves as a method
     // of the host is a method of the document, and of the host there.
-    for method in super::mobs_selector::CONSOLE_METHODS_OF_THE_HOST {
+    for method in super::mobs_selector::CONSOLE_METHODS_OF_THE_HOST.iter() {
         let of_host_in_document = methods
             .get(*method)
             .is_some_and(|entry| entry["mob_scope"] == json!("host"));

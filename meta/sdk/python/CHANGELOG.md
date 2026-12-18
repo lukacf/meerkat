@@ -4,6 +4,23 @@ All notable changes to the Python SDK are documented here.
 
 ## Unreleased
 
+## 0.9.27
+
+### Added
+
+- Use `files(bearer_token=...)` on the launch mob with an HTTP gateway
+  to transfer a file, read a range or share a specific revision. Pin a
+  revision on a work order to keep its inputs stable across retries.
+
+### Breaking
+
+- Upgrade all participants before sending a work order with file
+  references. Version 0.9.26 cannot read orders containing `terms.files`
+  or list a page containing one of these orders.
+- Read delivery `status` and `attempts` in place of `delivered`.
+  Check an `unconfirmed` result with the adapter before retrying.
+  Results from older gateways without explicit receipts are unconfirmed.
+
 ## 0.9.26
 
 ### Changed

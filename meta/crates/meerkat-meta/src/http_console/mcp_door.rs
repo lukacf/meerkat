@@ -118,10 +118,6 @@ fn no_arguments() -> (Value, &'static [&'static str]) {
     (json!({}), &[])
 }
 
-fn pending_arguments() -> (Value, &'static [&'static str]) {
-    (json!({ "mobs": every_mob_argument() }), &[])
-}
-
 fn agent_arguments() -> (Value, &'static [&'static str]) {
     (json!({ "identity": identity_argument() }), &["identity"])
 }
@@ -234,9 +230,7 @@ fn resume_schedule_arguments() -> (Value, &'static [&'static str]) {
 /// The tools previously available with an ordinary Console credential.
 /// A named token needs every listed permission even on this surface.
 static TOOLS: LazyLock<Vec<DoorTool>> = LazyLock::new(|| {
-    use Permission::{
-        AgentsRead, ApprovalsRead, ConversationsRead, MessagesSend, SchedulesRead, SchedulesWrite,
-    };
+    use Permission::{AgentsRead, ConversationsRead, MessagesSend, SchedulesRead, SchedulesWrite};
     let make = |name,
                 method,
                 permissions: &'static [Permission],
@@ -244,7 +238,7 @@ static TOOLS: LazyLock<Vec<DoorTool>> = LazyLock::new(|| {
                 (properties, required): (Value, &'static [&'static str])| {
         DoorTool::new(name, method, permissions, description, properties, required)
     };
-    vec![
+    let mut tools = vec![
         make(
             "meta_whoami",
             "meta/console/whoami",
@@ -280,13 +274,9 @@ static TOOLS: LazyLock<Vec<DoorTool>> = LazyLock::new(|| {
             "Read scheduled messages and other schedules targeting an agent.",
             agent_arguments(),
         ),
-        make(
-            "meta_list_pending_approvals",
-            "meta/gating/pending",
-            &[ApprovalsRead],
-            "List held actions awaiting approval. Review the full request before deciding.",
-            pending_arguments(),
-        ),
+    ];
+    tools.extend(crate::approval_operations::console_tools().map(DoorTool::approval));
+    tools.extend([
         make(
             "meta_send_message",
             SEND_METHOD,
@@ -322,10 +312,26 @@ static TOOLS: LazyLock<Vec<DoorTool>> = LazyLock::new(|| {
             "Delete a Console schedule.",
             schedule_arguments(),
         ),
-    ]
+    ]);
+    tools
 });
 
 impl DoorTool {
+    fn approval(spec: crate::approval_operations::Tool) -> Self {
+        let (mut properties, required) = spec.input();
+        if spec.operation.console().is_some_and(|rule| rule.takes_mobs) {
+            properties["mobs"] = every_mob_argument();
+        }
+        Self::new(
+            spec.name,
+            spec.operation.method(),
+            spec.required_permissions,
+            spec.description,
+            properties,
+            required,
+        )
+    }
+
     fn new(
         name: &'static str,
         method: &'static str,

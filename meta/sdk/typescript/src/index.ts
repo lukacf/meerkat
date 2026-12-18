@@ -25,8 +25,27 @@
  * ```
  */
 
+// -- Shared files ---------------------------------------------------------
+
+export {
+  FilesClient, FileRequestError, FileIntegrityError, FileRestartRequiredError,
+  fileRevisionToWire, parseFileRevision, filePrincipalToWire, parseFilePrincipal,
+} from "./files.js";
+export type {
+  FileGrant, FileLimits, FileMessage, FileMessageReceipt, FilePage, FilePageOptions,
+  FilePrincipal, FileRequestCode, FileRevision, FileShare, FileUpload, FileUploadOptions,
+  FileUploadStatus, FileUsage, FileVersion,
+} from "./files.js";
+export {
+  FILE_ERROR_CODES, FILE_OPERATIONS, FILE_RIGHTS, FILE_STATUSES, MAX_CHUNK_BYTES,
+} from "./file-contract.generated.js";
+export type {
+  FileErrorCode, FileOperation, FileRight, FileStatus,
+} from "./file-contract.generated.js";
+
 // -- Builder + Runtime ----------------------------------------------------
 
+export { GatingDecision } from "./approval-operations.js";
 export { Meta, MetaBuilder } from "./builder.js";
 export type { ForkInstructionPolicy, MemberRestore, MetaBuilderConfig } from "./builder.js";
 export {
@@ -759,6 +778,8 @@ export type {
   SubscribeResult,
   SendMessageResult,
   RoutingResolution,
+  DeliveryAttempt,
+  DeliveryStatus,
   DeliveryResult,
   DeliveryHistoryResult,
   MemoryAssertion,
@@ -793,6 +814,7 @@ export type {
   GatingEvaluateResult,
   GatingDecisionResult,
   GatingWithdrawResult,
+  GatingAuditPage,
   GatingAuditEntry,
   GatingOrigin,
   GatingPendingEntry,
@@ -1016,6 +1038,8 @@ export type {
   WorkOrderPairSide,
   WorkOrderAcceptor,
   WorkOrderOffer,
+  WorkOrderFiles,
+  WorkOrderFileResult,
   WorkOrderListOptions,
   WorkOrderGetOptions,
   WorkOrderPendingOptions,

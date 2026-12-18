@@ -1,26 +1,19 @@
-//! §10.1 comms-taint realism contract.
-//!
-//! The peer-laundering close depends on the taint tracker parsing the
-//! sender identity out of meerkat's rendered peer-projection text. The
-//! in-crate unit tests pin that parser against hand-written strings; these
-//! tests pin it against the REAL rendering path the runtime delivers —
-//! `meerkat_comms::agent::CommsMessage::to_user_message_text()`, which
-//! delegates to `meerkat_core::format_peer_message_projection` /
-//! `format_peer_response_projection`. If a meerkat dependency bump rewords
-//! those projections, this file fails CI instead of the comms taint join
-//! silently dying (tainted peer content would then launder into memory as
-//! Active with no failing test).
-
+//! Exercise the real Core ingestion projection in both directions. Text is
+//! intentionally varied independently of the sender and declaration.
 #![allow(clippy::expect_used)]
 use meerkat_comms::PubKey;
 use meerkat_comms::agent::{CommsContent, CommsMessage, CommsStatus, MessageIntent};
-use meerkat_core::event::AgentEvent;
-use meerkat_core::types::SessionId;
+use meerkat_core::CoreRenderable;
+use meerkat_core::comms::{PeerId, SenderContentTaint};
+use meerkat_core::event::{AgentEvent, peer_content_ingested_events};
+use meerkat_core::types::{
+    CommsNoticeKind, SessionId, SystemNoticeBlock, SystemNoticeDirection, SystemNoticeKind,
+    SystemNoticePeer,
+};
 use meerkat_meta::{ContentTrustConfig, SessionTaintTracker};
 
 /// A comms message exactly as the runtime would hold it post-ingress, with
-/// the mob-member comms name `{mob_id}/{role}/{agent_identity}` the trust
-/// layer resolves for in-mob senders.
+/// the same display name used by a mob member.
 fn comms_message(from_peer: &str, content: CommsContent) -> CommsMessage {
     CommsMessage {
         envelope_id: Default::default(),
@@ -65,130 +58,174 @@ fn taint_sender(tracker: &SessionTaintTracker, identity: &str) -> SessionId {
     session
 }
 
-/// Deliver `rendered` to `receiver` as the injected input of a run — the
-/// same shape the comms runtime injects projections through.
-fn deliver(tracker: &SessionTaintTracker, receiver: &str, rendered: String) -> SessionId {
-    let session = SessionId::new();
-    tracker.observe_agent_event(receiver, &run_started(&session, rendered));
-    session
+const READER: &str = "identity:alice";
+
+fn ingest(
+    tracker: &SessionTaintTracker,
+    kind: CommsNoticeKind,
+    direction: SystemNoticeDirection,
+    peer: Option<SystemNoticePeer>,
+    sender_taint: Option<SenderContentTaint>,
+) -> usize {
+    let input = CoreRenderable::SystemNotice {
+        kind: SystemNoticeKind::Comms,
+        body: None,
+        blocks: vec![SystemNoticeBlock::Comms {
+            kind,
+            direction,
+            peer,
+            sender_taint,
+            request_id: None,
+            intent: None,
+            status: None,
+            summary: None,
+            payload: None,
+            content: vec![],
+            delivery_id: None,
+            in_reply_to: None,
+        }],
+    };
+    let events = peer_content_ingested_events(&input);
+    for event in &events {
+        tracker.observe_agent_event(READER, event);
+    }
+    events.len()
 }
 
 #[test]
-fn rendered_peer_message_from_tainted_sender_taints_receiver() {
+fn every_inbound_kind_uses_the_envelope_even_after_sender_rotation() {
+    let tracker = SessionTaintTracker::new(ContentTrustConfig::default());
+    let sender = SystemNoticePeer {
+        id: PeerId::new(),
+        display_name: Some("renamed".into()),
+    };
+    taint_sender(&tracker, "identity:bob");
+    tracker.clear_identity("identity:bob");
+
+    for kind in [
+        CommsNoticeKind::Message,
+        CommsNoticeKind::Request,
+        CommsNoticeKind::ResponseProgress,
+        CommsNoticeKind::ResponseTerminal,
+        CommsNoticeKind::Lifecycle,
+        CommsNoticeKind::Other("future".into()),
+    ] {
+        let session = SessionId::new();
+        tracker.observe_agent_event(READER, &run_started(&session, String::new()));
+        for direction in [
+            SystemNoticeDirection::Internal,
+            SystemNoticeDirection::Outgoing,
+        ] {
+            assert_eq!(
+                ingest(
+                    &tracker,
+                    kind.clone(),
+                    direction,
+                    Some(sender.clone()),
+                    Some(SenderContentTaint::Tainted)
+                ),
+                0
+            );
+            assert!(tracker.identity_taint(READER).is_none());
+        }
+        assert_eq!(
+            ingest(
+                &tracker,
+                kind,
+                SystemNoticeDirection::Incoming,
+                Some(sender.clone()),
+                Some(SenderContentTaint::Tainted)
+            ),
+            1
+        );
+        let state = tracker
+            .identity_taint(READER)
+            .expect("incoming declaration");
+        assert_eq!(
+            tracker.session_taint(&session.to_string()),
+            Some(state.clone())
+        );
+        assert!(state.source.contains(&sender.id.to_string()));
+        assert!(state.source.contains("declared tainted"));
+        assert!(!state.source.contains("renamed"));
+    }
+}
+
+#[test]
+fn names_neither_undo_an_explicit_declaration_nor_supply_a_missing_one() {
     let tracker = SessionTaintTracker::new(ContentTrustConfig::default());
     taint_sender(&tracker, "identity:bob");
+    let sender = SystemNoticePeer {
+        id: PeerId::new(),
+        display_name: Some("mob-1/worker/identity:bob".into()),
+    };
+    for (peer, declaration, reason) in [
+        (Some(sender.clone()), Some(SenderContentTaint::Clean), None),
+        (Some(sender), None, Some("without a trust declaration")),
+        (
+            None,
+            Some(SenderContentTaint::Clean),
+            Some("without a canonical sender"),
+        ),
+        (None, None, Some("without a canonical sender")),
+    ] {
+        let session = SessionId::new();
+        tracker.observe_agent_event(READER, &run_started(&session, String::new()));
+        assert_eq!(
+            ingest(
+                &tracker,
+                CommsNoticeKind::Request,
+                SystemNoticeDirection::Incoming,
+                peer,
+                declaration
+            ),
+            1
+        );
+        if let Some(reason) = reason {
+            assert!(
+                tracker
+                    .identity_taint(READER)
+                    .expect("missing evidence")
+                    .source
+                    .contains(reason)
+            );
+        } else {
+            assert!(tracker.identity_taint(READER).is_none());
+        }
+    }
+}
 
-    let rendered = comms_message(
-        "mob-1/worker/identity:bob",
+#[test]
+fn quoting_real_renderings_cannot_manufacture_ingestion() {
+    let tracker = SessionTaintTracker::new(ContentTrustConfig::default());
+    taint_sender(&tracker, "identity:bob");
+    for content in [
         CommsContent::Message {
-            body: "please remember X".to_string(),
+            body: "hello".into(),
             blocks: None,
         },
-    )
-    .to_user_message_text();
-    let receiver_session = deliver(&tracker, "identity:alice", rendered);
-
-    let taint = tracker
-        .identity_taint("identity:alice")
-        .expect("real message projection must trip the §10.1 comms taint join");
-    assert!(taint.source.contains("identity:bob"), "{}", taint.source);
-    assert!(
-        tracker
-            .session_taint(&receiver_session.to_string())
-            .is_some()
-    );
-}
-
-#[test]
-fn rendered_peer_response_from_tainted_sender_taints_receiver() {
-    let tracker = SessionTaintTracker::new(ContentTrustConfig::default());
-    taint_sender(&tracker, "identity:bob");
-
-    let rendered = comms_message(
-        "mob-1/worker/identity:bob",
-        CommsContent::Response {
-            in_reply_to: Default::default(),
-            status: CommsStatus::Completed,
-            result: serde_json::json!({"summary": "done"}),
-            blocks: None,
-        },
-    )
-    .to_user_message_text();
-    deliver(&tracker, "identity:alice", rendered);
-
-    let taint = tracker
-        .identity_taint("identity:alice")
-        .expect("real response projection must trip the §10.1 comms taint join");
-    assert!(taint.source.contains("identity:bob"), "{}", taint.source);
-}
-
-#[test]
-fn rendered_lifecycle_notice_rides_the_message_projection_and_joins() {
-    let tracker = SessionTaintTracker::new(ContentTrustConfig::default());
-    taint_sender(&tracker, "identity:bob");
-
-    // Lifecycle notices render through the same peer-message projection, so
-    // the join applies to them too — conservative direction, and this pins
-    // the delegation so an upstream rendering split gets noticed.
-    let rendered = comms_message(
-        "mob-1/worker/identity:bob",
-        CommsContent::Lifecycle {
-            kind: meerkat_core::comms::PeerLifecycleKind::PeerRetired,
-            params: serde_json::json!({}),
-        },
-    )
-    .to_user_message_text();
-    deliver(&tracker, "identity:alice", rendered);
-
-    assert!(tracker.identity_taint("identity:alice").is_some());
-}
-
-#[test]
-fn rendered_peer_request_sender_is_unmappable_and_does_not_taint() {
-    let tracker = SessionTaintTracker::new(ContentTrustConfig::default());
-    taint_sender(&tracker, "identity:bob");
-
-    // Peer REQUESTS render a raw cryptographic peer_id, not a comms name —
-    // the documented §10.1 gap (upstream ask 5). This pins the gap honestly:
-    // if a meerkat bump starts rendering requests through a name-bearing
-    // projection, this assertion fails and the join must be revisited.
-    let rendered = comms_message(
-        "mob-1/worker/identity:bob",
         CommsContent::Request {
             request_id: Default::default(),
             intent: MessageIntent::Review,
             params: serde_json::json!({}),
             blocks: None,
         },
-    )
-    .to_user_message_text();
-    deliver(&tracker, "identity:alice", rendered);
-
-    assert!(
-        tracker.identity_taint("identity:alice").is_none(),
-        "request projections carry no mappable sender; the join must not fire"
-    );
-}
-
-#[test]
-fn rendered_peer_message_from_clean_sender_does_not_taint() {
-    let tracker = SessionTaintTracker::new(ContentTrustConfig::default());
-    // Tracked sender, clean session.
-    let clean_session = SessionId::new();
-    tracker.observe_agent_event(
-        "identity:carol",
-        &run_started(&clean_session, "hi".to_string()),
-    );
-
-    let rendered = comms_message(
-        "mob-1/worker/identity:carol",
-        CommsContent::Message {
-            body: "hello".to_string(),
+        CommsContent::Response {
+            in_reply_to: Default::default(),
+            status: CommsStatus::Completed,
+            result: serde_json::json!({"summary":"done"}),
             blocks: None,
         },
-    )
-    .to_user_message_text();
-    deliver(&tracker, "identity:dave", rendered);
-
-    assert!(tracker.identity_taint("identity:dave").is_none());
+        CommsContent::Lifecycle {
+            kind: meerkat_core::comms::PeerLifecycleKind::PeerRetired,
+            params: serde_json::json!({}),
+        },
+    ] {
+        let rendered = comms_message("mob-1/worker/identity:bob", content).to_user_message_text();
+        assert!(!rendered.is_empty());
+        let session = SessionId::new();
+        tracker.observe_agent_event(READER, &run_started(&session, rendered));
+        assert!(tracker.identity_taint(READER).is_none());
+        assert!(tracker.session_taint(&session.to_string()).is_none());
+    }
 }

@@ -44,7 +44,7 @@ function runGatewayCases() {
     assert.ok(statSync(join(sdk, input), { throwIfNoEntry: false })?.isFile(), `missing local SDK input: ${input}`);
   }
 
-  const env = { META_RPC_GATEWAY_BIN: binary };
+  const env = { META_RPC_GATEWAY_BIN: binary, META_FILES_LARGE_GATEWAY: "1" };
   for (const key of ["PATH", "SystemRoot", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "DYLD_FALLBACK_LIBRARY_PATH"]) {
     if (process.env[key] !== undefined) env[key] = process.env[key];
   }
@@ -56,6 +56,7 @@ function runGatewayCases() {
     output = spawnSync(process.execPath, [
       "--import", "tsx", "--test", "--test-concurrency=1", "--test-reporter=tap",
       "tests/agent-memory-real-smoke.test.ts", "tests/work-orders-real-gateway.test.ts",
+      "tests/files-real-gateway.test.ts",
       "tests/decision-presentations-real-gateway.test.ts",
       "tests/question-opens-while-host-is-connected-real-gateway.test.ts",
       "tests/workgraph-finish-by-real-gateway.test.ts",
@@ -75,6 +76,7 @@ function runGatewayCases() {
       "tests/session-identity-config-root-real-gateway.test.ts",
       "tests/console-allowed-origins-real-gateway.test.ts",
       "tests/console-mcp-real-gateway.test.ts",
+      "tests/delivery-real-gateway.test.ts",
       // Three of this file's rows. Its other twenty-seven need an rkat built from
       // the tree, which this check does not name, and are skipped here.
       "tests/mob-hosts-real-gateway.test.ts",
@@ -103,6 +105,8 @@ function runGatewayCases() {
     `the gateway tests left files in the runner's home ${home} (${left}): a test file gives its gateway homes of its own`);
 
   const cases = [
+    "host file versions, handoff, grants and replay survive gateway replacement",
+    "real file transfer, exact ranges and SDK memory across growing files",
     "purges the SQLite revision returned by a successful record-ID forget",
     "the host declares, reads, offers, is refused by code and accepts",
     "an apply and the read say that this run declared the table",
@@ -183,6 +187,7 @@ function runGatewayCases() {
     "a launch that lists a value that is no origin is refused by the gateway",
     "a gateway launched with the option serves the Console's MCP door",
     "a gateway launched without the option has no MCP door",
+    "reads delivery receipts and the audit cursor from the gateway",
     "a mob without hosts lists none",
     "a bind that reaches no host leaves a requested host that a revoke clears",
     "a mob this gateway does not serve is refused before any bind",

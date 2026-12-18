@@ -1,3 +1,4 @@
+import { userDeliveryStatusEntry } from "../../../packages/console-core/src/adapters";
 import { displayAgentGroup } from "./agent-buckets";
 import { compareDisplayNames } from "../../../packages/console-core/src/display-order";
 import { operationFeedbackFromFrame } from "../../../packages/console-core/src/operation-feedback";
@@ -85,6 +86,7 @@ export type MetaDockTarget =
   | MemoryPanelTarget
   | WorkGraphPanelTarget
   | WorkOrdersPanelTarget
+  | FilesPanelTarget
   | SchedulesPanelTarget
   | OperatorPanelTarget
   | import("@console-core").ConsoleCustomPanelTarget;
@@ -183,6 +185,10 @@ export interface WorkOrdersPanelTarget extends ConsoleDockTarget {
   kind: "workorders";
 }
 
+export interface FilesPanelTarget extends ConsoleDockTarget {
+  kind: "files";
+}
+
 /** The Schedules workbench panel: what runs automatically, and when. */
 export interface SchedulesPanelTarget extends ConsoleDockTarget {
   kind: "schedules";
@@ -260,7 +266,7 @@ export function buildInspectTarget(agent: ConsoleAgent): IdentityInspectTarget {
 
 export type ControlTargetKind =
   | "routing" | "gating" | "topology" | "health"
-  | "timeline" | "roster" | "gates" | "logs" | "access" | "memory" | "workgraph" | "workorders" | "schedules";
+  | "timeline" | "roster" | "gates" | "logs" | "access" | "memory" | "workgraph" | "workorders" | "files" | "schedules";
 
 export function buildControlTarget(kind: ControlTargetKind): MetaDockTarget {
   switch (kind) {
@@ -286,6 +292,8 @@ export function buildControlTarget(kind: ControlTargetKind): MetaDockTarget {
       return { id: "memory", kind, title: "Memory", subtitle: "Records, quarantine, dreams", iconName: "i-archive" };
     case "workgraph":
       return { id: "workgraph", kind, title: "WorkGraph", subtitle: "Goals, work items, and attention", iconName: "i-cube" };
+    case "files":
+      return { id: "files", kind, title: "Files", subtitle: "Versions, access and storage", iconName: "i-folder" };
     case "workorders":
       return { id: "workorders", kind, title: "Work orders", subtitle: "Work offered to you and by you", iconName: "i-cube" };
     case "schedules":
@@ -3420,46 +3428,6 @@ function renderHistoryUserEntry(
   };
 }
 
-/// Whether a send frame's payload records `field` (an object).
-function hasDeliveryRecord(frame: ConsoleFrame, field: string): boolean {
-  const data = frame.data;
-  if (!data || typeof data !== "object") return false;
-  const record = (data as Record<string, unknown>)[field];
-  return Boolean(record) && typeof record === "object";
-}
-
-/// A governed send held at its host's door records `delivery_hold` on its
-/// still-accepted input frame: nothing was delivered yet, and a replay of
-/// its key dispatches it again. A governed send whose native admission
-/// answered unresolved records `delivery_unresolved` on its
-/// still-submitted input frame: its input may have run, and the runtime's
-/// evidence settles it. Neither is a reason to send it again unchecked.
-function renderUserDeliveryFailureEntry(frame: ConsoleFrame, entryId: string): ConversationTimelineEntry | null {
-  if (frame.event !== "user_input") return null;
-  const failed = frame.status === "delivery_failed";
-  const held = frame.status === "accepted" && hasDeliveryRecord(frame, "delivery_hold");
-  const unresolved = frame.status === "submitted" && hasDeliveryRecord(frame, "delivery_unresolved");
-  if (!failed && !held && !unresolved) return null;
-  return {
-    kind: "message",
-    id: `${entryId}:delivery-status`,
-    identity: SYSTEM_IDENTITY,
-    variant: "meta",
-    createdAt: isoFromTimestampMs(frame.timestampMs),
-    ...(frame.interactionId ? { interactionId: frame.interactionId } : {}),
-    text: failed
-      ? "Message delivery failed."
-      : unresolved
-        ? "Message may have run. Check before sending it again."
-        : "Message held: nothing was delivered yet. Check before sending it again.",
-    runtimeEvent: runtimeEventFromFrame(frame.event, {
-      status: frame.status,
-      input_frame_id: frame.id,
-      payload: frame.data,
-    }),
-  };
-}
-
 function userEntryTextSignature(entry: ConversationTimelineEntry): string {
   if (entry.kind !== "message") return "";
   if ("text" in entry && typeof entry.text === "string") {
@@ -6116,7 +6084,7 @@ function createTimelineFold(
           entries.push(userEntry);
         }
       }
-      const failureEntry = renderUserDeliveryFailureEntry(frame, entryId);
+      const failureEntry = userDeliveryStatusEntry(frame, entryId);
       if (failureEntry) entries.push(failureEntry);
       return;
     }

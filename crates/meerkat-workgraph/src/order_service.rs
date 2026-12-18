@@ -791,7 +791,8 @@ pub enum WorkOrderHostAnswer {
 /// commit on ([`WorkGraphStore::commit_order_step_held`]), where the host's
 /// hold is then asked.
 struct HeldAnswers {
-    facts: Arc<dyn WorkOrderHostFacts>,
+    facts: Option<Arc<dyn WorkOrderHostFacts>>,
+    file: Option<(Arc<dyn crate::WorkOrderFileAuthority>, Box<WorkOrder>)>,
     answers: Vec<WorkOrderHostAnswer>,
     /// The host answered that it could not hold the answers
     /// ([`WorkOrderHoldAnswer::CouldNotHold`]). The store tells only
@@ -805,7 +806,20 @@ struct HeldAnswers {
 
 impl WorkOrderCommitHold for HeldAnswers {
     fn commit_if_current(&self, commit: &mut dyn FnMut()) -> bool {
-        let answer = self.facts.commit_while_current(&self.answers, commit);
+        // The store's one write runs inside both holds. Even a principal
+        // assignment with no seat answers still needs its file hold.
+        let answer = match (&self.facts, &self.file) {
+            (Some(facts), Some((authority, order))) => {
+                let mut file_answer = None;
+                let seat_answer = facts.commit_while_current(&self.answers, &mut || {
+                    file_answer = Some(authority.commit_while_authorized(order, commit));
+                });
+                file_answer.unwrap_or(seat_answer)
+            }
+            (Some(facts), None) => facts.commit_while_current(&self.answers, commit),
+            (None, Some((authority, order))) => authority.commit_while_authorized(order, commit),
+            (None, None) => WorkOrderHoldAnswer::CouldNotHold,
+        };
         self.could_not_hold.store(
             matches!(answer, WorkOrderHoldAnswer::CouldNotHold),
             Ordering::SeqCst,
@@ -1372,6 +1386,21 @@ fn transferable(
     Ok(())
 }
 
+fn file_assignment_current(
+    order: &WorkOrder,
+    subject: Option<&WorkItem>,
+    now: DateTime<Utc>,
+) -> bool {
+    order.state == WorkOrderState::Accepted
+        && subject.is_some()
+        && order
+            .terms
+            .files
+            .as_ref()
+            .is_some_and(|files| whole_ms(now) < files.expires_at_ms)
+        && crate::order_read::standing_at(order, subject, now) == crate::WorkOrderStanding::Current
+}
+
 impl WorkGraphService {
     /// A copy of this service that acts as `actor`.
     ///
@@ -1401,6 +1430,205 @@ impl WorkGraphService {
     pub fn with_order_host_facts(mut self, facts: Arc<dyn WorkOrderHostFacts>) -> Self {
         self.order_host_facts = Some(facts);
         self
+    }
+
+    /// Bind the host's file authority once, including on existing clones
+    /// and same-realm scopes. An installed authority cannot be replaced.
+    pub fn install_order_file_authority(
+        &self,
+        authority: Arc<dyn crate::WorkOrderFileAuthority>,
+    ) -> Result<(), Arc<dyn crate::WorkOrderFileAuthority>> {
+        self.order_file_authority.set(authority)
+    }
+
+    /// Current accepted file assignment for the bound holder. Trusted
+    /// host lookup only, never a grant or an agent-facing order read. For
+    /// file effects, use [`Self::with_current_file_order`] instead.
+    pub async fn current_file_order(&self, id: &WorkOrderId) -> Result<WorkOrder, WorkOrderError> {
+        self.with_current_file_order(id, WorkOrder::clone).await
+    }
+
+    /// Run an authorized, bounded host operation while this actor's
+    /// accepted assignment and holder seat are still current. The files
+    /// owner must check its own authority and the requested operation
+    /// inside the callback. Do not re-enter this graph or seat guard, or
+    /// hold either while running a worker. Check each new access afresh.
+    pub async fn with_current_file_order<T, F>(
+        &self,
+        id: &WorkOrderId,
+        run: F,
+    ) -> Result<T, WorkOrderError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&WorkOrder) -> T + Send + 'static,
+    {
+        self.with_current_file_order_lease(id, move |order, _| run(order))
+            .await
+    }
+
+    /// As [`Self::with_current_file_order`], also providing the actual
+    /// holder claim's deadline (UTC milliseconds, exclusive). A store
+    /// guard excludes competing writes but cannot stop time. Recheck this
+    /// deadline and the independent file expiry when publishing a result.
+    pub async fn with_current_file_order_lease<T, F>(
+        &self,
+        id: &WorkOrderId,
+        run: F,
+    ) -> Result<T, WorkOrderError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&WorkOrder, Option<u64>) -> T + Send + 'static,
+    {
+        let party = self.order_actor()?.party().clone();
+        let scope = WorkOrderScope::new(self.default_realm_id(), self.default_namespace().clone());
+        let missing = || WorkOrderRefusal::OrderNotFound {
+            order_id: id.clone(),
+        };
+        if self.order_file_authority.get().is_none() {
+            return Err(WorkOrderRefusal::AuthorityNotInstalled.into());
+        }
+        // Check party before asking about the subject. An unrelated reader
+        // gets the same response whether the order exists or not.
+        let Some(first) = self
+            .store()
+            .get_order(&scope.realm_id, &scope.namespace, id)
+            .await?
+            .filter(|order| order.acceptor == party)
+        else {
+            return Err(missing().into());
+        };
+        let requester = first.offerer;
+        let mut seats = Vec::new();
+        for pinned in [&party, &requester] {
+            if let Some(answer) = self.file_seat(pinned).await? {
+                seats.push(answer);
+            }
+        }
+        let held = self
+            .order_host_facts()
+            .filter(|_| !seats.is_empty())
+            .cloned();
+        let (send, receive) = std::sync::mpsc::channel();
+        let visit = Box::new(
+            move |order: &WorkOrder, item: &WorkItem, now: DateTime<Utc>| {
+                let lease = item
+                    .claim
+                    .as_ref()
+                    .and_then(|claim| claim.lease_expires_at)
+                    .map(whole_ms);
+                let result = if order.acceptor != party
+                    || order.offerer != requester
+                    || !file_assignment_current(order, Some(item), now)
+                {
+                    Err(WorkOrderRefusal::AuthorityNotLive)
+                } else if let Some(facts) = held {
+                    let mut run = Some(run);
+                    let mut value = None;
+                    let answer = facts.commit_while_current(&seats, &mut || {
+                        if let Some(run) = run.take() {
+                            value = Some(run(order, lease));
+                        }
+                    });
+                    value.ok_or(match answer {
+                        WorkOrderHoldAnswer::NotCurrent => WorkOrderRefusal::AuthorityNotLive,
+                        _ => WorkOrderRefusal::AuthorityNotKnown,
+                    })
+                } else {
+                    Ok(run(order, lease))
+                };
+                let _ = send.send(result);
+            },
+        );
+        let visited = self
+            .store()
+            .visit_order_subject_held(scope, id.clone(), self.audience_grant().clone(), visit)
+            .await
+            .map_err(|error| error_for_order_input(error.into(), id))?;
+        if !visited {
+            return Err(missing().into());
+        }
+        let answer = receive
+            .try_recv()
+            .map_err(|_| WorkOrderRefusal::AuthorityNotKnown)?;
+        Ok(answer?)
+    }
+
+    async fn file_seat(
+        &self,
+        party: &WorkOrderParty,
+    ) -> Result<Option<WorkOrderHostAnswer>, WorkOrderError> {
+        let Some(seat) = party.seat() else {
+            return Ok(None);
+        };
+        let key = party
+            .owner_key()
+            .ok_or(WorkOrderRefusal::AuthorityNotLive)?;
+        let facts = self
+            .order_host_facts()
+            .ok_or(WorkOrderRefusal::AuthorityNotInstalled)?;
+        if seat_read(facts.member_seat(key).await)? != Some(seat) {
+            return Err(WorkOrderRefusal::AuthorityNotLive.into());
+        }
+        Ok(Some(WorkOrderHostAnswer::Seat {
+            key: key.clone(),
+            seat: Some(seat),
+        }))
+    }
+
+    async fn filter_order_files(
+        &self,
+        party: &WorkOrderParty,
+        order: &mut WorkOrder,
+        subject: Option<&WorkItem>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let Some(files) = order.terms.files.as_ref() else {
+            return false;
+        };
+        let requester = party == &order.offerer;
+        let requester_current = requester && self.file_seat(party).await.is_ok();
+        let port = self.order_file_authority.get().zip(self.bound_actor());
+        let allowed = |file| {
+            requester_current
+                && port.is_some_and(|(authority, actor)| authority.may_disclose(actor, order, file))
+        };
+        let inputs = if requester {
+            files.inputs.iter().all(allowed)
+        } else if party == &order.acceptor
+            && file_assignment_current(order, subject, now)
+            && let Some((authority, actor)) = port
+        {
+            // A close, seat replacement or lease expiry between the page
+            // read and disclosure can end the holder's temporary access.
+            let authority = Arc::clone(authority);
+            let actor = actor.clone();
+            let version = order.version;
+            self.with_current_file_order(&order.id, move |fresh| {
+                fresh.version == version
+                    && fresh.terms.files.as_ref().is_some_and(|files| {
+                        files
+                            .inputs
+                            .iter()
+                            .all(|file| authority.may_disclose(&actor, fresh, file))
+                    })
+            })
+            .await
+            .unwrap_or(false)
+        } else {
+            false
+        };
+        let hide_result = order
+            .closure
+            .as_ref()
+            .and_then(|c| c.file_result.as_ref())
+            .is_some_and(|result| !allowed(&result.file));
+        if !inputs {
+            order.terms.files = None;
+        }
+        if hide_result && let Some(closure) = order.closure.as_mut() {
+            closure.file_result = None;
+        }
+        (requester || party == &order.acceptor) && (!inputs || hide_result)
     }
 
     /// A copy of this service whose bound actor is an OPERATOR of work
@@ -3288,22 +3516,44 @@ impl WorkGraphService {
     async fn commit_step_in_hold(
         &self,
         step: WorkOrderStepCommit,
-        held: Vec<WorkOrderHostAnswer>,
+        mut held: Vec<WorkOrderHostAnswer>,
     ) -> Result<WorkOrderStepOutcome, WorkOrderError> {
         let realm_id = step.order.realm_id.clone();
         let namespace = step.order.namespace.clone();
         let store = self.order_step_store();
-        if held.is_empty() {
+        let file = if step.order.requires_file_hold()? {
+            // The native close checks its holder. A file completion
+            // additionally requires a current return audience.
+            if step.order.closure.is_some()
+                && let Some(answer) = self.file_seat(&step.order.offerer).await?
+            {
+                held.push(answer);
+            }
+            let authority = self
+                .order_file_authority
+                .get()
+                .ok_or(WorkOrderRefusal::AuthorityNotInstalled)?;
+            Some((Arc::clone(authority), Box::new(step.order.clone())))
+        } else {
+            None
+        };
+        if held.is_empty() && file.is_none() {
             let outcome = store.commit_order_step(step).await?;
             return self
                 .answer_of_a_marked_step(&realm_id, &namespace, outcome)
                 .await;
         }
-        let Some(facts) = self.order_host_facts() else {
-            return Err(WorkOrderRefusal::AuthorityNotLive.into());
+        let facts = if held.is_empty() {
+            None
+        } else {
+            Some(Arc::clone(
+                self.order_host_facts()
+                    .ok_or(WorkOrderRefusal::AuthorityNotLive)?,
+            ))
         };
         let hold = Arc::new(HeldAnswers {
-            facts: Arc::clone(facts),
+            facts,
+            file,
             answers: held,
             could_not_hold: AtomicBool::new(false),
         });
@@ -3480,7 +3730,12 @@ impl WorkGraphService {
         } else {
             None
         };
+        let mut order = order;
+        let unavailable = self
+            .filter_order_files(party, &mut order, subject, now)
+            .await;
         let mut read = read_for(party, order, subject, now);
+        read.files_unavailable = unavailable;
         read.carried = carried;
         read
     }
@@ -4053,10 +4308,18 @@ impl WorkGraphService {
                 outcome,
                 evidence,
                 result,
+                file_result,
                 ..
             } => {
-                self.close_effects(item, *outcome, evidence, result.as_deref(), now)
-                    .await
+                self.close_effects(
+                    item,
+                    *outcome,
+                    evidence,
+                    result.as_deref(),
+                    file_result.as_deref(),
+                    now,
+                )
+                .await
             }
             // A sever of an order whose holder is on the other side of an
             // exchange (the other side says that its holder's seat ended)
@@ -4372,9 +4635,11 @@ impl WorkGraphService {
         outcome: WorkOrderCloseOutcome,
         evidence: &[WorkOrderEvidenceRef],
         result: Option<&str>,
+        file_result: Option<&crate::WorkOrderFileResult>,
         now: DateTime<Utc>,
     ) -> Result<OrderStepEffects, WorkOrderError> {
         let closure = WorkOrderClosure {
+            file_result: file_result.cloned().map(Box::new),
             outcome,
             evidence: evidence.to_vec(),
             successor: None,
@@ -4627,6 +4892,7 @@ fn observed_from(
     let mut next = advanced(order, transition, decision, now);
     if recorded_as == WorkOrderInputKind::HandOver {
         next.closure = Some(WorkOrderClosure {
+            file_result: None,
             outcome: WorkOrderCloseOutcome::HandedOver,
             evidence: Vec::new(),
             successor,

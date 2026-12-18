@@ -21,6 +21,8 @@ from urllib import request as urllib_request
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote as url_quote
 
+from ._approval_operations import GatingDecision, GatingMethod
+
 if TYPE_CHECKING:
     from .identity_first_models import RegisteredSpec
     # Named by annotations below; the methods import them when they run.
@@ -48,6 +50,7 @@ _WAKE_CONTACT_KEYS = (
 from .agent_builder import CallbackDispatcher, SessionAgentBuilder
 from .config.event_log import RETENTION_KEYS as _EVENT_LOG_RETENTION_KEYS
 from .decisions import DecisionAttestation, DecisionPresentation, _refuse_inside_tool_callback
+from .files import FileClient
 from .errors import (
     CAPABILITY_UNAVAILABLE_CODE,
     CompletionCursorUnavailableError,
@@ -219,6 +222,7 @@ from .types import (
     GatingAlert,
     GatingAlertResult,
     GatingAuditEntry,
+    GatingAuditPage,
     GatingDecisionResult,
     GatingEvaluateResult,
     GatingPendingEntry,
@@ -301,6 +305,7 @@ from .types import (
 
 from .work_orders import (
     WorkOrderExchange,
+    WorkOrderFileResult,
     WorkOrderFollowedPair,
     WorkOrderOffer,
     WorkOrderOutcome,
@@ -2249,6 +2254,13 @@ class MetaRuntime:
     @property
     def rust_http_base_url(self) -> str | None:
         return self._rust_http_base
+
+    def files(self, *, bearer_token: str, timeout: float = 180.0) -> FileClient:
+        """File transfers on the launch mob using an explicit Console bearer."""
+        base = self.rust_http_base_url
+        if not base:
+            raise NotConnectedError("file transfers require the gateway HTTP base URL")
+        return FileClient(base, bearer_token=bearer_token, timeout=timeout)
 
     @property
     def rust_http_public_base_url(self) -> str | None:
@@ -4726,6 +4738,9 @@ class _MobView(MetaRuntime):
     def __setattr__(self, name: str, value: Any) -> None:
         raise AttributeError(f"a mob view holds no state (tried to set {name!r})")
 
+    def files(self, *, bearer_token: str, timeout: float = 180.0) -> FileClient:
+        raise CapabilityUnavailableError("file transfers require the launch mob")
+
     async def _addressed(self, method: str, params: dict[str, Any] | None) -> dict[str, Any]:
         """``params`` naming this view's mob, unless they name one already."""
         await self._viewed._require_feature(
@@ -6107,12 +6122,12 @@ class MobHandle:
     ) -> GatingEvaluateResult:
         """Evaluate an action against configured gating policies."""
         params: dict[str, Any] = {"action": action, "actor_id": actor_id, **kwargs}
-        raw = await self._runtime._rpc("meta/gating/evaluate", params)
+        raw = await self._runtime._rpc(GatingMethod.EVALUATE, params)
         return GatingEvaluateResult.from_dict(raw)
 
     async def gating_pending(self) -> list[GatingPendingEntry]:
         """List gating decisions awaiting approval."""
-        raw = await self._runtime._rpc("meta/gating/pending")
+        raw = await self._runtime._rpc(GatingMethod.PENDING)
         entries = raw.get("pending", []) if isinstance(raw, dict) else []
         return [GatingPendingEntry.from_dict(e) for e in entries]
 
@@ -6136,7 +6151,7 @@ class MobHandle:
             "approver_id": approver_id,
             **kwargs,
         }
-        raw = await self._runtime._rpc("meta/gating/decide", params)
+        raw = await self._runtime._rpc(GatingMethod.DECIDE, params)
         return GatingDecisionResult.from_dict(raw)
 
     async def gating_withdraw(
@@ -6151,16 +6166,15 @@ class MobHandle:
         request is followed along its escalations to the live successor,
         which is withdrawn; the result's ``pending_id`` names the id actually
         withdrawn. A request that was already decided, timed out or withdrawn
-        (or whose escalation chain ended so) answers an unknown id. The chain
-        is read from the gating audit, which keeps only the last 512 records:
-        if the escalation record has aged out, withdrawing the original id
-        answers an unknown id although the successor is still pending, so
-        withdraw the successor by its own id.
+        (or whose escalation chain ended so) answers an unknown id. The owner
+        retains each ID while the chain is open. For an old snapshot with
+        missing escalation records, use the current pending ID. If the
+        commit is unconfirmed, refresh pending requests before retrying.
         """
         params: dict[str, Any] = {"pending_id": pending_id}
         if reason is not None:
             params["reason"] = reason
-        raw = await self._runtime._rpc("meta/gating/withdraw", params)
+        raw = await self._runtime._rpc(GatingMethod.WITHDRAW, params)
         return GatingWithdrawResult.from_dict(raw)
 
     async def gating_questions(self) -> list[GatingQuestionSet]:
@@ -6171,7 +6185,7 @@ class MobHandle:
         :meth:`gating_answer` or dismiss it with :meth:`gating_dismiss`; a set
         nobody answers ends ``timed_out`` at its deadline.
         """
-        raw = await self._runtime._rpc("meta/gating/questions")
+        raw = await self._runtime._rpc(GatingMethod.QUESTIONS)
         entries = raw.get("question_sets", []) if isinstance(raw, dict) else []
         return [GatingQuestionSet.from_dict(e) for e in entries]
 
@@ -6204,10 +6218,10 @@ class MobHandle:
         if not wire_answers:
             raise ValueError("gating_answer needs at least one answer")
         raw = await self._runtime._rpc(
-            "meta/gating/decide",
+            GatingMethod.DECIDE,
             {
                 "pending_id": pending_id,
-                "decision": "approve",
+                "decision": GatingDecision.APPROVE.value,
                 "approver_id": approver_id,
                 "presented_digest": presented_digest,
                 "answers": wire_answers,
@@ -6228,10 +6242,10 @@ class MobHandle:
         ``presented_digest`` is the set's ``subject_digest``.
         """
         raw = await self._runtime._rpc(
-            "meta/gating/decide",
+            GatingMethod.DECIDE,
             {
                 "pending_id": pending_id,
-                "decision": "reject",
+                "decision": GatingDecision.REJECT.value,
                 "approver_id": approver_id,
                 "presented_digest": presented_digest,
             },
@@ -6248,7 +6262,7 @@ class MobHandle:
         ``timed_out`` at its deadline. A gateway older than alerts answers
         method not found.
         """
-        raw = await self._runtime._rpc("meta/gating/alerts")
+        raw = await self._runtime._rpc(GatingMethod.ALERTS)
         entries = raw.get("alerts", []) if isinstance(raw, dict) else []
         return [GatingAlert.from_dict(e) for e in entries]
 
@@ -6270,10 +6284,10 @@ class MobHandle:
         :class:`DecisionFieldInvalidError`.
         """
         raw = await self._runtime._rpc(
-            "meta/gating/decide",
+            GatingMethod.DECIDE,
             {
                 "pending_id": pending_id,
-                "decision": "approve",
+                "decision": GatingDecision.APPROVE.value,
                 "approver_id": approver_id,
                 "presented_digest": presented_digest,
             },
@@ -6281,10 +6295,23 @@ class MobHandle:
         return GatingAlertResult.from_dict(raw)
 
     async def gating_audit(self, limit: int = 100) -> list[GatingAuditEntry]:
-        """Query the gating audit log."""
-        raw = await self._runtime._rpc("meta/gating/audit", {"limit": limit})
-        entries = raw.get("entries", []) if isinstance(raw, dict) else []
-        return [GatingAuditEntry.from_dict(e) for e in entries]
+        """Read recent entries. Use gating_audit_page for resumable reads."""
+        return (await self.gating_audit_page(limit)).entries
+
+    async def gating_audit_page(
+        self, limit: int = 100, *, after_audit_id: str | None = None
+    ) -> GatingAuditPage:
+        """Read a page with the gateway cursor, retention and gap signal."""
+        params: dict[str, Any] = {"limit": limit}
+        if after_audit_id is not None:
+            params["after_audit_id"] = after_audit_id
+        raw = await self._runtime._rpc(GatingMethod.AUDIT, params)
+        return GatingAuditPage(
+            entries=[GatingAuditEntry.from_dict(e) for e in raw.get("entries", [])],
+            next_cursor=raw.get("next_cursor"),
+            gap=raw.get("gap", True),
+            retention=raw.get("retention", "unknown"),
+        )
 
     # -----------------------------------------------------------------
     # Durable decisions (the stdio host's `meta/decisions/*`)
@@ -6898,6 +6925,7 @@ class MobHandle:
         evidence: Sequence[str | Mapping[str, Any]] | None = None,
         reason: str | Mapping[str, Any] | None = None,
         result: str | None = None,
+        file_result: WorkOrderFileResult | None = None,
         extra: Mapping[str, Any] | None = None,
     ) -> WorkOrderOutcome:
         """Close an accepted order the host holds, exactly once under
@@ -6913,8 +6941,9 @@ class MobHandle:
         the other party, read as the closure's ``result``: Core takes it
         only with the outcome ``completed``, and answers invalid input
         otherwise; it is sent only when given, and one that is empty is
-        refused here. It is part of what the key stands for. The caller
-        must be the order's holder: the acceptor of an accepted order.
+        refused here. A completed order may link a published revision
+        via file_result. Include its evidence id in evidence. The caller
+        must be the holder of the accepted order.
         """
         if not isinstance(outcome, str):
             raise TypeError("outcome must be a string")
@@ -6924,7 +6953,8 @@ class MobHandle:
             order_id,
             expected_version,
             work_order_input_params(
-                outcome=outcome, evidence=evidence, reason=reason, result=result, extra=extra
+                outcome=outcome, evidence=evidence, reason=reason, result=result,
+                file_result=file_result, extra=extra
             ),
         )
 

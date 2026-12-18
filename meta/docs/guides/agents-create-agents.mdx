@@ -89,10 +89,13 @@ to the creator: an agent created at run time is an ordinary agent of its
 profile.
 </Warning>
 
-`peers` decides which agents a create or an update may wire an agent to. Its
-default is `deny`: an agent can list a peer only when a peer rule allows that
-peer, and an agent that wants to be reachable by the agent it creates lists
-its own name as a peer like any other.
+The `peers` policy controls explicit peer requests. It defaults to `deny`:
+an agent can list a peer only when a rule allows it. To request a direct
+connection to the agent it creates, the caller lists its own name.
+
+An empty `peers` list does not isolate the new agent. The mob definition
+can also connect eligible members by profile or to the orchestrator.
+See [recorded and live connections](/concepts/roster#lightweight-roster-entries).
 
 ## The grant
 

@@ -52,8 +52,8 @@ use crate::ask_user::decide_field::{
 };
 use crate::ask_user::{
     CONSOLE_CHANNEL, HeldQuestionSet, QuestionSetChoice, QuestionSetDecide, QuestionSetEvent,
-    QuestionSetRefusal, answer_question_set, held_question_set, open_question_sets,
-    question_set_request, question_sets_result, refused_answer,
+    QuestionSetRefusal, answer_question_set, open_question_sets, question_set_request,
+    question_sets_result, refused_answer,
 };
 use crate::durable_decisions::{DecisionEventBinding, RuntimeDecisions};
 
@@ -139,18 +139,6 @@ pub(super) fn list(
             format!("the question sets could not be read: {error}"),
         ),
     }
-}
-
-/// The question set `pending_id` names in the runtime's durable decisions,
-/// when it names one. Any other id, a decision of another kind included, is
-/// the gating owner's to answer, as an unknown pending id.
-pub(super) fn named(
-    runtime: &MobRuntime,
-    pending_id: &str,
-) -> Option<(RuntimeDecisions, HeldQuestionSet)> {
-    let decisions = runtime.ask_user_slot().decisions()?;
-    let set = held_question_set(&decisions, pending_id)?;
-    Some((decisions, set))
 }
 
 /// Why the person who decides was not eligible when the decision

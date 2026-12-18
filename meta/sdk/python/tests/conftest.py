@@ -38,7 +38,7 @@ def keyless_member_gateway(tmp_path: Path, keyless_gateway_transport):
 
     from meerkat_meta.builder import Meta
 
-    from .test_wire_cross_mob_real_gateways import _FakeModel, _config_toml
+    from .test_wire_cross_mob_real_gateways import _config_toml, _FakeModel
 
     with closing(_FakeModel()) as model:
         config = tmp_path / "meerkat.toml"
@@ -56,6 +56,11 @@ def keyless_member_gateway(tmp_path: Path, keyless_gateway_transport):
 
 
 _GATEWAY_CASES = {
+    "test_files_real_gateway.py": (
+        "test_private_upload_and_member_grant_restart",
+        "test_standard_binary_handles_and_cancellation",
+        "test_private_message_requires_a_grant_and_replays_once",
+    ),
     "test_agent_events_real_gateway.py": (
         "test_a_subscriber_receives_run_completed_with_nothing_sent_after_the_run",
         "test_a_subscriber_that_connects_after_the_run_receives_it_whole",
@@ -75,6 +80,10 @@ _GATEWAY_CASES = {
     "test_console_mcp_real_gateway.py": (
         "test_a_gateway_launched_with_the_option_serves_the_door",
         "test_a_gateway_launched_without_the_option_has_no_door",
+        "test_approval_audit_follows_newer_decisions_through_the_named_tool",
+    ),
+    "test_delivery_real_gateway.py": (
+        "test_delivery_receipts_and_audit_cursor",
     ),
     "test_customizer_tools_real_gateway.py": (
         "test_customizer_tools_are_still_advertised_after_a_restart",

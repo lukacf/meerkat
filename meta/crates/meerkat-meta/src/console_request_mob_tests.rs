@@ -6573,30 +6573,6 @@ async fn rule_without_mobs_grants_no_topology_action_in_a_second_mob() {
     );
 }
 
-/// A delivery record of the host in its wire form: the delivery
-/// `delivery_id`, made for the mob `mob_id` names (for the host's default
-/// mob when it names none).
-fn delivery_rows_record(delivery_id: &str, mob_id: Option<&str>) -> Value {
-    let mut record = json!({
-        "delivery_id": delivery_id,
-        "route_id": "route-1",
-        "recipient": "desk",
-        "sink": "webhook",
-        "target_module": "delivery",
-        "payload": { "text": "hello" },
-        "status": "delivered",
-        "attempts": [],
-        "first_attempt_ms": 1,
-        "final_attempt_ms": 1,
-        "idempotency_key": null,
-        "sink_adapter": null,
-    });
-    if let Some(mob_id) = mob_id {
-        record["mob_id"] = json!(mob_id);
-    }
-    record
-}
-
 /// The console's delivery history is served per mob. On a console of two
 /// mobs whose host made one delivery for each, an administrator's request
 /// that names the second mob lists the second mob's delivery alone, and a
@@ -6630,10 +6606,11 @@ async fn the_consoles_delivery_history_lists_the_deliveries_of_the_mob_it_names(
             (OF_THE_LAUNCH_MOB, None),
             (OF_THE_SECOND_MOB, Some(second_mob.as_str())),
         ] {
-            owner.record_delivery_for_test(
-                serde_json::from_value(delivery_rows_record(delivery_id, mob_id))
-                    .expect("a delivery record"),
-            );
+            owner.record_delivery_for_test(crate::runtime::DeliveryRecord::sent_for_test(
+                delivery_id,
+                mob_id,
+                "desk",
+            ));
         }
     }
     let mut state = door_rows_state(&launch, &second_mob);
@@ -6674,6 +6651,12 @@ async fn the_consoles_delivery_history_lists_the_deliveries_of_the_mob_it_names(
                     .collect()
             })
             .unwrap_or_default();
+        let row = &body["result"]["deliveries"][0];
+        if row["receipt_contract"] != "adapter_receipt_v1"
+            || row["attempts"] != json!([{ "attempt": 1, "status": "sent", "backoff_ms": 0 }])
+        {
+            wrong.push(format!("missing delivery evidence for {named}: {row}"));
+        }
         if listed != [expected] {
             wrong.push(format!(
                 "a request that names {named}: lists {listed:?}, not {expected:?} alone: \
@@ -6745,11 +6728,11 @@ async fn the_consoles_delivery_history_of_a_second_mob_hides_a_delivery_to_an_ag
     {
         let mut owner = owner.lock().await;
         for (delivery_id, recipient) in [(TO_THE_PRIVATE_AGENT, "alice"), (TO_NO_AGENT, "desk")] {
-            let mut record = delivery_rows_record(delivery_id, Some(second_mob.as_str()));
-            record["recipient"] = json!(recipient);
-            owner.record_delivery_for_test(
-                serde_json::from_value(record).expect("a delivery record"),
-            );
+            owner.record_delivery_for_test(crate::runtime::DeliveryRecord::sent_for_test(
+                delivery_id,
+                Some(second_mob.as_str()),
+                recipient,
+            ));
         }
     }
     let mut state = door_rows_state(&launch, &second_mob);
@@ -6871,9 +6854,12 @@ async fn the_notice_of_an_approval_for_a_second_mobs_private_agent_is_judged_in_
                 )
                 .pending_id
                 .expect("the action waits for an approval");
-            let mut record = delivery_rows_record(delivery_id, Some(second_mob.as_str()));
-            record["recipient"] = json!("approvals@example.com");
-            record["payload"] = json!({
+            let mut record = crate::runtime::DeliveryRecord::sent_for_test(
+                delivery_id,
+                Some(second_mob.as_str()),
+                "approvals@example.com",
+            );
+            record.payload = json!({
                 "kind": "gating_approval_request",
                 "pending_id": pending_id,
                 "action_id": format!("action-of-{delivery_id}"),
@@ -6883,10 +6869,8 @@ async fn the_notice_of_an_approval_for_a_second_mobs_private_agent_is_judged_in_
                 "requested_approver": "bob",
                 "deadline_at_ms": 1,
             });
-            record["idempotency_key"] = json!(format!("gating-approval-{pending_id}"));
-            owner.record_delivery_for_test(
-                serde_json::from_value(record).expect("a delivery record"),
-            );
+            record.idempotency_key = Some(format!("gating-approval-{pending_id}"));
+            owner.record_delivery_for_test(record);
         }
     }
     let mut state = door_rows_state(&launch, &second_mob);
@@ -6976,9 +6960,8 @@ async fn a_gating_request_with_no_origin_is_its_request_mobs() {
         )
         .expect("the host's module runtime")
     };
-    // Three requests with no origin, then the stored state as an owner
-    // keeps it: the rows of the first name the second mob, the rows of the
-    // third are gone.
+    // A legacy document only has audit rows to identify each request's
+    // mob. The first names the second mob. The third has no surviving row.
     let mut first = an_owner();
     let mut pend = || {
         let evaluated = first.evaluate_gating_action(
@@ -7001,6 +6984,7 @@ async fn a_gating_request_with_no_origin_is_its_request_mobs() {
     let (of_the_launch_mob, action_of_the_launch_mob) = pend();
     let (of_no_known_mob, action_of_no_known_mob) = pend();
     let mut stored = first.gating_state_snapshot();
+    stored.as_v2_for_test();
     stored
         .audit
         .retain(|entry| entry.action_id != action_of_no_known_mob);

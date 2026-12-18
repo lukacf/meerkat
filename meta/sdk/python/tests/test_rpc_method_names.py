@@ -63,6 +63,22 @@ class FakeHttpResponse:
 
 
 @pytest.mark.asyncio
+async def test_public_gating_decision_serializes_as_the_wire_value():
+    from meerkat_meta import GatingDecision
+
+    assert [choice.value for choice in GatingDecision] == ["approve", "reject", "escalate"]
+    handle, calls = make_mock_mob_handle({
+        "meta/gating/decide": {"pending_id": "p-2", "action_id": "a-2", "decision": "reject"}
+    })
+    await handle.gating_decide("p-2", GatingDecision.REJECT, "admin-1")
+    method, body = calls[0]
+    assert method == "meta/gating/decide"
+    assert json.loads(json.dumps(body)) == {
+        "pending_id": "p-2", "decision": "reject", "approver_id": "admin-1"
+    }
+
+
+@pytest.mark.asyncio
 async def test_attach_session_rpc_name():
     """P1 regression: attach_session must call meta/attach_existing_session."""
     handle, calls = make_mock_mob_handle({

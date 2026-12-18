@@ -1,44 +1,206 @@
 //! Message delivery subsystem — send, history, and module-backed dispatch.
 
 use super::module_boundary::{
-    CORE_MODULE_MCP_TIMEOUT, DELIVERY_SEND_MCP_TOOL, call_module_mcp_tool_json, mcp_required_error,
-    module_uses_mcp,
+    CORE_MODULE_MCP_TIMEOUT, DELIVERY_SEND_MCP_TOOL, invoke_module_blocks, mcp_required_error,
+    module_uses_mcp, run_in_tokio_runtime,
 };
 use super::*;
+use tokio::sync::watch;
 
-impl MetaRuntimeHandle {
-    fn parse_delivery_outcome_payload(
-        payload: &serde_json::Map<String, Value>,
-    ) -> DeliveryBoundaryOutcome {
-        let mut outcome = DeliveryBoundaryOutcome::default();
-        if let Some(adapter) = payload.get("adapter").and_then(Value::as_str) {
-            let adapter = adapter.trim();
-            if !adapter.is_empty() {
-                outcome.sink_adapter = Some(adapter.to_string());
+mod calls;
+mod machine;
+
+pub(super) use calls::Calls;
+use machine::CallEffect;
+
+// Each mob keeps the last 200 keyed results, whatever passed through the UI
+// history since. No unkeyed traffic can evict a replay.
+const REPLAY_KEYS_PER_MOB: usize = 200;
+
+type Answer = Result<DeliveryRecord, DeliverySendError>;
+type SharedAnswer = Result<Arc<DeliveryRecord>, DeliverySendError>;
+
+#[derive(Debug)]
+struct Flight {
+    request: Arc<DeliverySendRequest>,
+    answer: watch::Sender<Option<SharedAnswer>>,
+    // Empty on the send path. At shutdown each unfinished call takes a
+    // share of the claims before the host can release its own.
+    shutdown_claims: Vec<Arc<crate::state_dir_claim::StateDirClaim>>,
+}
+
+enum Start {
+    Replay(Arc<DeliveryRecord>),
+    Join(watch::Receiver<Option<SharedAnswer>>),
+    Invoke(Box<Dispatch>),
+}
+
+/// A single-use reservation, including one rate-window slot. Only the
+/// validated module and request travel outside the owner.
+struct Dispatch {
+    sequence: u64,
+    request: Arc<DeliverySendRequest>,
+    module: ModuleConfig,
+    pre_spawn: Option<PreSpawnData>,
+    rate_key: DeliveryRateWindowKey,
+    first_attempt_ms: u64,
+}
+
+// A missing adapter receipt and a missing transport close are different
+// observations. Only the native MCP close can establish physical cleanup.
+enum AdapterReply {
+    Received(DeliveryReceipt),
+    UnsettledClose,
+}
+
+fn missing_close(error: &RuntimeBoundaryError) -> bool {
+    matches!(
+        error,
+        RuntimeBoundaryError::Mcp(
+            McpBoundaryError::CloseFailed { .. }
+                | McpBoundaryError::CloseUnsettled { .. }
+                | McpBoundaryError::OperationFailedWithCloseFailure { .. }
+        )
+    )
+}
+
+impl Dispatch {
+    async fn invoke(&self) -> Result<AdapterReply, RuntimeBoundaryError> {
+        use futures::FutureExt;
+        std::panic::AssertUnwindSafe(self.call())
+            .catch_unwind()
+            .await
+            .unwrap_or(Ok(AdapterReply::UnsettledClose))
+    }
+
+    async fn call(&self) -> Result<AdapterReply, RuntimeBoundaryError> {
+        let arguments = serde_json::to_value(self.request.as_ref()).map_err(|_| {
+            RuntimeBoundaryError::Mcp(McpBoundaryError::InvalidToolPayload {
+                module_id: self.module.id.clone(),
+                tool: DELIVERY_SEND_MCP_TOOL.to_owned(),
+                reason: "cannot encode delivery request".to_owned(),
+            })
+        })?;
+        let mut entered = false;
+        let response = invoke_module_blocks(
+            &self.module,
+            self.pre_spawn.as_ref(),
+            DELIVERY_SEND_MCP_TOOL,
+            &arguments,
+            CORE_MODULE_MCP_TIMEOUT,
+            &mut entered,
+        )
+        .await;
+        match response {
+            Ok(blocks) => Ok(AdapterReply::Received(decode_receipt(&blocks))),
+            Err(error) if !entered => Err(error),
+            Err(error) => {
+                // A failed call or close cannot prove that the adapter did
+                // nothing. Retain the uncertain result under the same key.
+                tracing::warn!(
+                    sequence = self.sequence,
+                    "delivery receipt unavailable after module entry"
+                );
+                if missing_close(&error) {
+                    Ok(AdapterReply::UnsettledClose)
+                } else {
+                    Ok(AdapterReply::Received(unconfirmed()))
+                }
             }
         }
-        outcome.force_fail = payload
-            .get("force_fail")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        outcome
+    }
+}
+
+fn unconfirmed() -> DeliveryReceipt {
+    DeliveryReceipt {
+        status: DeliveryStatus::Unconfirmed,
+        adapter: None,
+    }
+}
+
+fn decode_receipt(blocks: &[meerkat_core::ContentBlock]) -> DeliveryReceipt {
+    // The MCP client deduplicates the text copy of structuredContent.
+    // Extra blocks could disagree. Never stitch fragments into a receipt.
+    let text = match blocks {
+        [meerkat_core::ContentBlock::Structured { data }] => data.get(),
+        [meerkat_core::ContentBlock::Text { text }] => text,
+        _ => return unconfirmed(),
+    };
+    // Serde's derived struct visitor also accepts positional arrays.
+    // The adapter contract is an object, including for legacy text bodies.
+    if !text.trim_start().starts_with('{') {
+        return unconfirmed();
     }
 
-    fn refresh_delivery_clocks_from_now(&mut self) {
-        let observed_now_ms = current_time_ms().saturating_sub(self.delivery_runtime_epoch_ms);
-        self.delivery_now_floor_ms = self.delivery_now_floor_ms.max(observed_now_ms);
-        self.delivery_clock_ms = self.delivery_clock_ms.max(self.delivery_now_floor_ms);
+    let mut receipt: DeliveryReceipt = serde_json::from_str(text).unwrap_or_else(|_| unconfirmed());
+    receipt.adapter = receipt
+        .adapter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    receipt
+}
+
+async fn wait_for_settlement(answers: Vec<watch::Receiver<Option<SharedAnswer>>>) {
+    for mut answer in answers {
+        // Retirement can notify joiners before the adapter finishes.
+        // Only settlement drops the flight's sole sender.
+        while answer.changed().await.is_ok() {}
+    }
+}
+
+// Build history fixtures with the same evidence the gateway publishes.
+// Changes to the required receipt fields then fail at compile time.
+#[cfg(test)]
+impl DeliveryRecord {
+    pub(crate) fn sent_for_test(delivery_id: &str, mob_id: Option<&str>, recipient: &str) -> Self {
+        Self {
+            receipt_contract: DeliveryReceiptContract::AdapterReceiptV1,
+            delivery_id: delivery_id.to_owned(),
+            mob_id: mob_id.map(meerkat_mob::MobId::from),
+            route_id: "route-1".to_owned(),
+            recipient: recipient.to_owned(),
+            sink: "webhook".to_owned(),
+            target_module: "delivery".to_owned(),
+            payload: serde_json::json!({ "text": "hello" }),
+            status: DeliveryStatus::Sent,
+            attempts: vec![DeliveryAttempt {
+                attempt: 1,
+                status: DeliveryStatus::Sent,
+                backoff_ms: 0,
+            }],
+            first_attempt_ms: 1,
+            final_attempt_ms: 1,
+            idempotency_key: None,
+            sink_adapter: None,
+        }
+    }
+}
+
+impl MetaRuntimeHandle {
+    fn delivery_elapsed_ms(&self) -> u64 {
+        u64::try_from(self.delivery_started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
     }
 
-    pub(super) fn next_route_resolved_timestamp_ms(&mut self) -> u64 {
-        self.refresh_delivery_clocks_from_now();
-        let latest_merged_timestamp_ms = self
+    /// Stamp each publication under the owner lock, including settlements
+    /// that complete out of reservation order. Equal timestamps sort by ID,
+    /// which could put a later delivery behind an observed routing checkpoint.
+    /// Never feed this logical increment back into rate-window accounting.
+    pub(super) fn next_delivery_event_timestamp_ms(&mut self) -> u64 {
+        let latest = self
             .merged_events
             .last()
             .map_or(0, |event| event.timestamp_ms);
-        let timestamp_ms = self.delivery_clock_ms.max(latest_merged_timestamp_ms);
-        self.delivery_clock_ms = timestamp_ms;
-        timestamp_ms
+        self.delivery_event_clock_ms = self
+            .delivery_event_clock_ms
+            .max(latest)
+            .saturating_add(1)
+            .max(
+                self.delivery_epoch_ms
+                    .saturating_add(self.delivery_elapsed_ms()),
+            );
+        self.delivery_event_clock_ms
     }
 
     fn scoped_idempotency_key(route_id: &str, idempotency_key: &str) -> String {
@@ -70,74 +232,79 @@ impl MetaRuntimeHandle {
         let earliest_window_start_ms = current_window_start_ms.saturating_sub(
             DELIVERY_RATE_WINDOW_MS.saturating_mul(DELIVERY_RATE_WINDOWS_RETAINED - 1),
         );
-        self.delivery_rate_window_counts
-            .retain(|key, _| key.window_start_ms >= earliest_window_start_ms);
-    }
-    fn next_delivery_sequence(&mut self) -> u64 {
-        Self::next_sequence(&mut self.delivery_sequence)
-    }
-    fn replay_delivery_for_scoped_idempotency(
-        &mut self,
-        provided_resolution: &RoutingResolution,
-        idempotency_key: &str,
-        payload: &Value,
-    ) -> Result<Option<DeliveryRecord>, DeliverySendError> {
-        let route_id = provided_resolution.route_id.trim();
-        let scoped_key = Self::scoped_idempotency_key(route_id, idempotency_key);
-        let Some(entry) = self.delivery_idempotency.get(&scoped_key).cloned() else {
-            return Ok(None);
-        };
-
-        if entry.payload != *payload {
-            return Err(DeliverySendError::IdempotencyPayloadMismatch);
+        while self
+            .delivery_rate_window_counts
+            .first_key_value()
+            .is_some_and(|(key, _)| key.window_start_ms < earliest_window_start_ms)
+        {
+            self.delivery_rate_window_counts.pop_first();
         }
-        if let Some(trusted_resolution) = self.routing_resolutions.get(route_id) {
-            if trusted_resolution != provided_resolution {
-                return Err(DeliverySendError::ForgedResolution);
+    }
+    /// The synchronous embedding entry and the gateway share the exact
+    /// same reservations, receipts and completion path.
+    pub fn send_delivery(&mut self, request: DeliverySendRequest) -> Answer {
+        match self.prepare_delivery(request)? {
+            Start::Replay(record) => Ok((*record).clone()),
+            Start::Join(_) => Err(DeliverySendError::DispatchBusy),
+            Start::Invoke(dispatch) => {
+                let result = run_in_tokio_runtime(dispatch.invoke());
+                self.finish_delivery(*dispatch, result)
+                    .map(|record| (*record).clone())
             }
-        } else if entry.canonical_resolution != *provided_resolution {
-            return Err(DeliverySendError::ForgedResolution);
         }
-        if let Some(existing) = self
-            .delivery_history
-            .get(&Self::delivery_history_key(
-                provided_resolution.mob_id.as_ref(),
-            ))
-            .and_then(|deliveries| {
-                deliveries
-                    .iter()
-                    .find(|record| record.delivery_id == entry.delivery_id)
-            })
-        {
-            return Ok(Some(existing.clone()));
-        }
-
-        self.delivery_idempotency.remove(&scoped_key);
-        let mut remove_reverse_index = false;
-        if let Some(scoped_keys) = self
-            .delivery_idempotency_by_delivery
-            .get_mut(&entry.delivery_id)
-        {
-            scoped_keys.retain(|candidate| candidate != &scoped_key);
-            remove_reverse_index = scoped_keys.is_empty();
-        }
-        if remove_reverse_index {
-            self.delivery_idempotency_by_delivery
-                .remove(&entry.delivery_id);
-        }
-
-        Ok(None)
     }
-    fn parse_delivery_mcp_outcome(response: &Value) -> DeliveryBoundaryOutcome {
-        let Some(payload) = response.as_object() else {
-            return DeliveryBoundaryOutcome::default();
-        };
-        Self::parse_delivery_outcome_payload(payload)
+
+    pub(crate) async fn send_on(
+        owner: &Arc<tokio::sync::Mutex<Self>>,
+        request: DeliverySendRequest,
+    ) -> Answer {
+        let start = owner.lock().await.prepare_delivery(request)?;
+        match start {
+            Start::Replay(record) => Ok((*record).clone()),
+            Start::Join(mut receiver) => {
+                let result = receiver
+                    .wait_for(Option::is_some)
+                    .await
+                    .map_err(|_| DeliverySendError::MobRetired)?;
+                result
+                    .clone()
+                    .ok_or(DeliverySendError::MobRetired)?
+                    .map(|record| (*record).clone())
+            }
+            Start::Invoke(dispatch) => {
+                // A caller going away must not release its key while the
+                // module is still running. The task owns settlement.
+                let owner = Arc::clone(owner);
+                tokio::spawn(async move {
+                    let receipt = dispatch.invoke().await;
+                    owner.lock().await.finish_delivery(*dispatch, receipt)
+                })
+                .await
+                .map_err(|_| DeliverySendError::MobRetired)?
+                .map(|record| (*record).clone())
+            }
+        }
     }
-    pub fn send_delivery(
+
+    /// Outstanding adapter calls, including retired mobs and disconnected
+    /// senders. A task removes its flight only when it settles under the lock.
+    pub fn outstanding_deliveries(&self) -> usize {
+        self.delivery_calls.outstanding()
+    }
+
+    /// Close intake and transfer custody before waiting. Dropping the wait
+    /// at a deadline never cancels a dispatch or releases its directory.
+    pub(crate) fn begin_delivery_drain(
+        &mut self,
+        claims: &[Arc<crate::state_dir_claim::StateDirClaim>],
+    ) -> impl std::future::Future<Output = ()> + Send + use<> {
+        wait_for_settlement(self.delivery_calls.close(claims))
+    }
+
+    fn prepare_delivery(
         &mut self,
         request: DeliverySendRequest,
-    ) -> Result<DeliveryRecord, DeliverySendError> {
+    ) -> Result<Start, DeliverySendError> {
         // A send is for one mob (the mob its request names, none being the
         // default mob) and takes a resolution of that mob only. This is
         // judged before anything else, a keyed replay included, so that a
@@ -145,11 +312,11 @@ impl MetaRuntimeHandle {
         // module nor the history.
         if request.resolution.mob_id != request.mob_id {
             return Err(DeliverySendError::ResolutionOfAnotherMob {
-                resolution_mob_id: request.resolution.mob_id.clone(),
-                request_mob_id: request.mob_id.clone(),
+                resolution_mob_id: request.resolution.mob_id,
+                request_mob_id: request.mob_id,
             });
         }
-        if !self.is_module_loaded("delivery") {
+        if !self.delivery_calls.accepting() || !self.is_module_loaded("delivery") {
             return Err(DeliverySendError::DeliveryModuleNotLoaded);
         }
         if let Some(idempotency_key) = request.idempotency_key.as_ref()
@@ -158,16 +325,30 @@ impl MetaRuntimeHandle {
             return Err(DeliverySendError::InvalidIdempotencyKey);
         }
 
-        if let Some(idempotency_key) = request.idempotency_key.as_deref()
-            && let Some(existing) = self.replay_delivery_for_scoped_idempotency(
-                &request.resolution,
-                idempotency_key,
-                &request.payload,
-            )?
-        {
-            return Ok(existing);
+        if let Some(key) = request.idempotency_key.as_deref() {
+            let scoped = Self::scoped_idempotency_key(&request.resolution.route_id, key);
+            if let Some(entry) = self.delivery_idempotency.get(&scoped) {
+                if request.resolution != entry.canonical_resolution {
+                    return Err(DeliverySendError::ForgedResolution);
+                }
+                if entry.record.payload != request.payload {
+                    return Err(DeliverySendError::IdempotencyPayloadMismatch);
+                }
+                return Ok(Start::Replay(Arc::clone(&entry.record)));
+            }
+            if let Some(active) = self
+                .delivery_calls
+                .matching(&request.resolution.route_id, key)
+            {
+                if active.request.resolution != request.resolution {
+                    return Err(DeliverySendError::ForgedResolution);
+                }
+                if active.request.payload != request.payload {
+                    return Err(DeliverySendError::IdempotencyPayloadMismatch);
+                }
+                return Ok(Start::Join(active.answer.subscribe()));
+            }
         }
-
         let trusted_resolution = self.trusted_resolution_for_delivery(&request.resolution)?;
         if trusted_resolution.target_module != "delivery" {
             return Err(DeliverySendError::InvalidRouteTarget(
@@ -181,11 +362,18 @@ impl MetaRuntimeHandle {
             return Err(DeliverySendError::InvalidSink);
         }
 
-        let scoped_idempotency_key = request.idempotency_key.as_ref().map(|idempotency_key| {
-            Self::scoped_idempotency_key(&trusted_resolution.route_id, idempotency_key)
-        });
-        self.refresh_delivery_clocks_from_now();
-        let rate_window_now_ms = self.delivery_now_floor_ms;
+        let Some((module, pre_spawn)) = self
+            .module_and_prespawn("delivery")
+            .filter(|(module, pre)| module_uses_mcp(module, *pre))
+        else {
+            return Err(DeliverySendError::DeliveryBoundary(mcp_required_error(
+                "delivery",
+                DELIVERY_SEND_MCP_TOOL,
+            )));
+        };
+        let module = module.clone();
+        let pre_spawn = pre_spawn.cloned();
+        let rate_window_now_ms = self.delivery_elapsed_ms();
         let window_start_ms = rate_window_now_ms - (rate_window_now_ms % DELIVERY_RATE_WINDOW_MS);
         self.prune_delivery_rate_window_counts(window_start_ms);
         let rate_key = DeliveryRateWindowKey {
@@ -206,96 +394,105 @@ impl MetaRuntimeHandle {
                 limit: trusted_resolution.rate_limit_per_minute,
             });
         }
-        let first_attempt_ms = self
-            .delivery_clock_ms
-            .saturating_add(DELIVERY_CLOCK_STEP_MS);
-        self.delivery_clock_ms = first_attempt_ms;
-
-        let boundary_outcome =
-            if let Some((delivery_module, pre_spawn)) = self.module_and_prespawn("delivery") {
-                if !module_uses_mcp(delivery_module, pre_spawn) {
-                    return Err(DeliverySendError::DeliveryBoundary(mcp_required_error(
-                        "delivery",
-                        DELIVERY_SEND_MCP_TOOL,
-                    )));
-                }
-                let mcp_response = call_module_mcp_tool_json(
-                    delivery_module,
-                    pre_spawn,
-                    DELIVERY_SEND_MCP_TOOL,
-                    &serde_json::to_value(&request).unwrap_or(Value::Null),
-                    CORE_MODULE_MCP_TIMEOUT,
-                )
-                .map_err(DeliverySendError::DeliveryBoundary)?;
-                Self::parse_delivery_mcp_outcome(&mcp_response)
-            } else {
-                return Err(DeliverySendError::DeliveryBoundary(mcp_required_error(
-                    "delivery",
-                    DELIVERY_SEND_MCP_TOOL,
-                )));
-            };
-
-        // Charge rate limit only after the boundary call succeeded — transient
-        // MCP/module failures should not burn quota.
+        let sequence = self.delivery_sequence;
+        let next = sequence
+            .checked_add(1)
+            .ok_or(DeliverySendError::DispatchBusy)?;
+        let request = Arc::new(request);
+        self.delivery_calls.start(sequence, &request)?;
+        self.delivery_sequence = next;
         self.delivery_rate_window_counts
-            .insert(rate_key, current_count.saturating_add(1));
+            .insert(rate_key.clone(), current_count + 1);
+        Ok(Start::Invoke(Box::new(Dispatch {
+            sequence,
+            request,
+            module,
+            pre_spawn,
+            rate_key,
+            first_attempt_ms: self.delivery_epoch_ms.saturating_add(rate_window_now_ms),
+        })))
+    }
 
-        let should_force_fail = request
-            .payload
-            .get("force_fail")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-            || boundary_outcome.force_fail;
-        let mut attempts = Vec::new();
-        let status = if should_force_fail {
-            "failed".to_string()
-        } else {
-            "sent".to_string()
+    fn finish_delivery(
+        &mut self,
+        dispatch: Dispatch,
+        reply: Result<AdapterReply, RuntimeBoundaryError>,
+    ) -> SharedAnswer {
+        let (receipt, closed) = match reply {
+            Ok(AdapterReply::Received(receipt)) => (Ok(receipt), true),
+            Ok(AdapterReply::UnsettledClose) => (Ok(unconfirmed()), false),
+            Err(error) => {
+                let closed = !missing_close(&error);
+                (Err(error), closed)
+            }
         };
-        let total_attempts = trusted_resolution.retry_max.saturating_add(1);
-        for attempt in 1..=total_attempts {
-            let is_final_attempt = attempt == total_attempts;
-            attempts.push(DeliveryAttempt {
-                attempt,
-                status: if is_final_attempt {
-                    status.clone()
-                } else {
-                    "transient_failure".to_string()
-                },
-                backoff_ms: if is_final_attempt {
-                    0
-                } else {
-                    trusted_resolution.backoff_ms
-                },
-            });
-        }
+        let Some((flight, effect)) = self
+            .delivery_calls
+            .finish(&dispatch, receipt.is_ok(), closed)
+        else {
+            return Err(DeliverySendError::MobRetired);
+        };
+        drop(flight.request);
+        let answer = match (effect, receipt) {
+            (CallEffect::Record, Ok(receipt)) => Ok(self.record_dispatch(dispatch, receipt)),
+            (CallEffect::ReleaseQuota, Err(error)) => {
+                // No tools/call was attempted.
+                if let Some(n) = self.delivery_rate_window_counts.get_mut(&dispatch.rate_key) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        self.delivery_rate_window_counts.remove(&dispatch.rate_key);
+                    }
+                }
+                Err(DeliverySendError::DeliveryBoundary(error))
+            }
+            // The revoked address can never receive late evidence. An
+            // unrecognized effect must not commit to history either.
+            (CallEffect::SuppressReply, _) => return Err(DeliverySendError::MobRetired),
+            _ => Err(DeliverySendError::DispatchBusy),
+        };
+        flight.answer.send_replace(Some(answer.clone()));
+        answer
+    }
 
-        let delivery_sequence = self.next_delivery_sequence();
+    fn record_dispatch(
+        &mut self,
+        dispatch: Dispatch,
+        receipt: DeliveryReceipt,
+    ) -> Arc<DeliveryRecord> {
+        let delivery_sequence = dispatch.sequence;
         let delivery_id = format!("delivery-{delivery_sequence:06}");
-        let final_attempt_ms = first_attempt_ms.saturating_add(
-            trusted_resolution
-                .backoff_ms
-                .saturating_mul(u64::from(trusted_resolution.retry_max)),
-        );
+        let request = Arc::unwrap_or_clone(dispatch.request);
+        let trusted_resolution = request.resolution;
+        let first_attempt_ms = dispatch.first_attempt_ms;
+        let final_attempt_ms = first_attempt_ms;
+        let status = receipt.status;
+        let attempts = vec![DeliveryAttempt {
+            attempt: 1,
+            status,
+            backoff_ms: 0,
+        }];
+        let timestamp_ms = self.next_delivery_event_timestamp_ms();
         let record = DeliveryRecord {
-            delivery_id: delivery_id.clone(),
+            receipt_contract: DeliveryReceiptContract::AdapterReceiptV1,
+            delivery_id,
             route_id: trusted_resolution.route_id.clone(),
-            mob_id: request.mob_id.clone(),
+            mob_id: request.mob_id,
             recipient: trusted_resolution.recipient.clone(),
             sink: trusted_resolution.sink.clone(),
             target_module: trusted_resolution.target_module.clone(),
-            payload: request.payload.clone(),
+            payload: request.payload,
             status,
             attempts,
             first_attempt_ms,
             final_attempt_ms,
-            idempotency_key: request.idempotency_key.clone(),
-            sink_adapter: boundary_outcome.sink_adapter,
+            idempotency_key: request.idempotency_key,
+            sink_adapter: receipt.adapter,
         };
 
         // The event names the delivery's mob as the record does: left out
         // for the default mob.
         let mut event_payload = serde_json::json!({
+            "receipt_contract": record.receipt_contract,
             "delivery_id": record.delivery_id,
             "route_id": record.route_id,
             "recipient": record.recipient,
@@ -316,7 +513,7 @@ impl MetaRuntimeHandle {
             EventEnvelope {
                 event_id: format!("evt-delivery-{delivery_sequence:06}"),
                 source: "module".to_string(),
-                timestamp_ms: final_attempt_ms,
+                timestamp_ms,
                 event: UnifiedEvent::Module(ModuleEvent {
                     module: "delivery".to_string(),
                     event_type: "send".to_string(),
@@ -324,48 +521,32 @@ impl MetaRuntimeHandle {
                 }),
             },
         );
-        self.delivery_clock_ms = self.delivery_clock_ms.max(final_attempt_ms);
 
-        if let Some(scoped_key) = scoped_idempotency_key {
+        let mob = Self::delivery_history_key(record.mob_id.as_ref());
+        let record = Arc::new(record);
+        if let Some(key) = &record.idempotency_key {
+            let scoped = Self::scoped_idempotency_key(&record.route_id, key);
             self.delivery_idempotency.insert(
-                scoped_key.clone(),
+                scoped.clone(),
                 DeliveryIdempotencyEntry {
-                    delivery_id: delivery_id.clone(),
-                    payload: request.payload.clone(),
+                    record: Arc::clone(&record),
                     canonical_resolution: trusted_resolution,
                 },
             );
-            self.delivery_idempotency_by_delivery
-                .entry(delivery_id)
-                .or_default()
-                .push(scoped_key);
-        }
-        // A mob keeps its own newest deliveries: only this mob's oldest are
-        // dropped, and with each its idempotency entries.
-        let deliveries = self
-            .delivery_history
-            .entry(Self::delivery_history_key(record.mob_id.as_ref()))
-            .or_default();
-        deliveries.push(record.clone());
-        let mut dropped = Vec::new();
-        while deliveries.len() > DELIVERY_HISTORY_LIMIT_MAX {
-            dropped.push(deliveries.remove(0).delivery_id);
-        }
-        for delivery_id in dropped {
-            self.forget_delivery_idempotency(&delivery_id);
-        }
-
-        Ok(record)
-    }
-
-    /// Drop the idempotency entries of a delivery the history no longer
-    /// keeps.
-    fn forget_delivery_idempotency(&mut self, delivery_id: &str) {
-        if let Some(scoped_keys) = self.delivery_idempotency_by_delivery.remove(delivery_id) {
-            for scoped_key in scoped_keys {
-                self.delivery_idempotency.remove(&scoped_key);
+            let keys = self.delivery_replay_order.entry(mob.clone()).or_default();
+            keys.push_back(scoped);
+            if keys.len() > REPLAY_KEYS_PER_MOB
+                && let Some(oldest) = keys.pop_front()
+            {
+                self.delivery_idempotency.remove(&oldest);
             }
         }
+        let deliveries = self.delivery_history.entry(mob).or_default();
+        deliveries.push_back(Arc::clone(&record));
+        if deliveries.len() > DELIVERY_HISTORY_LIMIT_MAX {
+            deliveries.pop_front();
+        }
+        record
     }
 
     /// Forget what the host keeps of one mob: its routes, the resolutions
@@ -380,13 +561,17 @@ impl MetaRuntimeHandle {
     pub fn forget_mob(&mut self, mob_id: &meerkat_mob::MobId) {
         self.runtime_routes
             .retain(|_, route| route.mob_id.as_ref() != Some(mob_id));
-        let forgotten = self
-            .delivery_history
-            .remove(&Self::delivery_history_key(Some(mob_id)))
-            .unwrap_or_default();
-        for record in forgotten {
-            self.forget_delivery_idempotency(&record.delivery_id);
+        let mob = Self::delivery_history_key(Some(mob_id));
+        self.delivery_history.remove(&mob);
+        for key in self
+            .delivery_replay_order
+            .remove(&mob)
+            .into_iter()
+            .flatten()
+        {
+            self.delivery_idempotency.remove(&key);
         }
+        self.delivery_calls.withdraw(mob_id);
         self.routing_resolutions
             .retain(|_, resolution| resolution.mob_id.as_ref() != Some(mob_id));
         let kept = &self.routing_resolutions;
@@ -402,7 +587,7 @@ impl MetaRuntimeHandle {
         self.delivery_history
             .entry(Self::delivery_history_key(record.mob_id.as_ref()))
             .or_default()
-            .push(record);
+            .push_back(Arc::new(record));
     }
 
     pub fn delivery_history(&self, request: DeliveryHistoryRequest) -> DeliveryHistoryResponse {
@@ -418,12 +603,11 @@ impl MetaRuntimeHandle {
             .filter(|value| !value.is_empty());
 
         // The deliveries of the mob the request names, and of no other.
-        let deliveries = self
+        let mut deliveries = self
             .delivery_history
             .get(&Self::delivery_history_key(request.mob_id.as_ref()))
-            .map(Vec::as_slice)
-            .unwrap_or_default()
-            .iter()
+            .into_iter()
+            .flatten()
             .filter(|record| {
                 recipient_filter
                     .as_ref()
@@ -435,16 +619,183 @@ impl MetaRuntimeHandle {
                     .is_none_or(|sink| record.sink == **sink)
             })
             .rev()
-            .take(request.limit)
-            .cloned()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
+            .take(request.limit.min(DELIVERY_HISTORY_LIMIT_MAX))
+            .map(|record| record.as_ref().clone())
             .collect::<Vec<_>>();
+        deliveries.reverse();
 
         DeliveryHistoryResponse { deliveries }
     }
     pub fn delivery_rate_window_count_entries(&self) -> usize {
         self.delivery_rate_window_counts.len()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod settlement_tests {
+    use super::*;
+
+    fn owner() -> MetaRuntimeHandle {
+        crate::start_meta_runtime(
+            crate::MetaConfig {
+                modules: vec![],
+                discovery: crate::DiscoverySpec {
+                    namespace: "delivery-settlement".into(),
+                    modules: vec![],
+                },
+                pre_spawn: vec![],
+            },
+            vec![EventEnvelope {
+                event_id: "checkpoint".into(),
+                source: "agent".into(),
+                timestamp_ms: 6_000_000_000_000,
+                event: UnifiedEvent::Agent {
+                    agent_id: "worker".into(),
+                    event_type: "interaction_complete".into(),
+                    payload: None,
+                },
+            }],
+            std::time::Duration::from_secs(1),
+        )
+        .expect("start module owner")
+    }
+
+    // Hold the single-use dispatch at the adapter boundary. The process
+    // tests run a real adapter. This fixture controls the exact return order.
+    fn reserve(owner: &mut MetaRuntimeHandle, sequence: u64, mob: Option<&str>) -> Dispatch {
+        let mob_id = mob.map(meerkat_mob::MobId::from);
+        let request = Arc::new(DeliverySendRequest {
+            mob_id: mob_id.clone(),
+            resolution: RoutingResolution {
+                mob_id,
+                route_id: "route".into(),
+                recipient: "desk".into(),
+                channel: "test".into(),
+                sink: "mail".into(),
+                target_module: "delivery".into(),
+                retry_max: 0,
+                backoff_ms: 0,
+                rate_limit_per_minute: 10,
+            },
+            payload: Value::Null,
+            idempotency_key: Some(sequence.to_string()),
+        });
+        owner
+            .delivery_calls
+            .start(sequence, &request)
+            .expect("reservation");
+        Dispatch {
+            sequence,
+            request,
+            module: crate::ModuleConfig {
+                id: "delivery".into(),
+                command: String::new(),
+                args: vec![],
+                restart_policy: crate::RestartPolicy::Never,
+            },
+            pre_spawn: None,
+            rate_key: DeliveryRateWindowKey {
+                route_id: "route".into(),
+                recipient: "desk".into(),
+                sink: "mail".into(),
+                window_start_ms: 0,
+            },
+            first_attempt_ms: 10,
+        }
+    }
+
+    #[tokio::test]
+    async fn retirement_notifies_joiners_without_settling_the_dispatch() {
+        let mut runtime = owner();
+        let dispatch = reserve(&mut runtime, 0, Some("retiring"));
+        let reply = runtime
+            .delivery_calls
+            .matching("route", "0")
+            .expect("join")
+            .answer
+            .subscribe();
+        let mut drain = std::pin::pin!(runtime.begin_delivery_drain(&[]));
+        assert!(futures::poll!(drain.as_mut()).is_pending());
+        runtime.forget_mob(&meerkat_mob::MobId::from("retiring"));
+        assert!(matches!(
+            *reply.borrow(),
+            Some(Err(DeliverySendError::MobRetired))
+        ));
+        assert!(futures::poll!(drain.as_mut()).is_pending());
+        assert_eq!(
+            runtime.shutdown().delivery_settlement,
+            DeliverySettlement::Outstanding { count: 1 }
+        );
+        assert_eq!(
+            runtime.finish_delivery(dispatch, Ok(AdapterReply::Received(unconfirmed()))),
+            Err(DeliverySendError::MobRetired)
+        );
+        assert!(futures::poll!(drain.as_mut()).is_ready());
+        assert!(runtime.shutdown().delivery_settlement.is_drained());
+        assert_eq!(runtime.merged_events().len(), 1, "no late publication");
+    }
+
+    #[test]
+    fn a_native_close_failure_withholds_cleanup_even_when_a_later_call_settles() {
+        for entered in [false, true] {
+            let mut runtime = owner();
+            let dispatch = reserve(&mut runtime, 0, None);
+            let error = RuntimeBoundaryError::Mcp(McpBoundaryError::CloseUnsettled {
+                module_id: "delivery".into(),
+                class: crate::McpCloseUnsettledClass::StdoutOpen,
+            });
+            assert!(missing_close(&error));
+            if entered {
+                let receipt = runtime
+                    .finish_delivery(dispatch, Ok(AdapterReply::UnsettledClose))
+                    .expect("the attempted dispatch stays in history");
+                assert_eq!(receipt.status, DeliveryStatus::Unconfirmed);
+            } else {
+                assert!(matches!(
+                    runtime.finish_delivery(dispatch, Err(error)),
+                    Err(DeliverySendError::DeliveryBoundary(_))
+                ));
+            }
+            let other = reserve(&mut runtime, 1, None);
+            runtime
+                .finish_delivery(other, Ok(AdapterReply::Received(unconfirmed())))
+                .expect("a missing receipt alone is not a failed close");
+            assert_eq!(runtime.outstanding_deliveries(), 0);
+            assert_eq!(
+                runtime.shutdown().delivery_settlement,
+                DeliverySettlement::UnsettledClose
+            );
+        }
+    }
+
+    #[test]
+    fn reverse_completion_cannot_insert_behind_an_observed_delivery() {
+        let mut runtime = owner();
+        let first = reserve(&mut runtime, 0, None);
+        let second = reserve(&mut runtime, 1, None);
+        runtime
+            .finish_delivery(second, Ok(AdapterReply::Received(unconfirmed())))
+            .expect("second returns first");
+        let checkpoint = runtime
+            .merged_events()
+            .last()
+            .expect("second event")
+            .event_id
+            .clone();
+        runtime
+            .finish_delivery(first, Ok(AdapterReply::Received(unconfirmed())))
+            .expect("first returns last");
+        let replay = runtime
+            .subscribe_events(SubscribeRequest {
+                last_event_id: Some(checkpoint),
+                ..SubscribeRequest::default()
+            })
+            .expect("resume");
+        assert_eq!(replay.events.len(), 2);
+        assert_eq!(replay.events[0].event_id, "evt-delivery-000001");
+        assert_eq!(replay.events[1].event_id, "evt-delivery-000000");
+        assert!(replay.events[1].timestamp_ms > replay.events[0].timestamp_ms);
+        assert!(runtime.shutdown().delivery_settlement.is_drained());
     }
 }

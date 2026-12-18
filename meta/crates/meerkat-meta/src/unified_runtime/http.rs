@@ -614,8 +614,8 @@ impl UnifiedRuntime {
             let unsettled = projection.unsettled_send_count().await;
             tracing::warn!(
                 unsettled,
-                "candidate launch census: the console sends a previous process left unsettled \
-                 stay so; the authoritative launch settles them at its startup"
+                first_page_only = true,
+                "candidate launch census: leaves unsettled console sends to the authoritative launch"
             );
             return;
         }
@@ -624,7 +624,9 @@ impl UnifiedRuntime {
             tracing::info!(
                 examined = outcome.examined,
                 delivered = outcome.delivered,
-                "reconciled interrupted console sends"
+                lost = outcome.lost,
+                completed = outcome.completed,
+                "reconciled the first page of interrupted console sends"
             );
         }
     }

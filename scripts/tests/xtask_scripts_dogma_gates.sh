@@ -144,6 +144,14 @@ for grant_input in crates/meerkat-authorization/src/grants/mod.rs crates/meerkat
     bad "machine-authority-changed ignored grant authority input $grant_input"
   fi
 done
+# The files package binds the generated upload machine and realizes storage effects.
+for file_input in crates/meerkat-files/src/lifecycle.rs crates/meerkat-files/src/storage.rs; do
+  if scripts/machine-authority-changed -- "$file_input" >/dev/null; then
+    ok "machine-authority-changed protects file authority input $file_input"
+  else
+    bad "machine-authority-changed ignored file authority input $file_input"
+  fi
+done
 # The scoped tool grant machine's production owner and its service apply the
 # generated ToolGrantLifecycleMachine inputs.
 for tool_grant_input in crates/meerkat-runtime/src/tool_grant/dsl.rs crates/meerkat-runtime/src/tool_grant/service.rs; do
@@ -3585,7 +3593,7 @@ else
   bad "setup-tlc-ci is missing, unpinned, off the mirror, or no longer reports the jar digest"
 fi
 if [ -z "$(grep -rlF 'tlaplus/tlaplus/releases' .github)" ] \
-  && [ "$(grep -rlF 'uses: ./.github/actions/setup-tlc-ci' .github | sort | tr '\n' ' ')" = ".github/actions/setup-buildbuddy-ci/action.yml .github/workflows/cargo.yml .github/workflows/ci.yml .github/workflows/nightly.yml " ]; then
+  && [ "$(grep -rlF 'uses: ./.github/actions/setup-tlc-ci' .github | sort | tr '\n' ' ')" = ".github/actions/setup-buildbuddy-ci/action.yml .github/workflows/cargo.yml .github/workflows/ci.yml .github/workflows/meta-ci.yml .github/workflows/nightly.yml " ]; then
   ok "every TLC install goes through setup-tlc-ci; no workflow downloads the rolling tlaplus jar"
 else
   bad "a workflow or action installs TLC outside setup-tlc-ci, or downloads the rolling tlaplus jar"

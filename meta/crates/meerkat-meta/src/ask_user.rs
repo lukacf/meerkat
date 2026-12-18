@@ -1543,20 +1543,43 @@ pub(crate) fn question_set_askers(
     Ok(askers)
 }
 
-/// The question set the pending id `pending_id` names in `decisions`, open
-/// or ended; `None` for an id that names none (not a decision id, no such
-/// decision, a decision of another kind, a body this version cannot read),
-/// which a decide route then answers as any unknown pending id.
-pub(crate) fn held_question_set(
-    decisions: &RuntimeDecisions,
-    pending_id: &str,
-) -> Option<HeldQuestionSet> {
-    if !is_decision_id(pending_id) || !decisions.is_available() {
+/// The two families of durable decisions answerable on the approval
+/// surface. A held action has its own disjoint id and performs no store
+/// read here. Both transports classify with one typed observation. The
+/// decision owner still checks the live phase and the presented digest.
+pub(crate) enum NamedApproval {
+    Questions(RuntimeDecisions, Box<HeldQuestionSet>),
+    Alert(RuntimeDecisions, Box<alerts::HeldAlert>),
+}
+
+pub(crate) fn named_approval(
+    slot: &AskUserSlot,
+    params: &serde_json::Value,
+) -> Option<NamedApproval> {
+    let pending_id = params
+        .get("pending_id")
+        .and_then(serde_json::Value::as_str)?
+        .trim();
+    if !is_decision_id(pending_id) {
         return None;
     }
-    let decision_id = DecisionId::new(pending_id.to_owned()).ok()?;
-    let row = decisions.owner().get(&decision_id).ok()?;
-    HeldQuestionSet::of(row).ok()
+    let decisions = slot.decisions()?;
+    if !decisions.is_available() {
+        return None;
+    }
+    let id = DecisionId::new(pending_id.to_owned()).ok()?;
+    let row = decisions.owner().get(&id).ok()?;
+    match row.descriptor.kind.as_str() {
+        ASK_USER_QUESTIONS_KIND => Some(NamedApproval::Questions(
+            decisions,
+            Box::new(HeldQuestionSet::of(row).ok()?),
+        )),
+        meerkat_runtime::alert_user::ALERT_USER_ALERT_KIND => Some(NamedApproval::Alert(
+            decisions,
+            Box::new(alerts::HeldAlert::of(row).ok()?),
+        )),
+        _ => None,
+    }
 }
 
 /// What a person decided of a question set.

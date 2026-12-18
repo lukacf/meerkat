@@ -43,6 +43,7 @@ mod test_state_directory;
 
 pub mod access;
 pub mod actor_loop_health;
+pub(crate) mod approval_operations;
 pub mod ask_user;
 pub mod auth;
 pub mod baseline;
@@ -81,6 +82,9 @@ pub mod durable_decisions;
 #[cfg(feature = "extension-state")]
 pub mod extension_state;
 pub(crate) mod fallback_wake;
+pub(crate) mod file_host;
+mod file_tools;
+mod file_workspace;
 pub(crate) mod flow_role_targets;
 pub mod fork;
 pub mod gateway_composition;
@@ -126,6 +130,7 @@ pub mod mocks;
 pub(crate) mod native_realm;
 pub mod native_startup;
 pub(crate) mod operator_notice;
+pub(crate) mod peer_files;
 pub mod personal_accounts;
 pub(crate) mod placed_member_limits;
 pub(crate) mod private_owners;
@@ -231,10 +236,10 @@ pub use console_aggregator::{
     ConsoleFrameSourceKind, ConsoleFrameStatus, ConsoleIdentityInspection, ConsoleIdentityRecord,
     ConsoleInteractionAccepted as ConsoleTimelineInteractionAccepted, ConsoleLogError,
     ConsoleLogResult, ConsoleLogStore, ConsoleReplayUnavailable, ConsoleRuntimeRegistration,
-    ConsoleSendDedupeDurability, ConsoleSendRequest, ConsoleSender, ConsoleTimelineEvent,
-    ConsoleTimelineMode, ConsoleTimelinePage, ConsoleTimelineQuery, ConsoleTimelineQueryError,
-    ConsoleTimelineQueryResult, ConsoleTimelineWindowPage, ConsoleTimelineWindowQuery,
-    ConsoleTurnOrigin, ConsoleVisibility, ConsoleVisibilityPolicy,
+    ConsoleSendCommit, ConsoleSendDedupeDurability, ConsoleSendRequest, ConsoleSender,
+    ConsoleTimelineEvent, ConsoleTimelineMode, ConsoleTimelinePage, ConsoleTimelineQuery,
+    ConsoleTimelineQueryError, ConsoleTimelineQueryResult, ConsoleTimelineWindowPage,
+    ConsoleTimelineWindowQuery, ConsoleTurnOrigin, ConsoleVisibility, ConsoleVisibilityPolicy,
     HideImplicitDelegateMembersConsoleVisibilityPolicy, InMemoryConsoleLogStore,
     MetaConsoleAggregator, NestedMobListing, NewConsoleFrame, ReplaySubscriptionEffect,
     ReplaySubscriptionState, ReplaySubscriptionTransition, SendEffect, SendState, SendTransition,
@@ -381,29 +386,30 @@ pub use runtime::{
     BigQuerySessionStoreError, CONSOLE_HUMAN_TRUST_DOMAIN_PREFIX, ConfigResolutionError,
     ConsoleAgentLiveSnapshot, ConsoleHumanNotCurrent, ConsoleLiveSnapshot, ConsoleMob,
     ConsoleMobState, ConsoleModelCapabilities, ConsoleRestJsonRequest, ConsoleRestJsonResponse,
-    CurrentConsoleHumanEvidence, DecisionRuntimeError, GatingAuditEntry, GatingAuditPage,
-    GatingDecideError, GatingDecideRequest, GatingDecider, GatingDecision, GatingDecisionResult,
-    GatingEscalationRoutes, GatingEvaluateRequest, GatingEvaluateResult, GatingIdUnavailable,
-    GatingNoticeBatch, GatingOrigin, GatingOutcome, GatingPendingEntry, GatingRiskTier,
-    GatingStateRestoreError, GatingStateSnapshot, GatingWithdrawError, GatingWithdrawRequest,
-    GatingWithdrawResult, IdentityRotationIntent, IdentityToolRecord, InMemoryMetadataStore,
-    JsonFileSessionStore, JsonFileSessionStoreError, JsonStoreLockRecord, LifecycleEffectFailure,
-    LifecycleEffectFailureCause, LifecycleEffectIntent, LifecycleEffectKind, LifecycleEffectVerb,
-    LifecycleEvent, LifecycleIntentKey, LifecycleIntentSlot, LifecycleProjectionBacklog,
-    LifecycleProjectionCursor, LifecycleStage, LocalJsonMemoryBackendConfig,
-    LocalJsonMemoryStoreError, McpBoundaryError, MemberIdleRetireOverrideRecord, MemoryAssertion,
-    MemoryBackendConfig, MemoryConflictSignal, MemoryIndexError, MemoryIndexRequest,
-    MemoryIndexResult, MemoryQueryRequest, MemoryQueryResult, MemoryStoreInfo, MetaRuntimeError,
-    MetaRuntimeHandle, MetadataScope, MetadataStoreError, MobRecordsRelease, ModuleCleanupFailure,
-    ModuleCleanupObservation, ModuleCleanupOperation, ModuleCleanupPhase,
-    ModuleCleanupProcessObservation, ModuleCleanupReapedProcess, ModuleHealthState,
-    ModuleHealthTransition, ModuleRouteError, ModuleRouteRequest, ModuleRouteResponse,
-    NormalizationError, PersistentMetadataStore, RecordRetention, RpcRouteError, RpcRuntimeError,
-    RuntimeBoundaryError, RuntimeDecisionInputs, RuntimeDecisionState, RuntimeFromConfigError,
-    RuntimeMetadataTable, RuntimeMutationError, RuntimeOptions, RuntimeRoute,
-    RuntimeRouteMutationError, RuntimeShutdownReport, SessionPersistenceRow, SessionStoreContract,
-    SessionStoreKind, SqliteMetadataStore, SubscribeRequest, SubscribeResponse, SubscribeScope,
-    SupervisorReport, TrustedOidcRuntimeConfig, WILDCARD_ROUTE, build_runtime_decision_state,
+    CurrentConsoleHumanEvidence, DecisionRuntimeError, DeliverySettlement, GatingAuditEntry,
+    GatingAuditPage, GatingDecideError, GatingDecideRequest, GatingDecider, GatingDecision,
+    GatingDecisionResult, GatingEscalationRoutes, GatingEvaluateRequest, GatingEvaluateResult,
+    GatingIdUnavailable, GatingNoticeBatch, GatingOrigin, GatingOutcome, GatingPendingEntry,
+    GatingRiskTier, GatingStateRestoreError, GatingStateSnapshot, GatingWithdrawError,
+    GatingWithdrawRequest, GatingWithdrawResult, IdentityRotationIntent, IdentityToolRecord,
+    InMemoryMetadataStore, JsonFileSessionStore, JsonFileSessionStoreError, JsonStoreLockRecord,
+    LifecycleEffectFailure, LifecycleEffectFailureCause, LifecycleEffectIntent,
+    LifecycleEffectKind, LifecycleEffectVerb, LifecycleEvent, LifecycleIntentKey,
+    LifecycleIntentSlot, LifecycleProjectionBacklog, LifecycleProjectionCursor, LifecycleStage,
+    LocalJsonMemoryBackendConfig, LocalJsonMemoryStoreError, McpBoundaryError,
+    MemberIdleRetireOverrideRecord, MemoryAssertion, MemoryBackendConfig, MemoryConflictSignal,
+    MemoryIndexError, MemoryIndexRequest, MemoryIndexResult, MemoryQueryRequest, MemoryQueryResult,
+    MemoryStoreInfo, MetaRuntimeError, MetaRuntimeHandle, MetadataScope, MetadataStoreError,
+    MobRecordsRelease, ModuleCleanupFailure, ModuleCleanupObservation, ModuleCleanupOperation,
+    ModuleCleanupPhase, ModuleCleanupProcessObservation, ModuleCleanupReapedProcess,
+    ModuleHealthState, ModuleHealthTransition, ModuleRouteError, ModuleRouteRequest,
+    ModuleRouteResponse, NormalizationError, PersistentMetadataStore, RecordRetention,
+    RpcRouteError, RpcRuntimeError, RuntimeBoundaryError, RuntimeDecisionInputs,
+    RuntimeDecisionState, RuntimeFromConfigError, RuntimeMetadataTable, RuntimeMutationError,
+    RuntimeOptions, RuntimeRoute, RuntimeRouteMutationError, RuntimeShutdownReport,
+    SessionPersistenceRow, SessionStoreContract, SessionStoreKind, SqliteMetadataStore,
+    SubscribeRequest, SubscribeResponse, SubscribeScope, SupervisorReport,
+    TrustedOidcRuntimeConfig, WILDCARD_ROUTE, build_runtime_decision_state,
     handle_console_rest_json_route, handle_console_rest_json_route_with_snapshot,
     handle_console_rest_json_route_with_snapshot_and_access, materialize_latest_session_rows,
     materialize_live_session_rows, normalize_event_line, route_module_call,

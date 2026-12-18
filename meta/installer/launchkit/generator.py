@@ -136,7 +136,23 @@ def _readme(spec, runtime):
     if "github" in spec.connections:
         connector_notes.append("- **GitHub:** create a [fine-grained token](https://docs.github.com/en/rest/issues/issues#list-repository-issues) scoped to the selected repository with read-only Issues permission. Set `GITHUB_TOKEN` and `GITHUB_REPOSITORY=owner/name`. This starter reads issues; it does not push code or post comments.")
     if "telegram" in spec.connections:
-        connector_notes.append("- **Telegram:** create a dedicated bot with BotFather, set `TELEGRAM_BOT_TOKEN`, and set `TELEGRAM_ALLOWED_CHAT_IDS` to the numeric IDs of chats you trust (comma-separated, no wildcard). During local setup, send the bot a message and accept the optional chat-ID lookup; choose only IDs you recognize. The app long-polls new text messages, forwards admitted user text to your coordinator, and sends the reply only to that same admitted chat. Bot messages, other update types, unlisted chats, and messages older than the first bridge startup are ignored. Existing webhooks or a competing bot poller cause a clear startup error; they are never deleted automatically. See the official [`getUpdates` contract](https://core.telegram.org/bots/api#getupdates). The cursor is persisted before delivery, so a crash can lose a reply but cannot redeliver work. All allowed chats share this coordinator's conversation; only allow chats that may share context. Run a single copy of the bot bridge.")
+        connector_notes.append(
+            "- **Telegram** — Create a dedicated bot with BotFather, set `TELEGRAM_BOT_TOKEN`, and set "
+            "`TELEGRAM_ALLOWED_CHAT_IDS` to the numeric IDs of chats you trust (comma-separated, no wildcard). "
+            "During local setup, send the bot a message and accept the optional chat-ID lookup. Choose only IDs "
+            "you recognize. All allowed chats share the coordinator's conversation.\n"
+            "  - The bridge forwards text messages to the coordinator and replies in the admitted chat. "
+            "It ignores bots, unlisted chats, edits and messages older than its first startup.\n"
+            "  - The bridge accepts text only. It rejects attachments and their captions before starting an "
+            "agent turn. When it can verify the reply route, it sends one notice in the original conversation. "
+            "Send your question as a text message.\n"
+            "  - Keep `data/telegram-state.json` private. It stores the receive cursor and up to 64 recent "
+            "attachment receipts with identifiers, part outcomes and notice delivery status. A crash can lose "
+            "a reply. The bridge records uncertain delivery as `unknown` and skips replay to avoid duplicates.\n"
+            "  - Run a single copy of the bridge. Existing webhooks or a competing bot poller cause a startup "
+            "error. The bridge never removes them. See the official "
+            "[`getUpdates` contract](https://core.telegram.org/bots/api#getupdates)."
+        )
     return f"""# {spec.project.name}
 
 {spec.project.description}

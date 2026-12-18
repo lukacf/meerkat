@@ -147,8 +147,10 @@ fn handle_request(module: &str, request: &Value) -> Value {
             }
             maybe_delay(module, "list_tools", None);
             append_log(&format!("{module}:list_tools"));
+            let hidden = env::var("META_PHASE_C_HIDE_TOOL").ok();
             let tools = tool_descriptors(module)
                 .into_iter()
+                .filter(|(name, _)| Some(*name) != hidden.as_deref())
                 .map(|(name, description)| {
                     json!({
                         "name": name,
@@ -231,10 +233,14 @@ fn handle_tool_call(module: &str, id: Value, request: &Value) -> Value {
                     .and_then(|payload| payload.get("force_adapter_fail"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-            json!({
-                "adapter": adapter,
-                "force_fail": force_fail,
-            })
+            args.pointer("/payload/fixture_receipt")
+                .cloned()
+                .unwrap_or_else(|| {
+                    json!({
+                        "adapter": adapter,
+                        "status": if force_fail { "failed" } else { "sent" },
+                    })
+                })
         }
         ("memory", "memory.conflict_read") => {
             let entity = args
@@ -284,16 +290,16 @@ fn handle_tool_call(module: &str, id: Value, request: &Value) -> Value {
         }
     };
 
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": {
-            "content": [{
-                "type": "text",
-                "text": payload.to_string()
-            }]
+    let mut result = json!({"content":[{"type":"text", "text":payload.to_string()}]});
+    if tool_name == "delivery.send" {
+        if let Some(structured) = args.pointer("/payload/fixture_structured") {
+            result["structuredContent"] = structured.clone();
         }
-    })
+        if let Some(blocks) = args.pointer("/payload/fixture_blocks") {
+            result["content"] = blocks.clone();
+        }
+    }
+    json!({"jsonrpc":"2.0", "id":id,"result":result})
 }
 
 fn tool_descriptors(module: &str) -> Vec<(&'static str, &'static str)> {

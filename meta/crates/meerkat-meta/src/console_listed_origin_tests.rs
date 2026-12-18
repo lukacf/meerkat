@@ -271,6 +271,40 @@ async fn personal_token_management_refuses_a_listed_origin_preflight() {
     );
 }
 
+/// File requests stay at the issuing gateway. A listed origin gets neither
+/// a successful preflight nor permission to read a refused POST.
+#[tokio::test]
+async fn file_routes_do_not_grant_a_listed_origin_access() {
+    let enforcing = access_control(true);
+    for access in [None, Some(&enforcing)] {
+        let router = listing_router(access);
+        for path in [
+            "/console/files/v1/list",
+            "/console/files/v1/chunks/upload/1/0",
+        ] {
+            for (req, expected) in [
+                (
+                    preflight("POST", path, LISTED),
+                    StatusCode::METHOD_NOT_ALLOWED,
+                ),
+                (
+                    bare(request("POST", path, Some(LISTED), None)),
+                    StatusCode::UNAUTHORIZED,
+                ),
+            ] {
+                let (status, headers, _) = answer(&router, req).await;
+                assert_eq!(status, expected, "{path}");
+                assert!(
+                    headers
+                        .iter()
+                        .all(|(name, _)| !name.starts_with("access-control-")),
+                    "{path}: {headers:?}"
+                );
+            }
+        }
+    }
+}
+
 /// Every shared route of the Console answers the preflight of a listed origin:
 /// 204, no body and exactly the six headers of the contract beside what the
 /// route answers every `OPTIONS` request with, whether the gateway has an
@@ -610,13 +644,38 @@ async fn the_experience_carries_the_gateways_the_host_lists() {
 /// mounts, in its order, each path parameter written as the rows write it,
 /// and the place of the layer that answers listed origins, which holds the
 /// routes mounted before it and none mounted after. Empty when the list is
-/// the router's and only the credential route follows the layer.
+/// the router's and only the file and credential routes follow the layer.
 fn door_findings(source: &str) -> Vec<String> {
+    door_findings_with_files(source, include_str!("http_console/files.rs"))
+}
+
+const FILE_MERGE: &str = "let router = router.merge(files::routes());";
+const LOCAL_POSTS: [&str; 3] = [
+    "/console/files/v1/{operation}",
+    "/console/files/v1/chunks/{upload_id}/{attempt}/{offset}",
+    "/console/mcp/token",
+];
+
+fn door_findings_with_files(source: &str, files: &str) -> Vec<String> {
     let Some(start) = source.find("fn console_json_router_with_state(") else {
         return vec!["no function builds the console's router".to_string()];
     };
     let body = &source[start..];
     let body = &body[..body.find("\n}\n").unwrap_or(body.len())];
+    // Read the file routes at their mount point. Expand exactly one merge
+    // so the same inventory and layer checks also cover that router. A
+    // second merge in either source still fails the guard below.
+    let Some((before, after)) = body.split_once(FILE_MERGE) else {
+        return vec!["the file router is not mounted".to_string()];
+    };
+    let Some((_, file_routes)) = files.split_once("fn routes() -> Router<ConsoleJsonState> {")
+    else {
+        return vec!["no function builds the file router".to_string()];
+    };
+    let Some((file_routes, _)) = file_routes.split_once("\n}\n") else {
+        return vec!["cannot read the file router".to_string()];
+    };
+    let body = format!("{before}{file_routes}{after}");
     let mut findings = Vec::new();
     let mut mounted: Vec<(String, String)> = Vec::new();
     let mut last_shared = None;
@@ -638,8 +697,8 @@ fn door_findings(source: &str) -> Vec<String> {
         } else {
             "?"
         };
-        if path == "/console/mcp/token" {
-            local.push((at, method));
+        if LOCAL_POSTS.contains(&path) {
+            local.push((at, method, path));
             continue;
         }
         last_shared = Some(at);
@@ -665,7 +724,8 @@ fn door_findings(source: &str) -> Vec<String> {
             body.find(".with_state("),
         ),
         (Some(last_route), Some(layer), Some(state)) if last_route < layer &&
-            matches!(local.as_slice(), [(at, "POST")] if layer < *at && *at < state)
+            local.iter().map(|(_, _, path)| *path).eq(LOCAL_POSTS) &&
+            local.iter().all(|(at, method, _)| layer < *at && *at < state && *method == "POST")
     );
     if !layered {
         findings.push(
@@ -674,9 +734,7 @@ fn door_findings(source: &str) -> Vec<String> {
                 .to_string(),
         );
     }
-    // This reading follows `.route(` alone. A route that reaches the router
-    // another way would stand outside the rows' list unseen, so each such
-    // way is a finding.
+    // After expanding the file router, only direct routes are accounted for.
     for joined in [
         ".merge(",
         ".nest(",
@@ -715,6 +773,7 @@ fn router_source(routes: &[(&str, &str)], layer_before: Option<usize>) -> String
     if layer_before == Some(routes.len()) {
         source.push_str(layer);
     }
+    source.push_str("    let router = router.merge(files::routes());\n");
     source.push_str(
         "    let router = router.route(\"/console/mcp/token\", post(mcp_tokens::manage));\n",
     );
@@ -727,8 +786,8 @@ fn router_source(routes: &[(&str, &str)], layer_before: Option<usize>) -> String
 /// the listed routes, in the listed order, and applies the layer that
 /// answers listed origins after the last of them. A route mounted later
 /// joins the list, and with it every row above, or fails this row. So does
-/// a router merged or nested into this one, a route service and a fallback:
-/// the reading follows `.route(` alone and fails on every other way in.
+/// any further router merged or nested into either router, a route service
+/// or a fallback.
 #[test]
 fn the_rows_doors_are_the_routes_the_consoles_router_mounts_under_the_layer() {
     assert_eq!(
@@ -788,7 +847,7 @@ fn the_door_guard_finds_a_route_outside_the_list_or_the_layer() {
     );
     assert!(findings[0].starts_with("the layer "), "{findings:?}");
 
-    // A router merged in is a way in that the reading does not follow.
+    // Another router merged in would escape the inventory.
     let merged = router_source(&DOORS, Some(DOORS.len())).replace(
         "    served_hosts_only(",
         "    let router = router.merge(another_router());\n    served_hosts_only(",
@@ -803,4 +862,30 @@ fn the_door_guard_finds_a_route_outside_the_list_or_the_layer() {
         door_findings("fn another_router() {}\n"),
         ["no function builds the console's router"]
     );
+}
+
+#[test]
+fn the_door_guard_checks_the_file_router_and_its_position() {
+    let router = router_source(&DOORS, Some(DOORS.len()));
+    let files = include_str!("http_console/files.rs");
+    let missing = router.replace(FILE_MERGE, "");
+    assert!(!door_findings(&missing).is_empty());
+    let moved = missing.replace(
+        "let router = answering_listed_origins(",
+        "let router = router.merge(files::routes());\n    let router = answering_listed_origins(",
+    );
+    assert!(!door_findings(&moved).is_empty());
+    let duplicate = router.replace(FILE_MERGE, &FILE_MERGE.repeat(2));
+    assert!(!door_findings(&duplicate).is_empty());
+    for changed in [
+        files.replace("post(control)", "get(control)"),
+        files.replace("/chunks/", "/other/"),
+        files.replace(
+            "Router::new()",
+            "Router::new().route(\"/other\", post(other))",
+        ),
+        files.replace("Router::new()", "Router::new().merge(other())"),
+    ] {
+        assert!(!door_findings_with_files(&router, &changed).is_empty());
+    }
 }

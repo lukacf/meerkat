@@ -48,6 +48,7 @@ The canonical registry is `canonical_machine_schemas()` in
 | `SessionDocumentMachine` | `meerkat-core::generated::session_document` | Session document, transcript, pending-continuation lifecycle, the session lifecycle terminal fact for all profiles, cold-read source disposition, and durable-tail recovery classification. |
 | `SessionTurnAdmissionMachine` | `meerkat-session::generated::session_turn_admission` | Per-turn input admission and classification lifecycle. |
 | `WorkGraphLifecycleMachine` | `meerkat-workgraph::machines::workgraph_lifecycle` | Work item lifecycle, readiness, dependency eligibility, claim leases, terminal state, and evidence revision handling. |
+| `FileUploadLifecycleMachine` | `meerkat-files::lifecycle` | One upload from reservation through staging, restart and verification to publication or cancellation. Exact replays preserve the current phase. Expiry and deletion prevent further publication. |
 | `WorkItemAdmissionMachine` | `meerkat-workgraph::machines::work_item_admission` | Exact keyed admission identity of one work item: binds the key and request digest carried by the lifecycle `Created` route, and decides replay versus conflict for a keyed create that found an existing item. |
 | `WorkAttentionLifecycleMachine` | `meerkat-workgraph::machines::work_attention_lifecycle` | Goal attention binding lifecycle, pause/resume/supersession/stop state, and binding revision handling. |
 | `WorkExecutionLifecycleMachine` | `meerkat-workgraph::execution_machine` | Durable WorkGraph-to-executor binding lifecycle, launch uncertainty, terminal evidence projection, closure feedback, and retry eligibility. |
@@ -1924,6 +1925,31 @@ runs the optimized dispatcher nor explores the states. It cannot measure
 the speed of a full run or supply coverage for any of the 3,278 actions. The
 canonical verifier still enumerates its original inputs and retains all
 coverage requirements.
+
+### Independent checks for recovery and replay
+
+From the root, run the three checks with Python 3.11+, Java, the pinned
+TLC jar, TLAPS 1.5.0 and Lean 4.37.0. See `proofs/recovery/README.md` for
+the individual commands and the assumptions each proof makes.
+
+```sh
+make -C proofs/recovery verify TLA2TOOLS=/path/to/tla2tools.jar
+```
+
+- TLAPS proves by induction that every staged input has a run association
+  in a projection covering every generated step. It also proves pairwise
+  guard exclusions for normalized recovery and live context appends.
+- Lean checks that the three groupings above preserve the labelled
+  results for the supplied tables. The source extraction, TLC observations
+  and mapping into those tables remain outside the Lean proof.
+- TLC follows three paths through the checked actions. Allowing an empty
+  replacement channel only on the delivery input and extending the trace
+  horizon reaches delivered replay in Attached, Running and Idle. Each
+  replay advances the clock and leaves the remaining state unchanged.
+
+The canonical Deep configuration still lacks that input. The separate
+traces do not count toward its coverage. The proofs and traces leave the
+full state exploration open.
 
 ### State option reads
 

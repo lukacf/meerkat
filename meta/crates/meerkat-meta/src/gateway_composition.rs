@@ -1092,7 +1092,7 @@ pub enum GatewayRuntimeClosing {
     /// that did not reach their boundary, each as one fixed word.
     CleanupNotCompleted {
         /// `event_drain`, `mob_stop`, `identity_authority_release`,
-        /// `module_shutdown`, `retired_supervisor_cleanup`,
+        /// `delivery_settlement`, `module_shutdown`, `retired_supervisor_cleanup`,
         /// `member_mcp_settlement` or `child_mob_stand_down`.
         not_completed: Vec<&'static str>,
     },
@@ -1244,6 +1244,7 @@ async fn observe_runtime_shutdown(
                     mob_terminal_shutdown = %report.mob_terminal_shutdown.diagnostic_label(),
                     identity_authority_release = ?report.identity_authority_release,
                     orphan_processes = report.module_shutdown.orphan_processes,
+                    delivery_settlement = ?report.module_shutdown.delivery_settlement,
                     "gateway runtime shutdown completed without cleanup attestation"
                 );
             }
@@ -2829,12 +2830,14 @@ mod tests {
             now_ms.saturating_add(u64::try_from(due_in.as_millis()).unwrap_or(u64::MAX));
         for entry in &mut stored.pending {
             entry.deadline_at_ms = if entry.pending_id == state.overdue {
-                now_ms.saturating_sub(1_000)
+                entry.created_at_ms
             } else {
                 state.due_later_at_ms
             };
-            entry.created_at_ms = entry.created_at_ms.min(entry.deadline_at_ms);
         }
+        // The ledger binds the deadline and the immutable request together.
+        // Move both for this fixture without changing the approval's origin.
+        stored.sync_deadlines_for_test();
         if stored.pending.len() != 2 {
             return Err(format!("two approvals are pending: {:?}", stored.pending).into());
         }

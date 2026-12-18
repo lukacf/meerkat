@@ -3637,6 +3637,11 @@ if (section()) {
     "mob runs the codegen parity suite and the gpt-live replays",
   );
   assert.deepEqual(names(planFor(["crates/meerkat-machine-codegen/tests/runtime_alphabet_parity.rs"])), ["meerkat-machine-codegen"]);
+  assert.deepEqual(
+    names(planFor(["crates/meerkat-files/src/lifecycle.rs"])),
+    ["meerkat-machine-codegen"],
+    "the file upload lifecycle runs the runtime schema parity suite",
+  );
   // The store and cold-restart suites follow every store backend change.
   assert.deepEqual(names(planFor(["crates/meerkat-sqlite/src/lib.rs"])), ["meerkat"]);
   const store = planFor(["crates/meerkat-store/src/lib.rs"]);
@@ -5363,12 +5368,24 @@ if (section()) {
       assert.ok(plan.products.floor_checks.includes(product), `${label}: the product's floor check runs`);
       assert.deepEqual(plan.reader_rows, [], `${label}: no Core reader row`);
       if (event === "push") {
-        // The push documents the product's packages the change reaches, in
-        // rows of its own, and no Core row.
+        // A product can have dependents in another product. In particular,
+        // Connect's optional meerkat-mobkit dependency names meerkat-meta.
+        // Check against the workspace edges independently of the plan so
+        // dropping a dependent from both closure and docs still fails.
+        const dependents = new Set([pkg]);
+        for (const upstream of dependents) {
+          for (const member of WORKSPACE_BY_NAME.values()) {
+            if (member.dependencies.some((dep) => dep.source === null && dep.name === upstream)) {
+              dependents.add(member.name);
+            }
+          }
+        }
+        assert.deepEqual([...plan.closure].sort(), [...dependents].sort(), `${label}: the exact reverse dependencies`);
+        const reached = productNames.filter((owner) => members(plan, owner).some((name) => dependents.has(name)));
         assert.deepEqual(
           [...new Set(plan.rustdoc_rows.map((row) => row.product))],
-          [product],
-          `${label}: the product's rustdoc rows only`,
+          reached,
+          `${label}: rustdoc covers each reached product and no other`,
         );
         assert.deepEqual(
           unitLanesOf(plan.main_unit_shards, label).flatMap((shard) => shard.packages).sort(),
@@ -5796,6 +5813,18 @@ if (section()) {
     "Core's own closure-check row is no downstream row",
   );
   const meta = planFor(["meta/crates/meerkat-meta/src/lib.rs"], ["--event", "push"]);
+  // Connect's console and native host depend on meerkat-meta through
+  // the meerkat-mobkit alias, even when a different Meta package has
+  // the widest build closure. Verify these two edges independently.
+  const connectDocs = meta.rustdoc_rows.filter((row) => row.product === "connect");
+  for (const consumer of ["meerkat-connect", "toolkit-mobkit"]) {
+    assert.ok(meta.closure.includes(consumer), `Meta reaches ${consumer} through the workspace alias`);
+    assert.equal(
+      connectDocs.filter((row) => row.flags.split(" ").includes(consumer)).length,
+      1,
+      `a Meta push documents ${consumer} exactly once`,
+    );
+  }
   assert.deepEqual(meta.row_products.closure_check.filter((row) => row.downstream), [], "without a Core change no row is downstream");
   // A Core change can break a product's test targets, which no pull request
   // row checks when it invalidates meerkat-mob's build: the products'

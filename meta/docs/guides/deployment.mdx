@@ -481,6 +481,13 @@ admits within the wait go ahead and the rest end `budget_busy`, since the
 budget runs one at a time: space the retirements out. Raising
 `runs_per_hour` helps only once a burst has spent the hour's runs.
 
+A delete also records a failure if the retired session's memory scope
+could not be dropped. Look for `lifecycle_effect_failed` with effect
+`session_scope_drop`. The projection makes up to three attempts, allowing
+30 seconds per attempt with a one-second pause after a failure. Inspect
+the scope in the memory store before assuming its rows were removed.
+The failure leaves the Core retirement intact.
+
 What a stopped gateway still owed when the next one starts runs in the
 background after init answers; `meta/status` (`lifecycle_projection.owed_events`)
 counts the journal events left. One identity's side effects keep the
@@ -493,6 +500,94 @@ and its status and health read degraded.
 They read degraded too while the projection keeps failing (`stalled`): its
 cursor could not be read or started three times in a row, or three runs in a
 row failed, of the new gateway's steps or of the backlog.
+
+## Give an agent's existing tools a file
+
+A persistent gateway can give a member a private copy of a specific file
+revision. The member chooses whether to inspect its metadata, request a
+bounded read or use its existing shell or another tool. Uploading the file
+runs nothing. Keep file content and filenames untrusted, including any
+instructions embedded in a document.
+
+1. Set `comms = true` under the profile's tools and add `"shared_files"`
+   to `rust_bundles`. Core requires the transport for a mob member to
+   start. Use the member's tool policy to restrict peer messaging.
+   Enable the shell or other tools separately, with their normal limits.
+2. Have the member call `file_list`. Copy the complete `caller` object into
+   the mapping below. A profile name or a session ID cannot identify a seat.
+3. Mount an existing private directory outside gateway state. Give only
+   this member's tools and the gateway access. Keep every agent's directory
+   separate, with no nested roots. On Linux and macOS use the gateway uid
+   and mode `0700`. Mode bits alone **cannot isolate agents sharing a uid**.
+   Use separate mounts or equivalent host isolation, and keep the host's
+   state and configuration out of the agent's reach. On Windows use a
+   local drive, with a separate host-protected NTFS ACL per member. Both
+   absolute drive paths and canonical verbatim drive paths work. UNC and
+   network paths are outside this contract. Use real directories throughout
+   the host path, without links, junctions or other reparse points.
+4. Write `file-workspaces.json` in the gateway state directory. Only the
+   host should be able to change it. On Unix use mode `0600` and the gateway
+   uid. Replace the file atomically when changing the mapping.
+
+The following example mounts the same private directory at a different
+path inside the tool environment. Substitute the actual `caller` for the
+example `principal`. Omit `tool_root` when the tool uses the host path.
+
+```json
+[
+  {
+    "principal": {
+      "kind": "shared_agent",
+      "id": "finance",
+      "qualification": {
+        "kind": "qualified",
+        "trust_domain_id": "meerkat-files:example:seat:0"
+      }
+    },
+    "host_root": "/srv/private/finance",
+    "tool_root": "/work"
+  }
+]
+```
+
+A plain `tool_root` string uses the gateway's path syntax. When the tool
+runs on another operating system, specify the syntax explicitly. Use
+`"tool_root": {"windows": "D:\\Work"}` for a Windows tool or
+`"tool_root": {"posix": "/work"}` for a Unix tool. Configure the mount on
+both machines before use. These names describe where each side sees the
+same bytes. The gateway never copies them to an unrelated machine.
+
+The gateway reads this mapping on each checkout and result registration.
+A new seat with the same name needs a new binding and its own empty volume.
+A missing mapping leaves ordinary file transfer available. A mapping alone
+gives no access to a revision.
+
+Call `file_checkout` with the exact `file` from the message or order and a
+fresh lowercase UUID v4 `operation_id`. The reply includes the input
+`path`, the writable `output_dir` and the `checkout_id`. Pass the path as
+a data argument to the chosen tool. Keep the input intact. The copy uses
+a neutral name and retains a short, portable filename extension when one
+is available. The gateway never uses the extension to select software.
+
+Write any result as one regular file directly in `output_dir`. Call
+`file_register_result` with the original `file`, `checkout_id`, the
+single output `filename`, its `media_type` and a new `operation_id`.
+This requires derive permission. For delegated work include the accepted
+`work_order_id` on both calls and use the resulting reference and
+operation ID as evidence. Registration records the source revision and
+output digest. Sending the result requires a separate authorized action.
+
+For a retry keep the same arguments, operation ID and files. The gateway
+checks current authority and the input digest again. On Windows, an
+interruption before the final file move can leave an empty directory.
+If retrying returns `conflict` and the directory is empty, have the host
+remove the abandoned directory and use a new checkout ID.
+
+A checkout is a delivered copy. Revoking a grant prevents further
+authorized retrieval and registration but cannot recall bytes already
+copied. Apply host quotas
+and cleanup to the private volume, including abandoned staging directories
+after a crash. Retain a checkout until its result and retries are settled.
 
 ## A member's shell command across a restart
 
@@ -686,13 +781,17 @@ shutdown. It writes one of four lines, and exits with status 0 after each:
 |---------|-------|------|
 | `meta_gateway shutdown complete; exiting` | INFO | The runtime's report attests that its cleanup completed. |
 | `meta_gateway shutdown ran to its end; its durable child mobs are held until this process exits; exiting` | INFO | Every other phase completed, and durable child mobs are held until the process exits. Its exit releases them. |
-| `meta_gateway shutdown ran to its end, but the runtime's cleanup did not complete; exiting` | WARN | The report says that cleanup did not complete. `not_completed=` names the phases that did not, of `event_drain`, `mob_stop`, `identity_authority_release`, `module_shutdown`, `retired_supervisor_cleanup`, `member_mcp_settlement` and `child_mob_stand_down`. |
+| `meta_gateway shutdown ran to its end, but the runtime's cleanup did not complete; exiting` | WARN | The report says that cleanup did not complete. `not_completed=` names the phases that did not, of `event_drain`, `mob_stop`, `identity_authority_release`, `delivery_settlement`, `module_shutdown`, `retired_supervisor_cleanup`, `member_mcp_settlement` and `child_mob_stand_down`. |
 | `meta_gateway shutdown ran to its end, but the runtime gave no report of its own shutdown, so its cleanup is not attested; exiting` | WARN | The gateway has no report of the runtime's shutdown: its wait for the report ran out, or the shutdown task failed. |
 
 Before a bookend at WARN, the gateway's own warning says more: `gateway
 runtime shutdown completed without cleanup attestation` carries the stop's
 result and what became of the mob's terminal teardown, and a wait that ran
-out or a task that failed has a warning of its own.
+out or a task that failed has a warning of its own. When
+`delivery_settlement` is incomplete, the `Outstanding` count identifies
+dispatches that may still send. `UnsettledClose` means the MCP owner
+could not confirm a close. `Unknown` means the host has no settlement
+evidence. Reconcile with the adapter before retrying those deliveries.
 
 Panics are reported through the same stream at ERROR, with `thread`, `file`,
 `line`, `column` and `payload` fields, before the standard panic message

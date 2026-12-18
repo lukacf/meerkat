@@ -187,6 +187,89 @@ async fn without_a_mobs_selector_a_gating_list_answers_the_launch_mobs_entries_a
     );
 }
 
+/// Serialization work must follow the requested page, including near the
+/// end of a full queue. An earlier entry can have a large rationale.
+#[test]
+fn a_pending_page_serializes_only_the_requested_rows() {
+    use std::cell::Cell;
+
+    struct Row<'a>(usize, &'a Cell<usize>);
+
+    impl serde::Serialize for Row<'_> {
+        fn serialize<S: serde::Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
+            self.1.set(self.1.get() + 1);
+            out.serialize_u64(self.0 as u64)
+        }
+    }
+
+    let visited = Cell::new(0);
+    let rows: Vec<_> = (0..512).map(|n| Row(n, &visited)).collect();
+    let params = json!({"cursor":"offset:500","limit":10});
+    let result = row_window::project(&params, "pending", &rows).expect("valid page");
+    assert_eq!(result["pending"], json!((500..510).collect::<Vec<_>>()));
+    assert_eq!(result["total"], 512);
+    assert_eq!(result["next_cursor"], "offset:510");
+    assert_eq!(visited.get(), 10);
+}
+
+#[tokio::test]
+async fn pending_pages_count_every_visible_request_and_skip_hidden_mobs_before_paging() {
+    let console = console_with_gating().await;
+    let other = pending_entry_of(&console, Some(&console.second_mob)).await;
+    let first = pending_entry_of(&console, None).await;
+    let last = pending_entry_of(&console, Some(&console.launch_mob)).await;
+    let method = crate::approval_operations::PENDING;
+
+    let legacy = asked(&console, method, json!({})).await;
+    assert!(legacy["result"].get("total").is_none());
+    assert!(legacy["result"].get("next_cursor").is_none());
+    assert_eq!(
+        legacy["result"]["pending"]
+            .as_array()
+            .expect("pending list")
+            .len(),
+        2
+    );
+
+    let head = asked(&console, method, json!({"limit":1})).await;
+    assert_eq!(pending_ids(&head, "/result/pending"), [first]);
+    assert_eq!(head["result"]["total"], 2);
+    let tail = asked(
+        &console,
+        method,
+        json!({
+            "limit":1, "cursor":head["result"]["next_cursor"],
+        }),
+    )
+    .await;
+    assert_eq!(pending_ids(&tail, "/result/pending"), [last]);
+    assert_eq!(tail["result"]["total"], 2);
+    assert_eq!(tail["result"]["next_cursor"], Value::Null);
+
+    let every = asked(&console, method, json!({"limit":1, "mobs":"*"})).await;
+    assert_eq!(every["result"]["total"], 3);
+    assert_eq!(pending_ids(&every, "/result/pending"), [other]);
+    let past = asked(
+        &console,
+        method,
+        json!({"cursor":format!("offset:{}",usize::MAX)}),
+    )
+    .await;
+    assert_eq!(
+        past["result"],
+        json!({"pending":[],"total":2,"next_cursor":null})
+    );
+    for params in [
+        json!({"limit":0}),
+        json!({"limit":101}),
+        json!({"cursor":"wrong"}),
+    ] {
+        let refused = asked(&console, method, params).await;
+        assert_eq!(refused["error"]["code"], -32602);
+    }
+    console.shutdown().await;
+}
+
 /// With every mob selected the host's gating lists answer the entries of
 /// each mob the caller may address, and an entry names its member by its
 /// mob and its name: the second mob's entry carries that mob's id beside

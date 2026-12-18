@@ -775,6 +775,7 @@ export const INTEGRATION_SUITES = [
   {
     package: "meerkat-machine-codegen",
     triggers: [...MACHINE_AUTHORITY_PACKAGES, "meerkat-runtime", "meerkat-mob", "meerkat-machine-codegen"],
+    paths: ["crates/meerkat-files/src/"],
   },
   // buildbuddy_static_lanes also reads the SDK manifests and generated types
   // and walks sdks/ (version parity, generated-type and banned-name checks).

@@ -9,11 +9,18 @@ Tested with Meta 0.9.16 on Linux. The offline verifier test needs the Python SDK
 ## Transfer the same item to a second agent
 
 Run `python transfer.py` here with a matching `meerkat-meta` and
-`rpc_gateway` (tested with 0.9.21 and 0.9.23 on Linux x86-64). Set `META_GATEWAY_BIN`
+`rpc_gateway` from Meta 0.9.26 or later (tested on 0.9.26, Linux x86-64).
+Set `META_GATEWAY_BIN`
 to the absolute binary path and `ANTHROPIC_API_KEY` in your environment.
 This is a short **live** run with two model-backed members and disposable
 state; neither member needs a shell. Python gives the reviewer a synthetic
 inventory worksheet and sends one assignment to the editor.
+
+The reviewer uses the `reviewer` profile, but its member ID is `reviewer-7`.
+The editor addresses the offer to `{"kind":"member_id","member_id":"reviewer-7"}`.
+Use the exact ID passed to `ensure_member` here, or copy `agent_identity`
+from `list_members`. A profile can be shared by several members. The claim
+history still records the full owner key, `mob/note-transfer/agent/reviewer-7`.
 
 1. The editor creates and claims an item, offers a **transfer** at the
    claimed revision, and messages the order ID to the reviewer. The offer

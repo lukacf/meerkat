@@ -368,6 +368,29 @@ async fn resolve_member_alias_under_authority(
     member_alias: &str,
     mob_id: &str,
 ) -> Result<String, CrossMobError> {
+    Ok(resolve_endpoint_under_authority(
+        handle,
+        identity_runtime,
+        identity_authoritative,
+        member_alias,
+        mob_id,
+    )
+    .await?
+    .member)
+}
+
+async fn resolve_endpoint_under_authority(
+    handle: &MobHandle,
+    identity_runtime: Option<&std::sync::Arc<crate::identity_first::IdentityRuntime>>,
+    identity_authoritative: bool,
+    member_alias: &str,
+    mob_id: &str,
+) -> Result<crate::topology_control::EndpointBinding, CrossMobError> {
+    use crate::topology_control::EndpointBinding;
+    let classic = |member| EndpointBinding {
+        member,
+        incarnation: None,
+    };
     let member_alias = crate::member_comms_id::runtime_alias_str(member_alias).into_owned();
     if identity_authoritative {
         let runtime = identity_runtime.ok_or_else(|| CrossMobError::IdentityAuthority {
@@ -405,7 +428,10 @@ async fn resolve_member_alias_under_authority(
                 message: format!("identity {identity} has no current runtime member"),
             });
         }
-        return Ok(identity.as_str().to_string());
+        return Ok(EndpointBinding {
+            member: identity.as_str().to_string(),
+            incarnation: status.agent_runtime_id.map(|id| id.to_string()),
+        });
     }
 
     let direct = crate::member_comms_id::mob_member_id(&member_alias);
@@ -415,7 +441,7 @@ async fn resolve_member_alias_under_authority(
         .map_err(CrossMobError::Mob)?
         .is_some()
     {
-        return Ok(member_alias);
+        return Ok(classic(member_alias));
     }
 
     // Compatibility fallback for classic runtimes. Never select the first
@@ -438,8 +464,8 @@ async fn resolve_member_alias_under_authority(
         })
         .collect::<std::collections::BTreeSet<_>>();
     match candidates.len() {
-        0 => Ok(member_alias),
-        1 => candidates.into_iter().next().ok_or_else(|| {
+        0 => Ok(classic(member_alias)),
+        1 => candidates.into_iter().next().map(classic).ok_or_else(|| {
             CrossMobError::PeerSpec("member alias candidate disappeared".to_string())
         }),
         _ => Err(CrossMobError::IdentityAuthority {
@@ -2233,7 +2259,13 @@ pub(super) async fn raw_door_content_refusal_in(
     }
     // A name no member holds is the send's to answer.
     let member = crate::member_comms_id::roster_member_id_for_supplied_id(&remote_member_id);
-    authority.handle.get_member(&member).await.ok()??;
+    match authority.handle.get_member(&member).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return None,
+        Err(_) => {
+            return Some(crate::mob_handle_runtime::MobRuntimeError::ImageCapabilityUnavailable);
+        }
+    }
     crate::mob_handle_runtime::assert_member_accepts_images_with_config(
         &authority.handle,
         authority.session_service.as_ref(),
@@ -2340,12 +2372,20 @@ impl UnifiedRuntime {
         peer: &UnifiedRuntime,
         local_member_id: &str,
         peer_member_id: &str,
-    ) -> Result<(), CrossMobError> {
+    ) -> Result<crate::topology_control::PairReceipt, CrossMobError> {
         // The links this wire declares are held in each runtime's part of
         // the link table, which its start-time read creates: a no-op for
         // every runtime whose mob was started through its bootstrap.
         self.restore_cross_mob_wake_routes().await;
         peer.restore_cross_mob_wake_routes().await;
+        let first_target = crate::topology_control::TopologyEndpoint {
+            authority: Some(self.mob_id()),
+            identity: local_member_id.to_owned(),
+        };
+        let second_target = crate::topology_control::TopologyEndpoint {
+            authority: Some(peer.mob_id()),
+            identity: peer_member_id.to_owned(),
+        };
         let local_member_id = self.topology_concrete_member_id(local_member_id).await?;
         let peer_member_id = peer.topology_concrete_member_id(peer_member_id).await?;
         let local_target = member_lifecycle_target_with_authority(
@@ -2377,7 +2417,7 @@ impl UnifiedRuntime {
                 // transaction holds, the topology's runtime id names the
                 // durable roster row of its identity, as in the other
                 // cross-mob operations.
-                let local_member_id = resolve_member_alias_under_authority(
+                let local_member_id = resolve_endpoint_under_authority(
                     &local_runtime.handle(),
                     local_identity_runtime.as_ref(),
                     local_authoritative,
@@ -2385,7 +2425,7 @@ impl UnifiedRuntime {
                     &local_mob_id,
                 )
                 .await?;
-                let peer_member_id = resolve_member_alias_under_authority(
+                let peer_member_id = resolve_endpoint_under_authority(
                     &peer_runtime.handle(),
                     peer_identity_runtime.as_ref(),
                     peer_authoritative,
@@ -2396,10 +2436,17 @@ impl UnifiedRuntime {
                 wire_bilateral_transaction(
                     local_runtime,
                     peer_runtime,
-                    local_member_id,
-                    peer_member_id,
+                    local_member_id.member.clone(),
+                    peer_member_id.member.clone(),
                 )
-                .await
+                .await?;
+                Ok(crate::topology_control::PairReceipt {
+                    action: crate::topology_control::TopologyAction::Connect,
+                    first_target,
+                    second_target,
+                    first: local_member_id,
+                    second: peer_member_id,
+                })
             },
         )
         .await
@@ -2410,7 +2457,15 @@ impl UnifiedRuntime {
         peer: &UnifiedRuntime,
         local_member_id: &str,
         peer_member_id: &str,
-    ) -> Result<(), CrossMobError> {
+    ) -> Result<crate::topology_control::PairReceipt, CrossMobError> {
+        let first_target = crate::topology_control::TopologyEndpoint {
+            authority: Some(self.mob_id()),
+            identity: local_member_id.to_owned(),
+        };
+        let second_target = crate::topology_control::TopologyEndpoint {
+            authority: Some(peer.mob_id()),
+            identity: peer_member_id.to_owned(),
+        };
         let local_member_id = self.topology_concrete_member_id(local_member_id).await?;
         let peer_member_id = peer.topology_concrete_member_id(peer_member_id).await?;
         let local_target = member_lifecycle_target_with_authority(
@@ -2442,7 +2497,7 @@ impl UnifiedRuntime {
                 // transaction holds, the topology's runtime id names the
                 // durable roster row of its identity, as in the other
                 // cross-mob operations.
-                let local_member_id = resolve_member_alias_under_authority(
+                let local_member_id = resolve_endpoint_under_authority(
                     &local_runtime.handle(),
                     local_identity_runtime.as_ref(),
                     local_authoritative,
@@ -2450,7 +2505,7 @@ impl UnifiedRuntime {
                     &local_mob_id,
                 )
                 .await?;
-                let peer_member_id = resolve_member_alias_under_authority(
+                let peer_member_id = resolve_endpoint_under_authority(
                     &peer_runtime.handle(),
                     peer_identity_runtime.as_ref(),
                     peer_authoritative,
@@ -2461,10 +2516,17 @@ impl UnifiedRuntime {
                 unwire_bilateral_transaction(
                     local_runtime,
                     peer_runtime,
-                    local_member_id,
-                    peer_member_id,
+                    local_member_id.member.clone(),
+                    peer_member_id.member.clone(),
                 )
-                .await
+                .await?;
+                Ok(crate::topology_control::PairReceipt {
+                    action: crate::topology_control::TopologyAction::Disconnect,
+                    first_target,
+                    second_target,
+                    first: local_member_id,
+                    second: peer_member_id,
+                })
             },
         )
         .await

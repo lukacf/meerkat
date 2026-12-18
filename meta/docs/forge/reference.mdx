@@ -8,50 +8,22 @@ icon: "book"
 
 Forge ships as a GitHub prerelease, separate from Core's and Meta's releases.
 
-| Release | Tag | Packages |
-| --- | --- | --- |
-| Meta Forge 0.3.0 | [`forge-v0.3.0`](https://github.com/lukacf/meerkat-meta/releases/tag/forge-v0.3.0) in `lukacf/meerkat-meta` | `meta-forge-0.3.0-linux-x86_64.zip`, `meta-forge-0.3.0-macos-arm64.zip` |
-
-Each package has a `.sha256` file, a provenance record and a GitHub build
-attestation. `forge-candidate-manifest.json` binds the packages, and
-`forge-candidate-selection.json` records the accepted candidate. To verify a
-0.3.0 package:
-
-```sh
-sha256sum -c meta-forge-0.3.0-linux-x86_64.zip.sha256
-gh attestation verify meta-forge-0.3.0-linux-x86_64.zip --repo lukacf/meerkat-meta \
-  --signer-workflow lukacf/meerkat-meta/.github/workflows/forge-release.yml \
-  --source-ref refs/heads/main \
-  --source-digest 174dce50b292e730f9b03603d73d6325743019ad
-```
-
-On macOS, use `shasum -a 256 -c` in place of `sha256sum -c`.
-
-Each package's `README.md` names the destination it supports and its exact
-runtime selections. The release inputs a package is built with select them:
-its guide runs the Meta and Core release they select for it, the Meerkat
-release the package is built from, and its agent teams install that Meta
-release from its published assets; its applications run the Meta and Toolkit
-release of the product the inputs select, which can be an earlier release.
-
-| Package | Supported destination |
+| Published release | Packages |
 | --- | --- |
-| `linux-x86_64` | Linux x86_64 with exactly glibc 2.39 |
-| `macos-arm64` | Apple Silicon macOS 13.5 or newer |
+| [Meta installer 0.3.1](https://github.com/lukacf/meerkat/releases/tag/meta-installer-v0.3.1) | `meta-installer-0.3.1-linux-x86_64.zip` only |
+| [Standalone Forge 0.3.0](https://github.com/lukacf/meerkat-meta/releases/tag/forge-v0.3.0) | `meta-forge-0.3.0-macos-arm64.zip` and the older `meta-forge-0.3.0-linux-x86_64.zip` |
 
-Forge releases made from the Meerkat monorepo are published in
-`lukacf/meerkat` under the tag `meta-installer-v<version>`, as packages named
-`meta-installer-<version>-<target>.zip`, and never become that repository's
-latest release. Verify them with:
+The [quickstart](/forge/quickstart) gives the destination requirements,
+checksums and attestation commands for Linux and Apple Silicon. Use the
+repository, workflow and source digest for the archive you downloaded.
+The release manifest and selection files start with `installer-candidate-`
+for 0.3.1 and `forge-candidate-` for 0.3.0.
 
-```sh
-gh attestation verify meta-installer-<version>-<target>.zip --repo lukacf/meerkat \
-  --signer-workflow lukacf/meerkat/.github/workflows/meta-installer-release.yml \
-  --source-ref refs/heads/main
-sha256sum -c meta-installer-<version>-<target>.zip.sha256
-```
-
-The release notes give the same command with the release's `--source-digest`.
+Use the extracted `README.md` for the guide and application versions and
+`launchkit/public_meta_runtime.py` for the version installed by compiled
+agent teams. The public ZIPs do not have a `pairing` entry in
+`standalone-manifest.json`. The launcher and runtime checks below describe
+builds from source unless the package documents the same behavior.
 
 ## Forge launcher
 
@@ -126,7 +98,8 @@ otherwise it prints `Checker preparation needs attention:` and the reason.
 curl -s http://127.0.0.1:8787/api/capabilities
 ```
 
-The local `GET /api/capabilities` endpoint reports Forge's release as
+In builds from source, the local `GET /api/capabilities` endpoint reports Forge’s release as
+
 `version`, the public Meta release that agent teams install as
 `agent_team_runtime`, the Meta and Core release selected for Forge's own
 setup team as `guide_runtime`, and the Meta runtime and gateway selected for

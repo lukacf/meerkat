@@ -38,6 +38,8 @@
 //! per announcement.
 
 pub mod availability;
+mod batch_machine;
+mod decision;
 pub mod declarations;
 pub mod escalations;
 pub(crate) mod faults;
@@ -78,6 +80,7 @@ pub use availability::{
     BlockCause, DepartureEvidence, EvidenceClass, MemberDeparture, NotServedHereCause,
     SuspendCause, SuspendMarker,
 };
+pub use decision::{Decision as BatchDecision, GapDisposition, Obligations as BatchObligations};
 pub use declarations::{
     DeclarationRecordKind, DeclarationRecordView, DeclarationRefusal, DeclarationStatus,
     Declarations, DeclarationsSource, DeclarationsView, DeclaredCollection, DeclaredDelivery,
@@ -116,12 +119,13 @@ pub use sources::{
 pub use sqlite::{ConnectionGuard, SCHEMA, SCHEMA_V2, SCHEMA_V3, SqliteAnnouncementStore};
 pub use store::{AnnouncementStore, MobRelease, SubmissionCheck};
 pub use types::{
-    AnnounceOutcome, AnnounceRequest, Announcement, AnnouncementRef, AnnouncementStoreError,
-    Announcer, Batch, BatchEvent, BatchEventTag, BatchId, BatchItem, BatchQuery, BatchState,
-    BatchStateTag, ChildMemberLimits, LateOutcome, MAX_ITEM_WIRE_BYTES, MAX_REMOTE_BODY_WIRE_BYTES,
-    Member, MemberBacklog, MemberIdentity, MemberRouteRecord, MobId, NativeReceipt, OperationId,
-    PruneReport, PutSubscription, SOURCE_KEY_PREFIX, SealingPolicy, Selector, Settlement, SourceId,
-    SourceKey, StartFrontier, Subscription, SubscriptionChange, SubscriptionChangeOutcome,
+    AfterCommit, AnnounceOutcome, AnnounceRequest, Announcement, AnnouncementRef,
+    AnnouncementStoreError, Announcer, Batch, BatchEvent, BatchEventTag, BatchId, BatchItem,
+    BatchQuery, BatchState, BatchStateTag, BatchVersion, ChildMemberLimits, CommittedBatch,
+    LateOutcome, MAX_ITEM_WIRE_BYTES, MAX_REMOTE_BODY_WIRE_BYTES, Member, MemberBacklog,
+    MemberIdentity, MemberRouteRecord, MobId, NativeReceipt, OperationId, PruneReport,
+    PutSubscription, SOURCE_KEY_PREFIX, SealingPolicy, Selector, Settlement, SourceId, SourceKey,
+    StartFrontier, Subscription, SubscriptionChange, SubscriptionChangeOutcome,
     SubscriptionDelivery, SubscriptionEnd, SubscriptionId, SubscriptionState, SuccessorBatch,
     Topic,
 };

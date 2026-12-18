@@ -1,9 +1,9 @@
 // Generated wire types for Meerkat SDK
-// Contract version: 0.9.26
+// Contract version: 0.9.27
 
 import { MeerkatError } from "./errors.js";
 
-export const CONTRACT_VERSION = "0.9.26";
+export const CONTRACT_VERSION = "0.9.27";
 
 export type Value = unknown;
 
@@ -4428,6 +4428,7 @@ export interface WorkOrderRead {
   counterpart_order?: string | null;
   created_at: string;
   decisions?: Record<string, unknown>[];
+  files_unavailable?: boolean;
   id: string;
   kind: WorkOrderKind;
   namespace: string;

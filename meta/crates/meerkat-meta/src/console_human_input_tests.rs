@@ -1135,21 +1135,74 @@ async fn console_human_timeout_replay_preserves_failed_receipt_without_reprepari
 async fn console_human_lost_admission_observation_does_not_reexecute_committed_work() {
     let h = Harness::new(WAIT).await;
     let request = h.request("lost-response", HUMAN);
-    let accepted = h.send(request.clone()).await.unwrap();
-    h.finish_human(&accepted, HUMAN).await;
-    let calls = h.client.requests.lock().unwrap().len();
-    // The runtime really committed. Only the console's observation is lost;
-    // mark its existing receipt failed as the timeout path does.
+    // Split the normal identity-first dispatch at the admission reply.
+    // Keep the claim while the runtime admits the input, but let only the
+    // timeout reach the Console. A delivered receipt is already terminal.
+    let crate::console_aggregator::ScopedReservation::Fresh(accepted, Some(claim)) = h
+        .aggregator
+        .reserve_identity_first_interaction_scoped(
+            request.clone(),
+            Some(&h.session_id.to_string()),
+            &crate::console_aggregator::ConsoleSendScope::Anonymous,
+            None,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected a fresh reservation with dispatch ownership");
+    };
+    h.identity_runtime
+        .send_console_human_input_tracked(
+            &h.identity,
+            Some(h.runtime_id.as_str()),
+            &ContentInput::from(HUMAN),
+            HandlingMode::Queue,
+            &[],
+            &accepted,
+            &crate::console_aggregator::ConsoleHumanAttribution::default(),
+            None,
+        )
+        .await
+        .unwrap();
     h.aggregator
         .mark_interaction_delivery_failed(&accepted.input_frame_id)
         .await
         .unwrap();
+    drop(claim);
+
+    // Observe the commit directly. Re-submitting the input to wait for
+    // completion could itself create the evidence this test requires.
+    let interaction =
+        meerkat_core::interaction::InteractionId(accepted.interaction_id.parse().unwrap());
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if h.history().await.iter().any(|message| {
+                matches!(message, Message::User(user)
+                    if user.identity.interaction_id == Some(interaction)
+                        && user.transcript_role == TranscriptUserRole::Conversational
+                        && user.text_content() == HUMAN)
+            }) && !h.client.requests.lock().unwrap().is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the runtime committed this human input before replay");
+    assert_eq!(h.client.requests.lock().unwrap().len(), 1);
     let replay = h.send(request).await.unwrap_err();
+    let data = super::console_send_error_data(&replay).unwrap();
+    assert_eq!(data["kind"], "host_human_input_replay_unavailable");
+    assert_eq!(data["interaction_id"], accepted.interaction_id);
+    assert_eq!(data["input_frame_id"], accepted.input_frame_id);
+    assert_eq!(data["execution_fate"], "unknown");
+    assert_eq!(data["retry_submitted"], false);
     assert_eq!(
-        super::console_send_error_data(&replay).unwrap()["kind"],
-        "host_human_input_replay_unavailable",
+        h.reserved_inputs(&accepted.identity).await,
+        [(accepted.input_frame_id, ConsoleFrameStatus::DeliveryFailed)]
     );
-    assert_eq!(h.client.requests.lock().unwrap().len(), calls);
+    assert_eq!(h.client.requests.lock().unwrap().len(), 1);
     assert_eq!(
         h.history()
             .await

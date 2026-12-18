@@ -384,6 +384,12 @@ fn every_console_method_is_in_the_member_field_table() {
     ] {
         literals(source, &mut methods);
     }
+    methods.extend(
+        crate::approval_operations::ALL
+            .iter()
+            .filter(|op| op.console().is_some())
+            .map(|op| op.method().to_owned()),
+    );
     // The console's own methods its dispatch names by constant.
     methods.extend(
         [
@@ -4839,6 +4845,7 @@ async fn runtime_administration_reads_name_no_member_hidden_from_their_caller() 
             rate_limit_per_minute: None,
         })?;
         owner.record_delivery_for_test(crate::runtime::DeliveryRecord {
+            receipt_contract: crate::runtime::DeliveryReceiptContract::AdapterReceiptV1,
             delivery_id: "delivery-1".to_string(),
             route_id: "route-1".to_string(),
             mob_id: None,
@@ -4846,8 +4853,12 @@ async fn runtime_administration_reads_name_no_member_hidden_from_their_caller() 
             sink: "mob_member".to_string(),
             target_module: "delivery".to_string(),
             payload: json!({ "text": "The salary review is due." }),
-            status: "delivered".to_string(),
-            attempts: Vec::new(),
+            status: crate::runtime::DeliveryStatus::Sent,
+            attempts: vec![crate::runtime::DeliveryAttempt {
+                attempt: 1,
+                status: crate::runtime::DeliveryStatus::Sent,
+                backoff_ms: 0,
+            }],
             first_attempt_ms: 1,
             final_attempt_ms: 1,
             idempotency_key: None,
@@ -4924,24 +4935,11 @@ async fn the_consoles_delivery_history_lists_the_default_mobs_deliveries_alone()
     {
         let mut owner = owner.lock().await;
         for (delivery_id, mob_id) in [("delivery-1", None), ("delivery-2", Some("second"))] {
-            let mut record = json!({
-                "delivery_id": delivery_id,
-                "route_id": "route-1",
-                "recipient": "desk",
-                "sink": "webhook",
-                "target_module": "delivery",
-                "payload": { "text": "hello" },
-                "status": "delivered",
-                "attempts": [],
-                "first_attempt_ms": 1,
-                "final_attempt_ms": 1,
-                "idempotency_key": null,
-                "sink_adapter": null,
-            });
-            if let Some(mob_id) = mob_id {
-                record["mob_id"] = json!(mob_id);
-            }
-            owner.record_delivery_for_test(serde_json::from_value(record)?);
+            owner.record_delivery_for_test(crate::runtime::DeliveryRecord::sent_for_test(
+                delivery_id,
+                mob_id,
+                "desk",
+            ));
         }
     }
 
@@ -4962,6 +4960,13 @@ async fn the_consoles_delivery_history_lists_the_default_mobs_deliveries_alone()
         })
         .unwrap_or_default();
     assert_eq!(ids, ["delivery-1"], "{listed:#}");
+    let row = &listed["result"]["deliveries"][0];
+    assert!(row.get("mob_id").is_none(), "{row:#}");
+    assert_eq!(row["receipt_contract"], "adapter_receipt_v1");
+    assert_eq!(
+        row["attempts"],
+        json!([{ "attempt": 1, "status": "sent", "backoff_ms": 0 }])
+    );
     Ok(())
 }
 

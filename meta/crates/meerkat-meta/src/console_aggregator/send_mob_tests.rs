@@ -1112,7 +1112,8 @@ async fn a_start_leaves_the_sends_of_a_mob_whose_events_are_not_registered(log: 
         .as_str();
 
     assert_eq!(
-        counted, 1,
+        counted,
+        Some(1),
         "{log:?}: the start's census counts the default mob's send and no send of the mob \
          whose events are not registered"
     );
@@ -1667,8 +1668,10 @@ async fn a_candidate_launchs_registration_settles_none_of_the_mobs_sends_in_memo
 /// interaction, as the published store offers it: it names no mob.
 #[derive(Clone, Copy, Debug)]
 enum NamesNoMob {
-    /// A status mark by frame id.
+    /// A status mark by frame id. Even a matching send refuses this path.
     Mark,
+    /// The corresponding legal send command.
+    Admit,
     /// A move of the send's own state by frame id.
     Move,
     /// A take of the send's delivery hold by frame id.
@@ -1691,6 +1694,11 @@ async fn answered_a_frame(
         NamesNoMob::Mark => {
             store
                 .update_frame_status(&frame_id, ConsoleFrameStatus::Delivered)
+                .await
+        }
+        NamesNoMob::Admit => {
+            store
+                .transition_send_frame(&frame_id, SendTransition::ObserveAdmission, None)
                 .await
         }
         NamesNoMob::Move => {
@@ -1748,9 +1756,8 @@ async fn an_operation_that_names_no_mob_leaves_a_second_mobs_send(log: Log, oper
 
     assert_eq!(
         answered,
-        [Ok(false), Ok(true)],
-        "{log:?} {operation:?}: no frame for the second mob's send, the default mob's send's \
-         own frame"
+        [Ok(false), Ok(!matches!(operation, NamesNoMob::Mark))],
+        "{log:?} {operation:?}: only authorized operations on the default mob's send"
     );
     assert_eq!(
         (after.status.as_str(), after.frame_version, &after.payload),
@@ -1766,11 +1773,13 @@ async fn an_operation_that_names_no_mob_leaves_a_second_mobs_send(log: Log, oper
 #[tokio::test]
 async fn a_mark_that_names_no_mob_leaves_a_second_mobs_send_as_it_is_on_sqlite() {
     an_operation_that_names_no_mob_leaves_a_second_mobs_send(Log::Sqlite, NamesNoMob::Mark).await;
+    an_operation_that_names_no_mob_leaves_a_second_mobs_send(Log::Sqlite, NamesNoMob::Admit).await;
 }
 
 #[tokio::test]
 async fn a_mark_that_names_no_mob_leaves_a_second_mobs_send_as_it_is_in_memory() {
     an_operation_that_names_no_mob_leaves_a_second_mobs_send(Log::Memory, NamesNoMob::Mark).await;
+    an_operation_that_names_no_mob_leaves_a_second_mobs_send(Log::Memory, NamesNoMob::Admit).await;
 }
 
 #[tokio::test]
@@ -1850,6 +1859,16 @@ async fn answer_of(
                 .update_frame_status_of_mob(mob, &frame_id, ConsoleFrameStatus::Delivered)
                 .await
         }
+        NamesNoMob::Admit => {
+            store
+                .transition_send_frame_of_mob(
+                    mob,
+                    &frame_id,
+                    SendTransition::ObserveAdmission,
+                    None,
+                )
+                .await
+        }
         NamesNoMob::Move => {
             store
                 .transition_send_frame_of_mob(mob, &frame_id, SendTransition::StartDispatch, None)
@@ -1886,6 +1905,7 @@ async fn an_operation_that_names_another_mob_leaves_its_send_as_it_is(log: Log) 
     let third = meerkat_mob::MobId::from("send-rows-a-third-mob");
     for operation in [
         NamesNoMob::Mark,
+        NamesNoMob::Admit,
         NamesNoMob::Move,
         NamesNoMob::Take,
         NamesNoMob::ByKey,
@@ -1937,7 +1957,7 @@ async fn an_operation_that_names_another_mob_leaves_its_send_as_it_is(log: Log) 
         );
         assert_eq!(
             named_for_its_own,
-            Ok(true),
+            Ok(!matches!(operation, NamesNoMob::Mark)),
             "{log:?} {operation:?}: the second mob's send's own frame, named for its mob"
         );
     }
@@ -1957,7 +1977,30 @@ async fn an_operation_that_names_another_mob_leaves_its_send_as_it_is_in_memory(
 /// one mob's frames, and keeps the provided forms of the six that name a
 /// mob, as a store written before them does: it forwards each of those to
 /// an in-memory log.
-struct KeepsTheProvidedForms(InMemoryConsoleLogStore);
+struct KeepsTheProvidedForms(InMemoryConsoleLogStore, bool);
+
+#[tokio::test(start_paused = true)]
+async fn a_stalled_list_does_not_hold_either_launch_or_count_as_empty() {
+    let empty = console_over(Arc::new(KeepsTheProvidedForms(
+        InMemoryConsoleLogStore::new(),
+        false,
+    )));
+    assert_eq!(empty.unsettled_send_count().await, Some(0));
+    assert!(empty.reconcile_interrupted_sends().await.completed);
+
+    let aggregator = console_over(Arc::new(KeepsTheProvidedForms(
+        InMemoryConsoleLogStore::new(),
+        true,
+    )));
+    let start = tokio::time::Instant::now();
+    assert_eq!(aggregator.unsettled_send_count().await, None);
+    assert_eq!(start.elapsed(), send_recovery::SEND_SWEEP_DEADLINE);
+    let start = tokio::time::Instant::now();
+    let result = aggregator.reconcile_interrupted_sends().await;
+    assert_eq!(start.elapsed(), send_recovery::SEND_SWEEP_DEADLINE);
+    assert!(!result.completed);
+    assert_eq!(result.examined, 0);
+}
 
 #[async_trait::async_trait]
 impl ConsoleLogStore for KeepsTheProvidedForms {
@@ -2022,6 +2065,9 @@ impl ConsoleLogStore for KeepsTheProvidedForms {
         window: usize,
         limit: usize,
     ) -> ConsoleLogResult<Vec<ConsoleFrame>> {
+        if self.1 {
+            return std::future::pending().await;
+        }
         self.0.unsettled_send_frames(window, limit).await
     }
     async fn latest_cursor(&self) -> ConsoleLogResult<Option<ConsoleCursor>> {
@@ -2061,12 +2107,13 @@ async fn a_store_that_keeps_the_provided_forms_answers_the_default_mob_and_refus
     let empty = meerkat_mob::MobId::from("");
     for operation in [
         NamesNoMob::Mark,
+        NamesNoMob::Admit,
         NamesNoMob::Move,
         NamesNoMob::Take,
         NamesNoMob::ByKey,
         NamesNoMob::ByInteraction,
     ] {
-        let store = KeepsTheProvidedForms(InMemoryConsoleLogStore::new());
+        let store = KeepsTheProvidedForms(InMemoryConsoleLogStore::new(), false);
         let frame_id = left_send(
             &store,
             None,
@@ -2096,11 +2143,11 @@ async fn a_store_that_keeps_the_provided_forms_answers_the_default_mob_and_refus
         );
         assert_eq!(
             for_the_default,
-            Ok(true),
+            Ok(!matches!(operation, NamesNoMob::Mark)),
             "{operation:?}: an empty mob is the default mob, answered by the operation that names none"
         );
     }
-    let store = KeepsTheProvidedForms(InMemoryConsoleLogStore::new());
+    let store = KeepsTheProvidedForms(InMemoryConsoleLogStore::new(), false);
     left_send(
         &store,
         None,
@@ -2535,23 +2582,11 @@ async fn sweep_once_over(
     }
 }
 
-/// A sweep cut at its limit leaves the rest of the mob's sends to the
-/// mob's next registration. The log holds one more unsettled send of the
-/// mob than a sweep examines: a lost send (the oldest), accepted sends
-/// that no sweep settles (the runtime holds no input of them and they were
-/// not submitted), a second lost send (the last one within the limit) and
-/// a third (the newest, past the limit). The first registration's sweep
-/// reads the evidence of as many sends as its limit, fails the two lost
-/// sends among them and does not read the newest, which stays submitted;
-/// its gate says the sweep is owed again. A registration in its place,
-/// while the first stands, sweeps again: it reads the newest, fails it,
-/// and its sweep completed.
-///
-/// Each sweep is waited for at its registration's gate (it no longer
-/// runs), not for an interval, and no sweep here can meet its deadline:
-/// the evidence comes from a reader that answers at once, and the two
-/// sweeps settle three sends between them.
-async fn a_sweep_cut_at_its_limit_leaves_the_rest_to_the_next_registration(log: Log) {
+/// The first registration pages through more unsettled sends than one
+/// sweep page can hold. It must reach both the oldest and the newest
+/// without waiting for another registration. A replacement registration
+/// inherits completion and does not repeat the work.
+async fn a_sweep_continues_beyond_its_first_page(log: Log) {
     use super::mob_writers::Sweep;
 
     let (store, _dir) = log_of_a_host(log);
@@ -2632,37 +2667,33 @@ async fn a_sweep_cut_at_its_limit_leaves_the_rest_to_the_next_registration(log: 
             read_by_the_first.contains(&newest),
         ),
         (
-            Some(Sweep::Due),
-            ("delivery_failed", "delivery_failed", "submitted"),
-            send_recovery::SEND_SWEEP_LIMIT,
-            false,
+            Some(Sweep::Completed),
+            ("delivery_failed", "delivery_failed", "delivery_failed"),
+            send_recovery::SEND_SWEEP_LIMIT + 1,
+            true,
         ),
-        "{log:?}: the first sweep reads as many sends as its limit, the oldest first, fails \
-         the lost sends among them and leaves the newest unread; the sweep is owed again"
+        "{log:?}: the first registration resumes and reaches both ends of the backlog"
     );
     assert_eq!(
-        (
-            second_sweep,
-            after_the_second,
-            read_by_both
-                .iter()
-                .skip(read_by_the_first.len())
-                .any(|read| read == &newest),
-        ),
-        (Some(Sweep::Completed), "delivery_failed", true),
-        "{log:?}: the next registration sweeps the send the limit left, and its sweep \
-         completed"
+        read_by_the_first
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        read_by_the_first.len()
     );
+    assert_eq!(second_sweep, Some(Sweep::Completed));
+    assert_eq!(after_the_second, "delivery_failed");
+    assert_eq!(read_by_both, read_by_the_first);
 }
 
 #[tokio::test]
-async fn a_sweep_cut_at_its_limit_leaves_the_rest_to_the_next_registration_on_sqlite() {
-    a_sweep_cut_at_its_limit_leaves_the_rest_to_the_next_registration(Log::Sqlite).await;
+async fn a_sweep_continues_beyond_its_first_page_on_sqlite() {
+    a_sweep_continues_beyond_its_first_page(Log::Sqlite).await;
 }
 
 #[tokio::test]
-async fn a_sweep_cut_at_its_limit_leaves_the_rest_to_the_next_registration_in_memory() {
-    a_sweep_cut_at_its_limit_leaves_the_rest_to_the_next_registration(Log::Memory).await;
+async fn a_sweep_continues_beyond_its_first_page_in_memory() {
+    a_sweep_continues_beyond_its_first_page(Log::Memory).await;
 }
 
 /// A reader of the runtime's evidence that holds each read until it is let
@@ -2762,7 +2793,7 @@ async fn a_sweep_of_a_registration_that_ended_settles_nothing_in_memory() {
 #[tokio::test]
 async fn a_refused_read_of_the_send_a_frame_names_is_an_error_of_its_projection() {
     let store: Arc<dyn ConsoleLogStore> =
-        Arc::new(KeepsTheProvidedForms(InMemoryConsoleLogStore::new()));
+        Arc::new(KeepsTheProvidedForms(InMemoryConsoleLogStore::new(), false));
     let host = one_mob_left_a_send(Arc::clone(&store), "send-rows-witness-refused").await;
     let registration = register_the_second_mob(&host.aggregator, &host.runtime, &host.mob);
     let projected = host

@@ -19,7 +19,7 @@ use meerkat_mob::{
 };
 
 use crate::mob_handle_runtime::{
-    content_input_has_images, model_capabilities_for_member_with_config,
+    MobRuntimeError, check_member_image_binding, content_input_has_images,
 };
 
 use crate::actor_loop_health::{ActorLoopHealth, ActorLoopHealthState};
@@ -710,6 +710,8 @@ impl std::fmt::Display for ActorCallObservation {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum BridgeError {
+    /// No image was submitted. The active model binding could not be verified.
+    ImageCapabilityUnavailable,
     HostHumanInput(HostHumanInputError),
     /// The underlying mob operation failed.
     Mob(String),
@@ -1085,6 +1087,9 @@ pub enum BridgeError {
 impl std::fmt::Display for BridgeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ImageCapabilityUnavailable => {
+                write!(f, "{}", MobRuntimeError::ImageCapabilityUnavailable)
+            }
             Self::HostHumanInput(error) => write!(f, "{error}"),
             Self::Mob(msg)
             | Self::UnsupportedForMode { detail: msg, .. }
@@ -1282,6 +1287,8 @@ impl std::error::Error for BridgeError {}
 /// no receipt was observed. A missing receipt does not prove nonexecution.
 #[derive(Debug)]
 pub enum BridgeAdmissionError {
+    /// No image was submitted. The active model binding could not be verified.
+    ImageCapabilityUnavailable,
     HostHumanInput(HostHumanInputError),
     GovernedInput(GovernedInputError),
     /// The bridge cannot create completion-bearing receipts. Nothing was
@@ -1403,6 +1410,9 @@ pub enum BridgeAdmissionError {
 impl std::fmt::Display for BridgeAdmissionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::ImageCapabilityUnavailable => {
+                write!(f, "{}", MobRuntimeError::ImageCapabilityUnavailable)
+            }
             Self::HostHumanInput(error) => write!(f, "{error}"),
             Self::GovernedInput(error) => write!(f, "{error}"),
             Self::CompletionUnsupported(msg) => write!(
@@ -1507,6 +1517,7 @@ impl std::error::Error for BridgeAdmissionError {}
 impl From<BridgeError> for BridgeAdmissionError {
     fn from(error: BridgeError) -> Self {
         match error {
+            BridgeError::ImageCapabilityUnavailable => Self::ImageCapabilityUnavailable,
             BridgeError::HostHumanInput(error) => Self::HostHumanInput(error),
             BridgeError::CompletionUnsupported(detail) => Self::CompletionUnsupported(detail),
             error @ BridgeError::Unsupported { .. } => Self::Mob(error.to_string()),
@@ -1683,6 +1694,7 @@ impl From<BridgeError> for BridgeAdmissionError {
 impl From<BridgeAdmissionError> for BridgeError {
     fn from(error: BridgeAdmissionError) -> Self {
         match error {
+            BridgeAdmissionError::ImageCapabilityUnavailable => Self::ImageCapabilityUnavailable,
             BridgeAdmissionError::HostHumanInput(error) => Self::HostHumanInput(error),
             // Only the governed admission produces it; its rendering keeps
             // the typed reason.
@@ -12405,7 +12417,7 @@ impl SessionBridge for MobSessionBridge {
         if !self.handle.member_unmaterialized(&member_id) {
             return Ok(());
         }
-        self.wake_for_governed_bind(&member_id).await
+        self.wake_for_session_binding(&member_id).await
     }
 
     async fn governed_controller(
@@ -12429,7 +12441,7 @@ impl SessionBridge for MobSessionBridge {
             // session than the one the input is bound for is not retargeted.
             None => {
                 let mid = self.member_id_for_runtime_id(runtime_id).await?;
-                self.wake_for_governed_bind(&mid).await?;
+                self.wake_for_session_binding(&mid).await?;
                 source
                     .live_actor(session_id)
                     .await
@@ -12839,12 +12851,12 @@ impl MobSessionBridge {
         ActorAdmissionDeadline::with_health(self.actor_admission_budget, health)
     }
 
-    /// Core's wake of `member_id` for a governed input: MobMachine's verdict
+    /// Core's wake of `member_id` before checking its session binding: MobMachine's verdict
     /// through `MobHandle::ensure_member_live`, which joins a wake in flight
     /// and runs no turn. Core holding no member, or none bound to a session,
     /// is left to the caller's read after it. A refused wake is typed as the
     /// same delivery's dispatch wake would be.
-    async fn wake_for_governed_bind(
+    async fn wake_for_session_binding(
         &self,
         member_id: &MobAgentIdentity,
     ) -> Result<(), BridgeAdmissionError> {
@@ -12960,34 +12972,40 @@ impl MobSessionBridge {
         // round trip below: the serialized hops must not each cost a budget.
         let deadline = self.admission_deadline();
         if content_input_has_images(content) {
-            let member_entry = deadline
-                .bound(
-                    "deliver.get_member.image_capability",
-                    &mid,
-                    self.handle.get_member(&mid),
-                )
-                .await?
-                .map_err(|err| BridgeError::Mob(err.to_string()))?
-                .ok_or_else(|| {
-                    BridgeError::Mob("member not found while checking image capability".to_string())
-                })?;
-            let caps = deadline
+            // A dormant seat may have no session to inspect yet. Join Core's
+            // wake without submitting a turn. Recheck the actual session
+            // under the same deadline before admitting the image.
+            if self.handle.member_unmaterialized(&mid) {
+                deadline
+                    .bound(
+                        "deliver.wake_for_image",
+                        &mid,
+                        self.wake_for_session_binding(&mid),
+                    )
+                    .await??;
+            }
+            deadline
                 .bound(
                     "deliver.model_capabilities",
                     &mid,
-                    model_capabilities_for_member_with_config(
+                    check_member_image_binding(
                         &self.handle,
                         self.session_service.as_ref(),
                         self.member_model_config.as_deref(),
-                        &member_entry.agent_identity,
+                        &mid,
+                        host_human_session,
                     ),
                 )
-                .await?;
-            if !caps.image_input {
-                return Err(BridgeAdmissionError::InvalidInput(
-                    "target member model cannot accept image input".to_string(),
-                ));
-            }
+                .await?
+                .map_err(|error| match error {
+                    MobRuntimeError::ImageCapabilityUnavailable => {
+                        BridgeAdmissionError::ImageCapabilityUnavailable
+                    }
+                    MobRuntimeError::InvalidInput(detail) => {
+                        BridgeAdmissionError::InvalidInput(detail.to_string())
+                    }
+                    other => BridgeAdmissionError::Mob(other.to_string()),
+                })?;
         }
 
         // Bound BY the match, not pre-initialised: every arm either yields the

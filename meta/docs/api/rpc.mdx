@@ -575,6 +575,23 @@ listener with the control error code `mob_error` and the same words.
 sending member is answered that refusal, and nothing about the remote
 member.
 
+For image input, Meta checks the provider and model of the current session.
+A role's advertised capabilities are display hints. They cannot authorize a
+send. A known text-only model refuses image input. When the session, its
+binding or the model catalog entry cannot be verified, the image check
+stops before submission. For the direct send and Console preflight the
+JSON-RPC error code is `-32000` with this data.
+
+```json
+{"kind":"image_capability_unavailable","retryable":true,"submitted":false}
+```
+
+The corresponding Console HTTP error is 503. Check that the member is
+available and that the active model has a capability profile, then retry
+with the same request key. A timeout or a lost reply without this evidence
+does not establish whether the message was submitted. Text-only input
+skips the image check. Replaying a settled Console receipt skips it too.
+
 What six of these methods record for the Console is kept per mob too:
 `meta/interact` and `meta/send_message` reserve an interaction and record
 the input, and `meta/respawn`, `meta/retire`, `meta/reset` and
@@ -1625,6 +1642,17 @@ Cross-authority JSON-RPC mutation currently fails closed. Same-process hosts
 that control both runtimes can use Meta's bilateral host API, which checks
 both runtime policies and endpoint grants before changing either side.
 
+For a change across runtimes the coordinator journals the operation and the
+previous wiring before it acts. Each operation needs evidence for both
+endpoints. A reconnect also needs the same member bindings on removal and
+restoration. A change of incarnation between those steps triggers rollback.
+
+After a restart, an unfinished apply rolls back. A recorded commit restores
+the intended wiring against the current members. The coordinator checks both
+ends again, including when it reads a journal written before endpoint
+receipts were recorded. A failed reconciliation leaves the operation pending.
+Keep its operation ID and inspect recovery before issuing another mutation.
+
 ---
 
 ## Mob events
@@ -2613,6 +2641,13 @@ for the affected releases, how it happens and what to do.
 `meta/respawn` keeps the agent's conversation and `meta/respawn_member`
 starts a fresh one, for every identity alike.
 
+For a plain member, Core's replacement receipt proves the change. A
+`topology_restore_degraded` warning means the replacement exists but one or
+more peer edges need repair. Inspect its failed peer IDs before repeating
+the operation. If cleanup of the previous member is uncertain, the gateway
+returns the failure and leaves recovery with Core. It does not start another
+member from a diagnostic or a missing roster entry.
+
 From 0.9.15 a respawn or a reset of an archived identity answers
 `identity_archived`.
 
@@ -3115,8 +3150,20 @@ is a list of strings, the agent's standing brief. `context` is any JSON,
 descriptive only. `labels` is a string map; an agent that gives
 `decision.approval_branch`, the label of Meerkat's approval branches, is
 refused `reserved_key` at `agents[i].labels`, and no agent of the request
-is created. `peers` lists the agents it can message, by name: agents of
-the mob, or other agents of the same create. Nothing else is wired to it.
+is created.
+
+`peers` names the explicit connections you request to existing agents in the
+mob or to other agents in this batch. **An empty list does not guarantee
+isolation.** When the mob seats a new agent, its definition can also connect
+members through `role_wiring` rules that pair their profiles or through
+`auto_wire_orchestrator`. A member exempt from definition wiring is neither
+a source nor a target of those rules. The exemption does not prevent wiring
+that an identity explicitly owns.
+
+To check recorded connections, read `wired_to` on `meta/get_member` or
+`meta/list_members`. For live connections, read `peer_connectivity` on
+`meta/member_status` when available. See [roster entries](/concepts/roster#lightweight-roster-entries).
+
 `first_message` is its first turn, run once. `addressability`
 (`addressable`, the default, or `internal_only`) says who reaches it, and
 `runtime_mode_override` (`autonomous_host` or `turn_driven`; absent, the
@@ -4713,9 +4760,9 @@ left: held, or stopped before its submission) dispatches it again, as the same
 input (its id derives from the send), unless the runtime's evidence shows its
 input admitted, which settles it `delivered`. Evidence the replay cannot read
 (no session to read, no runtime serves it, the read failed or ran late) does
-not stop it: every submission is recorded first, and the replay begins the
-dispatch (a compare-and-set on the frame) and then takes the hold (another),
-so of two replays at once one dispatches and the other answers the acceptance.
+not stop it. Every submission is recorded first. One conditional write
+consumes the hold and starts dispatch at the observed frame version. Two
+simultaneous retries can start at most one dispatch.
 A replay of a submitted send whose input the runtime does not hold, its
 dispatch with no owner left, fails it, its outcome unknown
 (`delivery_failure`: `{reason: "outcome_unknown", retryable: true}`), and
@@ -4740,9 +4787,25 @@ else the session it recorded. A governed send an earlier version left
 unsettled (it records neither a hold nor `governed: true`), and any other
 member's send, is settled from evidence only and never dispatched again. A
 replay waits for that evidence as long as `meta/console/recover_send` does
-(below). At startup the gateway settles, from evidence only, the unsettled
-sends among the newest console frames whose input was admitted, and fails,
-outcome unknown, the submitted ones whose input the runtime does not hold.
+(below).
+
+At startup the gateway reads the newest page of unsettled sends. It marks
+an admitted input delivered. A submitted input known to be absent after
+restart fails with `outcome_unknown`. If the runtime cannot answer, the send
+stays unsettled. The sweep never submits input. Older pages run in the
+background. A hosted mob uses its own runtime and stops writing when the
+registration ends. A candidate launch only counts the first page.
+
+The stock logs consider up to 256 unsettled sends per page. SQLite scans
+backwards through at most 4,096 frames of the selected mob on the first
+page. It scans at most 1,024 frames on each subsequent page and yields
+between pages so the Console can serve timeline reads during recovery.
+Reads have a ten-second page budget and a two-second limit per input
+within it. A settlement already writing finishes under its claim. Use
+`meta/console/recover_send` to check a particular send without waiting
+for the next sweep. A stored status this gateway cannot decode appears as
+`unrecognized`. The gateway leaves the row intact for repair. Check the
+runtime and the writer version before retrying.
 
 ### `meta/console/whoami`
 
@@ -4786,7 +4849,8 @@ with its own `403` `mcp_app_unavailable`.
 
 The console audit log: one row per console change, a refusal included,
 naming who made it and how it ended. The changes are those on
-`POST /console/rpc` and `/console/rpc/multipart`, every MCP app tool call
+`POST /console/rpc` and `/console/rpc/multipart`, including changes made
+through the Console's `/console/mcp` endpoint, every MCP app tool call
 (`POST /console/mcp-apps/call-tool`: the console cannot tell whether a tool
 changes anything) and the Flow Editor's changes on `POST /flow-editor/rpc`
 (a draft store write, a deploy with `execute`, a validation with
@@ -4823,6 +4887,12 @@ A page is cut to `limit` after the rows left out: it holds up to `limit`
 rows shown to the reader, `next_after_seq` names the last row shown to the
 reader (this read's own cursor when the page holds none), and `has_more`
 says that another row shown to the reader follows.
+
+While a page write is in progress, concurrent changes can share the next
+page write. The log assigns each change its own sequence number and keeps
+its own actor, target, outcome and receipt. An idle log writes immediately.
+A failed or interrupted write makes the next writer check the stored
+sequence again. The approval ledger remains the source of decisions.
 
 The log keeps two record sets, each with a bound of its own, so however
 many tool calls an app makes, no change row gives way to them: `changes`
@@ -5274,6 +5344,21 @@ This operational method is served over SDK/stdin, not `POST /console/rpc`.
 `allowed_with_audit`, `pending_approval`, or `safe_draft`; `pending_id` and
 `fallback_reason` are nullable.
 
+A `safe_draft` with no pending ID can mean the owner could not accept an
+R3 request. Inspect `fallback_reason`.
+
+| Reason | Next step |
+| --- | --- |
+| `pending_capacity` | Resolve outstanding work first. The new request displaced no other request. |
+| `gating_lookups_busy` | Retry the evaluation after the current module probes complete. |
+| `gating_mob_changed` | Refresh the mob context before evaluating again. |
+| `gating_store_unavailable` | Recover the authoritative gateway and its ledger before continuing. |
+| `gating_commit_unconfirmed` | Reconcile the action against pending requests and audit before retrying. |
+
+A durable host acknowledges an R3 hold after committing the request.
+Delivery of a notification never decides it. See
+[storage and notices](/concepts/gating#storage-and-notices).
+
 In Meta 0.9.22, a candidate launch (`mob_composition.authority =
 "candidate"`) refuses this method in every risk tier, before its params are read, with `-32047`
 `candidate_launch`: the record of an evaluation is the authoritative
@@ -5573,20 +5658,17 @@ console has no withdraw route (`-32601`): a console session that may decide a
 request still cannot withdraw it. A candidate launch refuses it with `-32047`
 `candidate_launch`, as it refuses a decision.
 
-An escalated request is followed hop by hop along the `next_pending_id` its
-escalations recorded to the live successor, which is withdrawn: the result's
-`pending_id` names the id actually withdrawn. If the chain ended in a
-decision or a timeout, the answer is an unknown `pending_id`. The chain is
-read from the gating audit, which keeps only the last 512 records: if the
-escalation record has aged out, withdrawing the original id answers an
-unknown `pending_id` although the successor is still pending, so withdraw
-the successor by its own id.
+The host can withdraw a live successor using any recorded ID on its
+chain. The result names the ID actually withdrawn. These links survive
+audit rollover. For an old snapshot with missing links, use the current
+pending ID. Escalations stop at 64 IDs. A decision must always name the
+current ID. Requests already decided, timed out or withdrawn answer
+`-32602` for unknown `pending_id`.
 
-A request has exactly one terminal outcome. After a withdrawal,
-`meta/gating/decide` answers an unknown `pending_id`; a request that was
-already decided, timed out or withdrawn answers an unknown `pending_id` here
-(`-32602`). A withdrawal that cannot be recorded answers `-32603` and changes
-nothing.
+On `meta/gating/decide` and `meta/gating/withdraw`, `-32603` with
+`data.kind` equal to `gating_commit_unconfirmed` means storage could not
+be confirmed. Refresh pending requests and audit before acting. A later
+successful commit can still record the change.
 
 <Accordion title="Response">
 ```json
@@ -5607,7 +5689,16 @@ not a rejection.
 
 ### `meta/gating/pending`
 
-List all pending gated actions awaiting approval.
+List pending gated actions awaiting approval in the order the current
+requests entered the queue. With no paging parameters the full list is
+returned, as on the host's stdio API.
+
+On the HTTP Console, pass `limit` (1 to 100, default 25 for a paged
+request) or `cursor` to page through the visible list. The response
+includes `total` and `next_cursor`. Use that cursor and the same mob
+selection for the next page. A null cursor ends the list. Named MCP tokens
+always receive pages. The cursor is a position in the current visible
+queue. Restart from the first page after requests enter or leave it.
 
 In Meta 0.9.22, on a candidate launch this list
 and `meta/gating/audit` show the stored gating state as it is. A candidate
@@ -6971,6 +7062,18 @@ Send a message through a resolved route.
 | `payload` | JSON value | yes | Message payload; need not be an object |
 | `idempotency_key` | `string` | no | Keyed replay protection when supplied; must be non-empty after trimming |
 </Accordion>
+
+Returns a [delivery record](/concepts/delivery#delivery-records-and-adapters).
+`status` is `sent` for adapter acceptance, `failed` for an explicit refusal
+or `unconfirmed` when the outcome is uncertain. Check the original key
+before retrying. The gateway records one attempt for each dispatch and
+returns the same record on a keyed replay.
+
+Check `receipt_contract` on every send and history record. Only
+`adapter_receipt_v1` with one matching attempt (number 1, zero backoff)
+attests an adapter outcome. Older gateways may synthesize both `sent`
+and its attempt. Treat missing, unsupported or inconsistent evidence as
+`unconfirmed` and reconcile before retrying.
 
 ### `meta/delivery/history`
 
@@ -12369,6 +12472,14 @@ no deadline. A null last use means no observed authentication since this
 instance started. Only the issuer and subject that created the token can
 list or revoke it. An administrator can use `meta/console/revoke_sessions`
 to invalidate all of a principal's credentials.
+
+The gateway uses the same grant status when listing, accepting a request
+and resuming work after a wait. A principal fence revokes older grants.
+A finite token expires at the first second of its deadline. A token that
+no longer satisfies the gateway's identity or route requirements is
+`restricted`. An active grant still needs permission for each operation and
+each resource. If the gateway cannot confirm a durable edit, it returns
+`503`. Check the list again before repeating the operation.
 
 A malformed request or unknown scope returns `400`. A stale caller scope
 returns `409`, an invalid name or expiration `422` and capacity exhaustion

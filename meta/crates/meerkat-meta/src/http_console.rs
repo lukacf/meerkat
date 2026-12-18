@@ -3,6 +3,7 @@
 mod alerts;
 pub(crate) mod audit;
 mod every_mob;
+mod files;
 mod mcp_apps;
 pub(crate) mod mcp_door;
 mod mcp_tokens;
@@ -12,10 +13,12 @@ mod memory_purge;
 mod mobs_selector;
 mod question_sets;
 mod row_key;
+mod row_window;
 pub(crate) mod schedules;
 mod scoped_memory;
 mod shared_panels;
 mod timeline_of_mobs;
+pub(crate) use files::send::{FILES_REQUIRE_AUTHENTICATED_SEND, misplaced_files};
 pub use mcp_apps::ConsoleToolApplicationIngress;
 pub(crate) use mobs_selector::MobsSelector;
 use mobs_selector::{MobsParameter, MobsSelectorRefusal};
@@ -53,11 +56,9 @@ use meerkat_mob::runtime::reconcile::MemberFilter;
 use meerkat_mob::{MobBackendKind, MobHandle, MobRuntimeMode, ProfileName, SpawnMemberSpec};
 
 use crate::mob_handle_runtime::{
-    is_recoverable_lifecycle_cleanup_error, member_entry_to_json, member_model_registry,
-    model_capabilities_for_member_entry, model_capabilities_for_role_with_registry,
-    model_routing_status_for_member, model_routing_status_for_session,
-    resolved_tools_answer_for_member, topology_restore_failed_peer_ids,
-    topology_restore_warning_json,
+    member_entry_to_json, member_model_registry, model_capabilities_for_member_entry,
+    model_capabilities_for_role_with_registry, model_routing_status_for_member,
+    model_routing_status_for_session, resolved_tools_answer_for_member,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -1151,6 +1152,18 @@ pub(crate) struct GatingRequestTimes {
 }
 
 impl GatingRequestTimes {
+    /// Historical events may predate the ledger. For actions still
+    /// known to the owner, the original time and mob override any
+    /// partial evidence left in the rolling audit.
+    fn with_bindings(mut self, owner: &crate::runtime::MetaRuntimeHandle) -> Self {
+        for (action, slot) in &mut self.requests {
+            if let Some((at, mob)) = owner.gating_binding(action) {
+                *slot = (at, mob.clone());
+            }
+        }
+        self
+    }
+
     /// The request times `audit`, the owner's retained audit rows in the
     /// order they were written, holds, and each request's mob, as a door
     /// reads them whose host serves `other_mobs` beside its launch mob:
@@ -2009,25 +2022,19 @@ mod member_keyed_gating_audit_tests {
             "deadline_at_ms": 600_000,
         }))
         .expect("a pending entry");
-        let notice: crate::runtime::DeliveryRecord = serde_json::from_value(json!({
-            "delivery_id": "delivery-of-the-approval-notice",
-            "route_id": "route-1",
-            "recipient": "approvals@example.com",
-            "sink": "webhook",
-            "target_module": "delivery",
-            "payload": {
+        let notice = crate::runtime::DeliveryRecord {
+            payload: json!({
                 "kind": crate::runtime::APPROVAL_NOTIFICATION_KIND,
                 "pending_id": "gate-pending-2",
-            },
-            "status": "delivered",
-            "attempts": [],
-            "first_attempt_ms": 20,
-            "final_attempt_ms": 20,
-            "idempotency_key": null,
-            "sink_adapter": null,
-            "mob_id": "second",
-        }))
-        .expect("a delivery record");
+            }),
+            first_attempt_ms: 20,
+            final_attempt_ms: 20,
+            ..crate::runtime::DeliveryRecord::sent_for_test(
+                "delivery-of-the-approval-notice",
+                Some("second"),
+                "approvals@example.com",
+            )
+        };
         assert_eq!(
             views.each_ref().map(|view| {
                 approval_notification_shown(
@@ -2467,6 +2474,8 @@ fn console_json_router_with_state(state: ConsoleJsonState) -> Router {
         &state.allowed_origins,
         state.access.as_ref(),
     );
+    // Files belong to the authenticated caller at this gateway only.
+    let router = router.merge(files::routes());
     // Credential management is local to the issuing Console. Never give
     // listed remote gateways CORS access to newly issued bearer tokens.
     let router = if mcp_door::mounted(&state) {
@@ -2780,6 +2789,9 @@ async fn console_document_of(
         && let Some(auth) = caller
     {
         attach_console_storage_scope(&mut response.body, auth.principal.as_deref());
+        if members_mob.is_none() {
+            files::advertise(&mut response.body, state, auth);
+        }
     }
     if response.status == 200 && path == CONSOLE_EXPERIENCE_PATH {
         // Whether this console serves changes of the mob's long-term agents
@@ -4773,13 +4785,9 @@ fn mob_stores_left_out_for(
 /// the gating reads, the decide, and the delivery history, which shows the
 /// record of an approval's notice as the pending list shows its request.
 fn console_method_judges_gating_requests(method: &str) -> bool {
-    matches!(
-        method,
-        "meta/gating/pending"
-            | "meta/gating/audit"
-            | "meta/gating/decide"
-            | "meta/delivery/history"
-    )
+    method == "meta/delivery/history"
+        || crate::approval_operations::console(method)
+            .is_some_and(|rule| rule.audience == crate::approval_operations::Audience::GateOrigins)
 }
 
 impl ServedMob {
@@ -6557,6 +6565,8 @@ async fn console_timeline_handler(
 /// made it for (`expected_caller_scope`), and the mob it is for (`mob_id`).
 #[derive(serde::Deserialize)]
 struct ConsoleSendBody {
+    #[serde(default, alias = "attachments")]
+    files: Option<Value>,
     #[serde(flatten)]
     request: ConsoleSendRequest,
     #[serde(default)]
@@ -6594,6 +6604,13 @@ async fn console_send_handler(
     };
     if body.member_mob_id.is_some() {
         return route_takes_no_member_mob_id();
+    }
+    if body.files.is_some() {
+        return console_json_error(
+            StatusCode::BAD_REQUEST,
+            "unsupported",
+            FILES_REQUIRE_AUTHENTICATED_SEND,
+        );
     }
     if let Err(refusal) = route_mobs(&uri, MobsParameter::NotTaken) {
         return refusal.into_response();
@@ -7711,6 +7728,8 @@ pub(crate) struct ConsoleSendGovernance {
     /// records anything for the send. None for every send that is no
     /// schedule's fire.
     pub(crate) fire: Option<Arc<crate::schedule_wiring::ConsoleFire>>,
+    /// The current read check for a signed-in human's required file pins.
+    pub(crate) file_admission: Option<Arc<dyn crate::console_aggregator::ConsoleFileAdmission>>,
 }
 
 impl ConsoleSendGovernance {
@@ -7741,6 +7760,7 @@ impl ConsoleSendGovernance {
             operator_notice: ConsoleSendNotice::Unmarked,
             // A request's send is no schedule's fire.
             fire: None,
+            file_admission: None,
         }
     }
 
@@ -7916,9 +7936,13 @@ struct SubmittingSendBinder {
     inner: Arc<dyn crate::identity_first::GovernedInputBinder>,
     aggregator: MetaConsoleAggregator,
     frame_id: String,
+    mob: Option<meerkat_mob::MobId>,
     /// The frame's dispatch ownership, kept for as long as anything holds
     /// this binder.
-    _owner: Option<Arc<crate::console_aggregator::SendDispatchClaim>>,
+    owner: Option<Arc<crate::console_aggregator::SendDispatchClaim>>,
+    /// A live caller joins the runtime-owned write after protected entry.
+    /// Dropping the caller detaches the writer, which still owns its claim.
+    unresolved_write: std::sync::Mutex<Option<tokio::task::JoinHandle<bool>>>,
 }
 
 impl SubmittingSendBinder {
@@ -7926,14 +7950,35 @@ impl SubmittingSendBinder {
         inner: Arc<dyn crate::identity_first::GovernedInputBinder>,
         aggregator: MetaConsoleAggregator,
         frame_id: String,
+        mob: Option<meerkat_mob::MobId>,
         owner: Option<Arc<crate::console_aggregator::SendDispatchClaim>>,
     ) -> Self {
         Self {
             inner,
             aggregator,
             frame_id,
-            _owner: owner,
+            mob,
+            owner,
+            unresolved_write: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Wait outside protected entry, without holding the lock. On a missing
+    /// or unsuccessful write the caller still attempts the conditional mark.
+    async fn unresolved_recorded(&self) -> bool {
+        let write = self
+            .unresolved_write
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(write) = write else {
+            return false;
+        };
+        #[cfg(test)]
+        if let Some(gate) = self.aggregator.unresolved_write_gate().get() {
+            gate.waiting.notify_one();
+        }
+        matches!(write.await, Ok(true))
     }
 }
 
@@ -7984,17 +8029,34 @@ impl crate::identity_first::GovernedInputBinder for SubmittingSendBinder {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let aggregator = self.aggregator.clone();
             let frame_id = self.frame_id.clone();
-            runtime.spawn(async move {
-                match aggregator.mark_interaction_unresolved(&frame_id).await {
-                    // Recorded, or the send settled first.
-                    Ok(()) | Err(ConsoleSendError::State(_)) => {}
-                    Err(error) => tracing::warn!(
-                        frame_id = %frame_id,
-                        %error,
-                        "a governed console send's admission is unresolved but its record failed"
-                    ),
+            let mob = self.mob.clone();
+            let claim = self.owner.clone();
+            let write = runtime.spawn(async move {
+                let _owner = claim;
+                #[cfg(test)]
+                if let Some(gate) = aggregator.unresolved_write_gate().get() {
+                    gate.entered.notify_one();
+                    gate.release.notified().await;
+                }
+                match aggregator
+                    .mark_interaction_unresolved_of_mob(mob.as_ref(), &frame_id)
+                    .await
+                {
+                    Ok(()) => true,
+                    Err(error) => {
+                        tracing::warn!(
+                            frame_id = %frame_id,
+                            %error,
+                            "a governed console send's admission is unresolved but its record failed"
+                        );
+                        false
+                    }
                 }
             });
+            *self
+                .unresolved_write
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(write);
         }
     }
 }
@@ -8027,7 +8089,7 @@ impl SubmittingSendBinder {
         Box::pin(async move {
             self.inner.submitting(session_id).await?;
             self.aggregator
-                .mark_interaction_submitted(&self.frame_id, session_id)
+                .mark_interaction_submitted_of_mob(self.mob.as_ref(), &self.frame_id, session_id)
                 .await
                 .map_err(|error| {
                     crate::identity_first::GovernedBindRefusal::unavailable(format!(
@@ -8177,6 +8239,16 @@ async fn console_send_member_lane(
     governance
         .refuse_unless_caller_current()
         .map_err(|_| CheckedConsoleSendError::CallerNotCurrent)?;
+    if let Some(files) = governance.file_admission.as_ref() {
+        return Ok(Box::pin(aggregator.send_with_files(
+            request,
+            governance.served_mob.stored.as_ref(),
+            &governance.scope,
+            governance.sender.as_ref(),
+            files,
+        ))
+        .await?);
+    }
     Ok(match operator_notice {
         Some(mark) => {
             Box::pin(aggregator.send_operator_notice_for_mob(
@@ -8642,6 +8714,18 @@ async fn console_send_identity_first_governed(
         )
         .into());
     }
+    if let Some(files) = governance.file_admission.as_ref() {
+        let (Some(member_id), Some(generation), Some(_)) = (
+            status.member_id.as_deref(),
+            status.generation,
+            runtime_member_id.as_ref(),
+        ) else {
+            return Err(ConsoleSendError::NotAddressable(identity.to_string()).into());
+        };
+        Arc::clone(files)
+            .check(&meerkat_mob::AgentIdentity::from(member_id), generation)
+            .await?;
+    }
     // The caller is checked again after the reads above, right before the
     // send is reserved: a login that ended meanwhile sends nothing.
     governance
@@ -8756,31 +8840,15 @@ async fn console_send_identity_first_governed(
                 // that its input was admitted (absent, or unknown: no session
                 // to read, no runtime serves it, the read failed or ran late),
                 // as the same input, keyed and identified by its frame. Its
-                // dispatch begins first (`StartDispatch`, a compare-and-set on
-                // the frame), then its hold is taken (a compare-and-set): a
-                // replay that loses either dispatches nothing, and a stop in
-                // between leaves the send `dispatching`, which the next replay
-                // dispatches.
+                // dispatch starts and its hold is consumed in one
+                // versioned write. A competing replay gets no dispatch.
                 NativeSendObservation::Absent | NativeSendObservation::Unknown { .. }
                     if governed.is_some()
                         && crate::console_aggregator::governed_send_submitted_nothing(&frame) =>
                 {
-                    aggregator.begin_held_send_redispatch(&frame, &claim)?;
-                    if frame.status != crate::console_aggregator::ConsoleFrameStatus::Dispatching {
-                        match aggregator
-                            .mark_interaction_dispatching_of_mob(mob, &frame.id)
-                            .await
-                        {
-                            Ok(()) => {}
-                            // Another dispatch of it began first.
-                            Err(ConsoleSendError::State(_)) => return Ok(accepted),
-                            Err(error) => return Err(error.into()),
-                        }
-                    }
-                    if frame.payload.get("delivery_hold").is_some()
-                        && !aggregator
-                            .take_interaction_delivery_hold_of_mob(mob, &frame.id)
-                            .await?
+                    if !aggregator
+                        .begin_held_send_redispatch(&frame, &claim)
+                        .await?
                     {
                         return Ok(accepted);
                     }
@@ -8812,7 +8880,7 @@ async fn console_send_identity_first_governed(
     // state, unless its replay began it), and its binder records the send's
     // submission when its bind answers bound: a hold is recorded only on a
     // dispatch before that.
-    let governed = match governed {
+    let submitting = match governed {
         Some(inner) => {
             if !dispatching {
                 aggregator
@@ -8823,12 +8891,15 @@ async fn console_send_identity_first_governed(
                 inner,
                 aggregator.clone(),
                 accepted.input_frame_id.clone(),
+                mob.cloned(),
                 claim.clone(),
-            ))
-                as Arc<dyn crate::identity_first::GovernedInputBinder>)
+            )))
         }
         None => None,
     };
+    let governed = submitting
+        .as_ref()
+        .map(|binder| binder.clone() as Arc<dyn crate::identity_first::GovernedInputBinder>);
 
     if let Some(events) = console_events {
         events
@@ -8907,9 +8978,14 @@ async fn console_send_identity_first_governed(
                     // Unresolved, not failed: the input may have run. The
                     // send stays submitted, its answer recorded, until the
                     // runtime's evidence settles it.
-                    if let Err(mark) = aggregator
-                        .mark_interaction_unresolved_of_mob(mob, &accepted.input_frame_id)
-                        .await
+                    let recorded = match submitting {
+                        Some(binder) => binder.unresolved_recorded().await,
+                        None => false,
+                    };
+                    if !recorded
+                        && let Err(mark) = aggregator
+                            .mark_interaction_unresolved_of_mob(mob, &accepted.input_frame_id)
+                            .await
                     {
                         tracing::warn!(
                             identity = %identity,
@@ -8955,7 +9031,6 @@ async fn console_send_identity_first_governed(
     let dispatch_aggregator = aggregator.clone();
     // The marks of the detached dispatch name the send's mob too.
     let dispatch_mob = mob.cloned();
-    let failed_mob = mob.cloned();
     let dispatch_events = console_events.cloned();
     let dispatch_identity = identity.clone();
     let dispatch_content = content.clone();
@@ -8972,7 +9047,6 @@ async fn console_send_identity_first_governed(
     // The dispatch runs detached; a panic or runtime abort inside it must
     // still terminalize the accepted frame, otherwise every replay of this
     // idempotency key reports Accepted for input that never reached the model.
-    let failed_aggregator = aggregator.clone();
     let failed_frame_id = accepted.input_frame_id.clone();
     let failed_identity = identity.clone();
     let dispatch_claim = claim;
@@ -9041,12 +9115,17 @@ async fn console_send_identity_first_governed(
                     // Unresolved, not failed: the input may have run. The
                     // send stays submitted, its answer recorded, until the
                     // runtime's evidence settles it.
-                    if let Err(mark) = dispatch_aggregator
-                        .mark_interaction_unresolved_of_mob(
-                            dispatch_mob.as_ref(),
-                            &dispatch_accepted.input_frame_id,
-                        )
-                        .await
+                    let recorded = match submitting {
+                        Some(binder) => binder.unresolved_recorded().await,
+                        None => false,
+                    };
+                    if !recorded
+                        && let Err(mark) = dispatch_aggregator
+                            .mark_interaction_unresolved_of_mob(
+                                dispatch_mob.as_ref(),
+                                &dispatch_accepted.input_frame_id,
+                            )
+                            .await
                     {
                         tracing::warn!(
                             identity = %dispatch_identity,
@@ -9085,13 +9164,14 @@ async fn console_send_identity_first_governed(
     });
     tokio::spawn(async move {
         if let Err(join_error) = dispatch.await {
-            let _ = failed_aggregator
-                .mark_interaction_delivery_failed_of_mob(failed_mob.as_ref(), &failed_frame_id)
-                .await;
+            // Losing the task is no evidence of native refusal. A
+            // submitted input may already have been admitted. Leave
+            // settlement to the keyed evidence read on replay/restart.
             tracing::error!(
                 identity = %failed_identity,
-                error = %join_error,
-                "console identity-first dispatch aborted before delivery settled; frame marked failed"
+                frame_id = %failed_frame_id,
+                cancelled=join_error.is_cancelled(),
+                "console dispatch ended without a receipt, awaiting evidence"
             );
         }
     });
@@ -9174,6 +9254,7 @@ fn identity_runtime_error_to_console_send_error(
             ConsoleSendError::ActorProbe(Box::new(error))
         }
         error @ (crate::identity_first::IdentityRuntimeError::AdmissionBacklogFull { .. }
+        | crate::identity_first::IdentityRuntimeError::ImageCapabilityUnavailable
         | crate::identity_first::IdentityRuntimeError::HostHumanInput(_)
         | crate::identity_first::IdentityRuntimeError::ReloadRefused { .. }
         | crate::identity_first::IdentityRuntimeError::ReloadTimedOut { .. }
@@ -10062,6 +10143,9 @@ fn host_plane_member_stated(params: &Value) -> Option<&'static str> {
 }
 
 fn is_console_mutating_rpc_method(method: &str) -> bool {
+    if let Some(operation) = crate::approval_operations::resolve(method) {
+        return operation.console().is_some() && operation.writes();
+    }
     // Delegated, not duplicated: the member-declaration family owns its own
     // read/mutate classification, so this surface cannot disagree with the stdin
     // surface about whether an adopt is a write.
@@ -10127,7 +10211,6 @@ fn is_console_mutating_rpc_method(method: &str) -> bool {
             | "meta/agent_memory/forget"
             | "meta/agent_memory/forget_in_scope"
             | "meta/memory/quarantine/decide"
-            | "meta/gating/decide"
             | "meta/mob_labels/set"
             | "meta/mob_labels/delete"
             | "meta/run_labels/set"
@@ -10174,6 +10257,10 @@ fn console_send_error_response(err: ConsoleSendError) -> axum::response::Respons
                 (StatusCode::SERVICE_UNAVAILABLE, "actor_probe_unhealthy")
             }
             ConsoleSendError::RuntimeOperation(error) => match error.as_ref() {
+                crate::identity_first::IdentityRuntimeError::ImageCapabilityUnavailable => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "image_capability_unavailable",
+                ),
                 crate::identity_first::IdentityRuntimeError::HostHumanInput(_) => {
                     (StatusCode::CONFLICT, "host_human_input_refused")
                 }
@@ -10298,6 +10385,9 @@ fn console_send_public_message(err: &ConsoleSendError) -> String {
         ConsoleSendError::RuntimeOperation(error) => {
             tracing::warn!(target: "meta::console", error = %err, "console send runtime operation failed");
             match error.as_ref() {
+                crate::identity_first::IdentityRuntimeError::ImageCapabilityUnavailable => {
+                    return error.to_string();
+                }
                 crate::identity_first::IdentityRuntimeError::HostHumanInput(_) => {
                     "host human input refused; inspect the typed reason before retrying"
                 }
@@ -11257,6 +11347,9 @@ fn console_rpc_access_requirements(
                 .collect::<Vec<_>>(),
         )
     };
+    if let Some(rule) = crate::approval_operations::console(method) {
+        return one(rule.action, None);
+    }
     match method {
         // Unmapped would mean ABAC NO-OP: a durable tool-policy mutation
         // reachable with only console auth. The read is scoped to its subject;
@@ -11497,11 +11590,7 @@ fn console_rpc_access_requirements(
         "meta/flow_status" | "meta/list_flows" | "meta/list_runs" => {
             one(ACTION_AGENT_SPAWN, None)
         }
-        "meta/gating/decide" => one(ACTION_GATING_DECIDE, None),
-        "meta/gating/pending"
-        | "meta/gating/audit"
-        | "meta/gating/questions"
-        | "meta/gating/alerts" => one(ACTION_GATING_VIEW, None),
+
         crate::rpc::CONSOLE_AUDIT_METHOD => one(ACTION_AUDIT_VIEW, None),
         "meta/mob_events/query" | "meta/mob_events/subscribe" => one(ACTION_MOB_OBSERVE, None),
         "meta/reconcile_edges"
@@ -11773,6 +11862,7 @@ pub(crate) fn console_method_member_fields(method: &str) -> Option<&'static [Con
         TOPOLOGY_PLAN_METHOD, TOPOLOGY_QUERY_METHOD,
     };
     let fields: &'static [ConsoleMemberField] = match method {
+        method if crate::approval_operations::console(method).is_some() => NO_MEMBER,
         // Methods that create the member they name.
         "meta/ensure_member" | "meta/spawn_helper" | "meta/attach_existing_session" => NEW_MEMBER,
         // A remembered fact and a console schedule are for the identity
@@ -11915,11 +12005,6 @@ pub(crate) fn console_method_member_fields(method: &str) -> Option<&'static [Con
         | "meta/peer_pubkey"
         | "meta/delivery/history"
         | "meta/routing/routes/list"
-        | "meta/gating/pending"
-        | "meta/gating/questions"
-        | "meta/gating/alerts"
-        | "meta/gating/audit"
-        | "meta/gating/decide"
         | "meta/storage/doctor"
         | "meta/mobpacks/schema"
         | "meta/schedule/tools"
@@ -16359,6 +16444,12 @@ async fn console_rpc_multipart_answer(
     let absent: ConsoleAbsentNames;
     match parsed_request.method.as_str() {
         "meta/console/send" => {
+            if misplaced_files(&parsed_request.params) {
+                return (
+                    StatusCode::OK,
+                    invalid_params(response_id, FILES_REQUIRE_AUTHENTICATED_SEND),
+                );
+            }
             let Some(aggregator) = &state.console_aggregator else {
                 return (
                     StatusCode::OK,
@@ -17467,6 +17558,11 @@ fn malformed_params_refusal(request: &JsonRpcRequest) -> Option<Value> {
 /// redacted invalid-params response.
 fn gating_decide_error_response(id: Value, err: crate::runtime::GatingDecideError) -> Value {
     match err {
+        crate::runtime::GatingDecideError::StateNotStored => response_value(
+            id,
+            None,
+            Some(crate::rpc::gating_commit_unconfirmed_error()),
+        ),
         crate::runtime::GatingDecideError::IdsUnavailable(reason) => response_value(
             id,
             None,
@@ -19297,10 +19393,6 @@ fn console_identity_inspect_json_from_record(
     value
 }
 
-fn lifecycle_archive_cleanup_completed(error: &str) -> bool {
-    is_recoverable_lifecycle_cleanup_error(error)
-}
-
 /// `carry_idle_retire` is the runtime's opt-in map for a RESPAWN, which keeps
 /// the member (and its idle-retire opt-in); `None` for a RESET, which starts a
 /// fresh member whose old opt-in is released with its retired session.
@@ -19309,56 +19401,10 @@ async fn respawn_console_member(
     carry_idle_retire: Option<&crate::mob_handle_runtime::ImplicitDelegateRetirementOverrides>,
     runtime_member_id: &AgentIdentity,
 ) -> Result<Option<Value>, String> {
-    // Best-effort repair material: a faulted lookup degrades to None (the
-    // respawn itself surfaces real faults).
-    let entry_before_respawn = handle.get_member(runtime_member_id).await.ok().flatten();
-    match crate::mob_handle_runtime::respawn_carrying_idle_retire_opt_in(
-        carry_idle_retire,
-        handle,
-        runtime_member_id,
-        handle.respawn(runtime_member_id.clone(), None),
-        Result::is_ok,
-    )
-    .await
-    {
-        Ok(_receipt) => Ok(None),
-        Err(err) => {
-            if let Some(failed_peer_ids) = topology_restore_failed_peer_ids(&err) {
-                tracing::warn!(
-                    member_id = %runtime_member_id,
-                    failed_peer_count = failed_peer_ids.len(),
-                    failed_peer_ids = ?failed_peer_ids,
-                    "console member respawn restored member with isolated peer edges; continuing degraded respawn"
-                );
-                return Ok(Some(topology_restore_warning_json(&failed_peer_ids)));
-            }
-
-            if lifecycle_archive_cleanup_completed(&err.to_string()) {
-                // A faulted lookup must not read as "absent" (that would mint
-                // a spurious replacement member); surface it instead.
-                if handle
-                    .get_member(runtime_member_id)
-                    .await
-                    .map_err(|lookup_err| lookup_err.to_string())?
-                    .is_none()
-                    && let Some(entry) = entry_before_respawn
-                {
-                    handle
-                        .ensure_member(crate::mob_handle_runtime::archive_cleanup_respawn_spec(
-                            runtime_member_id.clone(),
-                            &entry.role,
-                            &entry.labels,
-                            entry.definition_wiring,
-                        ))
-                        .await
-                        .map_err(|ensure_err| ensure_err.to_string())?;
-                }
-                return Ok(None);
-            }
-
-            Err(err.to_string())
-        }
-    }
+    crate::mob_handle_runtime::respawn_runtime_member(carry_idle_retire, handle, runtime_member_id)
+        .await
+        .map(|replacement| replacement.topology_warning())
+        .map_err(|err| err.to_string())
 }
 
 /// Live-member fallback shared by `meta/respawn` and `meta/reset` when no
@@ -19419,11 +19465,10 @@ async fn retire_console_member(
     handle: &MobHandle,
     runtime_member_id: &AgentIdentity,
 ) -> Result<(), String> {
-    match handle.retire(runtime_member_id.clone()).await {
-        Ok(()) => Ok(()),
-        Err(err) if lifecycle_archive_cleanup_completed(&err.to_string()) => Ok(()),
-        Err(err) => Err(err.to_string()),
-    }
+    handle
+        .retire(runtime_member_id.clone())
+        .await
+        .map_err(|err| err.to_string())
 }
 
 #[cfg(test)]
@@ -19792,6 +19837,9 @@ async fn handle_console_aggregator_rpc(
             }
         }
         "meta/console/send" => {
+            if misplaced_files(&request.params) {
+                return invalid_params(response_id, FILES_REQUIRE_AUTHENTICATED_SEND);
+            }
             let send_request: ConsoleSendRequest =
                 match serde_json::from_value(request.params.clone()) {
                     Ok(request) => request,
@@ -20026,12 +20074,13 @@ impl ConsoleDecideRefusal {
 /// (or `deny`), or `escalate`. Any other word is refused with the returned
 /// sentence.
 fn console_gating_decision(raw_decision: &str) -> Result<GatingDecision, String> {
-    match raw_decision {
-        "approve" => Ok(GatingDecision::Approve),
-        "reject" | "deny" => Ok(GatingDecision::Reject),
-        "escalate" => Ok(GatingDecision::Escalate),
-        _ => Err(format!("unsupported decision: {raw_decision}")),
-    }
+    let canonical = if raw_decision == "deny" {
+        "reject"
+    } else {
+        raw_decision
+    };
+    crate::approval_operations::parse_decision(canonical)
+        .ok_or_else(|| format!("unsupported decision: {raw_decision}"))
 }
 
 /// The checks a Console decision of an approval or a question set passes
@@ -20676,13 +20725,8 @@ async fn handle_console_runtime_rpc_with_visibility(
                 methods.extend_from_slice(&[
                     "meta/routing/routes/list",
                     "meta/delivery/history",
-                    "meta/gating/pending",
-                    "meta/gating/questions",
-                    "meta/gating/audit",
                 ]);
-                if can_mutate && decides {
-                    methods.push("meta/gating/decide");
-                }
+                methods.extend(crate::approval_operations::console_methods(can_mutate && decides));
             }
             if can_mutate {
                 methods.extend_from_slice(&[
@@ -20873,7 +20917,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             // question sets: named last, after every method an earlier
             // release named, and acknowledged through `meta/gating/decide`.
             if module_runtime.is_some() {
-                methods.push("meta/gating/alerts");
+                methods.push(crate::approval_operations::ALERTS);
             }
             // Intersect the advertised methods with the caller's grants, the
             // same way `/console/experience` does, so a non-admin doesn't get
@@ -21800,6 +21844,9 @@ async fn handle_console_runtime_rpc_with_visibility(
                 != governance.operator_notice
             {
                 return invalid_params(response_id, "this door carries no urgent notice");
+            }
+            if misplaced_files(&request.params) {
+                return invalid_params(response_id, FILES_REQUIRE_AUTHENTICATED_SEND);
             }
             let send_request: ConsoleSendRequest =
                 match serde_json::from_value(request.params.clone()) {
@@ -23387,7 +23434,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             // the page is cut to `limit` last, after the records withheld
             // from the caller are left out: a page holds the newest records
             // its caller may read, and its size tells nothing of the others.
-            let (mut history, pending, audit) = {
+            let (mut history,pending,audit,times) = {
                 let mut owner = module_runtime.lock().await;
                 let history = owner.delivery_history(DeliveryHistoryRequest {
                     // The deliveries of the mob the request is served for,
@@ -23398,11 +23445,15 @@ async fn handle_console_runtime_rpc_with_visibility(
                     sink: None,
                     limit: usize::MAX,
                 });
-                (
-                    history,
-                    owner.list_gating_pending(),
-                    owner.gating_audit_entries(usize::MAX),
-                )
+                let pending = owner.list_gating_pending();
+                let audit = owner.gating_audit_entries(usize::MAX);
+                let mut times = GatingRequestTimes::of(&audit,governance.served_mob.other_mobs).with_bindings(&owner);
+                for entry in &pending {
+                    if let Some((at,mob)) = owner.gating_binding(&entry.action_id) {
+                        times.requests.insert(entry.action_id.clone(),(at,mob.clone()));
+                    }
+                }
+                (history,pending,audit,times)
             };
             // The record of an approval notification is shown as the pending
             // list shows its request. A caller who cannot be told yet whose
@@ -23410,7 +23461,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             if gating_origins_not_read(access_view) {
                 return response_value(response_id, None, Some(gating_origins_not_read_error()));
             }
-            let times = GatingRequestTimes::of(&audit, governance.served_mob.other_mobs)
+            let times = times
                 .of_standing_mobs(governance.served_mob.standing_mobs.clone());
             history.deliveries.retain(|record| {
                 approval_notification_shown(record, &pending, &audit, &times, access_view)
@@ -23430,7 +23481,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             response_value(response_id, Some(answer), None)
         })
         .await,
-        "meta/gating/pending" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+        crate::approval_operations::PENDING => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             let Some(module_runtime) = &module_runtime else {
                 return response_value(
                     response_id,
@@ -23442,16 +23493,17 @@ async fn handle_console_runtime_rpc_with_visibility(
                     }),
                 );
             };
-            // The pending entries, and when each one's request was made:
-            // its action's opening audit row, read under the same hold.
-            let (pending, times) = {
-                let mut owner = module_runtime.lock().await;
-                let pending = owner.list_gating_pending();
-                let times = GatingRequestTimes::of(
-                    &owner.gating_audit_entries(usize::MAX),
-                    governance.served_mob.other_mobs,
-                )
-                .of_standing_mobs(governance.served_mob.standing_mobs.clone());
+            // Read the original request binding with its current hop.
+            let (pending,times) = {
+                let mut owner=module_runtime.lock().await;
+                let pending=owner.list_gating_pending();
+                let mut times=GatingRequestTimes::of(&[],governance.served_mob.other_mobs)
+                    .of_standing_mobs(governance.served_mob.standing_mobs.clone());
+                for entry in &pending {
+                    if let Some((at,mob))=owner.gating_binding(&entry.action_id) {
+                        times.requests.insert(entry.action_id.clone(),(at,mob.clone()));
+                    }
+                }
                 (pending, times)
             };
             // A caller who cannot be told yet whose a request is asks again,
@@ -23496,7 +23548,10 @@ async fn handle_console_runtime_rpc_with_visibility(
                     ),
                 })
                 .collect::<Vec<_>>();
-            response_value(response_id, Some(json!({ "pending": pending })), None)
+            match row_window::project(&request.params, "pending", &pending) {
+                Ok(page) => response_value(response_id, Some(page), None),
+                Err(message) => invalid_params(response_id, message),
+            }
         })
         .await,
         // A list of the host: the door takes the selector on it, and this arm
@@ -23505,7 +23560,7 @@ async fn handle_console_runtime_rpc_with_visibility(
         // selector, so the answers agree. A set held by a member of another
         // mob needs its mob in its origin, and then the selector and the
         // caller's view of that mob here.
-        "meta/gating/questions" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+        crate::approval_operations::QUESTIONS => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             if module_runtime.is_none() {
                 return response_value(
                     response_id,
@@ -23523,7 +23578,7 @@ async fn handle_console_runtime_rpc_with_visibility(
         // A list of the host, by the rule of the question sets above: the
         // door takes the selector on it, and this arm does not read it. An
         // alert is a launch mob member's today, as a question set is.
-        "meta/gating/alerts" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+        crate::approval_operations::ALERTS => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             if module_runtime.is_none() {
                 return response_value(
                     response_id,
@@ -23538,7 +23593,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             alerts::list(runtime, access_view, response_id)
         })
         .await,
-        "meta/gating/audit" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+        crate::approval_operations::AUDIT => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             let Some(module_runtime) = &module_runtime else {
                 return response_value(
                     response_id,
@@ -23574,12 +23629,12 @@ async fn handle_console_runtime_rpc_with_visibility(
                     // rows the caller is not shown are left out.
                     None => (owner.gating_audit_entries(usize::MAX), false),
                 };
-                // When each row's request was made, from the whole retained
-                // audit: a page need not hold the row that opens an action.
+                // Use the same revision for page and attribution. Historical
+                // rows can predate the ledger. Read them by reference.
                 let times = GatingRequestTimes::of(
-                    &owner.gating_audit_entries(usize::MAX),
+                    owner.retained_gating_audit(),
                     governance.served_mob.other_mobs,
-                )
+                ).with_bindings(&owner)
                 .of_standing_mobs(governance.served_mob.standing_mobs.clone());
                 (entries, gap, owner.gating_retention(), times)
             };
@@ -23644,7 +23699,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             )
         })
         .await,
-        "meta/gating/decide" => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
+        crate::approval_operations::DECIDE => meerkat_runtime::stack_relief::box_in_own_frame(move || async move {
             let Some(module_runtime) = &module_runtime else {
                 return response_value(
                     response_id,
@@ -23674,17 +23729,15 @@ async fn handle_console_runtime_rpc_with_visibility(
                     "approver_id is not accepted: the console decides as the signed-in person",
                 );
             }
-            // A pending id that names a question set (`crate::ask_user`) is
-            // decided by the same person under the same checks, and handed
-            // to the decision owner. Any other id, a decision of another
-            // kind included, is the gating owner's. So is the id of a set
-            // the read does not list to this caller: the branch answers
-            // nothing for it, here or when its decision commits, and it
-            // takes every later step as an id that is not pending.
-            if let Some((decisions, set)) = question_sets::named(runtime, pending_id)
-                && let Some(answer) = question_sets::decide(
+            // Resolve a decision-shaped id just once. A withheld question
+            // or alert must take the same path as an unknown id. For a
+            // gate id the first read is still under the gating owner.
+            use crate::ask_user::NamedApproval;
+            let named = crate::ask_user::named_approval(runtime.ask_user_slot(), &request.params);
+            let answer = match named {
+                Some(NamedApproval::Questions(decisions, set)) => question_sets::decide(
                     decisions,
-                    set,
+                    *set,
                     &request.params,
                     response_id.clone(),
                     access,
@@ -23693,21 +23746,10 @@ async fn handle_console_runtime_rpc_with_visibility(
                     authenticated_principal,
                     absent,
                 )
-                .await
-            {
-                return answer;
-            }
-            // A pending id that names an alert a member raised
-            // (`crate::ask_user::alerts`) is acknowledged on a branch of
-            // its own, by the same person under the same checks. An alert
-            // the read does not list to this caller is not this branch's:
-            // it answers nothing for it, here or when its decision commits,
-            // and the request takes every later step as an id that is not
-            // pending.
-            if let Some((decisions, alert)) = alerts::named(runtime, pending_id)
-                && let Some(answer) = alerts::decide(
+                .await,
+                Some(NamedApproval::Alert(decisions, alert)) => alerts::decide(
                     decisions,
-                    alert,
+                    *alert,
                     &request.params,
                     response_id.clone(),
                     access,
@@ -23716,19 +23758,12 @@ async fn handle_console_runtime_rpc_with_visibility(
                     authenticated_principal,
                     absent,
                 )
-                .await
-            {
+                .await,
+                None => None,
+            };
+            if let Some(answer) = answer {
                 return answer;
             }
-            // A request the pending list withholds from this caller is one
-            // it may not know of. The question-set branch above is called
-            // first, for any id: it reads the decision store only for an id
-            // of a decision's shape, and does more for a question set it
-            // finds than for an id it does not find. Nothing else
-            // on this route reads the request before the gating owner is
-            // held: every step up to there is the same for any id, and the
-            // owner answers a withheld request as an id that is not pending,
-            // so the caller cannot tell the two apart.
             let Some(decider) = ConsoleApprovalDecider::of(
                 governance,
                 authenticated_principal,
@@ -23753,6 +23788,7 @@ async fn handle_console_runtime_rpc_with_visibility(
             // owner.
             #[cfg(test)]
             console_decide_holds::pass(&console_decide_holds::before_owner(pending_id)).await;
+            let (decided,notices,writer) = {
             let mut owner = module_runtime.lock().await;
             // Test hook: the decide waits here while it holds the gating
             // owner, after the route's last await and before the apply.
@@ -23775,13 +23811,13 @@ async fn handle_console_runtime_rpc_with_visibility(
             // origin private to someone else, or one the console does not
             // know, is not one they may decide for). A request the person is
             // not shown is decided as an id that is not pending.
-            // When the request was made: its action's opening audit row,
-            // read while the owner is held, before the fence is taken.
-            let times = GatingRequestTimes::of(
-                &owner.gating_audit_entries(usize::MAX),
-                governance.served_mob.other_mobs,
-            )
-            .of_standing_mobs(governance.served_mob.standing_mobs.clone());
+            // The authorization fence remains held through the exact
+            // transition. The stable binding is a point lookup.
+            let mut times = GatingRequestTimes::of(&[],governance.served_mob.other_mobs)
+                .of_standing_mobs(governance.served_mob.standing_mobs.clone());
+            if let Some((action,(at,mob))) = owner.gating_pending_binding(pending_id) {
+                times.requests.insert(action.to_owned(),(at,mob.clone()));
+            }
             let fence = access.map(|controller| {
                 controller.decision_fence(
                     Some(&decider.principal),
@@ -23831,8 +23867,12 @@ async fn handle_console_runtime_rpc_with_visibility(
                 },
             );
             drop(fence);
-            drop(owner);
+            (decided,notices,owner.gating_writer())
+            };
             notices.deliver();
+            if matches!(decided,Ok(Ok(_))) && let Some(writer)=writer && !writer.persist(module_runtime).await {
+                return gating_decide_error_response(response_id,crate::runtime::GatingDecideError::StateNotStored);
+            }
             match decided {
                 Err(refusal) => refusal.into_rpc_error(response_id),
                 Ok(Ok(result)) => response_value(
@@ -43503,6 +43543,7 @@ mod console_viewer_resolver_tests {
             bearer(subject),
             Uri::from_static("/console/send"),
             Json(ConsoleSendBody {
+                files: None,
                 request: crate::console_aggregator::ConsoleSendRequest {
                     identity: identity.to_string(),
                     content: json!("hello"),
@@ -44252,6 +44293,7 @@ mod console_human_admission_tests {
                 bearer_for(claims.clone()),
                 Uri::from_static("/console/send"),
                 Json(ConsoleSendBody {
+                    files: None,
                     request: send.clone(),
                     expected_caller_scope: None,
                     mob_id: None,

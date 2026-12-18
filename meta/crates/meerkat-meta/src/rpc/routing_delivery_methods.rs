@@ -145,6 +145,9 @@ impl RoutingDeliveryParamsError {
             RoutingDeliveryParamsError::Delivery(DeliverySendError::IdempotencyPayloadMismatch) => {
                 "idempotency_key replay payload does not match original request".to_string()
             }
+            RoutingDeliveryParamsError::Delivery(
+                err @ (DeliverySendError::DispatchBusy | DeliverySendError::MobRetired),
+            ) => err.to_string(),
             RoutingDeliveryParamsError::Delivery(DeliverySendError::RateLimited {
                 sink,
                 window_start_ms,

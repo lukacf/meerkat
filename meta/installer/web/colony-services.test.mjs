@@ -100,6 +100,7 @@ test("a private preview can be edited, requires typed approval, and never enable
   await click("Review service access", preview);
   assert.deepEqual(calls, [{ action: "prepare", bindings: [{ kind: "text", text: "Path closed" }] }]);
   assert.match(document.body.textContent, /Path closed/);
+  assert.match(document.body.textContent, /Replacing an approved source requires a separate project/);
   const label = "Type trails to approve this service setup";
   await edit(label, "trails");
   await click("Edit sources");

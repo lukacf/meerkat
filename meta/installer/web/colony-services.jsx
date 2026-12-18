@@ -176,7 +176,8 @@ function Review({ prepared, services, edit, run }) {
         The team stays stopped. You decide when to deploy and grant access.</p>
       <p role="alert">Existing daily schedules cannot run on the updated team.
         After deployment, remove the old schedules and review each one again.</p>
-    </> : <p>Approval saves these choices on this computer for future starts, even if you cancel deployment.</p>}
+    </> : <p>Approval saves these choices on this computer for future starts, even if you cancel deployment.
+      Check each account, operation and resource now. Replacing an approved source requires a separate project.</p>}
     {required.length > 0 && <>
       <h4>Available at startup</h4>
       <p>These members and their models can read the results from the first turn throughout deployment without another approval.</p>
@@ -368,7 +369,11 @@ function ServiceEditor({ services, request, busy, onReady }) {
           <p>{addition.missing.length} optional {addition.missing.length === 1 ? "read has" : "reads have"} no source yet.</p>
           <Action onClick={() => { setEditing(true); setNotice(""); setError(""); }}>Add optional services</Action>
         </>}
-        {services.servers.length > 0 && <p>The host handles sign-in. Follow the provider’s prompts in your browser.</p>}
+        {services.servers.length > 0 && <>
+          <p>The host handles sign-in. Follow the provider’s prompts in your browser.</p>
+          <p>Wrong account or operation? Cancel setup and ask the Guide to copy the plan
+            with a new project ID. You can then review fresh sources. The original project keeps its data.</p>
+        </>}
         {services.servers.map(server => <Account key={server} server={server} services={services} run={run} />)}
         {ready && <p role="status">Access setup is complete. The host checks live operations when you deploy.</p>}
         {uncertain && <p>Check the account again before deploying.</p>}

@@ -3,7 +3,7 @@
 //! publicly, but every runtime request requires an admitted tab.
 use super::Result;
 use axum::{
-    Form, Router,
+    Form,
     body::{Body, to_bytes},
     extract::{DefaultBodyLimit, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},

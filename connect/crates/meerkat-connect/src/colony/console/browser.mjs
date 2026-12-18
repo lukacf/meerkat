@@ -9,7 +9,8 @@ const { origin, handoff } = JSON.parse(readFileSync(0, "utf8"));
 const destination = new URL(handoff.action).origin;
 const browser = await chromium.launch({ executablePath: process.env.MEERKAT_TEST_COLONY_BROWSER });
 try {
-  const page = await browser.newPage();
+  const context = await browser.newContext();
+  const page = await context.newPage();
   await page.route(origin + "/", route => route.fulfill({
     contentType: "text/html", headers: { "Referrer-Policy": "strict-origin" },
     body: "<!doctype html><title>Open in Meta Console</title>",

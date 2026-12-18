@@ -12,22 +12,29 @@ import xml.etree.ElementTree as xml
 import zipfile
 
 BUILDER = Path(__file__).resolve().parents[1] / "workbook/package.py"
+BUILTIN_ARCHIVE = "b8b8ce3a95569844e072919f92bb352ed11b8ca9d773807ea4f2719cafd32a33"
 
 
 class Report:
-    def __init__(self, root, args):
+    def __init__(self, root, args, *, builtin=False):
         node = os.environ.get("CONNECT_FIXTURE_NODE") or shutil.which("node")
         if not node:
             raise SystemExit("Set CONNECT_FIXTURE_NODE to a trusted Node 22.2+ executable")
         folder = root / "writer"
+        args.extend(["--node", Path(node).resolve(strict=True)])
+        self.numbers = secrets.SystemRandom().sample(range(1000, 100000), 4)
+        self.output = folder / "output/report.xlsx"
+        self.builtin = builtin
+        if builtin:
+            self.output.parent.mkdir(parents=True, mode=0o700)
+            self.archive = BUILTIN_ARCHIVE
+            return
         subprocess.run([sys.executable, "-I", "-B", BUILDER, folder], check=True, timeout=20)
         self.recipe = folder / "excel.json"
-        self.output = folder / "output/report.xlsx"
         data = self.recipe.read_bytes()
         self.pin = hashlib.sha256(data).hexdigest()
         self.archive = json.loads(data)["archive_digest"]
-        args.extend(["--node", Path(node).resolve(strict=True), "--mirror", folder / "mirror"])
-        self.numbers = secrets.SystemRandom().sample(range(1000, 100000), 4)
+        args.extend(["--mirror", folder / "mirror"])
 
     def request(self):
         return ("Create an Excel workbook with two columns, Article and Views. "
@@ -37,24 +44,31 @@ class Report:
                 ". Put one number per row and include a final row summing Views. "
                 "Use the writer's built-in totals.")
 
-    def offer(self, send, pin):
+    def offer(self, send, *, wrong_pin=False):
+        if self.builtin:
+            send("/workbook", b"Private directory for a new report.xlsx > ")
+            review = send(str(self.output.parent), b"Type offer excel > ")
+            if not all(text in review for text in (self.archive, "save_workbook", str(self.output.parent))):
+                raise AssertionError("Unexpected built-in writer or output")
+            return
         send("/offer", b"Reviewed recipe path > ")
         send(str(self.recipe), b"Approved recipe SHA-256 > ")
-        if pin != self.pin:
-            if "Offer stopped." not in send(pin):
+        if wrong_pin:
+            if "Offer stopped." not in send("0" * 64):
                 raise AssertionError("Accepted a different review digest")
             return
-        review = send(pin, b"Type offer excel > ")
+        review = send(self.pin, b"Type offer excel > ")
         if self.archive not in review or "save_workbook" not in review:
             raise AssertionError("Unexpected local package")
 
     def exercise(self, send, reply, *, single_request=False):
-        self.offer(send, "0" * 64)
-        self.offer(send, self.pin)
+        if not self.builtin:
+            self.offer(send, wrong_pin=True)
+        self.offer(send)
         send("cancel")
         if re.search(r"^Candidate 2 ", send("/list"), re.M):
             raise AssertionError("Published unapproved software")
-        self.offer(send, self.pin)
+        self.offer(send)
         offer = send("offer excel and continue" if single_request else "offer excel")
         if not re.search(r"^Offer published\.", offer, re.M):
             raise AssertionError("Expected one new offer")
@@ -70,11 +84,14 @@ class Report:
         if not re.search(r"^Open access request\. Use /review 2\b", request, re.M):
             raise AssertionError("No workbook request in this session")
         review = send("/review 2", b"Type approve excel or deny excel > ")
-        if self.archive not in review or "Grant request " not in review:
+        if self.archive not in review or "Grant request " not in review or str(self.output.parent) not in review:
             raise AssertionError("Missing software or access evidence")
         stage = send("approve excel", b"Type install excel > ")
-        if f"Reviewed selection {self.pin}, archive {self.archive}, source local mirror." not in stage:
+        pin = r"[a-f0-9]{64}" if self.builtin else self.pin
+        source = "built-in package" if self.builtin else "local mirror"
+        if not re.search(rf"^Reviewed selection {pin}, archive {self.archive}, source {source}\.", stage, re.M):
             raise AssertionError("Unexpected selection")
+        print("Reviewed Excel writer from", source, flush=True)
         send("install excel", b"Type launch excel > ")
         if self.output.exists():
             raise AssertionError("Workbook appeared before launch")
@@ -82,6 +99,15 @@ class Report:
         if not re.search(r'^Connector "excel_save_workbook" returned [1-9][0-9]* content blocks\.', result, re.M):
             raise AssertionError("Missing successful workbook result in Core")
         verify(self.output, self.numbers, reply)
+
+
+def mentions_article(reply, article):
+    # The terminal quotes the reply and escapes newlines. Allow plain links,
+    # Markdown links and code spans. A prefix of a different URL cannot pass.
+    return re.search(
+        r'(?:^|[\s"(<\[`]|\\[nrt])' + re.escape(article)
+        + r'(?=[`>\])]|[.,]?(?:[\s"]|\\[nrt]|$))', reply
+    ) is not None
 
 
 def verify(path, numbers, reply):
@@ -99,8 +125,9 @@ def verify(path, numbers, reply):
     article = cells.get("A2")
     if not isinstance(article, str) or not re.fullmatch(r"https://learn\.microsoft\.com/[^ \n]+", article):
         raise AssertionError("Expected a Learn article URL")
-    if not re.search(re.escape(article) + r'(?=[\s"<>\])]|[.,]?(?:\\n|$))', reply):
-        raise AssertionError("Workbook does not contain the previous answer's link")
+    if not mentions_article(reply, article):
+        reason = "ambiguous URL boundary" if article in reply else "different URL"
+        raise AssertionError(f"Workbook does not contain the previous answer's link ({reason})")
     expected = {"A1": "Article", "B1": "Views", "B6": sum(numbers)}
     for i, count in enumerate(numbers, 2):
         expected[f"A{i}"] = article

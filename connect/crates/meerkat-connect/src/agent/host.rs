@@ -54,6 +54,9 @@ pub(crate) struct Options {
     /// Use only local SHA256.mcpb archives in this directory instead of HTTPS.
     #[arg(long)]
     mirror: Option<PathBuf>,
+    /// Offer the built-in Excel writer for one new report.xlsx in a private directory.
+    #[arg(long, requires = "node", value_name = "DIRECTORY")]
+    workbook_output: Option<PathBuf>,
     /// Publish a reviewed recipe for on-demand installation. Repeat for more offers.
     #[arg(long, requires = "node", num_args = 2, value_names = ["FILE", "SHA256"], action = clap::ArgAction::Append)]
     recipe: Vec<String>,
@@ -150,6 +153,9 @@ impl<'a> Session<'a> {
             search.clone(),
         ));
         let mut candidates = Vec::new();
+        if let Some(output) = &options.workbook_output {
+            candidates.push(Candidate::workbook(output, root)?);
+        }
         for pair in options.recipe.chunks_exact(2) {
             candidates.push(Candidate::reviewed_recipe(
                 Path::new(&pair[0]),
@@ -313,10 +319,24 @@ impl<'a> Session<'a> {
 
     // A host may already have an independently reviewed local solution to
     // the missing capability. It need not come from a public suggestion.
-    async fn offer_recipe(&mut self, terminal: &Terminal) -> Result<prepare::AfterAcceptance> {
-        let file = terminal.ask("Reviewed recipe path").await?;
-        let pin = terminal.ask("Approved recipe SHA-256").await?;
-        let candidate = Candidate::reviewed_recipe(Path::new(&file), pin, self.options)?;
+    async fn offer_recipe(
+        &mut self,
+        terminal: &Terminal,
+        command: &str,
+    ) -> Result<prepare::AfterAcceptance> {
+        let candidate = if command == "/workbook" {
+            if self.options.node.is_none() {
+                return Err("Start with --node to use the built-in Excel writer".into());
+            }
+            let directory = terminal
+                .ask("Private directory for a new report.xlsx")
+                .await?;
+            Candidate::workbook(Path::new(&directory), self.root)?
+        } else {
+            let file = terminal.ask("Reviewed recipe path").await?;
+            let pin = terminal.ask("Approved recipe SHA-256").await?;
+            Candidate::reviewed_recipe(Path::new(&file), pin, self.options)?
+        };
         let next = offers(&self.candidates, Some(&candidate))?;
         candidate.describe()?;
         let command = format!("offer {}", candidate.offer().server);
@@ -547,8 +567,8 @@ impl<'a> Session<'a> {
                         Err(err) => eprintln!("Preparation stopped. {:?}", err.to_string()),
                     }
                 }
-                (Some("/offer"), _, _) if line.trim() == "/offer" => {
-                    match self.offer_recipe(terminal).await {
+                (Some(command @ ("/offer" | "/workbook")), _, _) if line.trim() == command => {
+                    match self.offer_recipe(terminal, command).await {
                         Ok(action) => self.after_publication(action, terminal).await?,
                         Err(err) => eprintln!("Offer stopped. {:?}", err.to_string()),
                     }
@@ -582,7 +602,7 @@ impl<'a> Session<'a> {
                     self.save_library();
                 }
                 (Some(word), _, _) if word.starts_with('/') => eprintln!(
-                    "Type a task. /list shows suggestions and candidates. /offer adds an independently reviewed recipe. /slack N reviews one channel read with a registered Slack app. /profile N reviews a matching built-in public read. /public N inspects an account-free service for a suggested read. /http N prepares a read with sign-in. /account N checks an HTTP candidate. /logout N signs out and ends this session. /prepare N drafts a selection from a bundle lead. /install N stages a reviewed suggestion. /review opens the first matching request. /review N selects a specific candidate. /quit ends the session."
+                    "Type a task. /list shows suggestions and candidates. /offer adds an independently reviewed recipe. /workbook offers the built-in Excel writer. /slack N reviews one channel read with a registered Slack app. /profile N reviews a matching built-in public read. /public N inspects an account-free service for a suggested read. /http N prepares a read with sign-in. /account N checks an HTTP candidate. /logout N signs out and ends this session. /prepare N drafts a selection from a bundle lead. /install N stages a reviewed suggestion. /review opens the first matching request. /review N selects a specific candidate. /quit ends the session."
                 ),
                 (None, _, _) => continue,
                 _ => self.turn(line, terminal).await?,

@@ -42,7 +42,7 @@ sources. The same writer can produce reports from your own data.
 ```sh
 sample=connect/crates/meerkat-connect/examples/connect_agent
 python3 -B "$sample/live_workbook.py" /absolute/path/to/meerkat-connect \
-  --config "$MODEL_CONFIG" --model "$MODEL"
+  --config "$MODEL_CONFIG" --model "$MODEL" --builtin-writer
 ```
 
 The simulated Slack messages contain six numbers including a duplicate
@@ -51,7 +51,9 @@ connector IDs or tool instructions. The exercise checks that Core recorded
 a successful read and write, verifies the order, signs, duplicate and total
 in the actual XLSX and removes the temporary directory.
 
-This checks acquisition from reviewed recipes. The model can ask for
+This checks a local Slack recipe and the built-in writer offered with
+`--workbook-output`. Omit `--builtin-writer` to check two external
+recipes. The model can ask for
 both at once or acquire one at a time. No external Slack account,
 public connector search or Microsoft subscription is involved.
 
@@ -226,22 +228,29 @@ The exercise starts with no candidates. With `--single-request` the user
 asks for both the Microsoft Learn search and an Excel workbook up front.
 The operator selects the built-in Microsoft Learn profile and reviews
 the public read, then supplies the local writer with
-`/offer` and confirms `offer excel and continue`. The agent has to request
+`/workbook` and confirms `offer excel and continue`. The agent has to request
 the writer and finish the original task without a second user prompt.
 The profile supplies the endpoint and checks the live definition before
 showing the schema. The operator reviews software, grants, installation
 and launch. Only the writer is installed locally.
 
 Use `--workbook` instead to request the workbook in a second prompt.
-Both checks require that a mismatched digest and a cancelled offer leave
-the catalog unchanged. They compare the actual sheet with the agent's
+Both checks require that a cancelled offer leave the catalog unchanged.
+Omit `--builtin-writer` to use `/offer` and check rejection of an incorrect
+recipe digest as well. The checks compare the actual sheet with the agent's
 article URL and four generated daily view counts. The counts are example
 inputs, independent of the documentation service.
+
+If a run stops before review, check the counts for proposals, matching
+operations, citations missing from research and available profiles.
+Keep failed runs in the results. An article mismatch means the verifier
+could not match the workbook URL to the agent's earlier answer. Run
+`python3 -B "$sample/check_report.py"` to check the URL rules locally.
 
 ```sh
 sample=connect/crates/meerkat-connect/examples/connect_agent
 python3 -B "$sample/live_public_read.py" /absolute/path/to/meerkat-connect \
-  --config "$MODEL_CONFIG" --model "$MODEL" --single-request
+  --config "$MODEL_CONFIG" --model "$MODEL" --single-request --builtin-writer
 ```
 
 The [live Microsoft Learn exercise](live_public_read.py) asks a model to

@@ -1,6 +1,6 @@
 use super::retained::Entry;
 use super::{Connector, HttpOffer, Installation, Options, Path, Result, Software, Terminal};
-use meerkat_connect::provisioning::ContentDigest;
+use meerkat_connect::provisioning::{ContentDigest, acquisition::ReviewedBundle, workbook};
 use std::{fs::File, io::Read, os::unix::fs::PermissionsExt, sync::Arc};
 
 pub(super) enum Candidate {
@@ -19,12 +19,44 @@ impl Candidate {
     }
 
     pub(super) fn local(software: Software, pin: String) -> Self {
+        Self::from_package(software, pin, None)
+    }
+
+    fn from_package(
+        software: Software,
+        pin: String,
+        private_mirror: Option<tempfile::TempDir>,
+    ) -> Self {
         Self::Local(Box::new(Local {
             software,
             pin,
+            private_mirror,
             installed: None,
             retained: None,
         }))
+    }
+
+    /// Only trusted terminal input supplies the directory. The writer
+    /// rechecks the directory and refuses to replace a file at delivery.
+    pub(super) fn workbook(output: &Path, root: &Path) -> Result<Self> {
+        let mirror = tempfile::Builder::new()
+            .prefix("workbook-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir_in(root)?;
+        let directory = mirror.path().canonicalize()?;
+        let (recipe, archive) = workbook::package(output, &directory)?;
+        let bytes = toolkit_package::canonical_json(&recipe)?;
+        let pin = ContentDigest::of_bytes(&bytes);
+        let bundle = ReviewedBundle::from_recipe(&bytes, &pin)?;
+        std::fs::write(
+            directory.join(format!("{}.mcpb", bundle.archive_digest())),
+            archive,
+        )?;
+        Ok(Self::from_package(
+            Software::new(bundle),
+            pin.to_string(),
+            Some(mirror),
+        ))
     }
 
     pub(super) fn reopen(path: &Path, uid: u32, pin: String, node: &Path) -> Result<Self> {
@@ -32,6 +64,7 @@ impl Candidate {
         Ok(Self::Local(Box::new(Local {
             software,
             pin,
+            private_mirror: None,
             installed: Some(Arc::new(installation)),
             retained: Some(entry),
         })))
@@ -113,6 +146,8 @@ impl Candidate {
 pub(super) struct Local {
     pin: String,
     software: Software,
+    // A built-in package is independent of any external recipe mirror.
+    private_mirror: Option<tempfile::TempDir>,
     pub(super) installed: Option<Arc<Installation>>,
     pub(super) retained: Option<Entry>,
 }
@@ -131,17 +166,22 @@ impl Local {
             .node
             .as_deref()
             .ok_or("Start with --node to use local packages")?;
-        self.software.validate_source(options.mirror.as_deref())?;
-        let offer = &self.software.offer;
-        let mirror = options
-            .mirror
+        let directory = self
+            .private_mirror
             .as_ref()
-            .map(|dir| dir.join(format!("{}.mcpb", self.software.archive_digest)));
+            .map(|mirror| mirror.path())
+            .or(options.mirror.as_deref());
+        self.software.validate_source(directory)?;
+        let offer = &self.software.offer;
+        let mirror =
+            directory.map(|dir| dir.join(format!("{}.mcpb", self.software.archive_digest)));
         eprintln!(
             "Reviewed selection {}, archive {}, source {}.\nOperation {:?}",
             self.pin,
             self.software.archive_digest,
-            if mirror.is_some() {
+            if self.private_mirror.is_some() {
+                "built-in package"
+            } else if mirror.is_some() {
                 "local mirror"
             } else {
                 "reviewed HTTPS URL"
@@ -190,5 +230,37 @@ impl Local {
         }
         self.installed = Some(installation);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dropping_a_workbook_offer_removes_its_uninstalled_archive() {
+        let root = tempfile::tempdir().unwrap();
+        let output = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap();
+        let output_path = output.path().canonicalize().unwrap();
+        let candidate = Candidate::workbook(&output_path, root.path()).unwrap();
+        let catalog = serde_json::to_string(candidate.offer()).unwrap();
+        assert!(!catalog.contains(output_path.to_str().unwrap()));
+        assert!(!catalog.contains(root.path().to_str().unwrap()));
+        let Candidate::Local(local) = candidate else {
+            panic!("Expected local package")
+        };
+        assert!(local.installed.is_none());
+        let mirror = local.private_mirror.as_ref().unwrap().path().to_owned();
+        assert!(
+            mirror
+                .join(format!("{}.mcpb", local.software.archive_digest))
+                .is_file()
+        );
+        drop(local);
+        assert!(!mirror.exists());
+        assert_eq!(output_path.read_dir().unwrap().count(), 0);
     }
 }

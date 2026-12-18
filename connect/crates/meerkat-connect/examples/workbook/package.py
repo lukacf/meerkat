@@ -28,17 +28,7 @@ def build(root):
     tool = json.loads((HERE / "tool.json").read_bytes())
     script = b"const tool = " + encode(tool) + b";\n"
     script += b"\n".join((HERE / name).read_bytes() for name in ("xlsx.mjs", "save.mjs", "stdio.mjs"))
-    description = "Write an Excel spreadsheet (.xlsx) with tabular rows and optional exact numeric column totals."
-    manifest = {
-        "manifest_version": "0.3", "name": "excel", "version": "1.0.0",
-        "description": description, "author": {"name": "Meerkat"},
-        "server": {
-            "type": "node", "entry_point": "server.mjs",
-            "mcp_config": {"command": "node", "args": ["${__dirname}/server.mjs", "${user_config.output}"]},
-        },
-        "compatibility": {"platforms": ["linux", "darwin"], "runtimes": {"node": ">=22.2.0"}},
-        "user_config": {"output": {"type": "string", "title": "Output directory", "required": True}},
-    }
+    manifest = json.loads((HERE / "manifest.json").read_bytes())
     package = root / "excel.mcpb"
     with zipfile.ZipFile(package, "x", allowZip64=False) as archive:
         for name, data in [("manifest.json", encode(manifest)), ("server.mjs", script)]:
@@ -51,7 +41,7 @@ def build(root):
     package.rename(artifact)
     recipe = dict(
         publisher="meerkat", name=manifest["name"], version=manifest["version"],
-        description=description, license="MIT OR Apache-2.0", source=SOURCE,
+        description=manifest["description"], license="MIT OR Apache-2.0", source=SOURCE,
         archive_url=artifact.as_uri(), archive_digest=pin, entrypoint="server.mjs",
         arguments=[str(output)], configuration={"output": str(output)},
         operation=tool["name"], schema_digest=digest(encode(tool["inputSchema"])),

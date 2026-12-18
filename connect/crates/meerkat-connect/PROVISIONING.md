@@ -193,13 +193,28 @@ simulation and local writer it built for this exercise.
 ```sh
 python3 -B connect/crates/meerkat-connect/examples/connect_agent/live_workbook.py \
   /absolute/path/to/meerkat-connect --config "$MODEL_CONFIG" \
-  --model "$MODEL" --reopen-model "$SECOND_MODEL"
+  --model "$MODEL" --builtin-writer --reopen-model "$SECOND_MODEL"
 ```
 
 This local path supports one explicitly mapped operation per
 self-contained Node MCPB with public arguments and no account. It refuses
 governed attachment. Governed realms must use their native installation and
 attachment controls. Stock realm hosts may need to reopen after installation.
+
+### Offer a local Excel writer
+
+With `remote-mcpb` on Linux or macOS, call
+`provisioning::workbook::package(output, mirror)` to get a recipe and
+inert archive bytes from the [embedded sources](examples/workbook/README.md).
+Use a host-owned private temporary mirror and an existing private output
+directory owned by the same user. Supply both canonical absolute paths
+from trusted host controls. Expose only the offer to the model.
+
+Store the bytes as `<archive_digest>.mcpb` in the mirror. Review the
+recipe and archive digest, including the fixed destination. Use the
+normal reviewed bundle, installation, Core grant and launch flow above.
+The server can write one `report.xlsx` if the name is free. A retained
+installation still targets that directory after the mirror is removed.
 
 ## Discover and attach a public read
 

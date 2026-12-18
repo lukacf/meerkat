@@ -26,6 +26,8 @@ pub mod recipe;
 pub mod research;
 #[cfg(all(feature = "agent-host", any(target_os = "linux", target_os = "macos")))]
 pub mod slack;
+#[cfg(all(feature = "remote-mcpb", any(target_os = "linux", target_os = "macos")))]
+pub mod workbook;
 
 use crate::embedded::{ConnectorNeed, ReadPlan};
 use async_trait::async_trait;

@@ -51,12 +51,12 @@ def unresolved(send, first, prompt):
 
 
 def exercise(binary, config, model, root, edit, after_inspection, workbook=False, missing_query=False,
-             single_request=False):
+             single_request=False, builtin_writer=False):
     args = [binary, "agent", "--config", config, "--model", model, "--exa-search",
             "--continue-after-approval"]
     if workbook or single_request:
         from report import Report
-        writer = Report(root, args)
+        writer = Report(root, args, builtin=builtin_writer)
     with terminal(args, root, os.environ.copy(), timeout=240, private=True) as send:
         if re.search(r"^(Candidate |Unverified suggestion )", send("/list"), re.M):
             raise AssertionError("Expected a fresh empty catalog")
@@ -79,6 +79,12 @@ def exercise(binary, config, model, root, edit, after_inspection, workbook=False
         first = send(task)
         require(r"^Public search returned [1-5] unverified Exa results\.", first)
         # Only match host lines. Model replies are quoted on a single line.
+        suggestions = re.findall(r"^Unverified suggestion [0-9]+   .*", first, re.M)
+        matching = sum(f' via "{OPERATION}"   ' in row for row in suggestions)
+        absent = len(re.findall(r"^Citation absent from this session", first, re.M))
+        profiles = len(re.findall(r"^Public profile learn for ", first, re.M))
+        print(f"Suggestions {len(suggestions)}, matching operation {matching}, "
+              f"citations absent from research {absent}, Learn profiles {profiles}", flush=True)
         proposal = require(
             r'^Unverified suggestion ([0-9]+)   .* via "microsoft_docs_search"   '
             r'"(https://(?:learn\.microsoft\.com/[^"]+|github\.com/(?i:microsoftdocs/mcp)(?:/[^"]*)?))"\r?\n'
@@ -193,9 +199,13 @@ if __name__ == "__main__":
                         help="Also install the reviewed in-tree workbook writer and verify its XLSX")
     parser.add_argument("--single-request", action="store_true",
                         help="Request the research and workbook together, then continue from operator reviews")
+    parser.add_argument("--builtin-writer", action="store_true",
+                        help="Offer the writer with /workbook, without a recipe or mirror")
     parser.add_argument("--missing-query", action="store_true",
                         help="Check incomplete research never publishes a candidate after a correction")
     args = parser.parse_args()
+    if args.builtin_writer and not (args.workbook or args.single_request):
+        parser.error("--builtin-writer requires --workbook or --single-request")
     if args.single_request and (args.edit or args.after_inspection or args.workbook or args.missing_query):
         parser.error("--single-request runs on its own")
     if args.missing_query and (args.edit or args.after_inspection or args.workbook):
@@ -203,4 +213,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         exercise(args.binary.resolve(strict=True), args.config.resolve(strict=True),
                  args.model, Path(tmp).resolve(), args.edit, args.after_inspection, args.workbook, args.missing_query,
-                 args.single_request)
+                 args.single_request, args.builtin_writer)

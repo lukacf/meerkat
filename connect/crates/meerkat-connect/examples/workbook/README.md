@@ -5,14 +5,48 @@ file. This package builds a self-contained Node MCP server. It takes a
 table of literal values and writes `output/report.xlsx` in a directory
 chosen by the host. It needs no network service or Microsoft account.
 
-## Prepare the local package
+## Use the built-in writer
 
-Use Linux or macOS, Python 3, a trusted Node 22.2+ executable and the
-[standalone Connect agent](../connect_agent/README.md). Review
-[the operation](tool.json), [write policy](save.mjs), [XLSX encoder](xlsx.mjs),
-[server](stdio.mjs) and [packager](package.py) before approving software
-that will run as your OS user. Choose a new directory in a trusted location.
-These commands run from the workspace root.
+Use Linux or macOS, a trusted Node 22.2+ executable and the
+[standalone Connect agent](../connect_agent/README.md). Set `MODEL_CONFIG`
+and `MODEL` for a real tool-capable model and `NODE` to the absolute
+executable path. Inputs and results can reach the provider and incur charges.
+Review the [manifest](manifest.json), [operation](tool.json),
+[write policy](save.mjs), [XLSX encoder](xlsx.mjs) and [server](stdio.mjs).
+The server runs as your OS user.
+
+```sh
+reports=$(mktemp -d)
+reports=$(cd "$reports" && pwd -P)
+meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL" \
+  --node "$NODE" --workbook-output "$reports" --continue-after-approval
+```
+
+Try “Create an Excel workbook with a row for each region. North shipped
+42 units, South shipped 37, and Central shipped 81. Add a total for units.”
+
+Use `/list`, then `/review N` for the writer's candidate number. Check the
+archive digest, destination, ten-minute grant and operation. Enter
+`approve excel`, `install excel` and `launch excel` at their respective
+prompts. The same agent can now finish the task. Open `$reports/report.xlsx`
+and verify the three rows and total of 160. The file survives `/quit`.
+
+To add the writer during a conversation, start with `--node` and omit
+`--workbook-output`. Type `/workbook` and enter the absolute canonical path
+to an existing private directory you own with no `report.xlsx`. Confirm
+`offer excel and continue` to resume the task or `offer excel` to wait for
+the next turn. Offering alone grants no access. Connect builds an inert
+package in a temporary directory and discards it if you cancel. A
+[retained installation](../connect_agent/README.md#keep-installed-tools-for-another-session)
+keeps the same destination and needs a new grant in each session.
+
+## Build a separate recipe with Python
+
+For an independently packaged recipe, review the Python 3
+[packager](package.py) and choose a new directory in a trusted location.
+Both packagers use the same manifest and server sources. ZIP headers
+differ, so verify the digest for the packager you use. Run from the
+workspace root.
 
 ```sh
 writer=connect/crates/meerkat-connect/examples/workbook
@@ -27,26 +61,13 @@ The archive is reproducible across directories. The recipe includes local
 paths and changes when the destination changes. Use the SHA-256 of the
 reviewed recipe as `EXCEL_PIN`.
 
-## Use the writer
-
-Set `MODEL_CONFIG` and `MODEL` for your normal tool-capable model. Set
-`NODE` to the absolute path to the trusted Node executable. Inputs and
-results can reach the model provider and incur charges.
-
 ```sh
 meerkat-connect agent --config "$MODEL_CONFIG" --model "$MODEL" \
   --node "$NODE" --mirror "$work/mirror" --continue-after-approval \
   --recipe "$work/excel.json" "$EXCEL_PIN"
 ```
 
-Try “Create an Excel workbook with a row for each region. North shipped
-42 units, South shipped 37, and Central shipped 81. Add a total for units.”
-
-Use `/list`, then `/review N` for the writer's candidate number. Check
-the software and grant, then use `approve excel`, `install excel` and
-`launch excel` at the respective prompts. The continuation asks the same
-agent to finish the task. Open `$work/output/report.xlsx` and verify the
-three rows and total of 160. The file survives `/quit`.
+Follow the same review steps. The report is at `$work/output/report.xlsx`.
 
 To offer the writer later, omit the `--recipe` pair but keep `--node`
 and `--mirror`. During the conversation type `/offer`, enter the absolute
@@ -81,5 +102,5 @@ To test the packaged server locally with an independent spreadsheet
 reader, run the following with `uv`. Only this check needs openpyxl.
 
 ```sh
-uv run --no-project --with openpyxl python -B "$writer/check_workbook.py" -v
+uv run --no-project --with openpyxl python -B connect/crates/meerkat-connect/examples/workbook/check_workbook.py -v
 ```

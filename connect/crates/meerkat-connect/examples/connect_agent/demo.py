@@ -8,12 +8,17 @@ import sys
 GENERATOR = Path(__file__).resolve().parents[2] / "tests/provisioning/fixtures/generate.py"
 
 
-def prepare(root, *, numbers=(), report=False):
+def prepare(root, *, numbers=(), report=False, history_only=False):
     root = root.resolve()
     mirror = root / "mirror"
     pins = {}
     inputs = [sys.executable, "-I", "-B", GENERATOR, root]
-    if report:
+    if history_only:
+        root.mkdir(mode=0o700)
+        mirror.mkdir(mode=0o700)
+        (root / "output").mkdir(mode=0o700)
+        inputs.append("--history")
+    elif report:
         builder = Path(__file__).resolve().parents[1] / "workbook/package.py"
         subprocess.run([sys.executable, "-I", "-B", builder, root], check=True, timeout=20)
         inputs.append("--history")
@@ -21,7 +26,7 @@ def prepare(root, *, numbers=(), report=False):
         root.mkdir(mode=0o700)
         mirror.mkdir(mode=0o700)
     subprocess.run([*inputs, *map(str, numbers)], check=True, timeout=20)
-    for service in ("slack", "excel"):
+    for service in (("slack",) if history_only else ("slack", "excel")):
         if report and service == "excel":
             pins[service] = hashlib.sha256((root / "excel.json").read_bytes()).hexdigest()
             continue
@@ -38,7 +43,7 @@ def prepare(root, *, numbers=(), report=False):
         recipe = dict(publisher="fixture", name=service, version="1.0.0",
                       description=f"{service.title()} fixture. " + package["description"],
                       license="fixture-only", source=f"https://example.org/{service}/releases",
-                      archive_url=((mirror / f"{digest}.mcpb").as_uri() if report else
+                      archive_url=((mirror / f"{digest}.mcpb").as_uri() if report or history_only else
                                    f"https://example.org/{service}/releases/{service}.mcpb"),
                       archive_digest=digest, entrypoint="server.mjs",
                       arguments=source["entrypoint"]["arguments"],

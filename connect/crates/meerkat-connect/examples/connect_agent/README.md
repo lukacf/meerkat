@@ -224,11 +224,13 @@ below after reviewing both the [public read](live_public_read.py) and the
 [local writer](../workbook/README.md). Add Node 22.2+ to the prerequisites.
 The exercise starts with no candidates. With `--single-request` the user
 asks for both the Microsoft Learn search and an Excel workbook up front.
-The operator reviews the public read, then supplies the local writer with
+The operator selects the built-in Microsoft Learn profile and reviews
+the public read, then supplies the local writer with
 `/offer` and confirms `offer excel and continue`. The agent has to request
 the writer and finish the original task without a second user prompt.
-The host still selects the public endpoint and reviews software, grants,
-installation and launch. Only the writer is installed locally.
+The profile supplies the endpoint and checks the live definition before
+showing the schema. The operator reviews software, grants, installation
+and launch. Only the writer is installed locally.
 
 Use `--workbook` instead to request the workbook in a second prompt.
 Both checks require that a mismatched digest and a cancelled offer leave
@@ -280,11 +282,15 @@ To do the same by hand, start `meerkat-connect agent` with `--config`,
 `--model`, `--exa-search` and `--continue-after-approval`. Use a public
 task, ask the agent for a proposal and check the service independently.
 
-1. Enter `/public N` with the suggestion number. Choose a server name.
-   Enter the verified raw operation and canonical public HTTPS endpoint.
-   The agent cannot supply the endpoint. Type `inspect NAME` to perform
-   the handshake and list tools. Inspection calls no tool and closes
-   its connection before review.
+1. When the terminal offers `/profile N`, enter it to review the built-in
+   address, operation and definition digest. This works for Microsoft
+   Learn search with a matching documentation reference or repository
+   citation. Check the address and type `inspect learn` to list tools.
+   If the live definition differs, stop and review the change.
+   For an independently verified service, use `/public N`, choose a server
+   name, enter the raw operation and canonical public HTTPS endpoint,
+   then type `inspect NAME`. Neither path follows the agent's citation.
+   Inspection calls no tool and closes its connection before review.
 2. Read the provider description and input schema as untrusted data.
    Only proceed if you verified that this exact operation is read-only.
    Check the proposed resource, purpose and fixed arguments against

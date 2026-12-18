@@ -255,6 +255,15 @@ impl<'a> Session<'a> {
             if let Some(observation) = self.inbox.observation(i)? {
                 eprintln!("{observation}");
             }
+            if let Some(profile) = remote::profile(proposal) {
+                eprintln!(
+                    "Public profile {} for {} on {}. Use /profile {} to review before contacting it.",
+                    profile.name(),
+                    profile.operation(),
+                    profile.endpoint(),
+                    i + 1
+                );
+            }
             if slack::suggestion(proposal) {
                 if self.accounts.slack.is_some() {
                     eprintln!(
@@ -522,13 +531,14 @@ impl<'a> Session<'a> {
             match (words.clone().next(), number(), words.nth(2)) {
                 (Some("/quit"), _, _) => return Ok(()),
                 (
-                    Some(command @ ("/http" | "/public" | "/prepare" | "/slack")),
+                    Some(command @ ("/http" | "/public" | "/profile" | "/prepare" | "/slack")),
                     Some(index),
                     None,
                 ) => {
                     let result = match command {
                         "/slack" => self.add_slack(index, terminal).await,
                         "/public" => self.add_http(index, remote::Mode::Public, terminal).await,
+                        "/profile" => self.add_http(index, remote::Mode::Profile, terminal).await,
                         "/http" => self.add_http(index, remote::Mode::Account, terminal).await,
                         _ => self.prepare(index, terminal).await,
                     };
@@ -572,7 +582,7 @@ impl<'a> Session<'a> {
                     self.save_library();
                 }
                 (Some(word), _, _) if word.starts_with('/') => eprintln!(
-                    "Type a task. /list shows suggestions and candidates. /offer adds an independently reviewed recipe. /slack N reviews one channel read with a registered Slack app. /public N inspects an account-free service for a suggested read. /http N prepares a read with sign-in. /account N checks an HTTP candidate. /logout N signs out and ends this session. /prepare N drafts a selection from a bundle lead. /install N stages a reviewed suggestion. /review opens the first matching request. /review N selects a specific candidate. /quit ends the session."
+                    "Type a task. /list shows suggestions and candidates. /offer adds an independently reviewed recipe. /slack N reviews one channel read with a registered Slack app. /profile N reviews a matching built-in public read. /public N inspects an account-free service for a suggested read. /http N prepares a read with sign-in. /account N checks an HTTP candidate. /logout N signs out and ends this session. /prepare N drafts a selection from a bundle lead. /install N stages a reviewed suggestion. /review opens the first matching request. /review N selects a specific candidate. /quit ends the session."
                 ),
                 (None, _, _) => continue,
                 _ => self.turn(line, terminal).await?,

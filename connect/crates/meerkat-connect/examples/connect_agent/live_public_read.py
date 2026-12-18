@@ -91,17 +91,31 @@ def exercise(binary, config, model, root, edit, after_inspection, workbook=False
                 require(r"This draft is for a public read", send(f"/{command} {proposal[1]}"))
             require(r"^Preparation stopped\. .*only for a public read without an account",
                     send(f"/http {proposal[1]}"))
-        # A mismatch must end review before the terminal requests an endpoint.
-        send(f"/public {proposal[1]}", b"Server name > ")
-        send("learn", b"Verified read operation > ")
-        require(r"^Preparation stopped\. .*differs from the verified read", send("microsoft_docs_fetch"))
-        if re.search(r"^(Candidate |Open access request\.)", send("/list"), re.M):
-            raise AssertionError("A mismatched operation was admitted")
-        print("Rejected a different operation before endpoint inspection.", flush=True)
-        send(f"/public {proposal[1]}", b"Server name > ")
-        send("learn", b"Verified read operation > ")
-        send(OPERATION, b"Verified public HTTPS MCP endpoint > ")
-        send(ENDPOINT, b"Type inspect learn > ")
+        if single_request:
+            command = f"/profile {proposal[1]}"
+            require(r"^Public profile learn for " + OPERATION + " on " + re.escape(ENDPOINT)
+                    + r"\. Use " + command + " to review", first)
+            for attempt in range(2):
+                selection = send(command, b"Type inspect learn > ")
+                require("^Public profile learn   Expected definition SHA-256 " + DEFINITION + r"\r?$", selection)
+                require(r'^Inspect "' + re.escape(ENDPOINT) + '" for ' + OPERATION + r'\.', selection)
+                if attempt == 0:
+                    require(r"^Preparation stopped\.", send("cancel"))
+                    if re.search(r"^(Candidate |Open access request\.)", send("/list"), re.M):
+                        raise AssertionError("Cancelled inspection changed the catalog")
+            print("Reviewed the built-in profile without entering a URL or operation.", flush=True)
+        else:
+            # A mismatch must end review before the terminal requests an endpoint.
+            send(f"/public {proposal[1]}", b"Server name > ")
+            send("learn", b"Verified read operation > ")
+            require(r"^Preparation stopped\. .*differs from the verified read", send("microsoft_docs_fetch"))
+            if re.search(r"^(Candidate |Open access request\.)", send("/list"), re.M):
+                raise AssertionError("A mismatched operation was admitted")
+            print("Rejected a different operation before endpoint inspection.", flush=True)
+            send(f"/public {proposal[1]}", b"Server name > ")
+            send("learn", b"Verified read operation > ")
+            send(OPERATION, b"Verified public HTTPS MCP endpoint > ")
+            send(ENDPOINT, b"Type inspect learn > ")
         prompt = b"Type use to review this scope or edit to replace it > "
         missing = b"Type draft to share the schema or edit for manual scope > "
         inspection = send("inspect learn", (prompt, missing, b"Resource ID > "))

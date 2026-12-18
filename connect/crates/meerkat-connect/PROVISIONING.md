@@ -205,6 +205,14 @@ attachment controls. Stock realm hosts may need to reopen after installation.
 
 The [live public read](examples/connect_agent/README.md#use-an-actual-public-service)
 exercises one continuous session from research through the first call.
+For a suggestion with a recognized citation and exact operation, call
+`http::PublicReadProfile::find`. The first built-in profile covers Microsoft
+Learn documentation search. Display its endpoint, operation and expected
+definition digest. After operator confirmation, call `profile.inspect(server)`.
+It contacts only the endpoint in the profile and refuses a changed definition
+before returning the inspection. A match does not prove the agent consulted
+the source. The operator still chooses the arguments and reviews access.
+
 For your own standalone host, use `HttpRoutes::build` as below. Given
 an independently verified public endpoint and operation, call
 `http::PublicInspection::inspect`. Display the provider description, tool

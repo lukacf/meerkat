@@ -238,8 +238,10 @@ meta/installer/.venv/bin/python -B "$sample/live_public_read.py" /absolute/path/
   --config "$MODEL_CONFIG" --model "$MODEL"
 ```
 
-The exercise requires the reviewed operation to match the pinned
-definition. After shutdown it reads the private Core transcript, pairs
+Add `--profile` to use the built-in Microsoft Learn endpoint and operation.
+This works with either a startup read or `--optional`. The exercise
+requires the reviewed operation to match the pinned definition.
+After shutdown it reads the private Core transcript, pairs
 the member's tool call with its successful result and requires the first
 Microsoft Learn article URL to appear in the reply. It then reopens the
 team without Finder. Add `--optional` to exercise a missing tool on a
@@ -326,7 +328,11 @@ and you want search, choose one option at launch.
    selected, the model relies on prior knowledge.
 3. Check the suggested service, documentation, read-only operation and
    fixed arguments independently. Connect treats the reply as unverified.
-   It never opens the citation. For OAuth choose a bundled endpoint by
+   It never opens the citation. When Finder offers `profile`, you can
+   select it to use the host's reviewed public endpoint and operation.
+   The first profile covers Microsoft Learn documentation search. Confirm
+   with `inspect` to list tools. A changed definition stops setup.
+   For OAuth choose a bundled endpoint by
    number or type `url` and supply the verified MCP endpoint. For a
    public service that needs no account, type `public` and supply the
    verified HTTPS endpoint. Confirm the exact operation by typing its

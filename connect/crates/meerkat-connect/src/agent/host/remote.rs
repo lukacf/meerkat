@@ -8,7 +8,7 @@ use meerkat_connect::{
     fixed_http_read::PublicReadArguments,
     provisioning::{
         ContentDigest, Id,
-        http::PublicInspection,
+        http::{PublicInspection, PublicReadProfile},
         proposal::{Proposal, PublicReadDraft},
     },
 };
@@ -53,6 +53,14 @@ async fn selectors(terminal: &Terminal) -> Result<PublicReadArguments> {
 pub(super) enum Mode {
     Account,
     Public,
+    Profile,
+}
+
+pub(super) fn profile(proposal: &Proposal) -> Option<PublicReadProfile> {
+    if proposal.bundle.is_some() || super::slack::suggestion(proposal) {
+        return None;
+    }
+    PublicReadProfile::find(&proposal.source, &proposal.operation)
 }
 
 enum Service {
@@ -216,7 +224,14 @@ impl Session<'_> {
         eprintln!(
             "Check the provider, endpoint, operation and read-only effect independently. Never enter credentials. The model receives the server name, operation, description and arguments."
         );
-        let server = Id::new(terminal.ask("Server name").await?)?;
+        let selected = match mode {
+            Mode::Profile => Some(profile(proposal).ok_or("No matching public read profile")?),
+            _ => None,
+        };
+        let server = match selected {
+            Some(profile) => Id::new(profile.name())?,
+            None => Id::new(terminal.ask("Server name").await?)?,
+        };
         if self
             .candidates
             .iter()
@@ -224,7 +239,10 @@ impl Session<'_> {
         {
             return Err("Choose an unused server name".into());
         }
-        let operation = Id::new(terminal.ask("Verified read operation").await?)?;
+        let operation = match selected {
+            Some(profile) => Id::new(profile.operation())?,
+            None => Id::new(terminal.ask("Verified read operation").await?)?,
+        };
         if operation.as_str() != proposal.operation {
             return Err("The requested operation differs from the verified read".into());
         }
@@ -239,8 +257,17 @@ impl Session<'_> {
                     subject: terminal.ask("Expected account subject").await?,
                 }
             }
-            Mode::Public => {
-                let url = terminal.ask("Verified public HTTPS MCP endpoint").await?;
+            Mode::Public | Mode::Profile => {
+                let url = match selected {
+                    Some(profile) => {
+                        eprintln!(
+                            "Public profile {server}   Expected definition SHA-256 {}",
+                            profile.definition_sha256()
+                        );
+                        profile.endpoint().to_owned()
+                    }
+                    None => terminal.ask("Verified public HTTPS MCP endpoint").await?,
+                };
                 if url == super::slack::ENDPOINT {
                     return Err("Slack requires an account".into());
                 }
@@ -252,8 +279,12 @@ impl Session<'_> {
                 {
                     return Err("Cancelled".into());
                 }
-                let inspection =
-                    PublicInspection::inspect(server.clone(), url, operation.clone()).await?;
+                let inspection = match selected {
+                    Some(profile) => profile.inspect(server.clone()).await?,
+                    None => {
+                        PublicInspection::inspect(server.clone(), url, operation.clone()).await?
+                    }
+                };
                 eprintln!(
                     "Untrusted provider description   {:?} for {:?}",
                     inspection.provider_description(),

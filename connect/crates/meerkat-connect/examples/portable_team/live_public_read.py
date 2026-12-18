@@ -173,9 +173,17 @@ def exercise(args, root):
         require(r'^Operation "microsoft_docs_search"$', found)
         require(r'^Citation "https://(?:learn\.microsoft\.com/[^"]+|github\.com/(?i:microsoftdocs/mcp)(?:/[^"]*)?)"$', found)
         print("Finder suggested the reviewed operation with a Microsoft citation.", flush=True)
-        send("public")
-        send(ENDPOINT)
-        require("Type inspect", send(OPERATION))
+        if args.profile:
+            require(r"^Type profile to review " + OPERATION + " on " + re.escape(ENDPOINT)
+                    + r"\. Expected definition SHA-256 " + DEFINITION + "$", found)
+            selection = send("profile")
+            require(r'^Inspect "' + re.escape(ENDPOINT) + '" for ' + OPERATION + r'\.', selection)
+            require("Type inspect", selection)
+            print("Selected the reviewed profile without entering a URL or operation.", flush=True)
+        else:
+            send("public")
+            send(ENDPOINT)
+            require("Type inspect", send(OPERATION))
         require("^Definition SHA-256   " + DEFINITION + "$", send("inspect"))
         approval = send('{"query":"AzureFunctions"}')
         if args.optional:
@@ -212,6 +220,7 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path)
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--optional", action="store_true", help="Exercise /connect, grant, revoke and restart")
+    parser.add_argument("--profile", action="store_true", help="Select the built-in Microsoft Learn profile")
     parser.add_argument("--provider", default="anthropic")
     parser.add_argument("--model", required=True)
     with TemporaryDirectory() as work:

@@ -8,7 +8,11 @@ use meerkat_connect::{
     fixed_http_read::PublicReadArguments,
     hosted_read,
     hosted_read::HostedSuggestions,
-    provisioning::{Id, http::PublicInspection, lead::ReadLead},
+    provisioning::{
+        Id,
+        http::{PublicInspection, PublicReadProfile},
+        lead::ReadLead,
+    },
 };
 use serde_json::{Value, json};
 use std::{
@@ -47,11 +51,16 @@ fn select<'a, T>(rows: &'a [T], number: &str) -> Result<&'a T> {
 enum Source {
     Text,
     Url,
-    Public,
+    Public(Option<PublicReadProfile>),
     Hosted(hosted_read::HostedReadPin),
 }
 
-fn choose_source(input: &mut impl BufRead, allow_text: bool, allow_public: bool) -> Result<Source> {
+fn choose_source(
+    input: &mut impl BufRead,
+    allow_text: bool,
+    allow_public: bool,
+    lead: Option<&ReadLead>,
+) -> Result<Source> {
     let pins = hosted_read::candidates()?;
     for (i, pin) in pins.iter().enumerate() {
         eprintln!(
@@ -63,6 +72,17 @@ fn choose_source(input: &mut impl BufRead, allow_text: bool, allow_public: bool)
             pin.strategy,
             pin.resolve()?,
             pin.library_digest.as_str()
+        );
+    }
+    let profile = lead
+        .filter(|_| allow_public)
+        .and_then(|lead| PublicReadProfile::find(&lead.source, &lead.operation));
+    if let Some(profile) = profile {
+        eprintln!(
+            "Type profile to review {} on {}. Expected definition SHA-256 {}",
+            profile.operation(),
+            profile.endpoint(),
+            profile.definition_sha256()
         );
     }
     let label = match (allow_text, allow_public) {
@@ -78,7 +98,8 @@ fn choose_source(input: &mut impl BufRead, allow_text: bool, allow_public: bool)
     Ok(match ask(input, label)?.as_str() {
         "text" if allow_text => Source::Text,
         "url" => Source::Url,
-        "public" if allow_public => Source::Public,
+        "profile" => Source::Public(Some(profile.ok_or("No matching public read profile")?)),
+        "public" if allow_public => Source::Public(None),
         "public" => {
             return Err(
                 "Public inspection requires a standalone host without governance or confinement"
@@ -94,6 +115,7 @@ fn inspect_public(
     server: &str,
     url: &str,
     operation: &str,
+    profile: Option<PublicReadProfile>,
 ) -> Result<PublicInspection> {
     let server = Id::new(server)?;
     let operation = Id::new(operation)?;
@@ -107,7 +129,12 @@ fn inspect_public(
     {
         return Err("Inspection cancelled".into());
     }
-    let request = Box::pin(PublicInspection::inspect(server, url.to_owned(), operation));
+    let request = Box::pin(async {
+        match profile {
+            Some(profile) => profile.inspect(server).await,
+            None => PublicInspection::inspect(server, url.to_owned(), operation).await,
+        }
+    });
     let inspection = if let Ok(handle) = tokio::runtime::Handle::try_current() {
         tokio::task::block_in_place(|| handle.block_on(request))?
     } else {
@@ -142,7 +169,8 @@ fn http_route(
             row["url"] = json!(ask(input, "Canonical MCP URL without secrets")?);
             None
         }
-        Source::Public => {
+        Source::Public(Some(profile)) => Some((profile.endpoint().to_owned(), Some(profile))),
+        Source::Public(None) => {
             let url = ask(
                 input,
                 "Independently verified public HTTPS MCP URL without secrets",
@@ -153,7 +181,7 @@ fn http_route(
                         .into(),
                 );
             }
-            Some(url)
+            Some((url, None))
         }
         Source::Hosted(pin) => {
             row["hosted"] = json!(pin);
@@ -161,7 +189,9 @@ fn http_route(
         }
         Source::Text => return Err("expected an HTTP route".into()),
     };
-    let operation = if let Some(lead) = &lead {
+    let operation = if let Some((_, Some(profile))) = &public_url {
+        profile.operation().to_owned()
+    } else if let Some(lead) = &lead {
         let operation = ask(
             input,
             "Type the independently verified read-only operation to select this suggestion",
@@ -176,10 +206,10 @@ fn http_route(
         row["server"] = json!(ask(input, "Distinct MCP server name")?);
         ask(input, "Reviewed read-only operation on the server")?
     };
-    let inspection = if let Some(url) = public_url {
+    let inspection = if let Some((url, profile)) = public_url {
         // Finder allocates local names after reserving all manual bindings.
         let server = row["server"].as_str().unwrap_or("public-read");
-        let inspection = inspect_public(input, server, &url, &operation)?;
+        let inspection = inspect_public(input, server, &url, &operation, profile)?;
         row["url"] = json!(url);
         Some(inspection)
     } else {
@@ -287,7 +317,7 @@ pub(super) fn collect_with_policy(
         (scope, Source::Hosted(choice.pin.clone()))
     } else {
         let scope = select(missing, &answer)?;
-        (scope, choose_source(input, true, allow_public)?)
+        (scope, choose_source(input, true, allow_public, None)?)
     };
     let mut row = json!({
         "member":scope.identity,"operation":scope.operation,
@@ -625,6 +655,28 @@ mod tests {
         let error = collect("launch-brief", &reads, &Default::default(), &mut input).unwrap_err();
         assert_eq!(error.to_string(), "Inspection cancelled");
         assert_eq!(input, b"{}\n");
+    }
+
+    #[test]
+    fn a_public_profile_requires_a_matching_lead_and_explicit_inspection() {
+        let mut lead = ReadLead {
+            provider: "Docs".into(),
+            source: "https://github.com/MicrosoftDocs/mcp".into(),
+            operation: "microsoft_docs_search".into(),
+            rationale: "Look up documentation".into(),
+            public_arguments: Default::default(),
+        };
+        let mut input = "profile\nnext\n".as_bytes();
+        assert!(choose_source(&mut input, false, false, Some(&lead)).is_err());
+        assert_eq!(input, b"next\n");
+        assert!(choose_source(&mut "profile\n".as_bytes(), false, true, None).is_err());
+        lead.operation = "microsoft_docs_fetch".into();
+        assert!(choose_source(&mut "profile\n".as_bytes(), false, true, Some(&lead)).is_err());
+        lead.operation = "microsoft_docs_search".into();
+        let mut input = "profile\ncancel\nnext\n".as_bytes();
+        let error = found(&mut input, lead, json!({})).unwrap_err();
+        assert_eq!(error.to_string(), "Inspection cancelled");
+        assert_eq!(input, b"next\n");
     }
 
     #[test]

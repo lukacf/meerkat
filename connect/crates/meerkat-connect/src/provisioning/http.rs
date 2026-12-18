@@ -34,6 +34,8 @@ pub enum HttpOfferError {
     Pin,
     #[error("Could not enumerate the reviewed public server and close the inspection connection")]
     Inspection,
+    #[error("The public tool definition changed. Stop and review the service profile again.")]
+    ProfileChanged,
     #[error("Expected one matching public operation and a bounded input schema")]
     Operation,
     #[error("Fixed arguments do not match the inspected input schema")]
@@ -222,6 +224,8 @@ impl HttpOffer {
     }
 }
 
+mod profile;
+pub use profile::PublicReadProfile;
 mod public;
 pub use public::PublicInspection;
 

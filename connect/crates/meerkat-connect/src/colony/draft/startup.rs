@@ -94,7 +94,7 @@ fn manual(
         eprintln!(
             "When used, this binding authorizes a live read at startup without a separate grant."
         );
-        let source = choose_source(input, false, allow_public)?;
+        let source = choose_source(input, false, allow_public, None)?;
         let row = json!({"member": member, "operation": operation, "resource": resource, "purpose": purpose});
         return Ok(Binding::Live(http_route(input, source, row, None)?));
     }
@@ -113,7 +113,7 @@ pub(in super::super) fn found(
 ) -> Result<Value> {
     super::super::finder::describe(&lead)?;
     // Finder is only available to standalone hosts without confinement.
-    let source = choose_source(input, false, true)?;
+    let source = choose_source(input, false, true, Some(&lead))?;
     http_route(input, source, row, Some(lead))
 }
 

@@ -5414,6 +5414,60 @@ pub(crate) mod tests {
     use meerkat_core::lifecycle::run_primitive::RunApplyBoundary;
 
     #[tokio::test]
+    async fn pending_page_keeps_its_boundary_across_an_append_and_rejects_orphans() {
+        use crate::{
+            RuntimeDeliveryError, RuntimeDeliveryId, RuntimeDeliveryInbox, RuntimeDeliveryKind,
+            RuntimeDeliverySubmission,
+        };
+        use futures::poll;
+        use std::pin::pin;
+
+        let store = Arc::new(InMemoryRuntimeStore::new());
+        let inbox = RuntimeDeliveryInbox::new(store.clone());
+        let address = LogicalRuntimeId::new("rt:session:pages");
+        for (index, id) in ["first", "second"].into_iter().enumerate() {
+            // Read the authority and stop before fetching the rows. Only
+            // polling this future again can resume it.
+            let mut page = pin!(inbox.list_pending(&address, usize::MAX));
+            store.inner.allow_steps_for_test(1);
+            assert!(poll!(page.as_mut()).is_pending());
+            store.inner.allow_every_step_for_test();
+
+            let row = RuntimeDeliverySubmission::new(
+                RuntimeDeliveryId::new(id).expect("id"),
+                RuntimeDeliveryKind::JobTerminal,
+                id,
+                1,
+                "work",
+                b"done".to_vec(),
+            )
+            .expect("row");
+            inbox.submit(&address, row).await.expect("append");
+
+            let observed = page.await.expect("consistent pending page");
+            let next = inbox
+                .list_pending(&address, usize::MAX)
+                .await
+                .expect("next page");
+            assert_eq!(next.len(), index + 1);
+            assert_eq!(observed, next[..index]);
+        }
+
+        // Limiting the rows query to the first observed count would hide
+        // an orphan forever. Leave both rows but remove their authority.
+        store
+            .inner
+            .lock()
+            .await
+            .runtime_delivery_authority
+            .remove(&address.0);
+        assert!(matches!(
+            inbox.list_pending(&address, usize::MAX).await,
+            Err(RuntimeDeliveryError::Corrupt(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn same_id_claim_after_a_key_miss_returns_the_concurrent_winners_binding() {
         use crate::{
             ContinuationKeyClaim, KeyedSubmitOutcome, RuntimeDeliveryId, RuntimeDeliveryInbox,

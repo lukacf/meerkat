@@ -1140,13 +1140,28 @@ impl RuntimeDeliveryInbox {
         let authority = decode_or_new_authority(authority.as_ref())?;
         let cursor = authority.state().applied_cursor;
         let pending_count = authority.state().next_sequence - cursor;
-        let expected_count = pending_count.min(u64::try_from(limit).unwrap_or(u64::MAX));
+        let expected_count = usize::try_from(pending_count)
+            .unwrap_or(usize::MAX)
+            .min(limit);
         let rows = self
             .store
             .list_runtime_delivery_records(runtime_id, cursor, limit)
             .await?;
+        // The cursor and the page end belong to the first authority read.
+        // Rows are immutable, but a writer can append between the two reads.
+        // Validate any extra rows against a single later authority before
+        // leaving them for the next page. A real orphan must still fail.
+        let tail = if rows.len() > expected_count && rows.len() <= limit {
+            let latest = self
+                .store
+                .load_runtime_delivery_authority(runtime_id)
+                .await?;
+            Some(decode_or_new_authority(latest.as_ref())?)
+        } else {
+            None
+        };
         let mut expected_sequence = cursor.checked_add(1);
-        let records = rows
+        let mut records = rows
             .into_iter()
             .map(|row| {
                 let sequence = row.sequence();
@@ -1157,6 +1172,11 @@ impl RuntimeDeliveryInbox {
                 }
                 expected_sequence = sequence.checked_add(1);
                 let submission = decode_submission(&row)?;
+                let authority = if sequence > authority.state().next_sequence {
+                    tail.as_ref().unwrap_or(&authority)
+                } else {
+                    &authority
+                };
                 let expected = authority
                     .state()
                     .delivery_sequences
@@ -1197,7 +1217,10 @@ impl RuntimeDeliveryInbox {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        if u64::try_from(records.len()).unwrap_or(u64::MAX) != expected_count {
+        if tail.is_some() {
+            records.truncate(expected_count);
+        }
+        if records.len() != expected_count {
             return Err(RuntimeDeliveryError::Corrupt(format!(
                 "runtime delivery inbox contains {} rows after cursor {cursor}, but generated authority requires {expected_count}",
                 records.len()

@@ -44,6 +44,9 @@ them.
   the original claim ended. Existing claims are read without migration.
 - New links that form a cycle across a mix of `parent` and `blocks` edges
   are rejected. Existing links are preserved.
+- Reading pending deliveries no longer reports a corrupt inbox when a new
+  delivery arrives during the read. The new delivery is available on the
+  next read.
 
 ### Breaking
 

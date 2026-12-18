@@ -103,11 +103,34 @@ class Report:
 
 def mentions_article(reply, article):
     # The terminal quotes the reply and escapes newlines. Allow plain links,
-    # Markdown links and code spans. A prefix of a different URL cannot pass.
+    # Markdown links and paired emphasis. Keep URL suffixes significant.
     return re.search(
-        r'(?:^|[\s"(<\[`]|\\[nrt])' + re.escape(article)
-        + r'(?=[`>\])]|[.,]?(?:[\s"]|\\[nrt]|$))', reply
+        r'(?:^|[\s"(<\[]|\\[nrt])'
+        r'(?P<wrap>\*{1,3}|`{1,3}|_{1,2}|\\")?' + re.escape(article)
+        + r'(?(wrap)(?P=wrap))(?=[>\])]|[.,]?(?:[\s"]|\\[nrt]|$))', reply
     ) is not None
+
+
+def mismatch(reply, article):
+    # Keep model text private. Classify adjacent characters without logging them.
+    before, found, after = reply.partition(article)
+    if not found:
+        return "different URL"
+    if after.startswith(("#", "?", "/")):
+        return "URL continues with a fragment, query or path"
+
+    def boundary(char):
+        if not char or char.isspace():
+            return "space or end"
+        if char.isalnum():
+            return "letter or digit"
+        if char in "*_`":
+            return "Markdown"
+        if char in '\\"':
+            return "escape or quote"
+        return "punctuation"
+
+    return f"ambiguous URL boundary ({boundary(before[-1:])}, {boundary(after[:1])})"
 
 
 def verify(path, numbers, reply):
@@ -126,7 +149,7 @@ def verify(path, numbers, reply):
     if not isinstance(article, str) or not re.fullmatch(r"https://learn\.microsoft\.com/[^ \n]+", article):
         raise AssertionError("Expected a Learn article URL")
     if not mentions_article(reply, article):
-        reason = "ambiguous URL boundary" if article in reply else "different URL"
+        reason = mismatch(reply, article)
         raise AssertionError(f"Workbook does not contain the previous answer's link ({reason})")
     expected = {"A1": "Article", "B1": "Views", "B6": sum(numbers)}
     for i, count in enumerate(numbers, 2):

@@ -13,11 +13,15 @@ use crate::{
 };
 use async_trait::async_trait;
 use meerkat_core::{
+    ToolCategoryOverride, ToolMutationClass,
+    alert_user::ALERT_USER_TOOL,
+    ask_user::ASK_USER_TOOL,
+    service::{CreateSessionRequest, SessionBuildOptions, SessionError},
     tool_grant::{REQUEST_TOOL_GRANT_TOOL, ToolGrantTarget},
     types::ToolName,
 };
 use meerkat_mobkit::{
-    UnifiedRuntime, UnifiedRuntimeBuilder,
+    SessionHook, UnifiedRuntime, UnifiedRuntimeBuilder,
     identity_first::{
         AgentIdentity, ManagedPeerEdge, MutableRosterProvider, TopologyContext, TopologyError,
         TopologyProvider,
@@ -208,6 +212,80 @@ pub struct PreparedMetaTeam {
     pub hosted_suggestions: HostedSuggestions,
 }
 
+// The portable host admits only read-only profiles. Core checks mutation
+// classes at dispatch, so a visible schema alone does not mean a member can
+// call it. Keep the portable surface limited to its supported operations.
+// Narrow the declaration on each build, including resume. Editing the saved
+// profile would invalidate existing deployments and changing launch policy
+// would interfere with restoring the owner's restrictions.
+struct PortableSessionHook {
+    mob_id: meerkat_mob::MobId,
+    reads: Option<ReadPlanHook>,
+}
+
+fn restrict_portable_tools(build: &mut SessionBuildOptions, mob_id: &str) {
+    // The session service can also build members of other mobs.
+    if build
+        .mob_member_binding
+        .as_ref()
+        .is_none_or(|binding| binding.mob_id != mob_id)
+    {
+        return;
+    }
+    let Some(restriction) = build
+        .declared_tool_restriction
+        .as_mut()
+        .filter(|r| r.read_only)
+    else {
+        return;
+    };
+    // Meta can already have mounted the stock question and alert tools
+    // here. Leave explicit MCP mappings and destination-owned read-only
+    // bindings of the same name to their existing policy and grants.
+    let mut hide_stock = |name: &str| {
+        let mapped = build
+            .mcp_servers
+            .iter()
+            .any(|s| s.tool_names.values().any(|n| n == name));
+        let read = [build.host_tools.as_ref(), build.external_tools.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|tools| tools.tool_mutation_class(name) == ToolMutationClass::ReadOnly);
+        if !mapped && !read {
+            restriction.deny.insert(name);
+        }
+    };
+    for name in [
+        "send_message",
+        "reply_to_peer",
+        "send_request",
+        "send_response",
+        "acknowledge_arrival",
+        ASK_USER_TOOL,
+        ALERT_USER_TOOL,
+        "memory_handover",
+    ] {
+        hide_stock(name);
+    }
+    // Compaction can mount handover independently of the search store.
+    if build.override_memory == ToolCategoryOverride::Enable {
+        hide_stock("memory_search");
+    }
+}
+
+#[async_trait]
+impl SessionHook for PortableSessionHook {
+    async fn before_create(&self, request: &mut CreateSessionRequest) -> Result<(), SessionError> {
+        if let Some(reads) = &self.reads {
+            reads.before_create(request).await?;
+        }
+        if let Some(build) = request.build.as_mut() {
+            restrict_portable_tools(build, self.mob_id.as_str());
+        }
+        Ok(())
+    }
+}
+
 impl PortableTeam {
     /// Consume the unchanged result of [`PortableTeam::parse`] or
     /// [`super::selection::TeamSelector::recover`] and return a fresh builder
@@ -258,6 +336,10 @@ impl PortableTeam {
         let mut optional_reads = Vec::new();
         let mut unconfigured_reads = Vec::new();
         let mut hosted_suggestions = HostedSuggestions::default();
+        let mut hook = PortableSessionHook {
+            mob_id: self.definition.id.clone(),
+            reads: None,
+        };
         let has_reads = self.plan.members().next().is_some();
         if has_reads
             || reads
@@ -451,17 +533,17 @@ impl PortableTeam {
                 builder =
                     builder.mcp_call_context_provider(Arc::new(HttpPolicy::from_members(&http)?));
             }
-            let hook = ReadPlanHook::with_destinations(
+            hook.reads = Some(ReadPlanHook::with_destinations(
                 self.definition.id.clone(),
                 &self.roster,
                 self.plan,
                 reads.resolver,
                 http,
                 discovery,
-            )?;
-            builder = builder.session_hook(Arc::new(hook));
+            )?);
         }
         let builder = builder
+            .session_hook(Arc::new(hook))
             .definition(self.definition.clone())
             .roster_provider(Arc::new(MutableRosterProvider::new(self.roster)))
             .topology_provider(Arc::new(Peers(self.edges)));
@@ -481,6 +563,78 @@ impl PortableTeam {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
+
+    #[test]
+    fn read_only_visibility_preserves_other_restrictions_and_launch_policy() {
+        for memory in [ToolCategoryOverride::Enable, ToolCategoryOverride::Disable] {
+            let mut restriction = meerkat_core::ops::DeclaredToolRestriction {
+                declared_by: "portable profile".into(),
+                enabled_families: Vec::new(),
+                read_only: true,
+                deny: Default::default(),
+                vocabulary: Default::default(),
+                deferred_mcp_servers: Default::default(),
+            };
+            restriction.deny.insert("other_tool");
+            let launch =
+                meerkat_core::ops::ToolAccessPolicy::AllowList(["peers"].into_iter().collect());
+            let mut build = SessionBuildOptions {
+                mob_member_binding: Some(meerkat_core::MobMemberBinding {
+                    mob_id: "team".into(),
+                    member: "tester".into(),
+                    role: "review".into(),
+                }),
+                tool_access_policy: Some(launch.clone()),
+                override_memory: memory,
+                declared_tool_restriction: Some(restriction),
+                ..Default::default()
+            };
+            let previous = build.declared_tool_restriction.clone();
+            restrict_portable_tools(&mut build, "other");
+            assert_eq!(build.declared_tool_restriction, previous);
+
+            let mut with_adapter = build.clone();
+            let mut server = meerkat_core::mcp_config::McpServerConfig::stdio(
+                "example",
+                "unused",
+                Vec::new(),
+                Default::default(),
+            );
+            server.tool_names.insert("lookup".into(), "ask_user".into());
+            with_adapter.mcp_servers.push(server);
+            restrict_portable_tools(&mut with_adapter, "team");
+            let supplied = with_adapter.declared_tool_restriction.unwrap();
+            assert!(!supplied.deny.contains("ask_user"));
+            assert!(supplied.deny.contains("alert_user"));
+
+            restrict_portable_tools(&mut build, "team");
+            restrict_portable_tools(&mut build, "team");
+            let current = build.declared_tool_restriction.unwrap();
+            assert!(current.read_only);
+            assert!(current.deny.contains("other_tool"));
+            for name in [
+                "send_message",
+                "reply_to_peer",
+                "send_request",
+                "send_response",
+                "acknowledge_arrival",
+                "ask_user",
+                "alert_user",
+                "memory_handover",
+            ] {
+                assert!(current.deny.contains(name));
+            }
+            for name in ["peers", "send_status"] {
+                assert!(!current.deny.contains(name));
+            }
+            assert_eq!(
+                current.deny.contains("memory_search"),
+                memory == ToolCategoryOverride::Enable
+            );
+            assert_eq!(build.override_memory, memory);
+            assert_eq!(build.tool_access_policy, Some(launch));
+        }
+    }
 
     #[test]
     fn a_missing_resolver_cannot_silently_drop_a_read_plan() {

@@ -14,6 +14,13 @@ model configuration and supplies any local excerpts and reviewed HTTP
 routes separately. A model may receive read results during a turn and
 they can remain in history.
 
+The local host gives members read-only profiles. A peer link lets a
+member see a teammate. Use workflow dependencies to pass results between
+them. Members can include a question in a reply, but cannot send messages,
+acknowledge arrivals, open questions or alert the operator. Even with
+`memory = true`, members cannot call the native memory search or handover
+tools. Supply required history through the workflow or a reviewed read.
+
 Use Python 3.11 or later for the live checks. The public read, briefing
 and studio checks compare each current member session's provider and
 model with the reviewed team and require recorded input and output

@@ -832,7 +832,7 @@ pub struct PruneReport {
     /// Registered artifacts found, with dispositions.
     #[serde(default)]
     pub artifacts: Vec<PruneArtifact>,
-    /// Failures (delete errors). Non-empty ⇒ nonzero exit.
+    /// Enumeration or deletion errors. A nonempty list means a nonzero exit.
     #[serde(default)]
     pub errors: Vec<String>,
 }
@@ -915,46 +915,123 @@ pub struct RealmDirEntry {
     pub manifest_readable: bool,
 }
 
-/// Lenient realm-directory listing under one state root: directories with a
-/// `realm_manifest.json`, read as raw JSON (no backend validation), skipping
-/// registered backup artifacts (`*.pre-*`). An absent root lists empty.
-pub fn list_realm_dirs(state_root: &Path) -> Vec<RealmDirEntry> {
-    let Ok(entries) = fs::read_dir(state_root) else {
-        return Vec::new();
+impl RealmDirEntry {
+    /// A physical slot can hold a different realm (e.g. a.b and a_b).
+    /// Include a matching declaration even at the wrong path so the
+    /// subsequent pin check can diagnose it. Never select by path alone.
+    pub fn matches_scope(&self, filter: Option<&str>) -> Result<bool, StoreError> {
+        let Some(requested) = filter else {
+            return Ok(true);
+        };
+        if self.realm_id == requested {
+            return Ok(true);
+        }
+        if crate::realm_paths_in(&self.state_root, requested).root != self.dir {
+            return Ok(false);
+        }
+        let pin = self.checked_manifest()?;
+        Err(StoreError::RealmIdentityMismatch {
+            requested: requested.to_owned(),
+            existing: pin.realm().as_str().to_owned(),
+        })
+    }
+
+    /// Discovery is a display hint. Re-read the canonical pin and verify
+    /// that the directory we would operate on is the one the real opener
+    /// derives from it. Call again under the fence before acting.
+    pub fn checked_manifest(&self) -> Result<crate::RealmManifestPin, StoreError> {
+        if !self.manifest_readable {
+            return Err(StoreError::Internal(format!(
+                "unreadable discovery manifest at {}",
+                self.dir.display()
+            )));
+        }
+        let path = self.dir.join(REALM_MANIFEST_FILE_NAME);
+        if !fs::symlink_metadata(&self.dir)?.is_dir() || !fs::symlink_metadata(&path)?.is_file() {
+            return Err(StoreError::Internal(format!(
+                "expected a realm directory and regular manifest at {}",
+                path.display()
+            )));
+        }
+        let pin = crate::read_realm_manifest_pin(&path)?;
+        if pin.realm().as_str() != self.realm_id {
+            return Err(StoreError::RealmIdentityMismatch {
+                requested: self.realm_id.clone(),
+                existing: pin.realm().as_str().to_owned(),
+            });
+        }
+        let expected = crate::realm_paths_in(&self.state_root, pin.realm().as_str()).root;
+        if expected != self.dir {
+            return Err(StoreError::Internal(format!(
+                "path-aliased manifest: realm '{}' belongs at {}, found at {}",
+                self.realm_id,
+                expected.display(),
+                self.dir.display()
+            )));
+        }
+        Ok(pin)
+    }
+}
+
+/// List every materialized realm, including unreadable manifests, without
+/// following a realm or manifest symlink. A missing candidate root is
+/// empty. Failed enumerations cannot establish absence of other copies.
+pub fn list_realm_dirs(state_root: &Path) -> Result<Vec<RealmDirEntry>, StoreError> {
+    let entries = match fs::read_dir(state_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
     };
-    let mut dirs: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .collect();
+    let mut dirs = entries
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
     dirs.sort();
 
     let mut realms = Vec::new();
     for dir in dirs {
-        let name = dir
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if is_backup_artifact_name(&name) {
-            continue; // archived realm copy, not a live realm
-        }
-        let manifest_path = dir.join(REALM_MANIFEST_FILE_NAME);
-        if !manifest_path.is_file() {
+        let name = dir.file_name().and_then(|name| name.to_str());
+        if name.is_some_and(is_backup_artifact_name) {
             continue;
         }
-        let parsed = fs::read(&manifest_path)
+        let metadata = fs::symlink_metadata(&dir)?;
+        if metadata.is_symlink() {
+            return Err(StoreError::Internal(format!(
+                "refusing to enumerate linked realm candidate {}",
+                dir.display()
+            )));
+        }
+        if !metadata.is_dir() {
+            continue;
+        }
+        let manifest_path = dir.join(REALM_MANIFEST_FILE_NAME);
+        match fs::symlink_metadata(&manifest_path) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => {
+                return Err(StoreError::Internal(format!(
+                    "expected a regular manifest at {}",
+                    manifest_path.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+        let name = name
+            .ok_or_else(|| {
+                StoreError::Internal(format!("unrepresentable realm directory {dir:?}"))
+            })?
+            .to_owned();
+        // A discovery projection keeps invalid and unsupported manifests
+        // visible in diagnostics. It has no write or archive authority.
+        #[derive(Deserialize)]
+        struct Header {
+            realm_id: String,
+            backend: Option<String>,
+        }
+        let header = fs::read(&manifest_path)
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|value| {
-                let realm_id = value.get("realm_id")?.as_str()?.to_string();
-                let backend = value
-                    .get("backend")
-                    .and_then(|backend| backend.as_str())
-                    .map(ToString::to_string);
-                Some((realm_id, backend))
-            });
-        let (realm_id, backend, manifest_readable) = match parsed {
-            Some((realm_id, backend)) => (realm_id, backend, true),
+            .and_then(|bytes| serde_json::from_slice::<Header>(&bytes).ok());
+        let (realm_id, backend, manifest_readable) = match header {
+            Some(header) => (header.realm_id, header.backend, true),
             None => (name, None, false),
         };
         realms.push(RealmDirEntry {
@@ -965,7 +1042,7 @@ pub fn list_realm_dirs(state_root: &Path) -> Vec<RealmDirEntry> {
             manifest_readable,
         });
     }
-    realms
+    Ok(realms)
 }
 
 /// Read the schema-ledger rows of one database, read-only. `Ok(None)` means
@@ -1960,42 +2037,69 @@ pub fn registered_artifact_original(name: &str) -> Option<&str> {
     None
 }
 
+/// Whole-realm backups preserve their manifest. Older registered
+/// archives without one only identify a realm when the original name
+/// is unambiguous: both a dot and an underscore become an underscore.
+fn archived_realm_matches(
+    path: &Path,
+    original: &str,
+    requested: &str,
+) -> Result<bool, StoreError> {
+    let manifest = path.join(REALM_MANIFEST_FILE_NAME);
+    match fs::symlink_metadata(&manifest) {
+        Ok(metadata) if metadata.is_file() => {
+            let pin = crate::read_realm_manifest_pin(&manifest)?;
+            if meerkat_core::sanitize_realm_id(pin.realm().as_str()) != original {
+                return Err(StoreError::Internal(format!(
+                    "misplaced archived realm at {}",
+                    path.display()
+                )));
+            }
+            Ok(pin.realm().as_str() == requested)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && !original.contains('_') => {
+            Ok(original == requested)
+        }
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Err(StoreError::Internal(format!(
+            "cannot identify archived realm at {}",
+            path.display()
+        ))),
+    }
+}
+
 fn push_artifacts_in(
     dir: &Path,
     dirs_too: bool,
-    original_filter: Option<&str>,
+    realm_scope: Option<(&str, &str)>,
     artifacts: &mut Vec<PruneArtifact>,
-) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
+) -> Result<(), StoreError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
     };
-    let mut paths: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
-        .collect();
+    let mut paths = entries
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<std::io::Result<Vec<_>>>()?;
     paths.sort();
     for path in paths {
-        if path.is_dir() && !dirs_too {
-            continue;
-        }
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };
         let Some(kind) = artifact_kind(name) else {
             continue;
         };
-        // Quarantine artifacts are owned index FILES; a directory (or
-        // symlink) wearing the `.corrupt-*` name is not one and must never
-        // enter prune's deletion authority.
-        if kind == PruneArtifactKind::QuarantinedIndex
-            && !fs::symlink_metadata(&path)
-                .map(|metadata| metadata.is_file())
-                .unwrap_or(false)
+        let metadata = fs::symlink_metadata(&path)?;
+        if !(metadata.is_file()
+            || dirs_too && metadata.is_dir() && kind == PruneArtifactKind::BackupArtifact)
         {
             continue;
         }
-        if let Some(filter) = original_filter
-            && registered_artifact_original(name) != Some(filter)
+        if let Some((requested, original)) = realm_scope
+            && (!metadata.is_dir()
+                || registered_artifact_original(name) != Some(original)
+                || !archived_realm_matches(&path, original, requested)?)
         {
             continue;
         }
@@ -2007,6 +2111,7 @@ fn push_artifacts_in(
             action: PruneAction::Kept,
         });
     }
+    Ok(())
 }
 
 /// Enumerate every registered maintenance artifact under the swept state
@@ -2014,21 +2119,27 @@ fn push_artifacts_in(
 /// directories) and, inside each realm directory, `*.pre-*` backups and
 /// `*.corrupt-*` quarantines next to the databases (realm root, `memory/`,
 /// `sessions_jsonl/`, `mobs/`). Nothing outside these naming patterns is
-/// ever returned — prune's deletion authority is exactly this listing.
-pub fn enumerate_maintenance_artifacts(state_roots: &[PathBuf]) -> Vec<PruneArtifact> {
+/// ever returned. A failed sweep is an error, even if it found some artifacts.
+pub fn enumerate_maintenance_artifacts(
+    state_roots: &[PathBuf],
+) -> Result<Vec<PruneArtifact>, StoreError> {
     enumerate_maintenance_artifacts_filtered(state_roots, None)
 }
 
 /// [`enumerate_maintenance_artifacts`] scoped to one realm. Realm-directory
 /// artifacts are returned only for realms whose manifest identity matches;
-/// root-level archives are returned only when they were archived from the
-/// realm's directory name (whole-realm split-brain archives). Root-level
+/// root-level archives must identify the same realm, including when
+/// two distinct IDs have the same directory spelling. Root-level
 /// file archives that carry no realm identity are excluded under a filter —
 /// a scoped prune must never delete another realm's preserved copy.
+///
+/// A complete inventory for a prune plan. The optional scope uses the
+/// same manifest and directory agreement as migration. A dry run and an
+/// apply both report a failed sweep before any work on individual files.
 pub fn enumerate_maintenance_artifacts_filtered(
     state_roots: &[PathBuf],
     realm_filter: Option<&str>,
-) -> Vec<PruneArtifact> {
+) -> Result<Vec<PruneArtifact>, StoreError> {
     let realm_dir_name = realm_filter.map(meerkat_core::sanitize_realm_id);
     let mut artifacts = Vec::new();
     let mut seen_roots: Vec<PathBuf> = Vec::new();
@@ -2040,27 +2151,31 @@ pub fn enumerate_maintenance_artifacts_filtered(
         seen_roots.push(canonical);
 
         // Root level: archived realm directories and archived files.
-        push_artifacts_in(root, true, realm_dir_name.as_deref(), &mut artifacts);
+        push_artifacts_in(
+            root,
+            true,
+            realm_filter.zip(realm_dir_name.as_deref()),
+            &mut artifacts,
+        )?;
 
         // Inside each live realm directory (backup artifacts inside archived
         // copies are part of the archive, owned by the archive's own entry).
-        for realm in list_realm_dirs(root) {
-            if let Some(filter) = realm_filter
-                && realm.realm_id != filter
-            {
+        for realm in list_realm_dirs(root)? {
+            if !realm.matches_scope(realm_filter)? {
                 continue;
             }
+            realm.checked_manifest()?;
             for scan_dir in [
                 realm.dir.clone(),
                 realm.dir.join("memory"),
                 realm.dir.join("sessions_jsonl"),
                 realm.dir.join("mobs"),
             ] {
-                push_artifacts_in(&scan_dir, false, None, &mut artifacts);
+                push_artifacts_in(&scan_dir, false, None, &mut artifacts)?;
             }
         }
     }
-    artifacts
+    Ok(artifacts)
 }
 
 /// Delete one registered artifact (file or directory), restoring write
@@ -2131,6 +2246,14 @@ mod tests {
         let conn = Connection::open(path).unwrap();
         conn.execute_batch("CREATE TABLE t (x INTEGER)").unwrap();
     }
+
+    // Maintenance verifies the pin with this build's actual realm decoder.
+    // The store crate's defaults include JSONL but leave SQLite opt-in.
+    const TEST_REALM_BACKEND: &str = if cfg!(feature = "sqlite") {
+        "sqlite"
+    } else {
+        "jsonl"
+    };
 
     fn write_manifest(state_root: &Path, realm_id: &str, backend: &str) -> PathBuf {
         let dir = state_root.join(meerkat_core::sanitize_realm_id(realm_id));
@@ -2378,7 +2501,8 @@ mod tests {
             assert!(lock.is_file(), "{name} must survive");
         }
         let mut listed = Vec::new();
-        push_artifacts_in(temp.path(), true, None, &mut listed);
+        push_artifacts_in(temp.path(), true, None, &mut listed)
+            .expect("scan existing artifact directory");
         assert!(listed.is_empty(), "{listed:?}");
     }
 
@@ -2702,10 +2826,59 @@ mod tests {
     }
 
     #[test]
+    fn a_partial_prune_inventory_cannot_be_a_plan() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("realms");
+        let roots = std::slice::from_ref(&root);
+        let realm = write_manifest(&root, "alpha", TEST_REALM_BACKEND);
+        fs::write(realm.join("sessions.sqlite3.pre-0.0.1-1700000000"), b"copy").unwrap();
+        assert_eq!(
+            enumerate_maintenance_artifacts_filtered(roots, Some("alpha"))
+                .unwrap()
+                .len(),
+            1
+        );
+        fs::write(realm.join("memory"), b"not a directory").unwrap();
+        assert!(enumerate_maintenance_artifacts_filtered(roots, Some("alpha")).is_err());
+    }
+
+    #[test]
+    fn scoped_maintenance_distinguishes_ids_with_the_same_directory_name() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let roots = &[root.to_owned()];
+        let realm = write_manifest(root, "a.b", TEST_REALM_BACKEND);
+        let copy = list_realm_dirs(root).unwrap().pop().unwrap();
+        assert!(copy.matches_scope(Some("a.b")).unwrap());
+        assert!(matches!(
+            copy.matches_scope(Some("a_b")),
+            Err(StoreError::RealmIdentityMismatch { .. })
+        ));
+        assert!(enumerate_maintenance_artifacts_filtered(roots, Some("a_b")).is_err());
+        let archive = root.join("a_b.pre-0.0.1-1700000000.split-brain");
+        fs::rename(realm, &archive).unwrap();
+        // An unrelated bad pin and a file with the same original name
+        // cannot change the selected archive set.
+        let unrelated = write_manifest(root, "other", TEST_REALM_BACKEND);
+        fs::write(unrelated.join(REALM_MANIFEST_FILE_NAME), b"{").unwrap();
+        fs::write(root.join("a_b.pre-0.0.1-1700000001"), b"file").unwrap();
+        assert!(
+            enumerate_maintenance_artifacts_filtered(roots, Some("a_b"))
+                .unwrap()
+                .is_empty()
+        );
+        let selected = enumerate_maintenance_artifacts_filtered(roots, Some("a.b")).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].path, archive);
+        fs::remove_file(archive.join(REALM_MANIFEST_FILE_NAME)).unwrap();
+        assert!(enumerate_maintenance_artifacts_filtered(roots, Some("a_b")).is_err());
+    }
+
+    #[test]
     fn prune_enumeration_sees_only_registered_patterns() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("realms");
-        let realm_dir = write_manifest(&root, "artifacts", "sqlite");
+        let realm_dir = write_manifest(&root, "artifacts", TEST_REALM_BACKEND);
         fs::write(
             realm_dir.join("sessions.sqlite3.pre-0.0.1-1700000000"),
             b"backup",
@@ -2722,7 +2895,7 @@ mod tests {
         fs::write(realm_dir.join("sessions.sqlite3"), b"live").unwrap();
         fs::write(realm_dir.join("notes.txt"), b"keep me").unwrap();
 
-        let artifacts = enumerate_maintenance_artifacts(&[root.clone(), root]);
+        let artifacts = enumerate_maintenance_artifacts(&[root.clone(), root]).unwrap();
         let mut names: Vec<String> = artifacts
             .iter()
             .map(|artifact| {
@@ -2764,7 +2937,7 @@ mod tests {
         fs::create_dir_all(root.join("data.corrupt-1700000000")).unwrap();
         fs::write(root.join("index.sqlite3.corrupt-1700000000"), b"q").unwrap();
 
-        let artifacts = enumerate_maintenance_artifacts(&[root]);
+        let artifacts = enumerate_maintenance_artifacts(&[root]).unwrap();
         let names: Vec<&str> = artifacts
             .iter()
             .filter_map(|artifact| artifact.path.file_name().and_then(|name| name.to_str()))
@@ -2872,6 +3045,55 @@ mod tests {
     }
 
     #[test]
+    fn realm_discovery_distinguishes_an_absent_root_from_a_failed_sweep() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("realms");
+        assert!(list_realm_dirs(&path).unwrap().is_empty());
+        fs::write(&path, b"wrong type").unwrap();
+        assert!(list_realm_dirs(&path).is_err());
+    }
+
+    #[test]
+    fn a_discovery_row_is_never_an_authority_for_identity_or_format() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = write_manifest(temp.path(), "a.b", TEST_REALM_BACKEND);
+        let entry = list_realm_dirs(temp.path()).unwrap().pop().unwrap();
+        assert_eq!(entry.checked_manifest().unwrap().realm().as_str(), "a.b");
+        // Different canonical identity, same sanitized directory.
+        write_manifest(temp.path(), "a_b", TEST_REALM_BACKEND);
+        assert!(matches!(
+            entry.checked_manifest(),
+            Err(StoreError::RealmIdentityMismatch { .. })
+        ));
+        let path = dir.join(REALM_MANIFEST_FILE_NAME);
+        let mut future: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        future["realm_id"] = "a.b".into();
+        future["manifest_format"] = (crate::SUPPORTED_MANIFEST_FORMAT + 1).into();
+        fs::write(&path, serde_json::to_vec(&future).unwrap()).unwrap();
+        assert!(matches!(
+            entry.checked_manifest(),
+            Err(StoreError::ManifestFromTheFuture { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_manifest_is_not_a_realm_witness() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("realms");
+        let dir = root.join("team");
+        fs::create_dir_all(&dir).unwrap();
+        let outside = write_manifest(&temp.path().join("elsewhere"), "team", "sqlite");
+        std::os::unix::fs::symlink(
+            outside.join(REALM_MANIFEST_FILE_NAME),
+            dir.join(REALM_MANIFEST_FILE_NAME),
+        )
+        .unwrap();
+        assert!(list_realm_dirs(&root).is_err());
+    }
+
+    #[test]
     fn list_realm_dirs_skips_archives_and_reads_manifests_leniently() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("realms");
@@ -2893,7 +3115,7 @@ mod tests {
         // A directory without a manifest is not a realm.
         fs::create_dir_all(root.join("not-a-realm")).unwrap();
 
-        let realms = list_realm_dirs(&root);
+        let realms = list_realm_dirs(&root).unwrap();
         let ids: Vec<&str> = realms.iter().map(|realm| realm.realm_id.as_str()).collect();
         assert_eq!(ids, vec!["alpha", "corrupt"]);
         assert!(realms[0].manifest_readable);

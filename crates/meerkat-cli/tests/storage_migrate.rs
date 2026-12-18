@@ -1002,6 +1002,125 @@ fn sqlite_apply_does_not_open_inactive_jsonl_session_index() {
 }
 
 #[test]
+fn adoption_checks_every_manifest_before_archiving_either_copy() {
+    for case in ["corrupt", "future", "alias", "provider", "bad_adopted"] {
+        let temp = TempDir::new().unwrap();
+        let root_a = temp.path().join("root-a");
+        let root_b = temp.path().join("root-b");
+        let kept = write_manifest(&root_a, "team");
+        let other = write_manifest(&root_b, "team");
+        let mut other_dir = other.root.clone();
+        match case {
+            "corrupt" => std::fs::write(&other.manifest_path, b"{").unwrap(),
+            "bad_adopted" => std::fs::write(&kept.manifest_path, b"{").unwrap(),
+            "alias" => {
+                other_dir = root_b.join("wrong-name");
+                std::fs::rename(&other.root, &other_dir).unwrap();
+            }
+            _ => {
+                let mut value: serde_json::Value =
+                    serde_json::from_slice(&std::fs::read(&other.manifest_path).unwrap()).unwrap();
+                if case == "future" {
+                    value["manifest_format"] =
+                        (meerkat_store::SUPPORTED_MANIFEST_FORMAT + 1).into();
+                } else {
+                    // A provider pin overrides even a disk-looking backend.
+                    value["manifest_format"] = 2.into();
+                    value["provider"] = "remote".into();
+                }
+                std::fs::write(&other.manifest_path, serde_json::to_vec(&value).unwrap()).unwrap();
+            }
+        }
+        let output = run_rkat(
+            &temp,
+            &[
+                "storage",
+                "migrate",
+                "--apply",
+                "--json",
+                "--root",
+                root_a.to_str().unwrap(),
+                "--root",
+                root_b.to_str().unwrap(),
+                "--adopt-root",
+                root_a.to_str().unwrap(),
+            ],
+        );
+        let report = parse_json(&output);
+        assert_eq!(output.status.code(), Some(1), "{case}: {report:#}");
+        assert_eq!(
+            report["split_brain"][0]["resolution"]["kind"], "refused",
+            "{case}: {report:#}"
+        );
+        for dir in [&kept.root, &other_dir] {
+            assert!(dir.is_dir(), "{case}");
+            assert!(!dir.join("realm.mfence").exists(), "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_misidentified_third_copy_blocks_its_slot_but_not_independent_realms() {
+    let temp = TempDir::new().unwrap();
+    let [a, b, c] = ["a", "b", "c"].map(|name| temp.path().join(name));
+    let kept = write_manifest(&a, "team");
+    let other = write_manifest(&b, "team");
+    let misplaced = write_manifest(&c, "wrong");
+    let third = c.join("team");
+    std::fs::rename(misplaced.root, &third).unwrap();
+    let independent = write_manifest(&a, "independent");
+    let output = run_rkat(
+        &temp,
+        &[
+            "storage",
+            "migrate",
+            "--apply",
+            "--json",
+            "--root",
+            a.to_str().unwrap(),
+            "--root",
+            b.to_str().unwrap(),
+            "--root",
+            c.to_str().unwrap(),
+            "--adopt-root",
+            a.to_str().unwrap(),
+        ],
+    );
+    let report = parse_json(&output);
+    assert_eq!(output.status.code(), Some(1), "{report:#}");
+    assert!(report["errors"].to_string().contains("team"), "{report:#}");
+    assert!(independent.root.join("realm.mfence").exists(), "{report:#}");
+    for dir in [kept.root, other.root, third] {
+        assert!(dir.is_dir());
+        assert!(!dir.join("realm.mfence").exists());
+    }
+}
+
+#[test]
+fn migration_never_applies_to_a_different_id_with_the_selected_spelling() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().join("realms");
+    let realm = write_manifest(&root, "a.b");
+    let output = run_rkat(
+        &temp,
+        &[
+            "--realm",
+            "a_b",
+            "storage",
+            "migrate",
+            "--apply",
+            "--json",
+            "--root",
+            root.to_str().unwrap(),
+        ],
+    );
+    let report = parse_json(&output);
+    assert_eq!(output.status.code(), Some(1), "{report:#}");
+    assert!(report["errors"].to_string().contains("a.b"), "{report:#}");
+    assert!(!realm.root.join("realm.mfence").exists());
+}
+
+#[test]
 fn split_brain_refuses_without_adopt_root_then_archives_the_other_copy() {
     let temp = TempDir::new().unwrap();
     let root_a = temp.path().join("root-a");
@@ -1252,6 +1371,42 @@ fn prune_lists_then_deletes_only_registered_artifacts() {
     assert!(!archived_dir.exists());
     assert!(live_db.is_file());
     assert!(notes.is_file());
+}
+
+#[test]
+fn prune_reports_a_misplaced_realm_before_applying_any_part_of_the_plan() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("realms");
+    let alpha = write_manifest(&root, "alpha");
+    let beta = write_manifest(&root, "beta");
+    let backup = alpha.root.join("sessions.sqlite3.pre-0.0.1-1700000000");
+    std::fs::write(&backup, b"preserve").unwrap();
+    std::fs::copy(&alpha.manifest_path, &beta.manifest_path).unwrap();
+    for apply in [false, true] {
+        let mut args = vec![
+            "--realm",
+            "alpha",
+            "storage",
+            "prune",
+            "--older-than-days",
+            "0",
+            "--json",
+            "--root",
+            root.to_str().unwrap(),
+        ];
+        if apply {
+            args.push("--apply");
+        }
+        let output = run_rkat(&temp, &args);
+        assert!(!output.status.success());
+        let report = parse_json(&output);
+        assert!(
+            report["errors"].to_string().contains("path-aliased"),
+            "{report:#}"
+        );
+        assert_eq!(report["artifacts"], serde_json::json!([]));
+        assert_eq!(std::fs::read(&backup).unwrap(), b"preserve");
+    }
 }
 
 #[test]

@@ -76,9 +76,11 @@ fn canonical(path: &Path) -> PathBuf {
 }
 
 /// Enumerate realm directories across the swept roots, deduplicating roots
-/// by canonical identity and applying the realm filter the same way doctor
-/// does (sanitized directory name or manifest identity).
-fn enumerate_realms(roots: &[PathBuf], realm_filter: Option<&str>) -> Vec<RealmDirEntry> {
+/// by canonical identity. A matching directory alone never selects a realm.
+fn enumerate_realms(
+    roots: &[PathBuf],
+    realm_filter: Option<&str>,
+) -> Result<Vec<RealmDirEntry>, String> {
     let mut seen_roots: Vec<PathBuf> = Vec::new();
     let mut realms = Vec::new();
     for root in roots {
@@ -87,28 +89,39 @@ fn enumerate_realms(roots: &[PathBuf], realm_filter: Option<&str>) -> Vec<RealmD
             continue;
         }
         seen_roots.push(root_canonical);
-        for realm in store_migrate::list_realm_dirs(root) {
-            if let Some(filter) = realm_filter {
-                let dir_name = realm
-                    .dir
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if dir_name != meerkat_core::sanitize_realm_id(filter) && realm.realm_id != filter {
-                    continue;
-                }
+        for realm in store_migrate::list_realm_dirs(root).map_err(|error| {
+            format!(
+                "cannot establish realm membership under {}: {error}",
+                root.display()
+            )
+        })? {
+            if !realm.matches_scope(realm_filter).map_err(|error| {
+                format!("cannot select realm at {}: {error}", realm.dir.display())
+            })? {
+                continue;
             }
             realms.push(realm);
         }
     }
-    realms
+    Ok(realms)
 }
 
 /// Group realms by id, deduplicating same-directory spellings so one realm
 /// reached through two root spellings never fabricates a twin.
-fn group_by_realm(realms: Vec<RealmDirEntry>) -> BTreeMap<String, Vec<RealmDirEntry>> {
+fn group_by_realm(
+    realms: Vec<RealmDirEntry>,
+    report: &mut MigrateReport,
+) -> BTreeMap<String, Vec<RealmDirEntry>> {
     let mut groups: BTreeMap<String, Vec<RealmDirEntry>> = BTreeMap::new();
+    let mut unresolved = BTreeMap::new();
     for realm in realms {
+        // A bad declaration cannot remove a possible third copy from
+        // another group's inventory. Quarantine only the affected slot.
+        if let Some(slot) = realm.dir.file_name()
+            && let Err(error) = realm.checked_manifest()
+        {
+            unresolved.insert(slot.to_owned(), (realm.realm_id.clone(), error));
+        }
         let entry = groups.entry(realm.realm_id.clone()).or_default();
         let dir_canonical = canonical(&realm.dir);
         if !entry
@@ -118,6 +131,19 @@ fn group_by_realm(realms: Vec<RealmDirEntry>) -> BTreeMap<String, Vec<RealmDirEn
             entry.push(realm);
         }
     }
+    groups.retain(|id, _| {
+        let slot = meerkat_core::sanitize_realm_id(id);
+        if let Some((declared, error)) = unresolved.get(std::ffi::OsStr::new(&slot))
+            && declared != id
+        {
+            report.errors.push(format!(
+                "cannot establish every copy of realm '{id}': {error}"
+            ));
+            return false;
+        }
+        // Each group's own failures are reported by its normal pin check.
+        true
+    });
     for copies in groups.values_mut() {
         copies.sort_by(|a, b| a.dir.cmp(&b.dir));
     }
@@ -134,10 +160,13 @@ pub(crate) async fn run_storage_migrate(options: MigrateOptions) -> MigrateRepor
     };
     let mut report = MigrateReport::new(mode, options.roots.clone());
 
-    let mut groups = group_by_realm(enumerate_realms(
-        &options.roots,
-        options.realm_filter.as_deref(),
-    ));
+    let mut groups = match enumerate_realms(&options.roots, options.realm_filter.as_deref()) {
+        Ok(realms) => group_by_realm(realms, &mut report),
+        Err(error) => {
+            report.errors.push(error);
+            return report;
+        }
+    };
 
     // ── Case 3: split-brain reconciliation (fail-closed). ────────────────
     let twin_ids: Vec<String> = groups
@@ -153,8 +182,14 @@ pub(crate) async fn run_storage_migrate(options: MigrateOptions) -> MigrateRepor
         if let (true, Some(adopt_root)) = (options.apply, options.adopt_root.as_deref()) {
             // Resolution path: divergence is computed and acted on under
             // held maintenance fences (see `resolve_split_brain`).
-            let (split, adopted) =
-                resolve_split_brain(realm_id, &copies, adopt_root, options.fence_wait).await;
+            let (split, adopted) = resolve_split_brain(
+                realm_id,
+                &copies,
+                adopt_root,
+                options.fence_wait,
+                options.bridge_pre_0_8_10,
+            )
+            .await;
             match adopted {
                 Some(adopted) => {
                     groups.insert(realm_id.clone(), vec![adopted]);
@@ -263,6 +298,7 @@ async fn resolve_split_brain(
     copies: &[RealmDirEntry],
     adopt_root: &Path,
     fence_wait: Duration,
+    bridge_pre_0_8_10: bool,
 ) -> (SplitBrainReport, Option<RealmDirEntry>) {
     let locations: Vec<PathBuf> = copies.iter().map(|copy| copy.dir.clone()).collect();
     let refused = |reason: String| {
@@ -289,6 +325,17 @@ async fn resolve_split_brain(
         ));
     };
 
+    // Every copy must have a real disk owner before taking even an
+    // admission lock. A discovery row may contain a directory-name fallback.
+    let mut manifests = Vec::with_capacity(copies.len());
+    for copy in copies {
+        let manifest = match archive_manifest(copy, bridge_pre_0_8_10 && copy.dir == adopted.dir) {
+            Ok(manifest) => manifest,
+            Err(error) => return refused(error),
+        };
+        manifests.push(manifest);
+    }
+    let copies = copies.to_vec();
     let realm = realm_id.to_string();
     let adopted_dir = adopted.dir.clone();
     let copy_dirs: Vec<PathBuf> = copies.iter().map(|copy| copy.dir.clone()).collect();
@@ -300,8 +347,8 @@ async fn resolve_split_brain(
         // and only the archive moves a live admission.lock, while it holds
         // it.
         let mut admission = Vec::with_capacity(copy_dirs.len());
-        for dir in &copy_dirs {
-            match copy_admission_fence(dir) {
+        for (copy, manifest) in copies.iter().zip(&manifests) {
+            match copy_admission_fence(copy, &manifest.realm) {
                 Ok(guard) => admission.push(guard),
                 Err(reason) => {
                     let mut split = SplitBrainReport::new(realm, task_locations);
@@ -330,6 +377,15 @@ async fn resolve_split_brain(
             }
         }
 
+        // The pin we fenced must still be the pin we inspected, including
+        // provider, format and governance. No archive can precede this check.
+        for (copy, expected) in copies.iter().zip(&manifests) {
+            if let Err(error) = confirm_manifest(copy, expected) {
+                let mut split = SplitBrainReport::new(realm, task_locations);
+                split.resolution = SplitBrainResolution::Refused { reason: error };
+                return (split, None);
+            }
+        }
         let mut split = store_migrate::compute_split_brain_report(&realm, &task_locations);
         if !split.comparison_is_conclusive() {
             // An unreadable side may hold the only copy of content the
@@ -393,28 +449,60 @@ async fn resolve_split_brain(
     }
 }
 
-/// R, the admission fence of the realm copy at `dir` (`<state root>/<realm>`),
-/// taken EXCLUSIVE without waiting: the reason it could not be taken, a
-/// held fence included, otherwise.
+fn archive_manifest(
+    copy: &RealmDirEntry,
+    require_sqlite: bool,
+) -> Result<meerkat_store::RealmManifest, String> {
+    let pin = copy
+        .checked_manifest()
+        .map_err(|error| format!("invalid realm copy {}: {error}", copy.dir.display()))?;
+    #[cfg(feature = "session-store")]
+    if let meerkat_store::RealmManifestPin::Builtin(manifest) = pin {
+        use meerkat_store::RealmBackend;
+        match manifest.backend {
+            RealmBackend::Sqlite => return Ok(manifest),
+            RealmBackend::Jsonl if !require_sqlite && cfg!(feature = "jsonl-store") => {
+                return Ok(manifest);
+            }
+            _ => {}
+        }
+    }
+    #[cfg(not(feature = "session-store"))]
+    let _ = (pin, require_sqlite);
+    Err(format!(
+        "{} is not a disk realm supported by this migration",
+        copy.dir.display()
+    ))
+}
+
+fn confirm_manifest(
+    copy: &RealmDirEntry,
+    expected: &meerkat_store::RealmManifest,
+) -> Result<(), String> {
+    let current = copy
+        .checked_manifest()
+        .map_err(|error| format!("cannot recheck {}: {error}", copy.dir.display()))?;
+    if current.as_builtin() != Some(expected) {
+        return Err(format!(
+            "realm manifest changed while fencing {}",
+            copy.dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Take R for the identity the store verified, never for a name parsed
+/// from the directory in which discovery found the copy.
 fn copy_admission_fence(
-    dir: &Path,
+    copy: &RealmDirEntry,
+    realm: &meerkat_core::RealmId,
 ) -> Result<std::sync::Arc<meerkat_core::AdmissionGuard>, String> {
-    let not_a_realm = || {
-        format!(
-            "{} is not a realm directory under a state root",
-            dir.display()
-        )
-    };
-    let state_root = dir.parent().ok_or_else(not_a_realm)?;
-    let realm = dir
-        .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .and_then(|name| meerkat_core::connection::RealmId::parse(name).ok())
-        .ok_or_else(not_a_realm)?;
-    let fence = meerkat_core::AdmissionFence::realm(state_root, &realm)
+    let dir = &copy.dir;
+    let state_root = &copy.state_root;
+    let fence = meerkat_core::AdmissionFence::realm(state_root, realm)
         .map_err(|refusal| format!("admission fence of {}: {refusal}", dir.display()))?;
     if fence.directory() != dir {
-        return Err(not_a_realm());
+        return Err(format!("admission fence does not cover {}", dir.display()));
     }
     meerkat_core::AdmissionGuard::try_acquire(vec![fence]).map_err(|refusal| {
         format!(
@@ -518,74 +606,60 @@ async fn migrate_realm(
         realm.state_root.display()
     ));
 
-    if !realm.manifest_readable {
-        entry.errors.push(
-            "realm manifest unreadable; refusing to migrate (repair or remove the manifest \
-             first)"
-                .to_string(),
-        );
+    let pin = match realm.checked_manifest() {
+        Ok(pin) => pin,
+        Err(error) => {
+            entry
+                .errors
+                .push(format!("cannot verify realm manifest: {error}"));
+            return entry;
+        }
+    };
+    let meerkat_store::RealmManifestPin::Builtin(manifest) = pin else {
+        if bridge_pre_0_8_10 {
+            entry
+                .errors
+                .push("--bridge-pre-0-8-10 requires a built-in SQLite realm".to_string());
+            return entry;
+        }
+        entry
+            .notes
+            .push("external storage provider: report-only".to_string());
         return entry;
-    }
-    let backend = realm.backend.clone().unwrap_or_default();
-    if bridge_pre_0_8_10 && backend != "sqlite" {
-        let selected = if backend.is_empty() {
-            "<missing>"
-        } else {
-            backend.as_str()
-        };
-        entry.errors.push(format!(
-            "--bridge-pre-0-8-10 is supported only for realms whose manifest selects backend \
-             'sqlite'; realm '{}' selects backend '{selected}'",
-            realm.realm_id
-        ));
-        return entry;
-    }
-    match backend.as_str() {
-        "memory" => {
+    };
+    #[cfg(feature = "session-store")]
+    {
+        if bridge_pre_0_8_10 && manifest.backend != meerkat_store::RealmBackend::Sqlite {
+            entry.errors.push(format!(
+                "--bridge-pre-0-8-10 is supported only for realms whose manifest selects backend \
+                 'sqlite'; realm '{}' selects backend '{}'",
+                realm.realm_id,
+                manifest.backend.as_str()
+            ));
+            return entry;
+        }
+        if manifest.backend == meerkat_store::RealmBackend::Memory {
             entry
                 .notes
                 .push("memory backend: no durable storage; nothing to migrate".to_string());
             return entry;
         }
-        "sqlite" | "jsonl" => {}
-        other => {
-            entry.notes.push(format!(
-                "backend '{other}' is not disk-migratable by this build; report-only"
-            ));
-            let baseline = store_migrate::read_realm_ledger_baseline(&realm.dir);
-            fold_ledger_baseline(&baseline, &mut entry, |_| LedgerBaselineAction::ReportOnly);
-            return entry;
-        }
-    }
-
-    // Path-alias guard: the realm's directory must be the one its id
-    // sanitizes to, or the normal constructors would open a different path.
-    let expected_dir = meerkat_store::realm_paths_in(&realm.state_root, &realm.realm_id).root;
-    if canonical(&expected_dir) != canonical(&realm.dir) {
-        entry.errors.push(format!(
-            "realm id '{}' sanitizes to directory {}, but this realm lies at {}; refusing to \
-             open (path-aliased manifest)",
-            realm.realm_id,
-            expected_dir.display(),
-            realm.dir.display()
-        ));
-        return entry;
     }
 
     if !apply {
-        dry_run_realm(realm, &backend, &mut entry).await;
+        dry_run_realm(realm, &mut entry).await;
         mob_report_only_entries(&realm.dir, &mut entry);
         return entry;
     }
 
-    apply_realm(realm, &backend, bridge_pre_0_8_10, fence_wait, &mut entry).await;
+    apply_realm(realm, &manifest, bridge_pre_0_8_10, fence_wait, &mut entry).await;
     mob_report_only_entries(&realm.dir, &mut entry);
     entry
 }
 
 /// Case 1 dry-run: read-only ledger baseline. The database bytes are
 /// untouched.
-async fn dry_run_realm(realm: &RealmDirEntry, _backend: &str, entry: &mut RealmMigrateReport) {
+async fn dry_run_realm(realm: &RealmDirEntry, entry: &mut RealmMigrateReport) {
     let dir = realm.dir.clone();
     match tokio::task::spawn_blocking(move || store_migrate::read_realm_ledger_baseline(&dir)).await
     {
@@ -608,7 +682,7 @@ async fn dry_run_realm(realm: &RealmDirEntry, _backend: &str, entry: &mut RealmM
 #[cfg(feature = "session-store")]
 async fn apply_realm(
     realm: &RealmDirEntry,
-    backend: &str,
+    manifest: &meerkat_store::RealmManifest,
     bridge_pre_0_8_10: bool,
     fence_wait: Duration,
     entry: &mut RealmMigrateReport,
@@ -637,6 +711,10 @@ async fn apply_realm(
         }
     };
 
+    if let Err(error) = confirm_manifest(realm, manifest) {
+        entry.errors.push(error);
+        return;
+    }
     let before_dir = realm.dir.clone();
     let before = match tokio::task::spawn_blocking(move || {
         store_migrate::read_realm_ledger_baseline(&before_dir)
@@ -852,7 +930,7 @@ async fn apply_realm(
         .dir
         .join("sessions_jsonl")
         .join("session_index.sqlite3");
-    if backend == "jsonl"
+    if manifest.backend == meerkat_store::RealmBackend::Jsonl
         && index_db.is_file()
         && let Err(error) = tokio::task::spawn_blocking(move || {
             meerkat_store::index::SqliteSessionIndex::open(index_db)
@@ -916,7 +994,7 @@ async fn apply_realm(
 #[cfg(not(feature = "session-store"))]
 async fn apply_realm(
     _realm: &RealmDirEntry,
-    _backend: &str,
+    _manifest: &meerkat_store::RealmManifest,
     _bridge_pre_0_8_10: bool,
     _fence_wait: Duration,
     entry: &mut RealmMigrateReport,
@@ -948,18 +1026,31 @@ pub(crate) struct PruneOptions {
 pub(crate) async fn run_storage_prune(options: PruneOptions) -> PruneReport {
     let roots = options.roots.clone();
     let realm_filter = options.realm_filter.clone();
-    let mut artifacts = tokio::task::spawn_blocking(move || {
-        store_migrate::enumerate_maintenance_artifacts_filtered(&roots, realm_filter.as_deref())
-    })
-    .await
-    .unwrap_or_default();
-
     let mode = if options.apply {
         MigrateMode::Apply
     } else {
         MigrateMode::DryRun
     };
     let mut report = PruneReport::new(mode, options.roots, options.older_than_days);
+    let mut artifacts = match tokio::task::spawn_blocking(move || {
+        store_migrate::enumerate_maintenance_artifacts_filtered(&roots, realm_filter.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(artifacts)) => artifacts,
+        Ok(Err(error)) => {
+            report
+                .errors
+                .push(format!("cannot enumerate maintenance artifacts: {error}"));
+            return report;
+        }
+        Err(error) => {
+            report
+                .errors
+                .push(format!("maintenance enumeration did not complete: {error}"));
+            return report;
+        }
+    };
 
     for artifact in &mut artifacts {
         if artifact.age_days < options.older_than_days {

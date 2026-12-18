@@ -1553,7 +1553,9 @@ fn nightly_exclusivity_runs_real_controls_with_its_own_budget() {
         ),
         ("workgraph", 100, 1, 889.06 + 300.0 + 90.0),
         ("session_document", 80, 1, 709.41 + 145.0 + 10.0 + 15.0),
-        ("remaining", 135, 25, 2012.59 + 10.0 + 15.0),
+        // File upload adds the 26th machine. Reserve ten local seconds
+        // for its exclusivity check (one second in the measured TLC run).
+        ("remaining", 135, 26, 2012.59 + 10.0 + 15.0 + 10.0),
     ];
     assert_eq!(groups.len(), expected.len());
     for (row, (name, minutes, machines, local_seconds)) in groups.iter().zip(expected) {

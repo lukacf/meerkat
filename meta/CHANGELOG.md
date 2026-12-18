@@ -50,10 +50,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   allows shutdown to report completed cleanup.
 - **Rust approval stores.** Implement atomic
   `PersistentMetadataStore::compare_exchange_realm_document` for durable
-  approvals. Obtain `GatingStateSnapshot` from `gating_state_snapshot`
-  and persist the complete value. Handle `GatingDecideError::EscalationLimit`
-  and the new `StateNotStored` cases on decisions and withdrawals. Check
-  the pending ID and audit before retrying an unconfirmed write.
+  approvals. The private `GatingStateSnapshot.protocol` field rules out
+  struct literals. Obtain the full value from `gating_state_snapshot`
+  and persist it intact. Handle `GatingDecideError::EscalationLimit`,
+  `GatingDecideError::StateNotStored` and `GatingWithdrawError::StateNotStored`.
+  Check the pending ID and audit before retrying an unconfirmed write.
 - **Rust Console and announcement stores.** Custom `ConsoleLogStore`
   implementations must support conditional send transitions to accept
   sends. Implement `commit_send_change` for atomic transcript updates
@@ -62,13 +63,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   `Checked`, `ObserveAdmission`, `ReportRefusal` and `TakeHold`.
   In `AnnouncementStore`, initialize
   `Batch.revision` to zero, replace `transition_batch` with `advance_batch`
-  and use `Batch::version()` for conditional updates. Replace
+  and use `Batch::version()` for conditional updates. Pass the expected
+  `BatchVersion` immediately after the batch ID in
+  `AnnouncementStore::record_late_read`. Replace
   `BatchEvent::settlement` with the full decision from `BatchState::decide`.
   Submit only when the committed result specifies `AfterCommit::Submit`.
+  The numeric discriminants of `BatchEvent` and `BatchEventTag` changed
+  for `NativeCommitted`, `NativeApplied`, `NativeRefused`, `NativeStranded`,
+  `Cancel`, `Block`, `Expire`, `ExpireNotCommitted`, `SubmitRefused`,
+  `ExpireUnverified` and `ExpireUnconfirmed`. Use the named tags from
+  `BatchEvent::tag()` and store their snake_case strings.
   See the [Rust store migration guide](docs/sdks/rust.mdx#announcement-stores).
 - **Rust image sends.** Update exhaustive matches for
   `ImageCapabilityUnavailable` on `BridgeError`, `BridgeAdmissionError`,
   `IdentityRuntimeError` and `MobRuntimeError`.
+
+### Deprecated
+
+- `SourceIngestionState::apply` and `ReplaySubscriptionState::apply` now
+  provide previews only. For ingestion, check the replay or backfill result
+  from the event store. For subscriptions, use the snapshot, gap and live
+  events from the subscription.
 
 ### Fixed
 
@@ -86,7 +101,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   hooks can run again after interruption, so make them safe to repeat.
 - Memory tracks incoming peer evidence in the receiving session. Quoted
   text cannot change a trust verdict. Peers without a trust declaration
-  may cause more writes to enter quarantine. Image sends check the active
+  may cause more writes to enter quarantine. A first image wakes a dormant
+  recipient without starting a turn so the gateway can check the active
   session model. If that check is unavailable, the gateway returns
   `image_capability_unavailable` before submission and allows a retry.
 - Approval pages apply mob and audience restrictions before pagination.

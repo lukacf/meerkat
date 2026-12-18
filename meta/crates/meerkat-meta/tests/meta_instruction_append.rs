@@ -5500,6 +5500,34 @@ mod host_store_start_reads {
         reload_after_lost_reply(Gateway::Console, false).await;
     }
 
+    // A higher fence lets a read recover the session. If another call
+    // holds the store gate or is recovering that scope, a committed read
+    // returns the scope's refusal immediately. Wait for the same durable
+    // observation the reload makes before discarding the registration.
+    async fn wait_for_readable_authority(rig: &Rig, session: &SessionId) {
+        use meerkat_core::service::SessionError;
+        use meerkat_runtime::RuntimeStoreError;
+
+        let service = rig.runtime.mob_runtime().session_service().unwrap();
+        tokio::time::timeout(TURN_BOUND, async {
+            loop {
+                match service.observe_session_resume_authority(session).await {
+                    Ok(_) => break,
+                    Err(SessionError::Store(source))
+                        if source
+                            .downcast_ref::<RuntimeStoreError>()
+                            .is_some_and(RuntimeStoreError::is_poisoned_scope_refusal) =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    Err(error) => panic!("cannot read resume authority for {session}: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("the session scope recovers under the higher fence");
+    }
+
     // The host may have applied the member's admission before the reply
     // was lost. Keep the gateway and member alive in either case. A new
     // process would hide a stale binding.
@@ -5592,6 +5620,7 @@ mod host_store_start_reads {
         .await
         .expect("the same gateway acquires a higher fence");
 
+        wait_for_readable_authority(&rig, &session).await;
         let reloaded = gateway.reload(&rig).await;
         assert_eq!(reloaded["result"]["reloaded"], true, "{reloaded:#?}");
         assert_eq!(reloaded["result"]["disposition"], "discarded");

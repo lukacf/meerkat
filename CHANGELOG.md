@@ -62,6 +62,10 @@ them.
 
 ### Breaking
 
+- `meerkat_rpc::callback_dispatcher::CallbackRoute` no longer implements
+  `UnwindSafe` or `RefUnwindSafe`. Clones share the connection’s outbound budget.
+  If you use `catch_unwind`, keep the route and references to it outside
+  the closure. Pass the result back to the code that owns the route.
 - Behaviour-only change in `meerkat-rpc`. A busy connection can now report
   `RpcOutboundAdmissionError::Backpressured` while other connections still
   have capacity. Embedded hosts that send callbacks should construct the

@@ -5768,8 +5768,8 @@ comms = true
         }
         assert_eq!(
             held.second_reads(),
-            7,
-            "each of the seven writes asked the targets once after it"
+            8,
+            "each of the eight writes asked the targets once after it"
         );
 
         // An update asks no read after its write: a second item, renamed
@@ -5801,7 +5801,7 @@ comms = true
         assert!(renamed.get("targets_not_read").is_none(), "{renamed}");
         assert_eq!(
             held.second_reads(),
-            7,
+            8,
             "an update reads no targets after its write"
         );
         runtime.handle().stop().await.expect("stop");

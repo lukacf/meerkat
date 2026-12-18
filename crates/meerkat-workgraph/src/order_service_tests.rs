@@ -3741,8 +3741,9 @@ async fn a_lapse_is_recorded_only_against_the_item_as_it_was_read() {
     );
     assert_eq!(rig.written().await, written);
     assert_eq!(rig.stored(&accepted.order_id).await, order);
-    // The holder, holding the item again, closes its order.
-    committed(
+    // A fresh attempt pins the new revision and records the lapse.
+    // Even the same holder cannot close its new claim via the old order.
+    let refused = refusal(
         rig.reviewer()
             .order_input(
                 input(
@@ -3751,9 +3752,18 @@ async fn a_lapse_is_recorded_only_against_the_item_as_it_was_read() {
                 ),
                 key("k-3"),
             )
-            .await
-            .unwrap(),
+            .await,
     );
+    assert_eq!(
+        refused,
+        WorkOrderRefusal::OrderStateMismatch {
+            order_id: accepted.order_id.clone(),
+            state: WorkOrderState::Lapsed,
+            version: accepted.order_version + 1,
+            holder: None,
+        }
+    );
+    assert_eq!(rig.item(&reclaimed.id).await, reclaimed);
 }
 
 #[tokio::test]

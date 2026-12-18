@@ -1069,7 +1069,9 @@ fn stdio_arms(source: &str) -> Vec<StdioArm> {
         } else if raw.starts_with("        ")
             && !raw.starts_with("         ")
             && !raw.trim_start().starts_with("//")
-            && !matches!(raw.trim(), "" | "{" | "}" | "},")
+            // A multiline call can end at the arm's indent. Its closing
+            // delimiter belongs to the preceding arm, not the next head.
+            && !matches!(raw.trim(), "" | "{" | "}" | "}," | "),")
         {
             head_open = !text.contains("=>");
             arms.push(StdioArm {
@@ -1127,6 +1129,11 @@ async fn handle_unified_rpc_json_inner(
         "meta/f" => {
             let identity_ctx = request_identity!();
         }
+        "meta/g" => reply(
+            request_mob!(),
+        ),
+        // A comment between the call and the next named arm.
+        crate::approval_operations::ALERTS => plain(),
         _ => fall_through(),
     };
 }
@@ -1135,7 +1142,7 @@ async fn handle_unified_rpc_json_inner(
     let keyed: Vec<bool> = arms.iter().map(|arm| arm.reads_the_stored_mob).collect();
     assert_eq!(
         keyed,
-        [false, true, false, false, false, false, false],
+        [false, true, false, false, false, false, false, false, false],
         "the arms that read the stored mob, where it is code"
     );
     let read: Vec<(usize, String, bool)> = arms
@@ -1153,7 +1160,9 @@ async fn handle_unified_rpc_json_inner(
             true,
         ),
         (23, "\"meta/f\"", true),
-        (26, "_", false),
+        (26, "\"meta/g\"", true),
+        (30, "crate::approval_operations::ALERTS", false),
+        (31, "_", false),
     ]
     .map(|(line, head, resolves)| (line, head.to_string(), resolves));
     assert_eq!(read, expected);
@@ -1174,7 +1183,56 @@ fn listed_in_source(source: &str, name: &str) -> Option<Vec<String>> {
     )
 }
 
-/// Every arm of the stdio dispatch resolves the request's mob, or its
+/// The file preflight refuses malformed sends before any mob is loaded.
+/// Pin the whole response so a handler cannot do work under this guard.
+/// Every pattern must still have a later, independently checked send arm.
+fn file_refusal_index(source: &str, arms: &[StdioArm]) -> usize {
+    let guard = " if crate::http_console::misplaced_files(&request.params)";
+    let mut matches = arms
+        .iter()
+        .enumerate()
+        .filter_map(|(i, arm)| arm.head.strip_suffix(guard).map(|patterns| (i, patterns)));
+    let (index, patterns) = matches.next().expect("the file refusal precedes the sends");
+    assert!(matches.next().is_none(), "one file refusal");
+    let later = &arms[index + 1..];
+    assert_eq!(
+        patterns,
+        r#""meta/send_message" | "meta/send" | "meta/interact" | "meta/dispatch" | "meta/cross_mob/send""#
+    );
+    for method in patterns.split(" | ") {
+        assert!(
+            later.iter().any(|arm| arm.head == method && arm.resolves),
+            "{method} needs a serving arm that resolves its mob"
+        );
+    }
+    let first = arms[index].line;
+    let written = source
+        .lines()
+        .skip(first - 1)
+        .take(later[0].line - first)
+        .collect::<String>();
+    let (_, body) = written.split_once("=>").expect("the refusal's body");
+    let refusal = stringify!({
+        JsonRpcResponse {
+            jsonrpc: JSONRPC_VERSION.to_string(),
+            id: response_id,
+            result: None,
+            error: Some(JsonRpcError {
+                code: -32602,
+                message: crate::http_console::FILES_REQUIRE_AUTHENTICATED_SEND.into(),
+                data: Some(serde_json::json!({"code": "unsupported"})),
+            }),
+        }
+    });
+    assert_eq!(
+        body.split_whitespace().collect::<String>(),
+        refusal.split_whitespace().collect::<String>(),
+        "the file refusal may only return invalid params"
+    );
+    index
+}
+
+/// Every serving arm of the stdio dispatch resolves the request's mob, or its
 /// method is on exactly one list: the methods that serve the launch mob
 /// only, which the dispatch refuses for another mob, the host's methods,
 /// or the methods keyed by the served mob's id, whose arms read the id the
@@ -1188,7 +1246,9 @@ fn listed_in_source(source: &str, name: &str) -> Option<Vec<String>> {
 /// fails it.
 #[test]
 fn every_arm_of_the_stdio_dispatch_resolves_its_mob_or_is_on_one_list() {
-    let arms = stdio_arms(include_str!("../rpc.rs"));
+    let source = include_str!("../rpc.rs");
+    let arms = stdio_arms(source);
+    let refusal = file_refusal_index(source, &arms);
     assert!(
         arms.len() > 100,
         "the dispatch read here has {} arms",
@@ -1219,8 +1279,12 @@ fn every_arm_of_the_stdio_dispatch_resolves_its_mob_or_is_on_one_list() {
     }
     let mut headed = std::collections::BTreeSet::new();
     let mut families = std::collections::BTreeSet::new();
-    for arm in &arms {
+    for (index, arm) in arms.iter().enumerate() {
         let head = arm.head.as_str();
+        if index == refusal {
+            // Checked above. This arm cannot count as a serving arm.
+            continue;
+        }
         if NOT_A_GATEWAY_METHOD.contains(&head) {
             if arm.resolves {
                 found.push(format!("rpc.rs:{}: `{head}` resolves a mob", arm.line));
@@ -1706,6 +1770,7 @@ enum RouteMob {
 }
 
 const CONSOLE: &str = "http_console.rs";
+const FILES: &str = "http_console/files.rs";
 const APPS: &str = "http_console/mcp_apps.rs";
 const MCP_DOOR_FILE: &str = "http_console/mcp_door.rs";
 
@@ -1728,7 +1793,7 @@ const READS_PER_MOB: PerMobReads = Some(true);
 /// and the blob route is the host's.
 const NOT_ONE_MOBS_ROUTE: PerMobReads = None;
 
-/// Every route of the console's router: its path, the handler the router
+/// Each directly mounted Console route: its path, the handler the router
 /// mounts, how it comes to its request's mob, and whether its reads are per
 /// mob.
 const CONSOLE_ROUTES: &[(&str, &str, RouteMob, PerMobReads)] = &[
@@ -1859,13 +1924,21 @@ const CONSOLE_ROUTES: &[(&str, &str, RouteMob, PerMobReads)] = &[
     ),
 ];
 
-/// The routes the console's router mounts, read from its source: each path
-/// with the handler mounted on it.
-fn mounted_console_routes() -> Vec<(String, String)> {
-    let source = source_of(CONSOLE);
+/// The only merged router. Both handlers serve the launch mob, authenticate
+/// the caller and refuse any query, including a mob selector.
+const FILE_ROUTES: &[(&str, &str)] = &[
+    ("/console/files/v1/{operation}", "control"),
+    (
+        "/console/files/v1/chunks/{upload_id}/{attempt}/{offset}",
+        "chunk",
+    ),
+];
+
+/// Each path with the handler mounted on it in one router builder.
+fn mounted_console_routes(file: &str, builder: &str) -> Vec<(String, String)> {
+    let source = source_of(file);
     let text = production_text(&source);
-    let body = function_body(&text, "console_json_router_with_state")
-        .expect("the console's router is built by console_json_router_with_state");
+    let body = function_body(&text, builder).expect("the Console router builder");
     // The same range of the source as it is written: the paths are string
     // literals, which the production text blanks.
     let written: String = source[body]
@@ -1877,6 +1950,9 @@ fn mounted_console_routes() -> Vec<(String, String)> {
         .skip(1)
         .map(|route| {
             let (path, rest) = route.split_once("\",").expect("a route's path");
+            if file == FILES {
+                assert!(rest.starts_with("post("), "{path} must be a POST");
+            }
             let handler = rest
                 .strip_prefix("get(")
                 .or_else(|| rest.strip_prefix("post("))
@@ -1928,19 +2004,15 @@ fn router_mounts(text: &str) -> usize {
 /// mob it serves in the same change.
 const FILES_THAT_MOUNT_ROUTES: &[(&str, usize)] = &[
     ("http_console.rs", 23),
+    (FILES, FILE_ROUTES.len()),
     ("http_flow_editor.rs", 9),
     ("http_sse.rs", 4),
     ("rpc_gateway.rs", 1),
     ("unified_runtime/http.rs", 1),
 ];
 
-/// No route reaches the console beside its route table. The console's
-/// router mounts routes only: it merges no other router, nests none, and
-/// mounts no service and no fallback, so every path it serves is a route
-/// `every_console_route_takes_its_mob_before_it_reads_one` reads. In the
-/// console's files every other mount is the frontend's, whose router holds
-/// no state. And the production files of the crate that mount anything on
-/// a router are the listed ones, each with its count.
+/// Every Console mount belongs to its route table, the Files router or
+/// the stateless frontend. Only the checked Files router may be merged.
 #[test]
 fn no_route_is_mounted_beside_the_console_route_table() {
     let mut found = Vec::new();
@@ -1949,14 +2021,19 @@ fn no_route_is_mounted_beside_the_console_route_table() {
         .expect("the console's router is built by console_json_router_with_state")];
     let frontend = &text[function_body(&text, "console_frontend_router")
         .expect("the console's frontend is mounted by console_frontend_router")];
+    let files = console_route_text(FILES);
+    let file_router = &files[function_body(&files, "routes").expect("the Files router")];
+    let compact = router.split_whitespace().collect::<String>();
+    assert_eq!(compact.matches(".merge(files::routes())").count(), 1);
+    assert_eq!(method_calls_of(router, "route"), CONSOLE_ROUTES.len());
+    assert_eq!(method_calls_of(file_router, "route"), FILE_ROUTES.len());
     for mount in ROUTER_MOUNTS.iter().skip(1).chain(&["merge"]) {
-        let times = method_calls_of(router, mount);
-        if times > 0 {
-            found.push(format!(
-                "the console's router calls {mount} x{times}: what it mounts is no route of \
-                 the table"
-            ));
-        }
+        assert_eq!(
+            method_calls_of(router, mount),
+            usize::from(*mount == "merge"),
+            "Console {mount}"
+        );
+        assert_eq!(method_calls_of(file_router, mount), 0, "Files {mount}");
     }
     if frontend.contains("state") {
         found.push("the console's frontend router names a state".to_string());
@@ -1986,7 +2063,36 @@ fn no_route_is_mounted_beside_the_console_route_table() {
     assert!(found.is_empty(), "{}", found.join("\n"));
 }
 
-/// Every route of the console's router takes the mob its request is served
+/// Both file handlers must pass the unmodified request to the same caller
+/// check before they use any state. The file upload tests also send real
+/// requests naming a different mob.
+#[test]
+fn the_files_router_serves_only_the_launch_mob() {
+    let mounted = mounted_console_routes(FILES, "routes");
+    let listed: Vec<_> = FILE_ROUTES
+        .iter()
+        .map(|(path, handler)| (path.to_string(), handler.to_string()))
+        .collect();
+    assert_eq!(mounted, listed);
+    let text = console_route_text(FILES);
+    for (path, handler) in FILE_ROUTES {
+        let body = &text[function_body(&text, handler).expect("a file handler")];
+        let code = body.split_whitespace().collect::<String>();
+        assert!(
+            code.starts_with("{letcaller=Caller::resolve(&state,&request,)?;"),
+            "{path} must first check its caller"
+        );
+    }
+    let resolve = &text[function_body(&text, "resolve").expect("Caller::resolve")];
+    let code = resolve.split_whitespace().collect::<String>();
+    assert!(
+        code.contains(
+            "request.uri().query().is_some(){returnErr(FileError::InvalidRequest.into());}"
+        )
+    );
+}
+
+/// Each directly mounted route takes the mob its request is served
 /// for before it reads a value of a mob.
 ///
 /// A route that serves one mob hands its state to `console_route_state`,
@@ -1998,7 +2104,7 @@ fn no_route_is_mounted_beside_the_console_route_table() {
 #[test]
 fn every_console_route_takes_its_mob_before_it_reads_one() {
     let mut found = Vec::new();
-    let mounted = mounted_console_routes();
+    let mounted = mounted_console_routes(CONSOLE, "console_json_router_with_state");
     let listed: Vec<(String, String)> = CONSOLE_ROUTES
         .iter()
         .map(|(path, handler, _, _)| (path.to_string(), handler.to_string()))

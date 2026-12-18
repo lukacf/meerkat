@@ -4,7 +4,7 @@ description: "Trusted route resolution and MCP-backed delivery with optional bou
 icon: "paper-plane"
 ---
 
-*Mirrored from Meerkat Meta main at [a54a68bfc9d9](https://github.com/lukacf/meerkat/commit/a54a68bfc9d926d7b9c38f4c253898fbdd9d28f1) on 2026-12-17; Meta version 0.9.26 at that commit.*
+*Mirrored from Meerkat Meta main at [416dead4c3ed](https://github.com/lukacf/meerkat/commit/416dead4c3edd6607ecf15b225f58791d8a5034c) on 2026-12-18; Meta version 0.9.27 at that commit.*
 
 Meta separates route selection from message dispatch. The runtime owns trusted routing resolutions, rate limiting, bounded delivery history, and optional idempotency. The `router` and `delivery` modules provide the external MCP boundaries.
 
@@ -21,7 +21,7 @@ Meta separates route selection from message dispatch. The runtime owns trusted r
     With the delivery module loaded and a valid key, the runtime first checks for a retained idempotent replay. A matching payload and canonical resolution return the existing record without dispatch. Otherwise, a new send requires the supplied resolution to equal the retained issued resolution for its `route_id`; unknown or modified resolutions are rejected before dispatch.
   </Step>
   <Step title="Dispatch and record">
-    For a new send, the runtime applies the resolved rate limit, invokes the delivery module's `delivery.send` MCP tool once, and appends a `DeliveryRecord` to bounded history after a successful boundary call.
+    For a new send, the runtime applies the resolved rate limit, invokes the delivery module's `delivery.send` MCP tool once, and records the adapter's answer or an unconfirmed outcome.
   </Step>
 </Steps>
 
@@ -57,11 +57,9 @@ pub struct RoutingResolution {
 The request defaults are `channel = "notification"`, `retry_max = 1`, `backoff_ms = 250`, and `rate_limit_per_minute = 2`. Before module and runtime-route overrides, the runtime infers `email` for recipients containing `@`, `sms` for recipients starting with `+`, and `webhook` otherwise.
 
 <Warning>
-`retry_max` and `backoff_ms` currently shape synthetic attempt records; they
-do not cause Meta to retry the MCP call or wait between attempts. A
-non-replayed send that reaches dispatch invokes `delivery.send` once.
-Implement any required real retry/backoff in the application delivery module
-or host policy. See [Delivery records and adapters](#delivery-records-and-adapters).
+The gateway makes one `delivery.send` call. The adapter receives `retry_max`
+and `backoff_ms` in the resolution and owns any retries it performs. Check
+the adapter's policy before relying on those limits.
 </Warning>
 
 These sink strings are routing defaults, not a promise that Meta ships an SMTP, SMS, or webhook adapter. The router module can override the sink and return a `target_module`; a matching runtime route can override both again. The current `meta/delivery/send` contract dispatches only a trusted resolution whose `target_module` is exactly `delivery`. Any other target is rejected before the delivery MCP boundary call, so alternate target values are representable for routing inspection but are not dispatchable. The `delivery` module owns actual dispatch.
@@ -113,23 +111,21 @@ DeliverySendRequest {
 
 When a non-empty key is present, the runtime scopes it as `{route_id}:{idempotency_key}`. A repeat with the same payload and canonical resolution returns the existing `DeliveryRecord` without another boundary call. Reusing the scoped key with a different payload is rejected.
 
-Issued resolutions have a separate cache of at most 512 entries. A new
-dispatch on an evicted route must resolve again. A matching keyed replay can
-outlive route-cache eviction because its idempotency entry retains the
-canonical resolution, but only while the corresponding delivery/idempotency
-record remains retained and the delivery module remains loaded. Modified
-resolutions are rejected on both replay and new-dispatch paths.
+The process retains up to 512 issued resolutions. A new send on an evicted
+route must resolve again. A replay can still use the exact resolution
+retained with its key.
 
-This protection is conditional and bounded:
+Each mob has two independent limits. History shows the 200 most recent
+records. The replay index retains the 200 most recent **keyed** outcomes,
+including `unconfirmed`. Unkeyed traffic can roll history over without
+releasing a key. An identical concurrent send on the asynchronous runtime
+joins the existing dispatch. A synchronous caller cannot wait under the
+owner lock and receives a busy refusal instead.
 
-- No key means no idempotency lookup.
-- The index is local to the runtime instance.
-- Delivery history retains at most 200 records.
-- Evicting a record also removes its idempotency entries, so a later retry can
-  dispatch again if its issued route is still retained; otherwise it must
-  resolve again.
-
-Idempotency therefore protects a keyed retry only while the corresponding record remains in the current runtime's bounded history.
+After key eviction, retirement of a mob or process restart there is no
+replay guarantee. Reconcile an uncertain outcome with the adapter before
+sending again. An adapter that needs to deduplicate across restarts must
+retain a stable application key itself.
 
 ## Rate limiting
 
@@ -140,19 +136,56 @@ Each resolution carries `rate_limit_per_minute`. The implementation uses fixed 6
 - `sink`
 - the window start timestamp
 
-The runtime retains counters for the current and previous window. It charges the counter only after the MCP boundary call succeeds. A request at the limit is rejected with `DeliverySendError::RateLimited`.
+The runtime keeps counters for the current and previous windows. It
+reserves a slot before invoking the adapter and releases it on failure
+before module entry. A lost answer still counts. A request at the limit
+is rejected with `DeliverySendError::RateLimited`. At most 32 module
+dispatches can be in flight per runtime. A new send while all slots are
+occupied receives a busy refusal.
 
 ## Delivery records and adapters
 
 `DeliveryRecord` contains the delivery and route IDs, recipient, sink, target module, original payload, status, attempt records, first and final attempt timestamps, optional idempotency key, and optional `sink_adapter`.
 
-After the single MCP boundary call succeeds, Meta synthesizes
-`retry_max + 1` attempt rows: nonfinal rows are labeled `transient_failure`,
-and the final row carries the record's status. `final_attempt_ms` is computed
-from `first_attempt_ms + backoff_ms * retry_max` (with saturating arithmetic),
-not measured after repeated sends. These rows are not evidence of actual
-retry attempts, observed transient failures, or elapsed backoff. A boundary
-error returns immediately instead of entering a retry loop.
+The gateway sets `"receipt_contract": "adapter_receipt_v1"` on each new
+record, keyed replay and history entry. The adapter does not supply this
+field. A gateway such as 0.9.26 could return `sent` even for a refusal or
+a missing response, including when retries were disabled.
+
+The current Python and TypeScript SDKs and Console check each record.
+A missing or unknown contract, or an attempt inconsistent with the
+contract, gives `unconfirmed` with no trusted attempts or adapter name.
+Keep the delivery ID for reconciliation. Upgrade the gateway and clients
+together before relying on acceptance. Never retry solely because a
+receipt could not be verified.
+
+A `delivery.send` tool returns one JSON object in `structuredContent` or
+one JSON text block. An equivalent text copy of structured content is
+fine. Conflicting results, additional blocks, arrays and fragments leave
+the delivery unconfirmed. The only fields are `status` and an optional
+`adapter` name.
+
+```json
+{"status":"sent","adapter":"webhook"}
+```
+
+| Status | Evidence | What the caller can do |
+| --- | --- | --- |
+| `sent` | The adapter accepted the dispatch. | Check the destination separately if human receipt matters. |
+| `failed` | The adapter explicitly refused the dispatch. | Address the refusal before submitting new work. |
+| `unconfirmed` | The adapter reported uncertainty or the call ended without an unambiguous receipt. | Reconcile before retrying. |
+
+The gateway records one observed attempt with zero gateway backoff.
+`first_attempt_ms` and `final_attempt_ms` name that same attempt. An error
+before tool entry returns without an attempt. A timeout after entry, a
+failed close, invalid JSON, `null`, an adapter name alone and unknown
+receipt fields all leave the send unconfirmed.
+
+**Upgrading an adapter or SDK.** Return an explicit status. Earlier adapters
+returning `force_fail` or no status now yield `unconfirmed`. Payload fields
+do not decide the result. In Rust, match `DeliveryStatus`. In Python and
+TypeScript, read `result.status` and `result.attempts` in place of the old
+`delivered` Boolean. History entries now use the same typed result as sends.
 
 The `sink` comes from routing. The optional `sink_adapter` is recorded only when the delivery module returns a non-empty `adapter` string. Meta does not maintain a fixed built-in adapter inventory in this contract.
 
@@ -160,22 +193,58 @@ Delivery dispatch emits a unified module event with:
 
 - `module: "delivery"`
 - `event_type: "send"`
-- payload fields `delivery_id`, `route_id`, `recipient`, `sink`, `status`, and `attempts`
+- payload fields `receipt_contract`, `delivery_id`, `route_id`, `recipient`, `sink`, `status`, and `attempts`
 
 Query bounded history with `meta/delivery/history`. The request supports optional `recipient` and `sink` filters plus a capped `limit`.
 
+## Shutdown
+
+Shutdown closes delivery intake, then waits for admitted dispatches
+within the shared drain deadline. A caller disconnect or a retired mob
+can end a wait before the adapter finishes. The dispatch still owns
+settlement and keeps its share of the state directory claim.
+
+Check `report.module_shutdown.delivery_settlement`. Only `Drained` permits
+`report.cleanup_completed()` to be true. `Outstanding { count }` identifies
+calls that may still send. `UnsettledClose` means a call returned without
+a confirmed transport close. A later successful call cannot clear that
+failure. `Unknown` covers reports missing settlement evidence. A missing
+adapter receipt alone does not imply an unsettled transport.
+In a Rust host, `runtime.outstanding_deliveries().await` reports the live
+count. Keep the executor running to allow outstanding calls to settle.
+Dropping the runtime handle does not cancel the task. The shutdown report
+is a snapshot. Reconcile with the adapter if the process exits before it
+records an answer.
+
+### Authority and verification
+
+Core owns mob and member lifecycle and delivery of native runtime work.
+The MCP library owns its connections. Meta's `AdapterCallsMachine` owns
+the interval from reservation to return of a configured external module
+call. A host withdrawal revokes the old reply address. It cannot release
+a slot, record a receipt for the replacement or attest cleanup. Closing
+intake refuses new dispatches. Only the task holding the reservation
+returns the call outcome to the owner.
+
+The `meta_machines` integration test renders the production declaration
+and checks its fingerprint. With `META_MACHINE_TLC=1`, TLC checks safety,
+exclusive transitions and action coverage with two concurrent call IDs
+and up to nine steps. A negative control permits closure on withdrawal
+and must produce a counterexample. Rust tests exercise the full 32-call
+limit. Separate process tests hold an adapter inside `tools/call` and
+observe the shutdown report and directory lock. The bounded model checks
+the protocol. It makes no promise that an external provider will respond.
+
 ## Clock ordering
 
-Routing and delivery timestamps use a runtime-relative monotonic floor.
-Resolving a route also advances the delivery clock to at least the latest
-merged-event timestamp; subsequent deliveries advance that clock, including
-the synthetic attempt-time calculation above.
-
-`send_delivery` does not independently incorporate timestamps from live
-events appended after route resolution. A send using a retained route can
-therefore receive a timestamp earlier than an event already merged since
-that resolution. Do not infer insertion order across all event sources from
-these timestamps.
+Each route resolution and delivery settlement advances the logical event
+clock past the latest merged event. Resuming from a routing checkpoint
+includes the checkpoint itself, followed by any later delivery in the
+replay window. The gateway stamps the attempt at reservation and publishes
+the send event on completion. Attempt timestamps are Unix milliseconds
+from the runtime's wall-clock start plus monotonic elapsed time. Only
+elapsed time advances rate-limit windows. Concurrent calls can finish
+out of order. Correlate by delivery ID.
 
 ## See also
 

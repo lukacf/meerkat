@@ -4,7 +4,7 @@ description: "Use Meta as a Rust library: bootstrap runtimes, route module calls
 icon: "code"
 ---
 
-*Mirrored from Meerkat Meta main at [a54a68bfc9d9](https://github.com/lukacf/meerkat/commit/a54a68bfc9d926d7b9c38f4c253898fbdd9d28f1) on 2026-12-17; Meta version 0.9.26 at that commit.*
+*Mirrored from Meerkat Meta main at [416dead4c3ed](https://github.com/lukacf/meerkat/commit/416dead4c3edd6607ecf15b225f58791d8a5034c) on 2026-12-18; Meta version 0.9.27 at that commit.*
 
 The Rust crate `meerkat-meta` is the primary interface for Meta. All other interfaces (JSON-RPC, SDKs, console) are built on top of it.
 
@@ -12,7 +12,7 @@ The Rust crate `meerkat-meta` is the primary interface for Meta. All other inter
 
 ```toml Cargo.toml
 [dependencies]
-meerkat-meta = "0.9.26"
+meerkat-meta = "0.9.27"
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"
 ```
@@ -224,11 +224,29 @@ kept for an observer that registers later. A gate whose deadline passed while
 the runtime was down ends when its restored state is first read, which can be
 before the host has registered anything. A host whose observer is registered
 after a restore therefore reads what ended before it from the gating audit
-(`gating_audit_entries`, `gating_audit_after`), as the stock gateway's start
-does for the memory steward's promotions. In Meta 0.9.22, on a
+(`gating_audit_entries`, `gating_audit_after`). That history is bounded.
+The bundled steward can also recover its outstanding promotion proofs
+from the approval ledger, independently of the audit cursor. On a
 runtime that keeps its gating state across restarts an observer is told of an
 end once the state that records it is written, in the order the ends were
 decided, and not inside the call that ended the gate.
+
+Read a stored approval snapshot with
+`PersistentMetadataStore::realm_document("gating/state")`. In SQLite the
+logical document spans multiple private rows. The store reads them at
+one committed version and returns the same JSON as a document backend.
+For a database backup, use a consistent SQLite backup of the entire file.
+Copying one physical metadata row leaves out the approvals and audit.
+
+A durable custom metadata store must provide an atomic
+`PersistentMetadataStore::compare_exchange_realm_document` for approvals.
+The default refuses replacement. Let the runtime produce
+`GatingStateSnapshot` through `gating_state_snapshot` and store the
+complete serialized value. V3 includes a private protocol record. Earlier
+readers cannot safely resume it. Back up the store before upgrading.
+A response of `GatingDecideError::StateNotStored` means the decision's
+commit is unconfirmed. Check the current pending ID and audit before
+trying again.
 
 ### Bootstrap completion
 
@@ -920,6 +938,66 @@ a state value or a file to read. The second accepts a Markdown table or YAML
 traceability document, including evidence for statuses that require it; it does
 not accept an array of status names. See [Governance](/meta/reference/governance)
 for complete examples and the validators' limits.
+
+## Announcement stores
+
+The built-in store reads old batch records at revision zero. The transition
+and the obligations it changes share a single transaction. A change to an
+existing record increments its revision, even for a retry that stays in the
+same phase. Upgrade every writer before resuming dispatch.
+
+Custom implementations of `mob_announcements::AnnouncementStore` need to
+make these changes.
+
+1. Initialize new batches with `revision: 0`. Use `Batch::version()` for the
+   precondition of `advance_batch`, `check_before_submission` and
+   `record_late_read`. Reject a mismatch with `BatchMoved`.
+2. Replace `transition_batch` with `advance_batch`. Under the writer fence,
+   check the version and call `batch.state.decide(&event, still_owed)`. The
+   callback checks current subscription interest on a proposed transfer.
+   Apply the returned `BatchDecision` in full, including item ownership, gap
+   transfers, late observations and admission tracking. Advance the revision
+   and save the next state together. `BatchState::apply` only previews a state.
+3. Return `CommittedBatch` after commit. Only `AfterCommit::Submit`
+   authorizes native submission. Record late evidence and the next scheduled
+   read together using `Batch::note_late_read`, preserving the settlement time.
+
+## Console log stores
+
+The stock memory and SQLite stores use the same generated send machine.
+A send is delivered when the runtime admits the input. The turn can
+still fail later. A held input has no submission. A submitted input with
+a missing receipt may already be running.
+
+A custom `ConsoleLogStore` that accepts sends needs conditional writes.
+The gateway checks `supports_send_transitions()` before reserving a new
+send, including a classic send. To upgrade a store, follow these steps.
+
+1. Read the input by mob and frame ID inside a transaction. Pass that
+   frame and the supplied note to `SendTransition::prepare_change`.
+   The helper checks the phase, any expected revision and the evidence
+   that the command needs. Return `Ok(None)` for a refused command.
+2. Implement `commit_send_change`. Compare the stored mob, ID, status and
+   version and persist both returned rows atomically. Return the updated
+   input and the stored timeline marker as a `ConsoleSendCommit`. Reject
+   raw status edits of send inputs. A conflict must leave both rows alone.
+   The input carries failure evidence even if a separate human-readable
+   failure message cannot be appended.
+3. Keep the existing single-mob methods scoped to the default mob.
+   Implement `send_recovery_page` in descending cursor order. Return an
+   exclusive, strictly decreasing continuation even for an empty window
+   with older rows. Keep send inputs across timeline pruning. An unknown
+   status should be visible for repair as `ConsoleFrameStatus::Unrecognized`.
+4. Advertise support after testing competing claims, an interrupted write
+   and recovery after reopen. The compatibility implementation of
+   `commit_send_change` calls `transition_send_frame_of_mob` and appends
+   the marker separately. A crash between these operations can lose the
+   marker. The default recovery reader covers only the legacy first page.
+
+`SendState::apply` previews legal effects. Use the storage helper for an
+actual change. The compatibility methods on `SourceIngestionState` and
+`ReplaySubscriptionState` are deprecated. Source registration and replay
+use the results of the actual reads and writes.
 
 ## HTTP routers
 

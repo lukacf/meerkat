@@ -2211,7 +2211,7 @@ mod gating_identity_tests {
 
         owner.refresh_gating_timeouts_at(entry.deadline_at_ms);
         owner.flush_gating_notices();
-        assert!(!owner.gates.get(&pending_id).is_some());
+        assert!(owner.gates.get(&pending_id).is_none());
         assert_eq!(
             notices.delivered(),
             vec![GatingResolutionNotice {
@@ -2592,7 +2592,7 @@ mod gating_identity_tests {
             })
             .expect("a decision under an approver id is taken");
         assert_eq!(decided.approver_id, "operator");
-        assert!(!owner.gates.get(&pending_id).is_some());
+        assert!(owner.gates.get(&pending_id).is_none());
     }
 
     #[test]

@@ -2145,15 +2145,15 @@ comms = true
                     },
                     |report| {
                         report.module_shutdown.delivery_settlement =
-                            crate::DeliverySettlement::Outstanding { count: 1 }
+                            crate::DeliverySettlement::Outstanding { count: 1 };
                     },
                     |report| {
                         report.module_shutdown.delivery_settlement =
-                            crate::DeliverySettlement::Unknown
+                            crate::DeliverySettlement::Unknown;
                     },
                 ],
                 &[|report| {
-                    report.module_shutdown.delivery_settlement = crate::DeliverySettlement::Drained
+                    report.module_shutdown.delivery_settlement = crate::DeliverySettlement::Drained;
                 }],
             ),
             (

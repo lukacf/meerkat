@@ -33,7 +33,7 @@ fn digest(value: &Value) -> ContentDigest {
     ContentDigest::of_bytes(value.to_string().as_bytes())
 }
 
-async fn record(runtime: &UnifiedRuntime, id: &RunId) -> Result<Value> {
+pub(super) async fn record(runtime: &UnifiedRuntime, id: &RunId) -> Result<Value> {
     if !runtime.speaks_for_composition() {
         return Err("no active team".into());
     }
@@ -134,6 +134,43 @@ pub(super) fn proposal<'a>(
     ))
 }
 
+/// Produce hints only. A selection always goes through read again and
+/// requires the operator's decision on the complete, freshly loaded record.
+pub(super) fn review_commands(
+    review: &Review,
+    id: &RunId,
+    run: &Value,
+    selected: Option<&str>,
+) -> Vec<String> {
+    let mut commands = Vec::new();
+    if review.publications.is_empty() {
+        return commands;
+    }
+    let Some(flow) = run["flow_id"]
+        .as_str()
+        .and_then(|name| review.flows.reviewed.get(name))
+    else {
+        return commands;
+    };
+    for source in flow.steps() {
+        if selected.is_some_and(|step| step != source.step) {
+            continue;
+        }
+        for (index, request) in review.publications.iter().enumerate() {
+            if request.member.as_str() == source.member
+                && proposal(review, request, id, &source.step, run).is_some()
+            {
+                commands.push(format!(
+                    "Review the original build with /publish {} {id} {}",
+                    index + 1,
+                    source.step
+                ));
+            }
+        }
+    }
+    commands
+}
+
 pub(super) async fn read(
     runtime: &UnifiedRuntime,
     review: &Review,
@@ -194,6 +231,23 @@ mod tests {
             ]
         });
         (review, id, run)
+    }
+
+    #[test]
+    fn review_commands_require_the_exact_completed_run_and_producer_step() {
+        let (review, id, mut run) = fixture();
+        let expected = vec![format!(
+            "Review the original build with /publish 1 {id} build"
+        )];
+        assert_eq!(review_commands(&review, &id, &run, None), expected);
+        assert_eq!(review_commands(&review, &id, &run, Some("build")), expected);
+        assert!(review_commands(&review, &id, &run, Some("review")).is_empty());
+        assert!(review_commands(&review, &RunId::new(), &run, None).is_empty());
+        run["status"] = json!("running");
+        assert!(review_commands(&review, &id, &run, None).is_empty());
+        run["status"] = json!("completed");
+        run["step_ledger"][2]["output"] = Value::Null;
+        assert!(review_commands(&review, &id, &run, None).is_empty());
     }
 
     #[test]

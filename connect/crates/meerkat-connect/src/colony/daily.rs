@@ -284,7 +284,12 @@ impl Daily {
         self.0.shutdown().await
     }
 
-    pub(super) async fn execute(&self, review: &Review, action: Action) -> Result<String> {
+    pub(super) async fn execute(
+        &self,
+        runtime: &UnifiedRuntime,
+        review: &Review,
+        action: Action,
+    ) -> Result<String> {
         let service = &self.0.service;
         let live = service.list().await?;
         match action {
@@ -314,6 +319,9 @@ impl Daily {
             }
             Action::List => {
                 let mut report = String::new();
+                // Bound optional Meta reads across the entire listing. A busy
+                // actor must not prevent access to Core's calendar.
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
                 for schedule in live {
                     let id = schedule.schedule_id;
                     let label = schedule.config.name.as_deref().unwrap_or("unnamed");
@@ -403,6 +411,28 @@ impl Daily {
                             "Latest occurrence {} {:?}",
                             last.due_at_utc, last.phase
                         )?;
+                        // Never offer a previous build while a newer occurrence
+                        // is underway or failed. The calendar alone cannot
+                        // establish that a proposal has a direct review.
+                        if last.phase == OccurrencePhase::Completed
+                            && !review.publications.is_empty()
+                        {
+                            let run = run_id(last);
+                            let record = super::release_run::record(runtime, &run);
+                            match tokio::time::timeout_at(deadline, record).await {
+                                Ok(Ok(value)) if value["flow_id"] == flow_id => {
+                                    for command in super::release_run::review_commands(
+                                        review, &run, &value, None,
+                                    ) {
+                                        writeln!(report, "{command}")?;
+                                    }
+                                }
+                                _ => writeln!(
+                                    report,
+                                    "Could not verify this build. Check /status {run}"
+                                )?,
+                            }
+                        }
                         if last.phase == OccurrencePhase::DeliveryFailed {
                             writeln!(
                                 report,

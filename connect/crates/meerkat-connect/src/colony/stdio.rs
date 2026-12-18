@@ -460,7 +460,7 @@ async fn serve_commands(
                         "Cannot schedule after a reviewed file changed. Restore the original files."
                             .into()
                     } else {
-                        Box::pin(owner.execute(plan, action)).await.unwrap_or_else(|_| {
+                        Box::pin(owner.execute(runtime, plan, action)).await.unwrap_or_else(|_| {
                             "Schedule operation unconfirmed. Check the time zone and /schedules before retrying.".into()
                         })
                     }

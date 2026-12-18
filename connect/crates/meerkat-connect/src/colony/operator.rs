@@ -248,15 +248,8 @@ impl<F: Fn(String) -> io::Result<String>> Client<F> {
             && let Some(summary) = flows.summary(&id, &run, step)
         {
             println!("{summary}");
-            if let Some(step) = step {
-                for (index, request) in review.publications.iter().enumerate() {
-                    if super::release_run::proposal(review, request, &id, step, &run).is_some() {
-                        println!(
-                            "Review the original build with /publish {} {id} {step}",
-                            index + 1
-                        );
-                    }
-                }
+            for command in super::release_run::review_commands(review, &id, &run, step) {
+                println!("{command}");
             }
         } else {
             println!(

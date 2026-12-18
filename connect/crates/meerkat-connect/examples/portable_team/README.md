@@ -106,6 +106,30 @@ producer's proposal, the complete proposal in the tester's input, a
 reply with a playtest suggestion and no member tool calls. It never
 executes the HTML. Use the operator's playtest result for browser evidence.
 
+### Check a scheduled studio with real models
+
+Use Python 3.11 or later on Linux or macOS. Review a team from the live
+interview above with one producer, one tester and a two-step workflow
+that needs no inputs. Check the prompts and models before supplying the
+digest. This check starts a real daily schedule with those models in a
+fresh directory. Both members can incur provider charges.
+
+```sh
+python3 -B "$sample/live_daily_studio.py" /absolute/path/to/meerkat-colony \
+  /path/to/reviewed.team.json "$REVIEWED_SHA256" /path/to/new-private-directory \
+  --config /path/to/trusted/meerkat.toml
+```
+
+The check keeps the foreground operator open through a UTC minute boundary,
+waits for completion, then restarts it. It reads `/schedules`, removes
+the schedule and checks that `/status` still identifies the same build.
+It rejects delivery and compares the review with both recorded member
+turns. Verify the configured route and both calls in your provider or
+gateway records separately. Transcripts alone cannot establish which
+server answered. The team snapshot and transcripts stay in the new directory.
+If interrupted, inspect the saved schedule before reopening that state.
+This check never opens a game in a browser or starts a background service.
+
 ### Start a reviewed team
 
 With a trusted foreground operator and Forge on the same computer,
@@ -740,8 +764,13 @@ enter `/resume-chat` on a line of its own to continue.
   operator's schedule worker. Late starts may be skipped. A new run can
   overlap earlier work.
 * Use `/schedules` to see the schedule ID, next planned time when available,
-  outstanding deliveries, latest occurrence and last completed run ID. Use `/status RUN_ID` for
-  results. A restored occurrence uses the same Meta run key. An uncertain
+  outstanding deliveries, latest occurrence and last completed run ID.
+  When the latest occurrence completed with a game proposal and another
+  member's direct response, copy its `/publish` command to open the
+  review. Read the response even if the tester advises against release.
+  Delivery still requires your separate confirmation. Use `/status RUN_ID`
+  to inspect a specific run and find its review commands.
+  A restored occurrence uses the same Meta run key. An uncertain
   admission stays pending while the host checks that run.
 * Use `/unschedule SCHEDULE_ID` and confirm the exact removal line to stop
   future runs. An admitted run can still finish. Stop the schedule before

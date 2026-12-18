@@ -35,6 +35,8 @@ them.
 
 ## [Unreleased]
 
+## [0.9.27] - 2026-12-18
+
 ### Added
 
 - `meerkat-files` stores immutable file revisions with bounded transfers,
@@ -64131,7 +64133,8 @@ tag, so its comparison link uses v0.3.0 as the exact ancestry base.
 
 Initial development release.
 
-[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.26...HEAD
+[Unreleased]: https://github.com/lukacf/meerkat/compare/v0.9.27...HEAD
+[0.9.27]: https://github.com/lukacf/meerkat/compare/v0.9.26...v0.9.27
 [0.9.26]: https://github.com/lukacf/meerkat/compare/v0.9.25...v0.9.26
 [0.9.25]: https://github.com/lukacf/meerkat/compare/v0.9.24...v0.9.25
 [0.9.24]: https://github.com/lukacf/meerkat/compare/v0.9.23...v0.9.24

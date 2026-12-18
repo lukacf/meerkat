@@ -1069,7 +1069,9 @@ fn stdio_arms(source: &str) -> Vec<StdioArm> {
         } else if raw.starts_with("        ")
             && !raw.starts_with("         ")
             && !raw.trim_start().starts_with("//")
-            && !matches!(raw.trim(), "" | "{" | "}" | "},")
+            // A multiline call used as the arm's expression closes at
+            // the same indent as the next arm.
+            && !matches!(raw.trim(), "" | "{" | "}" | "}," | "),")
         {
             head_open = !text.contains("=>");
             arms.push(StdioArm {
@@ -1127,6 +1129,10 @@ async fn handle_unified_rpc_json_inner(
         "meta/f" => {
             let identity_ctx = request_identity!();
         }
+        NAMED_CALL => read(
+            runtime,
+        ),
+        // Another method after a multiline call.
         _ => fall_through(),
     };
 }
@@ -1135,7 +1141,7 @@ async fn handle_unified_rpc_json_inner(
     let keyed: Vec<bool> = arms.iter().map(|arm| arm.reads_the_stored_mob).collect();
     assert_eq!(
         keyed,
-        [false, true, false, false, false, false, false],
+        [false, true, false, false, false, false, false, false],
         "the arms that read the stored mob, where it is code"
     );
     let read: Vec<(usize, String, bool)> = arms
@@ -1153,7 +1159,8 @@ async fn handle_unified_rpc_json_inner(
             true,
         ),
         (23, "\"meta/f\"", true),
-        (26, "_", false),
+        (26, "NAMED_CALL", false),
+        (30, "_", false),
     ]
     .map(|(line, head, resolves)| (line, head.to_string(), resolves));
     assert_eq!(read, expected);
@@ -1174,7 +1181,56 @@ fn listed_in_source(source: &str, name: &str) -> Option<Vec<String>> {
     )
 }
 
-/// Every arm of the stdio dispatch resolves the request's mob, or its
+/// The host rejects required files before dispatch. Only this exact error
+/// may precede the ordinary send arms without resolving a mob. Each name
+/// must still head a later, unguarded arm that resolves its own mob.
+fn file_refusal_index(source: &str, arms: &[StdioArm]) -> usize {
+    let head = concat!(
+        r#""meta/send_message" | "meta/send" | "meta/interact" | "meta/dispatch" | "meta/cross_mob/send""#,
+        " if crate::http_console::misplaced_files(&request.params)",
+    );
+    let index = arms
+        .iter()
+        .position(|arm| arm.head == head)
+        .expect("the guarded refusal of files on host sends");
+    let following = &arms[index + 1..];
+    let next = following.first().expect("the ordinary send arms");
+    let start = arms[index].line;
+    let refusal = source
+        .lines()
+        .skip(start - 1)
+        .take(next.line - start)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let (_, body) = refusal.split_once("=>").expect("the file refusal's body");
+    let expected = r#"{
+        JsonRpcResponse {
+            jsonrpc: JSONRPC_VERSION.to_string(),
+            id: response_id,
+            result: None,
+            error: Some(JsonRpcError {
+                code: -32602,
+                message: crate::http_console::FILES_REQUIRE_AUTHENTICATED_SEND.into(),
+                data: Some(serde_json::json!({"code": "unsupported"})),
+            }),
+        }
+    }"#;
+    assert!(
+        body.split_whitespace().eq(expected.split_whitespace()),
+        "rpc.rs:{start}: expected only the file refusal, got {body}"
+    );
+    for name in head.split('"').skip(1).step_by(2) {
+        assert!(
+            following
+                .iter()
+                .any(|arm| arm.head == format!("\"{name}\"") && arm.resolves),
+            "rpc.rs:{start}: no resolving send arm after the file refusal for {name}"
+        );
+    }
+    index
+}
+
+/// Every dispatching arm of the stdio match resolves the request's mob, or its
 /// method is on exactly one list: the methods that serve the launch mob
 /// only, which the dispatch refuses for another mob, the host's methods,
 /// or the methods keyed by the served mob's id, whose arms read the id the
@@ -1188,7 +1244,9 @@ fn listed_in_source(source: &str, name: &str) -> Option<Vec<String>> {
 /// fails it.
 #[test]
 fn every_arm_of_the_stdio_dispatch_resolves_its_mob_or_is_on_one_list() {
-    let arms = stdio_arms(include_str!("../rpc.rs"));
+    let source = include_str!("../rpc.rs");
+    let arms = stdio_arms(source);
+    let refusal = file_refusal_index(source, &arms);
     assert!(
         arms.len() > 100,
         "the dispatch read here has {} arms",
@@ -1219,7 +1277,10 @@ fn every_arm_of_the_stdio_dispatch_resolves_its_mob_or_is_on_one_list() {
     }
     let mut headed = std::collections::BTreeSet::new();
     let mut families = std::collections::BTreeSet::new();
-    for arm in &arms {
+    for (index, arm) in arms.iter().enumerate() {
+        if index == refusal {
+            continue;
+        }
         let head = arm.head.as_str();
         if NOT_A_GATEWAY_METHOD.contains(&head) {
             if arm.resolves {
@@ -1701,12 +1762,16 @@ enum RouteMob {
     /// door is one: it answers each tool through the tail of the request
     /// door (`the_mcp_door_reaches_the_console_through_its_request_door`).
     RequestDoor,
-    /// The route serves the host's blob store, the same for every mob.
+    /// A local file route rejects the entire query before reading its
+    /// body. It always uses the launch runtime, including for file sends.
+    LaunchFiles,
+    /// A host service such as the blob store or local credential management.
     HostFact,
 }
 
 const CONSOLE: &str = "http_console.rs";
 const APPS: &str = "http_console/mcp_apps.rs";
+const FILES: &str = "http_console/files.rs";
 const MCP_DOOR_FILE: &str = "http_console/mcp_door.rs";
 
 /// The fourth column of [`CONSOLE_ROUTES`]: whether what a route of one mob
@@ -1849,6 +1914,18 @@ const CONSOLE_ROUTES: &[(&str, &str, RouteMob, PerMobReads)] = &[
         RouteMob::RequestDoor,
         NOT_ONE_MOBS_ROUTE,
     ),
+    (
+        "/console/files/v1/{operation}",
+        "files::control",
+        RouteMob::LaunchFiles,
+        NOT_YET,
+    ),
+    (
+        "/console/files/v1/chunks/{upload_id}/{attempt}/{offset}",
+        "files::chunk",
+        RouteMob::LaunchFiles,
+        NOT_YET,
+    ),
     // Only the current person's login on the issuing host. Every use
     // through MCP still takes its own mob through the Console request.
     (
@@ -1862,17 +1939,23 @@ const CONSOLE_ROUTES: &[(&str, &str, RouteMob, PerMobReads)] = &[
 /// The routes the console's router mounts, read from its source: each path
 /// with the handler mounted on it.
 fn mounted_console_routes() -> Vec<(String, String)> {
-    let source = source_of(CONSOLE);
+    let mut routes = routes_in(CONSOLE, "console_json_router_with_state", "");
+    routes.extend(routes_in(FILES, "routes", "files::"));
+    routes
+}
+
+fn routes_in(file: &str, builder: &str, prefix: &str) -> Vec<(String, String)> {
+    let source = source_of(file);
     let text = production_text(&source);
-    let body = function_body(&text, "console_json_router_with_state")
-        .expect("the console's router is built by console_json_router_with_state");
+    let body = function_body(&text, builder).expect("the router builder");
+    let mounts = router_mounts(&text[body.clone()]);
     // The same range of the source as it is written: the paths are string
     // literals, which the production text blanks.
     let written: String = source[body]
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect();
-    written
+    let routes: Vec<_> = written
         .split(".route(\"")
         .skip(1)
         .map(|route| {
@@ -1882,9 +1965,11 @@ fn mounted_console_routes() -> Vec<(String, String)> {
                 .or_else(|| rest.strip_prefix("post("))
                 .expect("a route is a GET or a POST");
             let handler = handler.split(')').next().unwrap_or_default();
-            (path.to_string(), handler.to_string())
+            (path.to_string(), format!("{prefix}{handler}"))
         })
-        .collect()
+        .collect();
+    assert_eq!(routes.len(), mounts, "{file}: unread route in {builder}");
+    routes
 }
 
 /// The production text of the console route file `file`.
@@ -1928,6 +2013,7 @@ fn router_mounts(text: &str) -> usize {
 /// mob it serves in the same change.
 const FILES_THAT_MOUNT_ROUTES: &[(&str, usize)] = &[
     ("http_console.rs", 23),
+    (FILES, 2),
     ("http_flow_editor.rs", 9),
     ("http_sse.rs", 4),
     ("rpc_gateway.rs", 1),
@@ -1935,7 +2021,7 @@ const FILES_THAT_MOUNT_ROUTES: &[(&str, usize)] = &[
 ];
 
 /// No route reaches the console beside its route table. The console's
-/// router mounts routes only: it merges no other router, nests none, and
+/// router merges only the two file routes read above, nests nothing, and
 /// mounts no service and no fallback, so every path it serves is a route
 /// `every_console_route_takes_its_mob_before_it_reads_one` reads. In the
 /// console's files every other mount is the frontend's, whose router holds
@@ -1949,14 +2035,22 @@ fn no_route_is_mounted_beside_the_console_route_table() {
         .expect("the console's router is built by console_json_router_with_state")];
     let frontend = &text[function_body(&text, "console_frontend_router")
         .expect("the console's frontend is mounted by console_frontend_router")];
+    let files = console_route_text(FILES);
+    let file_router = &files[function_body(&files, "routes").expect("the file router")];
+    let merge = "let router = router.merge(files::routes());";
+    assert!(router.contains(merge), "expected the file router merge");
+    let direct = router.replacen(merge, "", 1);
     for mount in ROUTER_MOUNTS.iter().skip(1).chain(&["merge"]) {
-        let times = method_calls_of(router, mount);
+        let times = method_calls_of(&direct, mount) + method_calls_of(file_router, mount);
         if times > 0 {
             found.push(format!(
                 "the console's router calls {mount} x{times}: what it mounts is no route of \
                  the table"
             ));
         }
+    }
+    if router_mounts(&files) != router_mounts(file_router) {
+        found.push(format!("{FILES} mounts a route outside the file router"));
     }
     if frontend.contains("state") {
         found.push("the console's frontend router names a state".to_string());
@@ -2030,7 +2124,7 @@ fn every_console_route_takes_its_mob_before_it_reads_one() {
             })
             .collect()
     };
-    for (path, _, mob, _) in CONSOLE_ROUTES {
+    for (path, handler, mob, _) in CONSOLE_ROUTES {
         match mob {
             RouteMob::Serves(chain) => {
                 for (index, (file, name)) in chain.iter().enumerate() {
@@ -2124,6 +2218,15 @@ fn every_console_route_takes_its_mob_before_it_reads_one() {
                 }
                 for read in per_mob_reads(body) {
                     found.push(format!("{path}: {name} reads {read}"));
+                }
+            }
+            RouteMob::LaunchFiles => {
+                let name = handler.strip_prefix("files::").expect("a file handler");
+                let text = console_route_text(FILES);
+                let body = &text[function_body(&text, name).expect("the file handler")];
+                let code = production_code(body);
+                if !code.starts_with("{letcaller=Caller::resolve(&state,&request,)?;") {
+                    found.push(format!("{path}: {name} must first resolve the file caller"));
                 }
             }
             RouteMob::RequestDoor | RouteMob::HostFact => {}
@@ -2500,7 +2603,10 @@ fn a_console_route_whose_reads_are_not_per_mob_takes_its_mob_for_the_launch_mob_
     let mut read_per_mob = Vec::new();
     for (path, _, mob, reads_per_mob) in CONSOLE_ROUTES {
         let Some(reads_per_mob) = reads_per_mob else {
-            if matches!(mob, RouteMob::Serves(_) | RouteMob::Checks(_)) {
+            if matches!(
+                mob,
+                RouteMob::Serves(_) | RouteMob::Checks(_) | RouteMob::LaunchFiles
+            ) {
                 found.push(format!("{path}: a route of one mob has no fourth column"));
             }
             continue;
@@ -2514,6 +2620,30 @@ fn a_console_route_whose_reads_are_not_per_mob_takes_its_mob_for_the_launch_mob_
                 (*file, *name, STATE_TAKERS)
             }
             RouteMob::Checks(name) => (CONSOLE, *name, &["refuse_console_route_of_another_mob"]),
+            RouteMob::LaunchFiles => {
+                // These routes have no mob selector. Caller::resolve rejects
+                // any query before reading the launch runtime. File sends
+                // pass no named mob or resolver to the normal send gate.
+                let text = console_route_text(FILES);
+                let resolve = production_code(
+                    &text[function_body(&text, "resolve").expect("the file caller's resolve step")],
+                );
+                let send = console_route_text("http_console/files/send.rs");
+                let dispatch = production_code(
+                    &send[function_body(&send, "dispatch").expect("the file send dispatch")],
+                );
+                let reject_query = "ifvalues.next().is_some()||request.uri().query().is_some(){returnErr(FileError::InvalidRequest.into());}";
+                let route = "console_send_route_mob(state,None,&NamedMob::from_query(None),&caller.auth.audience,)";
+                if *reads_per_mob
+                    || !resolve
+                        .split_once(reject_query)
+                        .is_some_and(|(_, after)| after.contains("runtime(state)?;"))
+                    || !dispatch.contains(route)
+                {
+                    found.push(format!("{path}: expected launch-only file access"));
+                }
+                continue;
+            }
             RouteMob::RequestDoor | RouteMob::HostFact => {
                 found.push(format!(
                     "{path}: not a route of one mob, with a fourth column"

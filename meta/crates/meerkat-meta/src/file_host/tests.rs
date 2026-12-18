@@ -306,7 +306,9 @@ async fn grant_lifetime(temporary: bool) {
                     },
                 )
                 .expect("direct grant");
-            crate::peer_files::tests::assert_local_peer_access(&runtime, &revision).await;
+            crate::peer_files::tests::assert_local_peer_access(&runtime, &revision)
+                .await
+                .expect("the direct grant allows a local peer to read the revision");
         }
         assert!(
             personal
@@ -701,7 +703,7 @@ async fn cancelling_accepted_work_while_checkout_is_stalled_stops_the_next_chunk
         id.clone(),
         move || {
             if reached.send(()).is_ok() {
-                let _ = stalled.recv_timeout(Duration::from_secs(60));
+                let _ = stalled.recv_timeout(Duration::from_mins(1));
             }
         },
     ));

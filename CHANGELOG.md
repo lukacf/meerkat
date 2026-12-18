@@ -62,6 +62,12 @@ them.
 
 ### Breaking
 
+- **Upgrade all WorkGraph readers before attaching files to an order.**
+  Version 0.9.26 cannot read an order with `terms.files` or list a page
+  containing one. It can still read a plain order directly. Stop writers
+  and back up the store, files and configuration before upgrading. To
+  recover a mixed page, reopen it with 0.9.27. To roll back, restore the
+  full pre-upgrade backup and reconcile any later changes.
 - `meerkat_rpc::callback_dispatcher::CallbackRoute` no longer implements
   `UnwindSafe` or `RefUnwindSafe`. Clones share the connection’s outbound budget.
   If you use `catch_unwind`, keep the route and references to it outside

@@ -96,38 +96,42 @@ impl PeerFileAccess for LocalFiles {
 #[cfg(any(not(feature = "unit-split"), feature = "unit-part-1"))]
 pub(crate) mod tests {
     use super::*;
-    pub(crate) async fn assert_local_peer_access(runtime: &MobRuntime, revision: &FileRevision) {
+    pub(crate) async fn assert_local_peer_access(
+        runtime: &MobRuntime,
+        revision: &FileRevision,
+    ) -> Result<(), &'static str> {
         use meerkat_core::artifact::FileRight;
         use meerkat_core::comms::resolve_peer_file;
 
         let handle = runtime.handle();
         let lookup = runtime
             .file_host()
-            .expect("file host")
+            .ok_or("missing file host")?
             .peer_files
             .get()
-            .expect("live launch peer adapter");
+            .ok_or("missing live launch peer adapter")?;
         let mut peers = Vec::new();
         for name in ["personal", "finance"] {
             let member = AgentIdentity::from(name);
             let peer = handle
                 .get_member(&member)
                 .await
-                .expect("lookup")
-                .expect("live member")
+                .map_err(|_| "member lookup failed")?
+                .ok_or("missing live member")?
                 .peer_id()
-                .expect("local peer key");
-            assert_eq!(local_member(&handle, &peer).await.expect("member"), member);
+                .ok_or("missing local peer key")?;
+            assert_eq!(local_member(&handle, &peer).await, Ok(member));
             peers.push(peer);
         }
         let view = resolve_peer_file(lookup.as_ref(), &peers[0], &peers[1], revision)
             .await
-            .expect("existing direct grant");
+            .map_err(|refusal| refusal.code())?;
         assert_eq!(view.filename, "sample.bin");
         assert_eq!(view.rights, [FileRight::Read]);
         assert_eq!(
             resolve_peer_file(lookup.as_ref(), &peers[0], &PeerId::new(), revision).await,
             Err(PeerFileRefusal::Unsupported)
         );
+        Ok(())
     }
 }

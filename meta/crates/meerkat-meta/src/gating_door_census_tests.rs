@@ -1,7 +1,7 @@
 //! Census of the gating doors: every production call site that reads a
-//! gating entry or a question set out of its owner.
+//! gating entry, question set or alert out of its owner.
 //!
-//! A gating entry and a question set are their asking member's. A door that
+//! Each belongs to the member that raised it. A door that
 //! shows or decides one for a Console caller asks the one rule
 //! ([`crate::access::AccessView::sees_origin`], through
 //! `gating_origin_visible` and `gating_origin_shown_when_applied` of the
@@ -14,19 +14,31 @@ use std::collections::BTreeMap;
 
 use super::{crate_production_sources, production};
 
-/// The reads of the gating owner and of the decision store's question sets.
+/// The reads of the gating owner and the decision store's questions and alerts.
 const READERS: &[&str] = &[
     "list_gating_pending",
     "gating_audit_entries",
     "gating_audit_after",
+    "retained_gating_audit",
+    "gating_binding",
+    "gating_pending_binding",
     "gating_state_snapshot",
+    "gating_commit_revision",
+    "gating_commit_rows",
     "gating_request_standing",
     "decide_gating_action_attested",
     "subscribe_gating_changes",
+    "named_approval",
     "open_question_sets",
-    "held_question_set",
+    "answer_question_set",
     "question_set_asker",
     "question_set_askers",
+    "open_alerts",
+    "acknowledge_alert",
+    "alert_askers",
+    // Neither route may reintroduce a second lookup after named_approval.
+    "held_question_set",
+    "held_alert",
 ];
 
 /// The files that are the owners themselves: their own reads are no door.
@@ -34,10 +46,10 @@ const OWNERS: &[&str] = &["runtime.rs", "runtime/gating.rs"];
 
 /// The Console's deciding functions: a Console door calls one of them.
 const DECIDERS: &[&str] = &[
-    "gating_origin_visible(",
-    "gating_origin_shown_when_applied(",
-    "gating_audit_entry_visible(",
-    "approval_notification_shown(",
+    "gating_origin_visible",
+    "gating_origin_shown_when_applied",
+    "gating_audit_entry_visible",
+    "approval_notification_shown",
 ];
 
 /// What decides the entries a file's reads hand out.
@@ -66,7 +78,11 @@ struct Door {
 const DOORS: &[Door] = &[
     Door {
         file: "ask_user.rs",
-        reads: &[("open_question_sets", 1)],
+        reads: &[
+            ("alert_askers", 1),
+            ("open_alerts", 1),
+            ("open_question_sets", 1),
+        ],
         decided_by: DecidedBy::NoCaller,
     },
     Door {
@@ -76,23 +92,34 @@ const DOORS: &[Door] = &[
     },
     Door {
         file: "gating_persistence.rs",
-        reads: &[("gating_state_snapshot", 1)],
+        reads: &[("gating_commit_revision", 2), ("gating_commit_rows", 1)],
         decided_by: DecidedBy::NoCaller,
     },
+    // Each transport resolves the named approval once. The Console routes
+    // the result to the question or alert handler for the origin check.
     Door {
         file: "http_console.rs",
         reads: &[
             ("decide_gating_action_attested", 1),
             ("gating_audit_after", 3),
-            ("gating_audit_entries", 7),
+            ("gating_audit_entries", 4),
+            ("gating_binding", 3),
+            ("gating_pending_binding", 1),
             ("list_gating_pending", 3),
+            ("named_approval", 1),
+            ("retained_gating_audit", 1),
             ("subscribe_gating_changes", 1),
         ],
         decided_by: DecidedBy::TheOneRule,
     },
     Door {
+        file: "http_console/alerts.rs",
+        reads: &[("acknowledge_alert", 1), ("open_alerts", 1)],
+        decided_by: DecidedBy::TheOneRule,
+    },
+    Door {
         file: "http_console/question_sets.rs",
-        reads: &[("held_question_set", 1), ("open_question_sets", 1)],
+        reads: &[("answer_question_set", 1), ("open_question_sets", 1)],
         decided_by: DecidedBy::TheOneRule,
     },
     Door {
@@ -101,12 +128,29 @@ const DOORS: &[Door] = &[
             ("gating_audit_after", 2),
             ("gating_audit_entries", 2),
             ("list_gating_pending", 2),
+            ("named_approval", 1),
+        ],
+        decided_by: DecidedBy::TheHost,
+    },
+    // production() strips test modules but retains standalone #[cfg(test)]
+    // functions. Count both host test adapters per file so a third lookup
+    // in either handler also trips the census.
+    Door {
+        file: "rpc/alert_methods.rs",
+        reads: &[
+            ("acknowledge_alert", 1),
+            ("named_approval", 2),
+            ("open_alerts", 1),
         ],
         decided_by: DecidedBy::TheHost,
     },
     Door {
         file: "rpc/question_set_methods.rs",
-        reads: &[("held_question_set", 1), ("open_question_sets", 1)],
+        reads: &[
+            ("answer_question_set", 1),
+            ("named_approval", 2),
+            ("open_question_sets", 1),
+        ],
         decided_by: DecidedBy::TheHost,
     },
     // The gateway's start reads how the owner stands on the gates its
@@ -187,7 +231,7 @@ fn every_read_of_a_gating_entry_or_a_question_set_is_listed_with_what_decides_it
         }
         let code = codes.get(door.file).map(String::as_str).unwrap_or_default();
         assert!(
-            DECIDERS.iter().any(|decider| code.contains(decider)),
+            DECIDERS.iter().any(|decider| calls(code, decider) > 0),
             "{} hands gating entries to Console callers and calls none of {DECIDERS:?}",
             door.file
         );
